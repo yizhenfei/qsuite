@@ -44,7 +44,7 @@ impl From<&StorageSettings> for SqliteConfig {
 }
 
 #[derive(Clone)]
-pub struct SqlitePool(Arc<PoolInner>);
+pub struct SqlitePool(Arc<PoolInner>, Option<(i64, i64)>);
 
 struct PoolInner {
     path: PathBuf,
@@ -130,14 +130,21 @@ impl SqlitePool {
         let readers = (0..read_capacity)
             .map(|_| open_read_only(&path, cfg))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self(Arc::new(PoolInner {
-            path,
-            config: *cfg,
-            read_capacity,
-            writer: Mutex::new(writer),
-            readers: Mutex::new(readers),
-            reader_available: Condvar::new(),
-        })))
+        Ok(Self(
+            Arc::new(PoolInner {
+                path,
+                config: *cfg,
+                read_capacity,
+                writer: Mutex::new(writer),
+                readers: Mutex::new(readers),
+                reader_available: Condvar::new(),
+            }),
+            None,
+        ))
+    }
+
+    pub fn for_task(&self, id: i64, epoch: i64) -> Self {
+        Self(self.0.clone(), Some((id, epoch)))
     }
 
     pub fn path(&self) -> &Path {
@@ -178,6 +185,9 @@ impl SqlitePool {
     ) -> std::result::Result<T, E> {
         self.with_writer(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some((id,epoch)) = self.1 {
+                tx.query_row("SELECT 1 FROM tasks WHERE task_id=? AND run_epoch=? AND status IN ('running','pausing')",[id,epoch], |_| Ok(()))?;
+            }
             let out = work(&tx)?;
             tx.commit()?;
             Ok(out)

@@ -66,31 +66,56 @@ impl Capacity {
             return None;
         }
         let mut cap = Self::host(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
-        let base = Path::new("/sys/fs/cgroup");
         let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        let relative = groups
-            .lines()
-            .find_map(|s| s.strip_prefix("0::/"))
-            .unwrap_or("");
-        let path = Path::new(relative);
-        let mut dir = if path
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-        {
-            base.join(path)
-        } else {
-            base.to_owned()
-        };
-        loop {
-            if let Ok(limit) = std::fs::read_to_string(dir.join("memory.max"))
-                && limit.trim() != "max"
-                && let Ok(used) = std::fs::read_to_string(dir.join("memory.current"))
+        for (base, limit_file, used_file, v1) in [
+            ("/sys/fs/cgroup", "memory.max", "memory.current", false),
+            (
+                "/sys/fs/cgroup/memory",
+                "memory.limit_in_bytes",
+                "memory.usage_in_bytes",
+                true,
+            ),
+        ] {
+            let relative = groups
+                .lines()
+                .find_map(|s| {
+                    let mut fields = s.splitn(3, ':');
+                    fields.next()?;
+                    let controllers = fields.next()?;
+                    let matches = if v1 {
+                        controllers.split(',').any(|v| v == "memory")
+                    } else {
+                        controllers.is_empty()
+                    };
+                    matches
+                        .then(|| fields.next())?
+                        .map(|s| s.trim_start_matches('/'))
+                })
+                .unwrap_or("");
+            let base = Path::new(base);
+            let path = Path::new(relative);
+            let mut dir = if path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
             {
-                let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
-                cap.constrain(&limit, &used, &stat);
-            }
-            if dir == base || !dir.pop() {
-                break;
+                base.join(path)
+            } else {
+                base.to_owned()
+            };
+            loop {
+                if let Ok(limit) = std::fs::read_to_string(dir.join(limit_file))
+                    && let Ok(bytes) = limit.trim().parse::<u64>()
+                {
+                    cap.total = cap.total.min(bytes);
+                    if let Ok(used) = std::fs::read_to_string(dir.join(used_file)) {
+                        let stat =
+                            std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+                        cap.constrain(&limit, &used, &stat);
+                    }
+                }
+                if dir == base || !dir.pop() {
+                    break;
+                }
             }
         }
         Some(cap)
@@ -110,6 +135,9 @@ impl Capacity {
     }
 }
 
+pub(crate) fn linux_memory_mb() -> Option<(u64, u64)> {
+    Capacity::read().map(|c| (c.total / MIB, c.available.min(c.total) / MIB))
+}
 struct State {
     stats: MiningMemoryStats,
     next: u64,
@@ -235,6 +263,367 @@ impl Drop for RoundPermit<'_> {
     }
 }
 
+use crate::{ProtoError, WorkerHello, WorkerTelemetry};
+use qsuite_data_engine::{DataEngineError, LoadAdmission, LoadKey, LoadPlan, ManifestId};
+use std::{collections::HashSet, sync::Arc, time::Instant};
+
+#[derive(Default)]
+struct AdmissionState {
+    memory_waiters: HashSet<u64>,
+    reserved: u64,
+    flights: HashSet<LoadKey>,
+    executing: usize,
+    waiting: usize,
+    hits: u64,
+    requests: u64,
+}
+pub struct IncrementalMemoryGuard {
+    state: Mutex<AdmissionState>,
+    wake: Condvar,
+    safe_static: u64,
+    headroom: u64,
+    sample: Box<dyn Fn() -> (u64, u64) + Send + Sync>,
+    evict: Box<dyn Fn() + Send + Sync>,
+}
+struct Reservation {
+    guard: Arc<IncrementalMemoryGuard>,
+    plan: LoadPlan,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut state = self.guard.lock_state();
+        state.reserved -= self.plan.peak_bytes;
+        for key in &self.plan.missing {
+            state.flights.remove(key);
+        }
+        self.guard.wake.notify_all();
+    }
+}
+pub(crate) struct ChunkAdmission {
+    req_id: u64,
+    guard: Arc<IncrementalMemoryGuard>,
+    stop: Arc<AtomicBool>,
+    drain: Arc<AtomicBool>,
+    manifest: Option<String>,
+    pub(crate) failure: Mutex<Option<ProtoError>>,
+    pub(crate) wait: Mutex<Duration>,
+    pub(crate) prepare: Mutex<Duration>,
+}
+impl Drop for ChunkAdmission {
+    fn drop(&mut self) {
+        self.guard.lock_state().executing -= 1;
+        self.guard.wake.notify_all();
+    }
+}
+impl IncrementalMemoryGuard {
+    pub fn new(hello: &WorkerHello, evict: impl Fn() + Send + Sync + 'static) -> Self {
+        let scratch = (hello.memory_limit_mb / 32).clamp(64, 1024);
+        Self {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            safe_static: hello.memory_limit_mb.saturating_sub(scratch) * MIB,
+            headroom: (crate::system_reserve_mb(hello.kind, hello.total_memory_mb) + scratch) * MIB,
+            sample: Box::new(|| {
+                (
+                    crate::process_rss_mb() * MIB,
+                    crate::detect_available_memory_mb() * MIB,
+                )
+            }),
+            evict: Box::new(evict),
+        }
+    }
+    fn lock_state(&self) -> MutexGuard<'_, AdmissionState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn limits(&self) -> (u64, u64) {
+        let (rss, avail) = (self.sample)();
+        (
+            rss,
+            self.safe_static
+                .min(rss.saturating_add(avail.saturating_sub(self.headroom))),
+        )
+    }
+    pub fn wake_waiters(&self) {
+        self.wake.notify_all();
+    }
+    pub(crate) fn enter(
+        self: &Arc<Self>,
+        req_id: u64,
+        stop: Arc<AtomicBool>,
+        drain: Arc<AtomicBool>,
+        manifest: Option<String>,
+    ) -> Arc<ChunkAdmission> {
+        self.lock_state().executing += 1;
+        Arc::new(ChunkAdmission {
+            req_id,
+            guard: self.clone(),
+            stop,
+            drain,
+            manifest,
+            failure: Mutex::default(),
+            wait: Mutex::default(),
+            prepare: Mutex::default(),
+        })
+    }
+    pub(crate) fn report(&self, t: &mut WorkerTelemetry) {
+        let state = self.lock_state();
+        let (rss, safe) = self.limits();
+        t.memory_used_mb = rss / MIB;
+        t.memory_safe_limit_mb = safe / MIB;
+        t.memory_reserved_mb = state.reserved.div_ceil(MIB);
+        t.cache_hits = state.hits;
+        t.cache_requests = state.requests;
+        t.memory_pressure = rss.saturating_add(state.reserved) >= safe.saturating_sub(safe / 10)
+            || safe.saturating_sub(rss) < self.safe_static / 32;
+        if state.waiting > 0 {
+            t.wait_reason = Some("memory".into());
+            t.memory_waiters.extend(&state.memory_waiters);
+        }
+        t.inflight_chunks = state.executing + state.waiting;
+    }
+}
+impl ChunkAdmission {
+    fn acquire(&self, plan: &mut dyn FnMut() -> LoadPlan) -> Result<Reservation, ProtoError> {
+        let g = &self.guard;
+        let mut state = g.lock_state();
+        let mut evicted = false;
+        let mut waited = false;
+        loop {
+            if self.stop.load(Ordering::Acquire) || (waited && self.drain.load(Ordering::Acquire)) {
+                return Err(ProtoError::Cancelled);
+            }
+            let pending = plan();
+            let conflict = pending
+                .missing
+                .iter()
+                .any(|key| state.flights.contains(key));
+            if !conflict {
+                let (rss, safe) = g.limits();
+                if rss
+                    .saturating_add(state.reserved)
+                    .saturating_add(pending.peak_bytes)
+                    <= safe
+                {
+                    state.reserved += pending.peak_bytes;
+                    state.flights.extend(pending.missing.iter().cloned());
+                    state.requests += pending.requests as u64;
+                    state.hits += pending.requests.saturating_sub(pending.missing.len()) as u64;
+                    return Ok(Reservation {
+                        guard: g.clone(),
+                        plan: pending,
+                    });
+                }
+                if !evicted {
+                    (g.evict)();
+                    evicted = true;
+                    continue;
+                }
+                if state.executing == 1 {
+                    return Err(ProtoError::InsufficientMemory(format!(
+                        "rss={} MiB, missing peak={} MiB, safe={} MiB",
+                        rss / MIB,
+                        pending.peak_bytes.div_ceil(MIB),
+                        safe / MIB
+                    )));
+                }
+            }
+            if self.drain.load(Ordering::Acquire) {
+                return Err(ProtoError::Cancelled);
+            }
+            let start = Instant::now();
+            state.executing -= 1;
+            state.waiting += 1;
+            state.memory_waiters.insert(self.req_id);
+            waited = true;
+            state = g
+                .wake
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+            state.waiting -= 1;
+            state.memory_waiters.remove(&self.req_id);
+            state.executing += 1;
+            *self.wait.lock().unwrap() += start.elapsed();
+            evicted = false;
+        }
+    }
+    pub(crate) fn reserve_private(&self, bytes: u64) -> Result<Box<dyn Send>, ProtoError> {
+        self.acquire(&mut || LoadPlan {
+            peak_bytes: bytes,
+            ..Default::default()
+        })
+        .map(|r| Box::new(r) as Box<dyn Send>)
+    }
+    fn record(&self, error: ProtoError) -> DataEngineError {
+        let msg = error.to_string();
+        *self.failure.lock().unwrap() = Some(error);
+        DataEngineError::DataError(msg)
+    }
+}
+impl LoadAdmission for ChunkAdmission {
+    fn reserve(
+        &self,
+        plan: &mut dyn FnMut() -> LoadPlan,
+    ) -> Result<Box<dyn Send>, DataEngineError> {
+        self.acquire(plan)
+            .map(|r| Box::new(r) as Box<dyn Send>)
+            .map_err(|e| self.record(e))
+    }
+    fn prepared(&self, elapsed: Duration) {
+        *self.prepare.lock().unwrap() += elapsed;
+    }
+    fn check_manifest(&self, id: &ManifestId) -> Result<(), DataEngineError> {
+        if self
+            .manifest
+            .as_deref()
+            .is_some_and(|expected| expected != id.as_str())
+        {
+            return Err(self.record(ProtoError::ManifestMismatch(
+                "market snapshot changed".into(),
+            )));
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use qsuite_data_engine::{AssetAxis, TimePartition};
+    use std::sync::atomic::AtomicUsize;
+    const GB: u64 = 1024 * MIB;
+    fn guard(evictions: Arc<AtomicUsize>) -> Arc<IncrementalMemoryGuard> {
+        Arc::new(IncrementalMemoryGuard {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            safe_static: 28 * GB,
+            headroom: 2 * GB,
+            sample: Box::new(|| (20 * GB, 8 * GB)),
+            evict: Box::new(move || {
+                evictions.fetch_add(1, Ordering::Relaxed);
+            }),
+        })
+    }
+    fn chunk(g: &Arc<IncrementalMemoryGuard>) -> Arc<ChunkAdmission> {
+        g.enter(0, Arc::default(), Arc::default(), None)
+    }
+    #[test]
+    fn pressure_reduces_capacity_and_recovers() {
+        let mut g = guard(Arc::default());
+        let kernel = crate::ComputeKernel::new(
+            Arc::new(SharedDataEngine::new(qsuite_store::DataStore::new(
+                "unused",
+            ))),
+            Arc::new(ComputePool::new(4)),
+            Arc::new(DedupPanelCache::new(0)),
+        );
+        Arc::get_mut(&mut g).unwrap().sample = Box::new(|| (20 * GB, 2 * GB));
+        let pressured = kernel.report(&g);
+        assert!(pressured.memory_pressure);
+        assert_eq!(pressured.effective_threads, 2);
+        assert_eq!(kernel.pool.effective_threads(), 2);
+        Arc::get_mut(&mut g).unwrap().sample = Box::new(|| (20 * GB, 15 * GB));
+        let normal = kernel.report(&g);
+        assert!(!normal.memory_pressure);
+        assert_eq!(normal.memory_safe_limit_mb, 28 * 1024);
+        assert_eq!(normal.effective_threads, 4);
+    }
+    fn wait(g: &IncrementalMemoryGuard) {
+        let start = Instant::now();
+        while g.lock_state().waiting == 0 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+    }
+    fn key() -> LoadKey {
+        LoadKey::Base(
+            ManifestId::digest(b"snapshot"),
+            AssetAxis::Stock,
+            TimePartition::Year(2025),
+        )
+    }
+    #[test]
+    fn cached_increment_and_idle_rejection() {
+        let evictions = Arc::new(AtomicUsize::new(0));
+        let g = guard(evictions.clone());
+        let c = chunk(&g);
+        let held = c
+            .acquire(&mut || LoadPlan {
+                peak_bytes: 12 * GB - 10 * GB,
+                missing: vec![key()],
+                requests: 2,
+            })
+            .unwrap();
+        assert_eq!(g.lock_state().reserved, 2 * GB);
+        assert_eq!(g.lock_state().hits, 1);
+        drop(held);
+        assert!(matches!(
+            c.reserve_private(7 * GB),
+            Err(ProtoError::InsufficientMemory(_))
+        ));
+        assert_eq!(evictions.load(Ordering::Relaxed), 1);
+    }
+    #[test]
+    fn concurrent_reservations_release_cancel_and_drain() {
+        for action in 0..3 {
+            let g = guard(Arc::default());
+            let c = chunk(&g);
+            let held = c.reserve_private(4 * GB).unwrap();
+            let other = chunk(&g);
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| other.reserve_private(4 * GB));
+                wait(&g);
+                assert_eq!(g.lock_state().reserved, 4 * GB);
+                match action {
+                    0 => drop(held),
+                    1 => other.stop.store(true, Ordering::Release),
+                    _ => other.drain.store(true, Ordering::Release),
+                }
+                g.wake_waiters();
+                let result = waiter.join().unwrap();
+                if action == 0 {
+                    assert!(result.is_ok())
+                } else {
+                    assert!(matches!(result, Err(ProtoError::Cancelled)))
+                }
+            });
+            assert_eq!(g.lock_state().reserved, 0);
+        }
+    }
+    #[test]
+    fn shared_load_rechecks_after_publish_or_failure() {
+        for success in [true, false] {
+            let g = guard(Arc::default());
+            let c = chunk(&g);
+            let cached = AtomicBool::new(false);
+            let plan = || {
+                if cached.load(Ordering::Acquire) {
+                    LoadPlan {
+                        requests: 1,
+                        ..Default::default()
+                    }
+                } else {
+                    LoadPlan {
+                        peak_bytes: 2 * GB,
+                        missing: vec![key()],
+                        requests: 1,
+                    }
+                }
+            };
+            let leader = c.acquire(&mut { plan }).unwrap();
+            let other = chunk(&g);
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| other.acquire(&mut { plan }).unwrap());
+                wait(&g);
+                assert_eq!(g.lock_state().reserved, 2 * GB);
+                cached.store(success, Ordering::Release);
+                drop(leader);
+                let _second = waiter.join().unwrap();
+                assert_eq!(g.lock_state().reserved, if success { 0 } else { 2 * GB });
+            });
+            assert!(g.lock_state().flights.is_empty());
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

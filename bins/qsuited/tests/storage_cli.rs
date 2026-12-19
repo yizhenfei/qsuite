@@ -392,7 +392,7 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
         "0.1000000001"
     );
     assert_eq!(
-        value::<i64>(&db, "SELECT active_secs FROM jobs WHERE id=7"),
+        value::<i64>(&db, "SELECT active_secs FROM jobs WHERE task_id=7"),
         2
     );
     assert_eq!(
@@ -428,7 +428,7 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
     for (id, config) in [(7, GENERATED_CONFIG), (8, EXTERNAL_CONFIG)] {
         let (config_path, log_path): (String, String) = db
             .query_row(
-                "SELECT config_toml_path, log_path FROM jobs WHERE id=?1",
+                "SELECT config_toml_path, log_path FROM jobs WHERE task_id=?1",
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -870,7 +870,7 @@ fn check_backup_and_gc_run_offline() {
         .execute_batch(
             "PRAGMA journal_mode = WAL;
          PRAGMA wal_autocheckpoint = 0;
-         UPDATE jobs SET title='backup from WAL' WHERE id=7;",
+         UPDATE jobs SET title='backup from WAL' WHERE task_id=7;",
         )
         .unwrap();
     let wal_bytes = fs::metadata(legacy.target.join("db/qsuite.db-wal"))
@@ -894,7 +894,7 @@ fn check_backup_and_gc_run_offline() {
     assert_eq!(
         value::<String>(
             &Connection::open(default_path).unwrap(),
-            "SELECT title FROM jobs WHERE id=7"
+            "SELECT title FROM jobs WHERE task_id=7"
         ),
         "backup from WAL"
     );
@@ -912,7 +912,7 @@ fn check_backup_and_gc_run_offline() {
     let backup_db = Connection::open(backup).unwrap();
     assert_eq!(sqlite::quick_check(&backup_db).unwrap(), ["ok"]);
     assert_eq!(
-        value::<String>(&backup_db, "SELECT title FROM jobs WHERE id=7"),
+        value::<String>(&backup_db, "SELECT title FROM jobs WHERE task_id=7"),
         "backup from WAL"
     );
     drop(source_db);

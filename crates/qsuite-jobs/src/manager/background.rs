@@ -16,44 +16,6 @@ use std::{
 };
 use tokio::sync::watch;
 
-#[derive(Clone, Copy, PartialEq)]
-enum BgStopIntent {
-    Pause,
-    Cancel,
-}
-
-pub(super) struct ActiveBgHandle {
-    task_id: i64,
-    stop: Arc<AtomicBool>,
-    cancel: watch::Sender<bool>,
-    drain: Arc<AtomicBool>,
-    intent: Option<BgStopIntent>,
-    done: watch::Sender<bool>,
-}
-
-impl Drop for ActiveBgHandle {
-    fn drop(&mut self) {
-        self.done.send_replace(true);
-    }
-}
-
-struct ActiveGuard(JobManager);
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        self.0.inner.active_bg_task.lock().unwrap().take();
-    }
-}
-
-struct Claim {
-    task: BackgroundTask,
-    checkpoint: Checkpoint,
-    stop: Arc<AtomicBool>,
-    cancel: watch::Receiver<bool>,
-    drain: Arc<AtomicBool>,
-    _guard: ActiveGuard,
-}
-
 struct Wave {
     task: BackgroundTask,
     run_id: i64,
@@ -140,11 +102,6 @@ impl Wave {
 }
 
 impl JobManager {
-    pub(super) fn drain_background(&self) {
-        if let Some(active) = self.inner.active_bg_task.lock().unwrap().as_ref() {
-            active.drain.store(true, Ordering::Release);
-        }
-    }
     fn mark_background_waiting(&self, id: i64) -> Result<()> {
         let mut task = self.store().get_background_task(id)?;
         if task.status == BackgroundTaskStatus::Running && task.stage != "等待算力节点接入"
@@ -187,7 +144,7 @@ impl JobManager {
                     m.store().queue_curation(params, total)?
                 }
             };
-            m.ensure_bg_runner();
+            m.wake_tasks();
             m.inner.autoscaler.wake.notify_one();
             Ok(task)
         })
@@ -195,114 +152,22 @@ impl JobManager {
     }
 
     pub async fn resume_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        self.blocking(move |m| {
-            let task = m
-                .store()
-                .transition_background_task(id, BackgroundTaskStatus::Queued)?;
-            m.ensure_bg_runner();
-            m.inner.autoscaler.wake.notify_one();
-            Ok(task)
-        })
-        .await
-    }
-
-    pub async fn pause_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        self.stop_background_task(id, BgStopIntent::Pause).await
-    }
-
-    pub async fn cancel_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        self.stop_background_task(id, BgStopIntent::Cancel).await
-    }
-
-    async fn stop_background_task(&self, id: i64, intent: BgStopIntent) -> Result<BackgroundTask> {
-        let done = self
-            .blocking(move |m| {
-                let mut active = m.inner.active_bg_task.lock().unwrap();
-                if let Some(handle) = active.as_mut().filter(|h| h.task_id == id) {
-                    if handle.intent == Some(BgStopIntent::Cancel) && intent == BgStopIntent::Pause
-                    {
-                        return Err(JobsError::Conflict("cancellation in progress".into()));
-                    }
-                    handle.intent = Some(intent);
-                    handle.stop.store(true, Ordering::Release);
-                    handle.cancel.send_replace(true);
-                    Ok(Some(handle.done.subscribe()))
-                } else {
-                    let next = match intent {
-                        BgStopIntent::Pause => BackgroundTaskStatus::Paused,
-                        BgStopIntent::Cancel => BackgroundTaskStatus::Cancelled,
-                    };
-                    m.store().transition_background_task(id, next)?;
-                    Ok(None)
-                }
-            })
-            .await?;
-        if let Some(mut rx) = done {
-            let _ = rx.wait_for(|&done| done).await;
-        }
+        self.store().get_background_task(id)?;
+        self.resume(id, self.task(id)?.state_version)?;
         self.get_background_task(id).await
     }
-
-    pub(super) fn recover_background_tasks(&self) -> Result<()> {
-        self.factor_store().recover_stale_curation_runs()?;
-        self.store().recover_running_background_tasks()?;
-        Ok(())
+    pub async fn pause_background_task(&self, id: i64) -> Result<BackgroundTask> {
+        self.store().get_background_task(id)?;
+        self.pause_current(id)?;
+        self.wait_control(id).await?;
+        self.get_background_task(id).await
     }
-
-    pub(super) fn ensure_bg_runner(&self) {
-        let manager = self.clone();
-        let shutdown = self.inner.bg_shutdown.lock().unwrap().clone();
-        tokio::spawn(async move {
-            let _runner = manager.inner.bg_runner_lock.lock().await;
-            while !shutdown.as_ref().is_some_and(shutting_down) {
-                match manager.run_next_background_task().await {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(error) => {
-                        tracing::error!(%error, "background task runner failed");
-                        break;
-                    }
-                }
-            }
-        });
+    pub async fn cancel_background_task(&self, id: i64) -> Result<BackgroundTask> {
+        self.store().get_background_task(id)?;
+        self.cancel_current(id)?;
+        self.wait_control(id).await?;
+        self.get_background_task(id).await
     }
-
-    fn claim_background(&self) -> Result<Option<Claim>> {
-        let mut active = self.inner.active_bg_task.lock().unwrap();
-        if self
-            .inner
-            .bg_shutdown
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(shutting_down)
-        {
-            return Ok(None);
-        }
-        let Some((task, checkpoint)) = self.store().claim_background_task()? else {
-            return Ok(None);
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let (cancel, rx) = watch::channel(false);
-        let drain = Arc::new(AtomicBool::new(false));
-        *active = Some(ActiveBgHandle {
-            task_id: task.id,
-            stop: stop.clone(),
-            cancel,
-            drain: drain.clone(),
-            intent: None,
-            done: watch::channel(false).0,
-        });
-        Ok(Some(Claim {
-            task,
-            checkpoint,
-            stop,
-            cancel: rx,
-            drain,
-            _guard: ActiveGuard(self.clone()),
-        }))
-    }
-
     fn reconcile_wave(
         &self,
         task: &mut BackgroundTask,
@@ -361,19 +226,22 @@ impl JobManager {
         })
     }
 
-    async fn run_next_background_task(&self) -> Result<bool> {
-        let Some(Claim {
-            task,
-            checkpoint,
-            stop,
-            cancel,
-            drain,
-            _guard,
-        }) = self.blocking(|m| m.claim_background()).await?
-        else {
-            return Ok(false);
+    pub(super) async fn run_background(
+        &self,
+        id: i64,
+        cp: Option<qsuite_storage::tasks::TaskCheckpoint>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let task = self.store().get_background_task(id)?;
+        let checkpoint = match cp {
+            Some(value) => serde_json::from_str(&value.cursor_json)?,
+            None => self.store().background_checkpoint(id)?,
         };
-        let id = task.id;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let drain = Arc::new(AtomicBool::new(false));
+        let (abort, cancel) = watch::channel(false);
+        let mut control = self.control.clone().unwrap();
         let prepared = self
             .blocking(move |m| m.prepare_wave(task, checkpoint, stop))
             .await;
@@ -382,10 +250,22 @@ impl JobManager {
             Err(error) => Err(error),
             Ok(wave) => {
                 timing = Some((wave.start, wave.base_ms));
-                self.blocking(move |m| wave.run(m, cancel, drain)).await
+                let draining = drain.clone();
+                let work = self.blocking(move |m| wave.run(m, cancel, drain));
+                tokio::pin!(work);
+                tokio::select! {
+                    r=&mut work=>r,
+                    _=super::control_requested(&mut control)=>{
+                        flag.store(true,Ordering::Release);abort.send_replace(true);work.await
+                    }
+                    _=super::shutdown_requested(shutdown)=>{
+                        draining.store(true,Ordering::Release);self.inner.cluster.changed();work.await
+                    }
+                }
             }
         };
-        self.blocking(move |m| m.finish_background(id, timing, result))
+        let drain = shutting_down(shutdown);
+        self.blocking(move |m| m.finish_background(id, timing, result, drain))
             .await
     }
 
@@ -394,7 +274,8 @@ impl JobManager {
         id: i64,
         timing: Option<(Instant, u64)>,
         result: Result<()>,
-    ) -> Result<bool> {
+        drain: bool,
+    ) -> Result<()> {
         use BackgroundTaskStatus::*;
         let mut task = self.store().get_background_task(id)?;
         let mut error = result.as_ref().err().map(ToString::to_string);
@@ -413,27 +294,15 @@ impl JobManager {
                 }
             }
         }
-        let mut active = self.inner.active_bg_task.lock().unwrap();
-        let intent = active.as_ref().and_then(|h| h.intent);
-        let drain = active
-            .as_ref()
-            .is_some_and(|h| h.drain.load(Ordering::Acquire))
-            || self
-                .inner
-                .bg_shutdown
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(shutting_down);
-        let (status, stage) = match intent {
-            Some(BgStopIntent::Pause) => (Paused, "已暂停"),
-            Some(BgStopIntent::Cancel) => (Cancelled, "已取消"),
-            None if drain => (Queued, "服务重启待自动续跑"),
-            None if error.is_some() => {
+        let (status, stage) = match *self.control.as_ref().unwrap().borrow() {
+            super::ControlSignal::Pause => (Paused, "已暂停"),
+            super::ControlSignal::Cancel => return Ok(()),
+            _ if drain => (Queued, "服务重启待自动续跑"),
+            _ if error.is_some() => {
                 task.error_message = error;
                 (Failed, "执行失败")
             }
-            None => {
+            _ => {
                 task.progress_done = task.progress_total;
                 (Completed, "已完成")
             }
@@ -441,7 +310,6 @@ impl JobManager {
         task.status = status;
         task.stage = stage.into();
         self.store().save_background_task(task, Some(checkpoint))?;
-        active.take();
-        Ok(!drain)
+        Ok(())
     }
 }

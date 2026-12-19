@@ -15,6 +15,10 @@ pub enum WorkerKind {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerHello {
+    pub worker_id: String,
+    pub session_id: String,
+    pub memory_limit_mb: u64,
+    pub capabilities: WorkerCapabilities,
     pub name: String,
     pub kind: WorkerKind,
     pub build_id: String,
@@ -29,6 +33,23 @@ pub struct WorkerHello {
 }
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerTelemetry {
+    pub session_id: String,
+    pub report_seq: u64,
+    #[serde(default)]
+    pub request_running_ms: BTreeMap<u64, u64>,
+    #[serde(default)]
+    pub memory_waiters: Vec<u64>,
+    pub effective_threads: usize,
+    pub busy_threads: usize,
+    pub inflight_chunks: usize,
+    pub remaining_core_secs: f64,
+    pub wait_reason: Option<String>,
+    pub memory_used_mb: u64,
+    pub memory_reserved_mb: u64,
+    pub memory_safe_limit_mb: u64,
+    pub memory_pressure: bool,
+    pub cache_hits: u64,
+    pub cache_requests: u64,
     pub field_cache_used_mb: u64,
     pub field_cache_blocks: usize,
     pub dedup_cache_used_mb: u64,
@@ -38,6 +59,7 @@ pub struct WorkerTelemetry {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeErrorWire {
+    pub kind: ErrorKind,
     pub message: String,
     pub cancelled: bool,
     #[serde(default)]
@@ -45,18 +67,171 @@ pub struct ComputeErrorWire {
 }
 impl From<ProtoError> for ComputeErrorWire {
     fn from(e: ProtoError) -> Self {
+        let kind = match &e {
+            ProtoError::Cancelled => ErrorKind::Cancelled,
+            ProtoError::CapabilityUnavailable(_) => ErrorKind::CapabilityUnavailable,
+            ProtoError::InsufficientMemory(_) => ErrorKind::InsufficientMemory,
+            ProtoError::ManifestMismatch(_) => ErrorKind::ManifestMismatch,
+            ProtoError::Storage(_)
+            | ProtoError::Io(_)
+            | ProtoError::Eval(qsuite_eval::EvalError::DataError(_)) => ErrorKind::Transient,
+            _ => ErrorKind::DeterministicInput,
+        };
         Self {
-            message: match &e {
-                ProtoError::Config(message) | ProtoError::Parse(message) => message.clone(),
+            kind,
+            message: match e {
+                ProtoError::Config(message)
+                | ProtoError::Parse(message)
+                | ProtoError::InsufficientMemory(message)
+                | ProtoError::CapabilityUnavailable(message)
+                | ProtoError::ManifestMismatch(message) => message,
                 _ => e.to_string(),
             },
-            retryable: matches!(
-                &e,
-                ProtoError::Storage(_)
-                    | ProtoError::Io(_)
-                    | ProtoError::Eval(qsuite_eval::EvalError::DataError(_))
-            ),
-            cancelled: matches!(e, ProtoError::Cancelled),
+            retryable: kind == ErrorKind::Transient,
+            cancelled: kind == ErrorKind::Cancelled,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ErrorKind {
+    InsufficientMemory,
+    ManifestMismatch,
+    CapabilityUnavailable,
+    DeterministicInput,
+    Cancelled,
+    Transient,
+}
+#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ChunkExecStats {
+    pub compute_core_secs: f64,
+    pub is_cpu_time_exact: bool,
+    pub completed_units: u64,
+    pub data_fetch_ms: u64,
+    pub memory_wait_ms: u64,
+    pub queue_wait_ms: u64,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ComputeKind {
+    RunCombine,
+    EvalLgbm,
+    RunBacktest,
+    PrepareCuration,
+    CurateInspect,
+    CurateScreen,
+    PrepareSeedEval,
+    EvalSeeds,
+    ComputeFingerprints,
+    EvalCandidates,
+    RefreshFingerprints,
+    ExactDedup,
+    FinalizeRound,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerCapabilities {
+    pub compute_kinds: Vec<ComputeKind>,
+    pub lightgbm_available: bool,
+}
+impl WorkerCapabilities {
+    pub fn probe(path: Option<&std::path::Path>) -> Self {
+        Self::new(qsuite_lgbm::LgbmLibrary::load(path).is_ok())
+    }
+    pub fn new(lightgbm_available: bool) -> Self {
+        use ComputeKind::*;
+        let mut compute_kinds = vec![
+            PrepareCuration,
+            CurateInspect,
+            CurateScreen,
+            PrepareSeedEval,
+            EvalSeeds,
+            ComputeFingerprints,
+            EvalCandidates,
+            RefreshFingerprints,
+            ExactDedup,
+            FinalizeRound,
+        ];
+        if cfg!(feature = "backtest") {
+            compute_kinds.push(RunBacktest);
+        }
+        if lightgbm_available {
+            compute_kinds.extend([RunCombine, EvalLgbm]);
+        }
+        Self {
+            compute_kinds,
+            lightgbm_available,
+        }
+    }
+    pub fn supports(&self, req: &ComputeRequest) -> bool {
+        self.compute_kinds.contains(&req.kind())
+            && (!req.requires_lightgbm() || self.lightgbm_available)
+    }
+}
+impl ComputeRequest {
+    pub fn kind(&self) -> ComputeKind {
+        match self {
+            Self::RunCombine(_) => ComputeKind::RunCombine,
+            Self::EvalLgbm(_) => ComputeKind::EvalLgbm,
+            Self::RunBacktest(_) => ComputeKind::RunBacktest,
+            Self::PrepareCuration(_) => ComputeKind::PrepareCuration,
+            Self::CurateInspect(_) => ComputeKind::CurateInspect,
+            Self::CurateScreen(_) => ComputeKind::CurateScreen,
+            Self::PrepareSeedEval(_) => ComputeKind::PrepareSeedEval,
+            Self::EvalSeeds(_) => ComputeKind::EvalSeeds,
+            Self::ComputeFingerprints(_) => ComputeKind::ComputeFingerprints,
+            Self::EvalCandidates(_) => ComputeKind::EvalCandidates,
+            Self::RefreshFingerprints(_) => ComputeKind::RefreshFingerprints,
+            Self::ExactDedup(_) => ComputeKind::ExactDedup,
+            Self::FinalizeRound(_) => ComputeKind::FinalizeRound,
+        }
+    }
+    pub fn requires_lightgbm(&self) -> bool {
+        match self {
+            Self::RunCombine(_) | Self::EvalLgbm(_) => true,
+            Self::RunBacktest(b) => b
+                .mounted_factors
+                .iter()
+                .any(|f| matches!(f.source, WireBacktestFactorSource::Lgbm { .. })),
+            _ => false,
+        }
+    }
+    pub fn estimated_units(&self) -> usize {
+        match self {
+            Self::CurateInspect(b) => b.items.len(),
+            Self::EvalSeeds(b) => b.items.len(),
+            Self::EvalCandidates(b) => b.items.len(),
+            Self::ComputeFingerprints(b) | Self::RefreshFingerprints(b) => b.items.len(),
+            Self::ExactDedup(b) => {
+                b.intra_round_pairs.len()
+                    + b.candidates
+                        .iter()
+                        .map(|c| c.historical_suspect_ids.len())
+                        .sum::<usize>()
+            }
+            Self::CurateScreen(b) => b
+                .candidates
+                .len()
+                .saturating_mul(b.added_reps.len() + b.candidates.len() / 2),
+            _ => 1,
+        }
+    }
+}
+impl ComputeResponse {
+    pub fn completed_units(&self) -> u64 {
+        match self {
+            Self::CombineCompleted(b) => b.fold_models.len() as u64,
+            Self::BacktestCompleted(b) => b.run.equity_curve.len() as u64,
+            Self::CurationInspected(b) => b.items.len() as u64,
+            Self::SeedsEvaluated(b) => b.items.len() as u64,
+            Self::CandidatesEvaluated(b) => b.items.len() as u64,
+            Self::FingerprintsComputed(b) | Self::FingerprintsRefreshed(b) => {
+                b.fingerprints.len() as u64
+            }
+            Self::DedupCompleted(b) => (b.dedup.history_pairs + b.intra_round_corrs.len()) as u64,
+            Self::CurationScreened(CurateScreenOutput::Screened { comparisons, .. }) => {
+                *comparisons
+            }
+            Self::CurationScreened(CurateScreenOutput::NeedsFullSync) => 0,
+            _ => 1,
         }
     }
 }
@@ -91,6 +266,7 @@ pub enum WorkerToMaster {
         req_id: u64,
         result: Result<ComputeResponse, ComputeErrorWire>,
         telemetry: WorkerTelemetry,
+        stats: ChunkExecStats,
     },
     Progress {
         req_id: u64,
@@ -396,7 +572,10 @@ pub struct WireCurationRep {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CurateScreenOutput {
     NeedsFullSync,
-    Screened { matches: Vec<Vec<CoarseMatchWire>> },
+    Screened {
+        comparisons: u64,
+        matches: Vec<Vec<CoarseMatchWire>>,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoarseMatchWire {

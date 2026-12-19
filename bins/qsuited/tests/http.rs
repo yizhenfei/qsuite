@@ -28,6 +28,75 @@ mod mining;
 #[path = "../../../crates/qsuite-jobs/tests/common/worker.rs"]
 mod worker;
 
+#[tokio::test]
+async fn global_task_controls_and_observation() {
+    let (_dir, m, r) = fixture(None);
+    let id=m.db_pool().write_tx(|tx|->Result<i64,qsuite_jobs::JobsError>{
+tx.execute_batch("INSERT INTO worker_metrics VALUES('1m','42','2026-01-01T00:00:00Z','remote',30,120,30,90,2,50,100,4,5,12,9);
+INSERT INTO tasks(kind,title,priority,status,created_at,enqueued_at,updated_at) VALUES('curation','scope a',2,'queued','2026-01-01','2026-01-01','2026-01-01'),('curation','scope b',2,'queued','2026-01-01','2026-01-01','2026-01-01');")?;
+Ok(tx.last_insert_rowid())
+}).unwrap();
+    let page = get(
+        &r,
+        "/api/tasks?kind=curation&status=queued&priority=normal&q=scope&page=2&limit=1",
+    )
+    .await;
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["status_counts"]["queued"], 2);
+    assert_eq!(page["items"][0]["task_id"], id - 1);
+    let url = format!("/api/tasks/{id}");
+    let other = format!("/api/tasks/{}/cancel", id - 1);
+    let (status, _, _) = request(
+        &r,
+        Method::POST,
+        &other,
+        Some(json!({"expected_state_version":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut v = get(&r, &url).await["state_version"].as_i64().unwrap();
+    for (method, action) in [
+        (Method::POST, "pause"),
+        (Method::PUT, "priority"),
+        (Method::POST, "resume"),
+    ] {
+        let path = format!("{url}/{action}");
+        let (status, _, body) = request(
+            &r,
+            method,
+            &path,
+            Some(json!({"expected_state_version":v,"priority":"high"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _, _) = request(
+            &r,
+            Method::POST,
+            &format!("{url}/cancel"),
+            Some(json!({"expected_state_version":v})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        v = get(&r, &url).await["state_version"].as_i64().unwrap();
+    }
+    let first = get(&r, &format!("{url}/events?limit=1")).await;
+    let cursor = first["next_after_event_id"].as_i64().unwrap();
+    let next = get(&r, &format!("{url}/events?after_event_id={cursor}")).await;
+    assert!(next["items"][0]["event_id"].as_i64().unwrap() > cursor);
+    let series = get(&r, "/api/workers/42/metrics?granularity=1m").await;
+    let row = &series["items"][0];
+    assert_eq!(row["coverage_ratio"], 0.5);
+    assert_eq!(row["utilization_weighted"], 0.25);
+    assert_eq!(row["remaining_core_secs_avg"], 3.0);
+    assert_eq!(row["cache_hit_ratio"], 0.8);
+    assert_eq!(get(&r, "/api/workers?summary=true").await["node_count"], 0);
+    assert_eq!(
+        get(&r, "/api/alerts?status=active").await["items"],
+        json!([])
+    );
+    assert!(get(&r, "/api/autoscaler/events").await["items"].is_array());
+    assert!(get(&r, "/api/autoscaler").await["decision"].is_object());
+}
 fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
     let configuration = dir.path().join("qsuited.toml");
@@ -694,8 +763,13 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
     );
     let db = Connection::open(manager.layout().db_path()).unwrap();
     for model in models {
-        let count:i64 = db.query_row("SELECT count(*) FROM study_segment_evals WHERE study_id=? AND factor_id=? AND segment_seq=2",[study,model],|row|row.get(0)).unwrap();
-        assert_eq!(count, 1);
+        timeout(Duration::from_secs(20),async {
+            loop {
+                let count:i64 = db.query_row("SELECT count(*) FROM study_segment_evals WHERE study_id=? AND factor_id=? AND segment_seq=2",[study,model],|row|row.get(0)).unwrap();
+                if count!=0 {assert_eq!(count,1);break}
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
     }
 }
 
@@ -954,8 +1028,9 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
     .unwrap();
     let summary = json!({"mode":"full_rebuild","kept_count":0,"low_quality_count":0,"dup_count":0,"detail":{}});
     let checkpoint = json!({"initialized":true,"wave":{"run_id":run.id,"done":0,"active_ms":0,"summary":summary}});
-    conn.execute("INSERT INTO background_tasks(kind,title,status,params_json,checkpoint_json,summary_json,progress_total,created_at,updated_at)
-        VALUES ('factor_curation','recovery','running',?1,?2,?3,3,'now','now')",
+    conn.execute("INSERT INTO tasks(kind,title,status,priority,created_at,enqueued_at,updated_at) VALUES('curation','recovery','running',2,'now','now','now')",[]).unwrap();
+    conn.execute("INSERT INTO background_tasks(task_id,kind,title,status,params_json,checkpoint_json,summary_json,progress_total,created_at,updated_at)
+        VALUES (last_insert_rowid(),'factor_curation','recovery','running',?1,?2,?3,3,'now','now')",
         params![json!({"mode":"full_rebuild","batch_size":1}).to_string(), checkpoint.to_string(), summary.to_string()]).unwrap();
     let id = conn.last_insert_rowid();
     manager.recover_running_jobs().unwrap();
@@ -1044,13 +1119,27 @@ async fn curation_and_seed_http() {
     assert_eq!(queued["study_id"], study);
     let id = queued["id"].as_i64().unwrap();
     let action = format!("{history}/{id}");
-    api(&router, Method::POST, &seed, None, StatusCode::CONFLICT).await;
+    let second = api(&router, Method::POST, &seed, None, StatusCode::OK).await;
+    assert_ne!(second["id"], id);
+    api(
+        &router,
+        Method::POST,
+        &format!("{history}/{}/cancel", second["id"]),
+        None,
+        StatusCode::OK,
+    )
+    .await;
     timeout(Duration::from_secs(5), async {
         loop {
             let list = get(&router, &history).await;
-            assert_eq!(list[0]["id"], id);
-            if list[0]["consecutive_failures"] == 1 {
-                assert!(list[0]["error_message"].is_string());
+            let current = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap();
+            if current["consecutive_failures"] == 1 {
+                assert!(current["error_message"].is_string());
                 break;
             }
             sleep(Duration::from_millis(10)).await;
@@ -1068,7 +1157,7 @@ async fn curation_and_seed_http() {
     .await;
     assert_eq!(retry["id"], id);
     assert_eq!(retry["consecutive_failures"], 0);
-    assert_eq!(retry["status"], "queued");
+    assert_eq!(retry["status"], "running");
     let other = create_study(&router, "unrelated").await;
     api(
         &router,
@@ -1088,12 +1177,21 @@ async fn curation_and_seed_http() {
     .await;
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(cancelled["phase"], "cancelled");
-    api(
+    let new = api(
         &router,
         Method::POST,
         &format!("{action}/retry"),
         None,
-        StatusCode::CONFLICT,
+        StatusCode::OK,
+    )
+    .await;
+    assert_ne!(new["id"], id);
+    api(
+        &router,
+        Method::POST,
+        &format!("{history}/{}/cancel", new["id"]),
+        None,
+        StatusCode::OK,
     )
     .await;
     curation_market(&manager, 12);
@@ -1157,10 +1255,9 @@ async fn curation_and_seed_http() {
         assert_eq!(report["evaluated_count"], report["candidates_total"]);
     }
     let list = get(&router, &history).await;
-    assert_eq!(list.as_array().unwrap().len(), 3);
-    assert_eq!(get(&router, "/api/workers").await, json!([]));
+    assert_eq!(list.as_array().unwrap().len(), 5);
     assert!(
-        !manager
+        manager
             .layout()
             .home_dir
             .join(".local-qworker.toml")
@@ -1804,7 +1901,7 @@ async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
     )
     .unwrap();
     db.execute(
-        "UPDATE jobs SET waves_completed = 2, current_run_id = ?2 WHERE id = ?1",
+        "UPDATE jobs SET waves_completed = 2, current_run_id = ?2 WHERE task_id = ?1",
         params![job_id, current.id],
     )
     .unwrap();
@@ -2834,7 +2931,7 @@ async fn autoscaler_settings_validate_persist_and_release() {
         )
     };
     let router = reload();
-    let expected = json!({"enabled":true,"max_instances":3,"idle_shutdown_secs":120,"allow_pay_as_you_go_fallback":false});
+    let expected = json!({"scale_up_debounce_secs":60,"target_backlog_secs":300,"check_interval_secs":20,"boot_timeout_secs":420,"boot_estimate_secs":120,"enabled":true,"max_instances":3,"idle_shutdown_secs":120,"allow_pay_as_you_go_fallback":false});
     let saved = api(
         &router,
         Method::PUT,
@@ -2853,7 +2950,7 @@ async fn autoscaler_settings_validate_persist_and_release() {
         &router,
         Method::POST,
         "/api/autoscaler/release-all",
-        None,
+        Some(json!({"op_id":"http-release-all"})),
         StatusCode::OK,
     )
     .await;

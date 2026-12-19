@@ -14,7 +14,7 @@ const SELECT: &str = "SELECT t.*, s.name AS strategy_name, b.build_seq, b.artifa
 
 fn row(r: &Row<'_>) -> rusqlite::Result<BacktestTaskRecord> {
     Ok(BacktestTaskRecord {
-        id: r.get("id")?,
+        id: r.get("task_id")?,
         study_id: r.get("study_id")?,
         segment_seq: r.get("segment_seq")?,
         name: r.get("name")?,
@@ -39,7 +39,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<BacktestTaskRecord> {
 }
 
 fn task(db: &Connection, id: i64) -> Result<BacktestTaskRecord> {
-    db.query_row(&format!("{SELECT} WHERE t.id=?"), [id], row)
+    db.query_row(&format!("{SELECT} WHERE t.task_id=?"), [id], row)
         .optional()?
         .ok_or_else(|| Error::NotFound(format!("task {id}")))
 }
@@ -58,7 +58,7 @@ impl BacktestStore {
         })
     }
     pub fn create_backtest_task_in(
-        tx: &Connection,
+        tx: &rusqlite::Transaction<'_>,
         study: i64,
         segment: i32,
         name: Option<&str>,
@@ -66,11 +66,21 @@ impl BacktestStore {
         build: i64,
         request: &BacktestTaskRequest,
     ) -> Result<BacktestTaskRecord> {
-        let sql = "INSERT INTO backtest_tasks (
+        use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+        let task_id = TaskStore::create_task_in(
+            tx,
+            TaskKind::Backtest,
+            name.unwrap_or("回测"),
+            Some(study),
+            TaskPriority::Normal,
+            None,
+            &now(),
+        )?;
+        let sql = "INSERT INTO backtest_tasks (task_id,
                 study_id, segment_seq, name, strategy_id, strategy_build_id,
                 status, request_json, created_at, updated_at
              )
-             SELECT ?1, ?2, ?3, ?4, ?5,'queued', ?6, ?7, ?7
+             SELECT ?8,?1, ?2, ?3, ?4, ?5,'queued', ?6, ?7, ?7
              FROM strategy_builds
              WHERE strategy_id=?4
              AND id=?5";
@@ -83,7 +93,8 @@ impl BacktestStore {
                 strategy,
                 build,
                 serde_json::to_string(request)?,
-                now()
+                now(),
+                task_id
             ],
         )? == 0
         {
@@ -107,7 +118,7 @@ impl BacktestStore {
         self.pool
             .read()
             .query_row(
-                &format!("{SELECT} WHERE t.study_id=? AND t.segment_seq<=? AND t.id=?"),
+                &format!("{SELECT} WHERE t.study_id=? AND t.segment_seq<=? AND t.task_id=?"),
                 params![study, max, id],
                 row,
             )
@@ -130,7 +141,7 @@ impl BacktestStore {
              WHERE t.study_id=?1
              AND t.segment_seq<=?2
              AND (?3 IS NULL OR t.segment_seq=?3)
-             ORDER BY t.id DESC LIMIT ?4"
+             ORDER BY t.task_id DESC LIMIT ?4"
             ))?
             .query_map(params![study, max, segment, limit], row)?
             .collect::<rusqlite::Result<_>>()?)
@@ -153,11 +164,11 @@ impl BacktestStore {
                 .query_row(
                     "UPDATE backtest_tasks
              SET status='running', started_at=?1, updated_at=?1
-             WHERE id=(SELECT id
+             WHERE task_id=(SELECT task_id
              FROM backtest_tasks
              WHERE status='queued'
-             ORDER BY id LIMIT 1)
-             RETURNING id",
+             ORDER BY task_id LIMIT 1)
+             RETURNING task_id",
                     [now()],
                     |r| r.get(0),
                 )
@@ -210,7 +221,7 @@ impl BacktestStore {
         tx.execute(
             "UPDATE backtest_tasks
              SET status=?1, run_id=?2, error_message=?3, finished_at=?4, updated_at=?4
-             WHERE id=?5",
+             WHERE task_id=?5",
             params![status, run, error, now(), id],
         )?;
         task(tx, id)
@@ -254,7 +265,7 @@ impl BacktestStore {
             tx.execute(
                 "UPDATE backtest_tasks
              SET status='cancelled', finished_at=?1, updated_at=?1
-             WHERE id=?2
+             WHERE task_id=?2
              AND status IN ('queued','running')",
                 params![now(), id],
             )?;
@@ -295,7 +306,7 @@ impl BacktestStore {
              SET status='cancelled', finished_at=?1, updated_at=?1, error_message=?2
              WHERE study_id=?3
              AND status IN ('queued','running')
-             RETURNING id",
+             RETURNING task_id",
             )?
             .query_map(params![now(), reason, study], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;

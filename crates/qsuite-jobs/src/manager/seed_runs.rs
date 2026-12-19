@@ -3,23 +3,10 @@ use crate::cluster::WorkloadId;
 use qsuite_factor_store::{StudySeedOptions, StudySeedRunRecord, StudySeedRunStatus as Status};
 use qsuite_research::FactorResearchExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-pub(super) struct ActiveSeedHandle {
-    stop: Arc<AtomicBool>,
-    cancel: watch::Sender<bool>,
-}
 
 const RETRY_SECONDS: [u64; 4] = [3, 10, 20, 30];
 
 impl JobManager {
-    fn wake_seed_runner(&self) {
-        self.inner.seed_wake.notify_one();
-        self.inner.autoscaler.wake.notify_one();
-        if !self.inner.cluster.is_serving() && !*self.inner.seed_shutdown.borrow() {
-            let manager = self.clone();
-            tokio::spawn(async move { manager.seed_loop(None).await });
-        }
-    }
-
     pub async fn start_study_seed(
         &self,
         target: String,
@@ -31,7 +18,7 @@ impl JobManager {
                 let run = manager
                     .factor_store()
                     .create_study_seed_run(Some(&target), &options)?;
-                manager.wake_seed_runner();
+                manager.wake_tasks();
                 Ok(run)
             })
             .await?;
@@ -67,31 +54,8 @@ impl JobManager {
         Ok(store)
     }
 
-    fn stop_seed_task(&self, id: i64) {
-        if let Some(handle) = self.inner.active_seed_tasks.lock().unwrap().get(&id) {
-            handle.stop.store(true, Ordering::Release);
-            handle.cancel.send_replace(true);
-        }
-        self.inner.seed_retry_wakeup.notify_one();
-    }
-
     pub fn stop_cancelled_seed_tasks(&self, study_id: i64) -> Result<()> {
-        let ids: Vec<_> = self
-            .inner
-            .active_seed_tasks
-            .lock()
-            .unwrap()
-            .keys()
-            .copied()
-            .collect();
-        for id in ids {
-            let run = self.factor_store().get_study_seed_run(id)?;
-            if run.study_id == study_id && run.status == Status::Cancelled {
-                self.stop_seed_task(id);
-            }
-        }
-        self.inner.seed_retry_wakeup.notify_one();
-        Ok(())
+        self.signal_cancelled(study_id)
     }
 
     pub async fn cancel_study_seed_run(
@@ -100,15 +64,13 @@ impl JobManager {
         run_id: i64,
     ) -> Result<StudySeedRunRecord> {
         self.blocking(move |m| {
-            let run = m
-                .seed_store_for_target(&target, run_id)?
-                .cancel_study_seed_run(run_id)?;
-            if run.status == Status::Cancelled {
-                m.stop_seed_task(run_id);
-            }
-            Ok(run)
+            m.seed_store_for_target(&target, run_id)?;
+            m.cancel_current(run_id)?;
+            Ok(())
         })
-        .await
+        .await?;
+        self.wait_control(run_id).await?;
+        Ok(self.factor_store().get_study_seed_run(run_id)?)
     }
 
     pub async fn retry_study_seed_run(
@@ -117,79 +79,38 @@ impl JobManager {
         run_id: i64,
     ) -> Result<StudySeedRunRecord> {
         self.blocking(move |m| {
-            let run = m
-                .seed_store_for_target(&target, run_id)?
-                .retry_study_seed_run(run_id)?;
-            m.inner.seed_retry_wakeup.notify_one();
-            m.wake_seed_runner();
-            Ok(run)
+            let store = m.seed_store_for_target(&target, run_id)?;
+            let task = m.task(run_id)?;
+            if task.status == qsuite_storage::tasks::TaskStatus::Running {
+                if store.get_study_seed_run(run_id)?.consecutive_failures == 0 {
+                    return Err(JobsError::Conflict("seed is not waiting to retry".into()));
+                }
+                m.db_pool().write_tx(|tx|{
+                    if tx.execute("UPDATE study_seed_runs SET consecutive_failures=0,error_message=NULL WHERE task_id=? AND status='running' AND consecutive_failures>0",[run_id])?!=1{return Err(JobsError::Conflict("seed no longer waiting".into()))}
+                    Ok(())
+                })?;
+                let row=store.get_study_seed_run(run_id)?;
+                m.inner
+                    .retry_signal
+                    .send_modify(|p| *p = (run_id, p.1.wrapping_add(1)));
+                return Ok(row);
+            }
+            let new = m.retry(
+                run_id,
+                &format!("seed-{}", Utc::now().timestamp_nanos_opt().unwrap()),
+            )?;
+            m.wake_tasks();
+            Ok(store.get_study_seed_run(new.task_id)?)
         })
         .await
     }
 
-    pub(super) async fn seed_loop(&self, scheduler: Option<watch::Receiver<bool>>) {
-        let fallback = scheduler.is_none();
-        let mut shutdown = scheduler.unwrap_or_else(|| self.inner.seed_shutdown.subscribe());
-        let _runner = self.inner.seed_runner.lock().await;
-        let mut retries = HashMap::<i64, Instant>::new();
-        while !shutting_down(&shutdown) {
-            if fallback && self.inner.cluster.is_serving() {
-                return;
-            }
-            let next = self
-                .blocking(|m| Ok(m.factor_store().list_active_study_seed_runs()?))
-                .await;
-            let deadline = match next {
-                Ok(runs) => {
-                    if fallback && runs.is_empty() {
-                        return;
-                    }
-                    retries.retain(|id, _| {
-                        runs.iter()
-                            .any(|r| r.id == *id && r.status == Status::Running)
-                    });
-                    let now = Instant::now();
-                    if let Some(run) = runs
-                        .into_iter()
-                        .find(|r| retries.get(&r.id).is_none_or(|d| *d <= now))
-                    {
-                        retries.remove(&run.id);
-                        let id = run.id;
-                        match self.seed_attempt(run, &shutdown).await {
-                            Ok(Some(delay)) => {
-                                retries.insert(id, Instant::now() + delay);
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                eprintln!("study seed run {id}: {err}");
-                                retries.insert(id, Instant::now() + Duration::from_secs(3));
-                            }
-                        }
-                        continue;
-                    }
-                    retries.values().min().copied()
-                }
-                Err(err) => {
-                    eprintln!("listing active study seed runs: {err}");
-                    Some(Instant::now() + Duration::from_secs(3))
-                }
-            };
-            tokio::select! {
-                _ = shutdown_requested(&mut shutdown) => return,
-                _ = self.inner.seed_wake.notified() => {},
-                _ = self.inner.seed_retry_wakeup.notified() => {},
-                _ = wait_deadline(deadline), if deadline.is_some() => {}
-            }
-        }
-    }
-
-    async fn seed_attempt(
+    pub(super) async fn seed_attempt(
         &self,
-        run: StudySeedRunRecord,
+        id: i64,
+        resume: bool,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<Option<Duration>> {
-        let id = run.id;
-        let resume = run.status == Status::Running;
         let run = self
             .blocking(move |m| Ok(m.factor_store().mark_study_seed_run_running(id, resume)?))
             .await?;
@@ -199,13 +120,7 @@ impl JobManager {
         let stop = Arc::new(AtomicBool::new(false));
         let drain = Arc::new(AtomicBool::new(false));
         let (cancel, rx) = watch::channel(false);
-        self.inner.active_seed_tasks.lock().unwrap().insert(
-            id,
-            ActiveSeedHandle {
-                stop: stop.clone(),
-                cancel,
-            },
-        );
+        let mut control = self.control.clone().unwrap();
         let work = self.blocking({
             let stop = stop.clone();
             let drain = drain.clone();
@@ -223,6 +138,9 @@ impl JobManager {
         let mut signal = shutdown.clone();
         let result = tokio::select! {
             result=&mut work=>result,
+            _=super::control_requested(&mut control)=>{
+                cancel.send_replace(true);stop.store(true,Ordering::Release);work.await
+            },
             _=shutdown_requested(&mut signal)=>{
                 drain.store(true,Ordering::Release);
                 stop.store(true,Ordering::Release);
@@ -230,7 +148,6 @@ impl JobManager {
                 work.await
             }
         };
-        self.inner.active_seed_tasks.lock().unwrap().remove(&id);
         if shutting_down(shutdown) {
             return Ok(None);
         }

@@ -1,5 +1,5 @@
 mod batch;
-pub use batch::{BatchPoolStats, ComputePool, default_compute_threads, evaluate_batch};
+pub use batch::{BatchMeter, BatchPoolStats, ComputePool, default_compute_threads, evaluate_batch};
 use qsuite_core::TradeDate;
 mod config;
 mod eval_batch;

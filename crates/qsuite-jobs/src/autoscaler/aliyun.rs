@@ -37,6 +37,8 @@ pub(super) enum AliyunError {
     },
     #[error("未找到适用于该规格的 Debian x86_64 系统镜像")]
     NoImage,
+    #[error("云操作持久化失败")]
+    Persistence,
     #[error("{0}")]
     Invalid(&'static str),
     #[error("拒绝释放实例（{0}）")]
@@ -158,7 +160,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn random_hex<const N: usize>() -> Result<String> {
+pub(super) fn random_hex<const N: usize>() -> Result<String> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|_| AliyunError::Invalid("无法生成随机数"))?;
     Ok(hex(&bytes))
@@ -332,6 +334,9 @@ impl AliyunEcsClient {
             .map_err(|_| AliyunError::Invalid("无法读取 ECS 响应"))?;
         let body: Value =
             serde_json::from_slice(&raw).map_err(|_| AliyunError::Invalid("无效的 ECS 响应"))?;
+        if action == "RunInstances" && status.is_server_error() {
+            return Err(AliyunError::Invalid("ECS 创建结果待核实"));
+        }
         if !status.is_success() || body["Code"].is_string() {
             let Some(code) = body["Code"].as_str() else {
                 return Err(AliyunError::Invalid("ECS 请求失败，缺少错误代码"));
@@ -350,11 +355,14 @@ impl AliyunEcsClient {
         ]
     }
 
-    pub fn describe_managed_instances(&self) -> Result<Vec<CloudInstance>> {
+    pub fn describe_managed_instances(&self, op_id: Option<&str>) -> Result<Vec<CloudInstance>> {
         let mut instances = Vec::new();
         for page in 1.. {
             let page = page.to_string();
             let mut params = self.tags().to_vec();
+            if let Some(op_id) = op_id {
+                params.extend([("Tag.3.Key", "qsuite:op_id"), ("Tag.3.Value", op_id)]);
+            }
             params.extend([
                 ("RegionId", self.cfg.region_id.as_str()),
                 ("PageSize", "100"),
@@ -367,15 +375,19 @@ impl AliyunEcsClient {
             for row in rows {
                 instances.push(CloudInstance::parse(row)?);
             }
-            if body["TotalCount"]
+            let total = body["TotalCount"]
                 .as_u64()
-                .is_none_or(|n| instances.len() as u64 >= n)
-            {
+                .ok_or(AliyunError::Invalid("ECS 缺少实例总数"))?;
+            if instances.len() as u64 >= total {
                 break;
             }
             if rows.is_empty() {
                 return Err(AliyunError::Invalid("ECS 实例列表分页不完整"));
             }
+        }
+        let mut ids = std::collections::HashSet::new();
+        if instances.iter().any(|i| !ids.insert(&i.instance_id)) {
+            return Err(AliyunError::Invalid("ECS 分页实例重复"));
         }
         Ok(instances)
     }
@@ -431,6 +443,8 @@ impl AliyunEcsClient {
         allow_payg_fallback: bool,
         worker_port: u16,
         worker_token: &str,
+        journal: &super::journal::Journal,
+        min_memory_mb: u64,
     ) -> Result<LaunchedInstance> {
         let cfg = &self.cfg;
         let host_name = format!("qsuite-worker-{}", random_hex::<3>()?);
@@ -441,10 +455,16 @@ impl AliyunEcsClient {
             (CloudBillingKind::Spot, "SpotAsPriceGo", "spot"),
             (CloudBillingKind::PayAsYouGo, "NoSpot", "pay_as_you_go"),
         ] {
-            if billing == CloudBillingKind::PayAsYouGo && !allow_payg_fallback {
+            if billing == CloudBillingKind::PayAsYouGo
+                && (!allow_payg_fallback
+                    || !matches!(&last,AliyunError::Api{code,..} if code.contains("NoStock") || code.contains("StockNotEnough") || code.contains("Insufficient")))
+            {
                 break;
             }
             for ty in &cfg.instance_types {
+                if super::estimated_memory(ty) < min_memory_mb {
+                    continue;
+                }
                 let image = match self.resolve_image_id(ty) {
                     Ok(id) => id,
                     Err(e) if e.retry_candidate() => {
@@ -477,13 +497,33 @@ impl AliyunEcsClient {
                             ("ClientToken", &token),
                             ("Tag.3.Key", "qsuite:billing"),
                             ("Tag.3.Value", tag),
+                            ("Tag.4.Key", "qsuite:op_id"),
+                            ("Tag.4.Value", &token),
                         ]);
-                        match self.rpc("POST", "RunInstances", &params) {
+                        let mut op = journal
+                            .begin(&token, tag, ty, None)
+                            .map_err(|_| AliyunError::Persistence)?;
+                        let result = self.rpc("POST", "RunInstances", &params);
+                        if let Err(e) = &result {
+                            let status = if matches!(e, AliyunError::Api { .. }) {
+                                "failed"
+                            } else {
+                                "pending"
+                            };
+                            journal
+                                .finish(op.clone(), status, Some(e.to_string()))
+                                .map_err(|_| AliyunError::Persistence)?;
+                        }
+                        match result {
                             Ok(body) => {
                                 let instance_id = body["InstanceIdSets"]["InstanceIdSet"][0]
                                     .as_str()
                                     .filter(|s| !s.is_empty())
                                     .ok_or(AliyunError::Invalid("ECS 创建响应缺少实例 ID"))?;
+                                op.cloud_instance_id = Some(instance_id.into());
+                                journal
+                                    .finish(op, "accepted", None)
+                                    .map_err(|_| AliyunError::Persistence)?;
                                 return Ok(LaunchedInstance {
                                     instance_id: instance_id.into(),
                                     host_name,
@@ -511,7 +551,7 @@ impl AliyunEcsClient {
         Err(last)
     }
 
-    pub fn delete_managed_instance(&self, inst: &CloudInstance) -> Result<()> {
+    pub fn validate_owned(&self, inst: &CloudInstance) -> Result<()> {
         if inst.instance_charge_type != "PostPaid" {
             return Err(AliyunError::SafetyGuardrail("计费方式不匹配"));
         }
@@ -531,6 +571,10 @@ impl AliyunEcsClient {
         {
             return Err(AliyunError::SafetyGuardrail("主节点地址"));
         }
+        Ok(())
+    }
+    pub fn delete_managed_instance(&self, inst: &CloudInstance) -> Result<()> {
+        self.validate_owned(inst)?;
         match self.rpc(
             "POST",
             "DeleteInstances",

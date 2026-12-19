@@ -2,7 +2,7 @@ use super::*;
 
 fn read_seed_run(r: &rusqlite::Row<'_>) -> Result<StudySeedRunRecord> {
     Ok(StudySeedRunRecord {
-        id: r.get("id")?,
+        id: r.get("task_id")?,
         study_id: r.get("study_id")?,
         segment_seq: r.get("segment_seq")?,
         status: parse_stored(r.get("status")?)?,
@@ -34,27 +34,12 @@ fn read_seed_run(r: &rusqlite::Row<'_>) -> Result<StudySeedRunRecord> {
 }
 
 pub(super) fn seed_run_by_id(db: &Connection, id: i64) -> Result<StudySeedRunRecord> {
-    let mut stmt = db.prepare("SELECT * FROM study_seed_runs WHERE id=?")?;
+    let mut stmt = db.prepare("SELECT * FROM study_seed_runs WHERE task_id=?")?;
     let mut rows = stmt.query([id])?;
     read_seed_run(
         rows.next()?
             .ok_or_else(|| FactorStoreError::NotFound(format!("study seed run {id}")))?,
     )
-}
-
-fn require_available(db: &Connection, study_id: i64, except: Option<i64>) -> Result<()> {
-    if db
-        .prepare(
-            "SELECT 1 FROM study_seed_runs WHERE study_id=? AND id IS NOT ?
-         AND status IN ('queued','running')",
-        )?
-        .exists(params![study_id, except])?
-    {
-        return Err(FactorStoreError::Conflict(
-            "study seed already in progress".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn close_curation(db: &Connection, id: i64) -> Result<()> {
@@ -67,23 +52,16 @@ fn close_curation(db: &Connection, id: i64) -> Result<()> {
 }
 
 pub(in crate::store) fn cancel_study_seeds(db: &Connection, study_id: i64) -> Result<usize> {
-    let id = db
-        .query_row(
-            "SELECT id FROM study_seed_runs WHERE study_id=? AND status IN ('queued','running')",
-            [study_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match id {
-        Some(id) => cancel_run(db, id),
-        None => Ok(0),
-    }
+    let ids=db.prepare("SELECT task_id FROM study_seed_runs WHERE study_id=? AND status IN ('queued','running')")?
+        .query_map([study_id],|r|r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+    ids.into_iter()
+        .try_fold(0, |count, id| Ok(count + cancel_run(db, id)?))
 }
 
 fn cancel_run(db: &Connection, id: i64) -> Result<usize> {
     let count = db.execute(
         "UPDATE study_seed_runs SET status='cancelled',phase='cancelled',
-         updated_at=?1,finished_at=?1 WHERE id=?2 AND status IN ('queued','running')",
+         updated_at=?1,finished_at=?1 WHERE task_id=?2 AND status IN ('queued','running')",
         params![now(), id],
     )?;
     if count > 0 {
@@ -95,7 +73,7 @@ fn cancel_run(db: &Connection, id: i64) -> Result<usize> {
 impl FactorStore {
     fn write_seed_run(
         &self,
-        write: impl FnOnce(&Connection) -> Result<i64>,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<i64>,
     ) -> Result<StudySeedRunRecord> {
         self.write_tx(|tx| {
             let id = write(tx)?;
@@ -128,16 +106,26 @@ impl FactorStore {
             {
                 return Err(invalid("invalid seed thresholds"));
             }
-            require_available(db, id, None)?;
+            use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+            let task_id = TaskStore::create_task_in(
+                db,
+                TaskKind::Seed,
+                "种子导入",
+                Some(id),
+                TaskPriority::Normal,
+                None,
+                &now(),
+            )?;
             db.execute(
                 "INSERT INTO study_seed_runs
-                 (study_id,segment_seq,status,options_json,created_at,updated_at)
-                 VALUES(?1,?2,'queued',?3,?4,?4)",
+                 (task_id,study_id,segment_seq,status,options_json,created_at,updated_at)
+                 VALUES(?5,?1,?2,'queued',?3,?4,?4)",
                 params![
                     id,
                     study.current_segment_seq,
                     serde_json::to_string(opts)?,
-                    now()
+                    now(),
+                    task_id
                 ],
             )?;
             Ok(db.last_insert_rowid())
@@ -174,7 +162,7 @@ impl FactorStore {
         limit: usize,
     ) -> Result<Vec<StudySeedRunRecord>> {
         self.query_seed_runs(
-            "SELECT * FROM study_seed_runs WHERE study_id=? ORDER BY id DESC LIMIT ?",
+            "SELECT * FROM study_seed_runs WHERE study_id=? ORDER BY task_id DESC LIMIT ?",
             params![study_id, i64::try_from(limit).unwrap_or(i64::MAX)],
         )
     }
@@ -196,7 +184,7 @@ impl FactorStore {
 
     pub fn list_active_study_seed_runs(&self) -> Result<Vec<StudySeedRunRecord>> {
         self.query_seed_runs(
-            "SELECT * FROM study_seed_runs WHERE status IN ('queued','running') ORDER BY id",
+            "SELECT * FROM study_seed_runs WHERE status IN ('queued','running') ORDER BY task_id",
             [],
         )
     }
@@ -210,7 +198,7 @@ impl FactorStore {
             if db.execute(
                 "UPDATE study_seed_runs SET status='running',started_at=coalesce(started_at,?1),
                  updated_at=?1,resume_count=resume_count+?2,error_message=NULL
-                 WHERE id=?3 AND status IN ('queued','running')",
+                 WHERE task_id=?3 AND status IN ('queued','running')",
                 params![now(), is_resume, run_id],
             )? > 0
             {
@@ -231,7 +219,7 @@ impl FactorStore {
                 "UPDATE study_seed_runs SET consecutive_failures=consecutive_failures+1,
                  error_message=?1,updated_at=?2,status=CASE WHEN ?3 THEN 'failed' ELSE 'running' END,
                  phase=CASE WHEN ?3 THEN 'failed' ELSE phase END,finished_at=CASE WHEN ?3 THEN ?2 END
-                 WHERE id=?4 AND status IN ('queued','running')",
+                 WHERE task_id=?4 AND status IN ('queued','running')",
                 params![message, now(), terminal, run_id],
             )? > 0 {
                 close_curation(db,run_id)?;
@@ -268,10 +256,9 @@ impl FactorStore {
                     "mining segment changed".into(),
                 ));
             }
-            require_available(db, run.study_id, Some(run_id))?;
             db.execute(
                 "UPDATE study_seed_runs SET status='queued',phase='queued',consecutive_failures=0,
-                error_message=NULL,finished_at=NULL,updated_at=? WHERE id=?",
+                error_message=NULL,finished_at=NULL,updated_at=? WHERE task_id=?",
                 params![now(), run_id],
             )?;
             Ok(run_id)

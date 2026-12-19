@@ -17,6 +17,7 @@ struct File {
 #[serde(deny_unknown_fields)]
 struct Node {
     name: Option<String>,
+    worker_id: Option<String>,
     master: String,
     auth_token: String,
     kind: Option<String>,
@@ -35,6 +36,7 @@ struct Market {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
+    memory_limit_mb: Option<u64>,
     compute_threads: Option<usize>,
     field_cache_mb: Option<u64>,
     dedup_panel_cache_mb: Option<u64>,
@@ -59,7 +61,7 @@ fn hostname() -> String {
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         })
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("qworker-{}", std::process::id()))
+        .unwrap_or_else(|| "qworker".to_owned())
 }
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ProtoError> {
@@ -69,6 +71,9 @@ impl Config {
         Self::parse(&std::fs::read_to_string(path)?)
     }
     fn parse(raw: &str) -> Result<Self, ProtoError> {
+        Self::parse_for_host(raw, detect_total_memory_mb())
+    }
+    fn parse_for_host(raw: &str, memory: u64) -> Result<Self, ProtoError> {
         let File {
             node,
             cas,
@@ -106,19 +111,41 @@ impl Config {
             || node.auth_token.trim().is_empty()
             || node.auth_token.bytes().any(|b| b.is_ascii_control())
             || worker.compute_threads == Some(0)
+            || worker.memory_limit_mb.is_some_and(|mb| mb < 512)
             || root.as_os_str().is_empty()
         {
             return Err(ProtoError::Config("invalid worker settings".into()));
         }
         let remote = kind == WorkerKind::Remote;
         let cores = detect_cpu_cores();
-        let memory = detect_total_memory_mb();
-        let cache = if remote { (memory / 4).max(2048) } else { 2048 };
+        let cap = memory.saturating_sub(system_reserve_mb(kind, memory));
+        let memory_limit_mb = worker.memory_limit_mb.unwrap_or(cap).min(cap);
+        if memory_limit_mb < 512 {
+            return Err(ProtoError::Config(
+                "effective memory_limit_mb below 512".into(),
+            ));
+        }
+        let field_cache_limit_mb = worker
+            .field_cache_mb
+            .unwrap_or(memory_limit_mb.saturating_mul(2) / 5)
+            .min(memory_limit_mb);
+        let dedup_cache_limit_mb = worker
+            .dedup_panel_cache_mb
+            .unwrap_or(memory_limit_mb / 4)
+            .min(memory_limit_mb - field_cache_limit_mb);
+        let name = node
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(hostname);
         let hello = WorkerHello {
-            name: node
-                .name
+            worker_id: node
+                .worker_id
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(hostname),
+                .unwrap_or_else(|| format!("{kind:?}/{name}")),
+            session_id: session_id(),
+            capabilities: WorkerCapabilities::probe(lightgbm.library_path.as_deref()),
+            memory_limit_mb,
+            name,
             kind,
             build_id: QSUITE_BUILD_ID.into(),
             protocol_version: PROTOCOL_VERSION,
@@ -130,8 +157,8 @@ impl Config {
                 cores.saturating_sub(1).max(1)
             }),
             total_memory_mb: memory,
-            field_cache_limit_mb: worker.field_cache_mb.unwrap_or(cache),
-            dedup_cache_limit_mb: worker.dedup_panel_cache_mb.unwrap_or(cache),
+            field_cache_limit_mb,
+            dedup_cache_limit_mb,
             cas_disk_limit_mb: limit,
         };
         Ok(Self {
@@ -177,4 +204,55 @@ fn defaults_and_strict_sections() {
     ] {
         assert!(Config::parse(&format!("{node}{bad}")).is_err());
     }
+}
+
+pub fn session_id() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    format!(
+        "{:016x}{:016x}",
+        RandomState::new().hash_one(0u64),
+        RandomState::new().hash_one(1u64)
+    )
+}
+#[test]
+fn derived_config_and_capabilities() {
+    let parse = |s: &str| {
+        Config::parse_for_host(
+            &format!(
+                "[node]\nmaster='localhost:7879'\nauth_token='secret'\nname='n'\n[cas]\ncache_dir='c'\n[lightgbm]\nlibrary_path='/nonexistent/qsuite.so'\n[worker]\n{s}"
+            ),
+            10240,
+        )
+    };
+    let a = parse("").unwrap().hello;
+    assert_eq!(
+        (
+            a.memory_limit_mb,
+            a.field_cache_limit_mb,
+            a.dedup_cache_limit_mb
+        ),
+        (9216, 3686, 2304)
+    );
+    assert!(!a.capabilities.lightgbm_available);
+    assert!(
+        !a.capabilities
+            .compute_kinds
+            .contains(&ComputeKind::RunCombine)
+    );
+    let b = parse("memory_limit_mb=1000").unwrap().hello;
+    assert_eq!(
+        (
+            b.memory_limit_mb,
+            b.field_cache_limit_mb,
+            b.dedup_cache_limit_mb
+        ),
+        (1000, 400, 250)
+    );
+    assert_eq!(a.worker_id, b.worker_id);
+    assert_ne!(a.session_id, b.session_id);
+    let c = parse("memory_limit_mb=20000\nfield_cache_mb=8500\ndedup_panel_cache_mb=3000")
+        .unwrap()
+        .hello;
+    assert_eq!(c.field_cache_limit_mb + c.dedup_cache_limit_mb, 9216);
+    assert!(parse("memory_limit_mb=511").is_err());
 }

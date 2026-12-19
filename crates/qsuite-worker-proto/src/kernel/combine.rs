@@ -56,7 +56,7 @@ impl KernelSession<'_> {
             &eval,
             &req.combine_config,
             self.lgbm_library_path,
-            Some(self.pool.num_threads()),
+            Some(self.pool.effective_threads()),
             || stop.load(Ordering::Acquire),
             Some(&mut |event| {
                 if let Some(callback) = &mut progress {
@@ -100,7 +100,7 @@ impl KernelSession<'_> {
             &checked,
             &req.fold_models,
             self.lgbm_library_path,
-            Some(self.pool.num_threads()),
+            Some(self.pool.effective_threads()),
             || stop.load(Ordering::Acquire),
         )?;
         check_stop(stop)?;

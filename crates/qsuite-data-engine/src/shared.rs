@@ -24,6 +24,9 @@ pub enum AssetAxis {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ManifestId(String);
 impl ManifestId {
+    pub fn digest(bytes: &[u8]) -> Self {
+        Self(format!("{:x}", Sha256::digest(bytes)))
+    }
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -232,6 +235,19 @@ impl SharedDataEngine {
         state.trim(target, &mut evicted);
         drop(state);
     }
+    pub fn evict_idle_fields(&self) {
+        let mut state = self.cache_state();
+        let idle: Vec<_> = state
+            .order
+            .iter()
+            .filter(|(_, key)| Arc::strong_count(&state.blocks[*key].block) == 1)
+            .map(|(&tick, _)| tick)
+            .collect();
+        for tick in idle {
+            let key = state.order.remove(&tick).unwrap();
+            state.used_bytes -= state.blocks.remove(&key).unwrap().block.heap_bytes();
+        }
+    }
     pub fn field_cache_used_bytes(&self) -> usize {
         self.cache_state().used_bytes
     }
@@ -287,6 +303,7 @@ impl SharedDataEngine {
     pub fn new_session(self: &Arc<Self>) -> JobDataSession {
         JobDataSession {
             shared: self.clone(),
+            admission: None,
             active_blocks: Default::default(),
             active_bases: Default::default(),
             resident: None,
@@ -295,7 +312,7 @@ impl SharedDataEngine {
     fn bytes(&self) -> Result<(ManifestId, Vec<u8>), DataEngineError> {
         let bytes =
             std::fs::read(self.store.manifest_path()).map_err(qsuite_store::StoreError::from)?;
-        Ok((ManifestId(format!("{:x}", Sha256::digest(&bytes))), bytes))
+        Ok((ManifestId::digest(&bytes), bytes))
     }
     pub(super) fn ensure_current(&self, id: &ManifestId) -> Result<(), DataEngineError> {
         if self.bytes()?.0 != *id {

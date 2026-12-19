@@ -288,6 +288,7 @@ pub struct CodexCliClient {
     binary: PathBuf,
     cancelled: Arc<AtomicBool>,
     output_schema: Option<&'static str>,
+    request_guard: Option<crate::client::RequestGuard>,
     log: Option<Box<dyn Fn(String) + Send + Sync>>,
     session: Mutex<Option<CodexSession>>,
 }
@@ -316,11 +317,16 @@ impl CodexCliClient {
             cancelled: Arc::default(),
             output_schema: None,
             log: None,
+            request_guard: None,
             session: Mutex::new(None),
         })
     }
     pub fn with_output_schema(mut self, schema: &'static str) -> Self {
         self.output_schema = Some(schema);
+        self
+    }
+    pub fn with_request_guard(mut self, guard: crate::client::RequestGuard) -> Self {
+        self.request_guard = Some(guard);
         self
     }
     pub fn with_log(mut self, log: impl Fn(String) + Send + Sync + 'static) -> Self {
@@ -410,12 +416,20 @@ impl CodexCliClient {
         for attempt in 0..=self.cfg.max_retries {
             self.check_cancelled()?;
             let mut thread_id = None;
-            let result = match capture(
-                &mut cmd,
-                Some(prompt),
-                Duration::from_secs(self.cfg.timeout_secs),
-                Some(&self.cancelled),
-            ) {
+            let captured = {
+                let _permit = self
+                    .request_guard
+                    .as_ref()
+                    .map(|acquire| acquire())
+                    .transpose()?;
+                capture(
+                    &mut cmd,
+                    Some(prompt),
+                    Duration::from_secs(self.cfg.timeout_secs),
+                    Some(&self.cancelled),
+                )
+            };
+            let result = match captured {
                 Ok(out) => parse_output(out, &mut thread_id),
                 Err(e)
                     if matches!(

@@ -40,45 +40,41 @@ mod combine_runs;
 pub use combine_runs::CombineRunListFilter;
 mod background;
 mod backtests;
+mod control;
+mod monitor;
 mod strategies;
-use background::ActiveBgHandle;
+mod tasks;
+pub use TaskManager as JobManager;
+pub use tasks::{ControlSignal, TaskCapabilities, TaskContext, TaskExecutor, TaskOutcome};
 mod curation;
 mod seed_runs;
 mod wave;
-use seed_runs::ActiveSeedHandle;
 
 #[derive(Clone)]
-pub struct JobManager {
+pub struct TaskManager {
+    store: Store,
+    control: Option<watch::Receiver<ControlSignal>>,
     inner: Arc<Inner>,
 }
 
 struct Inner {
+    base_pool: SqlitePool,
     cfg: JobsConfig,
     autoscaler: crate::autoscaler::CloudAutoscaler,
     runtime: std::sync::RwLock<SiteSettingsValues>,
-    store: Store,
+    provider_changes: Mutex<()>,
     scheduler: tokio::sync::Mutex<()>,
+    daemon: std::sync::atomic::AtomicBool,
     cluster: Arc<crate::cluster::WorkerCluster>,
     fingerprint_index: Arc<qsuite_mining::FingerprintIndex>,
     engine: Arc<qsuite_data_engine::SharedDataEngine>,
-    pool: std::sync::OnceLock<qsuite_eval::ComputePool>,
     wake: Arc<Notify>,
-    bg_runner_lock: Arc<tokio::sync::Mutex<()>>,
-    bg_shutdown: Mutex<Option<watch::Receiver<bool>>>,
-    active_bg_task: Mutex<Option<ActiveBgHandle>>,
-    bt_runner_lock: tokio::sync::Mutex<()>,
+    active: Mutex<HashMap<i64, watch::Sender<ControlSignal>>>,
+    recovered: std::sync::atomic::AtomicUsize,
     bt_changes: watch::Sender<()>,
-    active_bt_task: Mutex<Option<backtests::ActiveBtHandle>>,
     compile_lock: tokio::sync::Mutex<()>,
-    active_seed_tasks: Mutex<HashMap<i64, ActiveSeedHandle>>,
-    combine_runner: tokio::sync::Mutex<()>,
-    active_combine_task: Mutex<Option<(i64, combine_runs::ActiveCombineHandle)>>,
     pending_segment_evals: Mutex<std::collections::VecDeque<combine_runs::SegmentEval>>,
-    combine_wake: Notify,
     combine_changed: Notify,
-    seed_runner: tokio::sync::Mutex<()>,
-    seed_wake: Arc<Notify>,
-    seed_retry_wakeup: Arc<Notify>,
     seed_shutdown: watch::Sender<bool>,
     direct_runner: Arc<tokio::sync::Mutex<()>>,
     direct_drain: Arc<std::sync::atomic::AtomicBool>,
@@ -94,6 +90,14 @@ struct Inner {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SiteSettingsValues {
+    pub state_version: i64,
+    pub compute_threads: Option<usize>,
+    pub memory_limit_mb: Option<u64>,
+    pub field_cache_mb: Option<u64>,
+    pub dedup_panel_cache_mb: Option<u64>,
+    pub idle_timeout_secs: u64,
+    pub max_active_tasks: u32,
+    pub local_enabled: bool,
     pub max_concurrent_jobs: usize,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
@@ -101,17 +105,118 @@ pub struct SiteSettingsValues {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SiteSettings {
+    pub state_version: i64,
+    pub compute_threads: Option<usize>,
+    pub memory_limit_mb: Option<u64>,
+    pub field_cache_mb: Option<u64>,
+    pub dedup_panel_cache_mb: Option<u64>,
+    pub idle_timeout_secs: u64,
+    pub max_active_tasks: u32,
+    pub local_enabled: bool,
     pub max_concurrent_jobs: usize,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
     pub defaults: SiteSettingsValues,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateSiteSettingsInput {
+    #[serde(alias = "expected_state_version")]
+    pub state_version: Option<i64>,
+    pub compute_threads: Option<usize>,
+    pub memory_limit_mb: Option<u64>,
+    pub field_cache_mb: Option<u64>,
+    pub dedup_panel_cache_mb: Option<u64>,
+    pub idle_timeout_secs: Option<u64>,
+    pub max_active_tasks: Option<u32>,
+    pub local_enabled: Option<bool>,
     pub max_concurrent_jobs: Option<usize>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub usd_to_cny: Option<Decimal>,
+}
+
+impl SiteSettingsValues {
+    fn resolve(cfg: &JobsConfig, saved: &crate::store::SiteSettingsOverride) -> Self {
+        let limit = saved.max_concurrent_jobs.unwrap_or(cfg.max_concurrent_jobs);
+        let enabled = saved
+            .local_enabled
+            .unwrap_or(cfg.worker.local_enabled && limit > 0);
+        Self {
+            state_version: saved.state_version.max(1),
+            max_active_tasks: saved.max_active_tasks.unwrap_or(32),
+            local_enabled: enabled,
+            max_concurrent_jobs: if enabled { limit.max(1) } else { 0 },
+            compute_threads: saved.compute_threads.or(cfg.worker.compute_threads),
+            memory_limit_mb: saved.memory_limit_mb.or(cfg.worker.memory_limit_mb),
+            field_cache_mb: saved.field_cache_mb.or(cfg.worker.field_cache_mb),
+            dedup_panel_cache_mb: saved
+                .dedup_panel_cache_mb
+                .or(cfg.worker.dedup_panel_cache_mb),
+            idle_timeout_secs: saved
+                .idle_timeout_secs
+                .unwrap_or(cfg.worker.idle_timeout_secs),
+            usd_to_cny: saved.usd_to_cny.unwrap_or(cfg.usd_to_cny),
+        }
+    }
+
+    fn worker(&self) -> qsuite_storage::config::WorkerConfig {
+        qsuite_storage::config::WorkerConfig {
+            local_enabled: self.local_enabled,
+            compute_threads: self.compute_threads,
+            memory_limit_mb: self.memory_limit_mb,
+            field_cache_mb: self.field_cache_mb,
+            dedup_panel_cache_mb: self.dedup_panel_cache_mb,
+            idle_timeout_secs: self.idle_timeout_secs,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let invalid = |field: &str| JobsError::Invalid(format!("{field} out of range"));
+        if self.max_active_tasks == 0 {
+            return Err(invalid("max_active_tasks"));
+        }
+        if self
+            .compute_threads
+            .is_some_and(|n| n == 0 || n > i64::MAX as usize)
+        {
+            return Err(invalid("compute_threads"));
+        }
+        if self
+            .memory_limit_mb
+            .is_some_and(|n| !(512..=i64::MAX as u64).contains(&n))
+        {
+            return Err(invalid("memory_limit_mb"));
+        }
+        let cap = self.memory_limit_mb.unwrap_or(i64::MAX as u64);
+        let field = self.field_cache_mb.unwrap_or(0);
+        if field > cap {
+            return Err(invalid("field_cache_mb"));
+        }
+        if self.dedup_panel_cache_mb.unwrap_or(0) > cap - field {
+            return Err(invalid("dedup_panel_cache_mb + field_cache_mb"));
+        }
+        if self.idle_timeout_secs > i64::MAX as u64 {
+            return Err(invalid("idle_timeout_secs"));
+        }
+        Ok(())
+    }
+
+    fn view(&self, cfg: &JobsConfig) -> SiteSettings {
+        SiteSettings {
+            state_version: self.state_version,
+            max_active_tasks: self.max_active_tasks,
+            local_enabled: self.local_enabled,
+            compute_threads: self.compute_threads,
+            memory_limit_mb: self.memory_limit_mb,
+            field_cache_mb: self.field_cache_mb,
+            dedup_panel_cache_mb: self.dedup_panel_cache_mb,
+            idle_timeout_secs: self.idle_timeout_secs,
+            max_concurrent_jobs: self.max_concurrent_jobs,
+            usd_to_cny: self.usd_to_cny,
+            defaults: Self::resolve(cfg, &Default::default()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -218,6 +323,7 @@ fn validate_effort(llm: &toml::Table, model: &crate::LlmModelRecord) -> Result<(
 
 #[derive(Clone)]
 struct WaveCommand {
+    provider_id: String,
     api_model: String,
     protocol: String,
     endpoint: String,
@@ -278,10 +384,7 @@ impl JobManager {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
-        qsuite_backtest_store::BacktestStore::from_pool(store.pool().clone())
-            .recover_interrupted_backtest_tasks("服务重启，在途回测任务已中断")?;
         let factors = FactorStore::from_pool(store.pool().clone());
-        let _ = factors.recover_stale_curation_runs();
         factors
             .list_study_templates()
             .map_err(|error| JobsError::Invalid(error.to_string()))?;
@@ -296,55 +399,51 @@ impl JobManager {
             .collect();
         store.backfill_efforts(efforts)?;
         let saved = store.get_site_settings()?;
-        let runtime = SiteSettingsValues {
-            max_concurrent_jobs: saved
-                .max_concurrent_jobs
-                .filter(|&n| n <= 64)
-                .unwrap_or(cfg.max_concurrent_jobs),
-            usd_to_cny: saved
-                .usd_to_cny
-                .filter(|rate| *rate > Decimal::ZERO)
-                .unwrap_or(cfg.usd_to_cny),
-        };
+        let runtime = SiteSettingsValues::resolve(&cfg, &saved);
+        runtime.validate()?;
         let market_data = DataStore::new(cfg.layout.market_dir());
         let wake = Arc::new(Notify::new());
-        let cluster =
-            crate::cluster::WorkerCluster::new(&cfg, runtime.max_concurrent_jobs, wake.clone())?;
+        let mut effective = cfg.clone();
+        effective.worker = runtime.worker();
+        let cluster = crate::cluster::WorkerCluster::new(
+            &effective,
+            store.pool().clone(),
+            runtime.max_concurrent_jobs,
+            wake.clone(),
+        )?;
         let engine = Arc::new(
             qsuite_data_engine::SharedDataEngine::with_field_cache_bytes(
                 market_data.clone(),
-                cfg.worker.field_cache_mb.saturating_mul(1048576),
+                cfg.worker
+                    .field_cache_mb
+                    .map_or(qsuite_storage::config::DEFAULT_FIELD_CACHE_MB, |mb| {
+                        usize::try_from(mb).unwrap_or(usize::MAX)
+                    })
+                    .saturating_mul(1048576),
             ),
         );
-        Ok(Self {
+        let manager = Self {
+            store: store.clone(),
+            control: None,
             inner: Arc::new(Inner {
+                base_pool: store.pool().clone(),
                 autoscaler: crate::autoscaler::CloudAutoscaler::new(&cfg, &store)?,
                 cfg,
                 runtime: std::sync::RwLock::new(runtime),
+                provider_changes: Mutex::new(()),
                 codex_probe_cache: Mutex::default(),
-                store,
                 scheduler: tokio::sync::Mutex::new(()),
+                daemon: Default::default(),
                 cluster,
                 engine,
-                pool: Default::default(),
                 fingerprint_index: Default::default(),
                 wake,
-                bg_runner_lock: Arc::default(),
-                bg_shutdown: Mutex::default(),
-                active_bg_task: Mutex::default(),
-                bt_runner_lock: Default::default(),
-                active_bt_task: Mutex::default(),
+                active: Default::default(),
+                recovered: Default::default(),
                 bt_changes: watch::channel(()).0,
                 compile_lock: Default::default(),
-                active_seed_tasks: Mutex::default(),
-                combine_runner: Default::default(),
-                active_combine_task: Default::default(),
                 pending_segment_evals: Default::default(),
-                combine_wake: Notify::new(),
                 combine_changed: Notify::new(),
-                seed_runner: Default::default(),
-                seed_wake: Default::default(),
-                seed_retry_wakeup: Default::default(),
                 seed_shutdown: watch::channel(false).0,
                 direct_runner: Default::default(),
                 direct_drain: Default::default(),
@@ -356,11 +455,17 @@ impl JobManager {
                 calendar: Mutex::new(CalendarCache::default()),
                 started: Instant::now(),
             }),
-        })
+        };
+        let count = manager.recover_running_jobs()?;
+        manager
+            .inner
+            .recovered
+            .store(count, std::sync::atomic::Ordering::Release);
+        Ok(manager)
     }
 
     pub fn store(&self) -> &Store {
-        &self.inner.store
+        &self.store
     }
 
     pub fn db_pool(&self) -> &SqlitePool {
@@ -454,6 +559,18 @@ impl JobManager {
     pub fn cluster_max_concurrent_jobs(&self) -> usize {
         self.inner.cluster.capacity()
     }
+    pub fn scheduler_demand(&self) -> crate::SchedulerDemandSnapshot {
+        self.inner.cluster.demand_snapshot()
+    }
+    pub fn report_compute_supply(&self, forecast: crate::SupplyForecast) {
+        self.inner.cluster.forecast(forecast)
+    }
+    pub fn drain_worker(&self, id: u64) -> bool {
+        self.inner.cluster.manual_drain(id, true)
+    }
+    pub fn resume_worker(&self, id: u64) -> bool {
+        self.inner.cluster.manual_drain(id, false)
+    }
     pub fn cluster_status(&self) -> crate::ClusterStatusSnapshot {
         self.inner.cluster.snapshot()
     }
@@ -506,17 +623,68 @@ impl JobManager {
         &self,
         input: crate::UpdateAutoscalerSettingsInput,
     ) -> Result<crate::AutoscalerSnapshot> {
-        self.change_autoscaler(input, false).await
+        self.change_autoscaler(input, None).await
     }
 
     pub async fn release_all_autoscaler_instances(&self) -> Result<crate::AutoscalerSnapshot> {
-        self.change_autoscaler(Default::default(), true).await
+        self.release_all(crate::ReleaseAllInput {
+            op_id: Some(format!(
+                "release-{}",
+                Utc::now().timestamp_nanos_opt().unwrap()
+            )),
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn release_all(
+        &self,
+        input: crate::ReleaseAllInput,
+    ) -> Result<crate::AutoscalerSnapshot> {
+        let mut input = input;
+        if !input.preview && input.op_id.is_none() && self.inner.cfg.autoscaler.aliyun.is_none() {
+            input.op_id = Some(format!("disabled-{}", Utc::now().timestamp_micros()));
+        }
+        self.change_autoscaler(Default::default(), Some(input))
+            .await
+    }
+
+    pub async fn worker_action(
+        &self,
+        id: u64,
+        action: &str,
+        input: crate::WorkerActionInput,
+    ) -> Result<crate::WorkerActionResult> {
+        if input.session_id.trim().is_empty() {
+            return Err(JobsError::Invalid("session_id is required".into()));
+        }
+        match action {
+            "drain" | "resume" => {
+                let worker = self.inner.cluster.control_worker(
+                    id,
+                    Some(&input.session_id),
+                    input.state_version,
+                    action == "drain",
+                )?;
+                Ok(crate::WorkerActionResult::Worker(Box::new(worker)))
+            }
+            "release" => {
+                self.blocking(move |m| {
+                    m.inner
+                        .autoscaler
+                        .release_worker(m.store(), &m.inner.cluster, id, input)
+                        .map(crate::WorkerActionResult::Release)
+                })
+                .await
+            }
+            _ => Err(JobsError::Invalid("unknown worker action".into())),
+        }
     }
 
     async fn change_autoscaler(
         &self,
         input: crate::UpdateAutoscalerSettingsInput,
-        release: bool,
+        release: Option<crate::ReleaseAllInput>,
     ) -> Result<crate::AutoscalerSnapshot> {
         self.blocking(move |m| {
             m.inner.autoscaler.update(
@@ -530,101 +698,18 @@ impl JobManager {
         .await
     }
 
-    pub fn demand_cores(&self) -> Result<usize> {
-        use crate::{BackgroundTaskKind, CurationParams};
-        use qsuite_factor_store::StudySeedRunPhase as Phase;
-
-        const MINING_JOB_CORES: usize = 4;
-        let unit_cores = crate::autoscaler::candidate_cores(&self.inner.cfg.autoscaler).max(16);
-        let batch_limit = unit_cores.max(128);
-        let counts = self.store().job_counts()?;
-        let mining_cores =
-            (counts[&JobStatus::Queued] + counts[&JobStatus::Running]) as usize * MINING_JOB_CORES;
-
-        let mut curation_cores = 0usize;
-        for task in self.store().list_active_background_tasks()? {
-            match task.kind {
-                BackgroundTaskKind::FactorCuration => {
-                    let remaining = task.progress_total.saturating_sub(task.progress_done);
-                    let batch_cap = CurationParams::parse(task.params)
-                        .ok()
-                        .and_then(|p| p.batch_size)
-                        .unwrap_or(128)
-                        .clamp(1, 128);
-                    let task_cores = remaining
-                        .div_ceil(8)
-                        .clamp(unit_cores, batch_cap.max(unit_cores));
-                    curation_cores = curation_cores.saturating_add(task_cores);
-                }
-            }
-        }
-        let factors = self.factor_store();
-        let runs = factors.list_active_study_seed_runs()?;
-        if curation_cores == 0 && runs.is_empty() && self.store().has_running_curation()? {
-            let stats = factors.curation_stats()?;
-            if stats.active_run.is_some() {
-                curation_cores = stats
-                    .pending_factors
-                    .div_ceil(8)
-                    .clamp(unit_cores, batch_limit);
-            }
-        }
-
-        let mut pending = None;
-        let mut seed_cores = 0usize;
-        for run in runs {
-            let remaining = match run.phase {
-                Phase::Deduping => run.quality_passed_count.saturating_sub(run.deduped_count),
-                Phase::Admitting | Phase::Completed | Phase::Cancelled | Phase::Failed => 0,
-                _ if run.candidates_total > 0 => {
-                    run.candidates_total.saturating_sub(run.evaluated_count)
-                }
-                _ => {
-                    let est = factors.estimate_study_seed_candidates(run.study_id)?;
-                    if run.options.auto_curate {
-                        let count = match pending {
-                            Some(count) => count,
-                            None => *pending.insert(factors.curation_stats()?.pending_factors),
-                        };
-                        est.max(count / 2)
-                    } else {
-                        est
-                    }
-                }
-            };
-            seed_cores =
-                seed_cores.saturating_add(remaining.div_ceil(4).clamp(unit_cores, batch_limit));
-        }
-        let combine_active = !factors.list_active_study_combine_runs()?.is_empty()
-            || !self.inner.pending_segment_evals.lock().unwrap().is_empty();
-        let combine_cores = if combine_active { unit_cores } else { 0 };
-        Ok(mining_cores
-            .saturating_add(
-                self.backtest_store()
-                    .count_active_backtest_tasks()?
-                    .saturating_mul(4),
-            )
-            .saturating_add(curation_cores)
-            .saturating_add(seed_cores)
-            .saturating_add(combine_cores))
-    }
-
     async fn autoscaler_loop(&self, mut shutdown: watch::Receiver<bool>) {
         let scaler = &self.inner.autoscaler;
         scaler.begin();
-        let mut updates = self.inner.cluster.updates();
-        let interval =
-            Duration::from_secs(self.inner.cfg.autoscaler.reconcile_interval_secs.max(1));
+        let cluster = &self.inner.cluster;
         while !shutting_down(&shutdown) {
+            cluster.start_forecast_local();
             let stop = shutdown.clone();
             if let Err(e) = self
                 .blocking(move |m| {
-                    m.inner.autoscaler.reconcile(
-                        &m.inner.cfg,
-                        &m.inner.cluster,
-                        || m.demand_cores(),
-                        &stop,
-                    )
+                    m.inner
+                        .autoscaler
+                        .reconcile(&m.inner.cfg, &m.inner.cluster, &stop)
                 })
                 .await
             {
@@ -632,28 +717,36 @@ impl JobManager {
             }
             tokio::select! {
                 _ = shutdown_requested(&mut shutdown) => break,
-                _ = tokio::time::sleep(scaler.next_delay(interval)) => {},
+                _ = tokio::time::sleep(scaler.next_delay()) => {},
                 _ = scaler.wake.notified() => {},
-                _ = updates.changed() => {},
+                _ = cluster.scale_wake.notified() => {},
             }
         }
     }
 
     pub fn site_settings(&self) -> SiteSettings {
-        let current = self
-            .inner
-            .runtime
-            .read()
-            .expect("site settings lock")
-            .clone();
-        SiteSettings {
-            max_concurrent_jobs: current.max_concurrent_jobs,
-            usd_to_cny: current.usd_to_cny,
-            defaults: SiteSettingsValues {
-                max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
-                usd_to_cny: self.inner.cfg.usd_to_cny,
-            },
-        }
+        self.inner.runtime.read().unwrap().view(&self.inner.cfg)
+    }
+
+    pub fn create_provider(
+        &self,
+        input: &crate::LlmProviderInput,
+    ) -> Result<crate::LlmProviderRecord> {
+        let _guard = self.inner.provider_changes.lock().unwrap();
+        let provider = self.store().create_provider(input)?;
+        self.inner.wake.notify_one();
+        Ok(provider)
+    }
+
+    pub fn update_provider(
+        &self,
+        id: &str,
+        input: &crate::LlmProviderInput,
+    ) -> Result<crate::LlmProviderRecord> {
+        let _guard = self.inner.provider_changes.lock().unwrap();
+        let provider = self.store().update_provider(id, input)?;
+        self.inner.wake.notify_one();
+        Ok(provider)
     }
 
     pub fn update_site_settings(&self, input: UpdateSiteSettingsInput) -> Result<SiteSettings> {
@@ -670,28 +763,34 @@ impl JobManager {
             return Err(JobsError::Invalid("usd_to_cny must be positive".into()));
         }
         let mut runtime = self.inner.runtime.write().expect("site settings lock");
-        let next = SiteSettingsValues {
-            max_concurrent_jobs: input
-                .max_concurrent_jobs
-                .unwrap_or(runtime.max_concurrent_jobs),
-            usd_to_cny: input.usd_to_cny.unwrap_or(runtime.usd_to_cny),
-        };
-        let saved = crate::store::SiteSettingsOverride {
-            max_concurrent_jobs: Some(next.max_concurrent_jobs),
-            usd_to_cny: Some(next.usd_to_cny),
-        };
+        if input
+            .state_version
+            .is_some_and(|v| v != runtime.state_version)
+        {
+            return Err(JobsError::Conflict("site settings changed".into()));
+        }
+        let mut saved = self.store().get_site_settings()?;
+        saved.state_version = runtime.state_version + 1;
+        saved.max_active_tasks = input.max_active_tasks.or(saved.max_active_tasks);
+        saved.max_concurrent_jobs = input.max_concurrent_jobs.or(saved.max_concurrent_jobs);
+        saved.local_enabled = input
+            .local_enabled
+            .or_else(|| input.max_concurrent_jobs.map(|n| n > 0))
+            .or(saved.local_enabled);
+        saved.compute_threads = input.compute_threads.or(saved.compute_threads);
+        saved.memory_limit_mb = input.memory_limit_mb.or(saved.memory_limit_mb);
+        saved.field_cache_mb = input.field_cache_mb.or(saved.field_cache_mb);
+        saved.dedup_panel_cache_mb = input.dedup_panel_cache_mb.or(saved.dedup_panel_cache_mb);
+        saved.idle_timeout_secs = input.idle_timeout_secs.or(saved.idle_timeout_secs);
+        saved.usd_to_cny = input.usd_to_cny.or(saved.usd_to_cny);
+        let next = SiteSettingsValues::resolve(&self.inner.cfg, &saved);
+        next.validate()?;
         self.store().set_site_settings(&saved)?;
-        *runtime = next.clone();
-        self.inner.cluster.set_limit(next.max_concurrent_jobs);
-        drop(runtime);
-        Ok(SiteSettings {
-            max_concurrent_jobs: next.max_concurrent_jobs,
-            usd_to_cny: next.usd_to_cny,
-            defaults: SiteSettingsValues {
-                max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
-                usd_to_cny: self.inner.cfg.usd_to_cny,
-            },
-        })
+        self.inner
+            .cluster
+            .configure_local(next.worker(), next.max_concurrent_jobs);
+        *runtime = next;
+        Ok(runtime.view(&self.inner.cfg))
     }
 
     pub fn status(&self) -> Result<ServiceStatus> {
@@ -978,17 +1077,44 @@ impl JobManager {
 
     pub fn cancel_study_jobs(&self, study_id: i64) -> Result<Vec<Job>> {
         let jobs = self.store().cancel_study_jobs(study_id)?;
-        self.inner.cancellation.send_replace(());
+        self.signal_cancelled(study_id)?;
         Ok(jobs)
     }
 
     pub fn cancel_job(&self, id: i64) -> Result<Job> {
-        let job = self.store().request_cancel(id)?;
-        self.inner.cancellation.send_replace(());
-        Ok(job)
+        let task = self.task(id)?;
+        if task.kind != qsuite_storage::tasks::TaskKind::Mining {
+            return Err(JobsError::NotFound("job"));
+        }
+        if matches!(
+            task.status,
+            qsuite_storage::tasks::TaskStatus::Completed
+                | qsuite_storage::tasks::TaskStatus::Failed
+                | qsuite_storage::tasks::TaskStatus::Cancelled
+        ) {
+            return Err(JobsError::Conflict("job is already stopped".into()));
+        }
+        self.cancel_current(id)?;
+        self.store().get_job(id)
     }
 
     pub fn retry_job(&self, id: i64) -> Result<Job> {
+        let task = self.task(id)?;
+        if task.kind != qsuite_storage::tasks::TaskKind::Mining {
+            return Err(JobsError::NotFound("job"));
+        }
+        if matches!(
+            task.status,
+            qsuite_storage::tasks::TaskStatus::Failed
+                | qsuite_storage::tasks::TaskStatus::Completed
+                | qsuite_storage::tasks::TaskStatus::Cancelled
+        ) {
+            let new = self.retry(
+                id,
+                &format!("job-{}", Utc::now().timestamp_nanos_opt().unwrap()),
+            )?;
+            return self.store().get_job(new.task_id);
+        }
         let job = self.store().request_retry(id)?;
         let seq = self
             .inner
@@ -1031,11 +1157,7 @@ impl JobManager {
     }
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
-        self.backtest_store()
-            .recover_interrupted_backtest_tasks("服务重启，在途回测任务已中断")?;
-
-        self.recover_background_tasks()?;
-        let paths = self.store().recover_running_jobs()?;
+        let paths = self.recover_tasks()?;
         for (id, path) in &paths {
             let log = RollingLog::new(path.clone(), self.inner.cfg.storage.job_log_max_bytes);
             if let Err(error) = log.write_if(
@@ -1054,7 +1176,11 @@ impl JobManager {
             self.inner.wake.notify_one();
             self.inner.autoscaler.wake.notify_one();
         }
-        Ok(paths.len())
+        Ok(paths.len()
+            + self
+                .inner
+                .recovered
+                .swap(0, std::sync::atomic::Ordering::AcqRel))
     }
 
     pub async fn read_logs(&self, job_id: i64, offset: u64, limit: u64) -> Result<LogChunk> {
@@ -1070,104 +1196,54 @@ impl JobManager {
             .await
     }
 
-    pub async fn run_scheduler(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    pub async fn run_scheduler(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
         let _guard = self
             .inner
             .scheduler
             .try_lock()
             .map_err(|_| JobsError::Conflict("scheduler already running".into()))?;
-        let mut listeners = self.inner.cluster.serve().await?;
-
-        let runner = self.inner.bg_runner_lock.lock().await;
+        self.inner
+            .daemon
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.inner.seed_shutdown.send_replace(false);
         self.inner
             .direct_drain
             .store(false, std::sync::atomic::Ordering::Release);
-        self.inner.seed_shutdown.send_replace(false);
-        let seed_shutdown = self.inner.seed_shutdown.subscribe();
-        *self.inner.bg_shutdown.lock().unwrap() = Some(seed_shutdown.clone());
-        if let Err(error) = self.recover_background_tasks() {
-            self.inner.cluster.shutdown().await;
-            listeners.shutdown().await;
-            *self.inner.bg_shutdown.lock().unwrap() = None;
-            return Err(error);
-        }
-        drop(runner);
-        self.ensure_bg_runner();
-        self.ensure_bt_runner();
-        self.inner.seed_wake.notify_one();
+        self.blocking(|m| m.recover_running_jobs()).await?;
+        let mut listeners = self.inner.cluster.serve().await?;
         let mut services = JoinSet::new();
-        let manager = self.clone();
+        let observer = self.clone();
+        let stop = self.inner.seed_shutdown.subscribe();
+        services.spawn(async move { observer.monitor(stop).await });
         if self.inner.cfg.autoscaler.aliyun.is_some() {
-            let autoscaler = self.clone();
-            let stop = seed_shutdown.clone();
-            services.spawn(async move { autoscaler.autoscaler_loop(stop).await });
+            let manager = self.clone();
+            let stop = self.inner.seed_shutdown.subscribe();
+            services.spawn(async move { manager.autoscaler_loop(stop).await });
         }
-        let combine_manager = self.clone();
-        let combine_shutdown = seed_shutdown.clone();
-        self.inner.combine_wake.notify_one();
-        services.spawn(async move { combine_manager.combine_loop(Some(combine_shutdown)).await });
-        services.spawn(async move { manager.seed_loop(Some(seed_shutdown)).await });
-        let mut tasks = JoinSet::new();
-        let result = 'scheduler: loop {
-            if shutting_down(&shutdown) {
-                break Ok(());
-            }
-            while tasks.len() < self.cluster_max_concurrent_jobs() && !shutting_down(&shutdown) {
-                match self.blocking(|manager| manager.store().claim_job()).await {
-                    Ok(Some(job)) => {
-                        let manager = self.clone();
-                        let shutdown = shutdown.clone();
-
-                        tasks.spawn(async move { manager.run_job(job, shutdown).await });
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        tasks.abort_all();
-                        while tasks.join_next().await.is_some() {}
-                        break 'scheduler Err(error);
-                    }
-                }
-            }
-            tokio::select! {
-                _ = shutdown_requested(&mut shutdown) => break Ok(()),
-                _ = self.inner.wake.notified() => {}
-                Some(result) = tasks.join_next() => report_task(result),
-            }
-        };
-
+        let result = self.dispatch(shutdown, false).await;
         self.inner.seed_shutdown.send_replace(true);
         self.inner.autoscaler.interrupt();
         self.inner
             .direct_drain
             .store(true, std::sync::atomic::Ordering::Release);
-        self.drain_background();
         self.inner.cluster.changed();
-        while let Some(result) = tasks.join_next().await {
-            report_task(result);
-        }
-        let _drained = self.inner.bg_runner_lock.lock().await;
-        let _bt_drained = self.inner.bt_runner_lock.lock().await;
         while let Some(result) = services.join_next().await {
             report_task(result);
         }
         let _direct = self.inner.direct_runner.lock().await;
         self.inner.cluster.shutdown().await;
         listeners.shutdown().await;
-        *self.inner.bg_shutdown.lock().unwrap() = None;
+        self.inner
+            .daemon
+            .store(false, std::sync::atomic::Ordering::Release);
         result
     }
-
-    async fn run_job(&self, claimed: Job, shutdown: watch::Receiver<bool>) {
-        let id = claimed.id;
-        if let Err(error) = self.run_job_inner(claimed, shutdown).await {
-            eprintln!("qsuited job {id}: {error}");
-            if let Err(store_error) = self.stop_job(id, Some(error.to_string())).await {
-                eprintln!("qsuited could not update job {id}: {store_error}");
-            }
-        }
-    }
-
-    async fn run_job_inner(&self, claimed: Job, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    async fn run_job_inner(
+        &self,
+        claimed: Job,
+        mut shutdown: watch::Receiver<bool>,
+        ctx: &TaskContext,
+    ) -> Result<()> {
         let mut cancellation = self.inner.cancellation.subscribe();
         let id = claimed.id;
         let log = RollingLog::new(claimed.log_path, self.inner.cfg.storage.job_log_max_bytes);
@@ -1196,7 +1272,14 @@ impl JobManager {
             )
             .await?;
             let exit = self
-                .run_wave(&job, &wave, &log, shutdown.clone(), cancellation.clone())
+                .run_wave(
+                    &job,
+                    &wave,
+                    &log,
+                    shutdown.clone(),
+                    cancellation.clone(),
+                    ctx,
+                )
                 .await?;
             let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() {
@@ -1314,6 +1397,7 @@ impl JobManager {
         secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         secrets.dedup();
         Ok(WaveCommand {
+            provider_id: provider.id.clone(),
             api_model: model.input.api_model.clone(),
             protocol: provider.protocol.clone(),
             endpoint: provider.endpoint.clone(),
@@ -1531,6 +1615,10 @@ fn report_task(result: std::result::Result<(), tokio::task::JoinError>) {
 fn elapsed_active_ms(job: &Job, start: Instant, end: Instant) -> u64 {
     job.active_ms
         .saturating_add(u64::try_from((end - start).as_millis()).unwrap_or(u64::MAX))
+}
+
+async fn control_requested(signal: &mut watch::Receiver<ControlSignal>) {
+    let _ = signal.wait_for(|s| *s != ControlSignal::Run).await;
 }
 
 async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {

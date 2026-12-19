@@ -2959,7 +2959,7 @@ fn study_changes_and_seed_cancellation_roll_back_together() {
                 )?;
             }
             let status: String = tx.query_row(
-                "SELECT status FROM study_seed_runs WHERE id=?",
+                "SELECT status FROM study_seed_runs WHERE task_id=?",
                 [run.id],
                 |row| row.get(0),
             )?;

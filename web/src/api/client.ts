@@ -42,7 +42,7 @@ function queryString(params: Query) {
   return `?${search.toString()}`;
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const onUnauthorized = unauthorized;
   let response: Response;
   try {
@@ -70,7 +70,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return payload as T;
 }
 
-function write<T>(path: string, method: 'POST' | 'PUT' | 'DELETE', body?: object) {
+export function write<T>(path: string, method: 'POST' | 'PUT' | 'DELETE', body?: object) {
   return request<T>(path, { method, body: body && JSON.stringify(body) });
 }
 
@@ -119,7 +119,7 @@ export const api = {
   autoscaler: (signal?: AbortSignal) => request<AutoscalerSnapshot>('/autoscaler', { signal }),
   updateAutoscalerSettings: (input: UpdateAutoscalerSettingsInput) =>
     write<AutoscalerSnapshot>('/autoscaler/settings', 'PUT', input),
-  releaseAllAutoscalerInstances: () => write<AutoscalerSnapshot>('/autoscaler/release-all', 'POST'),
+  releaseAllAutoscalerInstances: (input: { preview: boolean; op_id: string; expected_state_version?: number }) => write<AutoscalerSnapshot>('/autoscaler/release-all', 'POST', input),
   workers: (signal?: AbortSignal) => request<WorkerNode[]>('/workers', { signal }),
   studyTemplates: (signal: AbortSignal) => request<StudyTemplate[]>('/study-templates', { signal }),
   studies: (params: { status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>

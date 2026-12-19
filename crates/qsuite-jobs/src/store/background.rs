@@ -10,7 +10,7 @@ use serde_json::json;
 
 fn task_row(row: &Row<'_>) -> rusqlite::Result<BackgroundTask> {
     Ok(BackgroundTask {
-        id: row.get("id")?,
+        id: row.get("task_id")?,
         kind: row
             .get::<_, String>("kind")?
             .parse()
@@ -35,9 +35,13 @@ fn task_row(row: &Row<'_>) -> rusqlite::Result<BackgroundTask> {
 }
 
 fn get(db: &Connection, id: i64) -> Result<BackgroundTask> {
-    db.query_row("SELECT * FROM background_tasks WHERE id=?", [id], task_row)
-        .optional()?
-        .ok_or(JobsError::NotFound("background task"))
+    db.query_row(
+        "SELECT * FROM background_tasks WHERE task_id=?",
+        [id],
+        task_row,
+    )
+    .optional()?
+    .ok_or(JobsError::NotFound("background task"))
 }
 
 fn require_available(tx: &Transaction<'_>, include_paused: bool) -> Result<()> {
@@ -59,23 +63,6 @@ fn require_available(tx: &Transaction<'_>, include_paused: bool) -> Result<()> {
 }
 
 impl Store {
-    pub(crate) fn has_running_curation(&self) -> Result<bool> {
-        Ok(self
-            .pool
-            .read()
-            .prepare("SELECT 1 FROM factor_curation_runs WHERE status='running'")?
-            .exists([])?)
-    }
-
-    pub(crate) fn list_active_background_tasks(&self) -> Result<Vec<BackgroundTask>> {
-        many(
-            &self.pool.read(),
-            "SELECT * FROM background_tasks WHERE status IN ('queued','running') ORDER BY id",
-            [],
-            task_row,
-        )
-    }
-
     pub(crate) fn active_background_tasks(&self) -> Result<u64> {
         Ok(self.pool.read().query_row(
             "SELECT count(*) FROM background_tasks WHERE status IN ('queued','running')",
@@ -86,7 +73,7 @@ impl Store {
 
     pub(crate) fn background_checkpoint(&self, id: i64) -> Result<Checkpoint> {
         Ok(self.pool.read().query_row(
-            "SELECT checkpoint_json FROM background_tasks WHERE id=?",
+            "SELECT checkpoint_json FROM background_tasks WHERE task_id=?",
             [id],
             |row| json_field(row, "checkpoint_json"),
         )?)
@@ -133,7 +120,7 @@ impl Store {
         let items = many(
             &tx,
             &format!(
-                "SELECT * FROM background_tasks WHERE {predicate} ORDER BY id DESC LIMIT ?3 OFFSET ?4"
+                "SELECT * FROM background_tasks WHERE {predicate} ORDER BY task_id DESC LIMIT ?3 OFFSET ?4"
             ),
             params![
                 kind,
@@ -169,53 +156,22 @@ impl Store {
                 CurationRunMode::Incremental => "因子库增量治理",
             };
             let summary = json!({"mode":options.mode,"kept_count":0,"dup_count":0,"low_quality_count":0,"detail":{}});
-            tx.execute("INSERT INTO background_tasks(kind,title,status,stage,progress_total,params_json,checkpoint_json,summary_json,created_at,updated_at)
-                VALUES ('factor_curation',?1,'queued','排队等待执行',?2,?3,?4,?5,?6,?6)",
-                params![title, total, serde_json::to_string(&options)?, serde_json::to_string(&Checkpoint::default())?, summary.to_string(), now()])?;
+            use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+            let task_id = TaskStore::create_task_in(
+                tx, TaskKind::Curation,title,None, TaskPriority::Normal, None, &now(),
+            )?;
+            tx.execute("INSERT INTO background_tasks(task_id,kind,title,status,stage,progress_total,params_json,checkpoint_json,summary_json,created_at,updated_at)
+                VALUES (?7,'factor_curation',?1,'queued','排队等待执行',?2,?3,?4,?5,?6,?6)",
+                params![title, total, serde_json::to_string(&options)?, serde_json::to_string(&Checkpoint::default())?, summary.to_string(), now(),task_id])?;
             get(tx, tx.last_insert_rowid())
         })
-    }
-
-    pub(crate) fn transition_background_task(
-        &self,
-        id: i64,
-        next: BackgroundTaskStatus,
-    ) -> Result<BackgroundTask> {
-        use BackgroundTaskStatus::*;
-        self.pool.write_tx(move |tx| {
-            let current = get(tx, id)?;
-            let stage = match (current.status, next) {
-                (Queued, Paused) => "已暂停",
-                (Queued | Paused, Cancelled) => "已取消",
-                (Paused | Failed, Queued) => {
-                    require_available(tx, false)?;
-                    "排队等待续跑"
-                }
-                _ => return Err(JobsError::Conflict(format!("cannot transition background task from {} to {next}", current.status))),
-            };
-            let time = now();
-            tx.execute("UPDATE background_tasks SET status=?,stage=?,error_message=NULL,finished_at=?,updated_at=? WHERE id=?",
-                params![next.to_string(), stage, (next == Cancelled).then_some(&time), time, id])?;
-            get(tx, id)
-        })
-    }
-
-    pub fn recover_running_background_tasks(&self) -> Result<usize> {
-        self.pool.write_tx(|tx| Ok(tx.execute("UPDATE background_tasks SET status='queued', stage='服务重启待自动续跑',updated_at=? WHERE status='running'", [now()])?))
-    }
-
-    pub(crate) fn claim_background_task(&self) -> Result<Option<(BackgroundTask, Checkpoint)>> {
-        self.pool.write_tx(|tx| Ok(tx.query_row("UPDATE background_tasks SET status='running',started_at=coalesce(started_at,?1),
-            stage='准备锚定行情面板',updated_at=?1,error_message=NULL
-            WHERE id=(SELECT id FROM background_tasks WHERE status='queued' ORDER BY id LIMIT 1) RETURNING *",
-            [now()], |r| Ok((task_row(r)?, json_field(r,"checkpoint_json")?))).optional()?))
     }
 
     pub(crate) fn reset_background_curation(&self, id: i64) -> Result<()> {
         self.pool.write_tx(move |tx| {
             FactorStore::reset_curation_in(tx)?;
             let initialized = Checkpoint { initialized:true, wave:None };
-            if tx.execute("UPDATE background_tasks SET checkpoint_json=?,updated_at=? WHERE id=? AND status='running'",
+            if tx.execute("UPDATE background_tasks SET checkpoint_json=?,updated_at=? WHERE task_id=? AND status='running'",
                 params![serde_json::to_string(&initialized)?, now(), id])? != 1 {
                 return Err(JobsError::Conflict("inactive background task".into()));
             }
@@ -264,7 +220,7 @@ fn save_task(
     );
     let updated = tx.execute("UPDATE background_tasks SET status=?, stage=?, progress_done=?, progress_total=?,
         summary_json=?, active_ms=?, error_message=?, finished_at=?, updated_at=?, checkpoint_json=coalesce(?, checkpoint_json)
-        WHERE id=? AND status='running'",
+        WHERE task_id=? AND status='running'",
         params![task.status.to_string(),task.stage,task.progress_done,task.progress_total,task.summary.to_string(),
             task.active_ms,task.error_message,terminal.then_some(&time),time,checkpoint.map(|c| serde_json::to_string(&c)).transpose()?,task.id])?;
     if updated != 1 {

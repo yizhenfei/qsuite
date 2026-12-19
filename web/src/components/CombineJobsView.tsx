@@ -103,7 +103,19 @@ export default function CombineJobsView({ study, canCombine, onMutated, onCreate
   }
   const selected = tab ?? tabs.find((key) => groups[key].some((r) => r.id === submitted?.id))
     ?? tabs.find((key) => groups[key].length) ?? 'running';
-  const drawer = query.data?.find((r) => r.id === opened);
+  const [linked, setLinked] = useState<Run>();
+  useEffect(() => {
+    const id = Number(new URLSearchParams(location.search).get('task'));
+    if (!id) return;
+    const controller = new AbortController();
+    api.studyCombineRun(study.id, id, controller.signal).then(run => {
+      if (controller.signal.aborted) return;
+      setLinked(run);
+      setOpened(id);
+    }).catch(() => { if (!controller.signal.aborted) setError('无法加载组合任务'); });
+    return () => controller.abort();
+  }, [study.id]);
+  const drawer = query.data?.find((r) => r.id === opened) ?? (linked?.id === opened ? linked : undefined);
 
   async function cancel(run: Run) {
     setBusy(true);
@@ -157,7 +169,7 @@ export default function CombineJobsView({ study, canCombine, onMutated, onCreate
           const elapsed = r.started_at ? Math.max(0, Math.floor(((r.finished_at ? Date.parse(r.finished_at) : Date.now())
             - Date.parse(r.started_at)) / 1000)) : null;
           return <tr className="clickable-row" key={r.id} onClick={() => { setError(undefined); setOpened(r.id); }}>
-            <td className="numeric mono"><div>#{r.id}</div><div className="muted nowrap">{dateLabel(r.created_at)}</div></td>
+            <td className="numeric mono"><div><a className="text-button" onClick={e => e.stopPropagation()} href={'/tasks/' + r.id}>#{r.id}</a></div><div className="muted nowrap">{dateLabel(r.created_at)}</div></td>
             <td className="factor-name">
               <div className="inline-actions">
                 <button className="text-button mono">{runName(r)}</button>

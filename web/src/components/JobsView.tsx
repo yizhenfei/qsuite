@@ -240,6 +240,15 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   const [revision, setRevision] = useState(0);
   const [columns, setColumns] = useState(savedColumns);
   const [selected, setSelected] = useState<Job>();
+  useEffect(() => {
+    const id = Number(new URLSearchParams(location.search).get('task'));
+    if (!id) return;
+    const controller = new AbortController();
+    api.job(id, controller.signal).then(job => {
+      if (!controller.signal.aborted) setSelected(job);
+    }).catch(() => { if (!controller.signal.aborted) notify('无法加载挖掘任务'); });
+    return () => controller.abort();
+  }, [study.id]);
   const [creating, setCreating] = useState(false);
   const [stopping, setStopping] = useState<ReadonlySet<number>>(new Set());
   const [retrying, setRetrying] = useState<ReadonlySet<number>>(new Set());
@@ -380,6 +389,7 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
                     <ReasoningBadge effort={job.reasoning_effort} />
                   </button>
                   <div className="mono muted">
+                    <a className="text-button" href={'/tasks/' + job.id} onClick={e => e.stopPropagation()}>任务详情</a> ·{' '}
                     {job.title.trim() !== job.pricing_model.trim() && <>{job.pricing_model} · </>}
                     <time dateTime={job.created_at} title={job.created_at}>{dateLabel(job.created_at)}</time>
                     {job.active_secs > 0 && <> · {durationLabel(job.active_secs)}</>}

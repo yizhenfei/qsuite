@@ -409,6 +409,12 @@ struct RepBucket {
 pub struct CurationRepCache(Mutex<HashMap<String, RepBucket>>);
 
 impl CurationRepCache {
+    pub(super) fn evict_idle(&self) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|_, b| b.reps.values().any(|r| Arc::strong_count(r) > 1));
+    }
     pub(super) fn usage(&self) -> (usize, usize) {
         self.0
             .lock()
@@ -503,6 +509,12 @@ impl KernelSession<'_> {
             .into_iter()
             .map(|(id, rep)| (positions.get(&id).copied().unwrap_or(usize::MAX), (id, rep)))
             .collect::<Vec<_>>();
+        let n = candidates.len() as u64;
+        let comparisons = existing
+            .iter()
+            .map(|(position, _)| (*position).min(candidates.len()) as u64)
+            .sum::<u64>()
+            + n * n.saturating_sub(1) / 2;
         let (rows, _) = self.pool.evaluate_cancellable(
             (0..candidates.len()).collect(),
             stop,
@@ -531,6 +543,7 @@ impl KernelSession<'_> {
         );
         check_stop(stop)?;
         Ok(Screened {
+            comparisons,
             matches: rows.into_iter().collect::<Result<_>>()?,
         })
     }
@@ -599,7 +612,7 @@ fn parallel_screen_preserves_bits_ties_and_cache_revisions() {
     }
     use CurateScreenOutput::*;
     assert!(matches!(run(2, 3, &[], &[], &[1]), NeedsFullSync));
-    let Screened { matches } = run(0, 4, &[9, 7, 3], &[], &[7, 2, 1]) else {
+    let Screened { matches, .. } = run(0, 4, &[9, 7, 3], &[], &[7, 2, 1]) else {
         panic!()
     };
     let mut reps =
@@ -622,12 +635,12 @@ fn parallel_screen_preserves_bits_ties_and_cache_revisions() {
     }
     assert_eq!(kernel.telemetry().dedup_cache_entries, 3);
     assert!(matches!(run(3, 5, &[], &[7], &[]), NeedsFullSync));
-    let Screened { matches } = run(4, 6, &[8], &[7, 9], &[1]) else {
+    let Screened { matches, .. } = run(4, 6, &[8], &[7, 9], &[1]) else {
         panic!()
     };
     assert_eq!(matches[0].iter().map(|m| m.id).collect::<Vec<_>>(), [3, 8]);
     assert_eq!(kernel.telemetry().dedup_cache_entries, 2);
-    let Screened { matches } = run(0, 7, &[], &[], &[1]) else {
+    let Screened { matches, .. } = run(0, 7, &[], &[], &[1]) else {
         panic!()
     };
     assert!(matches[0].is_empty());

@@ -208,6 +208,19 @@ impl DedupPanelCache {
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
     }
+    pub fn evict_idle(&self) {
+        let mut state = self.lock();
+        let idle: Vec<_> = state
+            .secondary
+            .values()
+            .chain(state.priority.values())
+            .filter(|key| state.entries[*key].panel.is_unshared())
+            .cloned()
+            .collect();
+        for key in idle {
+            state.remove(&key);
+        }
+    }
     pub fn set_resident_target(&self, bytes: usize) {
         let mut state = self.lock();
         state.target = Some(bytes.min(self.max_bytes));

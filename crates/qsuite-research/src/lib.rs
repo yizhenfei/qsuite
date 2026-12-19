@@ -491,9 +491,10 @@ impl RepLibrary {
                         base = 0;
                         continue 'retry;
                     }
-                    ComputeResponse::CurationScreened(CurateScreenOutput::Screened { matches })
-                        if matches.len() == expected =>
-                    {
+                    ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
+                        matches,
+                        ..
+                    }) if matches.len() == expected => {
                         base = new_revision;
                         if expected > 0 {
                             self.synced_revision = base;
@@ -624,16 +625,8 @@ struct Checkpoints<'a, 's, 'cb> {
     on_progress: Option<&'cb mut dyn FnMut(CurationProgress)>,
 }
 
-fn target_batch_size(opts: &CurateOptions, backend: &dyn KernelBackend) -> usize {
-    opts.batch_size.map_or_else(
-        || {
-            backend
-                .parallel_threads()
-                .saturating_mul(8)
-                .clamp(128, 1024)
-        },
-        |n| n.max(1),
-    )
+fn target_batch_size(opts: &CurateOptions) -> usize {
+    opts.batch_size.unwrap_or(256).max(1)
 }
 
 impl Checkpoints<'_, '_, '_> {
@@ -768,7 +761,7 @@ impl Checkpoints<'_, '_, '_> {
             {
                 return Err(invalid("study seed interrupted"));
             }
-            let size = target_batch_size(self.opts, backend);
+            let size = target_batch_size(self.opts);
             let records = self.evaluate_batch(backend, anchor, &mut queue, size)?;
             let stage = if etf {
                 if anchor.hash.is_none() {
@@ -1127,10 +1120,7 @@ fn evaluate_seeds(
         if execution.interrupted(db)? {
             return Ok(None);
         }
-        let target_jobs = backend
-            .parallel_threads()
-            .saturating_mul(8)
-            .clamp(128, 1024);
+        let target_jobs = 128;
         let SeedEvalChunk {
             chunk,
             jobs,
@@ -1347,7 +1337,7 @@ fn dedup_winners(
     let total = winners.len();
     let mut winners = winners.into_iter();
     let mut selected = Vec::new();
-    let mut dedup_chunk = backend.parallel_threads().saturating_mul(4).clamp(64, 512);
+    let mut dedup_chunk: usize = 128;
     let no_stop = AtomicBool::new(false);
     let stop = execution.stop.unwrap_or(&no_stop);
     while winners.len() > 0 {

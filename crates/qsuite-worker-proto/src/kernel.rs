@@ -90,6 +90,13 @@ impl Panels {
         self.entries.insert(key, (Instant::now(), panel));
     }
 }
+pub struct ChunkContext {
+    pub req_id: u64,
+    pub guard: Arc<IncrementalMemoryGuard>,
+    pub stop: Arc<AtomicBool>,
+    pub drain: Arc<AtomicBool>,
+    pub manifest: Option<String>,
+}
 pub struct ComputeKernel {
     pub lgbm_library_path: Option<PathBuf>,
     pub engine: Arc<SharedDataEngine>,
@@ -97,9 +104,44 @@ pub struct ComputeKernel {
     pub memory: MiningMemory,
     pub panel_cache: Arc<DedupPanelCache>,
     pub stash: EphemeralPanelStash,
-    pub curation: CurationRepCache,
+    pub curation: Arc<CurationRepCache>,
 }
 impl ComputeKernel {
+    pub fn memory_guard(&self, hello: &WorkerHello) -> Arc<IncrementalMemoryGuard> {
+        let fields = self.engine.clone();
+        let panels = self.panel_cache.clone();
+        let stash = self.stash.clone();
+        let reps = self.curation.clone();
+        Arc::new(IncrementalMemoryGuard::new(hello, move || {
+            fields.evict_idle_fields();
+            let mut state = stash.lock();
+            state.entries.clear();
+            state.used = 0;
+            drop(state);
+            panels.evict_idle();
+            reps.evict_idle();
+        }))
+    }
+    pub fn report(&self, guard: &IncrementalMemoryGuard) -> WorkerTelemetry {
+        let mut t = self.telemetry();
+        guard.report(&mut t);
+        t.effective_threads = if t.memory_pressure {
+            self.num_threads().div_ceil(2)
+        } else {
+            self.num_threads()
+        };
+        self.pool.set_worker_limit(t.effective_threads);
+        t.busy_threads = self.pool.busy_threads();
+        let divisor = if t.memory_pressure { 2 } else { 1 };
+        self.engine
+            .set_field_cache_target(self.engine.field_cache_max_bytes() / divisor);
+        self.panel_cache
+            .set_resident_target(self.panel_cache.max_bytes() / divisor);
+        if t.memory_pressure {
+            self.panel_cache.evict_idle();
+        }
+        t
+    }
     pub fn with_lgbm_library_path(mut self, path: Option<PathBuf>) -> Self {
         self.lgbm_library_path = path;
         self
@@ -149,7 +191,72 @@ impl ComputeKernel {
                 .refresh(&self.engine, &self.panel_cache, &self.pool);
             Some(self.memory.acquire(stop).ok_or(ProtoError::Cancelled)?)
         };
-        let mut data = self.engine.new_session().into();
+        self.run_session(request, stop, on_progress, self.engine.new_session().into())
+    }
+    pub fn execute_chunk(
+        &self,
+        request: ComputeRequest,
+        context: ChunkContext,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+        stats: &mut ChunkExecStats,
+    ) -> Result<ComputeResponse, ProtoError> {
+        let ChunkContext {
+            req_id,
+            guard,
+            stop,
+            drain,
+            manifest,
+        } = context;
+        let admission = guard.enter(req_id, stop.clone(), drain, manifest);
+        let bytes = match &request {
+            ComputeRequest::CurateScreen(r) => r.blobs.len().saturating_mul(2),
+            ComputeRequest::RunBacktest(r) => r.blobs.len(),
+            _ => 0,
+        };
+        let held = admission.reserve_private(bytes as u64);
+        stats.memory_wait_ms = admission.wait.lock().unwrap().as_millis() as u64;
+        let _private = held?;
+        let initial_wait = *admission.wait.lock().unwrap();
+        let started = Instant::now();
+        let data = self
+            .engine
+            .new_session()
+            .with_admission(admission.clone())
+            .into();
+        ComputePool::take_batch_meter();
+        let result = self.run_session(request, &stop, on_progress, data);
+        let pool = ComputePool::take_batch_meter();
+        let wait = *admission.wait.lock().unwrap();
+        let fetch = admission
+            .prepare
+            .lock()
+            .unwrap()
+            .saturating_sub(wait - initial_wait);
+        stats.data_fetch_ms += fetch.as_millis() as u64;
+        stats.memory_wait_ms = wait.as_millis() as u64;
+        stats.queue_wait_ms += pool.queue.as_millis() as u64;
+        stats.compute_core_secs = (started
+            .elapsed()
+            .saturating_sub(fetch + (wait - initial_wait) + pool.wall)
+            + pool.busy)
+            .as_secs_f64();
+        stats.is_cpu_time_exact = false;
+        if let Some(error) = admission.failure.lock().unwrap().take() {
+            return Err(error);
+        }
+        if let Ok(out) = &result {
+            stats.completed_units = out.completed_units();
+        }
+        result
+    }
+    fn run_session(
+        &self,
+        request: ComputeRequest,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+        mut data: DataEngine,
+    ) -> Result<ComputeResponse, ProtoError> {
+        let finalize = matches!(request, ComputeRequest::FinalizeRound(_));
         let mut session = KernelSession {
             lgbm_library_path: self.lgbm_library_path.as_deref(),
             data: &mut data,
@@ -795,6 +902,7 @@ impl DedupPerf {
     ) -> Result<f64, ProtoError> {
         let start = Instant::now();
         let corr = panel.correlate(id, other)?.abs_mean_rank_corr;
+        self.dedup.history_pairs += 1;
         self.corr += start.elapsed();
         Ok(corr)
     }

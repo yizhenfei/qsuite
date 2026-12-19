@@ -6,6 +6,10 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
+    #[error("task migration failed: {0}")]
+    TaskMigration(String),
+    #[error("task {0} version, epoch or state conflict")]
+    TaskConflict(i64),
     #[error("{operation} {}: {source}", path.display())]
     Io {
         operation: &'static str,

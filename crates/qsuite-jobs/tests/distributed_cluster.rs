@@ -293,7 +293,7 @@ async fn remote_fanout_cas_and_capacity() {
         (30, 25, 10)
     );
     let home = &m.layout().home_dir;
-    assert!(!home.join(".local-qworker.toml").exists());
+    assert!(home.join(".local-qworker.toml").exists());
     for name in ["a", "b"] {
         let cache = home.join(name);
         let manifest = qsuite_store::DataStore::new(&cache)
@@ -320,14 +320,47 @@ async fn remote_fanout_cas_and_capacity() {
 }
 
 #[tokio::test]
-async fn queued_control_plane_wakes_on_remote_hello() {
+async fn mining_releases_provider_before_waiting_for_compute() {
+    let server = Server::new(0).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let mut settings = m.store().get_provider("deepseek").unwrap().input;
+    settings.max_concurrent_requests = Some(1);
+    m.store().update_provider("deepseek", &settings).unwrap();
+    let first = cluster.submit();
+    let (one, _) = server.request().await;
+    let second = cluster.submit();
+    wait(|| m.store().get_job(second).unwrap().current_run_id.is_some()).await;
+    assert!(
+        timeout(Duration::from_millis(100), server.listener.accept())
+            .await
+            .is_err()
+    );
+    respond(one, &["to_raw_number(volume)"]).await;
+    let (two, _) = server.request().await;
+    assert_eq!(m.store().get_job(first).unwrap().total_rounds, 0);
+    respond(two, &["ts_ret(low, 2)"]).await;
+    assert!(
+        timeout(Duration::from_millis(150), server.listener.accept())
+            .await
+            .is_err()
+    );
+    for id in [first, second] {
+        m.cancel_job(id).unwrap();
+        assert_eq!(cluster.terminal(id).await.status, JobStatus::Cancelled);
+    }
+    cluster.finish().await;
+}
+
+#[tokio::test]
+async fn running_control_plane_wakes_on_remote_hello() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
     let id = cluster.submit();
     sleep(Duration::from_millis(100)).await;
     assert_eq!(
         cluster.manager.store().get_job(id).unwrap().status,
-        JobStatus::Queued
+        JobStatus::Running
     );
     let _a = cluster.remote("spot", 2).await;
     respond(server.request().await.0, &["to_raw_number(volume)"]).await;
@@ -339,10 +372,10 @@ async fn queued_control_plane_wakes_on_remote_hello() {
         .read()
         .query_row(
             "SELECT j.total_fitness, e.fitness FROM jobs j
-         JOIN mining_round_metrics m ON m.job_id=j.id
+         JOIN mining_round_metrics m ON m.job_id=j.task_id
          JOIN mining_attempts a ON a.run_id=m.run_id AND a.round_no=m.round_no
          JOIN factor_evals e ON e.factor_id=a.factor_id
-         WHERE j.id=?1 AND a.outcome='accepted'",
+         WHERE j.task_id=?1 AND a.outcome='accepted'",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -362,6 +395,10 @@ async fn queued_control_plane_wakes_on_remote_hello() {
 async fn mock_worker(cluster: &Cluster) -> WebSocket<TcpStream> {
     let mut spot = cluster.connect(QSUITE_BUILD_ID, "secret").await.unwrap();
     let hello = WorkerHello {
+        worker_id: "spot".into(),
+        session_id: "test-session".into(),
+        memory_limit_mb: 768,
+        capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
         name: "spot".into(),
         kind: WorkerKind::Remote,
         build_id: QSUITE_BUILD_ID.into(),
@@ -445,7 +482,7 @@ async fn interrupted_batch_waits_for_capacity_and_resumes_on_settings_change() {
         .manager
         .update_site_settings(UpdateSiteSettingsInput {
             max_concurrent_jobs: Some(1),
-            usd_to_cny: None,
+            ..Default::default()
         })
         .unwrap();
     let job = cluster.terminal(id).await;
@@ -498,6 +535,7 @@ async fn spot_disconnect_replays_eval_without_repeating_llm() {
                         .map_err(Into::into);
                     spot.send(WsMessage::Binary(
                         WorkerToMaster::Response {
+                            stats: Default::default(),
                             req_id,
                             result,
                             telemetry: kernel.telemetry(),
@@ -514,7 +552,13 @@ async fn spot_disconnect_replays_eval_without_repeating_llm() {
     })
     .await
     .unwrap();
-    assert_eq!(cluster.manager.active_workers(id), ["spot"]);
+    assert!(
+        cluster
+            .manager
+            .active_workers(id)
+            .iter()
+            .any(|name| name == "spot")
+    );
     drop(spot);
     let job = cluster.terminal(id).await;
     assert_eq!(
@@ -546,13 +590,45 @@ async fn spot_disconnect_replays_eval_without_repeating_llm() {
         .manager
         .update_site_settings(UpdateSiteSettingsInput {
             max_concurrent_jobs: Some(0),
-            usd_to_cny: None,
+            ..Default::default()
         })
         .unwrap();
     wait(|| cluster.manager.cluster_status().workers.is_empty()).await;
     assert_eq!(cluster.manager.cluster_max_concurrent_jobs(), 0);
     cluster.finish().await
 }
+#[tokio::test]
+async fn hot_update_replaces_local_session_with_new_thread_count() {
+    let server = Server::new(0).await;
+    let cluster = Cluster::start(&server, 2).await;
+    let manager = &cluster.manager;
+    manager
+        .update_site_settings(UpdateSiteSettingsInput {
+            idle_timeout_secs: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = cluster.submit();
+    respond(server.request().await.0, &["to_raw_number(volume)"]).await;
+    assert_eq!(cluster.terminal(id).await.status, JobStatus::Completed);
+    let previous = manager.cluster_status().workers[0].clone();
+    assert_eq!(previous.hello.compute_threads, 2);
+    manager
+        .update_site_settings(UpdateSiteSettingsInput {
+            compute_threads: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    wait(|| {
+        let workers = manager.cluster_status().workers;
+        workers.len() == 1
+            && workers[0].hello.session_id != previous.hello.session_id
+            && workers[0].hello.compute_threads == 1
+    })
+    .await;
+    cluster.finish().await;
+}
+
 #[tokio::test]
 async fn local_reuse_cancel_idle_and_daemon_drain() {
     let server = Server::new(0).await;
@@ -748,8 +824,24 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
             .status,
         BgStatus::Paused
     );
-    m.resume_background_task(id).await.unwrap();
+    let checkpoint = |id| {
+        m.db_pool()
+            .read()
+            .query_row(
+                "SELECT commit_seq FROM task_checkpoints WHERE task_id=?",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let before = checkpoint(id);
+    assert_eq!(
+        m.task(id).unwrap().status,
+        qsuite_storage::tasks::TaskStatus::Paused
+    );
+    assert_eq!(m.resume_background_task(id).await.unwrap().id, id);
     wait_background(&m, id, waiting).await;
+    assert!(checkpoint(id) > before);
     let (mut a, mut b) = tokio::join!(cluster.remote("bg-a", 2), cluster.remote("bg-b", 2));
     wait_background(&m, id, |t| {
         t.progress_done > 0 && t.stage == "评估股票域因子"
@@ -896,7 +988,7 @@ fn seed_kernel(server: &Server) -> ComputeKernel {
 }
 
 #[tokio::test]
-async fn seed_batches_follow_changing_thread_capacity() {
+async fn seed_batches_are_independent_of_thread_capacity() {
     struct ResizingBackend {
         kernel: ComputeKernel,
         sizes: Vec<usize>,
@@ -942,7 +1034,7 @@ async fn seed_batches_follow_changing_thread_capacity() {
     store
         .execute_study_seed_run_with_backend(run.id, &mut backend, None)
         .unwrap();
-    assert_eq!(backend.sizes, [128, 192, 5]);
+    assert_eq!(backend.sizes, [128, 128, 69]);
 }
 
 #[tokio::test]
@@ -1153,7 +1245,7 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
         .await
         .unwrap();
     wait(|| waiting(first.id)).await;
-    assert!(m.demand_cores().unwrap() > 0);
+    wait(|| m.scheduler_demand().scalable_core_secs() > 0.).await;
     assert_eq!(
         m.cancel_study_combine_run(study.name.clone(), first.id)
             .await
@@ -1161,7 +1253,7 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
             .status,
         StudyCombineRunStatus::Cancelled
     );
-    assert_eq!(m.demand_cores().unwrap(), 0);
+    wait(|| m.scheduler_demand().scalable_core_secs() <= 0.).await;
     let run = m
         .start_study_combine(study.name.clone(), input, false)
         .await
@@ -1267,10 +1359,11 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     worker.kill().await.unwrap();
     wait(|| m.cluster_status().workers.is_empty()).await;
     assert_eq!(m.advance_study(&study.name).unwrap().current_segment_seq, 2);
-    assert!(m.demand_cores().unwrap() > 0);
+    wait(|| m.scheduler_demand().scalable_core_secs() > 0.).await;
     assert_eq!(factor().segment_evals.len(), 1);
     let _eval = cluster.remote("holdout", 2).await;
-    wait(|| factor().segment_evals.len() == 2 && m.demand_cores().unwrap() == 0).await;
+    wait(|| factor().segment_evals.len() == 2 && m.scheduler_demand().scalable_core_secs() <= 0.)
+        .await;
     check_cache(m, ["training", "holdout"]);
     cluster.finish().await;
 }

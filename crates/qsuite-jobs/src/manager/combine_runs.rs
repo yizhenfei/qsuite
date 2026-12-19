@@ -20,17 +20,6 @@ pub enum CombineRunListFilter {
     Ended,
 }
 
-pub(super) struct ActiveCombineHandle {
-    stop: Arc<AtomicBool>,
-    cancel: watch::Sender<bool>,
-}
-impl ActiveCombineHandle {
-    fn cancel(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.cancel.send_replace(true);
-    }
-}
-
 pub(super) struct SegmentEval {
     study_id: i64,
     segment_seq: i32,
@@ -50,16 +39,10 @@ fn retry_delay(error: &FactorStoreError, failures: usize) -> Option<Duration> {
 }
 
 impl JobManager {
-    fn wake_combine_runner(&self) {
-        self.inner.combine_wake.notify_one();
-        self.inner.autoscaler.wake.notify_one();
-        if !self.inner.cluster.is_serving() && !*self.inner.seed_shutdown.borrow() {
-            let manager = self.clone();
-            tokio::spawn(async move { manager.combine_loop(None).await });
-        }
-    }
-
     pub fn enqueue_post_advance_lgbm_eval(&self, study_id: i64, segment_seq: i32) -> Result<()> {
+        if !self.db_pool().read().prepare("SELECT 1 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id WHERE sf.study_id=? AND sf.status='accepted' AND f.kind='lgbm'")?.exists([study_id])?{
+            return Ok(())
+        }
         let after_run = self.factor_store().latest_study_combine_run_id()?;
         self.inner
             .pending_segment_evals
@@ -72,7 +55,7 @@ impl JobManager {
                 ready_at: Instant::now(),
                 failures: 0,
             });
-        self.wake_combine_runner();
+        self.wake_tasks();
         Ok(())
     }
 
@@ -87,7 +70,7 @@ impl JobManager {
                 let run = m
                     .factor_store()
                     .create_study_combine_run(Some(&target), &input)?;
-                m.wake_combine_runner();
+                m.wake_tasks();
                 Ok(run)
             })
             .await?;
@@ -162,49 +145,24 @@ impl JobManager {
         run_id: i64,
     ) -> Result<StudyCombineRunRecord> {
         self.blocking(move |m| {
-            let run = m
-                .factor_store()
-                .cancel_study_combine_run(Some(&target), run_id)?;
-            if run.status == Status::Cancelled {
-                m.stop_combine_task(run_id);
+            let store = m.factor_store();
+            let run = store.get_study_combine_run(run_id)?.run;
+            if run.study_id != store.resolve_study(Some(&target))?.id {
+                return Err(JobsError::NotFound("study combine run"));
             }
-            Ok(run)
+            m.cancel_current(run_id)?;
+            Ok(())
         })
-        .await
-    }
-
-    fn stop_combine_task(&self, run_id: i64) {
-        if let Some((id, handle)) = self.inner.active_combine_task.lock().unwrap().as_ref()
-            && *id == run_id
-        {
-            handle.cancel();
-        }
-        self.inner.combine_changed.notify_waiters();
-        self.inner.combine_wake.notify_one();
-        self.inner.autoscaler.wake.notify_one();
+        .await?;
+        self.wait_control(run_id).await?;
+        Ok(self.factor_store().get_study_combine_run(run_id)?.run)
     }
 
     pub fn stop_cancelled_combine_tasks(&self, study_id: i64) -> Result<()> {
-        let local = self
-            .inner
-            .active_combine_task
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(id, _)| *id);
-        if let Some(id) = local {
-            let run = self.factor_store().get_study_combine_run(id)?.run;
-            if run.study_id == study_id && run.status == Status::Cancelled {
-                self.stop_combine_task(id);
-            }
-        }
-        self.inner.combine_changed.notify_waiters();
-        self.inner.combine_wake.notify_one();
-        self.inner.autoscaler.wake.notify_one();
-        Ok(())
+        self.signal_cancelled(study_id)
     }
 
-    fn ready_segment(
+    pub(super) fn ready_segment(
         &self,
         now: Instant,
         next_run: Option<i64>,
@@ -216,73 +174,11 @@ impl JobManager {
         (ready, queue.iter().map(|seg| seg.ready_at).min())
     }
 
-    pub(super) async fn combine_loop(&self, scheduler: Option<watch::Receiver<bool>>) {
-        let fallback = scheduler.is_none();
-        let mut shutdown = scheduler.unwrap_or_else(|| self.inner.seed_shutdown.subscribe());
-        let _runner = self.inner.combine_runner.lock().await;
-        let mut retries = HashMap::<i64, Instant>::new();
-        while !shutting_down(&shutdown) {
-            if fallback && self.inner.cluster.is_serving() {
-                return;
-            }
-            let next = self
-                .blocking(|m| Ok(m.factor_store().list_active_study_combine_runs()?))
-                .await;
-            let deadline = match next {
-                Ok(runs) => {
-                    if shutting_down(&shutdown) {
-                        return;
-                    }
-                    let now = Instant::now();
-                    retries.retain(|id, deadline| {
-                        *deadline > now && runs.iter().any(|run| run.id == *id)
-                    });
-                    let next = runs.into_iter().find(|r| !retries.contains_key(&r.id));
-                    let (segment, segment_deadline) =
-                        self.ready_segment(now, next.as_ref().map(|r| r.id));
-                    if let Some(segment) = segment {
-                        self.evaluate_segment(segment, &mut shutdown).await;
-                        self.inner.autoscaler.wake.notify_one();
-                        continue;
-                    }
-                    if let Some(run) = next {
-                        let id = run.id;
-                        match self.combine_attempt(run, &mut shutdown).await {
-                            Ok(Some(delay)) => {
-                                retries.insert(id, Instant::now() + delay);
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                eprintln!("recording study combine run {id}: {err}");
-                                retries.insert(
-                                    id,
-                                    Instant::now() + Duration::from_secs(RETRY_SECONDS[0]),
-                                );
-                            }
-                        }
-                        self.inner.combine_changed.notify_waiters();
-                        self.inner.autoscaler.wake.notify_one();
-                        continue;
-                    }
-                    if fallback && retries.is_empty() && segment_deadline.is_none() {
-                        return;
-                    }
-                    retries.values().copied().chain(segment_deadline).min()
-                }
-                Err(err) => {
-                    eprintln!("listing study combine runs: {err}");
-                    Some(Instant::now() + Duration::from_secs(RETRY_SECONDS[0]))
-                }
-            };
-            tokio::select! {
-                _ = shutdown_requested(&mut shutdown) => return,
-                _ = self.inner.combine_wake.notified() => {},
-                _ = wait_deadline(deadline), if deadline.is_some() => {}
-            }
-        }
-    }
-
-    async fn evaluate_segment(&self, index: usize, shutdown: &mut watch::Receiver<bool>) {
+    pub(super) async fn evaluate_segment(
+        &self,
+        index: usize,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
         let (study_id, segment_seq) = {
             let queue = self.inner.pending_segment_evals.lock().unwrap();
             let segment = &queue[index];
@@ -335,7 +231,7 @@ impl JobManager {
         }
     }
 
-    async fn combine_attempt(
+    pub(super) async fn combine_attempt(
         &self,
         run: StudyCombineRunRecord,
         shutdown: &mut watch::Receiver<bool>,
@@ -343,13 +239,9 @@ impl JobManager {
         let id = run.id;
         let stop = Arc::new(AtomicBool::new(false));
         let (cancel, rx) = watch::channel(false);
-        *self.inner.active_combine_task.lock().unwrap() = Some((
-            id,
-            ActiveCombineHandle {
-                stop: stop.clone(),
-                cancel: cancel.clone(),
-            },
-        ));
+        let mut control = self.control.clone().unwrap();
+        let abort = cancel.clone();
+        let flag = stop.clone();
         let work = self.blocking(move |m| {
             let logged_waiting = AtomicBool::new(false);
             let store = m.factor_store();
@@ -388,13 +280,14 @@ impl JobManager {
         });
         tokio::pin!(work);
         let result = tokio::select! {
-            result = &mut work => result,
-            _ = shutdown_requested(shutdown) => {
-                self.stop_combine_task(id);
-                work.await
-            }
-        };
-        self.inner.active_combine_task.lock().unwrap().take();
+                    result = &mut work => result,
+                    _ = shutdown_requested(shutdown) => {
+        abort.send_replace(true);flag.store(true,Ordering::Release);work.await
+                    }
+                    _=super::control_requested(&mut control)=>{
+                        abort.send_replace(true);flag.store(true,Ordering::Release);work.await
+                    }
+                };
         if shutting_down(shutdown) {
             return Ok(None);
         }

@@ -574,15 +574,14 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
         ..Default::default()
     };
     let run = store.create_study_seed_run(Some("resume"), &opts).unwrap();
-    assert!(matches!(
-        store.create_study_seed_run(Some("resume"), &opts),
-        Err(FactorStoreError::Conflict(_))
-    ));
+    let concurrent = store.create_study_seed_run(Some("resume"), &opts).unwrap();
+    assert_ne!(run.id, concurrent.id);
+    store.cancel_study_seed_run(concurrent.id).unwrap();
     let db = Connection::open(store.path()).unwrap();
     db.execute_batch(
         "CREATE TRIGGER take_over_after_chunk AFTER UPDATE OF evaluated_count ON study_seed_runs
         WHEN NEW.evaluated_count > 0 BEGIN
-        UPDATE study_seed_runs SET resume_count=resume_count+1 WHERE id=NEW.id;
+        UPDATE study_seed_runs SET resume_count=resume_count+1 WHERE task_id=NEW.task_id;
         END;",
     )
     .unwrap();
@@ -993,10 +992,7 @@ fn curation_defers_collisions_and_resyncs_after_worker_change() {
             screens: vec![],
             missed: false,
         };
-        assert_eq!(
-            super::target_batch_size(&CurateOptions::default(), &backend),
-            256
-        );
+        assert_eq!(super::target_batch_size(&CurateOptions::default()), 256);
         opts.batch_size = Some(3);
         s.curate_factors_with_backend(&mut backend, &opts, None)
             .unwrap();

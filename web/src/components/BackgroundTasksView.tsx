@@ -103,6 +103,9 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
   const tasksQuery = useQuery<BackgroundTaskPage>(readTasks, { refresh: revision, interval: pollInterval });
   const statsQuery = useQuery(readStats, { refresh: revision, interval: pollInterval });
 
+  const [linked, setLinked] = useState(() => Number(new URLSearchParams(location.search).get('task')));
+  const detail = useQuery(useCallback((signal: AbortSignal) => api.backgroundTask(linked, signal), [linked]),
+    { enabled: !!linked, refresh: revision, interval: pollInterval });
   const pageData = tasksQuery.data;
   const stats = statsQuery.data;
   const counts = pageData?.counts ?? cachedCounts;
@@ -298,7 +301,9 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
                 </td>
               </tr>
             )}
-            {pageData?.items.map((task) => {
+            {linked > 0 && <tr><td colSpan={10}><ErrorText message={detail.error} />
+              <button type="button" className="text-button" onClick={() => setLinked(0)}>查看全部治理任务</button></td></tr>}
+            {(linked ? (detail.data ? [detail.data] : []) : pageData?.items)?.map((task) => {
               const subtitle = taskSubtitle(task);
               const rowBusy = actingId === task.id;
               const kept = task.summary.kept_count ?? 0;
@@ -306,7 +311,7 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
               const low = task.summary.low_quality_count ?? 0;
               return (
                 <tr key={task.id} aria-busy={rowBusy}>
-                  <td className="mono muted">#{task.id}</td>
+                  <td className="mono muted"><a className="text-button" onClick={e => e.stopPropagation()} href={'/tasks/' + task.id}>#{task.id}</a></td>
                   <td>
                     <div className="strong">{task.title}</div>
                     {subtitle && <div className={subtitle.tone}>{subtitle.text}</div>}

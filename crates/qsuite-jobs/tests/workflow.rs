@@ -360,8 +360,8 @@ fn fitness_cost_sorts_in_cny_before_pagination_and_keeps_missing_last() {
     let cny = submit(&manager, 3600, None);
     let empty = submit(&manager, 3600, None);
     manager.db_pool().write_tx(|tx| -> rusqlite::Result<()> {
-        tx.execute("UPDATE jobs SET total_cost='3',currency='USD',total_accepted=2,total_fitness=2.5 WHERE id=?1",[usd.id])?;
-        tx.execute("UPDATE jobs SET total_cost='6',currency='CNY',total_accepted=1,total_fitness=1 WHERE id=?1",[cny.id])?;
+        tx.execute("UPDATE jobs SET total_cost='3',currency='USD',total_accepted=2,total_fitness=2.5 WHERE task_id=?1",[usd.id])?;
+        tx.execute("UPDATE jobs SET total_cost='6',currency='CNY',total_accepted=1,total_fitness=1 WHERE task_id=?1",[cny.id])?;
         Ok(())
     }).unwrap();
     let page = |order, offset| {
@@ -448,9 +448,9 @@ fn failed_submission_commit_removes_its_job_directory() {
     let manager = JobManager::new(config).unwrap();
     let db = Connection::open(manager.layout().db_path()).unwrap();
     db.execute_batch(
-        "CREATE TABLE rejected_jobs (job_id INTEGER REFERENCES jobs(id) DEFERRABLE INITIALLY DEFERRED);
+        "CREATE TABLE rejected_jobs (job_id INTEGER REFERENCES jobs(task_id) DEFERRABLE INITIALLY DEFERRED);
          CREATE TRIGGER reject_job AFTER INSERT ON jobs BEGIN
-             INSERT INTO rejected_jobs VALUES (-NEW.id);
+             INSERT INTO rejected_jobs VALUES (-NEW.task_id);
          END;",
     )
     .unwrap();
@@ -594,6 +594,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 11, "job_study_binding"),
                 ("jobs", 12, "background_tasks"),
                 ("jobs", 13, "job_fitness"),
+                ("jobs", 14, "provider_permits"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -741,12 +742,12 @@ async fn terminal_log_maintenance_retains_before_compression_and_serializes_call
         (&recent, "2026-12-19T00:00:00Z"),
     ] {
         db.execute(
-            "UPDATE jobs SET status = 'completed', finished_at = ?2, total_rounds = 7 WHERE id = ?1",
+            "UPDATE jobs SET status = 'completed', finished_at = ?2, total_rounds = 7 WHERE task_id = ?1",
             params![job.id, finished_at],
         ).unwrap();
     }
     db.execute(
-        "UPDATE jobs SET status = 'running' WHERE id = ?1",
+        "UPDATE jobs SET status = 'running' WHERE task_id = ?1",
         [running.id],
     )
     .unwrap();
@@ -1301,10 +1302,9 @@ async fn manual_retry_interrupts_a_long_backoff_and_resets_failures() {
     let job = terminal(&manager, id).await;
     assert_eq!(job.status, JobStatus::Completed);
     assert_eq!(job.consecutive_failures, 0);
-    assert!(matches!(
-        manager.retry_job(id),
-        Err(qsuite_jobs::JobsError::Conflict(_))
-    ));
+    let retried = manager.retry_job(id).unwrap();
+    assert_ne!(retried.id, id);
+    assert_eq!(manager.task(retried.id).unwrap().source_task_id, Some(id));
     let log = manager.read_logs(id, 0, 64_000).await.unwrap().content;
     assert!(log.contains("Manual retry requested; resuming immediately"));
     stop_scheduler(stop, worker).await;
@@ -1664,7 +1664,7 @@ fn v4_to_v5_preserves_round_metrics_and_indexes() {
 }
 
 #[tokio::test]
-async fn codex_jobs_serialize_without_blocking_openai_jobs() {
+async fn codex_jobs_start_without_blocking_openai_jobs() {
     let (dir, mut config) = fixture(|w| {
         let codex = w.ctx.protocol == "codex_cli";
         if codex {
@@ -1675,7 +1675,7 @@ async fn codex_jobs_serialize_without_blocking_openai_jobs() {
             assert_eq!(w.ctx.api_key, CLI_KEY)
         }
         w.start(w.ctx.job.id);
-        if codex && !w.dir.join("release").exists() {
+        if codex {
             w.wait(|| w.dir.join("release").exists());
             w.round(1, 1, 1000000)
         } else {
@@ -1702,24 +1702,28 @@ async fn codex_jobs_serialize_without_blocking_openai_jobs() {
     let second = enqueue();
     let other = submit(&manager, 3600, None);
     let (stop, task) = scheduler(&manager);
-    for id in [first.id, other.id] {
+    for id in [first.id, second.id, other.id] {
         let job = wait_for(&manager, id, |j| j.current_run_id == Some(id)).await;
         assert_eq!(job.status, JobStatus::Running);
     }
     assert_eq!(
         manager.store().get_job(second.id).unwrap().status,
-        JobStatus::Queued
+        JobStatus::Running
     );
     File::create(dir.path().join("release")).unwrap();
     assert_eq!(
         terminal(&manager, first.id).await.status,
         JobStatus::Completed
     );
-    wait_for(&manager, second.id, |j| j.current_run_id == Some(second.id)).await;
-    for id in [second.id, other.id] {
-        manager.cancel_job(id).unwrap();
-        terminal(&manager, id).await;
-    }
+    assert_eq!(
+        terminal(&manager, second.id).await.status,
+        JobStatus::Completed
+    );
+    manager.cancel_job(other.id).unwrap();
+    assert_eq!(
+        terminal(&manager, other.id).await.status,
+        JobStatus::Cancelled
+    );
     stop_scheduler(stop, task).await;
 }
 
@@ -1746,7 +1750,7 @@ async fn wait_combine(
 }
 
 #[tokio::test]
-async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backoff() {
+async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
     use qsuite_factor_store::*;
     let (_dir, mut cfg) = fixture(|_| panic!("unexpected wave"));
     cfg.qworker_bin = worker::binary();
@@ -1819,10 +1823,10 @@ async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backo
     db.execute_batch(
         "
         CREATE TABLE attempts(run_id INTEGER NOT NULL);
-        CREATE TRIGGER track_attempt AFTER UPDATE OF started_at ON study_combine_runs
-        BEGIN INSERT INTO attempts VALUES(NEW.id); END;
+        CREATE TRIGGER track_attempt AFTER UPDATE OF started_at ON study_combine_runs WHEN OLD.status='running' AND NEW.status='running'
+        BEGIN INSERT INTO attempts VALUES(NEW.task_id); END;
         CREATE TRIGGER fail_once BEFORE UPDATE OF started_at ON study_combine_runs
-        WHEN NEW.id=1 AND OLD.consecutive_failures=0
+        WHEN NEW.task_id=1 AND OLD.status='running' AND OLD.consecutive_failures=0
         BEGIN SELECT RAISE(ABORT,'transient write failure'); END;",
     )
     .unwrap();
@@ -1834,10 +1838,7 @@ async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backo
     ));
     let (stop, task) = scheduler(&manager);
     wait_combine(&store, 3, |r| r.started_at.is_some()).await;
-    assert_eq!(
-        store.get_study_combine_run(1).unwrap().run.status,
-        StudyCombineRunStatus::Queued
-    );
+    wait_combine(&store, 1, |r| r.consecutive_failures == 1).await;
     manager.enqueue_post_advance_lgbm_eval(study.id, 1).unwrap();
     let cancelled = manager
         .cancel_study_combine_run("fifo".into(), 3)
@@ -1883,12 +1884,12 @@ async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backo
     assert!(second.log_text.contains("insufficient history"));
     assert_eq!(
         db.query_row(
-            "SELECT group_concat(run_id ORDER BY rowid) FROM attempts",
+            "SELECT group_concat(run_id ORDER BY run_id) FROM attempts",
             [],
             |r| r.get::<_, String>(0)
         )
         .unwrap(),
-        "3,2,1,4"
+        "1,2,3,4"
     );
 }
 
@@ -2030,6 +2031,10 @@ async fn seed_worker(manager: &JobManager) -> WebSocket<TcpStream> {
     .await
     .unwrap();
     let hello = WorkerHello {
+        worker_id: "seed-worker".into(),
+        session_id: "test-session".into(),
+        memory_limit_mb: 768,
+        capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
         name: "seed-worker".into(),
         kind: WorkerKind::Remote,
         build_id: QSUITE_BUILD_ID.into(),
@@ -2085,12 +2090,14 @@ async fn seed_reply(ws: &mut WebSocket<TcpStream>, req_id: u64, success: bool) {
         }))
     } else {
         Err(ComputeErrorWire {
+            kind: qsuite_worker_proto::ErrorKind::DeterministicInput,
             message: "evaluation failed".into(),
             retryable: false,
             cancelled: false,
         })
     };
     let reply = WorkerToMaster::Response {
+        stats: Default::default(),
         req_id,
         result,
         telemetry: Default::default(),
@@ -2181,6 +2188,9 @@ async fn seed_worker_fifth_failure_manual_retry_and_active_cancellation() {
         .unwrap();
     assert_eq!(queued.consecutive_failures, 0);
     assert!(queued.finished_at.is_none());
+    assert_ne!(queued.id, id);
+    assert_eq!(manager.task(queued.id).unwrap().source_task_id, Some(id));
+    let id = queued.id;
     let request = seed_request(&mut ws).await;
     let cancelled = manager
         .cancel_study_seed_run("seed".into(), id)
@@ -2194,6 +2204,200 @@ async fn seed_worker_fifth_failure_manual_retry_and_active_cancellation() {
     let run = store.get_study_seed_run(id).unwrap();
     assert_eq!(run.status, StudySeedRunStatus::Cancelled);
     assert_eq!(run.consecutive_failures, 0);
+}
+
+#[tokio::test]
+async fn global_cap_controls_and_priority_without_workers() {
+    use qsuite_storage::tasks::{TaskPriority::*, TaskStatus};
+    let (_dir, mut cfg) = fixture(|w| {
+        w.start(w.ctx.job.id);
+        w.wait(|| false);
+        0
+    });
+    cfg.max_concurrent_jobs = 0;
+    let m = JobManager::new(cfg.clone()).unwrap();
+    assert!(!m.site_settings().local_enabled);
+    assert_eq!(m.site_settings().max_active_tasks, 32);
+    let limit = |value| {
+        m.update_site_settings(
+            serde_json::from_value(serde_json::json!({"max_active_tasks":value})).unwrap(),
+        )
+        .unwrap()
+    };
+    limit(2);
+    let low = submit(&m, 3600, None).id;
+    let normal = submit(&m, 3600, None).id;
+    let high = submit(&m, 3600, None).id;
+    let queued = submit(&m, 3600, None).id;
+    m.set_priority(low, Low, 1).unwrap();
+    m.set_priority(high, High, 1).unwrap();
+    assert!(
+        matches!(m.cancel(high,1),Err(JobsError::Storage(qsuite_storage::StorageError::TaskConflict(id))) if id==high)
+    );
+    assert_eq!(m.cancel(queued, 1).unwrap().status, TaskStatus::Cancelled);
+    let (stop, handle) = scheduler(&m);
+    for id in [high, normal] {
+        wait_for(&m, id, |j| j.current_run_id == Some(id)).await;
+    }
+    assert_eq!(m.task(low).unwrap().status, TaskStatus::Queued);
+    let order = m
+        .db_pool()
+        .read()
+        .prepare("SELECT task_id FROM task_events WHERE to_status='running' ORDER BY event_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<i64>>>()
+        .unwrap();
+    assert_eq!(order, [high, normal]);
+    limit(1);
+    for id in [high, normal] {
+        assert_eq!(m.task(id).unwrap().status, TaskStatus::Running);
+        assert_eq!(m.task(low).unwrap().status, TaskStatus::Queued);
+        m.cancel(id, m.task(id).unwrap().state_version).unwrap();
+        assert_eq!(terminal(&m, id).await.status, JobStatus::Cancelled);
+    }
+    wait_for(&m, low, |j| j.current_run_id == Some(low)).await;
+    m.cancel_job(low).unwrap();
+    terminal(&m, low).await;
+    stop_scheduler(stop, handle).await;
+    let retry = m.retry(low, "once").unwrap();
+    assert_eq!(retry.source_task_id, Some(low));
+    assert_ne!(retry.task_id, low);
+    assert_eq!(m.retry(low, "once").unwrap().task_id, retry.task_id);
+    assert_eq!(m.store().get_job(low).unwrap().status, JobStatus::Cancelled);
+    drop(m);
+    assert_eq!(
+        JobManager::new(cfg)
+            .unwrap()
+            .site_settings()
+            .max_active_tasks,
+        1
+    );
+}
+
+#[tokio::test]
+async fn restart_matrix_and_invalid_checkpoint_release_capacity() {
+    use qsuite_storage::tasks::TaskStatus::*;
+    let (_dir, cfg) = fixture(|w| {
+        w.start(1);
+        w.wait(|| false);
+        0
+    });
+    let m = JobManager::new(cfg.clone()).unwrap();
+    let ids: Vec<_> = (0..5).map(|_| submit(&m, 3600, None).id).collect();
+    m.db_pool().write_tx(|tx|{
+        for (&id,status) in ids.iter().zip(["running","pausing","paused","cancelling","queued"]){
+            tx.execute("UPDATE tasks SET status=?,run_epoch=9 WHERE task_id=?",params![status,id])?;
+        }
+        tx.execute("INSERT INTO task_checkpoints(task_id,schema_version,commit_seq,cursor_json,updated_at) VALUES(?,99,1,'{}','now')",[ids[0]])
+    }).unwrap();
+    let queued = m.task(ids[4]).unwrap();
+    drop(m);
+    let m = JobManager::new(cfg).unwrap();
+    for (&id, status) in ids.iter().zip([Queued, Paused, Paused, Cancelled, Queued]) {
+        assert_eq!(m.task(id).unwrap().status, status);
+    }
+    assert_eq!(m.task(ids[4]).unwrap(), queued);
+    assert_eq!(m.task(ids[0]).unwrap().run_epoch, 10);
+    assert!(
+        m.db_pool()
+            .for_task(ids[0], 9)
+            .write_tx(|tx| tx.execute("UPDATE jobs SET title='stale'", []))
+            .is_err()
+    );
+    m.update_site_settings(serde_json::from_str(r#"{"max_active_tasks":1}"#).unwrap())
+        .unwrap();
+    let (stop, handle) = scheduler(&m);
+    assert_eq!(terminal(&m, ids[0]).await.status, JobStatus::Failed);
+    wait_for(&m, ids[4], |j| j.current_run_id.is_some()).await;
+    m.cancel_job(ids[4]).unwrap();
+    terminal(&m, ids[4]).await;
+    stop_scheduler(stop, handle).await;
+}
+
+#[test]
+fn site_resource_overrides_validate_merge_and_survive_restart() {
+    let (_dir, mut cfg) = fixture(|_| 0);
+    cfg.worker.local_enabled = false;
+    let manager = JobManager::new(cfg.clone()).unwrap();
+    let initial = manager.site_settings();
+    assert!(!initial.local_enabled);
+    let apply = |body| manager.update_site_settings(serde_json::from_value(body).unwrap());
+    let updated = apply(serde_json::json!({
+        "state_version":initial.state_version, "local_enabled":true,
+        "max_active_tasks":7, "compute_threads":3, "memory_limit_mb":1024,
+        "field_cache_mb":300, "dedup_panel_cache_mb":200, "idle_timeout_secs":9
+    }))
+    .unwrap();
+    assert!(updated.local_enabled);
+    assert!(!updated.defaults.local_enabled);
+    for body in [
+        serde_json::json!({"max_active_tasks":0}),
+        serde_json::json!({"compute_threads":0}),
+        serde_json::json!({"memory_limit_mb":511}),
+        serde_json::json!({"field_cache_mb":825}),
+        serde_json::json!({"state_version":initial.state_version, "idle_timeout_secs":100}),
+    ] {
+        assert!(apply(body).is_err());
+    }
+    assert_eq!(manager.site_settings().state_version, updated.state_version);
+    apply(serde_json::json!({"field_cache_mb":0})).unwrap();
+    drop(manager);
+    let current = JobManager::new(cfg).unwrap().site_settings();
+    assert!(current.local_enabled);
+    assert_eq!(current.max_active_tasks, 7);
+    assert_eq!(current.compute_threads, Some(3));
+    assert_eq!(current.memory_limit_mb, Some(1024));
+    assert_eq!(current.field_cache_mb, Some(0));
+    assert_eq!(current.dedup_panel_cache_mb, Some(200));
+    assert_eq!(current.idle_timeout_secs, 9);
+}
+
+#[tokio::test]
+async fn provider_capacity_changes_and_request_scope() {
+    let (_dir, cfg) = fixture(|_| 0);
+    let m = JobManager::new(cfg).unwrap();
+    assert_eq!(
+        m.store()
+            .get_provider("codex")
+            .unwrap()
+            .max_concurrent_requests,
+        Some(1)
+    );
+    let mut input = m.store().get_provider("codex").unwrap().input;
+    input.max_concurrent_requests = Some(0);
+    assert!(m.update_provider("codex", &input).is_err());
+    input.max_concurrent_requests = Some(2);
+    m.update_provider("codex", &input).unwrap();
+    assert_eq!(
+        m.store()
+            .get_provider("codex")
+            .unwrap()
+            .max_concurrent_requests,
+        Some(2)
+    );
+    let pool = qsuite_jobs::ProviderPermitPool::default();
+    pool.resize("codex", 1).unwrap();
+    pool.resize("http", 4).unwrap();
+    let blocked = || async {
+        timeout(Duration::from_millis(30), pool.acquire("codex"))
+            .await
+            .is_err()
+    };
+    let request = pool.acquire("codex").await.unwrap();
+    assert!(blocked().await);
+    let _independent = pool.acquire("http").await.unwrap();
+    pool.resize("codex", 2).unwrap();
+    let second = pool.acquire("codex").await.unwrap();
+    pool.resize("codex", 1).unwrap();
+    drop(second);
+    assert!(blocked().await);
+    drop(request);
+    let _during_compute = timeout(Duration::from_secs(1), pool.acquire("codex"))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

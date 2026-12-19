@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api } from '../api/client';
-import type { AutoscalerRuntimeSettings, ServiceStatus } from '../api/types';
-import { Empty, ErrorText, decimalInput, durationLabel, errorMessage, useQuery } from './ui';
+import { api, ApiRequestError } from '../api/client';
+import type { SiteResources, ServiceStatus } from '../api/types';
+import { ErrorText, decimalInput, durationLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import FactorImportSettingsCard from './FactorImportSettingsCard';
 import MiningSettingsCard from './MiningSettingsCard';
@@ -19,198 +19,14 @@ function bytesLabel(bytes: number | null | undefined) {
   return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
 }
 
-function autoscalerFields(settings: AutoscalerRuntimeSettings) {
-  return {
-    enabled: settings.enabled,
-    fallback: settings.allow_pay_as_you_go_fallback,
-    maximum: String(settings.max_instances),
-    minutes: String(Number((settings.idle_shutdown_secs / 60).toFixed(3))),
-  };
-}
-
-function AutoscalerCard({ notify }: { notify: Notify }) {
-  const [poll, setPoll] = useState(false);
-  const query = useQuery(api.autoscaler, { interval: poll ? 5000 : undefined });
-  const { data } = query;
-  const [draft, setDraft] = useState<ReturnType<typeof autoscalerFields>>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  useEffect(() => {
-    if (data) setPoll(data.configured);
-  }, [data?.configured]);
-
-  const provider = data?.provider;
-  const current = data && autoscalerFields(data.settings);
-  const fields = draft ?? current;
-  const dirty = fields && current && (fields.enabled !== current.enabled || fields.fallback !== current.fallback
-    || fields.maximum !== current.maximum || fields.minutes !== current.minutes);
-
-  async function submit(release: boolean) {
-    if (!fields) return;
-    setError(undefined);
-    const maxLimit = Number(fields.maximum.trim());
-    const mins = Number(fields.minutes.trim());
-    if (!release) {
-      if (!/^\d+$/.test(fields.maximum.trim()) || !Number.isSafeInteger(maxLimit) || maxLimit < 0 || maxLimit > 16) {
-        return setError('最大云算力机台数须为 0–16 之间的整数');
-      }
-      if (!Number.isFinite(mins) || mins < 1 || mins > 1440) {
-        return setError('空闲自动释放等待须为 1–1440 分钟');
-      }
-    } else if (!window.confirm('将暂停自动扩缩容，等当前批次完成后释放全部托管云实例。确定继续吗？')) {
-      return;
-    }
-    setBusy(true);
-    try {
-      const updated = release ? await api.releaseAllAutoscalerInstances() : await api.updateAutoscalerSettings({
-        enabled: fields.enabled,
-        allow_pay_as_you_go_fallback: fields.fallback,
-        max_instances: maxLimit,
-        idle_shutdown_secs: Math.round(mins * 60),
-      });
-      query.update(() => updated);
-      query.retry();
-      setDraft(undefined);
-      notify(release ? '已暂停自动扩缩容，正在排空云实例' : '弹性云算力配置已保存');
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <section className="surface settings-card">
-      <div className="panel-heading">
-        <h2>弹性云算力</h2>
-        {provider && (
-          <span className="muted">
-            {provider.region_id} · {provider.instance_types.join(' / ')}
-            {data.demand_cores > 0 ? ` · 当前需求 ${data.demand_cores} 核` : ''}
-          </span>
-        )}
-      </div>
-      <ErrorText message={query.error} retry={query.retry} />
-      {data && !data.configured && (
-        <div className="muted">未在 qsuited.toml 配置 [autoscaler.aliyun]，当前仅使用手动接入或本机算力节点</div>
-      )}
-      {data?.configured && fields && (
-        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); void submit(false); }}>
-          <div className="field-grid two">
-            <label className="check-label">
-              <input type="checkbox" disabled={busy} checked={fields.enabled}
-                onChange={e => setDraft({ ...fields, enabled: e.target.checked })} />
-              启用按需自动扩缩容
-            </label>
-            <label className="check-label">
-              <input type="checkbox" disabled={busy} checked={fields.fallback}
-                onChange={e => setDraft({ ...fields, fallback: e.target.checked })} />
-              抢占式缺货时允许回退按量付费
-            </label>
-            <label>最大云算力机台数
-              <input className="mono" type="number" min={0} max={16} step={1} required disabled={busy} value={fields.maximum}
-                onChange={e => setDraft({ ...fields, maximum: e.target.value })} />
-            </label>
-            <label>空闲自动释放等待（分钟）
-              <input className="mono" type="number" min={1} max={1440} step="any" required disabled={busy} value={fields.minutes}
-                onChange={e => setDraft({ ...fields, minutes: e.target.value })} />
-            </label>
-          </div>
-          <ErrorText message={error} />
-          <ErrorText message={data.last_error ?? undefined} />
-          {data.last_action && <div className="muted">{data.last_action}</div>}
-          <div className="settings-actions">
-            {(data.instances.length > 0 || data.settings.enabled) && (
-              <button type="button" className="button" disabled={busy} onClick={() => void submit(true)}>
-                排空并释放全部云实例
-              </button>
-            )}
-            <button type="button" className="button muted" disabled={busy}
-              onClick={() => { setDraft(autoscalerFields(data.defaults)); setError(undefined); }}>
-              填入默认值
-            </button>
-            <button type="submit" className="button primary" disabled={!dirty || busy}>
-              {busy ? '保存中…' : '保存配置'}
-            </button>
-          </div>
-          {data.instances.length > 0 && (
-            <div className="table-scroll">
-              <table className="data-table compact" aria-label="托管云实例">
-                <thead><tr>
-                  {['实例', '规格 / 可用区', '计费', '状态', '节点连接', '空闲计时'].map(label =>
-                    <th key={label} scope="col">{label}</th>)}
-                </tr></thead>
-                <tbody>{data.instances.map(instance => (
-                  <tr key={instance.instance_id}>
-                    <td className="mono">{instance.name || instance.instance_id}
-                      {instance.private_ip && <div className="muted">{instance.private_ip}</div>}
-                    </td>
-                    <td className="mono">{instance.instance_type} / {instance.zone_id || '—'}</td>
-                    <td>{instance.billing === 'spot' ? '抢占式' : '按量付费'}</td>
-                    <td>{{ booting: '启动中', running: '运行中', draining: '排空释放中' }[instance.lifecycle]}</td>
-                    <td>{instance.worker_connected ? `已接入（在途 ${instance.active_batches}）` : '等待握手'}</td>
-                    <td className="mono">{instance.idle_secs == null ? '—' : durationLabel(instance.idle_secs)}</td>
-                  </tr>
-                ))}</tbody>
-              </table>
-            </div>
-          )}
-        </form>
-      )}
-    </section>
-  );
-}
-
-function WorkersCard({ localLimit }: { localLimit?: number }) {
-  const { data, error, retry } = useQuery(api.workers, { interval: 5000 });
-  return (
-    <section className="surface settings-card">
-      <div className="panel-heading">
-        <h2>算力节点</h2>
-        {!!data?.length && <span className="muted">已连接 {data.length} 台</span>}
-      </div>
-      <ErrorText message={error} retry={retry} />
-      {data?.length === 0 && !error && (
-        <Empty>{localLimit === 0
-          ? '暂无远程算力节点在线（当前已禁用本机计算，任务将排队等待远程节点接入）'
-          : localLimit == null ? '暂无活跃节点' : '暂无活跃节点（有计算任务时将自动按需唤醒本机节点，或等待远程节点接入）'}</Empty>
-      )}
-      {!!data?.length && (
-        <div className="table-scroll">
-          <table className="data-table compact" aria-label="算力节点">
-            <thead><tr>
-              <th scope="col">节点</th>
-              <th scope="col">类型</th>
-              <th scope="col">状态</th>
-              <th scope="col">计算核数</th>
-              <th scope="col" className="numeric">在途批次</th>
-              <th scope="col">缓存占用</th>
-            </tr></thead>
-            <tbody>{data.map((node) => (
-              <tr key={node.worker_id}>
-                <td className="mono">
-                  {node.name}
-                  {node.kind === 'remote' && <div className="muted">{node.peer_addr}</div>}
-                </td>
-                <td>{node.kind === 'remote' ? '远程' : '本机'}</td>
-                <td>{node.state === 'active' ? '运行中' : '排空中'}</td>
-                <td className="mono">
-                  {node.compute_threads} / {node.cpu_cores} 核
-                  {node.total_memory_mb > 0 && <span className="muted"> · {Math.round(node.total_memory_mb / 1024)} GB</span>}
-                </td>
-                <td className="numeric mono">{node.active_batches}</td>
-                <td className="mono">
-                  特征 {node.field_cache_used_mb}/{node.field_cache_limit_mb} MB · 去重 {node.dedup_cache_used_mb}/{node.dedup_cache_limit_mb} MB
-                  {node.kind === 'remote' && <> · CAS {(node.cas_disk_used_mb / 1024).toFixed(1)}/{(node.cas_disk_limit_mb / 1024).toFixed(0)} GB</>}
-                </td>
-              </tr>
-            ))}</tbody>
-          </table>
-        </div>
-      )}
-    </section>
-  );
-}
+const resources = [
+  ['max_active_tasks','全局活跃任务上限'],
+  ['compute_threads','本机计算线程数'],
+  ['memory_limit_mb','内存上限（MB）'],
+  ['field_cache_mb','字段缓存（MB）'],
+  ['dedup_panel_cache_mb','去重面板缓存（MB）'],
+  ['idle_timeout_secs','空闲超时（秒）'],
+] as const;
 
 export default function SiteSettingsView({ status, notify, refreshStatus }: {
   status?: ServiceStatus;
@@ -218,6 +34,12 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
   refreshStatus: () => void;
 }) {
   const query = useQuery(api.siteSettings);
+  const [local, setLocal] = useState(false);
+  const [values, setValues] = useState<Record<string,string>>({});
+  function fill(data: SiteResources) {
+    setLocal(data.local_enabled);
+    setValues(Object.fromEntries(resources.map(([key]) => [key, String(data[key] ?? '')])));
+  }
   const [maxConcurrent, setMaxConcurrent] = useState('');
   const [usdToCny, setUsdToCny] = useState('');
   const [busy, setBusy] = useState(false);
@@ -225,13 +47,16 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
 
   useEffect(() => {
     if (!query.data) return;
+    fill(query.data);
     setMaxConcurrent(String(query.data.max_concurrent_jobs));
     setUsdToCny(query.data.usd_to_cny);
   }, [query.data]);
 
   const dirty = Boolean(
     query.data && (
-      maxConcurrent.trim() !== String(query.data.max_concurrent_jobs)
+      local !== query.data.local_enabled
+      || resources.some(([key]) => values[key] !== String(query.data?.[key] ?? ''))
+      || maxConcurrent.trim() !== String(query.data.max_concurrent_jobs)
       || usdToCny.trim() !== query.data.usd_to_cny
     ),
   );
@@ -243,12 +68,18 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
     if (!/^\d+$/.test(maxConcurrent.trim()) || !Number.isSafeInteger(limit) || limit < 0 || limit > 64) {
       return setError('本机挖掘并发上限须为 0–64 之间的整数');
     }
+    if (values.memory_limit_mb && Number(values.field_cache_mb) + Number(values.dedup_panel_cache_mb) > Number(values.memory_limit_mb)) {
+      return setError('字段缓存和去重面板缓存之和不能超过内存上限');
+    }
     if (!decimalInput(usdToCny, true)) {
       return setError('美元兑人民币汇率须为大于零的十进制数');
     }
     setBusy(true);
     try {
       const updated = await api.updateSiteSettings({
+        ...Object.fromEntries(resources.filter(([k]) => values[k]).map(([k]) => [k, Number(values[k])])),
+        state_version: query.data?.state_version,
+        local_enabled: local,
         max_concurrent_jobs: limit,
         usd_to_cny: usdToCny.trim(),
       });
@@ -256,7 +87,10 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
       refreshStatus();
       notify('全站配置已保存并实时生效');
     } catch (cause) {
-      setError(errorMessage(cause));
+      if (cause instanceof ApiRequestError && cause.status === 409) {
+        query.retry();
+        setError('配置已更改，正在刷新，请核对后重新编辑。');
+      } else setError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -264,6 +98,8 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
 
   function fillDefaults() {
     if (!query.data) return;
+    fill(query.data.defaults);
+    setValues(current => Object.fromEntries(resources.map(([key]) => [key, current[key] || String(query.data?.[key] ?? '')])));
     setMaxConcurrent(String(query.data.defaults.max_concurrent_jobs));
     setUsdToCny(query.data.defaults.usd_to_cny);
     setError(undefined);
@@ -282,13 +118,19 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
             <span className="muted">保存后实时生效，无需重启服务</span>
           </div>
 
+          <label><input type="checkbox" checked={local} disabled={busy} onChange={e => setLocal(e.target.checked)} /> 启用本机计算</label>
           <div className="field-grid two">
+            {resources.map(([key,title]) => <label key={key}>{title}
+              <input type="number" min={key === 'memory_limit_mb' ? 512 : ['compute_threads','max_active_tasks'].includes(key) ? 1 : 0} max={key === 'max_active_tasks' ? 4294967295 : Number.MAX_SAFE_INTEGER}
+                required={query.data?.[key] != null} disabled={busy} placeholder="自动" value={values[key] ?? ''}
+                onChange={e => setValues({...values, [key]: e.target.value})} />
+            </label>)}
             <label>本机挖掘并发上限
               <input className="mono" type="number" min={0} max={64} step={1} required
                 disabled={query.loading || busy} value={maxConcurrent}
                 onChange={(event) => setMaxConcurrent(event.target.value)} />
               <span className="settings-hint muted">
-                设为 0 时本机仅作控制面（不启动本地 Worker）；大于 0 时无远程算力机将按需拉起本机 Worker 兜底（默认 {query.data?.defaults.max_concurrent_jobs ?? '—'}）
+                默认 {query.data?.defaults.max_concurrent_jobs ?? '—'}
               </span>
             </label>
 
@@ -347,8 +189,6 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
           </dl>
         </section>
       </div>
-      <AutoscalerCard notify={notify} />
-      <WorkersCard localLimit={status?.local_max_concurrent_jobs ?? query.data?.max_concurrent_jobs} />
       <MiningSettingsCard notify={notify} />
       <FactorImportSettingsCard notify={notify} />
     </section>

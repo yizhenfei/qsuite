@@ -102,6 +102,8 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "job_fitness",
         sql: include_str!("job_fitness.sql"),
     },
+ Migration {namespace:NAMESPACE,version:14,name:"provider_permits",sql:"ALTER TABLE llm_providers ADD COLUMN max_concurrent_requests INTEGER NOT NULL DEFAULT 4 CHECK(max_concurrent_requests BETWEEN 1 AND 4294967295);
+UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"},
 ];
 const READ_CONNECTIONS: usize = 4;
 
@@ -178,7 +180,9 @@ impl FactorImportDefaults {
     }
 }
 
+#[derive(Clone)]
 pub struct Store {
+    pub(crate) permits: crate::ProviderPermitPool,
     pool: SqlitePool,
 }
 
@@ -371,6 +375,8 @@ pub struct LlmProviderRecord {
 #[serde(deny_unknown_fields)]
 pub struct LlmProviderInput {
     #[serde(default)]
+    pub max_concurrent_requests: Option<u32>,
+    #[serde(default)]
     pub sort_order: i32,
     pub id: String,
     pub name: String,
@@ -512,7 +518,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         .and_then(|sum| total_cost.checked_div(sum));
     Ok(Job {
         study_id: row.get("study_id")?,
-        id: row.get("id")?,
+        id: row.get("task_id")?,
         kind: row.get("kind")?,
         status,
         title: row.get("title")?,
@@ -612,6 +618,7 @@ fn source_row(row: &Row<'_>) -> rusqlite::Result<PricingSource> {
 fn provider_row(row: &Row<'_>) -> rusqlite::Result<LlmProviderRecord> {
     Ok(LlmProviderRecord {
         input: LlmProviderInput {
+            max_concurrent_requests: Some(row.get("max_concurrent_requests")?),
             sort_order: row.get("sort_order")?,
             id: row.get("id")?,
             name: row.get("name")?,
@@ -678,7 +685,7 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<MaintenanceEvent> {
 }
 
 fn find_job(db: &Connection, id: i64) -> Result<Job> {
-    db.query_row("SELECT * FROM jobs WHERE id = ?1", [id], job_row)
+    db.query_row("SELECT * FROM jobs WHERE task_id = ?1", [id], job_row)
         .optional()?
         .ok_or(JobsError::NotFound("job"))
 }
@@ -756,9 +763,9 @@ fn window_snapshot(db: &Connection, job: &Job) -> Result<WindowSnapshot> {
 }
 
 fn initialize(db: &mut Connection, seed_defaults: bool) -> Result<()> {
-    qsuite_factor_store::migrate_factor_schema(db)
+    qsuite_factor_store::migrate_factor_namespace(db)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
-    qsuite_backtest_store::migrate_backtest_schema(db)?;
+    sqlite::migrate(db, "backtest", qsuite_backtest_store::BACKTEST_MIGRATIONS)?;
     sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
         if migration.version == 1 && seed_defaults {
             seed_pricing(tx)?;
@@ -771,6 +778,10 @@ fn initialize(db: &mut Connection, seed_defaults: bool) -> Result<()> {
         }
         Ok::<_, JobsError>(())
     })?;
+    qsuite_storage::tasks::migrate_task_schema(db)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(include_str!("task_runtime.sql"))?;
+    tx.commit()?;
     db.execute(
         "INSERT INTO settings(key,value_json,updated_at) VALUES ('mining_defaults',?1,?2)
          ON CONFLICT(key) DO NOTHING",
@@ -879,6 +890,19 @@ pub enum JobSortOrder {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoscalerSettingsOverride {
+    #[serde(default, alias = "expected_state_version")]
+    pub state_version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_up_debounce_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_backlog_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_estimate_secs: Option<u64>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -891,6 +915,16 @@ pub struct AutoscalerSettingsOverride {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SiteSettingsOverride {
+    #[serde(default)]
+    pub state_version: i64,
+    pub local_enabled: Option<bool>,
+    pub compute_threads: Option<usize>,
+    pub memory_limit_mb: Option<u64>,
+    pub field_cache_mb: Option<u64>,
+    pub dedup_panel_cache_mb: Option<u64>,
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub max_active_tasks: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_jobs: Option<usize>,
     #[serde(
@@ -952,9 +986,24 @@ impl Store {
             JobsError::Storage(error) => connection_error(error),
             other => other,
         })?;
-        Ok(Self { pool })
+        let store = Self {
+            pool,
+            permits: Default::default(),
+        };
+        for provider in store.list_providers()? {
+            store
+                .permits
+                .resize(&provider.id, provider.max_concurrent_requests.unwrap())?;
+        }
+        Ok(store)
     }
 
+    pub(crate) fn scoped(&self, id: i64, epoch: i64) -> Self {
+        Self {
+            pool: self.pool.for_task(id, epoch),
+            permits: self.permits.clone(),
+        }
+    }
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
@@ -962,7 +1011,7 @@ impl Store {
     pub(crate) fn jobs_missing_effort(&self) -> Result<Vec<(i64, PathBuf)>> {
         many(
             &self.pool.read(),
-            "SELECT id, config_toml_path FROM jobs WHERE reasoning_effort IS NULL AND config_toml_path != ''",
+            "SELECT task_id, config_toml_path FROM jobs WHERE reasoning_effort IS NULL AND config_toml_path != ''",
             [],
             |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))),
         )
@@ -974,7 +1023,7 @@ impl Store {
         }
         self.pool.write_tx(move |tx| {
             let mut update = tx.prepare(
-                "UPDATE jobs SET reasoning_effort = ?1 WHERE id = ?2 AND reasoning_effort IS NULL",
+                "UPDATE jobs SET reasoning_effort = ?1 WHERE task_id = ?2 AND reasoning_effort IS NULL",
             )?;
             for (id, effort) in efforts {
                 update.execute(params![effort, id])?;
@@ -1003,10 +1052,14 @@ impl Store {
         self.pool.with_writer(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let model = find_model(&tx, model_id)?;
+            use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+            let task_id = TaskStore::create_task_in(
+                &tx, TaskKind::Mining,title.as_deref().unwrap_or(&model.display_name),study_id, TaskPriority::Normal, None, &now(),
+            )?;
             tx.execute(
-                "INSERT INTO jobs(title, pricing_model, currency, max_cost_per_factor, window_secs,
+                "INSERT INTO jobs(task_id,title, pricing_model, currency, max_cost_per_factor, window_secs,
                                   max_total_cost, max_total_output_tokens, created_at, updated_at, model_id, reasoning_effort, study_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11)",
+                 VALUES (?12,?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11)",
                 params![
                     title.as_deref().unwrap_or(&model.display_name),
                     model.display_name,
@@ -1017,14 +1070,14 @@ impl Store {
                     policy.max_total_output_tokens,
                     now(),
                     model_id,
-                    reasoning_effort,study_id,
+                    reasoning_effort, study_id, task_id,
                 ],
             )?;
             let id = tx.last_insert_rowid();
             let config_path = std::path::absolute(layout.job_config_path(id))?;
             let log_path = std::path::absolute(layout.job_log_path(id))?;
             tx.execute(
-                "UPDATE jobs SET config_toml_path = ?1, log_path = ?2 WHERE id = ?3",
+                "UPDATE jobs SET config_toml_path = ?1, log_path = ?2 WHERE task_id = ?3",
                 params![path_text(&config_path)?, path_text(&log_path)?, id],
             )?;
             let job = find_job(&tx, id)?;
@@ -1144,7 +1197,7 @@ impl Store {
                 many(
                     &db,
                     &format!(
-                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY id {dir} LIMIT ?3 OFFSET ?4"
+                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY task_id {dir} LIMIT ?3 OFFSET ?4"
                     ),
                     params![single_status, study_id, limit, offset],
                     job_row,
@@ -1154,7 +1207,7 @@ impl Store {
                 let mut all = many(
                     &db,
                     &format!(
-                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY id DESC"
+                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY task_id DESC"
                     ),
                     params![single_status, study_id],
                     job_row,
@@ -1218,51 +1271,13 @@ impl Store {
             .collect()
     }
 
-    pub(crate) fn recover_running_jobs(&self) -> Result<Vec<(i64, PathBuf)>> {
-        self.pool.write_tx(move |tx| {
-            let paths = many(
-                tx,
-                "SELECT id, log_path FROM jobs WHERE status = 'running'",
-                [],
-                |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))),
-            )?;
-            tx.execute("UPDATE jobs SET status = 'queued', current_pid = NULL, updated_at = ?1 WHERE status = 'running'", [now()])?;
-            Ok(paths)
-        })
-    }
-
-    pub(crate) fn claim_job(&self) -> Result<Option<Job>> {
-        self.pool.write_tx(move |tx| {
-            tx.query_row(
-                "UPDATE jobs SET status = 'running', started_at = coalesce(started_at, ?1), updated_at = ?1
-                 WHERE id = (
-                     SELECT q.id FROM jobs q
-                     LEFT JOIN llm_models qm ON qm.id = q.model_id
-                     LEFT JOIN llm_providers qp ON qp.id = qm.provider_id
-                     WHERE q.status = 'queued'
-                       AND (
-                           coalesce(qp.protocol, 'openai_compat') != 'codex_cli'
-                           OR NOT EXISTS (
-                               SELECT 1 FROM jobs r
-                               JOIN llm_models rm ON rm.id = r.model_id
-                               JOIN llm_providers rp ON rp.id = rm.provider_id
-                               WHERE r.status = 'running' AND rp.protocol = 'codex_cli'
-                           )
-                       )
-                     ORDER BY q.id LIMIT 1
-                 )
-                 RETURNING *", [now()], job_row,
-            ).optional().map_err(Into::into)
-        })
-    }
-
     pub(crate) fn cancel_study_jobs(&self, study_id: i64) -> Result<Vec<Job>> {
         self.pool
             .write_tx(|tx| Self::cancel_study_jobs_in(tx, study_id))
     }
 
     pub(crate) fn cancel_study_jobs_in(tx: &Transaction<'_>, study_id: i64) -> Result<Vec<Job>> {
-        many(
+        let jobs = many(
             tx,
             "UPDATE jobs SET stop_reason='user_stopped', updated_at=?2,
                 finished_at=CASE WHEN status='queued' THEN ?2 ELSE finished_at END,
@@ -1270,36 +1285,9 @@ impl Store {
                 WHERE study_id=?1 AND status IN ('queued','running') RETURNING *",
             params![study_id, now()],
             job_row,
-        )
-    }
-
-    pub(crate) fn request_cancel(&self, id: i64) -> Result<Job> {
-        self.pool.write_tx(move |tx| {
-            let job = find_job(tx, id)?;
-            match job.status {
-                JobStatus::Queued => {
-                    tx.execute(
-                        "UPDATE jobs SET status = 'cancelled', stop_reason = 'user_stopped',
-                        updated_at = ?2, finished_at = ?2 WHERE id = ?1",
-                        params![id, now()],
-                    )?;
-                }
-                JobStatus::Running if job.stop_reason.is_none() => {
-                    tx.execute(
-                        "UPDATE jobs SET stop_reason = 'user_stopped', updated_at = ?2 WHERE id = ?1",
-                        params![id, now()],
-                    )?;
-                }
-                JobStatus::Running if job.stop_reason.as_deref() == Some("user_stopped") => {}
-                _ => {
-                    return Err(JobsError::Conflict(
-                        "job is already stopped or stopping".into(),
-                    ));
-                }
-            }
-            let job = find_job(tx, id)?;
-            Ok(job)
-        })
+        )?;
+        tx.execute("UPDATE tasks SET status='cancelling',state_version=state_version+1,updated_at=?,wait_reason=NULL,wait_started_at=NULL WHERE study_id=? AND kind='mining' AND status='running'",params![now(),study_id])?;
+        Ok(jobs)
     }
 
     pub(crate) fn request_retry(&self, id: i64) -> Result<Job> {
@@ -1314,7 +1302,7 @@ impl Store {
             }
             tx.execute(
                 "UPDATE jobs SET consecutive_failures = 0, error_message = NULL,
-                updated_at = ?2 WHERE id = ?1",
+                updated_at = ?2 WHERE task_id = ?1",
                 params![id, now()],
             )?;
             find_job(tx, id)
@@ -1333,7 +1321,7 @@ impl Store {
             }
             tx.execute(
                 "UPDATE jobs SET max_cost_per_factor = ?2, window_secs = ?3,
-                max_total_cost = ?4, max_total_output_tokens = ?5, updated_at = ?6 WHERE id = ?1",
+                max_total_cost = ?4, max_total_output_tokens = ?5, updated_at = ?6 WHERE task_id = ?1",
                 params![
                     id,
                     policy
@@ -1355,7 +1343,7 @@ impl Store {
     pub(crate) fn set_pid(&self, id: i64, pid: Option<u32>) -> Result<()> {
         self.pool.write_tx(move |tx| {
             tx.execute(
-                "UPDATE jobs SET current_pid = ?2, updated_at = ?3 WHERE id = ?1",
+                "UPDATE jobs SET current_pid = ?2, updated_at = ?3 WHERE task_id = ?1",
                 params![id, pid, now()],
             )?;
             Ok(())
@@ -1365,7 +1353,7 @@ impl Store {
     pub(crate) fn set_run(&self, id: i64, run_id: i64) -> Result<()> {
         self.pool.write_tx(move |tx| {
             tx.execute(
-                "UPDATE jobs SET current_run_id = ?2, updated_at = ?3 WHERE id = ?1",
+                "UPDATE jobs SET current_run_id = ?2, updated_at = ?3 WHERE task_id = ?1",
                 params![id, run_id, now()],
             )?;
             Ok(())
@@ -1377,10 +1365,9 @@ impl Store {
         mut round: RoundMetrics,
         price: impl FnOnce(&ModelPriceSchedule, &mut RoundMetrics) -> Result<()> + Send + 'static,
     ) -> Result<Option<String>> {
-        self.pool.with_writer(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut job = find_job(&tx, round.job_id)?;
-            let model = find_model(&tx, job.model_id)?;
+        self.pool.write_tx(move |tx| {
+            let mut job=find_job(tx,round.job_id)?;
+            let model = find_model(tx, job.model_id)?;
             price(&model.schedule, &mut round)?;
             let inserted = tx.execute(
                 "INSERT INTO mining_round_metrics(job_id, wave_no, run_id, round_no, recorded_at,
@@ -1399,7 +1386,7 @@ impl Store {
             job.total_cost = checked_add(job.total_cost, round.round_cost)?;
             job.total_output_tokens = job.total_output_tokens.saturating_add(round.output_tokens);
             job.active_ms = round.active_ms;
-            job.window = window_snapshot(&tx, &job)?;
+            job.window = window_snapshot(tx, &job)?;
             let policy = &job.cost_policy;
             if job.stop_reason.is_none() {
                 if policy
@@ -1431,7 +1418,7 @@ impl Store {
                      FROM accepted_attempt_fitness
                      WHERE run_id = ?2 AND round_no = ?10 AND study_id = jobs.study_id
                  ) END,
-                 error_message = NULL, updated_at = ?9 WHERE id = ?1",
+                 error_message = NULL, updated_at = ?9 WHERE task_id = ?1",
                 params![
                     job.id,
                     round.run_id,
@@ -1445,7 +1432,7 @@ impl Store {
                     round.round_no
                 ],
             )?;
-            tx.commit()?;
+
             Ok(job.stop_reason)
         })
     }
@@ -1454,7 +1441,7 @@ impl Store {
         self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE jobs SET current_pid = NULL, active_ms = max(active_ms, ?2),
-                updated_at = ?3 WHERE id = ?1",
+                updated_at = ?3 WHERE task_id = ?1",
                 params![id, active_ms, now()],
             )?;
             Ok(())
@@ -1465,7 +1452,7 @@ impl Store {
         self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE jobs SET waves_completed = waves_completed + 1, current_run_id = NULL,
-                consecutive_failures = 0, error_message = NULL, updated_at = ?2 WHERE id = ?1",
+                consecutive_failures = 0, error_message = NULL, updated_at = ?2 WHERE task_id = ?1",
                 params![id, now()],
             )?;
             Ok(())
@@ -1477,7 +1464,7 @@ impl Store {
         self.pool.write_tx(move |tx| {
             Ok(tx.query_row(
                 "UPDATE jobs SET consecutive_failures = consecutive_failures + 1,
-                error_message = ?2, updated_at = ?3 WHERE id = ?1 RETURNING consecutive_failures",
+                error_message = ?2, updated_at = ?3 WHERE task_id = ?1 RETURNING consecutive_failures",
                 params![id, message, now()],
                 |row| row.get(0),
             )?)
@@ -1492,7 +1479,7 @@ impl Store {
                 status = CASE WHEN stop_reason = 'user_stopped' THEN 'cancelled'
                     WHEN stop_reason IS NOT NULL AND ?2 IS NULL THEN 'completed' ELSE 'failed' END,
                 current_pid = NULL, error_message = ?2, finished_at = ?3, updated_at = ?3
-                WHERE id = ?1 AND status = 'running'",
+                WHERE task_id = ?1 AND status = 'running'",
                 params![id, error, now()],
             )?;
             Ok(())
@@ -1506,8 +1493,8 @@ impl Store {
     pub(crate) fn terminal_job_logs(&self) -> Result<Vec<TerminalJobLog>> {
         many(
             &self.pool.read(),
-            "SELECT id, log_path, finished_at FROM jobs
-             WHERE status IN ('completed', 'failed', 'cancelled') ORDER BY id",
+            "SELECT task_id, log_path, finished_at FROM jobs
+             WHERE status IN ('completed', 'failed', 'cancelled') ORDER BY task_id",
             [],
             |row| {
                 Ok(TerminalJobLog {
@@ -1656,16 +1643,19 @@ impl Store {
     pub fn create_provider(&self, input: &LlmProviderInput) -> Result<LlmProviderRecord> {
         validate_provider(input)?;
         let input = input.clone();
-        self.pool.write_tx(move |tx| {
+        let provider=self.pool.write_tx::<_,JobsError>(move |tx| {
             if tx.execute(
-                "INSERT INTO llm_providers(id,name,protocol,endpoint,created_at,updated_at,sort_order) VALUES (?1,?2,?3,?4,?5,?5,?6) ON CONFLICT(id) DO NOTHING",
-                params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order],
+                "INSERT INTO llm_providers(id,name,protocol,endpoint,created_at,updated_at,sort_order,max_concurrent_requests) VALUES (?1,?2,?3,?4,?5,?5,?6,coalesce(?7,CASE WHEN ?3='codex_cli' THEN 1 ELSE 4 END)) ON CONFLICT(id) DO NOTHING",
+                params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order,input.max_concurrent_requests],
             )? == 0
             {
                 return Err(JobsError::Conflict("LLM provider already exists".into()));
             }
             find_provider(tx, &input.id)
-        })
+        })?;
+        self.permits
+            .resize(&provider.id, provider.max_concurrent_requests.unwrap())?;
+        Ok(provider)
     }
 
     pub fn update_provider(&self, id: &str, input: &LlmProviderInput) -> Result<LlmProviderRecord> {
@@ -1674,14 +1664,17 @@ impl Store {
             return Err(JobsError::Invalid("provider id must match URL".into()));
         }
         let input = input.clone();
-        self.pool.write_tx(move |tx| {
+        let provider=self.pool.write_tx::<_,JobsError>(move |tx| {
             tx.execute(
-                "UPDATE llm_providers SET name=?2, protocol=?3, endpoint=?4, updated_at=?5, sort_order=?6
+                "UPDATE llm_providers SET name=?2, protocol=?3, endpoint=?4, updated_at=?5, sort_order=?6,max_concurrent_requests=coalesce(?7,max_concurrent_requests)
                  WHERE id=?1",
-                params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order],
+                params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order,input.max_concurrent_requests],
             )?;
             find_provider(tx, &input.id)
-        })
+        })?;
+        self.permits
+            .resize(&provider.id, provider.max_concurrent_requests.unwrap())?;
+        Ok(provider)
     }
 
     pub fn delete_provider(&self, id: &str) -> Result<()> {
@@ -1833,6 +1826,53 @@ impl Store {
         self.get_settings("autoscaler_settings")
     }
 
+    pub(crate) fn autoscaler_release_pending(&self) -> Result<bool> {
+        self.get_settings("autoscaler_release_pending")
+    }
+
+    pub(crate) fn release_receipt(&self, op_id: &str) -> Result<Option<crate::ReleaseSummary>> {
+        self.get_settings(&format!("autoscaler_release/{op_id}"))
+    }
+
+    pub(crate) fn save_release_in(
+        tx: &rusqlite::Transaction<'_>,
+        summary: &crate::ReleaseSummary,
+    ) -> Result<()> {
+        let inserted = tx.execute(
+            "INSERT INTO settings(key,value_json,updated_at)
+             SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM cloud_instance_ops WHERE op_id=?4)
+             ON CONFLICT(key) DO NOTHING",
+            params![
+                format!("autoscaler_release/{}", summary.op_id),
+                serde_json::to_string(summary)?,
+                now(),
+                summary.op_id,
+            ],
+        )?;
+        if inserted == 0 {
+            return Err(JobsError::Conflict("op_id already used".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_autoscaler_change(
+        &self,
+        value: &AutoscalerSettingsOverride,
+        release: Option<&crate::ReleaseSummary>,
+        configured: bool,
+    ) -> Result<()> {
+        let raw = serde_json::to_string(value)?;
+        self.pool.write_tx(|tx| {
+            Self::set_settings_in(tx, "autoscaler_settings", &raw)?;
+            if let Some(summary) = release {
+                Self::save_release_in(tx, summary)?;
+            }
+            if release.is_some() && configured {
+                Self::set_settings_in(tx, "autoscaler_release_pending", "true")?;
+            }
+            Ok(())
+        })
+    }
     pub fn set_autoscaler_settings(&self, value: &AutoscalerSettingsOverride) -> Result<()> {
         self.set_settings("autoscaler_settings", value)
     }
@@ -1852,15 +1892,17 @@ impl Store {
 
     fn set_settings(&self, key: &'static str, value: &impl Serialize) -> Result<()> {
         let raw = serde_json::to_string(value)?;
-        self.pool.write_tx(move |tx| {
-            tx.execute(
+        self.pool
+            .write_tx(move |tx| Self::set_settings_in(tx, key, &raw))
+    }
+    fn set_settings_in(tx: &rusqlite::Transaction<'_>, key: &str, raw: &str) -> Result<()> {
+        tx.execute(
                 "INSERT INTO settings(key,value_json,updated_at)
                 VALUES (?1,?2,?3)
                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
                 params![key, raw, now()],
             )?;
-            Ok(())
-        })
+        Ok(())
     }
 
     pub(crate) fn sync_error(&self, source: &PricingSource, error: &str) -> Result<()> {
@@ -2109,6 +2151,11 @@ fn insert_source(db: &Connection, input: &PricingSourceInput) -> Result<i64> {
 }
 
 fn validate_provider(input: &LlmProviderInput) -> Result<()> {
+    if input.max_concurrent_requests == Some(0) {
+        return Err(JobsError::Invalid(
+            "max_concurrent_requests must be positive".into(),
+        ));
+    }
     if input.id.is_empty()
         || !input.id.bytes().enumerate().all(|(i, b)| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && matches!(b, b'-' | b'_'))

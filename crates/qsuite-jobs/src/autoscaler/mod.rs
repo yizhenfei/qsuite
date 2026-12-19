@@ -1,3 +1,9 @@
+mod journal;
+mod solver;
+use journal::Journal;
+use qsuite_worker_proto::WorkerCapabilities;
+pub use solver::*;
+use std::sync::atomic::Ordering;
 mod aliyun;
 
 use crate::{
@@ -8,7 +14,7 @@ use aliyun::{AliyunEcsClient, CloudInstance};
 use chrono::Utc;
 use qsuite_storage::config::AutoscalerConfig;
 use qsuite_worker_proto::WorkerKind;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     sync::Mutex,
@@ -20,15 +26,35 @@ pub type UpdateAutoscalerSettingsInput = AutoscalerSettingsOverride;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AutoscalerRuntimeSettings {
+    pub scale_up_debounce_secs: u64,
+    pub target_backlog_secs: u64,
+    pub check_interval_secs: u64,
+    pub boot_timeout_secs: u64,
+    pub boot_estimate_secs: u64,
+
     pub enabled: bool,
     pub max_instances: usize,
     pub idle_shutdown_secs: u64,
     pub allow_pay_as_you_go_fallback: bool,
 }
 
+impl Default for AutoscalerRuntimeSettings {
+    fn default() -> Self {
+        Self::resolve(&Default::default(), &Default::default())
+    }
+}
 impl AutoscalerRuntimeSettings {
     fn resolve(cfg: &AutoscalerConfig, saved: &AutoscalerSettingsOverride) -> Self {
         Self {
+            scale_up_debounce_secs: saved
+                .scale_up_debounce_secs
+                .unwrap_or(cfg.scale_up_debounce_secs),
+            target_backlog_secs: saved.target_backlog_secs.unwrap_or(cfg.target_backlog_secs),
+            check_interval_secs: saved
+                .check_interval_secs
+                .unwrap_or(cfg.reconcile_interval_secs),
+            boot_timeout_secs: saved.boot_timeout_secs.unwrap_or(cfg.boot_timeout_secs),
+            boot_estimate_secs: saved.boot_estimate_secs.unwrap_or(cfg.boot_estimate_secs),
             enabled: saved.enabled.unwrap_or(cfg.enabled),
             max_instances: saved
                 .max_instances
@@ -83,6 +109,8 @@ pub struct ManagedInstanceView {
     pub vcpus: usize,
     pub memory_mb: u64,
     pub worker_connected: bool,
+    pub worker_id: Option<u64>,
+    pub session_id: Option<String>,
     pub active_batches: usize,
     pub idle_secs: Option<u64>,
     pub created_at: Option<String>,
@@ -97,18 +125,24 @@ impl ManagedInstanceView {
             self.private_ip.as_deref(),
         );
         self.worker_connected = worker.is_some();
+        self.worker_id = worker.map(|w| w.worker_id);
+        self.session_id = worker.map(|w| w.hello.session_id.clone());
         self.active_batches = worker.map_or(0, |w| w.active_batches);
     }
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AutoscalerSnapshot {
+    pub state_version: i64,
+    pub release_pending: bool,
     pub configured: bool,
     pub settings: AutoscalerRuntimeSettings,
     pub defaults: AutoscalerRuntimeSettings,
     pub provider: Option<AutoscalerProviderInfo>,
     pub desired_instances: usize,
     pub demand_cores: usize,
+    pub decision: AutoscalerDecisionSnapshot,
+    pub release_summary: Option<ReleaseSummary>,
     pub instances: Vec<ManagedInstanceView>,
     pub last_action: Option<String>,
     pub last_error: Option<String>,
@@ -128,19 +162,10 @@ fn infer_instance_vcpus(instance_type: &str) -> usize {
     }
 }
 
-pub(crate) fn candidate_cores(cfg: &AutoscalerConfig) -> usize {
-    cfg.aliyun
-        .as_ref()
-        .and_then(|a| a.instance_types.first())
-        .map_or(16, |ty| infer_instance_vcpus(ty))
-        .max(1)
-}
-
 fn matches_worker(host: &str, name: &str, ip: Option<&str>, worker: &WorkerNodeSnapshot) -> bool {
     worker.hello.kind == WorkerKind::Remote
-        && (worker.hello.name == host
-            || worker.hello.name == name
-            || ip.and_then(|s| s.parse().ok()) == Some(worker.peer_addr.ip()))
+        && (worker.hello.name == host || worker.hello.name == name)
+        && ip.and_then(|s| s.parse().ok()) == Some(worker.peer_addr.ip())
 }
 
 fn find_worker<'a>(
@@ -174,24 +199,87 @@ impl LaunchBackoff {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseSummary {
+    pub op_id: String,
+    pub worker_id: Option<u64>,
+    pub session_id: Option<String>,
+    pub instance_ids: Vec<String>,
+    pub active_batches: usize,
+}
+
+#[derive(Default, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReleaseAllInput {
+    pub preview: bool,
+    pub op_id: Option<String>,
+    #[serde(alias = "expected_state_version")]
+    pub state_version: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerActionInput {
+    pub session_id: String,
+    #[serde(alias = "expected_state_version")]
+    pub state_version: Option<u64>,
+    pub op_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum WorkerActionResult {
+    Worker(Box<WorkerNodeSnapshot>),
+    Release(ReleaseSummary),
+}
+
+fn operation_id(id: Option<&str>) -> Result<&str> {
+    id.filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    })
+    .ok_or_else(|| JobsError::Invalid("invalid or missing op_id".into()))
+}
+
+impl AutoscalerSnapshot {
+    fn summary(&self, op_id: String) -> ReleaseSummary {
+        ReleaseSummary {
+            op_id,
+            worker_id: None,
+            session_id: None,
+            instance_ids: self
+                .instances
+                .iter()
+                .map(|i| i.instance_id.clone())
+                .collect(),
+            active_batches: self.instances.iter().map(|i| i.active_batches).sum(),
+        }
+    }
+}
+
 struct State {
+    policy: ScalingPolicy,
     snapshot: AutoscalerSnapshot,
-    revision: u64,
     release_all: bool,
     reconnect_until: Option<Instant>,
     managed_workers: Vec<u64>,
     draining_ids: HashSet<String>,
-    drain_since: HashMap<String, Instant>,
+
     first_seen: HashMap<String, Instant>,
     seen_connected: HashSet<String>,
     unconnected_since: HashMap<String, Instant>,
-    idle_since: HashMap<String, Instant>,
+
     pending: HashMap<String, CloudInstance>,
     backoff: LaunchBackoff,
 }
 
 pub(crate) struct CloudAutoscaler {
     pub wake: Notify,
+    serial: Mutex<()>,
+    pool: qsuite_storage::sqlite::SqlitePool,
     reconnect_grace: Duration,
     client: Option<AliyunEcsClient>,
     overrides: Mutex<AutoscalerSettingsOverride>,
@@ -217,19 +305,26 @@ impl CloudAutoscaler {
             AliyunEcsClient::new(c.clone(), token)
         });
         let overrides = store.get_autoscaler_settings()?;
+        let release_all = store.autoscaler_release_pending()?;
         let snapshot = AutoscalerSnapshot {
+            state_version: Utc::now().timestamp_micros(),
+            release_pending: release_all,
             configured: provider.is_some(),
             settings: AutoscalerRuntimeSettings::resolve(config, &overrides),
             defaults: AutoscalerRuntimeSettings::resolve(config, &Default::default()),
             provider,
             desired_instances: 0,
             demand_cores: 0,
+            decision: Default::default(),
+            release_summary: None,
             instances: vec![],
             last_action: None,
             last_error: None,
         };
         Ok(Self {
             wake: Notify::new(),
+            serial: Mutex::new(()),
+            pool: store.pool().clone(),
             reconnect_grace: Duration::from_secs(
                 config
                     .reconcile_interval_secs
@@ -240,16 +335,14 @@ impl CloudAutoscaler {
             overrides: Mutex::new(overrides),
             state: Mutex::new(State {
                 snapshot,
-                revision: 0,
-                release_all: false,
+                release_all,
                 reconnect_until: None,
                 managed_workers: vec![],
                 draining_ids: Default::default(),
-                drain_since: Default::default(),
                 first_seen: Default::default(),
                 seen_connected: Default::default(),
                 unconnected_since: Default::default(),
-                idle_since: Default::default(),
+                policy: Default::default(),
                 pending: Default::default(),
                 backoff: Default::default(),
             }),
@@ -266,25 +359,62 @@ impl CloudAutoscaler {
         }
     }
 
-    pub fn next_delay(&self, interval: Duration) -> Duration {
+    pub fn next_delay(&self) -> Duration {
         let state = self.state.lock().unwrap();
         let now = Instant::now();
+        let settings = &state.snapshot.settings;
+        let interval = Duration::from_secs(settings.check_interval_secs.max(1));
+        let debounce = state
+            .policy
+            .gap_since
+            .filter(|_| state.snapshot.decision.reason == "debouncing")
+            .map(|since| since + Duration::from_secs(settings.scale_up_debounce_secs));
+        let idle = state
+            .policy
+            .idle_since
+            .values()
+            .map(|since| *since + Duration::from_secs(settings.idle_shutdown_secs));
         let disc_deadlines = state
             .unconnected_since
             .iter()
             .filter(|(id, _)| state.seen_connected.contains(*id))
             .map(|(_, since)| *since + self.reconnect_grace);
-        [state.backoff.until, state.reconnect_until]
+        [state.backoff.until, state.reconnect_until, debounce]
             .into_iter()
             .flatten()
             .chain(disc_deadlines)
+            .chain(idle)
             .filter_map(|t| t.checked_duration_since(now))
             .fold(interval, Duration::min)
     }
 
     pub fn snapshot(&self, cluster: &WorkerCluster) -> AutoscalerSnapshot {
         let mut snapshot = self.state.lock().unwrap().snapshot.clone();
-        if !snapshot.instances.is_empty() {
+        if !snapshot.configured {
+            let (demand, live, boot) = cluster.scaling_snapshot();
+            let pool: Vec<_> = live
+                .workers
+                .iter()
+                .flat_map(|worker| worker_capacity(worker, &demand))
+                .chain(boot)
+                .collect();
+            let candidate = Capacity {
+                threads: 0,
+                memory_mb: 0,
+                ready_secs: snapshot.settings.boot_estimate_secs as f64,
+                capabilities: WorkerCapabilities::new(false),
+            };
+            snapshot.decision = ScalingPolicy::default().decide(
+                Instant::now(),
+                &snapshot.settings,
+                demand,
+                &pool,
+                &candidate,
+                0,
+            );
+            snapshot.demand_cores = (snapshot.decision.demand_core_secs.ceil() as usize)
+                .div_ceil(snapshot.settings.target_backlog_secs.max(1) as usize);
+        } else if !snapshot.instances.is_empty() {
             let live = cluster.snapshot();
             for inst in &mut snapshot.instances {
                 inst.overlay_worker(&live.workers);
@@ -299,57 +429,233 @@ impl CloudAutoscaler {
         cfg: &AutoscalerConfig,
         cluster: &WorkerCluster,
         input: UpdateAutoscalerSettingsInput,
-        release: bool,
+        release: Option<ReleaseAllInput>,
     ) -> Result<AutoscalerSnapshot> {
-        if input.max_instances.is_some_and(|n| n > 16) {
-            return Err(JobsError::Invalid("最大云算力机台数须为 0–16".into()));
+        for (field, value, min, max) in [
+            (
+                "max_instances",
+                input.max_instances.map(|v| v as u64),
+                0,
+                16,
+            ),
+            ("idle_shutdown_secs", input.idle_shutdown_secs, 60, 86400),
+            ("target_backlog_secs", input.target_backlog_secs, 1, 86400),
+            ("check_interval_secs", input.check_interval_secs, 5, 300),
+            ("boot_timeout_secs", input.boot_timeout_secs, 60, 1800),
+            (
+                "scale_up_debounce_secs",
+                input.scale_up_debounce_secs,
+                0,
+                86400,
+            ),
+            ("boot_estimate_secs", input.boot_estimate_secs, 0, 86400),
+        ] {
+            if value.is_some_and(|n| !(min..=max).contains(&n)) {
+                return Err(JobsError::Invalid(format!("{field} out of range")));
+            }
         }
-        if input
-            .idle_shutdown_secs
-            .is_some_and(|n| !(60..=86400).contains(&n))
-        {
-            return Err(JobsError::Invalid(
-                "空闲自动释放等待须为 60–86400 秒".into(),
-            ));
+        let _guard = self.serial.lock().unwrap();
+        let mut current = self.snapshot(cluster);
+        let summary = if let Some(request) = &release {
+            if request.preview {
+                current.release_summary =
+                    Some(current.summary(request.op_id.clone().unwrap_or_default()));
+                return Ok(current);
+            }
+            let id = operation_id(request.op_id.as_deref())?;
+            if let Some(receipt) = store.release_receipt(id)? {
+                if receipt.worker_id.is_some() {
+                    return Err(JobsError::Conflict("op_id already used".into()));
+                }
+                current.release_summary = Some(receipt);
+                return Ok(current);
+            }
+            Some(current.summary(id.to_owned()))
+        } else {
+            None
+        };
+        let expected = release
+            .as_ref()
+            .and_then(|r| r.state_version)
+            .or(input.state_version);
+        if expected.is_some_and(|v| v != current.state_version) {
+            return Err(JobsError::Conflict("autoscaler state changed".into()));
         }
         let mut saved = self.overrides.lock().unwrap();
         let next = AutoscalerSettingsOverride {
-            enabled: if release {
+            state_version: Some(current.state_version + 1),
+            enabled: if release.is_some() {
                 Some(false)
             } else {
                 input.enabled.or(saved.enabled)
             },
+            scale_up_debounce_secs: input
+                .scale_up_debounce_secs
+                .or(saved.scale_up_debounce_secs),
+            target_backlog_secs: input.target_backlog_secs.or(saved.target_backlog_secs),
+            check_interval_secs: input.check_interval_secs.or(saved.check_interval_secs),
+            boot_timeout_secs: input.boot_timeout_secs.or(saved.boot_timeout_secs),
+            boot_estimate_secs: input.boot_estimate_secs.or(saved.boot_estimate_secs),
             max_instances: input.max_instances.or(saved.max_instances),
             idle_shutdown_secs: input.idle_shutdown_secs.or(saved.idle_shutdown_secs),
             allow_pay_as_you_go_fallback: input
                 .allow_pay_as_you_go_fallback
                 .or(saved.allow_pay_as_you_go_fallback),
         };
-        store.set_autoscaler_settings(&next)?;
+        store.save_autoscaler_change(&next, summary.as_ref(), current.configured)?;
         *saved = next;
         let mut state = self.state.lock().unwrap();
         state.snapshot.settings = AutoscalerRuntimeSettings::resolve(cfg, &saved);
-        state.revision += 1;
-        self.interrupt();
+        state.snapshot.state_version += 1;
+        cluster.cloud_enabled.store(
+            self.client.is_some()
+                && state.snapshot.settings.enabled
+                && state.snapshot.settings.max_instances > 0,
+            Ordering::Release,
+        );
         state.backoff = Default::default();
         state.snapshot.last_error = None;
         if !state.snapshot.settings.enabled || state.snapshot.settings.max_instances == 0 {
             state.snapshot.desired_instances = 0;
         }
-        if release {
-            state.release_all = true;
-            for &worker_id in &state.managed_workers {
-                cluster.drain_worker(worker_id);
+        if release.is_some() {
+            state.release_all = current.configured;
+            state.snapshot.release_pending = current.configured;
+            let live = cluster.snapshot();
+            for w in &live.workers {
+                if state
+                    .snapshot
+                    .instances
+                    .iter()
+                    .any(|i| matches_worker(&i.name, &i.instance_name, i.private_ip.as_deref(), w))
+                {
+                    cluster.drain_worker(w.worker_id);
+                }
             }
             let state = &mut *state;
             for instance in &mut state.snapshot.instances {
+                instance.overlay_worker(&live.workers);
                 state.draining_ids.insert(instance.instance_id.clone());
                 instance.lifecycle = ManagedInstanceLifecycle::Draining;
             }
+            state.snapshot.release_summary = summary;
             state.snapshot.last_action = Some("已暂停自动扩缩容，正在排空并释放全部云实例".into());
         }
+        drop(state);
         self.wake.notify_one();
-        Ok(state.snapshot.clone())
+        cluster.changed();
+        Ok(self.snapshot(cluster))
+    }
+
+    pub fn release_worker(
+        &self,
+        store: &Store,
+        cluster: &WorkerCluster,
+        id: u64,
+        input: WorkerActionInput,
+    ) -> Result<ReleaseSummary> {
+        let op_id = operation_id(input.op_id.as_deref())?;
+        let _guard = self.serial.lock().unwrap();
+        if let Some(summary) = store.release_receipt(op_id)? {
+            if summary.worker_id == Some(id)
+                && summary.session_id.as_deref() == Some(input.session_id.as_str())
+            {
+                return Ok(summary);
+            }
+            return Err(JobsError::Conflict("op_id already used".into()));
+        }
+        let live = cluster.snapshot();
+        let worker = live
+            .workers
+            .iter()
+            .find(|w| w.worker_id == id)
+            .ok_or(JobsError::NotFound("worker"))?;
+        if worker.hello.session_id != input.session_id {
+            return Err(JobsError::Conflict("worker session changed".into()));
+        }
+        let conflict = || JobsError::Conflict("worker has no unique managed instance".into());
+        let client = self.client.as_ref().ok_or_else(conflict)?;
+        let instances = client
+            .describe_managed_instances(None)
+            .map_err(|e| JobsError::External(e.to_string()))?;
+        let mut matching = instances.iter().filter(|i| {
+            matches_worker(
+                &i.host_name,
+                &i.instance_name,
+                i.private_ip.as_deref(),
+                worker,
+            )
+        });
+        let inst = matching.next().ok_or_else(conflict)?;
+        if matching.next().is_some() || client.validate_owned(inst).is_err() {
+            return Err(conflict());
+        }
+        let mut state = self.state.lock().unwrap();
+        let target = &inst.instance_id;
+        if state.draining_ids.contains(target) || state.release_all {
+            return Err(JobsError::Conflict("instance already releasing".into()));
+        }
+        let mut summary = ReleaseSummary {
+            op_id: op_id.to_owned(),
+            worker_id: Some(id),
+            session_id: Some(input.session_id.clone()),
+            instance_ids: vec![target.clone()],
+            active_batches: 0,
+        };
+        let version = state.snapshot.state_version + 1;
+        cluster.release_worker(id, &input.session_id, input.state_version, |workers| {
+            let mut sessions = workers.iter().filter(|w| {
+                matches_worker(
+                    &inst.host_name,
+                    &inst.instance_name,
+                    inst.private_ip.as_deref(),
+                    w,
+                )
+            });
+            let current = sessions.next().ok_or_else(conflict)?;
+            if current.worker_id != id || sessions.next().is_some() {
+                return Err(conflict());
+            }
+            summary.active_batches = current.active_batches;
+            let now = Utc::now().to_rfc3339();
+            let op = qsuite_storage::tasks::CloudInstanceOp {
+                op_id: op_id.to_owned(),
+                config_version: version,
+                op_kind: "delete".into(),
+                provider: "aliyun".into(),
+                billing_kind: Some(
+                    match inst.billing() {
+                        CloudBillingKind::Spot => "spot",
+                        CloudBillingKind::PayAsYouGo => "pay_as_you_go",
+                    }
+                    .into(),
+                ),
+                instance_type: Some(inst.instance_type.clone()),
+                cloud_instance_id: Some(target.clone()),
+                status: "pending".into(),
+                error_message: None,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            self.pool.write_tx::<_, JobsError>(|tx| {
+                Store::save_release_in(tx, &summary)?;
+                qsuite_storage::tasks::TaskStore::upsert_cloud_instance_op_in(tx, &op)?;
+                Ok(())
+            })
+        })?;
+        state.draining_ids.insert(target.clone());
+        state.snapshot.state_version = version;
+        if let Some(view) = state
+            .snapshot
+            .instances
+            .iter_mut()
+            .find(|i| &i.instance_id == target)
+        {
+            view.lifecycle = ManagedInstanceLifecycle::Draining;
+        }
+        state.snapshot.last_action = Some(format!("正在排空并释放云实例 {target}"));
+        self.wake.notify_one();
+        Ok(summary)
     }
 
     pub fn error(&self, error: JobsError) {
@@ -367,9 +673,11 @@ impl Node<'_> {
         self.worker
             .map_or_else(
                 || {
-                    self.inst
-                        .cpu
-                        .max(infer_instance_vcpus(&self.inst.instance_type))
+                    if self.inst.cpu > 0 {
+                        self.inst.cpu
+                    } else {
+                        infer_instance_vcpus(&self.inst.instance_type)
+                    }
                 },
                 |w| w.hello.compute_threads,
             )
@@ -406,8 +714,11 @@ impl Node<'_> {
             },
             memory_mb: inst.memory,
             worker_connected: self.worker.is_some(),
+            worker_id: self.worker.map(|w| w.worker_id),
+            session_id: self.worker.map(|w| w.hello.session_id.clone()),
             active_batches: self.worker.map_or(0, |w| w.active_batches),
             idle_secs: state
+                .policy
                 .idle_since
                 .get(id)
                 .map(|since| now.duration_since(*since).as_secs()),
@@ -416,30 +727,48 @@ impl Node<'_> {
     }
 }
 
-fn desired_instances(
-    settings: &AutoscalerRuntimeSettings,
-    uncovered_cores: usize,
-    nodes: &[&Node<'_>],
-    candidate_cores: usize,
-) -> usize {
-    if !settings.enabled || settings.max_instances == 0 || uncovered_cores == 0 {
-        return 0;
+fn estimated_memory(ty: &str) -> u64 {
+    let ratio = match ty.split('.').nth(1).and_then(|s| s.chars().next()) {
+        Some('r') => 8192,
+        Some('g') => 4096,
+        _ => 2048,
+    };
+    infer_instance_vcpus(ty) as u64 * ratio * 4 / 5
+}
+
+fn worker_capacity(w: &WorkerNodeSnapshot, d: &crate::SchedulerDemandSnapshot) -> Vec<Capacity> {
+    if w.state != WorkerState::Active {
+        return vec![];
     }
-    let mut remaining = uncovered_cores;
-    for (index, node) in nodes.iter().enumerate() {
-        remaining = remaining.saturating_sub(node.cores());
-        if remaining == 0 {
-            return (index + 1).min(settings.max_instances);
-        }
+    let threads = match w.telemetry.effective_threads {
+        0 => w.hello.compute_threads,
+        n => n.min(w.hello.compute_threads),
+    };
+    let mut free = Capacity {
+        threads,
+        ready_secs: 0.,
+        memory_mb: w.hello.memory_limit_mb,
+        capabilities: w.hello.capabilities.clone(),
+    };
+    let mut pool = vec![];
+    for &(threads, ready_secs) in d.releases.get(&w.worker_id).into_iter().flatten() {
+        let threads = threads.min(free.threads);
+        free.threads -= threads;
+        pool.push(Capacity {
+            threads,
+            ready_secs,
+            ..free.clone()
+        });
     }
-    (nodes.len() + remaining.div_ceil(candidate_cores)).min(settings.max_instances)
+    pool.push(free);
+    pool
 }
 
 struct Plan {
-    revision: u64,
     launches: usize,
     fallback: bool,
     delete: Vec<CloudInstance>,
+    min_memory_mb: u64,
 }
 
 impl State {
@@ -447,35 +776,32 @@ impl State {
         &mut self,
         cfg: &JobsConfig,
         cluster: &WorkerCluster,
-        demand: usize,
+        pending_ops: &[qsuite_storage::tasks::CloudInstanceOp],
         mut instances: Vec<CloudInstance>,
     ) -> Plan {
         let now = Instant::now();
         let utc = Utc::now();
         let config = &cfg.autoscaler;
         let settings = &self.snapshot.settings;
-        let boot = config.boot_timeout_secs;
-        let cluster_status = cluster.snapshot();
+        let boot = settings.boot_timeout_secs;
+        let (demand, cluster_status, local_boot) = cluster.scaling_snapshot();
         let workers = &cluster_status.workers;
 
         for inst in &instances {
             self.pending.remove(&inst.instance_id);
         }
-        self.pending.retain(|_, i| {
-            i.created_at
-                .is_some_and(|t| (utc - t).num_seconds() < boot as i64)
-        });
         instances.extend(self.pending.values().cloned());
         let ids: HashSet<_> = instances.iter().map(|i| i.instance_id.as_str()).collect();
         self.first_seen.retain(|id, _| ids.contains(id.as_str()));
         self.seen_connected.retain(|id| ids.contains(id.as_str()));
         self.unconnected_since
             .retain(|id, _| ids.contains(id.as_str()));
-        self.idle_since.retain(|id, _| ids.contains(id.as_str()));
+        self.policy
+            .idle_since
+            .retain(|id, _| ids.contains(id.as_str()));
         self.draining_ids.retain(|id| ids.contains(id.as_str()));
-        self.drain_since.retain(|id, _| ids.contains(id.as_str()));
+
         self.managed_workers.clear();
-        let mut manual_cores = 0usize;
         for worker in workers
             .iter()
             .filter(|w| w.hello.kind == WorkerKind::Remote)
@@ -489,8 +815,6 @@ impl State {
                 )
             }) {
                 self.managed_workers.push(worker.worker_id);
-            } else if worker.state == WorkerState::Active {
-                manual_cores = manual_cores.saturating_add(worker.hello.compute_threads.max(1));
             }
         }
         let nodes: Vec<_> = instances
@@ -505,10 +829,14 @@ impl State {
                 ),
             })
             .collect();
-        let reconnect_grace = config
-            .reconcile_interval_secs
-            .saturating_mul(4)
-            .clamp(6, 90);
+        for op in pending_ops {
+            if op.op_kind == "delete"
+                && let Some(id) = &op.cloud_instance_id
+            {
+                self.draining_ids.insert(id.clone());
+            }
+        }
+        let reconnect_grace = settings.check_interval_secs.saturating_mul(4).clamp(6, 90);
         for node in &nodes {
             let inst = node.inst;
             let id = &inst.instance_id;
@@ -538,7 +866,11 @@ impl State {
                 self.draining_ids.insert(id.clone());
             }
         }
-        self.release_all = false;
+        let unresolved = pending_ops
+            .iter()
+            .filter(|op| op.op_kind == "create")
+            .count();
+
         let mut available: Vec<_> = nodes
             .iter()
             .filter(|n| !self.draining_ids.contains(&n.inst.instance_id))
@@ -546,9 +878,12 @@ impl State {
         available.sort_by_key(|n| {
             (
                 n.worker.is_none_or(|w| w.state != WorkerState::Active),
-                n.worker.is_none_or(|w| w.active_batches == 0),
+                n.worker
+                    .is_none_or(|w| w.active_batches == 0 && w.telemetry.warm_scopes.is_empty()),
+                std::cmp::Reverse(n.cores()),
                 std::cmp::Reverse(
-                    self.idle_since
+                    self.policy
+                        .idle_since
                         .get(&n.inst.instance_id)
                         .copied()
                         .unwrap_or(now),
@@ -556,69 +891,152 @@ impl State {
                 &n.inst.instance_id,
             )
         });
-        if settings.enabled && available.len() > settings.max_instances {
+        if available.len() > settings.max_instances {
             for node in available.drain(settings.max_instances..) {
                 self.draining_ids.insert(node.inst.instance_id.clone());
             }
         }
-        let desired = desired_instances(
-            settings,
-            demand.saturating_sub(manual_cores),
-            &available,
-            candidate_cores(config),
-        );
-        self.snapshot.desired_instances = desired;
-        self.snapshot.demand_cores = demand;
-        for (index, node) in available.iter().enumerate() {
-            let id = &node.inst.instance_id;
-            if index < desired || node.worker.is_none_or(|w| w.active_batches > 0) {
-                self.idle_since.remove(id);
+        let mut pool: Vec<_> = workers
+            .iter()
+            .filter(|w| {
+                !self.managed_workers.contains(&w.worker_id)
+                    && (w.hello.kind == WorkerKind::Remote
+                        || cluster_status.local_max_concurrent_jobs > 0)
+            })
+            .flat_map(|w| worker_capacity(w, &demand))
+            .chain(local_boot)
+            .collect();
+        let min_memory_mb = demand
+            .work
+            .iter()
+            .map(|w| w.min_memory_mb)
+            .max()
+            .unwrap_or(0);
+        let ty = config.aliyun.as_ref().and_then(|a| {
+            a.instance_types
+                .iter()
+                .find(|ty| estimated_memory(ty) >= min_memory_mb)
+        });
+        let candidate = Capacity {
+            threads: ty.map_or(0, |ty| infer_instance_vcpus(ty)),
+            memory_mb: ty.map_or(0, |ty| estimated_memory(ty)),
+            capabilities: WorkerCapabilities::new(true),
+            ready_secs: settings.boot_estimate_secs as f64,
+        };
+        let mut surplus = HashSet::new();
+        let mut candidates = vec![];
+        let mut groups = Vec::new();
+        for node in &available {
+            let start = pool.len();
+            if let Some(w) = node.worker {
+                pool.extend(worker_capacity(w, &demand));
             } else {
-                let since = *self.idle_since.entry(id.clone()).or_insert(now);
-                if now.duration_since(since).as_secs() >= settings.idle_shutdown_secs {
-                    self.draining_ids.insert(id.clone());
+                let age = node.inst.created_at.map_or_else(
+                    || {
+                        now.duration_since(self.first_seen[&node.inst.instance_id])
+                            .as_secs()
+                    },
+                    |t| (utc - t).num_seconds().max(0) as u64,
+                );
+                pool.push(Capacity {
+                    threads: node.cores(),
+                    ready_secs: settings.boot_estimate_secs.saturating_sub(age).max(1) as f64,
+                    memory_mb: if node.inst.memory == 0 {
+                        estimated_memory(&node.inst.instance_type)
+                    } else {
+                        node.inst.memory * 4 / 5
+                    },
+                    capabilities: WorkerCapabilities::new(true),
+                });
+            }
+            groups.push(start..pool.len());
+        }
+        let retained = solver::retained(&demand, &pool, &groups, settings.target_backlog_secs);
+        for (node, &keep) in available.iter().zip(&retained) {
+            let id = &node.inst.instance_id;
+            let extra = !keep;
+            if extra {
+                candidates.push(id.clone());
+                if let Some(w) = node.worker {
+                    surplus.insert(w.worker_id);
                 }
             }
+            if self.policy.idle_expired(
+                id,
+                extra && node.worker.is_some_and(|w| w.active_batches == 0),
+                now,
+                settings.idle_shutdown_secs,
+            ) {
+                self.draining_ids.insert(id.clone());
+            }
         }
+        cluster.concentrate(surplus);
+        let mut decision =
+            self.policy
+                .decide(now, settings, demand, &pool, &candidate, nodes.len());
+        decision.scale_down_candidates = candidates;
+        decision.pending_operations = pending_ops.len();
+        if unresolved > 0
+            || self.backoff.until.is_some_and(|t| t > now)
+            || (self.release_all && !nodes.is_empty() && decision.requested_instances > 0)
+        {
+            decision.requested_instances = 0;
+            decision.projected_eta_secs = decision.eta_secs;
+            decision.reason = if unresolved > 0 || self.release_all {
+                "reconciling"
+            } else {
+                "backoff"
+            }
+            .into();
+        }
+        self.snapshot.demand_cores = (decision.demand_core_secs.ceil() as usize)
+            .div_ceil(settings.target_backlog_secs.max(1) as usize);
+        self.snapshot.desired_instances =
+            retained.iter().filter(|&&keep| keep).count() + decision.requested_instances;
+        self.snapshot.decision = decision;
         let mut delete = vec![];
         for node in &nodes {
             let id = &node.inst.instance_id;
             if !self.draining_ids.contains(id) {
                 continue;
             }
-            self.idle_since.remove(id);
-            let since = *self.drain_since.entry(id.clone()).or_insert(now);
-            if let Some(w) = node.worker {
+            self.policy.idle_since.remove(id);
+            let mut busy = false;
+            for w in workers.iter().filter(|w| {
+                matches_worker(
+                    &node.inst.host_name,
+                    &node.inst.instance_name,
+                    node.inst.private_ip.as_deref(),
+                    w,
+                )
+            }) {
                 if w.state == WorkerState::Active {
                     cluster.drain_worker(w.worker_id);
-                    continue;
+                    busy = true;
                 }
-                if w.active_batches > 0
-                    && now.duration_since(since).as_secs() < cfg.shutdown_grace_secs
-                {
-                    continue;
-                }
+                busy |= w.active_batches > 0;
             }
-            if !self.pending.contains_key(id) {
+            if !busy && !self.pending.contains_key(id) {
                 delete.push(node.inst.clone());
             }
         }
-        self.snapshot.instances = nodes.iter().map(|n| n.view(self, now)).collect();
-        // Hard global cap: count ALL managed instances (including draining/initializing)
-        // against max_instances so failed/pending deletions can NEVER cause instance count explosion.
-        let total_managed = nodes.len();
-        let launches = if self.backoff.until.is_some_and(|t| t > now) {
-            0
-        } else {
-            desired
-                .min(settings.max_instances)
-                .saturating_sub(total_managed)
-        };
+        let views: Vec<_> = nodes.iter().map(|n| n.view(self, now)).collect();
+        let identity = |i: &ManagedInstanceView| (i.instance_id.clone(), i.lifecycle, i.worker_id);
+        if self
+            .snapshot
+            .instances
+            .iter()
+            .map(identity)
+            .ne(views.iter().map(identity))
+        {
+            self.snapshot.state_version += 1;
+        }
+        self.snapshot.instances = views;
         Plan {
-            revision: self.revision,
-            launches,
+            launches: self.snapshot.decision.requested_instances,
             fallback: settings.allow_pay_as_you_go_fallback,
             delete,
+            min_memory_mb,
         }
     }
 }
@@ -628,30 +1046,101 @@ impl CloudAutoscaler {
         &self,
         cfg: &JobsConfig,
         cluster: &WorkerCluster,
-        demand: impl FnOnce() -> Result<usize>,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<()> {
         let Some(client) = &self.client else {
             return Ok(());
         };
+        let _guard = self.serial.lock().unwrap();
         client.resume();
         let stopping = || *shutdown.borrow() || shutdown.has_changed().is_err();
         if stopping() {
             return Ok(());
         }
-        let instances = client
-            .describe_managed_instances()
+        let mut instances = client
+            .describe_managed_instances(None)
             .map_err(|e| JobsError::External(e.to_string()))?;
-        let demand = demand()?;
+        let mut error = None;
+        instances.retain(|i| match client.validate_owned(i) {
+            Ok(()) => true,
+            Err(e) => {
+                error = Some(e.to_string());
+                false
+            }
+        });
+
+        let journal = Journal {
+            pool: self.pool.clone(),
+            version: self.state.lock().unwrap().snapshot.state_version,
+        };
+        let mut pending = Vec::new();
+        let timeout = self
+            .state
+            .lock()
+            .unwrap()
+            .snapshot
+            .settings
+            .boot_timeout_secs;
+        for op in journal.reconcile(&instances)? {
+            let age = chrono::DateTime::parse_from_rfc3339(&op.created_at)
+                .map_or(0, |t| (Utc::now() - t.to_utc()).num_seconds().max(0) as u64);
+            if op.op_kind != "create" || age < timeout || error.is_some() {
+                pending.push(op);
+                continue;
+            }
+            let found = client
+                .describe_managed_instances(Some(&op.op_id))
+                .map_err(|e| JobsError::External(e.to_string()))?;
+            if found.is_empty() {
+                if let Some(id) = &op.cloud_instance_id {
+                    self.state.lock().unwrap().pending.remove(id);
+                }
+                journal.finish(
+                    op,
+                    "absent",
+                    Some("启动超时，按所有权与操作标签复查无实例".into()),
+                )?;
+            } else {
+                pending.push(op);
+            }
+        }
         let plan = {
             let mut state = self.state.lock().unwrap();
             if stopping() {
                 return Ok(());
             }
             client.resume();
-            state.plan(cfg, cluster, demand, instances)
+            cluster.cloud_enabled.store(
+                state.snapshot.settings.enabled && state.snapshot.settings.max_instances > 0,
+                Ordering::Release,
+            );
+            let mut plan = state.plan(cfg, cluster, &pending, instances);
+            if error.is_some() {
+                plan.launches = 0;
+                state.snapshot.decision.requested_instances = 0;
+                state.snapshot.decision.reason = "ownership_mismatch".into();
+            }
+            if state.release_all && state.snapshot.instances.is_empty() && pending.is_empty() {
+                self.pool.write_tx(|tx| {
+                    tx.execute(
+                        "DELETE FROM settings WHERE key='autoscaler_release_pending'",
+                        [],
+                    )
+                })?;
+                state.release_all = false;
+                state.snapshot.release_pending = false;
+                state.snapshot.state_version += 1;
+            }
+            let d = &state.snapshot.decision;
+            journal.audit(
+                d,
+                &plan.delete,
+                d.reason == "at_capacity"
+                    && d.gap_duration_secs >= state.snapshot.settings.scale_up_debounce_secs,
+            )?;
+            plan
         };
-        let mut error = None;
+
         for inst in plan.delete {
             if stopping() {
                 return Ok(());
@@ -663,25 +1152,46 @@ impl CloudAutoscaler {
                     &inst.instance_name,
                     inst.private_ip.as_deref(),
                     w,
-                ) && w.state == WorkerState::Active
+                ) && (w.state == WorkerState::Active || w.active_batches > 0)
             }) {
                 self.wake.notify_one();
                 continue;
             }
+            let id = &inst.instance_id;
+            let op = if let Some(op) = pending
+                .iter()
+                .find(|o| o.op_kind == "delete" && o.cloud_instance_id.as_ref() == Some(id))
+            {
+                let age = chrono::DateTime::parse_from_rfc3339(&op.updated_at)
+                    .map_or(30, |t| (Utc::now() - t.to_utc()).num_seconds());
+                if age < 30 && (op.status == "accepted" || op.error_message.is_some()) {
+                    continue;
+                }
+                op.clone()
+            } else {
+                let token =
+                    aliyun::random_hex::<16>().map_err(|e| JobsError::External(e.to_string()))?;
+                let billing = match inst.billing() {
+                    CloudBillingKind::Spot => "spot",
+                    CloudBillingKind::PayAsYouGo => "pay_as_you_go",
+                };
+                journal.begin(&token, billing, &inst.instance_type, Some(id))?
+            };
             match client.delete_managed_instance(&inst) {
                 Ok(()) => {
-                    let mut state = self.state.lock().unwrap();
-                    state
-                        .snapshot
-                        .instances
-                        .retain(|i| i.instance_id != inst.instance_id);
-                    state.snapshot.last_action = Some(format!("已释放云实例 {}", inst.instance_id));
+                    journal.finish(op, "accepted", None)?;
+                    self.state.lock().unwrap().snapshot.last_action =
+                        Some(format!("已请求释放云实例 {id}"));
+                    self.wake.notify_one();
                 }
-                Err(e) => error = Some(e.to_string()),
+                Err(e) => {
+                    journal.finish(op, "pending", Some(e.to_string()))?;
+                    error = Some(e.to_string());
+                }
             }
         }
         for _ in 0..plan.launches {
-            if stopping() || self.state.lock().unwrap().revision != plan.revision {
+            if stopping() {
                 return Ok(());
             }
             let port = cfg
@@ -696,7 +1206,8 @@ impl CloudAutoscaler {
                 .as_ref()
                 .and_then(|c| c.auth_token.as_deref())
                 .ok_or_else(|| JobsError::Invalid("未配置节点令牌".into()))?;
-            let result = client.launch_worker(plan.fallback, port, token);
+            let result =
+                client.launch_worker(plan.fallback, port, token, &journal, plan.min_memory_mb);
             let mut state = self.state.lock().unwrap();
             match result {
                 Ok(launched) => {
@@ -724,20 +1235,27 @@ impl CloudAutoscaler {
                         worker: None,
                     }
                     .view(&state, Instant::now());
+                    state.snapshot.decision.pending_operations += 1;
                     state.snapshot.instances.push(view);
+                    state.snapshot.state_version += 1;
                     state.pending.insert(inst.instance_id.clone(), inst);
                 }
                 Err(e) => {
-                    if state.revision == plan.revision {
-                        state.backoff.fail();
-                        state.snapshot.last_error = Some(e.to_string());
-                    }
+                    journal.failure_alert(true)?;
+                    state.backoff.fail();
+                    state.snapshot.last_error = Some(e.to_string());
                     return Ok(());
                 }
             }
         }
         let mut state = self.state.lock().unwrap();
-        if state.revision == plan.revision && (state.backoff.until.is_none() || error.is_some()) {
+        if state.backoff.until.is_some_and(|t| t <= Instant::now()) {
+            state.backoff.until = None;
+        }
+        if state.backoff.until.is_none() || error.is_some() {
+            journal.failure_alert(
+                error.is_some() || pending.iter().any(|op| op.error_message.is_some()),
+            )?;
             state.snapshot.last_error = error;
         }
         Ok(())
@@ -752,19 +1270,26 @@ fn live_worker_overlay_tracks_batches_and_disconnects() {
         instance_id: "id".into(),
         instance_type: String::new(),
         zone_id: String::new(),
-        private_ip: None,
+        private_ip: Some("127.0.0.1".into()),
         billing: CloudBillingKind::Spot,
         lifecycle: ManagedInstanceLifecycle::Running,
         vcpus: 2,
         memory_mb: 1024,
         worker_connected: false,
+        worker_id: None,
+        session_id: None,
         active_batches: 0,
         idle_secs: None,
         created_at: None,
     };
     let mut worker = WorkerNodeSnapshot {
+        state_version: 1,
         worker_id: 1,
         hello: qsuite_worker_proto::WorkerHello {
+            worker_id: "cloud-name".into(),
+            session_id: "test-session".into(),
+            memory_limit_mb: 768,
+            capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
             name: "cloud-name".into(),
             kind: WorkerKind::Remote,
             build_id: String::new(),

@@ -17,7 +17,10 @@ export type AppRoute =
   | { view: 'strategy'; strategyId: number }
   | { view: 'studies'; status: StudyFilter }
   | StudyRoute
-  | { view: 'tasks'; tab: TaskTab }
+  | { view: 'tasks'; id?: number }
+  | { view: 'workers'; id?: string }
+  | { view: 'autoscaler' | 'alerts' }
+  | { view: 'curation'; tab: TaskTab }
   | { view: 'maintenance'; tab: MaintenanceTab }
   | { view: 'pricing' }
   | { view: 'settings' };
@@ -44,9 +47,15 @@ export function parseRoute(pathname: string): AppRoute {
           jobTab: 'running', factorTab: 'all' };
       }
       return { view: 'studies', status: sub === 'completed' || sub === 'voided' || sub === 'all' ? sub : 'active' };
+    case 'workers': return { view: head, id: sub };
+    case 'alerts':
+    case 'autoscaler': return { view: head };
     case 'tasks':
+      if (!sub || /^\d+$/.test(sub)) return { view: head, id: Number(sub) || undefined };
+      return { view: 'curation', tab: taskTabs.find(t => t === sub) ?? 'all' };
+    case 'curation':
       return {
-        view: 'tasks',
+        view: 'curation',
         tab: taskTabs.includes(sub as TaskTab) ? (sub as TaskTab) : 'all',
       };
     case 'maintenance':
@@ -71,8 +80,12 @@ export function routePath(route: AppRoute): string {
       return route.status === 'active' ? '/studies' : `/studies/${route.status}`;
     case 'study':
       return `/studies/${route.studyId}${route.subview ? '/' + route.subview : ''}`;
-    case 'tasks':
-      return route.tab === 'all' ? '/tasks' : `/tasks/${route.tab}`;
+    case 'alerts':
+    case 'autoscaler': return '/' + route.view;
+    case 'workers':
+    case 'tasks': return '/' + route.view + (route.id ? '/' + route.id : '');
+    case 'curation':
+      return route.tab === 'all' ? '/curation' : `/curation/${route.tab}`;
     case 'maintenance':
       return `/maintenance/${route.tab}`;
     case 'pricing':
@@ -88,7 +101,11 @@ export function defaultRouteForView(view: View): AppRoute {
     case 'strategies': return { view: 'strategies', status: 'all' };
     case 'study':
     case 'studies': return { view: 'studies', status: 'active' };
-    case 'tasks': return { view: 'tasks', tab: 'all' };
+    case 'alerts':
+    case 'workers':
+    case 'autoscaler':
+    case 'tasks': return { view };
+    case 'curation': return { view, tab: 'all' };
     case 'maintenance': return { view: 'maintenance', tab: 'pending' };
     case 'pricing': return { view: 'pricing' };
     case 'settings': return { view: 'settings' };
