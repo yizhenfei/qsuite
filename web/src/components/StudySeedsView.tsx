@@ -30,7 +30,11 @@ function progressSummary(run: StudySeedRunRecord) {
   }
   return {
     pct: run.status === 'completed' ? 100 : undefined,
-    label: run.status === 'completed' ? '无新增候选' : seedPhases[run.phase],
+    label: run.status === 'completed'
+      ? '无新增候选'
+      : run.status === 'running' && run.phase === 'queued'
+        ? '启动中'
+        : seedPhases[run.phase],
     sub: undefined,
   };
 }
@@ -44,10 +48,11 @@ function RunState({ run }: { run: StudySeedRunRecord }) {
     );
   }
   if (run.status === 'running') {
+    const label = run.phase === 'queued' ? '启动中' : `运行中 · ${seedPhases[run.phase]}`;
     return (
       <span className="job-state green">
         <span className="dot live" aria-hidden="true" />
-        运行中 · {seedPhases[run.phase]}
+        {label}
       </span>
     );
   }
