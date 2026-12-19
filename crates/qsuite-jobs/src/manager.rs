@@ -1086,6 +1086,9 @@ impl JobManager {
         if !cancelled.is_empty() {
             self.inner.cancellation.send_replace(());
         }
+        if updated.status != StudyStatus::Active {
+            self.purge_study_segment_evals(updated.id);
+        }
         self.signal_cancelled(updated.id)
             .map_err(jobs_err_to_factor_store_err)?;
         Ok(updated)
@@ -1177,6 +1180,7 @@ impl JobManager {
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
         let paths = self.recover_tasks()?;
+        let recovered_evals = self.recover_pending_lgbm_evals()?;
         for id in &paths {
             let path = self.layout().task_log_path(*id);
             let log = RollingLog::new(path.clone(), self.inner.cfg.storage.job_log_max_bytes);
@@ -1192,7 +1196,7 @@ impl JobManager {
                 tracing::warn!(job_id = id, path = %path.display(), %error, "could not log job recovery");
             }
         }
-        if !paths.is_empty() {
+        if !paths.is_empty() || recovered_evals {
             self.inner.wake.notify_one();
             self.inner.autoscaler.wake.notify_one();
         }

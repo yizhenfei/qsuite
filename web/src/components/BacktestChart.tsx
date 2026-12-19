@@ -43,18 +43,21 @@ function layout(items: BacktestCompareItem[], benchmark: boolean, excess: boolea
     if (!curve.length) return;
     const name = multi ? '#' + items[i].summary.id : '策略';
     const color = multi ? palette[i] : 'var(--blue)';
+    const initial = Number(items[i].summary.initial_cash);
+    const baseNav = initial > 0 ? initial : curve[0].nav;
     let peak = 1;
-    const nav = curve.map(p => ({ x: indices.get(p.date)!, y: p.nav / curve[0].nav }));
+    const nav = curve.map(p => ({ x: indices.get(p.date)!, y: p.nav / baseNav }));
     add(name, color, nav);
-    add(multi ? name + ' 回撤' : '回撤', multi ? color : 'var(--red)', nav.map(p => {
-      peak = Math.max(peak, p.y);
-      return { x: p.x, y: p.y / peak - 1 };
+    add(multi ? name + ' 回撤' : '回撤', multi ? color : 'var(--red)', curve.map((p, j) => {
+      peak = Math.max(peak, nav[j].y);
+      const dd = Number.isFinite(p.drawdown) ? -Math.abs(p.drawdown) : nav[j].y / peak - 1;
+      return { x: nav[j].x, y: dd };
     }), true);
-    if (!curve[0].benchmark) return;
-    const base = curve.flatMap((p, j) => p.benchmark > 0 ? [{ x: nav[j].x, y: p.benchmark / curve[0].benchmark }] : []);
+    const base = curve.flatMap((p, j) => p.benchmark > 0 ? [{ x: nav[j].x, y: p.benchmark }] : []);
+    if (!base.length) return;
     if (benchmark && !i) add('基准', 'var(--muted)', base, false, true);
     if (excess && !multi) add('超额', 'var(--green)', curve.flatMap((p, j) => p.benchmark > 0 ?
-      [{ x: nav[j].x, y: nav[j].y * curve[0].benchmark / p.benchmark }] : []));
+      [{ x: nav[j].x, y: nav[j].y / p.benchmark }] : []));
   });
   if (min === max) { min -= 0.01; max += 0.01; }
   const lines = series.map(s => {
