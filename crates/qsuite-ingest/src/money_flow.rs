@@ -34,6 +34,8 @@ pub fn build(
         endpoint: ENDPOINT,
         security_types: &[SecurityType::Stock],
         entry: |manifest| &mut manifest.tables.money_flow,
+        read_year: DataStore::read_money_flow_year,
+        trade_date: |row| row.trade_date,
         stage: DataStore::stage_money_flow,
         convert: |id, date, row, warnings| Some(convert(id, date, row, warnings)),
     }

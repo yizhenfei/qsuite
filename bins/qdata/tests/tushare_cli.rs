@@ -283,3 +283,175 @@ fn phase2_offline_build_verify_and_status_cover_every_table() {
         );
     }
 }
+
+#[test]
+fn offline_build_preserves_published_daily_basic_when_cache_is_empty_or_incomplete() {
+    use serde_json::json;
+
+    struct DateSource(String);
+
+    impl TushareTransport for DateSource {
+        fn post(&mut self, _: &Value) -> Result<TushareResponse, TransportError> {
+            let body = json!({
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "trade_date", "turnover_rate"],
+                    "items": [["600000.SH", self.0, 0.5807]],
+                    "has_more": false
+                }
+            });
+            Ok(TushareResponse {
+                status: 200,
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("qsuited.toml");
+    fs::write(&config, "[paths]\nhome_dir = '.'\nmarket_dir = 'market'\n").unwrap();
+    let run_with_token = |args: &[&str], token: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_qdata"));
+        cmd.arg("--config").arg(&config).args(args);
+        match token {
+            Some(tok) => {
+                cmd.env("TUSHARE_TOKEN", tok);
+            }
+            None => {
+                cmd.env_remove("TUSHARE_TOKEN");
+            }
+        }
+        cmd.output().unwrap()
+    };
+
+    let store = DataStore::new(home.path().join("market"));
+    let trade_dates: Vec<TradeDate> = [
+        "2010-04-01",
+        "2010-04-02",
+        "2010-04-06",
+        "2010-04-07",
+        "2010-04-08",
+        "2010-04-09",
+        "2010-04-12",
+        "2010-04-13",
+        "2010-04-14",
+        "2010-04-15",
+    ]
+    .into_iter()
+    .map(|d| d.parse().unwrap())
+    .collect();
+    let mut cal_dates = vec![CALENDAR_START_DATE];
+    cal_dates.extend_from_slice(&trade_dates);
+    store
+        .publish_trading_calendar(&TradingCalendar::new(cal_dates).unwrap())
+        .unwrap();
+    let stock = SecurityInfo::stock(
+        "600000.SH".parse().unwrap(),
+        Board::Main,
+        "Stock",
+        CALENDAR_START_DATE,
+        None,
+    )
+    .unwrap();
+    store.publish_security_info(&[stock]).unwrap();
+
+    let cache = RawCache::new(store.raw_dir());
+    for d in &trade_dates {
+        let compact = d.to_string().replace('-', "");
+        let mut client =
+            TushareClient::with_transport("offline-test".into(), 0, 5000, DateSource(compact))
+                .unwrap();
+        client
+            .fetch_key(
+                &cache,
+                &format!("daily_basic/2010/{d}"),
+                "daily_basic",
+                "ts_code,trade_date,turnover_rate",
+                Map::new(),
+                false,
+            )
+            .unwrap();
+    }
+
+    let ok = run_with_token(
+        &["build", "--only", "daily-basic", "--until", "2010-04-15"],
+        None,
+    );
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(
+        run_with_token(&["verify", "--only", "daily-basic"], None)
+            .status
+            .success()
+    );
+    let manifest_before = store.read_manifest().unwrap();
+    assert_eq!(
+        manifest_before
+            .tables
+            .daily_basic
+            .as_ref()
+            .unwrap()
+            .row_count,
+        10
+    );
+
+    let raw_backup = home.path().join("raw_backup");
+    fs::rename(store.raw_dir(), &raw_backup).unwrap();
+    for token in [None, Some("offline-dummy")] {
+        let failed = run_with_token(
+            &["build", "--only", "daily-basic", "--until", "2010-04-15"],
+            token,
+        );
+        assert!(
+            !failed.status.success(),
+            "expected failure for token={token:?}"
+        );
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("no completed daily-basic cache"),
+            "{stderr}"
+        );
+        assert_eq!(
+            store.read_manifest().unwrap().tables.daily_basic,
+            manifest_before.tables.daily_basic
+        );
+        assert!(
+            run_with_token(&["verify", "--only", "daily-basic"], None)
+                .status
+                .success()
+        );
+    }
+
+    fs::rename(&raw_backup, store.raw_dir()).unwrap();
+    let missing_done = store
+        .raw_dir()
+        .join("tushare/daily_basic/2010/2010-04-09.done.json");
+    fs::remove_file(&missing_done).unwrap();
+    for token in [None, Some("offline-dummy")] {
+        let failed = run_with_token(
+            &["build", "--only", "daily-basic", "--until", "2010-04-15"],
+            token,
+        );
+        assert!(
+            !failed.status.success(),
+            "expected missing-day failure for token={token:?}"
+        );
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("missing completed daily_basic cache for 2010-04-09"),
+            "{stderr}"
+        );
+        assert_eq!(
+            store.read_manifest().unwrap().tables.daily_basic,
+            manifest_before.tables.daily_basic
+        );
+        assert!(
+            run_with_token(&["verify", "--only", "daily-basic"], None)
+                .status
+                .success()
+        );
+    }
+}

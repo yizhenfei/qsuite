@@ -8,7 +8,7 @@ use qsuite_core::{
 use qsuite_store::{DataStore, Manifest, PartitionedTableManifest, PublishSession, StoreError};
 use serde_json::Value;
 
-use crate::tushare::{DailyEndpoint, read_pages};
+use crate::tushare::{DailyEndpoint, api_error, read_pages};
 use crate::{AuditEvent, AuditLog, IngestError, RawCache};
 
 pub(crate) fn securities(rows: &[SecurityInfo], include_etfs: bool) -> HashSet<SecurityId> {
@@ -252,6 +252,8 @@ pub(crate) struct DailyBuild<T> {
     pub(crate) endpoint: DailyEndpoint,
     pub(crate) security_types: &'static [SecurityType],
     pub(crate) entry: fn(&mut Manifest) -> &mut Option<PartitionedTableManifest>,
+    pub(crate) read_year: fn(&DataStore, i32) -> Result<Vec<T>, StoreError>,
+    pub(crate) trade_date: fn(&T) -> TradeDate,
     pub(crate) stage: Stage<T>,
     pub(crate) convert: fn(SecurityId, TradeDate, Row<'_>, &mut Warnings) -> Option<T>,
 }
@@ -273,10 +275,18 @@ impl<T> DailyBuild<T> {
             .filter(|row| self.security_types.contains(&row.security_type))
             .map(|row| row.security_id)
             .collect();
-        let mut dates = self
-            .endpoint
-            .dates(&calendar, cutoff.min(manifest.latest_trade_date()?))
-            .peekable();
+        let (existing_rows, existing_years): (u64, HashSet<i32>) =
+            match (self.entry)(&mut manifest).as_ref() {
+                Some(entry) => (
+                    entry.row_count,
+                    entry.partitions.iter().map(|p| p.year).collect(),
+                ),
+                None => (0, HashSet::new()),
+            };
+        let effective_cutoff = cutoff.min(manifest.latest_trade_date()?);
+        let mut dates = self.endpoint.dates(&calendar, effective_cutoff).peekable();
+        let has_expected_dates = dates.peek().is_some();
+        let mut any_present = false;
         let mut result = PartitionedTableManifest {
             row_count: 0,
             partitions: Vec::new(),
@@ -284,8 +294,9 @@ impl<T> DailyBuild<T> {
         };
         while let Some(year) = dates.peek().map(|date| date.year()) {
             let mut rows = BTreeMap::new();
+            let mut published_dates: Option<HashSet<TradeDate>> = None;
             while let Some(date) = dates.next_if(|date| date.year() == year) {
-                read_pages(&cache, &self.endpoint.key(date), |page| {
+                let present = read_pages(&cache, &self.endpoint.key(date), |page| {
                     for values in &page.items {
                         let row = Row {
                             fields: &page.fields,
@@ -296,7 +307,7 @@ impl<T> DailyBuild<T> {
                         };
                         if row.date("trade_date") != Some(date) {
                             continue;
-                        }
+                        };
                         let mut warnings = Warnings::default();
                         let converted = (self.convert)(id, date, row, &mut warnings);
                         warnings.record(audit, self.endpoint.name, format!("{id}/{date}"))?;
@@ -306,6 +317,26 @@ impl<T> DailyBuild<T> {
                     }
                     Ok(())
                 })?;
+                if present {
+                    any_present = true;
+                } else if existing_years.contains(&year) {
+                    let prev = match &published_dates {
+                        Some(prev) => prev,
+                        None => {
+                            let loaded = (self.read_year)(store, year)?
+                                .iter()
+                                .map(self.trade_date)
+                                .collect();
+                            published_dates.insert(loaded)
+                        }
+                    };
+                    if prev.contains(&date) {
+                        return Err(api_error(
+                            "Tushare cache",
+                            format!("missing completed {} cache for {date}", self.endpoint.name),
+                        ));
+                    }
+                }
             }
             if rows.is_empty() {
                 continue;
@@ -318,6 +349,12 @@ impl<T> DailyBuild<T> {
             result.row_count += entry.row_count;
             result.partitions.append(&mut entry.partitions);
             result.latest_trade_date = entry.latest_trade_date;
+        }
+        if (has_expected_dates && !any_present) || (existing_rows > 0 && result.row_count == 0) {
+            return Err(api_error(
+                "Tushare cache",
+                format!("no completed {} cache", self.endpoint.name),
+            ));
         }
         *(self.entry)(&mut manifest) = Some(result);
         manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();

@@ -51,7 +51,6 @@ pub(crate) struct Extension {
     options: FetchOptions,
     only: Option<Dataset>,
     client: Option<TushareClient>,
-    configured: bool,
 }
 
 pub(crate) fn extension(
@@ -108,7 +107,6 @@ pub(crate) fn extension(
         },
         only,
         client,
-        configured,
     }))
 }
 
@@ -147,28 +145,50 @@ impl Extension {
             return Ok(());
         }
         let datasets = self.only.as_slice();
-        let datasets = if datasets.is_empty() {
+        let mut selected = Vec::new();
+        let cutoff = self.options.cutoff;
+        let cache = RawCache::new(store.raw_dir());
+        let raw = cache.root().join("tushare");
+        if self.client.is_none() {
+            if let Some(dataset) = self.only {
+                if !dataset_has_completed_raw(&raw, dataset)? {
+                    return Err(format!(
+                        "no completed {} cache. {TOKEN_REQUIRED}",
+                        dataset.as_str()
+                    )
+                    .into());
+                }
+                selected.push(dataset);
+            } else {
+                let existing = store
+                    .manifest_path()
+                    .is_file()
+                    .then(|| store.read_manifest())
+                    .transpose()?;
+                for dataset in DATASETS {
+                    if dataset_has_completed_raw(&raw, dataset)? {
+                        selected.push(dataset);
+                    } else if existing
+                        .as_ref()
+                        .and_then(|m| table_counts(m, dataset).ok())
+                        .is_some_and(|counts| counts.iter().any(|(_, rows)| *rows > 0))
+                    {
+                        return Err(format!(
+                            "no completed {} cache. {TOKEN_REQUIRED}",
+                            dataset.as_str()
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        let datasets = if self.client.is_none() {
+            selected.as_slice()
+        } else if datasets.is_empty() {
             &DATASETS
         } else {
             datasets
         };
-        let cutoff = self.options.cutoff;
-        let cache = RawCache::new(store.raw_dir());
-        if let Some(dataset) = self.only.filter(|_| !self.configured) {
-            let raw = cache.root().join("tushare");
-            let mut has_cache = false;
-            for api in raw_endpoints(dataset) {
-                if has_completed_raw(&raw.join(api))? {
-                    has_cache = true;
-                    break;
-                }
-            }
-            if !has_cache {
-                return Err(
-                    format!("no completed {} cache. {TOKEN_REQUIRED}", dataset.as_str()).into(),
-                );
-            }
-        }
         with_audit(
             store,
             self.operation.label(),
@@ -293,6 +313,15 @@ impl Extension {
             },
         )
     }
+}
+
+fn dataset_has_completed_raw(raw: &Path, dataset: Dataset) -> io::Result<bool> {
+    for api in raw_endpoints(dataset) {
+        if has_completed_raw(&raw.join(api))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn has_completed_raw(dir: &Path) -> io::Result<bool> {
