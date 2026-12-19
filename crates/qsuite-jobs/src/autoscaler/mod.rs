@@ -1019,11 +1019,12 @@ impl State {
                     w,
                 )
             }) {
-                if w.state == WorkerState::Active {
+                if w.state == WorkerState::Active || !cluster.is_drain_complete(w.worker_id) {
                     cluster.drain_worker(w.worker_id);
-                    busy = true;
                 }
-                busy |= w.active_batches > 0;
+                busy |= w.state == WorkerState::Active
+                    || w.active_batches > 0
+                    || !cluster.is_drain_complete(w.worker_id);
             }
             if !busy && !self.pending.contains_key(id) {
                 delete.push(node.inst.clone());

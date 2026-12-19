@@ -82,10 +82,15 @@ struct Pending {
     workload: WorkloadId,
     reply: oneshot::Sender<Reply>,
 }
+pub(super) const CONTROL_DRAIN_TAG: u64 = 1;
+
 struct Node {
     state_version: u64,
     refilling: bool,
     manual: bool,
+    drain_requested: bool,
+    drain_flushed_at: Option<std::time::Instant>,
+    drain_acknowledged: bool,
     control: mpsc::UnboundedSender<(u64, WsMessage)>,
     hello: WorkerHello,
     peer: SocketAddr,
@@ -97,8 +102,11 @@ struct Node {
 }
 impl Node {
     fn send(&self, msg: MasterToWorker) {
+        self.send_tagged(0, msg);
+    }
+    fn send_tagged(&self, tag: u64, msg: MasterToWorker) {
         if let Ok(frame) = encode_frame(&msg, &[]) {
-            let _ = self.control.send((0, WsMessage::Binary(frame)));
+            let _ = self.control.send((tag, WsMessage::Binary(frame)));
         }
     }
     fn drain(&mut self, grace_secs: u64) {
@@ -107,7 +115,10 @@ impl Node {
         }
         self.manual = false;
         self.state = WorkerState::Draining;
-        self.send(MasterToWorker::Drain { grace_secs });
+        if !self.drain_requested {
+            self.drain_requested = true;
+            self.send_tagged(CONTROL_DRAIN_TAG, MasterToWorker::Drain { grace_secs });
+        }
     }
     fn retire(&mut self, grace: u64) {
         if self.active() || self.manual {
@@ -421,10 +432,25 @@ impl WorkerCluster {
     pub(crate) fn drain_worker(&self, worker_id: u64) {
         if let Some(node) = self.nodes.lock().unwrap().get_mut(&worker_id)
             && node.remote()
-            && (node.active() || node.manual)
+            && (node.active() || node.manual || !node.drain_requested)
         {
             node.drain(self.grace);
             self.changed();
+        }
+    }
+
+    pub(crate) fn is_drain_complete(&self, worker_id: u64) -> bool {
+        let grace = Duration::from_secs(self.grace.min(u32::MAX.into()));
+        match self.nodes.lock().unwrap().get(&worker_id) {
+            None => true,
+            Some(node) => {
+                node.drain_requested
+                    && !node.active()
+                    && (node.drain_acknowledged
+                        || node
+                            .drain_flushed_at
+                            .is_some_and(|at| at.elapsed() >= grace))
+            }
         }
     }
 
@@ -453,6 +479,11 @@ impl WorkerCluster {
             }
             n.state_version += 1;
             n.manual = drain;
+            if !drain {
+                n.drain_requested = false;
+                n.drain_flushed_at = None;
+                n.drain_acknowledged = false;
+            }
             n.state = if drain {
                 WorkerState::Draining
             } else {

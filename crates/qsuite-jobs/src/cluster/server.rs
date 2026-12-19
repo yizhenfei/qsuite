@@ -260,6 +260,9 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         state_version: 1,
         control: control.clone(),
         manual: false,
+        drain_requested: false,
+        drain_flushed_at: None,
+        drain_acknowledged: false,
         refilling: true,
         hello,
         peer,
@@ -283,24 +286,42 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let writer = async {
         loop {
-            let frame = tokio::select! {
+            let (tag, frame) = tokio::select! {
                 biased;
-                Some((_,frame))=controls.recv()=>frame,
-                Some((req,frame))=rx.recv()=>{
-                    let mut nodes=cluster.nodes.lock().unwrap();
-                    let Some(n)=nodes.get_mut(&id) else{return Ok(())};
-                    if n.pending.get(&req).is_none_or(|p|p.reply.is_closed()){
+                Some((tag, frame)) = controls.recv() => (tag, frame),
+                Some((req, frame)) = rx.recv() => {
+                    let mut nodes = cluster.nodes.lock().unwrap();
+                    let Some(n) = nodes.get_mut(&id) else { return Ok(()) };
+                    if n.pending.get(&req).is_none_or(|p| p.reply.is_closed()) {
                         n.complete(req, cluster.grace);
                         cluster.updates.send_replace(());
                         continue;
                     }
-                    frame
+                    (0, frame)
                 },
-                _=ticks.tick()=>WsMessage::Ping(Vec::new())
+                _ = ticks.tick() => (0, WsMessage::Ping(Vec::new()))
             };
             timeout(limit, write.send(frame))
                 .await
                 .map_err(|_| ProtoError::Invalid("write timeout"))??;
+            if tag == CONTROL_DRAIN_TAG {
+                let mut schedule_grace = false;
+                if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&id)
+                    && n.drain_flushed_at.is_none()
+                {
+                    n.drain_flushed_at = Some(std::time::Instant::now());
+                    schedule_grace = true;
+                }
+                cluster.changed();
+                if schedule_grace {
+                    let target = cluster.clone();
+                    let grace = Duration::from_secs(cluster.grace.min(u32::MAX.into()));
+                    tokio::spawn(async move {
+                        tokio::time::sleep(grace).await;
+                        target.scale_wake.notify_one();
+                    });
+                }
+            }
         }
     };
     let reader = async {
@@ -326,6 +347,8 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             }
                             node.manual = false;
                             node.state = WorkerState::Draining;
+                            node.drain_requested = true;
+                            node.drain_acknowledged = true;
                             cluster.changed();
                         }
                         WorkerToMaster::Telemetry(t) => {

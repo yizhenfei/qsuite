@@ -1127,3 +1127,40 @@ async fn expired_intent_requires_a_second_scoped_absence_check() {
     assert!(mock.lock().unwrap().reconciles >= before + 2);
     s.finish().await;
 }
+
+#[tokio::test]
+async fn scale_down_waits_for_delayed_worker_drain_before_deleting_instance() {
+    let server = Server::new(0).await;
+    let (mut cfg, mock) = fixture(&server).await;
+    cfg.autoscaler.scale_up_debounce_secs = 0;
+    mock.lock().unwrap().spot_available = true;
+    let s = Scheduler::start(cfg, &server).await;
+    let job_id = s.submit();
+    s.supply(200);
+    let launched = s
+        .wait(|v| v.instances.len() == 1 && v.desired_instances == 1)
+        .await;
+    let mut socket = s.connect(&launched.instances[0].name).await;
+    s.wait(|v| v.instances[0].worker_connected).await;
+
+    s.supply(0);
+    s.manager.cancel_job(job_id).unwrap();
+    s.wait(|v| v.desired_instances == 0 && v.instances[0].idle_secs.is_some())
+        .await;
+
+    let reader = {
+        let mock = mock.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(250)).await;
+            assert!(matches!(
+                next(&mut socket).await,
+                MasterToWorker::Drain { .. }
+            ));
+            mock.lock().unwrap().events.push("drain i-1".into());
+        })
+    };
+    reader.await.unwrap();
+    s.wait(|v| v.instances.is_empty()).await;
+    s.finish().await;
+    assert_eq!(mock.lock().unwrap().events, ["drain i-1", "delete i-1"]);
+}
