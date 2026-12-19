@@ -436,6 +436,7 @@ export interface ServiceStatus {
   running_jobs: number;
   active_background_tasks?: number;
   pending_maintenance_events: number;
+  pending_pricing_changes?: number;
   qworker_available: boolean;
   usd_to_cny: Decimal;
   storage: StorageStatus;

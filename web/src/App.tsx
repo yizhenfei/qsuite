@@ -110,6 +110,7 @@ export default function App() {
 
   const status = useQuery(api.status, { enabled, refresh: revision, interval: view === 'study' ? 3000 : 15000 });
   const pending = status.data?.pending_maintenance_events ?? 0;
+  const pendingPricing = status.data?.pending_pricing_changes ?? 0;
   const openLibrary = () => navigate(defaultRouteForView('strategies'));
   const activeGroup = navGroups.find((group) => group.items.includes(defaultRouteForView(view).view));
   const pendingBadge = pending > 0 && (
@@ -252,7 +253,7 @@ export default function App() {
           onStudyLoaded={onStudyLoaded} onSubviewChange={(subview, options) => navigate({ ...route, subview }, options)}
           onJobTabChange={(jobTab) => navigate({ ...route, jobTab })}
           onFactorTabChange={(factorTab) => navigate({ ...route, factorTab })}
-          status={status.data} pending={pending}
+          status={status.data} pending={pendingPricing}
           openMaintenance={() => navigate({ view: 'maintenance', tab: 'pending' })}
           notify={notify} refreshStatus={refreshStatus} />}
         {route.view === 'tasks' && <TaskCenter id={route.id} open={id => navigate({ view: 'tasks', id })} />}

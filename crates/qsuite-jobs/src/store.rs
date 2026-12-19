@@ -2082,6 +2082,14 @@ impl Store {
         )?)
     }
 
+    pub fn pending_pricing_change_count(&self) -> Result<u64> {
+        Ok(self.pool.read().query_row(
+            "SELECT count(*) FROM maintenance_events WHERE status = 'pending' AND event_type = 'pricing_change'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn approve_event(&self, id: i64) -> Result<MaintenanceEvent> {
         self.resolve_event(id, true)
     }

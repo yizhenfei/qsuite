@@ -247,6 +247,7 @@ pub struct ServiceStatus {
     pub running_jobs: u64,
     pub active_background_tasks: u64,
     pub pending_maintenance_events: u64,
+    pub pending_pricing_changes: u64,
     pub qworker_available: bool,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
@@ -815,6 +816,7 @@ impl JobManager {
             online_remote_workers,
             total_compute_threads,
             pending_maintenance_events: self.store().pending_count()?,
+            pending_pricing_changes: self.store().pending_pricing_change_count()?,
             qworker_available: (cluster.local_max_concurrent_jobs == 0
                 && online_remote_workers > 0)
                 || executable_available(&self.inner.cfg.qworker_bin),

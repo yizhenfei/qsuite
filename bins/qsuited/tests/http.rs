@@ -2004,6 +2004,7 @@ async fn status_reports_manual_backups_and_pending_storage_alerts() {
     let status = get(&router, "/api/status").await;
     assert_eq!(status["storage"]["last_backup_at"], json!(now));
     assert_eq!(status["pending_maintenance_events"], 1);
+    assert_eq!(status["pending_pricing_changes"], 0);
     let active = status["storage"]["active_alerts"].as_array().unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0]["event_type"], "disk_low_space");
@@ -2255,10 +2256,9 @@ async fn pricing_crud_and_maintenance_endpoints() {
         pending[0]["payload"]["diffs"][0]["field"],
         "default_tier.output_per_1m"
     );
-    assert_eq!(
-        get(&router, "/api/status").await["pending_maintenance_events"],
-        1
-    );
+    let current_status = get(&router, "/api/status").await;
+    assert_eq!(current_status["pending_maintenance_events"], 1);
+    assert_eq!(current_status["pending_pricing_changes"], 1);
     let approved = api(
         &router,
         Method::POST,
@@ -2288,10 +2288,9 @@ async fn pricing_crud_and_maintenance_endpoints() {
         get(&router, &flash_url).await["schedule"]["default_tier"]["output_per_1m"],
         "6.00"
     );
-    assert_eq!(
-        get(&router, "/api/status").await["pending_maintenance_events"],
-        0
-    );
+    let final_status = get(&router, "/api/status").await;
+    assert_eq!(final_status["pending_maintenance_events"], 0);
+    assert_eq!(final_status["pending_pricing_changes"], 0);
 }
 
 #[tokio::test]
