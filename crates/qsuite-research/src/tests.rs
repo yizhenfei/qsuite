@@ -1,4 +1,5 @@
 use crate::FactorResearchExt;
+mod distributed_curation;
 use qsuite_eval::*;
 use qsuite_factor_store::*;
 use rusqlite::Connection;
@@ -948,7 +949,10 @@ fn curation_defers_collisions_and_resyncs_after_worker_change() {
             screens: vec![],
             missed: false,
         };
-        assert_eq!(super::target_batch_size(&CurateOptions::default()), 256);
+        assert_eq!(
+            super::target_batch_size(&CurateOptions::default(), &backend),
+            512
+        );
         opts.batch_size = Some(3);
         s.curate_factors_with_backend(&mut backend, &opts, None)
             .unwrap();

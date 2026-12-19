@@ -3,6 +3,44 @@ use qsuite_storage::{Result, StorageError, config::WorkerConfig, tasks::*};
 use rusqlite::Connection;
 
 #[test]
+fn task_core_secs_accumulate_until_finalized() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate_task_schema(&mut db)?;
+    let tx = db.transaction()?;
+    let id = TaskStore::create_task_in(
+        &tx,
+        TaskKind::Seed,
+        "seed",
+        Some(7),
+        TaskPriority::Normal,
+        None,
+        "0",
+    )?;
+    let add = |epoch, secs, time| TaskStore::add_task_core_secs_in(&tx, id, epoch, secs, time);
+    for secs in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            add(1, secs, "1"),
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+    assert_eq!(add(1, 0.0, "1")?, 0);
+    assert!(!tx.prepare("SELECT 1 FROM task_stats")?.exists([])?);
+    assert_eq!(add(1, 1.25, "2")?, 1);
+    assert_eq!(add(1, 2.0, "3")?, 1);
+    assert_eq!(add(2, 0.5, "4")?, 1);
+    assert_eq!(add(1, 1.0, "5")?, 0);
+    tx.execute("UPDATE task_stats SET is_finalized=1 WHERE task_id=?", [id])?;
+    assert_eq!(add(3, 4.0, "6")?, 0);
+    let row: (i64, f64, String) = tx.query_row(
+        "SELECT last_run_epoch,total_core_secs,updated_at FROM task_stats WHERE task_id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(row, (2, 3.75, "4".into()));
+    Ok(())
+}
+
+#[test]
 fn migrate_overlapping_keys_and_preserve_children() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     db.execute_batch("PRAGMA foreign_keys=ON;")?;

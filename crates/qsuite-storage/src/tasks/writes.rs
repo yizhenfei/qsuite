@@ -48,6 +48,33 @@ impl TaskStore {
         Ok(tx.last_insert_rowid())
     }
 
+    pub fn add_task_core_secs_in(
+        tx: &Transaction<'_>,
+        task_id: i64,
+        run_epoch: i64,
+        core_secs: f64,
+        updated_at: &str,
+    ) -> Result<usize> {
+        if !core_secs.is_finite() || core_secs < 0.0 {
+            return Err(StorageError::InvalidInput(
+                "core_secs must be finite and non-negative",
+            ));
+        }
+        if core_secs == 0.0 {
+            return Ok(0);
+        }
+        Ok(tx.execute(
+            "INSERT INTO task_stats(task_id, last_run_epoch, total_core_secs, updated_at)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(task_id) DO UPDATE SET
+                 last_run_epoch = MAX(task_stats.last_run_epoch, excluded.last_run_epoch),
+                 total_core_secs = task_stats.total_core_secs + excluded.total_core_secs,
+                 updated_at = excluded.updated_at
+             WHERE task_stats.is_finalized = 0 AND excluded.last_run_epoch >= task_stats.last_run_epoch",
+            params![task_id, run_epoch, core_secs, updated_at],
+        )?)
+    }
+
     pub fn upsert_task_stats_in(tx: &Transaction<'_>, value: &TaskStats) -> Result<usize> {
         let changed = tx.execute(
             "INSERT INTO task_stats(task_id,last_run_epoch,total_core_secs,total_wall_ms,stage_durations_json,biz_counters_json,llm_input_tokens,llm_output_tokens,llm_cost_usd,is_finalized,updated_at)

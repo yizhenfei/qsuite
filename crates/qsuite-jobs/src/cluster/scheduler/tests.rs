@@ -214,6 +214,7 @@ fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
         active: HashMap::new(),
         scope: String::new(),
         affinity: None,
+        pinned_worker: None,
         bytes: input.bytes,
         input,
     }
@@ -334,6 +335,259 @@ fn backend(c: &Arc<WorkerCluster>) -> ClusterComputeBackend {
         Arc::default(),
     )
 }
+
+fn task_backend(c: &Arc<WorkerCluster>) -> (i64, ClusterComputeBackend) {
+    let task = c
+        .pool
+        .write_tx(|tx| {
+            TaskStore::create_task_in(
+                tx,
+                qsuite_storage::tasks::TaskKind::Seed,
+                "seed",
+                Some(7),
+                TaskPriority::Normal,
+                None,
+                "1",
+            )?;
+            TaskStore::claim_next_task_in(tx, 1, "2")
+        })
+        .unwrap()
+        .unwrap();
+    (
+        task.task_id,
+        ClusterComputeBackend::new(
+            c.clone(),
+            WorkloadId::SeedRun(task.task_id),
+            watch::channel(false).1,
+            Arc::default(),
+        ),
+    )
+}
+
+#[test]
+fn cluster_threads_follow_effective_capacity_and_cold_start() {
+    let (_dir, c) = cluster();
+    let backend = backend(&c);
+    c.worker.lock().unwrap().compute_threads = Some(6);
+    assert_eq!(backend.parallel_threads(), 6);
+    let _local = attach(&c, 1);
+    let _remote = attach(&c, 2);
+    c.nodes
+        .lock()
+        .unwrap()
+        .get_mut(&2)
+        .unwrap()
+        .telemetry
+        .effective_threads = 1;
+    assert_eq!(backend.parallel_threads(), 3);
+    c.set_limit(0);
+    assert_eq!(backend.parallel_threads(), 1);
+    c.nodes.lock().unwrap().get_mut(&2).unwrap().state = WorkerState::Draining;
+    c.cloud_enabled.store(true, Ordering::Release);
+    assert_eq!(backend.parallel_threads(), 16);
+    c.cloud_enabled.store(false, Ordering::Release);
+    assert_eq!(backend.parallel_threads(), 1);
+}
+
+#[test]
+fn supply_is_capped_and_cleared_only_for_the_current_epoch() {
+    let (_dir, c) = cluster();
+    let (task_id, mut backend) = task_backend(&c);
+    backend.report_supply(ComputeKind::EvalSeeds, 8, 16);
+    let demand = c.demand_snapshot();
+    assert_eq!(demand.forecast_core_secs, 4.);
+    assert_eq!(demand.forecast_parallelism, 8);
+    let forecast = c.scheduler.lock().unwrap().forecasts[&task_id];
+    c.forecast(SupplyForecast {
+        units: 0,
+        run_epoch: 0,
+        ..forecast
+    });
+    assert_eq!(c.demand_snapshot().forecast_core_secs, 4.);
+    backend.report_supply(ComputeKind::EvalSeeds, 0, 16);
+    assert_eq!(c.demand_snapshot().forecast_core_secs, 0.);
+    assert!(c.scheduler.lock().unwrap().forecasts.is_empty());
+    backend.report_supply(ComputeKind::EvalSeeds, 8, 2);
+    backend.report_supply(ComputeKind::EvalSeeds, 8, 0);
+    assert!(c.scheduler.lock().unwrap().forecasts.is_empty());
+}
+
+#[tokio::test]
+async fn pinned_shard_never_spills_to_a_sibling_on_disconnect() {
+    let (_dir, c) = cluster();
+    let mut sibling = attach(&c, 1);
+    let mut target = attach(&c, 2);
+    c.nodes
+        .lock()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .hello
+        .memory_limit_mb = 128;
+    c.concentrate(HashSet::from([2]));
+    let mut backend = backend(&c).fork().unwrap();
+    let mut job = tokio::task::spawn_blocking(move || {
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            backend.screen_nodes(&stop).unwrap(),
+            [
+                ScreenShardNode {
+                    worker_id: 1,
+                    memory_limit_mb: 512
+                },
+                ScreenShardNode {
+                    worker_id: 2,
+                    memory_limit_mb: 2048
+                },
+            ]
+        );
+        backend.execute_on_worker(2, seeds(2), &stop).unwrap();
+        assert!(matches!(
+            backend.execute_on_worker(2, seeds(1), &stop),
+            Err(ProtoError::Storage(_))
+        ));
+        assert!(matches!(backend.execute_on_worker(2, seeds(1), &stop),
+            Err(ProtoError::Storage(message)) if message == "pinned worker 2 unavailable"));
+    });
+    let serve = async {
+        let (id, items) = request(&mut target).await;
+        assert_eq!(items, [0, 1]);
+        reply(&c, 2, id, &items, None);
+        request(&mut target).await;
+        c.nodes.lock().unwrap().remove(&2);
+        c.changed();
+        (&mut job).await.unwrap();
+    };
+    tokio::select! {
+        _ = serve => {}
+        _ = sibling.recv() => panic!("pinned request reached sibling"),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("pinned dispatch stalled"),
+    }
+    assert!(sibling.try_recv().is_err());
+    assert!(c.scheduler.lock().unwrap().batches.is_empty());
+}
+
+#[tokio::test]
+async fn pinned_dispatch_stops_when_target_drains_with_an_open_connection() {
+    let (_dir, c) = cluster();
+    let mut target = attach(&c, 2);
+    let mut backend = backend(&c);
+    let job = tokio::task::spawn_blocking(move || {
+        backend.execute_on_worker(2, seeds(1), &AtomicBool::new(false))
+    });
+    request(&mut target).await;
+    c.nodes.lock().unwrap().get_mut(&2).unwrap().state = WorkerState::Draining;
+    c.changed();
+    let result = timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
+    assert!(
+        matches!(result, Err(ProtoError::Storage(message)) if message == "pinned worker 2 unavailable")
+    );
+    assert!(c.scheduler.lock().unwrap().batches.is_empty());
+}
+
+#[tokio::test]
+async fn task_core_secs_include_retries_and_failed_zero_unit_replies() {
+    let (_dir, c) = cluster();
+    let (task_id, mut backend) = task_backend(&c);
+    let mut local = attach(&c, 1);
+    let total = || {
+        c.pool
+            .read()
+            .query_row(
+                "SELECT last_run_epoch, total_core_secs FROM task_stats WHERE task_id=?",
+                [task_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
+            )
+            .unwrap()
+    };
+    let fail = |id, error: ProtoError| {
+        let pending = c
+            .nodes
+            .lock()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .pending
+            .remove(&id)
+            .unwrap();
+        pending
+            .reply
+            .send((
+                Err(error.into()),
+                ChunkExecStats {
+                    compute_core_secs: 0.75,
+                    completed_units: 0,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        c.changed();
+    };
+    let serve = async {
+        let (id, _) = request(&mut local).await;
+        fail(id, ProtoError::Storage("retry".into()));
+        let (id, items) = request(&mut local).await;
+        reply(&c, 1, id, &items, None);
+    };
+    let (result, ()) = tokio::join!(backend.compute(seeds(2), None), serve);
+    result.unwrap();
+    assert_eq!(total(), (1, 2.75));
+    let serve = async {
+        let (id, _) = request(&mut local).await;
+        fail(id, ProtoError::Config("invalid".into()));
+    };
+    let (result, ()) = tokio::join!(backend.compute(seeds(1), None), serve);
+    assert!(result.is_err());
+    assert_eq!(total(), (1, 3.5));
+    assert_eq!(
+        ComputeScheduler::load(&c.pool).unwrap().costs["EvalSeeds"].sample_count,
+        1
+    );
+}
+
+#[tokio::test]
+async fn partial_batch_persists_completed_work_when_a_sibling_fails() {
+    let (_dir, c) = cluster();
+    let (task_id, mut backend) = task_backend(&c);
+    let mut local = attach(&c, 1);
+    let mut remote = attach(&c, 2);
+    let serve = async {
+        let (first, left) = request(&mut local).await;
+        let (second, right) = request(&mut remote).await;
+        let mut updates = c.updates();
+        reply(&c, 1, first, &left, None);
+        while c.demand_snapshot().compute_core_secs < 1. {
+            timeout(Duration::from_secs(2), updates.changed())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        reply(
+            &c,
+            2,
+            second,
+            &right,
+            Some(ProtoError::Config("invalid".into())),
+        );
+    };
+    let (result, ()) = tokio::join!(backend.compute(seeds(4), None), serve);
+    assert!(result.is_err());
+    let total: f64 = c
+        .pool
+        .read()
+        .query_row(
+            "SELECT total_core_secs FROM task_stats WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(total, 4.);
+    assert_eq!(
+        ComputeScheduler::load(&c.pool).unwrap().costs["EvalSeeds"].sample_count,
+        1
+    );
+}
+
 async fn request(rx: &mut mpsc::UnboundedReceiver<(u64, WsMessage)>) -> (u64, Vec<i64>) {
     let Some((_, WsMessage::Binary(data))) =
         timeout(Duration::from_secs(2), rx.recv()).await.unwrap()

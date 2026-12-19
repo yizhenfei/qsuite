@@ -373,9 +373,13 @@ qfactor study sync [<STUDY>] [--no-curate] [--json]
 
 ### 7.2 `qsuited` 维护类后台任务编排与 HTTP API
 
-长耗时维护计算统一纳入 `background_tasks` 表（`qsuite-jobs` Schema `v12`）进行生命周期、实时批次进度与中断恢复管理，底层治理波次审计由 `factor_curation_runs` 记录，并由 `JobManager` 通过 `WorkerSupervisor` IPC 调度至单例 `qworker` 执行：
+长耗时维护计算统一纳入统一任务表 `tasks` 与 `background_tasks` 进行生命周期、实时批次进度、核时统计（`task_stats.total_core_secs`）与中断恢复管理，底层治理波次审计由 `factor_curation_runs` 记录，并由 `JobManager` 经 `WorkerCluster` 调度至在线 `qworker` 算力集群执行：
 
-- **按批次原子检查点（Batch Checkpoint）**：治理引擎每完成一个批次（默认 `128` 条公式）即以单事务原子落库 `factor_curations`、`factor_fingerprints` 与进度计数，并发出 `curation_progress` 实时进度事件；
+- **控制面零指纹常驻与双缓冲/分片流水线（Design Rationale）**：
+  - 为防止数万级历史代表指纹（单条解压后约 `330 KiB`）撑爆轻量主节点内存或在单线程 Zlib 解压上造成数十秒冷启动空转，`qsuited` 控制面仅加载代表因子的轻量哈希与优先级元数据；
+  - `CurateInspect` 批次大小随集群总计算线程数自适应缩放（`256..=1024`），并采用双缓冲后台预取使下一批面板求值与当前批相关性筛选及 SQLite 提交完全重叠；
+  - `CurateScreen` 按 `factor_id mod total_shards` 定向分片至多台 `qworker` 并行驻留与筛选（利用有序代表 ID 集 `SHA-256` 确定性修订号实现跨波次增量治理 `0` 字节历史指纹重传；当单分片预估体积超过节点 `memory_limit_mb` 的 `45%` 时自动切换多子分片流式轮转，彻底消除单机内存天花板），同时全程向调度器实时申报剩余因子 `SupplyForecast` 以驱动 `CloudAutoscaler` 按积压横向扩容；
+- **按批次原子检查点（Batch Checkpoint）**：治理引擎每完成一个批次即以单事务原子落库 `factor_curations`、`factor_fingerprints` 与进度计数，释放本批未落库指纹缓冲并发出实时进度更新；
 - **区分发版重启与人工暂停的恢复机制**：服务发版/重启（`drain` 或进程中断）后，未完成的运行中任务自动转回 `queued` 并从已提交批次断点无缝续跑；人工点击「暂停」的任务保持 `paused` 状态与已完成进度，待人工点击「继续」后从断点恢复。
 
 | 方法与路径 | 功能说明 |

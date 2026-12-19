@@ -8,7 +8,8 @@ mod store;
 pub use error::FactorStoreError;
 pub use store::mining::*;
 pub use store::{
-    FACTOR_MIGRATIONS, FactorStore, curation, migrate_factor_namespace, migrate_factor_schema,
+    FACTOR_MIGRATIONS, FactorStore, RawFingerprintRow, curation, migrate_factor_namespace,
+    migrate_factor_schema,
 };
 pub use types::*;
 

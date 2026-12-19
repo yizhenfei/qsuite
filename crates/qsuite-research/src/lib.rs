@@ -255,6 +255,7 @@ fn compute(
         .map_err(proto_error)
 }
 
+#[derive(Clone)]
 struct Anchor {
     cfg: EvalConfig,
     start: TradeDate,
@@ -395,120 +396,9 @@ fn targets(
     Ok((valid, rejected))
 }
 
-#[derive(Default)]
-struct RepLibrary {
-    active: BTreeMap<i64, FactorFingerprint>,
-    added: BTreeSet<i64>,
-    removed: BTreeSet<i64>,
-    synced_revision: u64,
-}
-
-impl RepLibrary {
-    #[allow(clippy::too_many_arguments)]
-    fn screen(
-        &mut self,
-        backend: &mut dyn KernelBackend,
-        hash: &str,
-        threshold: f64,
-        fp_cfg: &FingerprintConfig,
-        candidates: &[WireCurationRep],
-        blobs: &[u8],
-        stop: Option<&AtomicBool>,
-    ) -> std::result::Result<Vec<Vec<CoarseMatchWire>>, ProtoError> {
-        use std::hash::{BuildHasher, RandomState};
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut base = self.synced_revision;
-        let mut retried = false;
-        'retry: loop {
-            let ids = if base == 0 {
-                self.active.keys().copied().collect::<Vec<_>>()
-            } else {
-                self.added.iter().copied().collect()
-            };
-            let mut removed = if base == 0 {
-                vec![]
-            } else {
-                self.removed.iter().copied().collect()
-            };
-            let mut remaining = ids.as_slice();
-            loop {
-                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
-                    return Err(ProtoError::Cancelled);
-                }
-                let mut data = Vec::new();
-                let mut added_reps = Vec::new();
-
-                while let Some((&id, tail)) = remaining.split_first() {
-                    let fp = &self.active[&id];
-                    if !added_reps.is_empty() && data.len() + fp.data.len() > SCREEN_BLOB_BUDGET {
-                        break;
-                    }
-                    added_reps.push(WireCurationRep {
-                        factor_id: id,
-                        fingerprint: WireFingerprint::attach(fp.clone(), &mut data)?,
-                    });
-                    remaining = tail;
-                }
-                let mut items = Vec::new();
-                if remaining.is_empty() {
-                    for candidate in candidates {
-                        let mut item = candidate.clone();
-                        let bytes = item.fingerprint.data.bytes(blobs)?;
-                        if data.len() + bytes.len() > SCREEN_BLOB_BUDGET {
-                            if data.is_empty() {
-                                return Err(ProtoError::TooLarge);
-                            }
-                            break;
-                        }
-                        item.fingerprint.data.offset = data.len() as u32;
-                        data.extend_from_slice(bytes);
-                        items.push(item);
-                    }
-                }
-                let expected = items.len();
-                let new_revision = RandomState::new().hash_one(base).max(1);
-                let req = CurateScreenBatch {
-                    fp_config_hash: hash.into(),
-                    threshold,
-                    fp: fp_cfg.clone(),
-                    base_revision: base,
-                    new_revision,
-                    added_reps,
-                    removed_rep_ids: std::mem::take(&mut removed),
-                    candidates: items,
-                    blobs: data,
-                };
-                match backend.execute_request(
-                    ComputeRequest::CurateScreen(req),
-                    stop.unwrap_or(&AtomicBool::new(false)),
-                )? {
-                    ComputeResponse::CurationScreened(CurateScreenOutput::NeedsFullSync)
-                        if !retried && base != 0 =>
-                    {
-                        retried = true;
-                        base = 0;
-                        continue 'retry;
-                    }
-                    ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
-                        matches,
-                        ..
-                    }) if matches.len() == expected => {
-                        base = new_revision;
-                        if expected > 0 {
-                            self.synced_revision = base;
-                            self.added.clear();
-                            self.removed.clear();
-                            return Ok(matches);
-                        }
-                    }
-                    _ => return Err(ProtoError::Invalid("curation screen response")),
-                }
-            }
-        }
-    }
-}
+mod curation_screen;
+use curation_screen::RepLibrary;
+mod curation_pipeline;
 
 #[derive(Default)]
 struct Representatives {
@@ -521,7 +411,7 @@ struct Representatives {
     demoted: Vec<FactorCurationRecord>,
 }
 impl Representatives {
-    fn register(&mut self, cand: Candidate, fp: Option<FactorFingerprint>) {
+    fn register_persisted(&mut self, cand: Candidate, has_fp: bool) {
         let id = cand.c.factor_id;
         for (map, key) in [
             (&mut self.canon, &cand.c.canonical_hash),
@@ -534,12 +424,27 @@ impl Representatives {
                 map.insert(key.clone(), id);
             }
         }
-        if let Some(fp) = fp {
-            let lib = self.libraries.entry(fp.fp_config_hash.clone()).or_default();
-            lib.active.insert(id, fp);
-            lib.added.insert(id);
+        if has_fp && let Some(hash) = &cand.c.fp_config_hash {
+            self.libraries
+                .entry(hash.clone())
+                .or_default()
+                .active_ids
+                .insert(id);
         }
         self.active.insert(id, cand);
+    }
+    fn register_new(&mut self, cand: Candidate, fp: FactorFingerprint) {
+        let id = cand.c.factor_id;
+        self.libraries
+            .entry(fp.fp_config_hash.clone())
+            .or_default()
+            .add(id, fp);
+        self.register_persisted(cand, false);
+    }
+    fn clear_unpersisted(&mut self) {
+        for lib in self.libraries.values_mut() {
+            lib.unpersisted.clear();
+        }
     }
     fn static_hit(&self, c: &FactorCurationRecord) -> Option<(i64, CurationVerdict, f64)> {
         self.canon
@@ -592,10 +497,7 @@ impl Representatives {
             if let Some(hash) = &old.c.fp_config_hash
                 && let Some(lib) = self.libraries.get_mut(hash)
             {
-                lib.active.remove(&other);
-                if !lib.added.remove(&other) {
-                    lib.removed.insert(other);
-                }
+                lib.remove(other);
             }
             self.pending.remove(&other);
             self.canon.remove(&old.c.canonical_hash);
@@ -609,12 +511,13 @@ impl Representatives {
         cand.c.canonical_factor_id = Some(id);
         cand.c.fp_config_hash = Some(fp.fp_config_hash.clone());
         self.pending.insert(id, fp.clone());
-        self.register(cand.clone(), Some(fp));
+        self.register_new(cand.clone(), fp);
         Ok(cand.c)
     }
 }
 
 struct Checkpoints<'a, 's, 'cb> {
+    store: &'a FactorStore,
     db: &'a mut ResearchSession,
     run: &'a mut CurationRunRecord,
     opts: &'a CurateOptions,
@@ -625,178 +528,25 @@ struct Checkpoints<'a, 's, 'cb> {
     on_progress: Option<&'cb mut dyn FnMut(CurationProgress)>,
 }
 
-fn target_batch_size(opts: &CurateOptions) -> usize {
-    opts.batch_size.unwrap_or(256).max(1)
+fn target_batch_size(opts: &CurateOptions, backend: &dyn KernelBackend) -> usize {
+    opts.batch_size
+        .unwrap_or_else(|| {
+            backend
+                .parallel_threads()
+                .saturating_mul(16)
+                .clamp(256, 1024)
+        })
+        .max(1)
+}
+
+struct SupplyClear<'a>(&'a mut dyn KernelBackend, ComputeKind);
+impl Drop for SupplyClear<'_> {
+    fn drop(&mut self) {
+        self.0.report_supply(self.1, 0, 0);
+    }
 }
 
 impl Checkpoints<'_, '_, '_> {
-    fn evaluate_batch(
-        &mut self,
-        backend: &mut dyn KernelBackend,
-        anchor: &mut Anchor,
-        queue: &mut VecDeque<Target>,
-        size: usize,
-    ) -> Result<Vec<FactorCurationRecord>> {
-        let mut out = Vec::new();
-        while !queue.is_empty() && out.len() < size {
-            check_stop(self.opts.stop.as_deref())?;
-            if let Some(seed) = self.seed
-                && seed.interrupted(self.db)?
-            {
-                return Err(invalid("study seed interrupted"));
-            }
-            let mut batch = Vec::new();
-            let mut ranks = HashSet::new();
-            let mut hashes = HashSet::new();
-            let mut deferred = VecDeque::new();
-            while batch.len() + out.len() < size
-                && let Some(mut t) = queue.pop_front()
-            {
-                check_stop(self.opts.stop.as_deref())?;
-                let c = &t.cand.c;
-                if !t.cand.forced()
-                    && (ranks.contains(&c.rank_equiv_hash) || hashes.contains(&c.canonical_hash))
-                {
-                    deferred.push_back(t);
-                    continue;
-                }
-                if let Some((id, v, r)) = self.reps.static_hit(&t.cand.c)
-                    && !t.cand.forced()
-                    && self.reps.active[&id].priority() < t.cand.priority()
-                {
-                    t.cand.fold(id, v, r);
-                    out.push(t.cand.c);
-                    continue;
-                }
-                ranks.insert(c.rank_equiv_hash.clone());
-                hashes.insert(c.canonical_hash.clone());
-                let c = &mut t.cand.c;
-                c.evidence_start_date = Some(anchor.start.to_string());
-                c.evidence_end_date = Some(anchor.end.to_string());
-                t.shortcut = self
-                    .db
-                    .has_curation_evidence(c, &anchor.cfg.universe.to_string())?;
-                batch.push(t);
-            }
-            while let Some(t) = deferred.pop_back() {
-                queue.push_front(t);
-            }
-            if batch.is_empty() {
-                continue;
-            }
-            let stop = self.opts.stop.as_deref().or(self.seed.and_then(|s| s.stop));
-            let result = anchor.inspect(backend, &batch, stop)?;
-            let candidates = result
-                .items
-                .iter()
-                .filter_map(|item| {
-                    Some(WireCurationRep {
-                        factor_id: item.factor_id,
-                        fingerprint: item.fingerprint.clone()?,
-                    })
-                })
-                .collect::<Vec<_>>();
-            let hash = &result.meta.fp_config_hash;
-            let mut remaining = candidates.as_slice();
-            let mut matches = Vec::new().into_iter();
-            for (target, item) in batch.into_iter().zip(result.items) {
-                check_stop(self.opts.stop.as_deref())?;
-                let mut cand = target.cand;
-                let c = &mut cand.c;
-                if c.factor_id != item.factor_id
-                    || (item.verdict == CurateHealthVerdict::Keep) != item.fingerprint.is_some()
-                {
-                    return Err(proto_error(ProtoError::Invalid("curation item")));
-                }
-                c.coverage_ratio = Some(item.coverage_ratio);
-                c.max_tie_ratio = Some(item.max_tie_ratio);
-                c.rank_autocorr_1d = item.rank_autocorr_1d;
-                c.anchor_max_abs_ic = Some(item.anchor_max_abs_ic);
-                c.verdict = match item.verdict {
-                    CurateHealthVerdict::Keep => Keep,
-                    CurateHealthVerdict::LowCoverage => LowCoverage,
-                    CurateHealthVerdict::DegenerateTies => DegenerateTies,
-                    CurateHealthVerdict::UntradableFlicker => UntradableFlicker,
-                    CurateHealthVerdict::EmpiricalDeadwood => EmpiricalDeadwood,
-                };
-                let fp = item
-                    .fingerprint
-                    .map(|f| f.unpack(&result.blobs))
-                    .transpose()
-                    .map_err(proto_error)?;
-                out.push(if let Some(fp) = fp {
-                    if matches.len() == 0 {
-                        let rows = self
-                            .reps
-                            .libraries
-                            .entry(hash.clone())
-                            .or_default()
-                            .screen(backend, hash, 0.88, &FP, remaining, &result.blobs, stop)
-                            .map_err(proto_error)?;
-                        remaining = &remaining[rows.len()..];
-                        matches = rows.into_iter();
-                    }
-                    self.reps
-                        .cluster_with_hits(cand, fp, &matches.next().unwrap())?
-                } else {
-                    cand.c
-                });
-            }
-        }
-        Ok(out)
-    }
-
-    fn notify_stage(&self, stage: &str) {
-        if let Some(cb) = &self.opts.on_stage {
-            cb(stage);
-        }
-    }
-
-    fn process_axis(
-        &mut self,
-        backend: &mut dyn KernelBackend,
-        anchor: &mut Anchor,
-        targets: Vec<Target>,
-        etf: bool,
-    ) -> Result<()> {
-        if targets.is_empty() {
-            return Ok(());
-        }
-        self.notify_stage(if etf {
-            "评估 ETF 域因子"
-        } else {
-            "评估股票域因子"
-        });
-        let mut queue = VecDeque::from(targets);
-        while !queue.is_empty() {
-            check_stop(self.opts.stop.as_deref())?;
-            if let Some(seed) = self.seed
-                && seed.interrupted(self.db)?
-            {
-                return Err(invalid("study seed interrupted"));
-            }
-            let size = target_batch_size(self.opts);
-            let records = self.evaluate_batch(backend, anchor, &mut queue, size)?;
-            let stage = if etf {
-                if anchor.hash.is_none() {
-                    anchor.inspect(
-                        backend,
-                        &[],
-                        self.opts.stop.as_deref().or(self.seed.and_then(|s| s.stop)),
-                    )?;
-                }
-                self.run.etf_anchor_range = Some(anchor.range());
-                self.run.etf_fp_hash.clone_from(&anchor.hash);
-                "评估 ETF 域因子"
-            } else {
-                self.run.stock_fp_hash = anchor.hash.clone().unwrap();
-                "评估股票域因子"
-            };
-            self.commit(stage, &records)?;
-        }
-        Ok(())
-    }
-
     fn commit(&mut self, stage: &str, records: &[FactorCurationRecord]) -> Result<()> {
         let run = &mut *self.run;
         let mut progress = CurationProgress {
@@ -854,6 +604,7 @@ impl Checkpoints<'_, '_, '_> {
                 self.seed,
                 self.start,
             )?;
+            reps.clear_unpersisted();
         }
         reps.redirects.clear();
         reps.demoted.clear();
@@ -930,6 +681,8 @@ fn curate_inner(
     seed: Option<&SeedExecution<'_>>,
     on_progress: Option<&mut dyn FnMut(CurationProgress)>,
 ) -> Result<CurationRunRecord> {
+    let supply = SupplyClear(backend, ComputeKind::CurateInspect);
+    let backend = &mut *supply.0;
     let start = Instant::now();
     check_stop(opts.stop.as_deref())?;
     let request = PrepareCurationRequest {
@@ -978,11 +731,12 @@ fn curate_inner(
         if let Some(cb) = &opts.on_stage {
             cb("加载历史代表因子");
         }
-        db.visit_representatives(opts, |c, source, fp| {
-            reps.register(Candidate { c, source }, fp)
+        db.visit_representative_metadata(opts, |c, source, has_fp| {
+            reps.register_persisted(Candidate { c, source }, has_fp)
         })?;
     }
     let mut checkpoints = Checkpoints {
+        store,
         db: &mut db,
         run: &mut run,
         opts,
@@ -995,11 +749,13 @@ fn curate_inner(
     if !rejected.is_empty() {
         checkpoints.commit("校验公式静态结构", &rejected)?;
     }
-    let (funds, stocks) = valid
+    let (funds, stocks): (VecDeque<_>, VecDeque<_>) = valid
         .into_iter()
         .partition(|t| t.cand.c.asset_scope == CurationAssetScope::EtfOnly);
-    checkpoints.process_axis(backend, &mut stock, stocks, false)?;
-    checkpoints.process_axis(backend, &mut etf, funds, true)?;
+    let remaining = stocks.len() + funds.len();
+    backend.report_supply(ComputeKind::CurateInspect, remaining, remaining);
+    checkpoints.process_axis(backend, &mut stock, stocks, false, funds.len())?;
+    checkpoints.process_axis(backend, &mut etf, funds, true, 0)?;
     check_stop(opts.stop.as_deref())?;
     check_drain(opts)?;
     run.status = CurationRunStatus::Completed;
@@ -1199,6 +955,8 @@ fn execute_seed_inner(
 ) -> Result<StudySeedExecutionOutcome> {
     use StudySeedExecutionOutcome::*;
     use StudySeedRunPhase as Phase;
+    let supply = SupplyClear(backend, ComputeKind::EvalSeeds);
+    let backend = &mut *supply.0;
     let started = Instant::now();
     let mut run = store.get_study_seed_run(run_id)?;
     if run.status == StudySeedRunStatus::Queued {
@@ -1291,12 +1049,14 @@ fn execute_seed_inner(
     let mut remaining = seeds
         .into_iter()
         .filter(|s| !done.contains(&s.id))
-        .peekable();
-    while remaining.peek().is_some() {
+        .collect::<VecDeque<_>>();
+    while !remaining.is_empty() {
+        backend.report_supply(ComputeKind::EvalSeeds, remaining.len(), remaining.len());
         if execution.interrupted(&db)? {
             return Ok(Interrupted);
         }
-        let batch = collect_seed_chunk(&mut remaining, |id| {
+        let mut seeds = std::iter::from_fn(|| remaining.pop_front());
+        let batch = collect_seed_chunk(&mut seeds, |id| {
             db.seed_cache(id, &prepared.eval_config_hash, &prepared.fp_config_hash)
         })?;
         let results = evaluate_chunk(backend, &execution, &prepared, batch)?;

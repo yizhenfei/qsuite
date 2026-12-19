@@ -3291,3 +3291,110 @@ fn factor_set_bounds_visibility_and_combine_membership() {
         2
     );
 }
+
+#[test]
+fn representative_metadata_skips_corrupt_blobs_and_checks_config() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let a = expression(s, "close", FactorSource::Manual);
+    let b = expression(s, "open", FactorSource::Manual);
+    s.upsert_fingerprints(&[(a, &fingerprint("x")), (b, &fingerprint("other"))])
+        .unwrap();
+    let conn = Connection::open(s.path()).unwrap();
+    conn.execute(
+        "INSERT INTO factor_curations(factor_id, curation_version, verdict,
+        canonical_hash,rank_equiv_hash,skeleton_hash,canonical_factor_id,asset_scope,
+        ast_nodes,ast_depth,warmup_days,fp_config_hash,curated_at)
+        SELECT id,?,'keep','c','r','s',id,'universal',1,1,0,'x','d' FROM factors",
+        [CURATION_VERSION],
+    )
+    .unwrap();
+    conn.execute("UPDATE factor_fingerprints SET fingerprint_blob=x'00'", [])
+        .unwrap();
+    let mut reps = Vec::new();
+    s.research_session(true)
+        .unwrap()
+        .visit_representative_metadata(&Default::default(), |c, source, has| {
+            reps.push((c.factor_id, source, has))
+        })
+        .unwrap();
+    assert_eq!(
+        reps,
+        [
+            (a, FactorSource::Manual, true),
+            (b, FactorSource::Manual, false)
+        ]
+    );
+    assert!(
+        s.load_raw_fingerprint_rows("x", &[a, b])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .decode()
+            .is_err()
+    );
+}
+
+#[test]
+fn raw_fingerprint_chunks_decode_after_reader_closes() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let a = expression(s, "close", FactorSource::Manual);
+    let b = expression(s, "open", FactorSource::Manual);
+    let fp = fingerprint("config");
+    s.upsert_fingerprints(&[(a, &fp), (b, &fp)]).unwrap();
+    let ids: Vec<_> = std::iter::once(a).chain(-510..0).chain([b]).collect();
+    let rows = s.load_raw_fingerprint_rows("config", &ids).unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, id) in rows.into_iter().zip([a, b]) {
+        let (actual, decoded) = row.decode().unwrap();
+        assert_eq!(actual, id);
+        assert_fingerprint_eq(&decoded, &fp);
+    }
+}
+
+#[test]
+fn batched_curation_evidence_agrees_with_scalar_lookup_across_chunks() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let a = create(s, "a", "close", &[]).unwrap();
+    let b = create(s, "b", "open", &[]).unwrap();
+    let c = create(s, "c", "low", &[]).unwrap();
+    for (name, factor, days) in [("a", &a, 120), ("b", &b, 119), ("c", &c, 121)] {
+        let mut eval = report(factor, "stocks");
+        eval.config.trading_days = days;
+        eval.rank_ic.mean = Some(-0.010);
+        s.save_factor_eval(name, &eval).unwrap();
+    }
+    let db = s.research_session(true).unwrap();
+    let mut record = None;
+    db.visit_targets(true, &Default::default(), |c, _| record = Some(c))
+        .unwrap();
+    let mut record = record.unwrap();
+    let ids: Vec<_> = [a.id, b.id]
+        .into_iter()
+        .chain(-920..0)
+        .chain([c.id])
+        .collect();
+    let end = "2025-01-02";
+    record.evidence_end_date = Some(end.into());
+    let hits = db.curation_evidence_ids(&ids, end, "stocks").unwrap();
+    assert_eq!(hits, [a.id, c.id].into());
+    for id in ids {
+        record.factor_id = id;
+        assert_eq!(
+            hits.contains(&id),
+            db.has_curation_evidence(&record, "stocks").unwrap()
+        );
+    }
+    assert!(
+        db.curation_evidence_ids(&[a.id], "2025-01-01", "stocks")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.curation_evidence_ids(&[a.id], end, "funds")
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -207,10 +207,16 @@ impl ComputeRequest {
                         .map(|c| c.historical_suspect_ids.len())
                         .sum::<usize>()
             }
-            Self::CurateScreen(b) => b
-                .candidates
-                .len()
-                .saturating_mul(b.added_reps.len() + b.candidates.len() / 2),
+            Self::CurateScreen(b) => {
+                let n = b.candidates.len();
+                let intra_pairs = if b.include_intra_candidates {
+                    n.saturating_mul(n.saturating_sub(1)) / 2
+                } else {
+                    0
+                };
+                n.saturating_mul(b.added_reps.len())
+                    .saturating_add(intra_pairs)
+            }
             _ => 1,
         }
     }
@@ -552,8 +558,15 @@ pub struct PrepareCurationOutput {
     #[serde(with = "qsuite_eval::display_serde")]
     pub etf_end: TradeDate,
 }
+fn default_true() -> bool {
+    true
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurateScreenBatch {
+    #[serde(default)]
+    pub bucket_key: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_intra_candidates: bool,
     pub fp_config_hash: String,
     pub threshold: f64,
     pub fp: FingerprintConfig,

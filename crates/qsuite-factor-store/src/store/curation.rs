@@ -586,6 +586,66 @@ impl ResearchSession {
         })
     }
 
+    pub fn visit_representative_metadata(
+        &self,
+        opts: &CurateOptions,
+        mut visit: impl FnMut(FactorCurationRecord, FactorSource, bool),
+    ) -> Result<()> {
+        self.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT c.*, 0 folded_dup_count, f.source,
+                    CASE WHEN c.fp_config_hash IS NOT NULL AND EXISTS(
+                        SELECT 1 FROM factor_fingerprints fp
+                        WHERE fp.factor_id=c.factor_id AND fp.fp_config_hash=c.fp_config_hash
+                    ) THEN 1 ELSE 0 END AS has_fp
+                 FROM factor_curations c JOIN factors f ON f.id=c.factor_id
+                 WHERE c.verdict='keep' AND c.curation_version>=? ORDER BY c.factor_id",
+            )?;
+            let mut rows = stmt.query([CURATION_VERSION])?;
+            while let Some(row) = rows.next()? {
+                check_stop(opts.stop.as_deref())?;
+                visit(
+                    read_record(row)?,
+                    parse_stored(row.get("source")?)?,
+                    row.get("has_fp")?,
+                );
+            }
+            Ok(())
+        })
+    }
+
+    pub fn curation_evidence_ids(
+        &self,
+        factor_ids: &[i64],
+        end_date: &str,
+        universe: &str,
+    ) -> Result<HashSet<i64>> {
+        if factor_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        self.read(|db| {
+            let mut output = HashSet::new();
+            for ids in factor_ids.chunks(900) {
+                let params = vec!["?"; ids.len()].join(",");
+                let mut stmt = db.prepare_cached(&format!(
+                    "SELECT DISTINCT factor_id FROM factor_evals
+                     WHERE end_date<=?1 AND universe=?2 AND trading_days>=120
+                     AND abs(rank_ic_mean)>=0.010 AND factor_id IN ({params})"
+                ))?;
+                stmt.raw_bind_parameter(1, end_date)?;
+                stmt.raw_bind_parameter(2, universe)?;
+                for (index, id) in ids.iter().enumerate() {
+                    stmt.raw_bind_parameter(index + 3, id)?;
+                }
+                let mut rows = stmt.raw_query();
+                while let Some(row) = rows.next()? {
+                    output.insert(row.get(0)?);
+                }
+            }
+            Ok(output)
+        })
+    }
+
     pub fn has_curation_evidence(&self, c: &FactorCurationRecord, universe: &str) -> Result<bool> {
         self.read(|db| {
             let mut shortcut = db.prepare_cached("SELECT 1 FROM factor_evals WHERE factor_id=? AND end_date<=? AND universe=? AND trading_days>=120 AND abs(rank_ic_mean)>=0.010")?;

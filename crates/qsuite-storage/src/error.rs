@@ -6,6 +6,8 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
+    #[error("invalid input: {0}")]
+    InvalidInput(&'static str),
     #[error("task migration failed: {0}")]
     TaskMigration(String),
     #[error("task {0} version, epoch or state conflict")]

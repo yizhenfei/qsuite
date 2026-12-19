@@ -115,6 +115,7 @@ pub(super) struct ComputeBatch {
     pub active: HashMap<u64, Attempt>,
     pub scope: String,
     pub affinity: Option<u64>,
+    pub pinned_worker: Option<u64>,
     pub bytes: usize,
 }
 impl ComputeBatch {
@@ -315,21 +316,19 @@ impl ComputeScheduler {
                 continue;
             }
             let c = retry.map(|i| &b.retries[i]);
+            let eligible = |id: u64, n: &Node| {
+                b.pinned_worker.is_none_or(|target| id == target)
+                    && n.hello.capabilities.supports(&b.input.payload)
+                    && c.is_none_or(|c| n.hello.memory_limit_mb >= c.min_memory)
+            };
             let retained_capable = !self.surplus.is_empty()
                 && nodes.iter().any(|(id, n)| {
-                    !self.surplus.contains(id)
-                        && n.active()
-                        && (local || n.remote())
-                        && n.hello.capabilities.supports(&b.input.payload)
-                        && c.is_none_or(|c| n.hello.memory_limit_mb >= c.min_memory)
+                    !self.surplus.contains(id) && n.usable(local) && eligible(*id, n)
                 });
             let candidates: Vec<_> = gaps
                 .iter()
                 .filter(|(id, _)| {
-                    let n = &nodes[id];
-                    (!retained_capable || !self.surplus.contains(id))
-                        && n.hello.capabilities.supports(&b.input.payload)
-                        && c.is_none_or(|c| n.hello.memory_limit_mb >= c.min_memory)
+                    (!retained_capable || !self.surplus.contains(id)) && eligible(**id, &nodes[id])
                 })
                 .collect();
             let idle = candidates
@@ -665,7 +664,16 @@ impl WorkerCluster {
         scheduler
             .forecasts
             .retain(|_, v| v.expires_at > now && v.units > 0);
-        if f.kind != ComputeKind::FinalizeRound && f.expires_at > now {
+        if f.units == 0 || f.max_parallelism == 0 {
+            if scheduler
+                .forecasts
+                .get(&f.task_id)
+                .is_some_and(|old| old.run_epoch == f.run_epoch)
+            {
+                scheduler.forecasts.remove(&f.task_id);
+            }
+            self.scale_wake.notify_one();
+        } else if f.kind != ComputeKind::FinalizeRound && f.expires_at > now {
             scheduler.forecasts.insert(f.task_id, f);
             self.scale_wake.notify_one();
         }
@@ -688,23 +696,42 @@ impl WorkerCluster {
         }
         self.updates.send_replace(());
     }
-    pub(super) fn record(&self, kind: ComputeKind, samples: Vec<ChunkExecStats>) {
-        if samples.is_empty() {
+    pub(super) fn record(
+        &self,
+        kind: ComputeKind,
+        samples: &[ChunkExecStats],
+        task: Option<(i64, i64)>,
+        core_secs: f64,
+    ) {
+        let task = task.filter(|_| core_secs > 0.);
+        if samples.is_empty() && task.is_none() {
             return;
         }
         let _writer = self.cost_writer.lock().unwrap();
-        let row = {
+        let row = if samples.is_empty() {
+            None
+        } else {
             let mut scheduler = self.scheduler.lock().unwrap();
-            for stats in samples {
+            for &stats in samples {
                 scheduler.sample(kind, stats);
             }
             scheduler.costs.get(&format!("{kind:?}")).cloned()
         };
-        if let Some(row) = row
-            && let Err(e) = self
-                .pool
-                .write_tx(|tx| TaskStore::upsert_compute_cost_stat_in(tx, &row))
-        {
+        if let Err(e) = self.pool.write_tx(|tx| -> qsuite_storage::Result<()> {
+            if let Some(row) = row {
+                TaskStore::upsert_compute_cost_stat_in(tx, &row)?;
+            }
+            if let Some((task_id, run_epoch)) = task {
+                TaskStore::add_task_core_secs_in(
+                    tx,
+                    task_id,
+                    run_epoch,
+                    core_secs,
+                    &Utc::now().to_rfc3339(),
+                )?;
+            }
+            Ok(())
+        }) {
             tracing::warn!(error=%e,"compute cost persistence failed");
         }
     }
