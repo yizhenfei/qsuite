@@ -399,7 +399,7 @@ pub struct CombineReport {
     pub oos_predicted_cells: usize,
 }
 
-mod display_serde {
+pub(crate) mod display_serde {
     use super::TradeDate;
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 

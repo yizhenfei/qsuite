@@ -903,3 +903,41 @@ fn caps_grouping_and_response_identity() {
     assert_eq!(probe.end(0, 1).unwrap(), 3);
     assert_eq!(probe.end(3, 1).unwrap(), 5);
 }
+
+#[test]
+fn gru_idle_device_order_and_explicit_routing() {
+    use qsuite_factor_types::gru::{DevicePreference as D, GruBackendCapability as B};
+    for (device, gpu, expected) in [
+        (D::Auto, B::Cuda, 3),
+        (D::Auto, B::Cpu, 2),
+        (D::Metal, B::Cuda, 2),
+        (D::Cuda, B::Cuda, 3),
+    ] {
+        let mut s = ComputeScheduler::default();
+        let (cpu, _cpu) = node(1, 64);
+        let (mut metal, _metal) = node(2, 8);
+        let (mut cuda, _cuda) = node(3, 1);
+        metal.hello.capabilities.gru_backend = B::Metal;
+        cuda.hello.capabilities.gru_backend = gpu;
+        let mut nodes = BTreeMap::from([(1, cpu), (2, metal), (3, cuda)]);
+        nodes.get_mut(&1).unwrap().hello.capabilities.gru_backend = B::Cpu;
+        let request = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+            eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
+            gru_config: Default::default(),
+            extra_factors: vec![],
+            device_preference: device,
+            fingerprint: None,
+        });
+        s.submit(
+            batch(1, 1, Arc::new(Input::new(request, None).unwrap())),
+            TaskPriority::Normal,
+        );
+        assert_eq!(
+            s.next(&mut nodes, true, Instant::now())
+                .unwrap()
+                .unwrap()
+                .worker,
+            expected
+        );
+    }
+}

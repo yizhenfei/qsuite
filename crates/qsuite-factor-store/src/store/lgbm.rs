@@ -112,7 +112,8 @@ pub fn active_model_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>
         return Ok(BTreeSet::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT model_blob_sha256 FROM factor_lgbm_specs WHERE model_blob_sha256 != ''",
+        "SELECT DISTINCT model_blob_sha256 FROM factor_lgbm_specs WHERE model_blob_sha256 != ''
+        UNION SELECT DISTINCT model_blob_sha256 FROM factor_gru_specs WHERE model_blob_sha256 != ''",
     )?;
     Ok(stmt
         .query_map([], |row| row.get(0))?

@@ -33,23 +33,32 @@ pub struct CombineProgressEvent {
     pub line: String,
 }
 
-struct Fold {
-    train: Range<usize>,
-    valid: Option<Range<usize>>,
-    pred: Range<usize>,
+pub struct Fold {
+    pub train: Range<usize>,
+    pub valid: Option<Range<usize>>,
+    pub pred: Range<usize>,
 }
 
 fn schedule(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
-    let embargo = config.resolved_embargo();
+    schedule_with_gap(oos, config, config.resolved_embargo() - 1)
+}
+pub fn schedule_strict(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
+    schedule_with_gap(oos, config, config.resolved_embargo())
+}
+fn schedule_with_gap(
+    oos: Range<usize>,
+    config: &CombineConfig,
+    gap: usize,
+) -> impl Iterator<Item = Fold> {
     (oos.clone())
         .step_by(config.retrain_every)
         .map(move |start| {
-            let in_sample_end = start - embargo + 1;
+            let in_sample_end = start - gap;
             let valid = (config.valid_window > 0)
                 .then(|| in_sample_end - config.valid_window..in_sample_end);
             let train_end = valid
                 .as_ref()
-                .map_or(in_sample_end, |range| range.start - embargo + 1);
+                .map_or(in_sample_end, |range| range.start - gap);
             let train_start = match config.window_mode {
                 WindowMode::Rolling => train_end - config.train_window,
                 WindowMode::Expanding => 0,

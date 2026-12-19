@@ -11,9 +11,9 @@ export type JobSortField = 'id' | 'unit_cost' | 'fitness_cost';
 export type JobSortOrder = 'asc' | 'desc';
 export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded' | 'resolved';
 
-export type FactorKind = 'expr' | 'lgbm';
+export type FactorKind = 'expr' | 'lgbm' | 'gru';
 export type FactorStatus = 'draft' | 'evaluated' | 'accepted' | 'rejected';
-export type FactorSource = 'manual' | 'llm';
+export type FactorSource = 'manual' | 'llm' | 'gru';
 export type FactorSort =
   | 'id'
   | 'ir'
@@ -373,6 +373,7 @@ export interface FactorFullDetail {
   parents: RelatedFactorSummary[];
   children: RelatedFactorSummary[];
   evals: FactorEvalWithDetail[];
+  gru_spec?: GruFactorSpec | null;
   lgbm_spec: LgbmFactorSpec | null;
 }
 
@@ -404,6 +405,7 @@ export interface StorageStatus {
 }
 
 export interface WorkerNode {
+  gru_backend?: GruBackendCapability;
   worker_id: number;
   name: string;
   kind: 'local' | 'remote';
@@ -1394,3 +1396,140 @@ export interface StoredBacktestTrade {
   transfer_fee: Decimal;
   slippage_cost: Decimal;
 }
+
+export type GruBackendCapability = 'cpu' | 'metal' | 'cuda';
+export type GruDevice = GruBackendCapability | 'auto';
+export type GruFeature = 'price_volume_std' | 'ohlcv_basic' | 'none';
+export type GruLoss = 'ic_loss' | 'mse' | 'huber';
+type GruWalkForward = Omit<CombineConfig, 'label_horizon' | 'lgbm'>;
+
+interface GruHyperParams {
+  hidden_size: number;
+  num_layers: number;
+  layer_norm: boolean;
+  dropout: number;
+  loss: GruLoss;
+  epochs: number;
+  early_stopping_patience: number;
+  learning_rate: number;
+  weight_decay: number;
+  grad_clip: number;
+  days_per_batch: number;
+  seeds: number[];
+  device: GruDevice;
+}
+
+export interface GruTrainConfig extends GruWalkForward {
+  label_horizon: number;
+  feature_set: GruFeature;
+  seq_len: number;
+  min_valid_steps_ratio: number;
+  gru: GruHyperParams;
+}
+
+export interface GruFactorSpec {
+  train_universe: string;
+  train_benchmark: string;
+  train_min_list_days: number;
+  train_start_date: string;
+  train_end_date: string;
+  gru_config: GruTrainConfig;
+  extra_factors: LgbmFactorSpec['input_factors'];
+  model_blob_sha256: string;
+  factor_set_id: number | null;
+  oos_predicted_cells: number;
+  folds: {
+    fold_index: number;
+    train_start: string;
+    train_end: string;
+    valid_start: string | null;
+    valid_end: string | null;
+    pred_start: string;
+    pred_end: string;
+    train_samples: number;
+    valid_samples: number;
+    pred_samples: number;
+    seeds: { seed: number; epochs_run: number; best_epoch: number; best_valid_loss: number | null }[];
+  }[];
+}
+
+export interface GruMiningRunRecord {
+  id: number;
+  study_id: number | null;
+  segment_seq: number | null;
+  status: JobStatus | 'stopped';
+  trials_total: number;
+  trials_completed: number;
+  total_accepted: number;
+  config_hash: string;
+  config_toml: string;
+  error_message: string | null;
+  started_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export interface GruMiningAttemptRecord {
+  id: number;
+  run_id: number;
+  trial_index: number;
+  factor_id: number | null;
+  outcome: 'hash_dup' | 'train_failed' | 'gate1_failed' | 'gate2_dup' | 'accepted';
+  spec_hash: string;
+  candidate_json: string;
+  diagnostic_json: string;
+  elapsed_ms: number;
+  created_at: string;
+}
+
+export interface GruMiningRunDetail extends GruMiningRunRecord {
+  attempts: GruMiningAttemptRecord[];
+}
+
+interface GruMineInput {
+  walk_forward: GruWalkForward;
+  search: {
+    strategy: 'grid' | 'random';
+    max_trials: number;
+    max_accepted: number;
+    search_seed: number;
+    device: GruDevice;
+    feature_sets: GruFeature[];
+    seq_lens: number[];
+    min_valid_steps_ratio?: number;
+    hidden_sizes: number[];
+    num_layers: number[];
+    dropouts: number[];
+    losses: GruLoss[];
+    label_horizons: number[];
+    learning_rates: number[];
+    weight_decay?: number;
+    grad_clip?: number;
+    epochs: number;
+    early_stopping_patience: number;
+    days_per_batch: number;
+    seeds_groups: number[][];
+    extra_factors?: never[];
+  };
+  eval?: Partial<{ truncation: number; decay: number; booksize: number; ic_horizon: number; quantiles: boolean }>;
+  gate1?: Partial<{
+    auto_flip_sign: boolean; min_coverage_ratio: number; min_ic_periods: number; max_limit_up_blocked_ratio: number;
+    min_rank_ic_mean: number; min_rank_ic_ann_ir: number; min_rank_ic_t_stat: number; min_monotonicity_corr: number;
+    min_ir: number; min_fitness: number; min_margin_bps: number; max_two_sided_turnover: number | null;
+    min_positive_year_ratio: number; max_single_year_pnl_share: number;
+  }>;
+  gate2?: Partial<{
+    max_abs_rank_corr: number; coarse_margin: number; sample_days: number; low_coverage_fallback: number;
+    allow_replace: boolean; replace_min_fitness_gain: number; replace_max_turnover_ratio: number;
+  }>;
+}
+
+export type StartGruRunRequest = {
+  device?: GruDevice;
+  factor_set_id?: number | null;
+  name?: string;
+  description?: string;
+} & (
+  | { mode: 'mine'; mine_config: GruMineInput; gru_config?: never }
+  | { mode: 'train'; gru_config?: Partial<Omit<GruTrainConfig, 'gru'>> & { gru?: Partial<GruHyperParams> }; mine_config?: never }
+);

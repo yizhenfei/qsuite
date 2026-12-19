@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [features]
 default = []
-mining-config = ["dep:qsuite-llm-client", "dep:toml"]
+mining-config = ["dep:qsuite-llm-client"]
 
 [dependencies]
 qsuite-core.workspace = true
@@ -19,7 +19,10 @@ sha2.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
 qsuite-llm-client = { workspace = true, optional = true }
-toml = { workspace = true, features = ["display"], optional = true }
+toml = { workspace = true, features = ["display"] }
+flate2.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
 
 [lints]
 workspace = true

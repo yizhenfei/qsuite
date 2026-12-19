@@ -27,6 +27,7 @@ fn invalid(msg: impl ToString) -> FactorStoreError {
 }
 
 mod combine;
+pub mod gru;
 pub use combine::evaluate_archived_lgbm_factor;
 
 pub trait FactorResearchExt {

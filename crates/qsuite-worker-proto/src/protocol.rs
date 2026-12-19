@@ -5,6 +5,8 @@ use qsuite_eval::{
     BatchPoolStats, EvalConfig, ExecPriceMode, FactorEvalReport, FingerprintConfig, NeutralizeMode,
     SignalHealthSummary, UniverseSpec,
 };
+pub use qsuite_factor_types::gru::GruBackendCapability;
+use qsuite_factor_types::gru::{DevicePreference, GruFoldSummary, GruTrainConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -112,6 +114,8 @@ pub struct ChunkExecStats {
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ComputeKind {
+    RunGruTrain,
+    EvalGru,
     RunCombine,
     EvalLgbm,
     RunBacktest,
@@ -130,15 +134,22 @@ pub enum ComputeKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerCapabilities {
     pub compute_kinds: Vec<ComputeKind>,
+    #[serde(default)]
+    pub gru_backend: GruBackendCapability,
     pub lightgbm_available: bool,
 }
 impl WorkerCapabilities {
     pub fn probe(path: Option<&std::path::Path>) -> Self {
-        Self::new(qsuite_lgbm::LgbmLibrary::load(path).is_ok())
+        Self {
+            gru_backend: qsuite_gru::probe_gru_backend(),
+            ..Self::new(qsuite_lgbm::LgbmLibrary::load(path).is_ok())
+        }
     }
     pub fn new(lightgbm_available: bool) -> Self {
         use ComputeKind::*;
         let mut compute_kinds = vec![
+            RunGruTrain,
+            EvalGru,
             PrepareCuration,
             CurateInspect,
             CurateScreen,
@@ -157,18 +168,29 @@ impl WorkerCapabilities {
             compute_kinds.extend([RunCombine, EvalLgbm]);
         }
         Self {
+            gru_backend: GruBackendCapability::Cpu,
             compute_kinds,
             lightgbm_available,
         }
     }
     pub fn supports(&self, req: &ComputeRequest) -> bool {
         self.compute_kinds.contains(&req.kind())
+            && match req {
+                ComputeRequest::RunGruTrain(r) => match r.device_preference {
+                    DevicePreference::Metal => self.gru_backend == GruBackendCapability::Metal,
+                    DevicePreference::Cuda => self.gru_backend == GruBackendCapability::Cuda,
+                    _ => true,
+                },
+                _ => true,
+            }
             && (!req.requires_lightgbm() || self.lightgbm_available)
     }
 }
 impl ComputeRequest {
     pub fn kind(&self) -> ComputeKind {
         match self {
+            Self::RunGruTrain(_) => ComputeKind::RunGruTrain,
+            Self::EvalGru(_) => ComputeKind::EvalGru,
             Self::RunCombine(_) => ComputeKind::RunCombine,
             Self::EvalLgbm(_) => ComputeKind::EvalLgbm,
             Self::RunBacktest(_) => ComputeKind::RunBacktest,
@@ -187,6 +209,15 @@ impl ComputeRequest {
     pub fn requires_lightgbm(&self) -> bool {
         match self {
             Self::RunCombine(_) | Self::EvalLgbm(_) => true,
+            Self::EvalGru(r) => match &r.task {
+                GruEvalTask::Screen { history, .. } => history.iter().any(|(_, item)| {
+                    matches!(item, GruReference::Source(s) if matches!(**s, WireBacktestFactorSource::Lgbm { .. }))
+                }),
+                GruEvalTask::Exact { history, .. } => history
+                    .iter()
+                    .any(|(_, s)| matches!(s, WireBacktestFactorSource::Lgbm { .. })),
+                _ => false,
+            },
             Self::RunBacktest(b) => b
                 .mounted_factors
                 .iter()
@@ -330,7 +361,74 @@ pub struct EvalLgbmOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunGruTrainRequest {
+    pub eval: EvalConfig,
+    pub gru_config: GruTrainConfig,
+    pub extra_factors: Vec<WireCombineInputFactor>,
+    pub device_preference: DevicePreference,
+    pub fingerprint: Option<FingerprintConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunGruTrainResponse {
+    pub report: FactorEvalReport,
+    pub folds: Vec<GruFoldSummary>,
+    pub oos_predicted_cells: usize,
+    pub model_blob: BlobRef,
+    pub fingerprint: Option<WireFingerprint>,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum GruReference {
+    Cached(WireFingerprint),
+    Source(Box<WireBacktestFactorSource>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum GruEvalTask {
+    Prepare,
+    Evaluate(Box<WireBacktestFactorSource>),
+    Screen {
+        candidate: WireFingerprint,
+        threshold: f64,
+        history: Vec<(i64, GruReference)>,
+    },
+    Exact {
+        candidate: Box<WireBacktestFactorSource>,
+        history: Vec<(i64, WireBacktestFactorSource)>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalGruRequest {
+    pub eval: EvalConfig,
+    pub fp: FingerprintConfig,
+    pub task: GruEvalTask,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum EvalGruResponse {
+    Prepared {
+        meta: ContextMeta,
+        universe_avg: f64,
+        #[serde(with = "qsuite_eval::display_serde")]
+        resolved_end: TradeDate,
+        #[serde(with = "qsuite_eval::display_serde")]
+        data_latest_date: TradeDate,
+    },
+    Evaluated(Box<FactorEvalReport>),
+    Screened(Vec<i64>),
+    Exact(Vec<(i64, f64)>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeRequest {
+    RunGruTrain(RunGruTrainRequest),
+    EvalGru(EvalGruRequest),
     RunCombine(RunCombineRequest),
     EvalLgbm(EvalLgbmRequest),
     RunBacktest(Box<RunBacktestRequest>),
@@ -347,6 +445,8 @@ pub enum ComputeRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeResponse {
+    RunGruTrain(Box<RunGruTrainResponse>),
+    EvalGru(Box<EvalGruResponse>),
     CombineCompleted(Box<RunCombineOutput>),
     LgbmEvaluated(Box<EvalLgbmOutput>),
     BacktestCompleted(Box<RunBacktestOutput>),
@@ -476,6 +576,10 @@ impl MasterToWorker {
     fn attachments(&mut self) -> Option<&mut Vec<u8>> {
         match self {
             Self::Request {
+                payload: ComputeRequest::EvalGru(req),
+                ..
+            } => Some(&mut req.blobs),
+            Self::Request {
                 payload: ComputeRequest::RunBacktest(req),
                 ..
             } => Some(&mut req.blobs),
@@ -507,6 +611,7 @@ impl WorkerToMaster {
         } = self
         {
             match response {
+                ComputeResponse::RunGruTrain(o) => Some(&mut o.blobs),
                 ComputeResponse::FingerprintsComputed(o)
                 | ComputeResponse::FingerprintsRefreshed(o) => Some(&mut o.blobs),
                 ComputeResponse::CurationInspected(o) => Some(&mut o.blobs),
@@ -694,6 +799,16 @@ pub enum WireBacktestFactorSource {
     Expr {
         expr_toml: String,
     },
+    Gru {
+        spec_hash: String,
+        train_universe: UniverseSpec,
+        #[serde(with = "qsuite_eval::display_serde")]
+        train_benchmark: SecurityId,
+        train_min_list_days: i32,
+        gru_config: GruTrainConfig,
+        extra_factors: Vec<WireCombineInputFactor>,
+        model_blob: BlobRef,
+    },
     Lgbm {
         preprocess: FeaturePreprocess,
         train_universe: UniverseSpec,
@@ -792,4 +907,65 @@ fn backtest_request_uses_binary_plugin_attachment() {
     };
     assert_eq!(decoded.plugin_blob.bytes(&decoded.blobs).unwrap(), bytes);
     assert_eq!(decoded.slippage_bps, Decimal::new(12345, 7));
+}
+
+#[test]
+fn gru_device_and_lightgbm_requirements() {
+    let eval = EvalConfig::new("2024-01-02".parse().unwrap());
+    let train = |device_preference| {
+        ComputeRequest::RunGruTrain(RunGruTrainRequest {
+            eval: eval.clone(),
+            gru_config: Default::default(),
+            extra_factors: vec![],
+            device_preference,
+            fingerprint: None,
+        })
+    };
+    let mut caps = WorkerCapabilities::new(false);
+    for backend in [
+        GruBackendCapability::Cpu,
+        GruBackendCapability::Cuda,
+        GruBackendCapability::Metal,
+    ] {
+        caps.gru_backend = backend;
+        assert!(caps.supports(&train(DevicePreference::Auto)));
+        assert!(caps.supports(&train(DevicePreference::Cpu)));
+        assert_eq!(
+            caps.supports(&train(DevicePreference::Metal)),
+            backend == GruBackendCapability::Metal
+        );
+        assert_eq!(
+            caps.supports(&train(DevicePreference::Cuda)),
+            backend == GruBackendCapability::Cuda
+        );
+    }
+    let req = ComputeRequest::EvalGru(EvalGruRequest {
+        task: GruEvalTask::Exact {
+            candidate: Box::new(WireBacktestFactorSource::Gru {
+                spec_hash: "hash".into(),
+                train_universe: eval.universe.clone(),
+                train_benchmark: eval.resolved_benchmark(),
+                train_min_list_days: 60,
+                gru_config: Default::default(),
+                extra_factors: vec![],
+                model_blob: BlobRef { offset: 0, len: 0 },
+            }),
+            history: vec![(
+                1,
+                WireBacktestFactorSource::Lgbm {
+                    preprocess: FeaturePreprocess::CsZscore,
+                    train_universe: eval.universe.clone(),
+                    train_benchmark: eval.resolved_benchmark(),
+                    train_min_list_days: 60,
+                    input_exprs: vec![],
+                    fold_models: vec![],
+                },
+            )],
+        },
+        eval,
+        fp: Default::default(),
+        blobs: vec![],
+    });
+    assert!(!caps.supports(&req));
+    assert!(WorkerCapabilities::new(true).supports(&req));
 }

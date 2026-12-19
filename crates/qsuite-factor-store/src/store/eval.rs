@@ -40,6 +40,7 @@ struct FactorDetailParts<E> {
     children: Vec<RelatedFactorSummary>,
     evals: Vec<E>,
     segment_evals: Vec<FactorSegmentEval>,
+    gru_spec: Option<FactorGruSpec>,
     lgbm_spec: Option<LgbmFactorSpec>,
 }
 
@@ -93,6 +94,18 @@ impl FactorStore {
                                 &lgbm::load_spec(tx, study.id, id)?.train_end_date,
                             )?;
                             StudyFactorOrigin::Combined
+                        }
+                        FactorKind::Gru => {
+                            check_end(
+                                &study,
+                                study.current_segment_seq,
+                                &gru::load_spec(tx, id)?.train_end_date,
+                            )?;
+                            if source == "gru" {
+                                StudyFactorOrigin::Mined
+                            } else {
+                                StudyFactorOrigin::Manual
+                            }
                         }
                         FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
                         FactorKind::Expr => StudyFactorOrigin::Manual,
@@ -243,6 +256,7 @@ impl FactorStore {
             evals: parts.evals,
             segment_evals: parts.segment_evals,
             lgbm_spec: parts.lgbm_spec,
+            gru_spec: parts.gru_spec,
         })
     }
 
@@ -269,6 +283,7 @@ impl FactorStore {
             evals: parts.evals,
             segment_evals: parts.segment_evals,
             lgbm_spec: parts.lgbm_spec,
+            gru_spec: parts.gru_spec,
         })
     }
 
@@ -305,7 +320,11 @@ impl FactorStore {
         let lgbm_spec = (factor.kind == FactorKind::Lgbm)
             .then(|| lgbm::load_spec(&tx, study.id, id))
             .transpose()?;
+        let gru_spec = (factor.kind == FactorKind::Gru)
+            .then(|| gru::load_spec(&tx, id))
+            .transpose()?;
         Ok(FactorDetailParts {
+            gru_spec,
             curation: curation::lookup(&tx, id)?,
             factor,
             lgbm_spec,

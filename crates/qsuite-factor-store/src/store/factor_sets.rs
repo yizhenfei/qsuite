@@ -432,7 +432,11 @@ fn records(
     Ok(result)
 }
 
-fn detail(db: &Connection, study: &StudyRecord, id: i64) -> Result<StudyFactorSetDetail> {
+pub(super) fn detail(
+    db: &Connection,
+    study: &StudyRecord,
+    id: i64,
+) -> Result<StudyFactorSetDetail> {
     records(db, study, Some(id))?
         .pop()
         .ok_or_else(|| NotFound(format!("set #{id}")))

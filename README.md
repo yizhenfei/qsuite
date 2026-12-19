@@ -28,6 +28,7 @@ QSuite 是使用 Rust 开发的量化研究与交易软件，覆盖沪深市场�
 - [因子存储与命令行工具 qfactor 设计](docs/design/factor-store.md)
 - [因子定向优化设计](docs/design/factor-optimize.md)
 - [LightGBM 因子组合设计](docs/design/factor-combine.md)
+- [GRU 时序神经网络因子挖掘设计](docs/design/gru-mining.md)
 - [研究课题（Study）与可配置「样本段 × 研究环节」架构设计](docs/design/study-workflow.md)
 - [回测引擎与命令行工具 qbacktest 设计](docs/design/backtest.md)
 - [策略回调函数与 SDK API 设计](docs/design/strategy-sdk.md)
@@ -41,6 +42,7 @@ QSuite 是使用 Rust 开发的量化研究与交易软件，覆盖沪深市场�
 ## 使用指南
 
 - [LightGBM 因子组合使用手册](docs/guides/factor-combine.md)
+- [GRU 时序因子训练与挖掘使用手册](docs/guides/gru-mining.md)
 - [阿里云 ECS 部署与 Mac 协同开发指南](docs/guides/aliyun-deploy.md)
 
 ## 本地运行与隔离开发

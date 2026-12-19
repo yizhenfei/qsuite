@@ -69,6 +69,7 @@ pub(crate) enum WorkloadId {
     CurationRun(i64),
     SeedRun(i64),
     CombineRun(i64),
+    GruRun(i64),
     SegmentLgbmEval(i64, i32),
 }
 

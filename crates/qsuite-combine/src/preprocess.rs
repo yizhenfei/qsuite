@@ -25,11 +25,18 @@ fn winsorize(values: &mut [(usize, f64)]) {
     }
 }
 
-pub(crate) fn zscore(values: &mut [(usize, f64)]) {
+pub fn zscore(values: &mut [(usize, f64)]) {
     if values.is_empty() {
         return;
     }
     winsorize(values);
+    standardize(values);
+}
+
+pub fn standardize(values: &mut [(usize, f64)]) {
+    if values.is_empty() {
+        return;
+    }
     let scale = values.iter().map(|&(_, x)| x.abs()).fold(EPSILON, f64::max);
     let n = values.len() as f64;
     let mean = values.iter().map(|&(_, x)| x / scale).sum::<f64>() / n;
@@ -48,7 +55,7 @@ pub(crate) fn zscore(values: &mut [(usize, f64)]) {
     }
 }
 
-pub(crate) fn rank(values: &mut [(usize, f64)]) {
+pub fn rank(values: &mut [(usize, f64)]) {
     if values.len() < 2 {
         for (_, value) in values {
             *value = 0.0;

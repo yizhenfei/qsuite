@@ -13,12 +13,14 @@ use rusqlite::{Connection, ErrorCode};
 const FIRST_SQL: &str = "CREATE TABLE entries(id INTEGER PRIMARY KEY, value TEXT NOT NULL);";
 const MIGRATIONS: &[Migration] = &[
     Migration {
+        disable_foreign_keys: false,
         namespace: "test",
         version: 1,
         name: "init",
         sql: FIRST_SQL,
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: "test",
         version: 2,
         name: "add_flag",
@@ -376,4 +378,53 @@ fn pool_returns_single_reader_to_waiting_threads() {
         barrier.wait();
         drop(held);
     });
+}
+#[test]
+fn rebuilds_referenced_parent_and_rolls_back_foreign_key_violations() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let first = Migration {
+        namespace: "rebuild",
+        version: 1,
+        name: "initial",
+        sql: "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                  CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+                  INSERT INTO parent VALUES (7);
+                  INSERT INTO child VALUES (7);",
+        disable_foreign_keys: false,
+    };
+    let rebuild = Migration {
+        namespace: "rebuild",
+        version: 2,
+        name: "rebuild_parent",
+        sql: "CREATE TABLE replacement (id INTEGER PRIMARY KEY, label TEXT);
+                  INSERT INTO replacement(id) SELECT id FROM parent;
+                  DROP TABLE parent;
+                  ALTER TABLE replacement RENAME TO parent;",
+        disable_foreign_keys: true,
+    };
+    migrate(&mut conn, "rebuild", &[first, rebuild]).unwrap();
+    let bad = Migration {
+        version: 3,
+        name: "remove_referenced_parent",
+        sql: "DELETE FROM parent;",
+        ..rebuild
+    };
+    assert!(matches!(
+        migrate(&mut conn, "rebuild", &[first, rebuild, bad]),
+        Err(StorageError::MigrationForeignKeyViolation { version: 3, .. })
+    ));
+    assert_eq!(
+        qsuite_storage::sqlite::validate_migrations(&mut conn, "rebuild", &[first, rebuild, bad])
+            .unwrap(),
+        2
+    );
+    let parent: i64 = conn
+        .query_row("SELECT id FROM parent", [], |row| row.get(0))
+        .unwrap();
+    let child: i64 = conn
+        .query_row("SELECT parent_id FROM child", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!((parent, child), (7, 7));
+    assert!(conn.execute("INSERT INTO child VALUES (9)", []).is_err());
 }

@@ -1082,3 +1082,5 @@ fn seed_split_batches_merge_fingerprints() {
         assert_eq!(report.corr_rejected, 0);
     });
 }
+
+mod gru;

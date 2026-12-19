@@ -20,7 +20,9 @@ impl KernelSession<'_> {
         library: Option<&Path>,
     ) -> Result<ComputeResponse, ProtoError> {
         check_stop(stop)?;
-        let bytes = req.plugin_blob.bytes(&req.blobs)?;
+        let blobs = Arc::new(req.blobs);
+        let bytes = req.plugin_blob.bytes(&blobs)?;
+        let attachments = blobs.clone();
         if format!("{:x}", Sha256::digest(bytes)) != req.plugin_sha256 {
             return Err(ProtoError::Invalid("plugin SHA-256 mismatch"));
         }
@@ -80,6 +82,16 @@ impl KernelSession<'_> {
                                 &FactorSpec::parse_toml(&expr_toml)?,
                                 stop,
                             )
+                        }
+                        source @ WireBacktestFactorSource::Gru { .. } => {
+                            Ok(super::gru::backtest_signals(
+                                &mut data,
+                                start,
+                                end,
+                                &source,
+                                &attachments,
+                                stop,
+                            )?)
                         }
                         WireBacktestFactorSource::Lgbm {
                             preprocess,

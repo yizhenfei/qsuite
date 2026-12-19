@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+qsuite-factor-types.workspace = true
 libc = "0.2"
 qsuite-core.workspace = true
 argon2.workspace = true

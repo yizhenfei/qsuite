@@ -3204,3 +3204,68 @@ async fn autoscaler_settings_validate_persist_and_release() {
     drop(router);
     assert_eq!(get(&reload(), uri).await["settings"], released["settings"]);
 }
+
+#[tokio::test]
+async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
+    let (_dir, m, r) = study_fixture();
+    let study = create_study(&r, "gru_study").await;
+    let other = create_study(&r, "gru_other").await;
+    let url = format!("/api/studies/{study}/gru-runs");
+    let train = api(
+        &r,
+        Method::POST,
+        &url,
+        Some(json!({"mode":"train","device":"cpu","gru_config":{"seq_len":12}})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = train["id"].as_i64().unwrap();
+    assert_eq!(train["status"], "queued");
+    assert_eq!(train["trials_total"], 1);
+    assert_eq!(get(&r, &url).await[0]["id"], id);
+    let detail = get(&r, &format!("{url}/{id}")).await;
+    assert_eq!(detail["attempts"], json!([]));
+    let (status, _, _) = request(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{other}/gru-runs/{id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let cancelled = api(
+        &r,
+        Method::POST,
+        &format!("{url}/{id}/cancel"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    let mine=api(&r,Method::POST,&url,Some(json!({"mode":"mine","mine_config":{
+ "eval":{"start_date":"2000-01-01","universe":"000300.SH","exec_price":"close"},
+ "walk_forward":{"window_mode":"rolling","train_window":240,"valid_window":40,"retrain_every":20,"embargo_days":11,"label_mode":"cs_rank","preprocess":"cs_zscore"},
+ "search":{"strategy":"grid","max_trials":3,"max_accepted":1,"search_seed":1,"device":"cpu","feature_sets":["ohlcv_basic"],"seq_lens":[10,20],"hidden_sizes":[16],"num_layers":[1],"dropouts":[0.1],"losses":["ic_loss"],"label_horizons":[5],"learning_rates":[0.001],"epochs":2,"early_stopping_patience":1,"days_per_batch":4,"seeds_groups":[[42]]}
+ }})),StatusCode::CREATED).await;
+    assert_eq!(mine["trials_total"], 2);
+    let cfg: toml::Value = toml::from_str(mine["config_toml"].as_str().unwrap()).unwrap();
+    assert_eq!(cfg["eval"]["start"].as_str(), Some("2020-01-02"));
+    assert_eq!(cfg["eval"]["end"].as_str(), Some("2025-01-02"));
+    assert_eq!(cfg["mine"]["eval"]["universe"].as_str(), Some("000905.SH"));
+    assert_eq!(cfg["eval"]["exec_price"].as_str(), Some("open"));
+    let factor_id=m.db_pool().write_tx(|tx|->Result<i64,qsuite_jobs::JobsError>{
+ tx.execute("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru','','gru-http','gru','2024-01-01','2024-01-01')",[])?;
+ let id=tx.last_insert_rowid();
+ tx.execute("INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES(?,?,'accepted','mined','2024-01-01','2024-01-01')",[study,id])?;
+ tx.execute("INSERT INTO factor_gru_specs VALUES(?,'000905.SH','000905.SH',60,'2020-01-02','2025-01-02','{}','[]',?,'[]',123,NULL)",params![id,"a".repeat(64)])?;
+ Ok(id)
+ }).unwrap();
+    for suffix in ["", "&kind=gru"] {
+        let page = get(&r, &format!("/api/factors?study_id={study}{suffix}")).await;
+        assert_eq!(page["items"][0]["factor"]["kind"], "gru");
+    }
+    let detail = get(&r, &format!("/api/factors/{factor_id}?study_id={study}")).await;
+    assert_eq!(detail["gru_spec"]["model_blob_sha256"], "a".repeat(64));
+    assert_eq!(detail["gru_spec"]["oos_predicted_cells"], 123);
+    assert!(detail["gru_spec"]["gru_config"].is_object());
+}

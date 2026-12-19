@@ -5,6 +5,7 @@ pub mod eval;
 pub mod mining;
 
 pub mod gate;
+pub mod gru;
 pub mod display_serde {
     use serde::{Deserialize, Deserializer, Serializer};
     use std::{fmt::Display, str::FromStr};
