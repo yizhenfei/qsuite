@@ -1,0 +1,146 @@
+use super::*;
+use axum::Extension;
+use qsuite_factor::{FactorSpec, check_factor};
+use qsuite_factor_store::CreateFactorInput;
+use qsuite_jobs::{FactorEvalJobRecord, SubmitFactorEval};
+use qsuite_research::capabilities::{build_data_store_capabilities, build_factor_dsl_capabilities};
+use qsuite_strategy_compiler::{builtin_strategy_templates, embedded_sdk_files, sdk_fingerprint};
+use qsuite_strategy_sdk::ABI_VERSION;
+use sha2::{Digest, Sha256};
+
+pub(super) async fn capabilities(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Result<Json<Value>, ApiError> {
+    blocking(move || {
+        let templates = builtin_strategy_templates()
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "key": t.key, "name": t.name,
+                    "description": t.description, "is_default": t.is_default
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok::<_, ApiError>(Json(json!({
+            "server_version": env!("CARGO_PKG_VERSION"),
+            "auth": {"subject": principal.subject, "role": principal.role.as_str()},
+            "data_store": build_data_store_capabilities(&manager.layout().market_dir()),
+            "factor_dsl": build_factor_dsl_capabilities(),
+            "strategy_sdk": {
+                "abi_version": ABI_VERSION,
+                "sdk_fingerprint": sdk_fingerprint(),
+                "templates": templates
+            }
+        })))
+    })
+    .await
+}
+
+pub(super) async fn sdk() -> Json<Value> {
+    let files = embedded_sdk_files()
+        .iter()
+        .map(|(path, content)| {
+            json!({
+                "path": path,
+                "sha256": format!("{:x}", Sha256::digest(content.as_bytes())),
+                "content": content
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({
+        "abi_version": ABI_VERSION,
+        "sdk_fingerprint": sdk_fingerprint(),
+        "files": files
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Check {
+    toml: String,
+    #[serde(default)]
+    params: BTreeMap<String, String>,
+}
+
+pub(super) async fn check(ApiJson(body): ApiJson<Check>) -> Result<Json<Value>, ApiError> {
+    blocking(move || {
+        let params = body.params.into_iter().collect::<Vec<_>>();
+        let checked = FactorSpec::parse_toml(&body.toml)
+            .and_then(|s| s.with_param_overrides(&params))
+            .and_then(|s| check_factor(&s))
+            .map_err(|e| {
+                ApiError(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_factor",
+                    e.to_string(),
+                )
+            })?;
+        let steps = checked
+            .step_types
+            .into_iter()
+            .map(|(name, ty)| {
+                json!({
+                    "name": name,
+                    "shape": ty.shape.as_str(),
+                    "value_type": ty.value_type.as_str()
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok::<_, ApiError>(Json(json!({
+            "ok": true, "expr_hash": checked.expr_hash,
+            "warmup_days": checked.warmup_days, "steps": steps
+        })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Create {
+    study: Option<String>,
+    toml: String,
+    name: Option<String>,
+    description: Option<String>,
+    #[serde(default)]
+    parents: Vec<String>,
+    source: Option<FactorSource>,
+}
+
+pub(super) async fn create(
+    State(manager): State<JobManager>,
+    ApiJson(body): ApiJson<Create>,
+) -> Result<(StatusCode, Json<qsuite_factor_store::FactorRecord>), ApiError> {
+    let factor = blocking(move || {
+        let store = manager.factor_store();
+        store.create_factor_in_study(
+            store.resolve_study(body.study.as_deref())?.id,
+            CreateFactorInput {
+                expr_toml: &body.toml,
+                name: body.name.as_deref(),
+                description: body.description.as_deref(),
+                parents: &body.parents,
+                source: body.source.unwrap_or(FactorSource::Manual),
+                source_model: None,
+            },
+        )
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(factor)))
+}
+
+pub(super) async fn submit(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(input): ApiJson<SubmitFactorEval>,
+) -> Result<(StatusCode, Json<FactorEvalJobRecord>), ApiError> {
+    let job = blocking(move || manager.submit_factor_eval(&target, input)).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+pub(super) async fn evaluation(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, String)>,
+) -> Result<Json<FactorEvalJobRecord>, ApiError> {
+    blocking(move || manager.get_factor_eval(&target, &id).map(Json)).await
+}

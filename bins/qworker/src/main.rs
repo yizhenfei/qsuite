@@ -27,9 +27,20 @@ use tokio::{
 };
 
 #[derive(Parser)]
+#[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
 struct Args {
-    #[arg(long)]
-    config: PathBuf,
+    #[arg(long, required = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+#[derive(clap::Subcommand)]
+enum Command {
+    InspectStrategy {
+        strategy: PathBuf,
+        #[arg(long, default_value="json",value_parser=["json"])]
+        format: String,
+    },
 }
 
 struct SessionReports {
@@ -410,8 +421,8 @@ async fn signal() {
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
-async fn run() -> Result<(), ProtoError> {
-    let cfg = Config::load(&Args::parse().config)?;
+async fn run(config: PathBuf) -> Result<(), ProtoError> {
+    let cfg = Config::load(&config)?;
     let (tx, mut shutdown) = watch::channel(false);
     tokio::spawn(async move {
         signal().await;
@@ -460,9 +471,30 @@ async fn run() -> Result<(), ProtoError> {
         tokio::select! {_=shutdown.changed()=>return Ok(()),_=sleep(Duration::from_secs(delay))=>{}}
     }
 }
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let code = match run().await {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    if let Some(Command::InspectStrategy { strategy, .. }) = args.command {
+        let p = qsuite_plugin_loader::inspect_plugin(&strategy)?;
+        let m = p.metadata;
+        println!(
+            "{}",
+            serde_json::json!({
+                "path": p.path.to_string_lossy(),
+                "sha256": p.sha256,
+                "abi_version": p.abi_version,
+                "layout_hash": p.layout_hash,
+                "metadata": {
+                    "name": m.name, "version": m.version, "description": m.description
+                }
+            })
+        );
+        return Ok(());
+    }
+    let code = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(args.config.unwrap()))
+    {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("qworker: {e}");

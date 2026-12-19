@@ -176,11 +176,8 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             let active_sources =
                 qsuite_backtest_store::BacktestStore::from_pool(store.pool().clone())
                     .active_strategy_source_hashes()?;
-            let compiler = qsuite_strategy_compiler::StrategyCompiler::new(
-                layout.clone(),
-                "cargo",
-                "qbacktest",
-            );
+            let compiler =
+                qsuite_strategy_compiler::StrategyCompiler::new(layout.clone(), "cargo", "qsuite");
             let strat_report = compiler.gc_cache(&active_sources, dry_run)?;
             println!(
                 "{prefix}strategy cache: {} plugins, {} dirs, {} bytes",

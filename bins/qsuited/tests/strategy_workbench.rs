@@ -3,19 +3,19 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
-use qsuite_core::{
-    Board, CALENDAR_START_DATE, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus,
-    SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
-};
+#[path = "support/workbench.rs"]
+mod workbench;
+use qsuite_core::{Decimal, TradeDate};
 use qsuite_factor_store::{CreateFactorInput, FactorSource, FactorStore};
 use qsuite_jobs::{JobManager, JobsConfig};
 use qsuite_storage::{PathSource, StorageLayout};
 use qsuite_store::DataStore;
 use qsuited::http::build_router;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::PathBuf, process::Command, time::Duration};
+use std::{fs, time::Duration};
 use tokio::time::timeout;
 use tower::ServiceExt as _;
+use workbench::{build_bin, market_fixture};
 
 async fn request(
     router: &Router,
@@ -63,86 +63,6 @@ async fn api(
 
 async fn get(router: &Router, uri: &str) -> Value {
     api(router, Method::GET, uri, None, StatusCode::OK).await
-}
-
-fn market_fixture(layout: &StorageLayout) -> Vec<TradeDate> {
-    let store = DataStore::new(layout.market_dir());
-    let first = CALENDAR_START_DATE.days_since_epoch();
-    let dates: Vec<_> = (0..120)
-        .map(|row| TradeDate::from_days_since_epoch(first + row + (row + 2) / 5 * 2).unwrap())
-        .collect();
-    store
-        .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
-        .unwrap();
-
-    let index = "000300.SH".parse().unwrap();
-    let mut securities = vec![SecurityInfo::index(index, "Benchmark", dates[0], None).unwrap()];
-    let mut bars = BTreeMap::<_, Vec<_>>::new();
-    let mut constituents = Vec::new();
-    for col in 0..10 {
-        let id = format!("6000{col:02}.SH").parse().unwrap();
-        let list_row = if col == 9 { 61 } else { 0 };
-        constituents.push(IndexConstituent::new(index, id, dates[list_row], None).unwrap());
-        securities
-            .push(SecurityInfo::stock(id, Board::Main, "Stock", dates[list_row], None).unwrap());
-        let price = |row| Decimal::from(100 + col * 6 + row as i32 * (col + 1));
-        for (row, &date) in dates.iter().enumerate().skip(list_row) {
-            let close = price(row);
-            bars.entry(date.year()).or_default().push(DailyBar {
-                security_id: id,
-                trade_date: date,
-                pre_close: price(row.saturating_sub(1)),
-                open: close,
-                high: close,
-                low: close,
-                close,
-                volume: 10_000,
-                amount: close * Decimal::from(10_000),
-                trade_status: TradeStatus::Trading,
-                risk_status: RiskStatus::Normal,
-                has_price_limit: false,
-                limit_up: Decimal::ZERO,
-                limit_down: Decimal::ZERO,
-            });
-        }
-    }
-    let index_bars: Vec<_> = dates
-        .iter()
-        .enumerate()
-        .map(|(row, &date)| {
-            let price = Decimal::from(1000 + row as i32);
-            IndexDailyBar::new(index, date, price, price, price, price, price, 100, price).unwrap()
-        })
-        .collect();
-    store.publish_security_info(&securities).unwrap();
-    store
-        .publish_index_tables(&index_bars, &constituents)
-        .unwrap();
-    store.publish_market_tables(&[], &bars, true).unwrap();
-    dates
-}
-
-fn binary(name: &str) -> PathBuf {
-    let output = Command::new(env!("CARGO"))
-        .args(["build", "--offline", "-p", name, "--message-format=json"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .find_map(|line| {
-            let msg: Value = serde_json::from_str(line).ok()?;
-            if msg["target"]["name"] == name {
-                return msg["executable"].as_str().map(PathBuf::from);
-            }
-            None
-        })
-        .expect("compiled executable")
 }
 
 fn remote(manager: &JobManager, bin: &std::path::Path) -> tokio::process::Child {
@@ -376,8 +296,8 @@ async fn strategy_workbench() {
         heartbeat_interval_secs: 1,
         heartbeat_timeout_secs: 8,
     });
-    cfg.qbacktest_bin = binary("qbacktest");
-    let worker_bin = binary("qworker");
+    let worker_bin = build_bin("qworker");
+    cfg.qworker_bin = worker_bin.clone();
     let manager = JobManager::new(cfg).unwrap();
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let scheduler = tokio::spawn({
@@ -474,6 +394,10 @@ async fn strategy_workbench() {
         Some(Decimal::from(1092))
     );
     assert_eq!(saved.trades.len(), saved.summary.metrics.total_fills);
+    let export = get(&router, &format!("{runs}/{b}/export")).await;
+    assert_eq!(export["equity_curve"], json!(saved.equity_curve));
+    assert_eq!(export["trades"], json!(saved.trades));
+    assert_eq!(export["summary"]["id"], b);
     let trade = &saved.trades[0];
     assert_eq!(trade.trade_date, dates[73].to_string());
     assert_eq!(trade.security_id, "600008.SH");
@@ -795,4 +719,146 @@ async fn strategy_workbench() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn external_factor_workflow() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let dates = market_fixture(&layout);
+    let mut cfg = JobsConfig::new(layout);
+    cfg.qworker_bin = build_bin("qworker");
+    let manager = JobManager::new(cfg).unwrap();
+    let router = build_router(manager.clone(), dir.path().join("web"));
+    let caps = get(&router, "/api/capabilities").await;
+    assert_eq!(caps["auth"]["role"], "admin");
+    assert_eq!(caps["data_store"]["available"], true);
+    assert!(
+        !caps["factor_dsl"]["operators"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !caps["strategy_sdk"]["templates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let sdk = get(&router, "/api/strategy-sdk").await;
+    assert_eq!(
+        sdk["sdk_fingerprint"],
+        caps["strategy_sdk"]["sdk_fingerprint"]
+    );
+    let files = sdk["files"].as_array().unwrap();
+    assert_eq!(
+        files.len(),
+        qsuite_strategy_compiler::embedded_sdk_files().len()
+    );
+    for f in files {
+        assert_eq!(
+            f["sha256"],
+            format!(
+                "{:x}",
+                Sha256::digest(f["content"].as_str().unwrap().as_bytes())
+            )
+        );
+    }
+    let id = study(&router, "signals", &dates).await;
+    let toml = "[params]\nwin = 2\n[steps]\noutput = 'ts_ret(close, win)'";
+    let checked = api(
+        &router,
+        Method::POST,
+        "/api/factors/check",
+        Some(json!({"toml":toml,"params":{"win":"3"}})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(checked["steps"][0]["shape"], "Panel");
+    let invalid = api(
+        &router,
+        Method::POST,
+        "/api/factors/check",
+        Some(json!({"toml":"[steps]\noutput = 'close + volume'"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(invalid["error"]["code"], "invalid_factor");
+    let body = json!({"study":"signals","name":"momentum","toml":toml});
+    let factor = api(
+        &router,
+        Method::POST,
+        "/api/factors",
+        Some(body.clone()),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(factor["expr_hash"], checked["expr_hash"]);
+    api(
+        &router,
+        Method::POST,
+        "/api/factors",
+        Some(body),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let path = format!("/api/studies/{id}/factor-evals");
+    api(
+        &router,
+        Method::POST,
+        &path,
+        Some(json!({"factor":"momentum","segment_seq":2})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &path,
+        Some(json!({"factor":"missing"})),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn({
+        let m = manager.clone();
+        async move { m.run_scheduler(shutdown).await }
+    });
+    let input = json!({
+        "factor": "momentum", "params": {"win": "3"},
+        "include_series": true, "overrides": {"decay": 1}
+    });
+    let job = api(
+        &router,
+        Method::POST,
+        &path,
+        Some(input),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(job["status"], "queued");
+    let url = format!("{path}/{}", job["eval_id"].as_str().unwrap());
+    let result = timeout(Duration::from_secs(30), async {
+        loop {
+            let result = get(&router, &url).await;
+            if result["finished_at"].is_string() {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert!(!result["report"]["daily"].as_array().unwrap().is_empty());
+    assert!(!result["report"]["ic_series"].as_array().unwrap().is_empty());
+    let detail = manager
+        .factor_store()
+        .get_factor_detail_in_study(Some(id), "momentum")
+        .unwrap();
+    assert_eq!(detail.evals.len(), 1);
+    stop.send_replace(true);
+    scheduler.await.unwrap().unwrap();
 }

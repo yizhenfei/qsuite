@@ -2398,7 +2398,7 @@ mod telemetry_tests {
 
     #[test]
     fn proc_status_memory_requires_rss_and_accepts_optional_peak() {
-        let status = "Name:\tqfactor\nVmHWM:\t  8192 kB\nVmRSS:\t  3073 kB\nThreads:\t4\n";
+        let status = "Name:\tqsuite\nVmHWM:\t  8192 kB\nVmRSS:\t  3073 kB\nThreads:\t4\n";
         assert_eq!(
             parse_proc_status_memory(status),
             Some(MemoryPerf {

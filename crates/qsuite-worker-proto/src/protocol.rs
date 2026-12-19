@@ -125,6 +125,7 @@ pub enum ComputeKind {
     RefreshFingerprints,
     ExactDedup,
     FinalizeRound,
+    EvalSingleFactor,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +150,7 @@ impl WorkerCapabilities {
             RefreshFingerprints,
             ExactDedup,
             FinalizeRound,
+            EvalSingleFactor,
         ];
         if cfg!(feature = "backtest") {
             compute_kinds.push(RunBacktest);
@@ -171,6 +173,7 @@ impl ComputeRequest {
         match self {
             Self::RunCombine(_) => ComputeKind::RunCombine,
             Self::EvalLgbm(_) => ComputeKind::EvalLgbm,
+            Self::EvalSingleFactor(_) => ComputeKind::EvalSingleFactor,
             Self::RunBacktest(_) => ComputeKind::RunBacktest,
             Self::PrepareCuration(_) => ComputeKind::PrepareCuration,
             Self::CurateInspect(_) => ComputeKind::CurateInspect,
@@ -330,6 +333,19 @@ pub struct EvalLgbmOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSingleFactorRequest {
+    pub spec_toml: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    pub eval_config: EvalConfig,
+    pub include_series: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSingleFactorOutput {
+    pub report: FactorEvalReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeRequest {
     RunCombine(RunCombineRequest),
     EvalLgbm(EvalLgbmRequest),
@@ -344,6 +360,7 @@ pub enum ComputeRequest {
     RefreshFingerprints(RefreshFingerprintsBatch),
     ExactDedup(ExactDedupBatch),
     FinalizeRound(FinalizeRoundBatch),
+    EvalSingleFactor(Box<EvalSingleFactorRequest>),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeResponse {
@@ -360,6 +377,7 @@ pub enum ComputeResponse {
     FingerprintsRefreshed(RefreshFingerprintsOutput),
     DedupCompleted(ExactDedupOutput),
     RoundFinalized,
+    SingleFactorEvaluated(Box<EvalSingleFactorOutput>),
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct ContextMeta {

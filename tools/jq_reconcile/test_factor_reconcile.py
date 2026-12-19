@@ -2,7 +2,6 @@ import json
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -10,6 +9,8 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from factor_core import (
     Factor, MarketPanel, METRICS, MISSING, VARIANTS, cross, evaluate_op, portfolio,
@@ -147,7 +148,7 @@ output = """
 
 
 class PlanTest(unittest.TestCase):
-    def test_qfactor_receives_a_temporary_read_only_market_config(self):
+    def test_qsuite_registers_before_evaluation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             market = root / '行情 "snapshot"'
@@ -159,32 +160,40 @@ class PlanTest(unittest.TestCase):
                 data_root=market, out=root / 'out', start='2024-01-02', end='2024-01-03',
                 universe='000300.SH', min_list_days=60, neutralize='none', exec_price='open',
                 truncation=.08, decay=1, booksize=1000., ic_horizon=1, no_quantiles=True,
-                snapshot_date=None, param=[], factor=[str(factor)], qfactor_bin=root / 'qfactor',
+                snapshot_date=None, param=[], factor=[str(factor)], qsuite_bin=root / 'qsuite',
+                profile='prod', url='http://localhost', token='secret', study='signals',
             )
-            config_paths = []
+            cli = [str(args.qsuite_bin.resolve()), '--profile', 'prod', '--url', args.url,
+                   '--study', 'signals', 'factor']
+            folder = args.out / 'qsuite'
+            report_path = folder / 'example_report.json'
 
-            def run_qfactor(command, **kwargs):
-                self.assertEqual(command[1:4], ['eval', '-', '--config'])
-                config_path = Path(command[4])
-                config_paths.append(config_path)
-                with config_path.open('rb') as file:
-                    self.assertEqual(tomllib.load(file), {'paths': {
-                        'home_dir': 'home', 'market_dir': str(market.resolve()),
-                        'market_read_only': True,
-                    }})
-                self.assertTrue(config_path.is_absolute())
-                self.assertFalse((config_path.parent / 'home').exists())
-                self.assertEqual(kwargs['input'], spec)
-                raise subprocess.CalledProcessError(1, command)
+            report = dict(config=dict(universe='all-stock'), daily=[])
+
+            def run_cli(command, **kwargs):
+                self.assertTrue(kwargs['check'])
+                self.assertEqual(kwargs['env']['QSUITE_TOKEN'], 'secret')
+                self.assertNotIn('secret', command)
+                if command == [*cli, 'create', '-', '--json']:
+                    self.assertEqual(kwargs['input'], spec)
+                    return subprocess.CompletedProcess(command, 0, stdout='{"id":42}')
+                self.assertEqual(command, [
+                    *cli, 'eval', '42', '--wait', '--out', str(report_path),
+                    '--daily-csv', str(folder / 'example_daily.csv'),
+                    '--ic-csv', str(folder / 'example_ic.csv'), '--min-list-days', '60',
+                    '--neutralize', 'none', '--exec-price', 'open', '--truncation', '0.08',
+                    '--decay', '1', '--booksize', '1000.0', '--ic-horizon', '1', '--no-quantiles',
+                ])
+                report_path.write_text(json.dumps(dict(status='succeeded', report=report)))
 
             with (patch('factor_reconcile.ParquetSnapshot'),
-                  patch('factor_reconcile.LocalMarket'),
-                  patch('factor_reconcile.subprocess.run', side_effect=run_qfactor)):
-                with self.assertRaises(subprocess.CalledProcessError):
+                  patch('factor_reconcile.LocalMarket') as market_class,
+                  patch('factor_reconcile.subprocess.run', side_effect=run_cli) as run):
+                market_class.return_value.calendar = np.array([args.start, args.end])
+                with self.assertRaisesRegex(ValueError, 'study universe is all-stock'):
                     plan(args)
-
-            self.assertEqual(len(config_paths), 1)
-            self.assertFalse(config_paths[0].parent.exists())
+                self.assertEqual(run.call_count, 2)
+            self.assertEqual(json.loads(report_path.read_text()), report)
             self.assertEqual(list(market.iterdir()), [])
 
 

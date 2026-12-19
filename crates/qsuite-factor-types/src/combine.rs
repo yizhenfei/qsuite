@@ -208,6 +208,7 @@ modes!(LabelMode { ExcessReturn => "excess_return", CsRank => "cs_rank" });
 modes!(FeaturePreprocess { None => "none", CsZscore => "cs_zscore", CsRank => "cs_rank" });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CombineConfig {
     pub window_mode: WindowMode,
     pub train_window: usize,

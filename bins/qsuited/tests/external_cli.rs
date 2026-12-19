@@ -1,0 +1,166 @@
+#[path = "support/workbench.rs"]
+mod workbench;
+use qsuite_jobs::{JobManager, JobsConfig};
+use qsuite_storage::{
+    PathSource, StorageLayout,
+    config::{ApiTokenConfig, ApiTokenRole, AuthConfig},
+};
+use qsuited::{auth::AuthService, http::build_router_with_auth};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{fs, process::Command};
+use workbench::{build_bin, market_fixture};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    let layout = StorageLayout::new(root.join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let days = market_fixture(&layout);
+    let mut jobs = JobsConfig::new(layout);
+    jobs.qworker_bin = build_bin("qworker");
+    let bin = build_bin("qsuite");
+    let manager = JobManager::new(jobs).unwrap();
+    let token = |name: &str, role| ApiTokenConfig {
+        name: name.into(),
+        role,
+        enabled: true,
+        token_hash: format!("sha256:{:x}", Sha256::digest(name)),
+    };
+    let auth = AuthService::from_config(
+        AuthConfig {
+            api_tokens: vec![
+                token("research-key", ApiTokenRole::Research),
+                token("admin-key", ApiTokenRole::Admin),
+            ],
+            ..Default::default()
+        },
+        &manager.layout().home_dir,
+    )
+    .unwrap();
+    let router = build_router_with_auth(manager.clone(), root.join("web"), auth);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn(async move { manager.run_scheduler(shutdown).await });
+    let profile = root.join("client.toml");
+    fs::write(
+        &profile,
+        format!("[profiles.prod]\nurl='{url}'\ntoken='research-key'\n"),
+    )
+    .unwrap();
+    let cli = |args: &str| -> Value {
+        let out = Command::new(&bin)
+            .current_dir(&repo)
+            .env("QSUITE_CLIENT_CONFIG", &profile)
+            .env_remove("QSUITE_PROFILE")
+            .env_remove("QSUITE_STUDY")
+            .env_remove("QSUITE_URL")
+            .env_remove("QSUITE_TOKEN")
+            .args(args.split_whitespace())
+            .args(["--json", "--poll-ms", "50", "--wait-timeout-secs", "90"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    cli("init --study signals --profile prod");
+    assert!(repo.join(".qsuite.toml").is_file());
+    assert!(
+        fs::read_to_string(repo.join(".gitignore"))
+            .unwrap()
+            .contains(".qsuite/")
+    );
+    assert!(
+        repo.join(".qsuite/sdk/qsuite-strategy-sdk/Cargo.toml")
+            .is_file()
+    );
+    let me = cli("auth whoami");
+    assert_eq!(me["role"], "research");
+    assert_eq!(me["via_token"], true);
+    let caps = cli("capabilities");
+    assert!(caps["factor_dsl"]["operators"].is_array());
+    assert!(caps["strategy_sdk"]["templates"].is_array());
+    cli(&format!(
+        "study create --name signals --template standard_2seg --universe 000300.SH --segment {}:{} --segment {}:{}",
+        days[72], days[92], days[93], days[115]
+    ));
+    fs::write(
+        repo.join("alpha.toml"),
+        "[steps]\noutput = 'ts_ret(close, 2)'",
+    )
+    .unwrap();
+    assert_eq!(cli("factor check alpha.toml")["ok"], true);
+    let id = cli("factor create alpha.toml")["id"].as_i64().unwrap();
+    let eval = cli(&format!(
+        "factor eval {id} --wait --daily-csv daily.csv --ic-csv ic.csv --out report.json"
+    ));
+    assert_eq!(eval["status"], "succeeded");
+    for path in ["daily.csv", "ic.csv"] {
+        assert!(fs::read_to_string(repo.join(path)).unwrap().lines().count() > 1);
+    }
+    assert_eq!(cli("factor list")["items"][0]["factor"]["id"], id);
+    fs::write(
+        repo.join("other.toml"),
+        "[steps]\noutput = 'ts_ret(close, 3)'",
+    )
+    .unwrap();
+    let other = cli("factor create other.toml")["id"].as_i64().unwrap();
+    let second_eval = cli(&format!(
+        "factor eval {other} --wait --no-quantiles --min-list-days 2 --booksize 1000 --ic-horizon 1"
+    ));
+    assert_eq!(second_eval["report"]["config"]["min_list_days"], 2);
+    assert!(second_eval["report"]["quantiles"].is_null());
+    let set = cli(&format!(
+        "factor-set create --name signals --factors {id},{other}"
+    ));
+    let set_id = set["id"].as_i64().unwrap();
+    assert_eq!(set["factor_ids"].as_array().unwrap().len(), 2);
+    cli("strategy init strategies/demo --template blank_skeleton");
+    assert!(
+        Command::new(env!("CARGO"))
+            .current_dir(repo.join("strategies/demo"))
+            .args(["check", "--offline"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let push = "strategy push strategies/demo --compile --wait";
+    let first = cli(push);
+    assert_eq!(first["reused"], false);
+    let second = cli(push);
+    assert_eq!(second["reused"], true);
+    assert_eq!(first["build"]["id"], second["build"]["id"]);
+    let run = cli("backtest run --strategy demo --wait");
+    let id = run["summary"]["id"].as_i64().unwrap();
+    cli(&format!("backtest export {id} --out exported"));
+    let export: Value =
+        serde_json::from_slice(&fs::read(repo.join("exported/export.json")).unwrap()).unwrap();
+    assert_eq!(export["summary"], run["summary"]);
+    assert!(export["trades"].is_array());
+    let mut response = ureq::post(format!("{url}/api/studies/signals/advance"))
+        .header("Authorization", "Bearer research-key")
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send_empty()
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let error: Value = serde_json::from_slice(&response.body_mut().read_to_vec().unwrap()).unwrap();
+    assert_eq!(error["error"]["code"], "forbidden_role");
+    stop.send_replace(true);
+    scheduler.await.unwrap().unwrap();
+    let combine = cli(&format!("combine run --factor-set {set_id}"));
+    assert_eq!(combine["factor_set_id"], set_id);
+    assert_eq!(combine["status"], "queued");
+    assert!(combine["combine_config"]["train_window"].is_number());
+    server.abort();
+}

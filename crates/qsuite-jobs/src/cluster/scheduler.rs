@@ -65,7 +65,7 @@ impl WorkloadId {
             | Self::BacktestTask(id)
             | Self::SeedRun(id)
             | Self::CombineRun(id) => Some(id),
-            Self::CurationRun(_) | Self::SegmentLgbmEval(..) => None,
+            Self::CurationRun(_) | Self::SegmentLgbmEval(..) | Self::FactorEval(_) => None,
         }
     }
 }
@@ -81,7 +81,7 @@ fn cold(kind: ComputeKind) -> (&'static str, f64) {
     match kind {
         RunBacktest => ("trading_day", 0.01),
         RunCombine => ("fold", 30.),
-        EvalLgbm => ("segment", 3.),
+        EvalSingleFactor | EvalLgbm => ("segment", 3.),
         ExactDedup | CurateScreen => ("comparison", 0.001),
         EvalCandidates | EvalSeeds => ("factor", 0.5),
         ComputeFingerprints | RefreshFingerprints | CurateInspect => ("factor", 0.2),

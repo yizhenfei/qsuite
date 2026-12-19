@@ -1461,32 +1461,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qbacktest"
-version = "0.1.0"
-dependencies = [
- "clap",
- "qsuite-backtest",
- "qsuite-backtest-store",
- "qsuite-combine",
- "qsuite-core",
- "qsuite-data-engine",
- "qsuite-eval",
- "qsuite-factor",
- "qsuite-factor-store",
- "qsuite-plugin-loader",
- "qsuite-storage",
- "qsuite-store",
- "qsuite-strategy-compiler",
- "qsuite-strategy-sdk",
- "rust_decimal",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "toml",
-]
-
-[[package]]
 name = "qdata"
 version = "0.1.0"
 dependencies = [
@@ -1504,25 +1478,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "qfactor"
+name = "qsuite"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "clap",
- "qsuite-combine",
- "qsuite-core",
- "qsuite-data-engine",
- "qsuite-eval",
- "qsuite-factor",
- "qsuite-factor-store",
- "qsuite-lgbm",
- "qsuite-research",
- "qsuite-storage",
- "qsuite-store",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "ureq",
 ]
 
 [[package]]
@@ -1901,13 +1867,16 @@ dependencies = [
  "libc",
  "qsuite-backtest-store",
  "qsuite-core",
+ "qsuite-factor",
  "qsuite-factor-store",
  "qsuite-jobs",
  "qsuite-llm-client",
  "qsuite-pricing",
+ "qsuite-research",
  "qsuite-storage",
  "qsuite-store",
  "qsuite-strategy-compiler",
+ "qsuite-strategy-sdk",
  "qsuite-worker-proto",
  "rpassword",
  "rusqlite",
@@ -1921,6 +1890,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]
@@ -1949,6 +1919,7 @@ dependencies = [
  "clap",
  "qsuite-data-engine",
  "qsuite-eval",
+ "qsuite-plugin-loader",
  "qsuite-storage",
  "qsuite-store",
  "qsuite-worker-proto",

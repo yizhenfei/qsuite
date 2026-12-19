@@ -29,6 +29,7 @@ pub(super) fn routes() -> Router<JobManager> {
             get(detail).delete(delete),
         )
         .route("/studies/{target}/backtests/{run_id}/trades", get(trades))
+        .route("/studies/{target}/backtests/{run_id}/export", get(export))
 }
 
 async fn in_study<T: Send + 'static>(
@@ -197,6 +198,34 @@ async fn detail(
 ) -> Result<Json<BacktestRunDetail>, ApiError> {
     in_study(manager, target, move |store, study| {
         Ok(store.get_run_detail_in_study(study.id, study.current_segment_seq, id)?)
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+struct RunExport {
+    #[serde(flatten)]
+    detail: BacktestRunDetail,
+    trades: Vec<qsuite_backtest_store::StoredBacktestTrade>,
+}
+async fn export(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<RunExport>, ApiError> {
+    in_study(manager, target, move |store, study| {
+        let detail = store.get_run_detail_in_study(study.id, study.current_segment_seq, id)?;
+        let trades = store
+            .list_run_trades_in_study(
+                study.id,
+                study.current_segment_seq,
+                id,
+                None,
+                None,
+                detail.trade_count,
+                0,
+            )?
+            .items;
+        Ok(RunExport { detail, trades })
     })
     .await
 }

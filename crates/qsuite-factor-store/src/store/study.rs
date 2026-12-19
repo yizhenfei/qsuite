@@ -6,7 +6,7 @@ use qsuite_core::{SecurityId, TradeDate};
 use qsuite_factor_types::eval::{ExecPriceMode, NeutralizeMode, UniverseSpec};
 
 const DEFAULT_MISSING: &str =
-    "default (no default study configured; create one with 'qfactor study create')";
+    "default (no default study configured; create one with 'qsuite study create')";
 
 pub(super) fn resolve_id(db: &Connection, target: Option<&str>) -> Result<i64> {
     let Some(raw) = target.map(str::trim) else {

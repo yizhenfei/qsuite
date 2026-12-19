@@ -5,10 +5,9 @@ QSuite 是使用 Rust 开发的量化研究与交易软件，覆盖沪深市场�
 ## 核心命令行工具
 
 - **`qdata`**（`bins/qdata`）：离线可复现的历史数据抓取、三源交叉校验、不可变 Parquet 快照发布与全表不变量校验工具。
-- **`qfactor`**（`bins/qfactor`）：强类型物理量纲因子表达式检查、研究课题（`qfactor study`）与多样本段工作流隔离、SQLite 谱系管理、多基准联动评测及能力自省（`qfactor capabilities --json`）工具。
-- **`qbacktest`**（`bins/qbacktest`）：全定点零浮点日线事件驱动回测引擎 CLI，支持原生动态库策略加载、绩效分析与多运行对比。
-- **`qsuited`**（`bins/qsuited`）：常驻后台调度服务、Web 控制台托管、内网算力集群调度与 CAS 行情分发、单库 SQLite 自维护（在线热备、WAL 截断、完整性巡检、日志与快照 GC）及 `storage` 运维工具。
-- **`qworker`**（`bins/qworker`）：无状态纯计算工作节点（零数据库与外部密钥依赖），内置跨任务共享行情引擎、去重面板缓存与本地磁盘 CAS 按需行情缓存，支持本机按需托管与跨机弹性扩容。
+- **`qsuite`**（`bins/qsuite`）：面向外部研究仓库与 AI Agent 的统一远程轻量 CLI（零本地数据库/行情依赖），通过 Bearer API Token 对接远程 `qsuited`，覆盖能力自省、SDK 源码同步、Study 管理、因子检查/入库/评测、`curate`、因子集与 LightGBM 组合、声明式 Rust 策略推送/编译及课题回测归因。
+- **`qsuited`**（`bins/qsuited`）：常驻后台调度服务、Web 控制台托管、内网算力集群调度与 CAS 行情分发、在线 Rust 策略编译、单库 SQLite 自维护（在线热备、WAL 截断、完整性巡检、日志与快照 GC）及 `storage`/`auth` 运维工具。
+- **`qworker`**（`bins/qworker`）：无状态纯计算工作节点（零数据库与外部密钥依赖），内置跨任务共享行情引擎、去重面板缓存、本地磁盘 CAS 按需行情缓存与策略插件进程外自省（`inspect-strategy`），支持本机按需托管与跨机弹性扩容。
 
 ## 目标平台
 
@@ -35,6 +34,7 @@ QSuite 是使用 Rust 开发的量化研究与交易软件，覆盖沪深市场�
 - [常驻后台服务 `qsuited` 与 Web 控制台设计](docs/design/qsuited.md)
 - [`qworker` 无状态纯算力节点与分布式算力集群设计](docs/design/qworker.md)
 - [`qsuited` 内置单用户登录与远程访问鉴权设计](docs/design/qsuited-auth.md)
+- [外部策略研究仓库远程接入与统一 CLI（`qsuite`）架构设计](docs/design/external-repo-cli.md)
 - [常驻服务数据库与文件存储正式架构设计](docs/design/storage-architecture.md)
 - [本地行情数据与聚宽交叉对账设计](docs/design/jq-reconcile.md)
 

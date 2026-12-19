@@ -42,7 +42,6 @@ impl Config {
         jobs.worker_server = file.worker_server;
         jobs.worker = file.worker;
         jobs.qworker_bin = file.binaries.qworker.unwrap_or(jobs.qworker_bin);
-        jobs.qbacktest_bin = file.binaries.qbacktest.unwrap_or(jobs.qbacktest_bin);
         jobs.cargo_bin = file.binaries.cargo.unwrap_or(jobs.cargo_bin);
         jobs.cancel_grace_secs = file
             .scheduler
@@ -81,17 +80,14 @@ mod tests {
     fn workbench_binary_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qsuited.toml");
-        std::fs::write(&path, "[paths]\nhome_dir = 'home'\n[binaries]\nqbacktest = '/custom/qbacktest'\ncargo = '/custom/cargo'").unwrap();
+        std::fs::write(&path, "[paths]\nhome_dir = 'home'\n[binaries]\nqworker = '/custom/qworker'\ncargo = '/custom/cargo'").unwrap();
         let config = Config::load(Args::parse_from([
             "qsuited",
             "--config",
             path.to_str().unwrap(),
         ]))
         .unwrap();
-        assert_eq!(
-            config.jobs.qbacktest_bin,
-            PathBuf::from("/custom/qbacktest")
-        );
+        assert_eq!(config.jobs.qworker_bin, PathBuf::from("/custom/qworker"));
         assert_eq!(config.jobs.cargo_bin, PathBuf::from("/custom/cargo"));
     }
 

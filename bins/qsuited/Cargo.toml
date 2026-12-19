@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+qsuite-research.workspace = true
+qsuite-factor.workspace = true
+qsuite-strategy-sdk.workspace = true
 libc = "0.2"
 qsuite-core.workspace = true
 argon2.workspace = true
@@ -36,6 +39,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
+ureq.workspace = true
 qsuite-llm-client.workspace = true
 
 [lints]

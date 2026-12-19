@@ -70,6 +70,7 @@ pub(crate) enum WorkloadId {
     SeedRun(i64),
     CombineRun(i64),
     SegmentLgbmEval(i64, i32),
+    FactorEval(u64),
 }
 
 struct Pending {

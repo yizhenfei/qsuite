@@ -44,14 +44,12 @@ RUN --mount=type=cache,id=qsuite-cargo-registry,target=/usr/local/cargo/registry
       --bin qsuited \
       --bin qworker \
       --bin qdata \
-      --bin qfactor \
-      --bin qbacktest \
+      --bin qsuite \
     && mkdir -p /out \
     && cp /src/target/release/qsuited \
           /src/target/release/qworker \
           /src/target/release/qdata \
-          /src/target/release/qfactor \
-          /src/target/release/qbacktest \
+          /src/target/release/qsuite \
           /out/
 
 # -----------------------------------------------------------------------------
@@ -63,8 +61,7 @@ COPY --from=rust-builder \
     /out/qsuited \
     /out/qworker \
     /out/qdata \
-    /out/qfactor \
-    /out/qbacktest \
+    /out/qsuite \
     /bin/
 COPY --from=web-builder /src/web/dist /web/dist
 
@@ -111,8 +108,7 @@ COPY --from=rust-builder \
     /out/qsuited \
     /out/qworker \
     /out/qdata \
-    /out/qfactor \
-    /out/qbacktest \
+    /out/qsuite \
     /usr/local/bin/
 COPY --from=web-builder /src/web/dist /app/web/dist
 

@@ -1,0 +1,211 @@
+use super::*;
+use crate::cluster::WorkloadId;
+use qsuite_eval::{EvalConfig, ExecPriceMode, FactorEvalReport, NeutralizeMode};
+use qsuite_worker_proto::{ComputeRequest, ComputeResponse, EvalSingleFactorRequest};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FactorEvalJobRecord {
+    pub eval_id: String,
+    pub study_id: i64,
+    pub factor_id: i64,
+    pub factor_name: String,
+    pub segment_seq: i32,
+    pub status: String,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub error: Option<String>,
+    pub report: Option<FactorEvalReport>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct FactorEvalOverrides {
+    pub neutralize: Option<NeutralizeMode>,
+    pub exec_price: Option<ExecPriceMode>,
+    pub decay: Option<usize>,
+    pub truncation: Option<f64>,
+    pub quantiles: Option<bool>,
+    pub booksize: Option<f64>,
+    pub ic_horizon: Option<usize>,
+    pub min_list_days: Option<i32>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitFactorEval {
+    pub factor: String,
+    pub segment_seq: Option<i32>,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub include_series: bool,
+    #[serde(default)]
+    pub overrides: FactorEvalOverrides,
+}
+
+impl JobManager {
+    pub fn get_factor_eval(&self, target: &str, id: &str) -> Result<FactorEvalJobRecord> {
+        let study = self.factor_store().resolve_study(Some(target))?;
+        self.inner
+            .factor_evals
+            .lock()
+            .unwrap()
+            .values()
+            .find(|r| {
+                r.study_id == study.id
+                    && r.eval_id == id
+                    && r.segment_seq <= study.current_segment_seq
+            })
+            .cloned()
+            .ok_or(JobsError::NotFound("factor evaluation"))
+    }
+    pub fn submit_factor_eval(
+        &self,
+        target: &str,
+        input: SubmitFactorEval,
+    ) -> Result<FactorEvalJobRecord> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let store = self.factor_store();
+        let study = store.resolve_study(Some(target))?;
+        let study_id = study.id;
+        let segment_seq = input.segment_seq.unwrap_or(study.current_segment_seq);
+        if segment_seq > study.current_segment_seq {
+            return Err(JobsError::Conflict(format!(
+                "segment {segment_seq} is locked"
+            )));
+        }
+        let factor = store.get_factor_in_study(Some(study_id), &input.factor)?;
+        let lgbm = factor.kind == qsuite_factor_store::FactorKind::Lgbm;
+        if lgbm && !input.params.is_empty() {
+            return Err(JobsError::Invalid(
+                "LightGBM factors do not support parameter overrides".into(),
+            ));
+        }
+        let opts = input.overrides;
+        let defaults = qsuite_research::segment_template(&study, segment_seq)?;
+        let eval_config = EvalConfig {
+            neutralize: opts.neutralize.or(defaults.neutralize),
+            exec_price: opts.exec_price.unwrap_or(defaults.exec_price),
+            min_list_days: opts.min_list_days.unwrap_or(defaults.min_list_days),
+            truncation: opts.truncation.unwrap_or(defaults.truncation),
+            decay: opts.decay.unwrap_or(defaults.decay),
+            booksize: opts.booksize.unwrap_or(defaults.booksize),
+            ic_horizon: opts.ic_horizon.unwrap_or(defaults.ic_horizon),
+            quantiles: opts.quantiles.unwrap_or(defaults.quantiles),
+            ..defaults
+        };
+        eval_config
+            .validate_mode()
+            .map_err(|e| JobsError::Invalid(e.to_string()))?;
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let now = Utc::now();
+        let factor_id = factor.id;
+        let record = FactorEvalJobRecord {
+            eval_id: format!("fe_{seq}_{}", now.timestamp_micros()),
+            study_id,
+            factor_id,
+            factor_name: factor.name.unwrap_or_else(|| factor_id.to_string()),
+            segment_seq,
+            status: "queued".into(),
+            created_at: timestamp(now),
+            finished_at: None,
+            error: None,
+            report: None,
+        };
+        {
+            let mut jobs = self.inner.factor_evals.lock().unwrap();
+            if jobs.len() >= 256 {
+                let key = jobs
+                    .iter()
+                    .find_map(|(&k, r)| r.finished_at.is_some().then_some(k))
+                    .ok_or_else(|| JobsError::Conflict("factor evaluation queue full".into()))?;
+                jobs.remove(&key);
+            }
+            jobs.insert(seq, record.clone());
+        }
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !manager.inner.cluster.is_serving()
+                && !*manager.inner.seed_shutdown.borrow()
+                && Instant::now() < deadline
+            {
+                sleep(Duration::from_millis(25)).await;
+            }
+            let result = manager
+                .blocking(move |m| {
+                    m.inner
+                        .factor_evals
+                        .lock()
+                        .unwrap()
+                        .get_mut(&seq)
+                        .unwrap()
+                        .status = "running".into();
+                    let request = if lgbm {
+                        let detail = store
+                            .get_factor_detail_in_study(Some(study_id), &factor_id.to_string())?;
+                        let spec = detail.lgbm_spec.ok_or_else(|| {
+                            JobsError::Invalid("missing LightGBM specification".into())
+                        })?;
+                        qsuite_research::lgbm_eval_request(
+                            spec,
+                            factor.expr_hash,
+                            eval_config,
+                            &m.layout().blobs_dir(),
+                        )?
+                    } else {
+                        ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
+                            spec_toml: factor.expr_toml,
+                            params: input.params,
+                            eval_config,
+                            include_series: input.include_series,
+                        }))
+                    };
+                    let report = m.with_backend(
+                        WorkloadId::FactorEval(seq),
+                        m.inner.seed_shutdown.subscribe(),
+                        Arc::default(),
+                        None,
+                        |backend| match backend
+                            .execute_request(request, &AtomicBool::new(false))
+                            .map_err(|e| JobsError::External(e.to_string()))?
+                        {
+                            ComputeResponse::SingleFactorEvaluated(out) => Ok(out.report),
+                            ComputeResponse::LgbmEvaluated(mut out) => {
+                                if !input.include_series {
+                                    out.report.daily = Vec::new();
+                                    out.report.ic_series = Vec::new();
+                                }
+                                Ok(out.report)
+                            }
+                            _ => Err(JobsError::External(
+                                "unexpected factor evaluation response".into(),
+                            )),
+                        },
+                    )?;
+                    store.save_factor_eval_in_study(
+                        study_id,
+                        Some(segment_seq),
+                        &factor_id.to_string(),
+                        &report,
+                    )?;
+                    Ok(report)
+                })
+                .await;
+            let mut jobs = manager.inner.factor_evals.lock().unwrap();
+            let job = jobs.get_mut(&seq).unwrap();
+            job.finished_at = Some(timestamp(Utc::now()));
+            match result {
+                Ok(report) => {
+                    job.report = Some(report);
+                    job.status = "succeeded".into();
+                }
+                Err(e) => {
+                    job.error = Some(e.to_string());
+                    job.status = "failed".into();
+                }
+            }
+        });
+        Ok(record)
+    }
+}

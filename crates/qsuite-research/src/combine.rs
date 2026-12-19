@@ -30,7 +30,7 @@ fn combine_error(error: ProtoError) -> FactorStoreError {
     }
 }
 
-fn segment_template(study: &StudyRecord, seq: i32) -> Result<EvalConfig> {
+pub fn segment_template(study: &StudyRecord, seq: i32) -> Result<EvalConfig> {
     let seg = study
         .segment(seq)
         .ok_or_else(|| invalid("missing study segment"))?;
@@ -184,6 +184,33 @@ pub(super) fn execute_study_combine_run_with_backend(
     }
 }
 
+pub fn lgbm_eval_request(
+    spec: LgbmFactorSpec,
+    factor_expr_hash: String,
+    eval_template: EvalConfig,
+    blobs_dir: &Path,
+) -> Result<ComputeRequest> {
+    let fold_models = read_models(&spec, blobs_dir)?;
+    let inputs = spec
+        .input_factors
+        .into_iter()
+        .map(|f| WireCombineInputFactor {
+            id: f.id,
+            name: f.name,
+            expr_toml: f.expr_toml,
+        })
+        .collect();
+    Ok(ComputeRequest::EvalLgbm(EvalLgbmRequest {
+        segment_start: eval_template.start,
+        segment_end: eval_template.end,
+        eval_template,
+        factor_expr_hash,
+        preprocess: spec.combine_config.preprocess,
+        inputs,
+        fold_models,
+    }))
+}
+
 pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
     store: &FactorStore,
     study_id: i64,
@@ -204,25 +231,7 @@ pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let fold_models = read_models(&spec, blobs_dir)?;
-        let inputs = spec
-            .input_factors
-            .into_iter()
-            .map(|f| WireCombineInputFactor {
-                id: f.id,
-                name: f.name,
-                expr_toml: f.expr_toml,
-            })
-            .collect();
-        let req = ComputeRequest::EvalLgbm(EvalLgbmRequest {
-            segment_start: eval_template.start,
-            segment_end: eval_template.end,
-            eval_template: eval_template.clone(),
-            factor_expr_hash: factor.expr_hash,
-            preprocess: spec.combine_config.preprocess,
-            inputs,
-            fold_models,
-        });
+        let req = lgbm_eval_request(spec, factor.expr_hash, eval_template.clone(), blobs_dir)?;
         let result = backend.execute_request_with_progress(req, stop, None);
         if stop.load(Ordering::Acquire) {
             break;

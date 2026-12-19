@@ -274,7 +274,9 @@ impl ComputeKernel {
         let release = finalize
             || matches!(
                 request,
-                ComputeRequest::RunCombine(_) | ComputeRequest::EvalLgbm(_)
+                ComputeRequest::RunCombine(_)
+                    | ComputeRequest::EvalLgbm(_)
+                    | ComputeRequest::EvalSingleFactor(_)
             );
         let is_curate_inspect = matches!(request, ComputeRequest::CurateInspect(_));
         let result = session.execute_with_progress(request, stop, on_progress);
@@ -431,6 +433,19 @@ impl KernelSession<'_> {
         Ok(match request {
             ComputeRequest::RunCombine(req) => {
                 CombineCompleted(Box::new(self.run_combine(req, stop, on_progress)?))
+            }
+            ComputeRequest::EvalSingleFactor(req) => {
+                let spec = FactorSpec::parse_toml(&req.spec_toml)?;
+                let mut config = req.eval_config;
+                config.param_overrides = req.params.into_iter().collect();
+                let (mut report, _) =
+                    qsuite_eval::evaluate_factor_report_with_timing(self.data, &spec, &config)?;
+                check_stop(stop)?;
+                if !req.include_series {
+                    report.daily = Vec::new();
+                    report.ic_series = Vec::new();
+                }
+                SingleFactorEvaluated(Box::new(EvalSingleFactorOutput { report }))
             }
             ComputeRequest::EvalLgbm(req) => LgbmEvaluated(Box::new(self.eval_lgbm(req, stop)?)),
             ComputeRequest::RunBacktest(_) => {

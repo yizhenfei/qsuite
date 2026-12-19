@@ -37,7 +37,9 @@ use tokio::{
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
 mod combine_runs;
+mod factor_evals;
 pub use combine_runs::CombineRunListFilter;
+pub use factor_evals::*;
 mod background;
 mod backtests;
 mod control;
@@ -73,6 +75,7 @@ struct Inner {
     recovered: std::sync::atomic::AtomicUsize,
     bt_changes: watch::Sender<()>,
     compile_lock: tokio::sync::Mutex<()>,
+    factor_evals: Mutex<BTreeMap<u64, FactorEvalJobRecord>>,
     pending_segment_evals: Mutex<std::collections::VecDeque<combine_runs::SegmentEval>>,
     combine_changed: Notify,
     seed_shutdown: watch::Sender<bool>,
@@ -452,6 +455,7 @@ impl JobManager {
                 recovered: Default::default(),
                 bt_changes: watch::channel(()).0,
                 compile_lock: Default::default(),
+                factor_evals: Default::default(),
                 pending_segment_evals: Default::default(),
                 combine_changed: Notify::new(),
                 seed_shutdown: watch::channel(false).0,

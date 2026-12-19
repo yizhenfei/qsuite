@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+qsuite-plugin-loader.workspace = true
 clap.workspace = true
 qsuite-data-engine.workspace = true
 qsuite-eval.workspace = true

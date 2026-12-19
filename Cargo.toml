@@ -24,10 +24,9 @@ members = [
     "crates/qsuite-lgbm",
     "crates/qsuite-combine",
     "bins/qsuited",
+    "bins/qsuite",
     "bins/qdata",
-    "bins/qfactor",
     "bins/qworker",
-    "bins/qbacktest",
 ]
 exclude = ["examples/etf-momentum", "reconcile/strategies"]
 

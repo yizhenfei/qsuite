@@ -7,7 +7,7 @@ use qsuite_strategy_compiler::{CompileOutcome, StrategyCompiler};
 impl JobManager {
     pub(crate) fn strategy_compiler(&self) -> StrategyCompiler {
         let cfg = &self.inner.cfg;
-        StrategyCompiler::new(cfg.layout.clone(), &cfg.cargo_bin, &cfg.qbacktest_bin)
+        StrategyCompiler::new(cfg.layout.clone(), &cfg.cargo_bin, &cfg.qworker_bin)
     }
 
     pub async fn compile_strategy(

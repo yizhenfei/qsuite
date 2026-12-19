@@ -27,7 +27,7 @@ fn invalid(msg: impl ToString) -> FactorStoreError {
 }
 
 mod combine;
-pub use combine::evaluate_archived_lgbm_factor;
+pub use combine::{evaluate_archived_lgbm_factor, lgbm_eval_request, segment_template};
 
 pub trait FactorResearchExt {
     fn archive_lgbm_factor_in_study(
@@ -1066,3 +1066,5 @@ fn execute_seed_inner(
     }
     execution.complete(&mut db, &study, report, started)
 }
+
+pub mod capabilities;

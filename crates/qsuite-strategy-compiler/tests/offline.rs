@@ -11,11 +11,14 @@ fn compiler(dir: &tempfile::TempDir) -> StrategyCompiler {
     StrategyCompiler::new(
         StorageLayout::new(dir.path().into(), PathSource::Cli),
         env!("CARGO"),
-        "qbacktest",
+        "qworker",
     )
 }
 
-fn build_qbacktest() -> PathBuf {
+fn build_qworker() -> PathBuf {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_qworker") {
+        return PathBuf::from(path);
+    }
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = Command::new(env!("CARGO"))
         .current_dir(workspace)
@@ -24,9 +27,9 @@ fn build_qbacktest() -> PathBuf {
             "--offline",
             "--message-format=json",
             "-p",
-            "qbacktest",
+            "qworker",
             "--bin",
-            "qbacktest",
+            "qworker",
         ])
         .output()
         .unwrap();
@@ -40,20 +43,20 @@ fn build_qbacktest() -> PathBuf {
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .find_map(|v| {
-            if v["target"]["name"] == "qbacktest" {
+            if v["target"]["name"] == "qworker" {
                 v["executable"].as_str().map(PathBuf::from)
             } else {
                 None
             }
         })
-        .expect("qbacktest executable")
+        .expect("qworker executable")
 }
 
 #[test]
 fn templates_pass_standalone_inspection() {
     let root = tempfile::tempdir().unwrap();
     let mut c = compiler(&root);
-    c.qbacktest_bin = build_qbacktest();
+    c.qworker_bin = build_qworker();
     let templates = builtin_strategy_templates();
     assert_eq!(templates.len(), 3);
     let mut hashes = std::collections::HashSet::new();
@@ -132,7 +135,7 @@ fn errors_report_primary_source_line() {
 fn transparent_rebuild_is_shared_by_concurrent_cache_misses() {
     let root = tempfile::tempdir().unwrap();
     let mut c = compiler(&root);
-    c.qbacktest_bin = build_qbacktest();
+    c.qworker_bin = build_qworker();
     let source = builtin_strategy_templates()[0].source_code;
     let sha = format!("{:x}", Sha256::digest(source.as_bytes()));
     assert!(c.ensure_compiled("../unsafe", source).is_err());

@@ -83,6 +83,12 @@ pub fn current_abi_cache_key() -> String {
     )
 }
 
+pub fn embedded_sdk_files() -> &'static [(&'static str, &'static str)] {
+    SDK
+}
+pub fn sdk_fingerprint() -> String {
+    sdk_cache_key()
+}
 fn sdk_cache_key() -> String {
     format!("sdk-v{ABI_VERSION}-{LAYOUT_HASH:016x}")
 }
@@ -175,7 +181,7 @@ impl StrategyCacheGcReport {
 pub struct StrategyCompiler {
     pub layout: StorageLayout,
     pub cargo_bin: PathBuf,
-    pub qbacktest_bin: PathBuf,
+    pub qworker_bin: PathBuf,
     pub build_timeout: Duration,
     pub inspect_timeout: Duration,
 }
@@ -251,12 +257,12 @@ impl StrategyCompiler {
     pub fn new(
         layout: StorageLayout,
         cargo_bin: impl Into<PathBuf>,
-        qbacktest_bin: impl Into<PathBuf>,
+        qworker_bin: impl Into<PathBuf>,
     ) -> Self {
         Self {
             layout,
             cargo_bin: cargo_bin.into(),
-            qbacktest_bin: qbacktest_bin.into(),
+            qworker_bin: qworker_bin.into(),
             build_timeout: Duration::from_secs(60),
             inspect_timeout: Duration::from_secs(10),
         }
@@ -451,8 +457,11 @@ unsafe_code = "deny"
         )?;
         let plugin = dir.join(format!("plugin.{DLL_EXTENSION}"));
         fs::write(&plugin, &bytes)?;
-        let mut inspect = Command::new(&self.qbacktest_bin);
-        inspect.args(["inspect", "--format", "json"]).arg(&plugin);
+        let mut inspect = Command::new(&self.qworker_bin);
+        inspect
+            .arg("inspect-strategy")
+            .arg(&plugin)
+            .args(["--format", "json"]);
         let output = match command_output(inspect, self.inspect_timeout) {
             Ok(out) => out,
             Err(e) => {
@@ -462,7 +471,7 @@ unsafe_code = "deny"
         };
         if !output.status.success() {
             compiler_output.push_str(&format!(
-                "qbacktest inspect (qbt_plugin_entry): {}\n{}",
+                "qworker inspect-strategy (qbt_plugin_entry): {}\n{}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr)
             ));
@@ -471,7 +480,7 @@ unsafe_code = "deny"
         let info: Inspection = match serde_json::from_slice(&output.stdout) {
             Ok(i) => i,
             Err(e) => {
-                compiler_output.push_str(&format!("invalid qbacktest inspect output: {e}"));
+                compiler_output.push_str(&format!("invalid qworker inspect-strategy output: {e}"));
                 return failed(diagnostics, compiler_output);
             }
         };

@@ -11,11 +11,11 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hmac::{Hmac, Mac};
-use qsuite_storage::config::{AuthConfig, CookieSecureMode};
+use qsuite_storage::config::{ApiTokenRole, AuthConfig, CookieSecureMode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, digest::CtOutput};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -30,9 +30,24 @@ type Signature = Hmac<Sha256>;
 #[derive(Clone)]
 pub struct AuthService(Option<Arc<EnabledAuth>>);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthPrincipal {
+    pub subject: String,
+    pub role: ApiTokenRole,
+    pub via_token: bool,
+}
+
+struct ParsedApiToken {
+    name: String,
+    role: ApiTokenRole,
+    digest: [u8; 32],
+    enabled: bool,
+}
+
 pub(crate) struct EnabledAuth {
+    api_tokens: Vec<ParsedApiToken>,
     config: AuthConfig,
-    dummy_hash: String,
+    dummy_hash: Option<String>,
     key: [u8; 32],
     limiter: LoginRateLimiter,
     workers: Arc<tokio::sync::Semaphore>,
@@ -125,7 +140,33 @@ impl AuthService {
     }
 
     pub fn from_config(mut config: AuthConfig, home_dir: &Path) -> io::Result<Self> {
-        if config.username.trim().is_empty() {
+        let mut names = HashSet::new();
+        let mut api_tokens = Vec::new();
+        for token in std::mem::take(&mut config.api_tokens) {
+            let name = token.name.trim().to_owned();
+            if name.is_empty() || !names.insert(name.clone()) {
+                return Err(invalid(
+                    "auth.api_tokens names must be unique and non-blank",
+                ));
+            }
+            let hex = token.token_hash.strip_prefix("sha256:")
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+                .ok_or_else(|| invalid("auth.api_tokens token_hash must be sha256: followed by 64 lowercase hex digits"))?;
+            let mut digest = [0; 32];
+            for (i, byte) in digest.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("validated hex");
+            }
+            api_tokens.push(ParsedApiToken {
+                name,
+                role: token.role,
+                digest,
+                enabled: token.enabled,
+            });
+        }
+        let token_only = config.username.trim().is_empty()
+            && config.password_hash.trim().is_empty()
+            && !api_tokens.is_empty();
+        if !token_only && config.username.trim().is_empty() {
             return Err(invalid("auth.username cannot be blank"));
         }
         if !(1..=365).contains(&config.session_ttl_days) {
@@ -137,7 +178,11 @@ impl AuthService {
         if config.lockout_secs == 0 {
             return Err(invalid("auth.lockout_secs must be positive"));
         }
-        let dummy_hash = dummy_hash(&config.password_hash)?;
+        let dummy_hash = if token_only {
+            None
+        } else {
+            Some(dummy_hash(&config.password_hash)?)
+        };
         let secret = match config.session_secret.take().filter(|s| !s.is_empty()) {
             Some(s) => s.into_bytes(),
             None => session_key(home_dir)?,
@@ -151,6 +196,7 @@ impl AuthService {
         Ok(Self(Some(Arc::new(EnabledAuth {
             key,
             dummy_hash,
+            api_tokens,
             limiter: LoginRateLimiter::default(),
             config,
             workers: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -175,7 +221,93 @@ pub(crate) enum LoginError {
     Worker(tokio::task::JoinError),
 }
 
+pub(crate) fn authorize(
+    role: ApiTokenRole,
+    method: &axum::http::Method,
+    path: &str,
+) -> Result<(), &'static str> {
+    use axum::http::Method;
+    if role == ApiTokenRole::Admin || matches!(*method, Method::GET | Method::HEAD) {
+        return Ok(());
+    }
+    if role == ApiTokenRole::ReadOnly {
+        return Err("readonly token cannot perform write operations");
+    }
+    let denied = Err("role 'research' is not permitted for this operation");
+    let Some(path) = path
+        .strip_prefix("/api/")
+        .or_else(|| path.strip_prefix('/'))
+    else {
+        return denied;
+    };
+    let segments: Vec<_> = path.trim_end_matches('/').split('/').collect();
+    if segments.contains(&"") {
+        return denied;
+    }
+    match (method, segments.as_slice()) {
+        (&Method::POST, ["studies", _, "advance"]) => {
+            Err("study advance requires admin role (perform in Web console)")
+        }
+        (
+            &Method::POST,
+            ["factors", "check"]
+            | ["factors" | "studies" | "strategies"]
+            | ["curation", "run"]
+            | [
+                "studies",
+                _,
+                "seed" | "factor-evals" | "factor-sets" | "combine-runs" | "backtest-tasks",
+            ]
+            | ["studies", _, "seed-runs", _, "cancel" | "retry"]
+            | ["studies", _, "factor-sets", "preview"]
+            | ["studies", _, "factor-sets", _, "accept"]
+            | ["studies", _, "combine-runs" | "backtest-tasks", _, "cancel"]
+            | ["strategies", _, "compile"],
+        )
+        | (
+            &Method::PUT,
+            ["factors" | "studies" | "strategies", _]
+            | ["factors", _, "curation-override"]
+            | ["studies", _, "factor-sets", _],
+        ) => Ok(()),
+        _ => denied,
+    }
+}
+
 impl EnabledAuth {
+    pub(crate) fn authenticate_bearer(
+        &self,
+        headers: &HeaderMap,
+    ) -> Option<Result<AuthPrincipal, ()>> {
+        let values = headers.get_all(header::AUTHORIZATION);
+        let raw = values.iter().map(|v| v.as_bytes().trim_ascii()).find(|v| {
+            v.split(u8::is_ascii_whitespace)
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"Bearer"))
+        })?;
+        let token = raw[6..].trim_ascii();
+        if values.iter().count() != 1 || token.is_empty() || !token.iter().all(u8::is_ascii_graphic)
+        {
+            return Some(Err(()));
+        }
+        let digest = CtOutput::<Sha256>::new(Sha256::digest(token));
+        let mut matched = None;
+        for entry in self.api_tokens.iter().filter(|t| t.enabled) {
+            if digest == CtOutput::<Sha256>::new(entry.digest.into()) && matched.is_none() {
+                matched = Some(entry);
+            }
+        }
+        Some(
+            matched
+                .map(|entry| AuthPrincipal {
+                    subject: entry.name.clone(),
+                    role: entry.role,
+                    via_token: true,
+                })
+                .ok_or(()),
+        )
+    }
+
     pub(crate) fn username(&self) -> &str {
         &self.config.username
     }
@@ -224,6 +356,9 @@ impl EnabledAuth {
         username: String,
         password: String,
     ) -> Result<(), LoginError> {
+        if self.dummy_hash.is_none() {
+            return Err(LoginError::Invalid);
+        }
         self.limiter.check(ip, &self.config, None)?;
         let auth = self.clone();
         let permit = self
@@ -239,7 +374,7 @@ impl EnabledAuth {
             let encoded = if matches {
                 &auth.config.password_hash
             } else {
-                &auth.dummy_hash
+                auth.dummy_hash.as_ref().expect("password login enabled")
             };
             let hash = PasswordHash::new(encoded).expect("validated PHC");
             let success = Argon2::default()
@@ -279,6 +414,7 @@ impl EnabledAuth {
     }
 
     pub(crate) fn remaining(&self, headers: &HeaderMap) -> Option<u64> {
+        self.dummy_hash.as_ref()?;
         let token = headers
             .get_all(header::COOKIE)
             .iter()
@@ -384,6 +520,163 @@ mod tests {
             password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
             session_secret:Some("test secret".into()),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn token_only_config_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg: AuthConfig = toml::from_str(&format!(
+            r#"
+            [[api_tokens]]
+            name = "active"
+            role = "readonly"
+            token_hash = "sha256:{:x}"
+            [[api_tokens]]
+            name = "inactive"
+            role = "admin"
+            token_hash = "sha256:{:x}"
+            enabled = false
+        "#,
+            Sha256::digest(b"good"),
+            Sha256::digest(b"disabled")
+        ))
+        .unwrap();
+        assert!(cfg.api_tokens[0].enabled);
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("sha256:"));
+        assert_eq!(debug.matches("[REDACTED]").count(), 4);
+        let build = |cfg| AuthService::from_config(cfg, dir.path());
+        let service = build(cfg.clone()).unwrap();
+        let auth = service.enabled().unwrap();
+        assert!(matches!(
+            auth.login(Ipv4Addr::LOCALHOST.into(), String::new(), String::new())
+                .await,
+            Err(LoginError::Invalid)
+        ));
+        let mut headers = HeaderMap::new();
+        for value in ["Bearer disabled", "Bearer wrong", "Bearer"] {
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+            assert_eq!(auth.authenticate_bearer(&headers), Some(Err(())));
+        }
+        headers.insert(header::AUTHORIZATION, "Basic other".parse().unwrap());
+        assert_eq!(auth.authenticate_bearer(&headers), None);
+        headers.insert(header::AUTHORIZATION, "Bearer good".parse().unwrap());
+        assert_eq!(
+            auth.authenticate_bearer(&headers),
+            Some(Ok(AuthPrincipal {
+                subject: "active".into(),
+                role: ApiTokenRole::ReadOnly,
+                via_token: true
+            }))
+        );
+        headers.append(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
+        assert_eq!(auth.authenticate_bearer(&headers), Some(Err(())));
+        for name in [" ", "active", " active "] {
+            let mut bad = cfg.clone();
+            bad.api_tokens[1].name = name.into();
+            assert!(build(bad).is_err());
+        }
+        for hash in [
+            "a".repeat(64),
+            format!("sha256:{}", "a".repeat(63)),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "z".repeat(64)),
+        ] {
+            let mut bad = cfg.clone();
+            bad.api_tokens[1].token_hash = hash;
+            assert!(build(bad).is_err());
+        }
+        assert!(
+            build(AuthConfig {
+                username: "admin".into(),
+                ..cfg.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            build(AuthConfig {
+                password_hash: config().password_hash,
+                ..cfg
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn role_matrix() {
+        use ApiTokenRole::*;
+        use axum::http::Method;
+        for role in [ReadOnly, Research, Admin] {
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(authorize(role, &method, "/api/settings/site"), Ok(()));
+            }
+        }
+        for (method, path) in [
+            (Method::POST, "/factors/check"),
+            (Method::POST, "/factors"),
+            (Method::PUT, "/factors/f"),
+            (Method::PUT, "/factors/f/curation-override"),
+            (Method::POST, "/curation/run"),
+            (Method::POST, "/studies"),
+            (Method::PUT, "/studies/t"),
+            (Method::POST, "/studies/t/seed"),
+            (Method::POST, "/studies/t/seed-runs/r/cancel"),
+            (Method::POST, "/studies/t/seed-runs/r/retry"),
+            (Method::POST, "/studies/t/factor-evals"),
+            (Method::POST, "/studies/t/factor-sets"),
+            (Method::POST, "/studies/t/factor-sets/preview"),
+            (Method::PUT, "/studies/t/factor-sets/f"),
+            (Method::POST, "/studies/t/factor-sets/f/accept"),
+            (Method::POST, "/studies/t/combine-runs"),
+            (Method::POST, "/studies/t/combine-runs/r/cancel"),
+            (Method::POST, "/strategies"),
+            (Method::PUT, "/strategies/s"),
+            (Method::POST, "/strategies/s/compile"),
+            (Method::POST, "/studies/t/backtest-tasks"),
+            (Method::POST, "/studies/t/backtest-tasks/r/cancel"),
+        ] {
+            assert_eq!(
+                authorize(ReadOnly, &method, path),
+                Err("readonly token cannot perform write operations")
+            );
+            assert_eq!(authorize(Research, &method, path), Ok(()), "{path}");
+            assert_eq!(
+                authorize(Research, &method, &format!("/api{path}/")),
+                Ok(())
+            );
+            assert_eq!(authorize(Admin, &method, path), Ok(()));
+            assert!(authorize(Research, &Method::DELETE, path).is_err());
+        }
+        assert_eq!(
+            authorize(Research, &Method::POST, "/api/studies/t/advance/"),
+            Err("study advance requires admin role (perform in Web console)")
+        );
+        for path in [
+            "/",
+            "/api",
+            "/studies/t/set-default",
+            "/jobs",
+            "/jobs/1",
+            "/settings/site",
+            "/llm/a",
+            "/pricing/a",
+            "/workers/a",
+            "/autoscaler/a",
+            "/maintenance/a",
+            "/background-tasks",
+            "/studies//seed",
+            "/studies/t/seed/more",
+            "/apistudies",
+            "/strategies/a",
+            "/studies/t/combine-runs/r/retry",
+        ] {
+            assert_eq!(
+                authorize(Research, &Method::POST, path),
+                Err("role 'research' is not permitted for this operation"),
+                "{path}"
+            );
+            assert_eq!(authorize(Admin, &Method::DELETE, path), Ok(()));
         }
     }
 

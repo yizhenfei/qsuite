@@ -1,0 +1,486 @@
+use crate::*;
+#[derive(Subcommand)]
+pub enum Factor {
+    Check {
+        file: PathBuf,
+        #[arg(long)]
+        param: Vec<String>,
+    },
+    Create {
+        file: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        desc: Option<String>,
+        #[arg(long)]
+        parent: Vec<String>,
+        #[arg(long,value_parser=["manual","llm"])]
+        source: Option<String>,
+    },
+    Eval {
+        target: String,
+        #[arg(long)]
+        segment: Option<i32>,
+        #[arg(long)]
+        param: Vec<String>,
+        #[arg(long)]
+        exec_price: Option<String>,
+        #[arg(long)]
+        neutralize: Option<String>,
+        #[arg(long)]
+        decay: Option<u32>,
+        #[arg(long)]
+        truncation: Option<serde_json::Number>,
+        #[arg(long)]
+        min_list_days: Option<i32>,
+        #[arg(long)]
+        booksize: Option<serde_json::Number>,
+        #[arg(long)]
+        ic_horizon: Option<usize>,
+        #[arg(long)]
+        no_quantiles: bool,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, requires = "wait")]
+        daily_csv: Option<PathBuf>,
+        #[arg(long, requires = "wait")]
+        ic_csv: Option<PathBuf>,
+        #[arg(long, requires = "wait")]
+        out: Option<PathBuf>,
+    },
+    List {
+        #[arg(long)]
+        segment: Option<i32>,
+        #[arg(long,value_parser=["expr","lgbm"])]
+        kind: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        sort: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    Show {
+        target: String,
+    },
+    Status {
+        target: String,
+        status: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        desc: Option<String>,
+    },
+}
+fn input(file: PathBuf) -> Result<String> {
+    Ok(if file == Path::new("-") {
+        std::io::read_to_string(std::io::stdin())?
+    } else {
+        fs::read_to_string(file)?
+    })
+}
+fn study_id(c: &Client) -> Result<Option<i64>> {
+    let Some(target) = &c.cfg.study else {
+        return Ok(None);
+    };
+    let detail = c.get(&c.cfg.study_path(Some(target))?)?;
+    Ok(Some(
+        detail["study"]["id"].as_i64().ok_or("missing study id")?,
+    ))
+}
+impl Factor {
+    pub fn run(self, c: &Client, raw: bool) -> Result<Value> {
+        match self {
+            Self::Check { file, param } => c.post(
+                "factors/check",
+                json!({"toml":input(file)?,"params":pairs(param)?}),
+            ),
+            Self::Create {
+                file,
+                name,
+                desc,
+                parent,
+                source,
+            } => c.post(
+                "factors",
+                compact(json!({
+                    "study": c.cfg.study,
+                    "toml": input(file)?,
+                    "name": name,
+                    "description": desc,
+                    "parents": parent,
+                    "source": source
+                })),
+            ),
+            Self::Eval {
+                target,
+                segment,
+                param,
+                exec_price,
+                neutralize,
+                decay,
+                truncation,
+                min_list_days,
+                booksize,
+                ic_horizon,
+                no_quantiles,
+                wait,
+                daily_csv,
+                ic_csv,
+                out,
+            } => {
+                let path = format!("{}/factor-evals", c.cfg.study_path(None)?);
+                let overrides = compact(json!({
+                    "exec_price": exec_price,
+                    "neutralize": neutralize,
+                    "decay": decay,
+                    "truncation": truncation,
+                    "min_list_days":min_list_days, "booksize":booksize,"ic_horizon":ic_horizon,
+                    "quantiles":no_quantiles.then_some(false)
+                }));
+                let job = c.post(
+                    &path,
+                    json!({
+                        "factor": target,
+                        "segment_seq": segment,
+                        "params": pairs(param)?,
+                        "overrides": overrides,
+                        "include_series": daily_csv.is_some()||ic_csv.is_some()
+                    }),
+                )?;
+                if !wait {
+                    return Ok(job);
+                }
+                let v = c.poll(&format!("{path}/{}", id(&job, "eval_id")?), job)?;
+                let report = v["report"].as_object().ok_or("missing factor evaluation report")?;
+                if let Some(path) = daily_csv {
+                    csv(path, report, "daily")?
+                }
+                if let Some(path) = ic_csv {
+                    csv(path, report, "ic_series")?
+                }
+                if let Some(path) = out {
+                    fs::write(path, serde_json::to_vec_pretty(&v)?)?
+                }
+                if raw {
+                    return Ok(v);
+                }
+                let mut metrics = report.clone();
+                metrics.retain(|k,_| matches!(k.as_str(),"portfolio"|"ic"|"rank_ic"|"constraints"));
+                Ok(json!({"factor":target,"status":v["status"],"summary":metrics}))
+            }
+            Self::List {
+                segment,
+                kind,
+                status,
+                source,
+                sort,
+                limit,
+            } => c.get(&query(
+                "factors",
+                json!({
+                    "study_id": study_id(c)?,
+                    "segment_seq": segment,
+                    "kind": kind,
+                    "status": status,
+                    "source": source,
+                    "sort": sort,
+                    "limit": limit
+                }),
+            )),
+            Self::Show { target } => c.get(&query(&format!("factors/{}", encode(&target)),json!({"study_id":study_id(c)?}))),
+            Self::Status {
+                target,
+                status,
+                note,
+                name,
+                desc,
+            } => c.put(
+                &format!("factors/{}", encode(&target)),
+                compact(json!({"study_id":study_id(c)?,"status":status,"status_note":note,"name":name,"description":desc})),
+            ),
+        }
+    }
+}
+fn cell(s: String) -> String {
+    if s.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+fn csv(path: PathBuf, report: &serde_json::Map<String, Value>, key: &str) -> Result<()> {
+    use std::io::Write;
+    let rows = report
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("missing {key} series"))?;
+    let mut file = std::io::BufWriter::new(fs::File::create(path)?);
+    if let Some(row) = rows.first() {
+        let cols = row
+            .as_object()
+            .ok_or("expected series records")?
+            .keys()
+            .collect::<Vec<_>>();
+        writeln!(
+            file,
+            "{}",
+            cols.iter()
+                .map(|k| cell(k.to_string()))
+                .collect::<Vec<_>>()
+                .join(",")
+        )?;
+        for row in rows {
+            writeln!(
+                file,
+                "{}",
+                cols.iter()
+                    .map(|k| if row[*k].is_null() {
+                        String::new()
+                    } else {
+                        cell(scalar(&row[*k]))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )?;
+        }
+    }
+    file.flush()?;
+    Ok(())
+}
+
+#[derive(Subcommand)]
+pub enum Curate {
+    Stats,
+    Run {
+        #[arg(long)]
+        wait: bool,
+    },
+    Show {
+        factor: String,
+    },
+    Override {
+        factor: String,
+        #[arg(long)]
+        state: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+impl Curate {
+    pub fn run(self, c: &Client) -> Result<Value> {
+        match self {
+            Self::Stats => c.get("curation/stats"),
+            Self::Run { wait } => c.post("curation/run", json!({"wait":wait})),
+            Self::Show { factor } => c.get(&format!("factors/{}/curation", encode(&factor))),
+            Self::Override {
+                factor,
+                state,
+                note,
+            } => {
+                if note.is_some() {
+                    eprintln!("warning: curation override does not accept a note")
+                }
+                let value = if state == "clear" { None } else { Some(state) };
+                c.put(
+                    &format!("factors/{}/curation-override", encode(&factor)),
+                    json!({"override":value}),
+                )
+            }
+        }
+    }
+}
+#[derive(Subcommand)]
+pub enum Study {
+    List,
+    Show {
+        target: Option<String>,
+    },
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        template: String,
+        #[arg(long)]
+        universe: String,
+        #[arg(long, default_value = "market")]
+        neutralize: String,
+        #[arg(long, value_name = "START:END", required = true)]
+        segment: Vec<String>,
+        #[arg(long)]
+        benchmark: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        set_default: bool,
+    },
+    Seed {
+        target: Option<String>,
+        #[arg(long)]
+        wait: bool,
+    },
+}
+impl Study {
+    pub fn run(self, c: &Client) -> Result<Value> {
+        match self {
+            Self::List => c.get("studies"),
+            Self::Show { target } => c.get(&c.cfg.study_path(target.as_deref())?),
+            Self::Seed { target, wait } => {
+                let root = c.cfg.study_path(target.as_deref())?;
+                let run = c.post(&format!("{root}/seed"), json!({}))?;
+                if wait {
+                    c.poll(&format!("{root}/seed-runs/{}", id(&run, "id")?), run)
+                } else {
+                    Ok(run)
+                }
+            }
+            Self::Create {
+                name,
+                template,
+                universe,
+                neutralize,
+                segment,
+                benchmark,
+                description,
+                set_default,
+            } => {
+                let templates = c.get("study-templates")?;
+                let t = templates
+                    .as_array()
+                    .and_then(|a| {
+                        a.iter()
+                            .find(|v| v["key"] == template || v["name"] == template)
+                    })
+                    .ok_or("unknown study template")?;
+                let template_segments = t["segments"]
+                    .as_array()
+                    .ok_or("missing template segments")?;
+                if segment.len() != template_segments.len() {
+                    return Err(format!(
+                        "expected {} --segment START:END ranges in template order",
+                        template_segments.len()
+                    )
+                    .into());
+                }
+                let mut segments = Vec::new();
+                for (definition, range) in template_segments.iter().zip(segment) {
+                    let (start, end) = range
+                        .split_once(':')
+                        .ok_or("expected --segment START:END")?;
+                    segments.push(json!({
+                        "name": required(definition,"name")?,
+                        "start_date": start,
+                        "end_date": (!end.is_empty()).then_some(end)
+                    }));
+                }
+                let body = json!({
+                    "name": name,
+                    "description": description,
+                    "set_default": set_default,
+                    "universe": universe,
+                    "benchmark": benchmark,
+                    "neutralize": neutralize,
+                    "segments": segments,
+                    "phases": t["phases"]
+                });
+                c.post("studies", compact(body))
+            }
+        }
+    }
+}
+#[derive(Subcommand)]
+pub enum FactorSet {
+    List,
+    Show {
+        set_id: i64,
+    },
+    Accept {
+        set_id: i64,
+    },
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_delimiter = ',', required = true)]
+        factors: Vec<i64>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    Preview {
+        #[arg(long, default_value = "{}", value_parser=parse_json)]
+        filter: Value,
+    },
+}
+impl FactorSet {
+    pub fn run(self, c: &Client) -> Result<Value> {
+        let path = format!("{}/factor-sets", c.cfg.study_path(None)?);
+        match self {
+            Self::List => c.get(&path),
+            Self::Show { set_id } => c.get(&format!("{path}/{set_id}")),
+            Self::Accept { set_id } => c.post(&format!("{path}/{set_id}/accept"), json!({})),
+            Self::Preview { filter } => c.post(&format!("{path}/preview"), filter),
+            Self::Create {
+                name,
+                factors,
+                description,
+            } => c.post(
+                &path,
+                json!({
+                    "name": name,
+                    "factor_ids": factors,
+                    "description": description.unwrap_or_default()
+                }),
+            ),
+        }
+    }
+}
+#[derive(Subcommand)]
+pub enum Combine {
+    List,
+    Show {
+        run_id: i64,
+    },
+    Cancel {
+        run_id: i64,
+    },
+    Run {
+        #[arg(long)]
+        factor_set: i64,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value = "{}", value_parser=parse_json)]
+        overrides: Value,
+    },
+}
+impl Combine {
+    pub fn run(self, c: &Client) -> Result<Value> {
+        let path = format!("{}/combine-runs", c.cfg.study_path(None)?);
+        match self {
+            Self::List => c.get(&path),
+            Self::Show { run_id } => c.get(&format!("{path}/{run_id}")),
+            Self::Cancel { run_id } => c.post(&format!("{path}/{run_id}/cancel"), json!({})),
+            Self::Run {
+                factor_set,
+                wait,
+                mut overrides,
+            } => {
+                let fields = overrides.as_object_mut().ok_or("expected JSON object")?;
+                fields.insert("factor_set_id".into(), json!(factor_set));
+                fields.entry("combine_config").or_insert_with(|| json!({}));
+                let run = c.post(&path, overrides)?;
+                if wait {
+                    c.poll(&format!("{path}/{}", id(&run, "id")?), run)
+                } else {
+                    Ok(run)
+                }
+            }
+        }
+    }
+}
+
+fn parse_json(s: &str) -> serde_json::Result<Value> {
+    serde_json::from_str(s)
+}

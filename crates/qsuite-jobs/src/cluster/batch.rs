@@ -96,7 +96,11 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
-            RunCombine(_) | EvalLgbm(_) | RefreshFingerprints(_) | ExactDedup(_) => Vec::new(),
+            RunCombine(_)
+            | EvalSingleFactor(_)
+            | EvalLgbm(_)
+            | RefreshFingerprints(_)
+            | ExactDedup(_) => Vec::new(),
             FinalizeRound(_) => {
                 return Err(ProtoError::Invalid("control message in compute queue"));
             }
@@ -302,6 +306,7 @@ impl Input {
             (PrepareSeedEval(_), SeedEvalPrepared(_))
             | (PrepareCuration(_), CurationPrepared(_))
             | (RunBacktest(_), BacktestCompleted(_))
+            | (EvalSingleFactor(_), SingleFactorEvaluated(_))
             | (EvalLgbm(_), LgbmEvaluated(_)) => true,
             _ => false,
         };

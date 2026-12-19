@@ -173,7 +173,12 @@ sudo systemctl restart docker
 
 ### 2.3 安装宿主机透明 CLI 转发脚本与登录 Codex CLI（可选）
 
-执行仓库内的 [deploy/install-host-clis.sh](../../deploy/install-host-clis.sh)（`sudo bash deploy/install-host-clis.sh`）后，平时 SSH 登录主节点可直接像裸机一样运行 `qdata`、`qfactor`、`qbacktest`、`qsuited storage check` 或 `qsuited auth hash-password`。
+执行仓库内的 [deploy/install-host-clis.sh](../../deploy/install-host-clis.sh)（`sudo bash deploy/install-host-clis.sh`）后，平时 SSH 登录主节点可直接像裸机一样运行 `qdata`、`qsuite`、`qsuited storage check`、`qsuited auth hash-password` 或 `qsuited auth gen-token --name <name> --role research`。
+
+若需在本地外部研究仓库通过 `qsuite` CLI 远程接入云端生产 `qsuited`：
+1. 在主节点执行 `qsuited auth gen-token --name agent-research-mac --role research`，将输出的 `[[auth.api_tokens]]` 写入 `/data/qsuite/qsuited.toml` 并重启 `qsuited`；
+2. 在本机 `~/.config/qsuite/client.toml`（权限 `0600`）配置 `[profiles.prod]` 的 `url` 与明文 `token`；
+3. 在外部研究仓库根目录运行 `qsuite init --study <study> --profile prod`，即可完成 `.qsuite.toml` 生成与配套 `qsuite-strategy-sdk` 同步。
 
 如需接入 OpenAI Codex 套餐额度跑因子挖掘（仅需在主节点登录一次，远程算力机完全不接触 Codex 与任何模型密钥）：
 

@@ -1,0 +1,87 @@
+use qsuite_core::{
+    Board, CALENDAR_START_DATE, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus,
+    SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
+};
+use qsuite_storage::StorageLayout;
+use qsuite_store::DataStore;
+use serde_json::Value;
+use std::{collections::BTreeMap, path::PathBuf, process::Command};
+pub fn market_fixture(layout: &StorageLayout) -> Vec<TradeDate> {
+    let store = DataStore::new(layout.market_dir());
+    let first = CALENDAR_START_DATE.days_since_epoch();
+    let dates: Vec<_> = (0..120)
+        .map(|row| TradeDate::from_days_since_epoch(first + row + (row + 2) / 5 * 2).unwrap())
+        .collect();
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+        .unwrap();
+
+    let index = "000300.SH".parse().unwrap();
+    let mut securities = vec![SecurityInfo::index(index, "Benchmark", dates[0], None).unwrap()];
+    let mut bars = BTreeMap::<_, Vec<_>>::new();
+    let mut constituents = Vec::new();
+    for col in 0..10 {
+        let id = format!("6000{col:02}.SH").parse().unwrap();
+        let list_row = if col == 9 { 61 } else { 0 };
+        constituents.push(IndexConstituent::new(index, id, dates[list_row], None).unwrap());
+        securities
+            .push(SecurityInfo::stock(id, Board::Main, "Stock", dates[list_row], None).unwrap());
+        let price = |row| Decimal::from(100 + col * 6 + row as i32 * (col + 1));
+        for (row, &date) in dates.iter().enumerate().skip(list_row) {
+            let close = price(row);
+            bars.entry(date.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: date,
+                pre_close: price(row.saturating_sub(1)),
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: 10_000,
+                amount: close * Decimal::from(10_000),
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+            });
+        }
+    }
+    let index_bars: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(row, &date)| {
+            let price = Decimal::from(1000 + row as i32);
+            IndexDailyBar::new(index, date, price, price, price, price, price, 100, price).unwrap()
+        })
+        .collect();
+    store.publish_security_info(&securities).unwrap();
+    store
+        .publish_index_tables(&index_bars, &constituents)
+        .unwrap();
+    store.publish_market_tables(&[], &bars, true).unwrap();
+    dates
+}
+
+pub fn build_bin(name: &str) -> PathBuf {
+    let output = Command::new(env!("CARGO"))
+        .args(["build", "--offline", "-p", name, "--message-format=json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            let msg: Value = serde_json::from_str(line).ok()?;
+            if msg["target"]["name"] == name {
+                return msg["executable"].as_str().map(PathBuf::from);
+            }
+            None
+        })
+        .expect("compiled executable")
+}

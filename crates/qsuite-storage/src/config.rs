@@ -7,7 +7,7 @@ use std::{env, net::SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{PathSource, Result, StorageError, StorageLayout, error::require_path, fs};
 
@@ -119,9 +119,56 @@ pub enum CookieSecureMode {
     Never,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApiTokenRole {
+    #[serde(rename = "readonly")]
+    ReadOnly,
+    #[serde(rename = "research")]
+    Research,
+    #[serde(rename = "admin")]
+    Admin,
+}
+
+impl ApiTokenRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "readonly",
+            Self::Research => "research",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiTokenConfig {
+    pub name: String,
+    pub role: ApiTokenRole,
+    pub token_hash: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl std::fmt::Debug for ApiTokenConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiTokenConfig")
+            .field("name", &self.name)
+            .field("role", &self.role)
+            .field("token_hash", &"[REDACTED]")
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
+    #[serde(default)]
+    pub api_tokens: Vec<ApiTokenConfig>,
     pub username: String,
     pub password_hash: String,
     pub session_secret: Option<String>,
@@ -135,6 +182,7 @@ pub struct AuthConfig {
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
+            api_tokens: Vec::new(),
             username: String::new(),
             password_hash: String::new(),
             session_secret: None,
@@ -150,6 +198,7 @@ impl Default for AuthConfig {
 impl std::fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthConfig")
+            .field("api_tokens", &self.api_tokens)
             .field("username", &self.username)
             .field("password_hash", &"[REDACTED]")
             .field("session_secret", &"[REDACTED]")
@@ -415,7 +464,6 @@ pub struct ServerConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct BinariesConfig {
     pub qworker: Option<PathBuf>,
-    pub qbacktest: Option<PathBuf>,
     pub cargo: Option<PathBuf>,
 }
 

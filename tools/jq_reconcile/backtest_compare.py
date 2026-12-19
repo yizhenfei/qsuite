@@ -248,7 +248,7 @@ def compare(jq_dir, qbt_dir):
     qbt_equity = date_values(read_csv(qbt_dir, "equity.csv"), "trade_date", "total_equity")
     initial_cash = number(qbt_summary["config"]["initial_cash"])
     if initial_cash <= 0:
-        raise ValueError("qbacktest initial cash must be positive")
+        raise ValueError("qsuite initial cash must be positive")
     qbt_nav = {date: equity / initial_cash for date, equity in qbt_equity.items()}
 
     jq_fills, unfilled = jq_trades(jq_dir)
@@ -282,7 +282,7 @@ def compare(jq_dir, qbt_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare JoinQuant and qbacktest exports")
+    parser = argparse.ArgumentParser(description="Compare JoinQuant and qsuite exports")
     parser.add_argument("--jq-dir", type=Path, required=True)
     parser.add_argument("--qbt-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)

@@ -1,8 +1,8 @@
 import argparse
 import json
+import os
 import re
 import subprocess
-import tempfile
 from datetime import date
 from pathlib import Path
 from zipfile import ZipFile
@@ -165,22 +165,39 @@ def verification_for(actual, expected, warmup):
                             non_numeric_mismatches=mismatches, largest_differences=dict(largest))
     maximum = max(v['max_abs_diff'] for v in checks.values())
     rust_warmup = expected['config']['warmup_days']
-    return dict(max_abs_diff=maximum, warmup_days=warmup, qfactor_warmup_days=rust_warmup,
+    return dict(max_abs_diff=maximum, warmup_days=warmup, qsuite_warmup_days=rust_warmup,
                 passed=maximum < TOLERANCE and warmup == rust_warmup
                 and all(not v['non_numeric_mismatches'] for v in checks.values()), checks=checks)
 
 
-def qfactor_eval(args, config, report_path, config_path):
-    command = [str(args.qfactor_bin.resolve()), 'eval', '-', '--config', str(config_path),
-               '--json', str(report_path)]
-    for key in ('start_date', 'end_date', 'universe', 'min_list_days', 'neutralize',
-                'exec_price', 'truncation', 'decay', 'booksize', 'ic_horizon'):
-        command.extend(('--' + key.removesuffix('_date').replace('_', '-'), str(config[key])))
+def qsuite_eval(args, config, report_path):
+    cli = [str(args.qsuite_bin.resolve())]
+    for key in ('profile', 'url', 'study'):
+        value = getattr(args, key)
+        if value is not None:
+            cli.extend(('--' + key, value))
+    env = os.environ.copy()
+    if args.token is not None:
+        env['QSUITE_TOKEN'] = args.token
+    created = subprocess.run([*cli, 'factor', 'create', '-', '--json'],
+                             input=config['factor_toml'], text=True, check=True,
+                             stdout=subprocess.PIPE, env=env)
+    factor_id = json.loads(created.stdout)['id']
+    prefix = config['run_id']
+    command = [*cli, 'factor', 'eval', str(factor_id), '--wait', '--out', str(report_path),
+               '--daily-csv', str(report_path.with_name(prefix + '_daily.csv')),
+               '--ic-csv', str(report_path.with_name(prefix + '_ic.csv'))]
+    for key in ('min_list_days', 'neutralize', 'exec_price', 'truncation', 'decay',
+                'booksize', 'ic_horizon'):
+        command.extend(('--' + key.replace('_', '-'), str(config[key])))
     if not config['quantiles']:
         command.append('--no-quantiles')
     for value in config['params']:
         command.extend(('--param', value))
-    subprocess.run(command, input=config['factor_toml'], text=True, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, env=env)
+    report = load(report_path)['report']
+    dump(report_path, report)
+    return report
 
 
 def plan(args):
@@ -204,31 +221,33 @@ def plan(args):
     folder.mkdir(parents=True, exist_ok=True)
     market = LocalMarket(snapshot)
     verified = {}
-    with tempfile.TemporaryDirectory(dir=args.out) as temp:
-        config_path = Path(temp).resolve() / 'qsuited.toml'
-        market_dir = json.dumps(str(args.data_root.resolve()), ensure_ascii=False)
-        config_path.touch(mode=0o600)
-        config_path.write_text(
-            f'[paths]\nhome_dir = "home"\nmarket_dir = {market_dir}\nmarket_read_only = true\n',
-            encoding='utf-8',
-        )
-        for run_id, (config, factor) in runs.items():
-            report_path = folder / (run_id + '_report.json')
-            qfactor_eval(args, config, report_path, config_path)
-            panel, mask, group, obs, first = market.load(config, factor)
-            config['snapshot_dates'] = snapshot_dates(panel.dates, obs, config)
-            signals = factor.evaluate(panel.fields, mask)
-            panel.fields.clear()
-            report = simulate(panel, signals, mask, panel.normal, group, obs, first, config)
-            dump(folder / (run_id + '_alpha.json'), report['snapshots'])
-            verified[run_id] = verification_for(report, load(report_path), factor.warmup_days)
-            del panel, signals, mask, group, report
+    for run_id, (config, factor) in runs.items():
+        report_path = folder / (run_id + '_report.json')
+        expected = qsuite_eval(args, config, report_path)
+        dates = market.calendar
+        selected = dates[(dates >= config['start_date']) & (dates <= config['end_date'])]
+        if not len(selected):
+            raise ValueError('No local trading dates in the requested range')
+        scope = dict(universe=config['universe'], benchmark='000300.SH',
+                     start_date=selected[0], end_date=selected[-1])
+        for key, value in scope.items():
+            actual = expected['config'][key]
+            if actual != value:
+                raise ValueError(f'{run_id}: study {key} is {actual}, local plan requires {value}')
+        panel, mask, group, obs, first = market.load(config, factor)
+        config['snapshot_dates'] = snapshot_dates(panel.dates, obs, config)
+        signals = factor.evaluate(panel.fields, mask)
+        panel.fields.clear()
+        report = simulate(panel, signals, mask, panel.normal, group, obs, first, config)
+        dump(folder / (run_id + '_alpha.json'), report['snapshots'])
+        verified[run_id] = verification_for(report, expected, factor.warmup_days)
+        del panel, signals, mask, group, report
     result = dict(threshold_exclusive=TOLERANCE, runs=verified,
                   max_abs_diff=max(v['max_abs_diff'] for v in verified.values()),
                   passed=all(v['passed'] for v in verified.values()))
     dump(args.out / 'local_core_verification.json', result)
     if not result['passed']:
-        raise ValueError('Local qfactor verification failed. See ' + str(args.out / 'local_core_verification.json'))
+        raise ValueError('QSuite verification failed. See ' + str(args.out / 'local_core_verification.json'))
     output = args.out / 'factor_eval_plan.json'
     dump(output, dict(core_source=(ROOT / 'factor_core.py').read_text(encoding='utf-8'),
                       runs=[config for config, _ in runs.values()],
@@ -392,7 +411,9 @@ def cli():
         command.add_argument('--no-quantiles', action='store_true')
         command.add_argument('--snapshot-date', action='append')
         command.add_argument('--param', action='append', default=[])
-        command.add_argument('--qfactor-bin', type=Path, default=Path('./target/release/qfactor'))
+        command.add_argument('--qsuite-bin', type=Path, default=Path('./target/release/qsuite'))
+        for key in ('profile', 'url', 'token', 'study'):
+            command.add_argument('--' + key)
         command.add_argument('--no-attribution', action='store_true')
         if name == 'run':
             command.add_argument('--storage-state', type=Path)

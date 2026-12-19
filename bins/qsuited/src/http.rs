@@ -1,9 +1,10 @@
 mod backtests;
 mod control;
+mod research;
 mod strategies;
 mod universes;
 
-use crate::auth::{AuthService, LoginError};
+use crate::auth::{self, AuthPrincipal, AuthService, LoginError};
 use axum::{
     Json, Router,
     extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
@@ -32,6 +33,7 @@ use qsuite_jobs::{
     UpdateSiteSettingsInput,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
+use qsuite_storage::config::ApiTokenRole;
 use qsuite_storage::fs::disk_usage;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -135,7 +137,15 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
             "/factors/{target}/curation-override",
             put(set_curation_override),
         )
-        .route("/factors", get(list_factors))
+        .route("/capabilities", get(research::capabilities))
+        .route("/strategy-sdk", get(research::sdk))
+        .route("/factors/check", post(research::check))
+        .route("/factors", get(list_factors).post(research::create))
+        .route("/studies/{target}/factor-evals", post(research::submit))
+        .route(
+            "/studies/{target}/factor-evals/{eval_id}",
+            get(research::evaluation),
+        )
         .route("/factors/{target}", get(get_factor).put(update_factor))
         .route("/mining/universes", get(universes::list))
         .route("/mining/benchmarks", get(universes::benchmarks))
@@ -246,25 +256,53 @@ fn forbidden() -> ApiError {
 
 async fn protect(
     State(service): State<AuthService>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if let Some(auth) = service.enabled() {
-        if auth.remaining(request.headers()).is_none() {
-            return Err(ApiError(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "authentication required".into(),
-            ));
+    let principal = if let Some(auth) = service.enabled() {
+        match auth.authenticate_bearer(request.headers()) {
+            Some(Ok(principal)) => {
+                auth::authorize(principal.role, request.method(), request.uri().path())
+                    .map_err(|msg| ApiError(StatusCode::FORBIDDEN, "forbidden_role", msg.into()))?;
+                principal
+            }
+            Some(Err(())) => {
+                return Err(ApiError(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "invalid API token".into(),
+                ));
+            }
+            None => {
+                if auth.remaining(request.headers()).is_none() {
+                    return Err(ApiError(
+                        StatusCode::UNAUTHORIZED,
+                        "unauthorized",
+                        "authentication required".into(),
+                    ));
+                }
+                if matches!(
+                    *request.method(),
+                    Method::POST | Method::PUT | Method::DELETE
+                ) && !auth.same_origin(request.headers())
+                {
+                    return Err(forbidden());
+                }
+                AuthPrincipal {
+                    subject: auth.username().into(),
+                    role: ApiTokenRole::Admin,
+                    via_token: false,
+                }
+            }
         }
-        if matches!(
-            *request.method(),
-            Method::POST | Method::PUT | Method::DELETE
-        ) && !auth.same_origin(request.headers())
-        {
-            return Err(forbidden());
+    } else {
+        AuthPrincipal {
+            subject: "local".into(),
+            role: ApiTokenRole::Admin,
+            via_token: false,
         }
-    }
+    };
+    request.extensions_mut().insert(principal);
     Ok(next.run(request).await)
 }
 
@@ -284,17 +322,35 @@ fn auth_response(value: Value, cookie: Option<String>) -> Response {
 }
 
 async fn auth_me(State(service): State<AuthService>, parts: Parts) -> Response {
-    let session = service.enabled().and_then(|auth| {
-        auth.remaining(&parts.headers)
-            .map(|remaining| (auth, remaining))
-    });
+    let Some(auth) = service.enabled() else {
+        return auth_response(
+            json!({"enabled":false,"authenticated":true,"username":null,"role":"admin","via_token":false}),
+            None,
+        );
+    };
+    let (principal, cookie) = match auth.authenticate_bearer(&parts.headers) {
+        Some(result) => (result.ok(), None),
+        None => match auth.remaining(&parts.headers) {
+            Some(remaining) => (
+                Some(AuthPrincipal {
+                    subject: auth.username().into(),
+                    role: ApiTokenRole::Admin,
+                    via_token: false,
+                }),
+                auth.renew(&parts, remaining),
+            ),
+            None => (None, None),
+        },
+    };
     auth_response(
         json!({
-            "auth_enabled":service.is_enabled(),
-            "authenticated":session.is_some(),
-            "username":session.map(|(auth,_)|auth.username())
+            "enabled":true,
+            "authenticated":principal.is_some(),
+            "username":principal.as_ref().map(|p| &p.subject),
+            "role":principal.as_ref().map(|p| p.role.as_str()),
+            "via_token":principal.is_some_and(|p| p.via_token),
         }),
-        session.and_then(|(auth, remaining)| auth.renew(&parts, remaining)),
+        cookie,
     )
 }
 

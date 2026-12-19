@@ -1,0 +1,132 @@
+use crate::*;
+#[derive(Subcommand)]
+pub enum Backtest {
+    Run {
+        #[arg(long)]
+        strategy: String,
+        #[arg(long)]
+        build_id: Option<i64>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        factor: Vec<String>,
+        #[arg(long)]
+        param: Vec<String>,
+        #[arg(long)]
+        start: Option<String>,
+        #[arg(long)]
+        end: Option<String>,
+        #[arg(long)]
+        cash: Option<String>,
+        #[arg(long)]
+        wait: bool,
+    },
+    List {
+        #[arg(long)]
+        segment: Option<i32>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    Show {
+        run_id: i64,
+    },
+    Compare {
+        run_a: i64,
+        run_b: i64,
+    },
+    Trades {
+        run_id: i64,
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long,value_parser=["buy","sell"])]
+        side: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
+    Logs {
+        task_id: i64,
+    },
+    Export {
+        run_id: i64,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+impl Backtest {
+    pub fn run(self, c: &Client) -> Result<Value> {
+        let root = c.cfg.study_path(None)?;
+        let runs = format!("{root}/backtests");
+        let tasks = format!("{root}/backtest-tasks");
+        match self {
+            Self::Run {
+                strategy,
+                build_id,
+                name,
+                factor,
+                param,
+                start,
+                end,
+                cash,
+                wait,
+            } => {
+                let bindings = pairs(factor)?;
+                let factors = bindings
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(slot, value)| -> Result<Value> {
+                        let factor_id = scalar(value).parse::<i64>()?;
+                        Ok(json!({"slot":slot,"factor_id":factor_id}))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let request = compact(json!({
+                    "factor_bindings": factors,
+                    "params": pairs(param)?,
+                    "start_date": start,
+                    "end_date": end,
+                    "initial_cash": cash
+                }));
+                let task = c.post(
+                    &tasks,
+                    compact(json!({
+                        "strategy":strategy,
+                        "strategy_build_id":build_id,
+                        "name":name,
+                        "request":request
+                    })),
+                )?;
+                if !wait {
+                    return Ok(task);
+                }
+                let result = c.poll(&format!("{tasks}/{}", id(&task, "id")?), task)?;
+                let run_id = result["run_id"].as_i64().ok_or("missing backtest run_id")?;
+                c.get(&format!("{runs}/{run_id}"))
+            }
+            Self::List { segment, limit } => {
+                c.get(&query(&runs, json!({"segment_seq":segment,"limit":limit})))
+            }
+            Self::Show { run_id } => c.get(&format!("{runs}/{run_id}")),
+            Self::Compare { run_a, run_b } => c.get(&format!("{runs}/compare?ids={run_a},{run_b}")),
+            Self::Trades {
+                run_id,
+                q,
+                side,
+                limit,
+                offset,
+            } => c.get(&query(
+                &format!("{runs}/{run_id}/trades"),
+                json!({"q":q,"side":side,"limit":limit,"offset":offset}),
+            )),
+            Self::Logs { task_id } => c.get(&format!("{tasks}/{task_id}/logs")),
+            Self::Export { run_id, out } => {
+                let v = c.get(&format!("{runs}/{run_id}/export"))?;
+                fs::create_dir_all(&out)?;
+                let path = out.join("export.json");
+                fs::write(&path, serde_json::to_vec_pretty(&v)?)?;
+                Ok(json!({"path":path}))
+            }
+        }
+    }
+}

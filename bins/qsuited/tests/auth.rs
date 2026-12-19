@@ -96,8 +96,8 @@ async fn session_lifecycle_and_rate_limits() {
     call(&public, "GET", "/api/status", "", "", Value::Null, 200).await;
     let me = "/api/auth/me";
     assert_eq!(
-        call(&public, "GET", me, "", "", Value::Null, 200).await.1["auth_enabled"],
-        false
+        call(&public, "GET", me, "", "", Value::Null, 200).await.1,
+        json!({"enabled":false,"authenticated":true,"username":null,"role":"admin","via_token":false})
     );
     let key = manager.layout().home_dir.join("auth_session.key");
     assert!(!key.exists());
@@ -125,7 +125,7 @@ async fn session_lifecycle_and_rate_limits() {
     );
     assert_eq!(
         call(&router, "GET", me, "", "", Value::Null, 200).await.1,
-        json!({"auth_enabled":true,"authenticated":false,"username":null})
+        json!({"enabled":true,"role":null,"via_token":false,"authenticated":false,"username":null})
     );
     for path in [
         "/api/status",
@@ -232,7 +232,7 @@ async fn session_lifecycle_and_rate_limits() {
     let (headers, body) = call(&restarted, "GET", me, cookie, "", Value::Null, 200).await;
     assert_eq!(
         body,
-        json!({"authenticated":true,"auth_enabled":true,"username":"admin"})
+        json!({"authenticated":true,"enabled":true,"role":"admin","via_token":false,"username":"admin"})
     );
     assert!(!headers.contains_key(header::SET_COOKIE));
     let (headers, body) = call(&restarted, "POST", logout, cookie, "", Value::Null, 200).await;
@@ -268,4 +268,146 @@ fn rejects_invalid_auth_at_startup() {
             "{error}"
         );
     }
+}
+
+fn generate(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_qsuited"))
+        .current_dir(home)
+        .args(["--config", "missing.toml", "auth", "gen-token", "--name"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+async fn bearer(
+    router: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    cookie: &str,
+) -> (u16, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "console.test")
+        .header(header::ORIGIN, "https://other.test")
+        .header(header::AUTHORIZATION, format!("bEaReR {token}"))
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (parts, body) = router.clone().oneshot(req).await.unwrap().into_parts();
+    assert!(!parts.headers.contains_key(header::SET_COOKIE));
+    let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
+    (
+        parts.status.as_u16(),
+        serde_json::from_slice(&bytes).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn generated_tokens_enforce_roles_and_override_cookies() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    assert!(!generate(home, &[" "]).status.success());
+    let password_hash = String::from_utf8(hash(home, "secret").stdout).unwrap();
+    let mut settings = format!(
+        "[paths]\nhome_dir='data'\n[auth]\nusername='admin'\npassword_hash='{}'\n",
+        password_hash.trim()
+    );
+    let mut issue = |args: &[&str]| {
+        let output = generate(home, args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let (line, snippet) = stdout.split_once("\n\n").unwrap();
+        let token = line.split_whitespace().last().unwrap();
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(token.strip_prefix("qs_pat_").unwrap())
+                .unwrap()
+                .len(),
+            32
+        );
+        assert_eq!(stdout.matches(token).count(), 1);
+        settings.push_str(snippet);
+        token.to_owned()
+    };
+    let research = issue(&["team \"A\""]);
+    let admin = issue(&["ops", "--role", "admin"]);
+    let reader = issue(&["reader", "--role", "readonly"]);
+    let file = home.join("qsuited.toml");
+    fs::write(&file, settings).unwrap();
+    let cfg = config::load(Some(file.clone())).unwrap().0.auth.unwrap();
+    let manager = JobManager::new(JobsConfig::new(config::resolve(Some(file)).unwrap())).unwrap();
+    let service = AuthService::from_config(cfg, &manager.layout().home_dir).unwrap();
+    let router = build_router_with_auth(manager, home.join("web"), service);
+    let (headers, _) = call(
+        &router,
+        "POST",
+        "/api/auth/login",
+        "",
+        "",
+        json!({"username":"admin","password":"secret"}),
+        200,
+    )
+    .await;
+    let cookie = headers[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let me = "/api/auth/me";
+    assert_eq!(
+        bearer(&router, "GET", me, &research, cookie).await,
+        (
+            200,
+            json!({"enabled":true,"authenticated":true,"username":"team \"A\"","role":"research","via_token":true})
+        )
+    );
+    assert_eq!(
+        bearer(&router, "GET", me, "bad", cookie).await,
+        (
+            200,
+            json!({"enabled":true,"authenticated":false,"username":null,"role":null,"via_token":false})
+        )
+    );
+    assert_eq!(
+        bearer(&router, "GET", "/api/status", "bad", cookie).await,
+        (
+            401,
+            json!({"error":{"code":"unauthorized","message":"invalid API token"}})
+        )
+    );
+    assert_eq!(
+        bearer(&router, "GET", "/api/status", &reader, "").await.0,
+        200
+    );
+    let advance = "/api/studies/missing/advance";
+    for (method, path, token) in [
+        ("POST", advance, &research),
+        ("POST", "/api/jobs", &research),
+        ("DELETE", "/api/strategies/t", &research),
+        ("PUT", "/api/settings/site", &research),
+        ("POST", "/api/studies", &reader),
+    ] {
+        let (status, body) = bearer(&router, method, path, token, cookie).await;
+        assert_eq!(status, 403, "{path} {body}");
+        assert_eq!(body["error"]["code"], "forbidden_role");
+        if path == advance {
+            assert_eq!(
+                body["error"]["message"],
+                "study advance requires admin role (perform in Web console)"
+            );
+        }
+    }
+    let (status, body) = bearer(&router, "POST", advance, &admin, "").await;
+    assert!(matches!(status, 400 | 404), "{body}");
+    assert_eq!(
+        body,
+        call(&router, "POST", advance, cookie, "", json!({}), status)
+            .await
+            .1
+    );
 }
