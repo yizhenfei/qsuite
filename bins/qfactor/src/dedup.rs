@@ -186,9 +186,9 @@ pub(super) fn run(
             .clone()
             .unwrap_or(super::parse(&study.universe)?),
         min_list_days: scope.min_list_days.unwrap_or(study.min_list_days),
-        neutralize: super::neutralization(
+        neutralize: super::neutralization(Some(
             scope.neutralize.as_deref().unwrap_or(&study.neutralize),
-        )?,
+        ))?,
         benchmark: Some(super::parse(&study.benchmark)?),
         exec_price: super::parse(&study.exec_price)?,
         ..EvalConfig::new(start)

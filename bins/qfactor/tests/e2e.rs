@@ -231,8 +231,6 @@ const BASELINE: &[&str] = &[
     "baseline",
     "--universe",
     "000300.SH",
-    "--neutralize",
-    "none",
     "--segment",
     "研发段=1990-12-19..",
     "--bind",
@@ -1891,5 +1889,126 @@ fn study_lifecycle_and_segment_visibility() {
     assert_eq!(
         json(&["study", "void", "other", "--json"])["status"],
         "voided"
+    );
+}
+
+#[test]
+fn explicit_and_study_none_neutralization_is_preserved() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+
+    for (universe, default_mode) in [("000300.SH", "sector"), ("all-etf", "market")] {
+        let none_path = dir.join(format!("{universe}-none.json"));
+        let def_path = dir.join(format!("{universe}-{default_mode}.json"));
+        for (mode, out) in [("none", &none_path), (default_mode, &def_path)] {
+            run(
+                dir,
+                &[
+                    "eval",
+                    "--no-save",
+                    "--universe",
+                    universe,
+                    "--benchmark",
+                    "000300.SH",
+                    "--start",
+                    "2023-12-05",
+                    "--end",
+                    "2024-01-26",
+                    "--neutralize",
+                    mode,
+                    "--json",
+                    out.to_str().unwrap(),
+                ],
+                SPEC,
+                0,
+            );
+        }
+        let none_report: Value =
+            serde_json::from_str(&fs::read_to_string(&none_path).unwrap()).unwrap();
+        let def_report: Value =
+            serde_json::from_str(&fs::read_to_string(&def_path).unwrap()).unwrap();
+        assert_eq!(none_report["config"]["neutralize"], "none");
+        assert_eq!(def_report["config"]["neutralize"], default_mode);
+        assert_ne!(
+            none_report["eval_config_hash"],
+            def_report["eval_config_hash"]
+        );
+    }
+
+    run(
+        dir,
+        &[
+            "study",
+            "create",
+            "raw_signal",
+            "--universe",
+            "000300.SH",
+            "--min-list-days",
+            "0",
+            "--neutralize",
+            "none",
+            "--segment",
+            "2024-01-05..2024-01-26",
+            "--bind",
+            "factor_mining=1",
+            "--bind",
+            "factor_combine=1",
+            "--set-default",
+        ],
+        "",
+        0,
+    );
+    run(dir, &["create", "--name", "m1"], SPEC, 0);
+    run(
+        dir,
+        &["create", "--name", "m2"],
+        "[steps]\noutput = 'close'",
+        0,
+    );
+    let eval_text = run(dir, &["eval", "m1"], "", 0);
+    assert!(eval_text.contains("neutralize: none"), "{eval_text}");
+    let eval_text_2 = run(dir, &["eval", "m2"], "", 0);
+    assert!(eval_text_2.contains("neutralize: none"), "{eval_text_2}");
+    let detail: Value = serde_json::from_str(&run(dir, &["show", "m1", "--json"], "", 0)).unwrap();
+    assert_eq!(detail["segment_evals"][0]["eval"]["neutralize"], "none");
+    run(dir, &["status", "m1", "accepted"], "", 0);
+    run(dir, &["status", "m2", "accepted"], "", 0);
+
+    let combo_json = dir.join("combo_none.json");
+    let _combo_out = run(
+        dir,
+        &[
+            "combine",
+            "--name",
+            "combo_none",
+            "--train-window",
+            "8",
+            "--valid-window",
+            "4",
+            "--retrain-every",
+            "7",
+            "--label-horizon",
+            "2",
+            "--num-boost-round",
+            "6",
+            "--min-data-in-leaf",
+            "2",
+            "--num-threads",
+            "1",
+            "--json",
+            combo_json.to_str().unwrap(),
+        ],
+        "",
+        0,
+    );
+    let combo_report: Value =
+        serde_json::from_str(&fs::read_to_string(&combo_json).unwrap()).unwrap();
+    assert_eq!(combo_report["eval"]["config"]["neutralize"], "none");
+    let combo_detail: Value =
+        serde_json::from_str(&run(dir, &["show", "combo_none", "--json"], "", 0)).unwrap();
+    assert_eq!(
+        combo_detail["segment_evals"][0]["eval"]["neutralize"],
+        "none"
     );
 }

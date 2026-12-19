@@ -167,12 +167,8 @@ fn parse<T: std::str::FromStr>(raw: &str) -> Result<T, Failure> {
     raw.parse()
         .map_err(|_| Failure(1, format!("invalid value {raw:?}")))
 }
-fn neutralization(raw: &str) -> Result<Option<NeutralizeMode>, Failure> {
-    if raw == "none" {
-        Ok(None)
-    } else {
-        parse(raw).map(Some)
-    }
+fn neutralization(raw: Option<&str>) -> Result<Option<NeutralizeMode>, Failure> {
+    raw.map(parse).transpose()
 }
 fn study_dates(
     study: &StudyRecord,
@@ -236,24 +232,23 @@ impl EvalOptions {
                 self.end,
             )
         };
+        let universe = self.universe.clone().unwrap_or(parse(
+            study.map_or(DEFAULT_UNIVERSE, |s| s.universe.as_str()),
+        )?);
+        let inherited_neutralize = study.map(|s| s.neutralize.as_str()).filter(|mode| {
+            !matches!(universe, UniverseSpec::AllEtf) || !matches!(*mode, "sector" | "industry")
+        });
         let config = EvalConfig {
             start,
             end,
-            universe: self.universe.clone().unwrap_or(parse(
-                study.map_or(DEFAULT_UNIVERSE, |s| s.universe.as_str()),
-            )?),
+            universe,
             benchmark: self
                 .benchmark
                 .or(study.map(|s| parse(&s.benchmark)).transpose()?),
             min_list_days: self
                 .min_list_days
                 .unwrap_or_else(|| study.map_or(DEFAULT_MIN_LIST_DAYS, |s| s.min_list_days)),
-            neutralize: neutralization(
-                self.neutralize
-                    .as_deref()
-                    .or_else(|| study.map(|s| s.neutralize.as_str()))
-                    .unwrap_or("none"),
-            )?,
+            neutralize: neutralization(self.neutralize.as_deref().or(inherited_neutralize))?,
             exec_price: self
                 .exec_price
                 .unwrap_or(parse(study.map_or("open", |s| s.exec_price.as_str()))?),
