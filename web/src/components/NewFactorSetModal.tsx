@@ -84,8 +84,10 @@ export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acc
   const [excluded, setExcluded] = useState(() => new Set(initialSpec?.exclude_ids?.filter(id => !initialSpec.include_ids?.includes(id))));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const { parent_set_id, combine_op, secondary_set_id, max_abs_rank_corr } = spec;
-  const ready = !combine_op || secondary_set_id != null;
+  const { parent_set_id, combine_op, secondary_set_id, max_abs_rank_corr, max_candidates } = spec;
+  const ready = (!combine_op || secondary_set_id != null)
+    && (max_abs_rank_corr == null || (max_abs_rank_corr > 0 && max_abs_rank_corr <= 1))
+    && (max_candidates == null || max_candidates >= 1);
   const query = useQuery(useCallback(async (signal: AbortSignal) => {
     await new Promise<void>(resolve => {
       const timer = window.setTimeout(resolve, 200);
@@ -95,8 +97,17 @@ export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acc
     return api.previewStudyFactorSet(study.id, spec, signal);
   }, [study.id, spec]), { enabled: ready });
   const preview = query.data;
+  const overClusterLimit = preview?.cluster_limit_exceeded;
   const selectedItems = preview?.items.filter(f => !excluded.has(f.factor_id)) ?? [];
-  const count = selectedItems.length;
+  const excludedVisibleCount = preview ? preview.items.length - selectedItems.length : 0;
+  const count = !preview || overClusterLimit ? 0
+    : preview.items_truncated ? Math.max(0, preview.selected_count - excludedVisibleCount)
+      : selectedItems.length;
+  const previewMeanIr = preview && (preview.items_truncated || excluded.size === 0) ? preview.mean_ir : mean(selectedItems, 'ir');
+  const previewMeanTurnover = preview && (preview.items_truncated || excluded.size === 0) ? preview.mean_turnover : mean(selectedItems, 'two_sided_turnover');
+  const previewCycleMix = preview && (preview.items_truncated || excluded.size === 0)
+    ? (preview.cycle_mix ?? '—')
+    : summarizeCycleMix(selectedItems);
   const hint = spec.max_two_sided_turnover != null ? '低换手' : max_abs_rank_corr != null
     ? '正交基底_r' + Math.round(max_abs_rank_corr * 100) : '筛选派生';
   const patch = (changes: Spec) => setSpec({ ...spec, ...changes });
@@ -152,28 +163,57 @@ export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acc
             const scale = key === 'max_two_sided_turnover' ? 100 : 1;
             return <label key={key}>{label}<input type="number" step="any" min={min} max={max} placeholder={placeholder}
               value={value == null ? '' : Number((value * scale).toPrecision(15))}
-              onChange={e => patch({ [key]: e.target.value === '' ? null : e.target.valueAsNumber / scale })} /></label>;
+              onChange={e => {
+                const n = e.target.valueAsNumber;
+                patch({ [key]: e.target.value === '' || !Number.isFinite(n) ? null : n / scale });
+              }} /></label>;
           })}
           {spec.min_two_sided_turnover != null && <span className="muted">原规则双边换手下限 {percent(spec.min_two_sided_turnover)}</span>}
-          {max_abs_rank_corr != null && <label>簇代表保留优先级<select value={spec.priority ?? 'fitness'}
-            onChange={e => patch({ priority: e.target.value as Spec['priority'] })}>
-            {Object.entries(priorities).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-          </select></label>}
+          {max_abs_rank_corr != null && <>
+            <label>簇代表保留优先级<select value={spec.priority ?? 'fitness'}
+              onChange={e => patch({ priority: e.target.value as Spec['priority'] })}>
+              {Object.entries(priorities).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </select></label>
+            <label>正交前候选上限（选填）<input type="number" step="1" min={1} max={4000} placeholder="默认不限 (≤4000)"
+              value={max_candidates ?? ''}
+              onChange={e => {
+                const n = Math.floor(e.target.valueAsNumber);
+                patch({ max_candidates: e.target.value === '' || !Number.isFinite(n) ? null : n });
+              }} /></label>
+          </>}
         </div>
         <ErrorText message={query.error} retry={query.retry} />
-        {!ready ? <span className="muted">请选择目标因子集</span> : query.loading && <span className="muted">正在预览…</span>}
+        {!ready
+          ? <span className="muted">{combine_op && secondary_set_id == null ? '请选择目标因子集' : '请输入有效的正交相关性 (0 ~ 1) 或候选上限 (≥1)'}</span>
+          : query.loading && <span className="muted">正在预览…</span>}
         {preview && <>
           <dl className="combine-contract" aria-live="polite">
             <div><dt className="muted">基底因子</dt><dd>{preview.source_count} 项</dd></div>
             <div><dt className="muted">指标达标</dt><dd>{preview.metric_passed_count} 项</dd></div>
-            <div><dt className="muted">正交折叠剔除</dt><dd>{preview.corr_folded_count} 项</dd></div>
-            <div><dt className="muted">最终入选</dt><dd><strong className="green mono">{count} 项</strong></dd></div>
+            <div><dt className="muted">正交折叠剔除</dt><dd>{overClusterLimit ? '—' : `${preview.corr_folded_count} 项`}</dd></div>
+            <div><dt className="muted">最终入选</dt><dd><strong className={overClusterLimit ? 'muted mono' : 'green mono'}>{overClusterLimit ? '待收窄' : `${count} 项`}</strong></dd></div>
             <div><dt className="muted">入选均值 IR / 换手</dt>
-              <dd>{metric(mean(selectedItems, 'ir'))} / {percent(mean(selectedItems, 'two_sided_turnover'))}</dd></div>
+              <dd>{overClusterLimit ? '—' : `${metric(previewMeanIr)} / ${percent(previewMeanTurnover)}`}</dd></div>
             <div><dt className="muted">周期分布（快/中/慢）</dt>
-              <dd className="mono">{summarizeCycleMix(selectedItems)}</dd></div>
+              <dd className="mono">{overClusterLimit ? '—' : previewCycleMix}</dd></div>
           </dl>
-          <MemberTable items={preview.items} excluded={excluded} onToggle={id => setExcluded(toggleId(excluded, id))} />
+          {overClusterLimit ? (
+            <div className="study-warning amber toolbar">
+              <span>
+                当前指标达标候选共 <strong className="mono">{preview.metric_passed_count}</strong> 项，超出实时正交聚类上限（<span className="mono">{overClusterLimit}</span> 项）。请先填写 IR / Fitness / |RankIC| 等指标下限收窄范围，或直接截取头部高分候选抽样：
+              </span>
+              <button type="button" className="button" onClick={() => patch({ max_candidates: 2000 })}>
+                取排序前 2000 项执行正交抽样
+              </button>
+            </div>
+          ) : (
+            <>
+              {preview.items_truncated && (
+                <span className="muted">共入选 <span className="mono">{count}</span> 项，预览表格仅展示排序前 <span className="mono">{preview.items.length}</span> 项</span>
+              )}
+              <MemberTable items={preview.items} excluded={excluded} onToggle={id => setExcluded(toggleId(excluded, id))} />
+            </>
+          )}
         </>}
       </fieldset>
       <footer className="dialog-footer study-footer">

@@ -209,6 +209,7 @@ export interface FactorSetFilterSpec {
   max_autocorr?: number | null;
   min_positive_year_ratio?: number | null;
   max_abs_rank_corr?: number | null;
+  max_candidates?: number | null;
   priority?: FactorSetPriority;
   include_ids?: number[];
   exclude_ids?: number[];
@@ -236,6 +237,9 @@ export interface FactorSetPreview {
   corr_folded_count: number;
   missing_fingerprint_count: number;
   selected_count: number;
+  cluster_limit_exceeded?: number | null;
+  items_truncated?: boolean;
+  cycle_mix?: string | null;
   mean_ir: number | null;
   mean_fitness: number | null;
   mean_turnover: number | null;

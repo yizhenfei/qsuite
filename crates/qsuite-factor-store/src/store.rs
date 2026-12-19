@@ -141,6 +141,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "lgbm_model_blobs",
         sql: "ALTER TABLE factor_lgbm_specs ADD COLUMN model_blob_sha256 TEXT NOT NULL DEFAULT '';",
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 15,
+        name: "factor_fingerprints_meta_idx",
+        sql: "CREATE INDEX IF NOT EXISTS idx_factor_fingerprints_factor_meta \
+              ON factor_fingerprints(factor_id, universe, fp_config_hash, sample_days, security_count, data_latest_date);",
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
