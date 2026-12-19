@@ -171,7 +171,7 @@ def verification_for(actual, expected, warmup):
 
 
 def qfactor_eval(args, config, report_path, config_path):
-    command = [str(args.qfactor_bin.resolve()), 'eval', '-', '--config', str(config_path),
+    command = [str(args.qfactor_bin.resolve()), 'eval', '-', '--no-save', '--config', str(config_path),
                '--json', str(report_path)]
     for key in ('start_date', 'end_date', 'universe', 'min_list_days', 'neutralize',
                 'exec_price', 'truncation', 'decay', 'booksize', 'ic_horizon'):

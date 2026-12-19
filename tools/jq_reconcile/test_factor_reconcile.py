@@ -1,10 +1,15 @@
+import hashlib
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
 from argparse import Namespace
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -164,8 +169,8 @@ class PlanTest(unittest.TestCase):
             config_paths = []
 
             def run_qfactor(command, **kwargs):
-                self.assertEqual(command[1:4], ['eval', '-', '--config'])
-                config_path = Path(command[4])
+                self.assertEqual(command[1:5], ['eval', '-', '--no-save', '--config'])
+                config_path = Path(command[5])
                 config_paths.append(config_path)
                 with config_path.open('rb') as file:
                     self.assertEqual(tomllib.load(file), {'paths': {
@@ -186,6 +191,191 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(len(config_paths), 1)
             self.assertFalse(config_paths[0].parent.exists())
             self.assertEqual(list(market.iterdir()), [])
+
+    def test_plan_runs_real_qfactor_without_default_study(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        candidates = [os.environ.get('QFACTOR_BIN')]
+        target_dir = os.environ.get('CARGO_TARGET_DIR')
+        if target_dir:
+            candidates.append(str(Path(target_dir) / 'debug' / 'qfactor'))
+            candidates.append(str(Path(target_dir) / 'release' / 'qfactor'))
+        candidates.extend([
+            str(repo_root / 'target' / 'debug' / 'qfactor'),
+            str(repo_root / 'target' / 'release' / 'qfactor'),
+            shutil.which('qfactor'),
+        ])
+        qfactor_bin = next((Path(p) for p in candidates if p and Path(p).is_file()), None)
+        if qfactor_bin is None:
+            self.skipTest('qfactor binary not found')
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            market = root / 'market'
+            (market / 'data' / 'daily_bar').mkdir(parents=True)
+            days = [date(1990, 12, 19)] + [date(2024, 1, d) for d in (2, 3, 4, 5, 8, 9)]
+            codes = [f'6000{i:02d}.SH' for i in range(12)]
+            dec4 = pa.decimal64(18, 4)
+            dec8 = pa.decimal64(18, 8)
+            dec10 = pa.decimal64(18, 10)
+
+            def write_table(rel, cols, nullable=()):
+                schema = pa.schema([
+                    pa.field(name, arr.type, nullable=(name in nullable))
+                    for name, arr in cols.items()
+                ])
+                table = pa.Table.from_arrays(list(cols.values()), schema=schema)
+                target = market / rel
+                pq.write_table(table, target, compression='zstd')
+                raw = target.read_bytes()
+                return dict(
+                    path=rel,
+                    row_count=table.num_rows,
+                    byte_size=len(raw),
+                    sha256=hashlib.sha256(raw).hexdigest(),
+                )
+
+            cal_entry = write_table(
+                'data/trading_calendar.parquet',
+                {'trade_date': pa.array(days, type=pa.date32())},
+            )
+            sec_ids = ['000300.SH'] + codes
+            sec_entry = write_table(
+                'data/security_info.parquet',
+                {
+                    'security_id': pa.array(sec_ids, type=pa.string()),
+                    'security_type': pa.array(['Index'] + ['Stock'] * len(codes), type=pa.string()),
+                    'exchange': pa.array(['SSE'] * len(sec_ids), type=pa.string()),
+                    'board': pa.array(['Index'] + ['Main'] * len(codes), type=pa.string()),
+                    'display_name': pa.array(sec_ids, type=pa.string()),
+                    'list_date': pa.array([days[0]] + [date(2020, 1, 2)] * len(codes), type=pa.date32()),
+                    'delist_date': pa.array([None] * len(sec_ids), type=pa.date32()),
+                    'tick_size': pa.array([None] + [Decimal('0.0100')] * len(codes), type=dec4),
+                    'min_order_qty': pa.array([None] + [100] * len(codes), type=pa.int32()),
+                    'order_qty_step': pa.array([None] + [100] * len(codes), type=pa.int32()),
+                    'settlement_cycle': pa.array([''] + ['T+1'] * len(codes), type=pa.string()),
+                    'fee_type': pa.array([''] + ['Stock'] * len(codes), type=pa.string()),
+                },
+                nullable=('delist_date', 'tick_size', 'min_order_qty', 'order_qty_step'),
+            )
+            ind_entry = write_table(
+                'data/security_industry.parquet',
+                {
+                    'security_id': pa.array(codes, type=pa.string()),
+                    'in_date': pa.array([date(2020, 1, 2)] * len(codes), type=pa.date32()),
+                    'out_date': pa.array([None] * len(codes), type=pa.date32()),
+                    'sector': pa.array(['银行' if i % 2 == 0 else '电子' for i in range(len(codes))], type=pa.string()),
+                    'industry': pa.array(['股份制银行' if i % 2 == 0 else '半导体' for i in range(len(codes))], type=pa.string()),
+                },
+                nullable=('out_date',),
+            )
+            ca_entry = write_table(
+                'data/corporate_action.parquet',
+                {
+                    'security_id': pa.array([], type=pa.string()),
+                    'ex_date': pa.array([], type=pa.date32()),
+                    'action_kind': pa.array([], type=pa.string()),
+                    'cash_dividend_per_unit': pa.array([], type=dec8),
+                    'share_multiplier': pa.array([], type=dec8),
+                    'rights_ratio': pa.array([], type=dec8),
+                    'rights_price': pa.array([], type=dec4),
+                    'cum_adj_factor': pa.array([], type=dec10),
+                },
+            )
+            trade_days = days[1:]
+            idx_entry = write_table(
+                'data/index_daily_bar.parquet',
+                {
+                    'index_id': pa.array(['000300.SH'] * len(trade_days), type=pa.string()),
+                    'trade_date': pa.array(trade_days, type=pa.date32()),
+                    'pre_close': pa.array([Decimal('3000.0000')] * len(trade_days), type=dec4),
+                    'open': pa.array([Decimal('3000.0000')] * len(trade_days), type=dec4),
+                    'high': pa.array([Decimal('3010.0000')] * len(trade_days), type=dec4),
+                    'low': pa.array([Decimal('2990.0000')] * len(trade_days), type=dec4),
+                    'close': pa.array([Decimal('3005.0000')] * len(trade_days), type=dec4),
+                    'volume': pa.array([100000] * len(trade_days), type=pa.int64()),
+                    'amount': pa.array([Decimal('300000000.0000')] * len(trade_days), type=dec4),
+                },
+            )
+            cons_entry = write_table(
+                'data/index_constituent.parquet',
+                {
+                    'index_id': pa.array(['000300.SH'] * len(codes), type=pa.string()),
+                    'security_id': pa.array(codes, type=pa.string()),
+                    'in_date': pa.array([trade_days[0]] * len(codes), type=pa.date32()),
+                    'out_date': pa.array([None] * len(codes), type=pa.date32()),
+                },
+                nullable=('out_date',),
+            )
+            bar_rows = []
+            for s_idx, code in enumerate(codes):
+                for d_idx, d in enumerate(trade_days):
+                    pre = Decimal(f'{10 + s_idx}.{10 + d_idx * (s_idx + 1) % 70:02d}00')
+                    px = Decimal(f'{10 + s_idx}.{12 + (d_idx + 1) * (s_idx + 2) % 70:02d}00')
+                    bar_rows.append((code, d, pre, px))
+            part_meta = write_table(
+                'data/daily_bar/2024.parquet',
+                {
+                    'security_id': pa.array([r[0] for r in bar_rows], type=pa.string()),
+                    'trade_date': pa.array([r[1] for r in bar_rows], type=pa.date32()),
+                    'pre_close': pa.array([r[2] for r in bar_rows], type=dec4),
+                    'open': pa.array([r[3] for r in bar_rows], type=dec4),
+                    'high': pa.array([r[3] + Decimal('0.2000') for r in bar_rows], type=dec4),
+                    'low': pa.array([r[3] - Decimal('0.2000') for r in bar_rows], type=dec4),
+                    'close': pa.array([r[3] for r in bar_rows], type=dec4),
+                    'volume': pa.array([10000] * len(bar_rows), type=pa.int64()),
+                    'amount': pa.array([r[3] * 10000 for r in bar_rows], type=dec4),
+                    'trade_status': pa.array(['Trading'] * len(bar_rows), type=pa.string()),
+                    'risk_status': pa.array(['Normal'] * len(bar_rows), type=pa.string()),
+                    'has_price_limit': pa.array([True] * len(bar_rows), type=pa.bool_()),
+                    'limit_up': pa.array([r[2] + Decimal('1.0000') for r in bar_rows], type=dec4),
+                    'limit_down': pa.array([r[2] - Decimal('1.0000') for r in bar_rows], type=dec4),
+                },
+            )
+            manifest = {
+                'schema_version': 1,
+                'generated_at': '2024-01-10T00:00:00Z',
+                'calendar_start_date': '1990-12-19',
+                'latest_trade_date': trade_days[-1].isoformat(),
+                'tables': {
+                    'trading_calendar': cal_entry,
+                    'security_info': sec_entry,
+                    'security_industry': ind_entry,
+                    'corporate_action': ca_entry,
+                    'index_daily_bar': idx_entry,
+                    'index_constituent': cons_entry,
+                    'daily_bar': {
+                        'row_count': part_meta['row_count'],
+                        'partitions': [dict(year=2024, **part_meta)],
+                    },
+                },
+            }
+            (market / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            factor = root / 'common.toml'
+            factor.write_text("[steps]\noutput = 'raw_close / pre_close'\n", encoding='utf-8')
+            out = root / 'out'
+            cli = Path(__file__).with_name('factor_reconcile.py')
+            subprocess.run(
+                [
+                    sys.executable, str(cli), 'plan',
+                    '--data-root', str(market),
+                    '--out', str(out),
+                    '--factor', str(factor),
+                    '--qfactor-bin', str(qfactor_bin),
+                    '--start', '2024-01-03',
+                    '--end', '2024-01-09',
+                    '--universe', '000300.SH',
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            verification = json.loads((out / 'local_core_verification.json').read_text(encoding='utf-8'))
+            self.assertTrue(verification['passed'])
+            self.assertLess(verification['max_abs_diff'], 1e-9)
+            self.assertTrue((out / 'factor_eval_plan.json').is_file())
 
 
 class CompareTest(unittest.TestCase):
