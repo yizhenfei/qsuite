@@ -20,8 +20,8 @@ mod typecheck;
 
 pub use ast::{BuiltinField, Dataset, Expr, ExprKind, FloatBits, Op, ParamValue};
 pub use engine::{
-    ExprEvalTiming, FactorOutput, OpTiming, evaluate_on_panel, evaluate_on_panel_from,
-    evaluate_on_panel_from_with_loaded, evaluate_on_panel_with_loaded,
+    ExprEvalTiming, FactorOutput, FactorStream, OpTiming, evaluate_on_panel,
+    evaluate_on_panel_from, evaluate_on_panel_from_with_loaded, evaluate_on_panel_with_loaded,
     evaluate_on_panel_with_loaded_and_timing, evaluate_on_panel_with_timing,
     required_tushare_fields,
 };

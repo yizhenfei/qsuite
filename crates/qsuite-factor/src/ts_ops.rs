@@ -1,6 +1,12 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 use crate::{BoolVal, Op};
 
+pub(crate) struct SmaState {
+    // 下游滚动算子会重读块边界前的 lag 行，保存重读起点之前的状态。
+    pub lag: usize,
+    pub values: Vec<f64>,
+}
+
 pub(crate) fn sma_panel<'a>(
     input: impl Fn(usize) -> &'a [f64],
     width: usize,
@@ -8,15 +14,25 @@ pub(crate) fn sma_panel<'a>(
     m: usize,
     init_row: usize,
     out: &mut [f64],
+    mut carry: Option<&mut SmaState>,
 ) {
     if width == 0 || out.is_empty() {
         return;
     }
     let rows = out.len() / width;
     let alpha = m as f64 / n as f64;
-    let mut state = vec![f64::NAN; width];
+    let checkpoint = carry.as_ref().map(|s| rows.saturating_sub(s.lag));
+    let mut state = match &carry {
+        Some(s) if !s.values.is_empty() => s.values.clone(),
+        _ => vec![f64::NAN; width],
+    };
     out[..init_row.min(rows) * width].fill(f64::NAN);
     for t in init_row..rows {
+        if checkpoint == Some(t)
+            && let Some(saved) = carry.as_deref_mut()
+        {
+            saved.values.clone_from(&state);
+        }
         let base = t * width;
         let row = input(t);
         for i in 0..width {
@@ -32,6 +48,11 @@ pub(crate) fn sma_panel<'a>(
                 out[base + i] = next;
             }
         }
+    }
+    if checkpoint == Some(rows)
+        && let Some(saved) = carry
+    {
+        saved.values = state;
     }
 }
 
@@ -945,8 +966,8 @@ mod tests {
         };
         let x = generate();
         let y = generate();
-        let vx = Values::Borrowed(&x);
-        let vy = Values::Borrowed(&y);
+        let vx = Values::Borrowed(&x, 0);
+        let vy = Values::Borrowed(&y, 0);
         let mut metrics = Vec::new();
         for d in [20, 120] {
             for op in [
@@ -1180,6 +1201,111 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn factor_stream_matches_full_evaluation_at_arbitrary_boundaries() {
+        use crate::{FactorSpec, FactorStream, UniverseMask, check_factor, evaluate_on_panel_from};
+        let (rows, width) = (153, 11);
+        for split in [false, true] {
+            let mut panel = fixture(rows, width, split);
+            panel.calendar_offset = 73;
+            panel.eval_start_idx = 102;
+            panel.adj_factor = ColumnBuffer::contiguous(
+                (0..rows * width)
+                    .map(|i| 1.0 + (i % 11 + i / width % 3) as f64)
+                    .collect(),
+                width,
+            );
+            panel.sector_group = ColumnBuffer::contiguous(
+                (0..rows * width)
+                    .map(|i| ((i / width + i % width) % 3) as u16)
+                    .collect(),
+                width,
+            );
+            panel.loaded.numeric.insert(
+                crate::BuiltinField::AdjClose,
+                panel.loaded.numeric[&crate::BuiltinField::ListDays].clone(),
+            );
+            let mask = UniverseMask::new(
+                rows,
+                width,
+                (0..rows * width).map(|i| i % 17 != 3).collect(),
+            )
+            .unwrap();
+            for (text, recursive) in [
+                ("output='list_days'", false),
+                ("output='close'", false),
+                ("output='ts_sma(close, 7, 3)'", true),
+                (
+                    "output='ts_delta(cs_ind_neutralize_sector(close), 6)'",
+                    false,
+                ),
+                ("output='ts_mean(to_raw_number(close), 11)'", false),
+                (
+                    "output='ts_wma(fill_nan(cs_rank(list_days),0.0),20)'",
+                    false,
+                ),
+                (
+                    "output='ts_regbeta_if(cs_rank(list_days),to_raw_number(amount),is_st,20)'",
+                    false,
+                ),
+                (
+                    "output='cs_ind_neutralize_sector(cs_rank(list_days))'",
+                    false,
+                ),
+                (
+                    "a='ts_sma(list_days,5,2)'\noutput='ts_std(list_days,8)'",
+                    false,
+                ),
+                ("output='ts_sma(list_days,n,n)'", false),
+                ("output='ts_sma(list_days,n,2)'", true),
+                ("output='ts_sma(ts_mean(list_days,10),7,2)'", true),
+                ("output='ts_delay(ts_sma(list_days,3,1),13)'", true),
+                ("output='ts_sma(ts_sma(cs_rank(list_days),n,2),6,1)'", true),
+                (
+                    "output='ts_corr(ts_sma(list_days,13,2), to_raw_number(ts_sma(bench_close,7,3)),15)'",
+                    true,
+                ),
+                (
+                    "a='ts_sma(list_days,5,1)'\noutput='ts_sma(a+ts_mean(a,11),7,3)+ts_delay(a,4)'",
+                    true,
+                ),
+                (
+                    "a='ts_sma(ts_delta(list_days,5),3,1)'\noutput='ts_rank(ts_mean(ts_sma(a,7,2),4),11) + ts_delta(a,13)'",
+                    true,
+                ),
+            ] {
+                let spec =
+                    FactorSpec::parse_toml(&format!("[params]\nn=9\n[steps]\n{text}")).unwrap();
+                let checked = check_factor(&spec).unwrap();
+                for start in [0, 1, 17, 73, 102] {
+                    let full = evaluate_on_panel_from(&checked, &panel, &mask, start).unwrap();
+                    let mut stream = FactorStream::new(&checked, &panel, &mask, start).unwrap();
+                    assert_eq!(stream.depends_on_start(), recursive, "{text}");
+                    assert!(stream.advance(start).unwrap().is_empty());
+                    let mut cursor = start;
+                    for n in [1, 4, 5, 1, 7, 1, 18, 22, 48, 1, 85] {
+                        let end = (cursor + n).min(rows);
+                        let got = stream.advance(end).unwrap();
+                        let expected =
+                            &full.values[(cursor - start) * width..(end - start) * width];
+                        assert_eq!(expected.len(), got.len());
+                        for (i, (a, b)) in got.iter().zip(expected).enumerate() {
+                            assert_eq!(
+                                a.to_bits(),
+                                b.to_bits(),
+                                "{text} start={start} rows={cursor}..{end} index={i} split={split} {a} vs {b}"
+                            );
+                        }
+                        cursor = end;
+                    }
+                    assert_eq!(cursor, rows);
+                    assert!(stream.advance(rows - 1).is_err());
+                    assert!(stream.advance(rows + 1).is_err());
                 }
             }
         }
@@ -1653,7 +1779,7 @@ mod tests {
             100.,
         ];
         let mut out = [0.; 10];
-        sma_panel(|t| &x[t * 2..], 2, 2, 1, 0, &mut out);
+        sma_panel(|t| &x[t * 2..], 2, 2, 1, 0, &mut out, None);
         let expected = [
             f64::NAN,
             100.,
@@ -1679,11 +1805,11 @@ mod tests {
     fn sma_preserves_constants_and_full_weight_samples_exactly() {
         let constant = [0.1; 4];
         let mut out = [0.; 4];
-        sma_panel(|t| &constant[t..], 1, 3, 1, 0, &mut out);
+        sma_panel(|t| &constant[t..], 1, 3, 1, 0, &mut out, None);
         assert_eq!(out, constant);
 
         let x = [1e20, 1., -1e20, 2.];
-        sma_panel(|t| &x[t..], 1, 5, 5, 0, &mut out);
+        sma_panel(|t| &x[t..], 1, 5, 5, 0, &mut out, None);
         assert_eq!(out, x);
     }
 

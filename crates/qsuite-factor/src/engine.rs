@@ -7,20 +7,23 @@ use crate::{
 use qsuite_core::{SecurityId, TradeDate};
 use std::time::{Duration, Instant};
 
+mod stream;
+pub use stream::FactorStream;
+
 pub(crate) enum Values<'a, T> {
-    Borrowed(&'a ColumnBuffer<T>),
+    Borrowed(&'a ColumnBuffer<T>, usize),
     Owned(Vec<T>),
 }
 impl<T> Values<'_, T> {
-    fn matches(&self, len: usize, width: usize) -> bool {
+    fn matches(&self, len: usize, width: usize, panel_rows: usize) -> bool {
         match self {
-            Self::Borrowed(v) => v.len() == len && v.cols() == width,
+            Self::Borrowed(v, _) => v.len() == panel_rows * width && v.cols() == width,
             Self::Owned(v) => v.len() == len,
         }
     }
     pub(crate) fn row(&self, t: usize, width: usize) -> &[T] {
         match self {
-            Self::Borrowed(v) => v.row(t),
+            Self::Borrowed(v, offset) => v.row(t + offset),
             Self::Owned(v) => &v[t * width..(t + 1) * width],
         }
     }
@@ -57,7 +60,11 @@ enum Data<'a> {
     Boolean(Values<'a, BoolVal>),
 }
 impl<'a> Data<'a> {
-    fn field(f: BuiltinField, datasets: &'a LoadedColumns) -> Result<Self, FactorError> {
+    fn field(
+        f: BuiltinField,
+        datasets: &'a LoadedColumns,
+        offset: usize,
+    ) -> Result<Self, FactorError> {
         let missing = || {
             FactorError::DataError(format!(
                 "field '{}' is not loaded in pruned dataset",
@@ -65,10 +72,11 @@ impl<'a> Data<'a> {
             ))
         };
         if let Some(values) = datasets.boolean.get(&f) {
-            return Ok(Self::Boolean(Values::Borrowed(values)));
+            return Ok(Self::Boolean(Values::Borrowed(values, offset)));
         }
         Ok(Self::Numeric(Values::Borrowed(
             datasets.numeric.get(&f).ok_or_else(missing)?,
+            offset,
         )))
     }
     fn numbers(&self) -> &Values<'_, f64> {
@@ -77,10 +85,10 @@ impl<'a> Data<'a> {
             _ => unreachable!(),
         }
     }
-    fn matches(&self, len: usize, width: usize) -> bool {
+    fn matches(&self, len: usize, width: usize, panel_rows: usize) -> bool {
         match self {
-            Self::Numeric(v) => v.matches(len, width),
-            Self::Boolean(v) => v.matches(len, width),
+            Self::Numeric(v) => v.matches(len, width, panel_rows),
+            Self::Boolean(v) => v.matches(len, width, panel_rows),
         }
     }
 }
@@ -142,6 +150,7 @@ fn pointwise(
     rows: std::ops::Range<usize>,
     width: usize,
     mask: &UniverseMask,
+    offset: usize,
     out: &mut Vec<f64>,
 ) {
     use Op::*;
@@ -161,7 +170,7 @@ fn pointwise(
             FillNan => {
                 let (x, y) = (numbers(0), numbers(1));
                 let panel = args.iter().any(|a| a.ty.shape == Shape::Panel);
-                let universe = panel.then(|| mask.row(t));
+                let universe = panel.then(|| mask.row(t + offset));
                 out.extend((0..width).map(|i| {
                     let value = at(x, i);
                     if value.is_nan() && universe.is_none_or(|m| m[i]) {
@@ -218,6 +227,7 @@ impl Pool {
     }
 }
 struct CrossSection<'a> {
+    offset: usize,
     calendar_offset: usize,
     mask: &'a UniverseMask,
     adj_factor: &'a ColumnBuffer<f64>,
@@ -233,6 +243,7 @@ fn execute_call(
     (len, width, first): (usize, usize, usize),
     cross: &CrossSection<'_>,
     pool: &mut Pool,
+    carry: Option<&mut ts_ops::SmaState>,
 ) -> Data<'static> {
     use Op::*;
     if ty == ValueType::Bool {
@@ -273,7 +284,7 @@ fn execute_call(
             {
                 out.extend(
                     row.iter()
-                        .zip(cross.adj_factor.row(t))
+                        .zip(cross.adj_factor.row(t + cross.offset))
                         .map(|(&v, &factor)| ops::rescale_adjusted(v, factor, arg0_vt)),
                 );
             } else {
@@ -307,24 +318,35 @@ fn execute_call(
             for (t, row) in out.chunks_exact_mut(width).enumerate().skip(first) {
                 let mut input_row = input.row(t, width);
                 if let Some(buf) = &mut row_buf {
-                    for ((value, &input), &factor) in
-                        buf.iter_mut().zip(input_row).zip(cross.adj_factor.row(t))
+                    for ((value, &input), &factor) in buf
+                        .iter_mut()
+                        .zip(input_row)
+                        .zip(cross.adj_factor.row(t + cross.offset))
                     {
                         *value = ops::rescale_adjusted(input, factor, arg0_vt);
                     }
                     input_row = buf;
                 }
                 if let Some(groups) = groups {
-                    scratch.grouped_demean(input_row, cross.mask.row(t), groups.row(t), row);
+                    scratch.grouped_demean(
+                        input_row,
+                        cross.mask.row(t + cross.offset),
+                        groups.row(t + cross.offset),
+                        row,
+                    );
                 } else {
-                    scratch.cross(op, input_row, cross.mask.row(t), row);
+                    scratch.cross(op, input_row, cross.mask.row(t + cross.offset), row);
                 }
             }
         }
     } else if op == TsSma {
         let n = args[1].numbers(0)[0] as usize;
         let m = args[2].numbers(0)[0] as usize;
-        let init_row = first.saturating_sub(sma_warmup(n, m));
+        let init_row = if carry.as_ref().is_some_and(|s| !s.values.is_empty()) {
+            first
+        } else {
+            first.saturating_sub(sma_warmup(n, m))
+        };
         out.resize(len, f64::NAN);
         ts_ops::sma_panel(
             |t| args[0].data.numbers().row(t, width),
@@ -333,6 +355,7 @@ fn execute_call(
             m,
             init_row,
             &mut out,
+            carry,
         );
     } else if op.rolling() || op == TsRegBetaIf {
         out.resize(len, f64::NAN);
@@ -355,6 +378,7 @@ fn execute_call(
             first..len.checked_div(width).unwrap_or(0),
             width,
             cross.mask,
+            cross.offset,
             &mut out,
         );
     }
@@ -439,13 +463,14 @@ pub(crate) fn program_fields(p: &Program) -> crate::FieldSet {
         .collect()
 }
 pub(crate) fn reachable_uses(p: &Program) -> Vec<usize> {
-    node_plan(p, p.output, 0, |_| false).0
+    node_plan(p, p.output, 0, false, |_| false).0
 }
 
 fn node_plan(
     p: &Program,
     root: usize,
     start: usize,
+    continuing: bool,
     cached: impl Fn(usize) -> bool,
 ) -> (Vec<usize>, Vec<usize>) {
     let mut first = vec![start; p.nodes.len()];
@@ -459,7 +484,7 @@ fn node_plan(
         {
             let begin = if first[i] == 0 {
                 0
-            } else if *op == Op::TsSma {
+            } else if *op == Op::TsSma && !continuing {
                 match (&p.nodes[args[1]].instruction, &p.nodes[args[2]].instruction) {
                     (
                         Instruction::Constant(crate::ParamValue::Int(n)),
@@ -507,31 +532,8 @@ pub(crate) fn evaluate_planned(
     let started = Instant::now();
     let rows = panel.dates.len();
     let cols = panel.securities.len();
-    if universe.rows() != rows
-        || universe.cols() != cols
-        || panel.eval_start_idx > rows
-        || start_idx > rows
-        || panel.adj_factor.cols() != cols
-        || panel.adj_factor.len() != rows * cols
-        || panel.sector_group.cols() != cols
-        || panel.sector_group.len() != rows * cols
-        || panel.industry_group.cols() != cols
-        || panel.industry_group.len() != rows * cols
-        || panel.subindustry_group.cols() != cols
-        || panel.subindustry_group.len() != rows * cols
-    {
-        return Err(FactorError::DataError(
-            "incompatible panel dimensions".into(),
-        ));
-    }
-    let cross = CrossSection {
-        calendar_offset: panel.calendar_offset,
-        mask: universe,
-        adj_factor: &panel.adj_factor,
-        sector_group: &panel.sector_group,
-        industry_group: &panel.industry_group,
-        subindustry_group: &panel.subindustry_group,
-    };
+    validate_panel(panel, universe, start_idx)?;
+    let cross = CrossSection::new(panel, universe, 0);
     let stage = Instant::now();
     let compiled;
     let (p, shared) = if let Some(plan) = plan {
@@ -554,35 +556,12 @@ pub(crate) fn evaluate_planned(
         cols,
         shared,
     };
-    let data = execution.run(p.output, true, &mut timing)?;
+    let data = execution.run(p.output, true, &mut timing, None)?;
     timing.execute = stage.elapsed();
     let stage = Instant::now();
-    let start = start_idx;
-    let mut values = match data {
-        Data::Numeric(Values::Owned(mut v)) => {
-            v.drain(..start * cols);
-            v
-        }
-        Data::Numeric(Values::Borrowed(v)) => {
-            let mut result = Vec::with_capacity((rows - start) * cols);
-            for t in start..rows {
-                result.extend_from_slice(v.row(t));
-            }
-            result
-        }
-        _ => unreachable!(),
-    };
-    let output_vt = p.nodes[p.output].ty.value_type;
-    if matches!(output_vt, ValueType::AdjPrice | ValueType::AdjVolume) {
-        for (value, &factor) in values
-            .iter_mut()
-            .zip((start..rows).flat_map(|t| panel.adj_factor.row(t)))
-        {
-            *value = ops::rescale_adjusted(*value, factor, output_vt);
-        }
-    }
+    let values = execution.output_values(data);
     let output = FactorOutput {
-        dates: panel.dates[start..].to_vec(),
+        dates: panel.dates[start_idx..].to_vec(),
         securities: panel.securities.iter().map(|s| s.security_id).collect(),
         values,
     };
@@ -592,6 +571,47 @@ pub(crate) fn evaluate_planned(
         .sort_unstable_by_key(|timing| (std::cmp::Reverse(timing.total), timing.op.code()));
     timing.total = started.elapsed();
     Ok((output, timing))
+}
+
+fn validate_panel(
+    panel: &MarketPanel,
+    universe: &UniverseMask,
+    start_idx: usize,
+) -> Result<(), FactorError> {
+    let rows = panel.dates.len();
+    let cols = panel.securities.len();
+    if universe.rows() != rows
+        || universe.cols() != cols
+        || panel.eval_start_idx > rows
+        || start_idx > rows
+        || panel.adj_factor.cols() != cols
+        || panel.adj_factor.len() != rows * cols
+        || panel.sector_group.cols() != cols
+        || panel.sector_group.len() != rows * cols
+        || panel.industry_group.cols() != cols
+        || panel.industry_group.len() != rows * cols
+        || panel.subindustry_group.cols() != cols
+        || panel.subindustry_group.len() != rows * cols
+    {
+        return Err(FactorError::DataError(
+            "incompatible panel dimensions".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl<'a> CrossSection<'a> {
+    fn new(panel: &'a MarketPanel, universe: &'a UniverseMask, offset: usize) -> Self {
+        Self {
+            offset,
+            calendar_offset: panel.calendar_offset + offset,
+            mask: universe,
+            adj_factor: &panel.adj_factor,
+            sector_group: &panel.sector_group,
+            industry_group: &panel.industry_group,
+            subindustry_group: &panel.subindustry_group,
+        }
+    }
 }
 
 struct Execution<'a> {
@@ -605,11 +625,39 @@ struct Execution<'a> {
 }
 
 impl<'a> Execution<'a> {
+    fn output_values(&self, data: Data<'a>) -> Vec<f64> {
+        let (start, rows, cols) = (self.start_idx, self.rows, self.cols);
+        let mut values = match data {
+            Data::Numeric(Values::Owned(mut v)) => {
+                v.drain(..start * cols);
+                v
+            }
+            Data::Numeric(Values::Borrowed(v, offset)) => {
+                let mut result = Vec::with_capacity((rows - start) * cols);
+                for t in start..rows {
+                    result.extend_from_slice(v.row(t + offset));
+                }
+                result
+            }
+            _ => unreachable!(),
+        };
+        let output_vt = self.program.nodes[self.program.output].ty.value_type;
+        if matches!(output_vt, ValueType::AdjPrice | ValueType::AdjVolume) {
+            for (value, &factor) in values
+                .iter_mut()
+                .zip((start..rows).flat_map(|t| self.cross.adj_factor.row(t + self.cross.offset)))
+            {
+                *value = ops::rescale_adjusted(*value, factor, output_vt);
+            }
+        }
+        values
+    }
     fn run(
         &self,
         root: usize,
         reuse_root: bool,
         timing: &mut ExprEvalTiming,
+        mut stream: Option<&mut stream::StreamState>,
     ) -> Result<Data<'a>, FactorError> {
         let (p, rows, cols) = (self.program, self.rows, self.cols);
         // OnceLock init follows strict AST depth order (parent -> child), with reuse_root=false preventing self-reentry.
@@ -626,7 +674,13 @@ impl<'a> Execution<'a> {
         } else {
             0
         };
-        let (mut uses, first) = node_plan(p, root, start, |id| cached(id).is_some());
+        let (mut uses, first) = node_plan(
+            p,
+            root,
+            start,
+            stream.as_ref().is_some_and(|s| s.continuing),
+            |id| cached(id).is_some(),
+        );
         let mut slots: Vec<Option<Data>> = (0..p.nodes.len()).map(|_| None).collect();
         let mut pool = Pool::default();
         for (id, node) in p.nodes.iter().enumerate() {
@@ -637,7 +691,8 @@ impl<'a> Execution<'a> {
                 let mut built = false;
                 let result = slot.get_or_init(|| {
                     built = true;
-                    let Data::Numeric(Values::Owned(mut data)) = self.run(id, false, timing)?
+                    let Data::Numeric(Values::Owned(mut data)) =
+                        self.run(id, false, timing, None)?
                     else {
                         unreachable!()
                     };
@@ -650,7 +705,7 @@ impl<'a> Execution<'a> {
                 } else {
                     timing.shared_hits += 1;
                 }
-                slots[id] = Some(Data::Numeric(Values::Borrowed(column)));
+                slots[id] = Some(Data::Numeric(Values::Borrowed(column, 0)));
                 continue;
             }
             timing.executed_nodes += 1;
@@ -661,7 +716,7 @@ impl<'a> Execution<'a> {
             };
             let data = match &node.instruction {
                 Instruction::Constant(value) => Data::Numeric(Values::Owned(vec![value.number()])),
-                Instruction::Field(f) => Data::field(*f, self.datasets)?,
+                Instruction::Field(f) => Data::field(*f, self.datasets, self.cross.offset)?,
                 Instruction::Call(op, ids) => {
                     let call = Instant::now();
                     let inputs: Vec<_> = ids
@@ -687,6 +742,7 @@ impl<'a> Execution<'a> {
                         ),
                         &self.cross,
                         &mut pool,
+                        stream.as_deref_mut().and_then(|s| s.sma.get_mut(&id)),
                     );
                     for &j in ids {
                         uses[j] -= 1;
@@ -710,7 +766,7 @@ impl<'a> Execution<'a> {
                     out
                 }
             };
-            if !data.matches(len, width) {
+            if !data.matches(len, width, self.cross.mask.rows()) {
                 return Err(FactorError::DataError(
                     "incorrect market field length".into(),
                 ));
@@ -736,7 +792,7 @@ mod tests {
         let fields = [
             Data::Numeric(Values::Owned(vec![2.])),
             Data::Numeric(Values::Owned(vec![-0., 3.])),
-            Data::Numeric(Values::Borrowed(&panel)),
+            Data::Numeric(Values::Borrowed(&panel, 0)),
         ];
         let shapes = [Shape::Scalar, Shape::Series, Shape::Panel];
         let input = |k: usize| Input {
@@ -771,7 +827,7 @@ mod tests {
                 Op::Power,
             ] {
                 let mut out = Vec::new();
-                pointwise(op, &[input(a), input(b)], 0..2, 5, &mask, &mut out);
+                pointwise(op, &[input(a), input(b)], 0..2, 5, &mask, 0, &mut out);
                 assert_eq!(out.len(), 10);
                 for (k, value) in out.into_iter().enumerate() {
                     let (t, i) = (k / 5, k % 5);
@@ -796,6 +852,7 @@ mod tests {
             0..2,
             5,
             &mask,
+            0,
             &mut out,
         );
         for (i, &v) in out.iter().enumerate() {
@@ -809,6 +866,7 @@ mod tests {
             0..2,
             5,
             &mask,
+            0,
             &mut out,
         );
         for (k, value) in out.into_iter().enumerate() {
@@ -830,6 +888,7 @@ mod tests {
         };
         let universe = UniverseMask::new(1, 2, vec![true, true]).unwrap();
         let cross = CrossSection {
+            offset: 0,
             calendar_offset: 0,
             mask: &universe,
             adj_factor: &ColumnBuffer::contiguous(vec![], 2),
@@ -846,6 +905,7 @@ mod tests {
             (2, 2, 0),
             &cross,
             &mut pool,
+            None,
         );
         let address = first.numbers().row(0, 2).as_ptr();
         pool.recycle(first);
@@ -856,6 +916,7 @@ mod tests {
             (2, 2, 0),
             &cross,
             &mut pool,
+            None,
         );
         assert_eq!(address, next.numbers().row(0, 2).as_ptr());
         let data = Data::Boolean(Values::Owned(vec![BoolVal::Missing, BoolVal::False]));
@@ -874,6 +935,7 @@ mod tests {
             (2, 2, 0),
             &cross,
             &mut pool,
+            None,
         );
         let Data::Boolean(Values::Owned(v)) = &first else {
             unreachable!()
@@ -887,6 +949,7 @@ mod tests {
             (2, 2, 0),
             &cross,
             &mut pool,
+            None,
         ) else {
             unreachable!()
         };
