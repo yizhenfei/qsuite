@@ -52,7 +52,11 @@ fn validate_window(study: &StudyRecord, request: &mut BacktestTaskRequest) -> Re
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
     }
+    let seg_start = date(&segment.start_date)?;
     let start = date(request.start_date.as_deref().unwrap_or(&segment.start_date))?;
+    if start < seg_start {
+        return Err(JobsError::Invalid("开始日期早于当前样本段起始日期".into()));
+    }
     let max = segment.end_date.as_deref().map(date).transpose()?;
     let end = request.end_date.as_deref().map(date).transpose()?.or(max);
     if let Some(end) = end {

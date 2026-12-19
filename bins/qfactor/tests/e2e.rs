@@ -1828,6 +1828,54 @@ fn study_lifecycle_and_segment_visibility() {
     run(dir, &["create"], "[steps]\noutput = 'open'", 1);
     call(&["status", "momentum", "rejected"], 1);
     assert!(call(&["eval", "momentum"], 0).contains("2024-01-05..2024-01-26"));
+    call(
+        &[
+            "eval",
+            "momentum",
+            "--segment",
+            "2",
+            "--start",
+            "2023-12-05",
+            "--end",
+            "2024-01-04",
+        ],
+        1,
+    );
+    call(
+        &[
+            "eval",
+            "momentum",
+            "--start",
+            "2023-12-01",
+            "--end",
+            "2023-12-04",
+        ],
+        1,
+    );
+    call(
+        &[
+            "combine",
+            "--start",
+            "2023-12-05",
+            "--end",
+            "2024-01-04",
+            "--train-window",
+            "8",
+            "--valid-window",
+            "4",
+            "--retrain-every",
+            "7",
+            "--label-horizon",
+            "2",
+            "--num-boost-round",
+            "8",
+            "--min-data-in-leaf",
+            "4",
+            "--num-threads",
+            "1",
+        ],
+        1,
+    );
     let items = json(&["list", "--json"]);
     let evals = items
         .as_array()
@@ -1837,6 +1885,8 @@ fn study_lifecycle_and_segment_visibility() {
         .unwrap()["segment_evals"]
         .as_array()
         .unwrap();
+    assert_eq!(evals[1]["eval"]["start_date"], "2024-01-05");
+    assert_eq!(evals[1]["eval"]["end_date"], "2024-01-26");
     assert_eq!(
         evals
             .iter()

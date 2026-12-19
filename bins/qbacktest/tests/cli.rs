@@ -590,6 +590,7 @@ fn study_run_requires_unlocked_dates_and_saves_binding() {
     run(&[]).error(1, "not unlocked");
     factors.advance_study("trial").unwrap();
     run(&["--end", "2024-03-05"]).error(1, "exceeds unlocked");
+    run(&["--start", "2024-01-10"]).error(1, "precedes active segment");
     run(&[]).success();
     let runs = cli(home, &["list", "--study", "trial", "--format", "json"]).json();
     assert_eq!(runs.as_array().unwrap().len(), 1);

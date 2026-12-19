@@ -163,7 +163,9 @@ pub(super) fn execute(
         .into());
     }
     let seq = study.as_ref().and_then(|s| s.phase_segment_seq(phase));
-    let scope = args.eval.resolve(study.as_ref(), seq, Vec::new())?;
+    let scope = args
+        .eval
+        .resolve(study.as_ref(), seq, !args.no_save, Vec::new())?;
     let study_id = scope.study_id;
     let factor_set_id = if let Some(key) = args.factor_set.as_deref() {
         let sid = study_id.ok_or_else(|| Failure(1, "--factor-set requires a study".into()))?;

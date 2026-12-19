@@ -74,7 +74,7 @@ impl FactorStore {
                     })
                     .map_or(study.current_segment_seq, |s| s.seq)
             });
-            check_end(&study, seq, &end)?;
+            check_range(&study, seq, &start, &end)?;
             let id = resolve(tx, target)?;
             let factor = match record(tx, study_id, id) {
                 Ok(f) => f,
@@ -336,6 +336,24 @@ pub(super) fn check_end(study: &StudyRecord, seq: i32, end: &str) -> Result<()> 
         )));
     }
     Ok(())
+}
+pub(super) fn check_range(study: &StudyRecord, seq: i32, start: &str, end: &str) -> Result<()> {
+    check_seq(study, seq)?;
+    let seg = study.segment(seq).ok_or_else(|| {
+        FactorStoreError::StudyBoundaryViolation(format!("missing segment {seq}"))
+    })?;
+    if start < seg.start_date.as_str() {
+        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            "evaluation start {start} precedes segment {seq} start {}",
+            seg.start_date
+        )));
+    }
+    if end < start {
+        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            "evaluation end {end} precedes start {start}"
+        )));
+    }
+    check_end(study, seq, end)
 }
 fn segment_evals(db: &Connection, study: &StudyRecord, id: i64) -> Result<Vec<FactorSegmentEval>> {
     let max = study.current_segment().and_then(|s| s.end_date.as_deref());

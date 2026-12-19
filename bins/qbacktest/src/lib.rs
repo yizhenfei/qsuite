@@ -203,7 +203,17 @@ fn run(
             ));
         }
         let segment = s.current_segment().unwrap();
-        let start = args.start.unwrap_or(parse(&segment.start_date)?);
+        let seg_start = parse(&segment.start_date)?;
+        let start = args.start.unwrap_or(seg_start);
+        if args.save && start < seg_start {
+            return Err(Failure(
+                1,
+                format!(
+                    "start date {start} precedes active segment {} start date {seg_start}",
+                    segment.seq
+                ),
+            ));
+        }
         let max = segment.end_date.as_deref().map(parse).transpose()?;
         if let (Some(end), Some(max)) = (args.end, max)
             && end > max

@@ -173,6 +173,7 @@ fn neutralization(raw: Option<&str>) -> Result<Option<NeutralizeMode>, Failure> 
 fn study_dates(
     study: &StudyRecord,
     seq: i32,
+    explicit_segment: bool,
     start: Option<TradeDate>,
     end: Option<TradeDate>,
 ) -> Result<(TradeDate, Option<TradeDate>), Failure> {
@@ -185,8 +186,30 @@ fn study_dates(
                 study.current_segment_seq
             ))
         })?;
-    let start = start.unwrap_or(parse(&seg.start_date)?);
-    let end = end.or(seg.end_date.as_deref().map(parse).transpose()?);
+    let seg_start: TradeDate = parse(&seg.start_date)?;
+    let seg_end: Option<TradeDate> = seg.end_date.as_deref().map(parse).transpose()?;
+    let start = start.unwrap_or(seg_start);
+    let end = end.or(seg_end);
+    if explicit_segment {
+        if start < seg_start {
+            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                "start date {start} precedes segment {seq} start date {seg_start}"
+            ))
+            .into());
+        }
+        if let Some(seg_end) = seg_end {
+            for (label, date) in [("end", end), ("start", Some(start))] {
+                if let Some(date) = date
+                    && date > seg_end
+                {
+                    return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                        "{label} date {date} exceeds segment {seq} end date {seg_end}"
+                    ))
+                    .into());
+                }
+            }
+        }
+    }
     if let Some(max) = study.current_segment().unwrap().end_date.as_deref() {
         let max: TradeDate = parse(max)?;
         for (label, date) in [("end", end), ("start", Some(start))] {
@@ -212,12 +235,14 @@ impl EvalOptions {
         &self,
         study: Option<&StudyRecord>,
         segment: Option<i32>,
+        enforce_segment: bool,
         param_overrides: Vec<(String, String)>,
     ) -> Result<Evaluation, Failure> {
         let (start, end) = if let Some(s) = study {
             study_dates(
                 s,
                 segment.unwrap_or(s.current_segment_seq),
+                enforce_segment,
                 self.start,
                 self.end,
             )?
@@ -453,9 +478,12 @@ fn execute(
             } else {
                 None
             };
-            let evaluation = a
-                .eval
-                .resolve(study.as_ref(), a.segment, a.params.clone())?;
+            let evaluation = a.eval.resolve(
+                study.as_ref(),
+                a.segment,
+                a.segment.is_some(),
+                a.params.clone(),
+            )?;
             let config = &evaluation.config;
             let study_id = evaluation.study_id;
             if a.all || a.status.is_some() || a.targets.len() > 1 {

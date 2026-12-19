@@ -157,9 +157,10 @@ fn register(
     require_phase(&study, PhaseKind::FactorCombine)?;
     factor_sets::validate_link(tx, study_id, input.factor_set_id)?;
     let report = input.report;
-    eval::check_end(
+    eval::check_range(
         &study,
         study.current_segment_seq,
+        &report.eval.config.start_date.to_string(),
         &report.eval.config.end_date.to_string(),
     )?;
     if let Some(name) = input.name {

@@ -177,8 +177,13 @@ pub(super) fn run(
             (scope, Some((id, spec)))
         }
     };
-    let (start, end) =
-        super::study_dates(study, study.current_segment_seq, scope.start, scope.end)?;
+    let (start, end) = super::study_dates(
+        study,
+        study.current_segment_seq,
+        false,
+        scope.start,
+        scope.end,
+    )?;
     let eval_config = EvalConfig {
         end,
         universe: scope
