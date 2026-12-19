@@ -37,7 +37,6 @@ pub(super) struct Input {
     pub work_units: usize,
     pub max_parallelism: usize,
     pub bytes: usize,
-    pub ref_version: Option<u64>,
     pub manifest_id: Option<String>,
     ends: Vec<usize>,
     offsets: Vec<usize>,
@@ -68,7 +67,6 @@ impl Input {
     ) -> Result<Self, ProtoError> {
         use ComputeRequest::*;
         let mut ends = Vec::new();
-        let mut ref_version = None;
         let mut exact = None;
         let mut work_units = payload.estimated_units().max(1);
         let mut max_parallelism = usize::MAX;
@@ -95,7 +93,6 @@ impl Input {
                 offsets(&b.items)?
             }
             CurateScreen(b) => {
-                ref_version = Some(b.base_revision);
                 max_parallelism = b.candidates.len().max(1);
                 Vec::new()
             }
@@ -140,7 +137,6 @@ impl Input {
             payload,
             work_units,
             max_parallelism,
-            ref_version,
             manifest_id,
             bytes,
             ends,
@@ -300,8 +296,8 @@ impl Input {
             (CurateScreen(b), CurationScreened(CurateScreenOutput::Screened { matches, .. })) => {
                 matches.len() == b.candidates.len()
             }
-            (CurateScreen(_), CurationScreened(CurateScreenOutput::NeedsFullSync)) => {
-                self.ref_version != Some(0)
+            (CurateScreen(b), CurationScreened(CurateScreenOutput::NeedsFullSync)) => {
+                b.scope == ScreenScope::Bucket && b.base_revision != 0
             }
             (ComputeRequest::RunGruTrain(b), ComputeResponse::RunGruTrain(o)) => {
                 let model = o.model_blob.bytes(&o.blobs)?;

@@ -955,6 +955,107 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
 }
 
 #[tokio::test]
+async fn failed_factor_set_retry_inherits_only_matching_committed_waves() {
+    use qsuite_factor_store::FactorStoreError;
+    use qsuite_storage::tasks::TaskStatus;
+    let server = Server::with_stocks(0, 40).await;
+    let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
+    let store = FactorStore::open_cli_default(layout.db_path());
+    let study = seed_study(&store, "default");
+    store.write_tx(|tx| {
+        for id in 1..=258 {
+            tx.execute("INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at)
+                VALUES(?1,'expr',?2,?3,'manual','d','d')",
+                rusqlite::params![id,format!("[steps]\noutput='close * {id}'"),format!("hash{id}")])?;
+            tx.execute("INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                VALUES(?,?,'evaluated','manual','d','d')",[study.id,id])?;
+        }
+        Ok(())
+    }).unwrap();
+    let mut backend = seed_kernel(&server);
+    let mut cases = Vec::new();
+    for name in ["match", "changed"] {
+        let input = serde_json::from_value(
+            serde_json::json!({"name":name,"spec":{"max_abs_rank_corr":0.6}}),
+        )
+        .unwrap();
+        let detail = store
+            .create_study_factor_set(Some("default"), &input)
+            .unwrap();
+        let id = detail.set.build_task_id.unwrap();
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET status='running',run_epoch=1 WHERE task_id=?",
+                    [id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let result = store.execute_study_factor_set_build_with_backend(
+            id,
+            &mut backend,
+            None,
+            &mut |stage, done, _| {
+                if stage == "正交去重" && done == 256 {
+                    return Err(FactorStoreError::Storage("test failure".into()));
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(result,Err(FactorStoreError::Storage(s)) if s=="test failure"));
+        let cursor=store.write_tx(|tx| {
+            tx.execute("UPDATE tasks SET status='failed' WHERE task_id=?",[id])?;
+            if name=="changed" {
+                tx.execute("UPDATE task_checkpoints SET cursor_json=json_set(cursor_json,'$.orthogonal.input_digest','stale') WHERE task_id=?",[id])?;
+            }
+            Ok(tx.query_row("SELECT cursor_json FROM task_checkpoints WHERE task_id=?",[id],|r|r.get::<_,String>(0))?)
+        }).unwrap();
+        cases.push((name, id, detail.set.id, cursor));
+    }
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let _worker = cluster.remote("retry-worker", 2).await;
+    let mut outputs = Vec::new();
+    for (name, source, set_id, cursor) in cases {
+        let retry = m.retry(source, "resume").unwrap();
+        assert_eq!(retry.source_task_id, Some(source));
+        assert_eq!(m.retry(source, "resume").unwrap().task_id, retry.task_id);
+        assert!(m.retry(source, "duplicate").is_err());
+        wait(|| {
+            matches!(
+                m.task(retry.task_id).unwrap().status,
+                TaskStatus::Completed | TaskStatus::Failed
+            )
+        })
+        .await;
+        let state = m.task(retry.task_id).unwrap();
+        assert_eq!(state.status, TaskStatus::Completed, "{state:?}");
+        assert_eq!(state.progress_done, 258);
+        let plan = store.prepare_factor_set_build(retry.task_id).unwrap();
+        assert_eq!(plan.commit_seq, if name == "match" { 3 } else { 4 });
+        assert!(plan.retry_progress.is_none());
+        let saved = plan.progress.unwrap();
+        assert_eq!(saved.processed, 258);
+        assert_eq!(m.task(source).unwrap().status, TaskStatus::Failed);
+        let previous: String = m
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT cursor_json FROM task_checkpoints WHERE task_id=?",
+                [source],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(previous, cursor);
+        let result = store.get_study_factor_set(Some("default"), set_id).unwrap();
+        outputs.push((result.factor_ids, saved.representatives));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    cluster.finish().await;
+}
+
+#[tokio::test]
 async fn factor_set_distributed_exact_matches_single_worker_history_and_fold_counts() {
     use qsuite_storage::tasks::TaskStatus;
     let server = Server::with_stocks(0, 40).await;

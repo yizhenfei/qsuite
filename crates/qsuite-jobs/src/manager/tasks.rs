@@ -677,8 +677,7 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
                         SELECT ?1,fst.study_id,fst.set_id,fst.segment_seq FROM study_factor_set_tasks fst
                         JOIN study_factor_sets s ON s.id=fst.set_id AND s.study_id=fst.study_id
                         WHERE fst.task_id=?2 AND fst.study_id=?3 AND
-                        (SELECT t.status FROM study_factor_set_tasks f JOIN tasks t USING(task_id)
-                         WHERE f.set_id=fst.set_id ORDER BY f.task_id DESC LIMIT 1) IN ('cancelled','failed')",
+                        fst.task_id=(SELECT max(f.task_id) FROM study_factor_set_tasks f WHERE f.set_id=fst.set_id)",
                         params![new,id,old.study_id])?!=1{return Err(conflict(id))}
                     tx.execute("UPDATE tasks SET stage='排队等待执行',progress_total=?,progress_unit='因子' WHERE task_id=?",params![old.progress_total,new])?;
                     None

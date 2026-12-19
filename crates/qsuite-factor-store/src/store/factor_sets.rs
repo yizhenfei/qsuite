@@ -957,6 +957,7 @@ pub struct FactorSetBuildPlan {
     pub run_epoch: i64,
     pub commit_seq: i64,
     pub progress: Option<FactorSetProgress>,
+    pub retry_progress: Option<FactorSetProgress>,
     pub study: StudyRecord,
     pub set_id: i64,
     pub segment_seq: i32,
@@ -976,6 +977,56 @@ fn build_study(db: &Connection, id: i64, segment: i32) -> Result<StudyRecord> {
     Ok(study)
 }
 
+fn build_progress(
+    cp: &TaskCheckpoint,
+    inputs: &serde_json::Value,
+) -> Result<Option<FactorSetProgress>> {
+    let mut cursor: serde_json::Value = serde_json::from_str(&cp.cursor_json)
+        .map_err(|_| InvalidInput("invalid factor set checkpoint".into()))?;
+    let progress = cursor
+        .as_object_mut()
+        .and_then(|object| object.remove("orthogonal"));
+    if cp.schema_version != 1 || cp.commit_seq < 1 || &cursor != inputs {
+        return Err(InvalidInput("factor set checkpoint inputs changed".into()));
+    }
+    progress
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| InvalidInput("invalid factor set checkpoint progress".into()))
+}
+
+fn retry_progress_in(
+    tx: &Transaction<'_>,
+    task_id: i64,
+    inputs: &serde_json::Value,
+) -> Result<Option<FactorSetProgress>> {
+    let mut previous = tx.prepare_cached(
+        "SELECT p.task_id FROM tasks t
+         JOIN study_factor_set_tasks cur ON cur.task_id=t.task_id AND cur.study_id=t.study_id
+         JOIN tasks p ON p.task_id=t.source_task_id AND p.study_id=t.study_id
+         JOIN study_factor_set_tasks src ON src.task_id=p.task_id AND src.study_id=cur.study_id
+             AND src.set_id=cur.set_id AND src.segment_seq=cur.segment_seq
+         WHERE t.task_id=? AND p.task_id<t.task_id AND t.kind='factor_set'
+             AND p.kind='factor_set' AND p.status='failed'",
+    )?;
+    let mut id = task_id;
+    while let Some(source) = previous
+        .query_row([id], |r| r.get::<_, i64>(0))
+        .optional()?
+    {
+        if let Some(cp) = TaskStore::get_checkpoint_in(tx, source)? {
+            if cp.schema_version != 1 {
+                return Ok(None);
+            }
+            if let Some(progress) = build_progress(&cp, inputs)? {
+                return Ok(Some(progress));
+            }
+        }
+        id = source;
+    }
+    Ok(None)
+}
+
 impl FactorStore {
     pub fn prepare_factor_set_build(&self, task_id: i64) -> Result<FactorSetBuildPlan> {
         let mut db = self.initialized_reader()?;
@@ -987,17 +1038,14 @@ impl FactorStore {
             .ok_or_else(||NotFound(format!("factor set task #{task_id}")))?;
         let checkpoint = TaskStore::get_checkpoint_in(&tx, task_id)?;
         let commit_seq = checkpoint.as_ref().map_or(0, |cp| cp.commit_seq);
-        let progress = if let Some(cp) = checkpoint {
-            let mut cursor: serde_json::Value = serde_json::from_str(&cp.cursor_json)?;
-            let progress = cursor
-                .as_object_mut()
-                .and_then(|object| object.remove("orthogonal"));
-            if cp.schema_version != 1
-                || cursor != serde_json::json!({"set_id":set_id,"segment":segment_seq,"spec":json})
-            {
-                return Err(InvalidInput("factor set checkpoint inputs changed".into()));
-            }
-            progress.map(serde_json::from_value).transpose()?
+        let inputs = serde_json::json!({"set_id":set_id,"segment":segment_seq,"spec":json});
+        let progress = checkpoint
+            .as_ref()
+            .map(|cp| build_progress(cp, &inputs))
+            .transpose()?
+            .flatten();
+        let retry_progress = if progress.is_none() {
+            retry_progress_in(&tx, task_id, &inputs)?
         } else {
             None
         };
@@ -1036,6 +1084,7 @@ impl FactorStore {
             run_epoch,
             commit_seq,
             progress,
+            retry_progress,
             study,
             set_id,
             segment_seq,

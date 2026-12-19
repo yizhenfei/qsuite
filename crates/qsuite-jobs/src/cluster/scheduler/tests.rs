@@ -168,6 +168,7 @@ fn screen_fingerprint_attachments_are_accounted_once() {
     let b = CurateScreenBatch {
         bucket_key: None,
         include_intra_candidates: true,
+        scope: ScreenScope::Bucket,
         fp_config_hash: "fp".into(),
         threshold: 0.75,
         fp: Default::default(),

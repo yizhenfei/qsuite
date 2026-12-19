@@ -685,12 +685,18 @@ pub struct PrepareCurationOutput {
 fn default_true() -> bool {
     true
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenScope {
+    Bucket,
+    Frame,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurateScreenBatch {
     #[serde(default)]
     pub bucket_key: Option<String>,
     #[serde(default = "default_true")]
     pub include_intra_candidates: bool,
+    pub scope: ScreenScope,
     pub fp_config_hash: String,
     pub threshold: f64,
     pub fp: FingerprintConfig,

@@ -2,6 +2,9 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{sync::mpsc, thread};
 
+#[cfg(test)]
+mod tests;
+
 type ScreenResult<T> = std::result::Result<T, ProtoError>;
 type Matches = Vec<Vec<CoarseMatchWire>>;
 
@@ -65,7 +68,7 @@ struct Screen<'a> {
     hash: &'a str,
     candidates: &'a [WireCurationRep],
     blobs: &'a [u8],
-    candidate_bytes: usize,
+    representative_budget: usize,
     threshold: f64,
     fp: FingerprintConfig,
     stop: &'a AtomicBool,
@@ -165,7 +168,7 @@ impl RepLibrary {
             hash,
             candidates: &candidates[..count],
             blobs,
-            candidate_bytes,
+            representative_budget: SCREEN_BLOB_BUDGET - candidate_bytes,
             threshold,
             fp: fp_cfg,
             stop,
@@ -296,9 +299,7 @@ impl RepLibrary {
                 jobs = missed;
             }
             if !jobs.is_empty() {
-                return Err(ProtoError::Storage(
-                    "screen bucket evicted during synchronization".into(),
-                ));
+                return Err(ProtoError::Invalid("incomplete full screen"));
             }
         }
         for hits in &mut merged {
@@ -455,6 +456,7 @@ struct Sender<'a> {
     added: Vec<WireCurationRep>,
     data: Vec<u8>,
     expanded: usize,
+    matches: Option<Matches>,
 }
 
 impl<'a> Sender<'a> {
@@ -468,6 +470,7 @@ impl<'a> Sender<'a> {
             added: vec![],
             data: vec![],
             expanded: 0,
+            matches: None,
         }
     }
     fn push(&mut self, row: Row<'_>) -> ScreenResult<bool> {
@@ -483,11 +486,14 @@ impl<'a> Sender<'a> {
                     .max(row.compressed_blob.len()),
             ),
         };
-        if size > SCREEN_BLOB_BUDGET {
+        if size > self.screen.representative_budget {
             return Err(ProtoError::TooLarge);
         }
-        if self.expanded + size > SCREEN_BLOB_BUDGET && self.send(false)?.is_none() {
-            return Ok(false);
+        if self.expanded + size > self.screen.representative_budget {
+            if self.job.base != 0 {
+                return Ok(false);
+            }
+            self.send(false)?;
         }
         let fingerprint = match row {
             Row::New(_, fp) => WireFingerprint::attach(fp.clone(), &mut self.data)?,
@@ -501,22 +507,19 @@ impl<'a> Sender<'a> {
         Ok(true)
     }
     fn finish(mut self) -> ScreenResult<Option<Matches>> {
-        if self.expanded + self.screen.candidate_bytes > SCREEN_BLOB_BUDGET
-            && self.send(false)?.is_none()
-        {
-            return Ok(None);
-        }
-        self.send(true)
+        self.send(true)?;
+        Ok(self.matches)
     }
-    fn send(&mut self, last: bool) -> ScreenResult<Option<Matches>> {
-        let mut candidates = Vec::new();
-        if last {
-            for mut item in self.screen.candidates.iter().cloned() {
-                let bytes = item.fingerprint.data.bytes(self.screen.blobs)?;
-                item.fingerprint.data.offset = self.data.len() as u32;
-                self.data.extend_from_slice(bytes);
-                candidates.push(item);
-            }
+    fn send(&mut self, last: bool) -> ScreenResult<()> {
+        if self.screen.stop.load(Ordering::Acquire) {
+            return Err(ProtoError::Cancelled);
+        }
+        let mut candidates = Vec::with_capacity(self.screen.candidates.len());
+        for mut item in self.screen.candidates.iter().cloned() {
+            let bytes = item.fingerprint.data.bytes(self.screen.blobs)?;
+            item.fingerprint.data.offset = self.data.len() as u32;
+            self.data.extend_from_slice(bytes);
+            candidates.push(item);
         }
         let expected = candidates.len();
         let new_revision = if last {
@@ -532,10 +535,16 @@ impl<'a> Sender<'a> {
             u64::from_le_bytes(digest.finalize()[..8].try_into().unwrap()).max(1)
         };
         self.expanded = 0;
+        let (scope, representative_count) = if self.job.base == 0 {
+            (ScreenScope::Frame, self.added.len())
+        } else {
+            (ScreenScope::Bucket, self.job.representative_count)
+        };
         let req = CurateScreenBatch {
             bucket_key: self.job.key.clone(),
-            representative_count: self.job.representative_count,
-            include_intra_candidates: self.job.idx == 0,
+            scope,
+            representative_count,
+            include_intra_candidates: self.job.idx == 0 && self.matches.is_none(),
             fp_config_hash: self.screen.hash.into(),
             threshold: self.screen.threshold,
             fp: self.screen.fp.clone(),
@@ -552,15 +561,22 @@ impl<'a> Sender<'a> {
             self.screen.stop,
         )? {
             ComputeResponse::CurationScreened(CurateScreenOutput::NeedsFullSync)
-                if self.base != 0 =>
+                if scope == ScreenScope::Bucket =>
             {
-                Ok(None)
+                Ok(())
             }
             ComputeResponse::CurationScreened(CurateScreenOutput::Screened { matches, .. })
                 if matches.len() == expected =>
             {
                 self.base = new_revision;
-                Ok(Some(matches))
+                if let Some(merged) = &mut self.matches {
+                    for (dest, hits) in merged.iter_mut().zip(matches) {
+                        dest.extend(hits);
+                    }
+                } else {
+                    self.matches = Some(matches);
+                }
+                Ok(())
             }
             _ => Err(ProtoError::Invalid("curation screen response")),
         }

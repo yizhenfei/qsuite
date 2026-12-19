@@ -141,6 +141,10 @@ impl TaskManager {
                             Some(&stop),
                             &mut |stage, done, total| {
                                 if stage == "正交去重" {
+                                    if current != stage {
+                                        tracing::info!(task_id=id,source_task_id=?ctx.task.source_task_id,processed=done,total,"starting factor set screen");
+                                        current = stage.to_string();
+                                    }
                                     return Ok(());
                                 }
                                 if stage != current {

@@ -389,6 +389,7 @@ impl KernelSession<'_> {
         let CurateScreenBatch {
             bucket_key,
             include_intra_candidates,
+            scope,
             fp_config_hash,
             threshold,
             fp,
@@ -401,7 +402,8 @@ impl KernelSession<'_> {
             blobs,
         } = r;
         let cache_key = bucket_key.unwrap_or_else(|| fp_config_hash.clone());
-        if base_revision != 0
+        if scope == ScreenScope::Bucket
+            && base_revision != 0
             && self
                 .curation
                 .0
@@ -433,29 +435,41 @@ impl KernelSession<'_> {
         let candidates = prepared.split_off(added);
         let existing = {
             let mut cache = self.curation.0.lock().unwrap();
-            let bucket = cache.entry(cache_key).or_default();
-            if base_revision == 0 {
-                *bucket = RepBucket::default();
-            } else if bucket.revision != base_revision {
+            let bucket = if base_revision == 0 {
+                let entry = cache.entry(cache_key).or_default();
+                *entry = RepBucket::default();
+                Some(entry)
+            } else {
+                cache
+                    .get_mut(&cache_key)
+                    .filter(|b| b.revision == base_revision)
+            };
+            if let Some(bucket) = bucket {
+                for id in removed_rep_ids {
+                    if let Some(old) = bucket.reps.remove(&id) {
+                        bucket.bytes -= old.heap_bytes();
+                    }
+                }
+                for (id, rep) in &prepared {
+                    bucket.bytes += rep.heap_bytes();
+                    if let Some(old) = bucket.reps.insert(*id, rep.clone()) {
+                        bucket.bytes -= old.heap_bytes();
+                    }
+                }
+                bucket.revision = new_revision;
+                match scope {
+                    ScreenScope::Frame => prepared,
+                    ScreenScope::Bucket => bucket
+                        .reps
+                        .iter()
+                        .map(|(&id, rep)| (id, rep.clone()))
+                        .collect::<Vec<_>>(),
+                }
+            } else if scope == ScreenScope::Frame {
+                prepared
+            } else {
                 return Ok(NeedsFullSync);
             }
-            for id in removed_rep_ids {
-                if let Some(old) = bucket.reps.remove(&id) {
-                    bucket.bytes -= old.heap_bytes();
-                }
-            }
-            for (id, rep) in prepared {
-                bucket.bytes += rep.heap_bytes();
-                if let Some(old) = bucket.reps.insert(id, rep) {
-                    bucket.bytes -= old.heap_bytes();
-                }
-            }
-            bucket.revision = new_revision;
-            bucket
-                .reps
-                .iter()
-                .map(|(&id, rep)| (id, rep.clone()))
-                .collect::<Vec<_>>()
         };
         let positions: HashMap<_, _> = candidates
             .iter()
@@ -543,6 +557,7 @@ fn screen_batch(
     CurateScreenBatch {
         bucket_key: None,
         include_intra_candidates: true,
+        scope: ScreenScope::Bucket,
         fp_config_hash: "test".into(),
         threshold: 0.88,
         fp: CURATION_FP,
@@ -607,6 +622,52 @@ fn screen_buckets_isolate_revisions_and_representatives() {
         };
         assert_eq!(matches[0].iter().map(|m| m.id).collect::<Vec<_>>(), [rep]);
     }
+}
+
+#[test]
+fn full_screen_tail_after_eviction_never_publishes_an_incomplete_revision() {
+    use CurateScreenOutput::*;
+    let kernel = screen_kernel();
+    let stop = AtomicBool::new(false);
+    let run = |batch| {
+        let ComputeResponse::CurationScreened(out) = kernel
+            .execute(ComputeRequest::CurateScreen(batch), &stop)
+            .unwrap()
+        else {
+            panic!()
+        };
+        out
+    };
+    let mut head = screen_batch(0, 10, &[3], &[], &[1]);
+    head.scope = ScreenScope::Frame;
+    assert!(matches!(run(head), Screened { comparisons: 1, .. }));
+    kernel.curation.evict_idle();
+    assert_eq!(kernel.curation.usage().1, 0);
+    let mut tail = screen_batch(10, 20, &[4], &[], &[1]);
+    tail.scope = ScreenScope::Frame;
+    tail.include_intra_candidates = false;
+    let Screened {
+        matches,
+        comparisons: 1,
+    } = run(tail.clone())
+    else {
+        panic!()
+    };
+    assert_eq!(matches[0][0].id, 4);
+    assert!(matches!(
+        run(screen_batch(20, 20, &[], &[], &[1])),
+        NeedsFullSync
+    ));
+    run(screen_batch(0, 30, &[6], &[], &[]));
+    assert!(matches!(run(tail), Screened { comparisons: 1, .. }));
+    let Screened {
+        matches,
+        comparisons: 1,
+    } = run(screen_batch(30, 30, &[], &[], &[1]))
+    else {
+        panic!()
+    };
+    assert_eq!(matches[0][0].id, 6);
 }
 
 #[test]

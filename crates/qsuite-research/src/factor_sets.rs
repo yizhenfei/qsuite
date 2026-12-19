@@ -399,6 +399,12 @@ pub(super) fn execute(
         reps.restore(saved, &compiled, &digest)?;
         offset = saved.processed;
     } else {
+        if let Some(saved) = &plan.retry_progress
+            && saved.input_digest == digest
+        {
+            reps.restore(saved, &compiled, &digest)?;
+            offset = saved.processed;
+        }
         checkpoint(&reps, offset)?;
     }
     progress("正交去重", offset, compiled.len())?;
