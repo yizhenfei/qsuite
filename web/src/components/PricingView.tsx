@@ -50,7 +50,10 @@ function ProviderEditor({ initial, onClose, onSaved }: {
     event.preventDefault();
     const trimmedEndpoint = endpoint.trim() || (isCodexCli ? 'codex' : '');
     if (!validSortOrder(sortOrder)) return setError('排序值须为 32 位有符号整数');
-    const input: LlmProviderInput = { sort_order: Number(sortOrder), id: id.trim(), name: name.trim(), endpoint: trimmedEndpoint, protocol };
+    const input: LlmProviderInput = {
+      max_concurrent_requests: Number(new FormData(event.currentTarget).get('concurrency')),
+      sort_order: Number(sortOrder), id: id.trim(), name: name.trim(), endpoint: trimmedEndpoint, protocol,
+    };
     if (!input.id || !input.name) return setError('请填写供应商 ID 和名称');
     setBusy(true);
     setError(undefined);
@@ -71,6 +74,8 @@ function ProviderEditor({ initial, onClose, onSaved }: {
         <div className="dialog-body form-stack">
           <label>供应商 ID<input className="mono" required readOnly={!!initial} value={id} onChange={(event) => setId(event.target.value)} /></label>
           <label>名称<input required value={name} onChange={(event) => setName(event.target.value)} /></label>
+          <label>最大并发请求数<input type="number" name="concurrency" required min={1} max={4294967295}
+            key={protocol} defaultValue={initial?.max_concurrent_requests ?? (isCodexCli ? 1 : 4)} /></label>
           <SortOrderInput value={sortOrder} onChange={setSortOrder} />
           <label>协议
             <select className="mono" value={protocol} onChange={(event) => handleProtocolChange(event.target.value)}>

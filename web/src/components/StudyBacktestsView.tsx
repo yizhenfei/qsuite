@@ -56,7 +56,7 @@ export default function StudyBacktestsView({ study, onCompare, openLibrary }: {
   const [selected, setSelected] = useState<number[]>([]);
   const [creating, setCreating] = useState(false);
   const [run, setRun] = useState<number>();
-  const [logs, setLogs] = useState<number>();
+  const [logs, setLogs] = useState<number | undefined>(() => Number(new URLSearchParams(location.search).get('task')) || undefined);
   const [error, setError] = useState('');
   const [poll, setPoll] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -97,7 +97,7 @@ export default function StudyBacktestsView({ study, onCompare, openLibrary }: {
     <ErrorText message={error} />
     {!!strip.length && <div className="surface factor-card view">
       {strip.map(t => <div className="toolbar" key={t.id}>
-        <span className="truncate" title={t.error_message ?? undefined}>#{t.id}　{t.name || t.strategy_name}　{states[t.status]}　{t.error_message}</span>
+        <span className="truncate" title={t.error_message ?? undefined}><a className="text-button" onClick={e => e.stopPropagation()} href={'/tasks/' + t.id}>#{t.id}</a>　{t.name || t.strategy_name}　{states[t.status]}　{t.error_message}</span>
         <div className="toolbar-actions">
           <button className="text-button" onClick={() => setLogs(t.id)}>查看日志</button>
           {active(t) && <button className="text-button muted" onClick={async () => {

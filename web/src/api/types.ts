@@ -571,6 +571,7 @@ export interface JobConversations {
 }
 
 export interface LlmProviderInput {
+  max_concurrent_requests?: number;
   sort_order: number;
   id: string;
   name: string;
@@ -630,13 +631,18 @@ export interface MiningSettings {
 }
 
 export interface AutoscalerRuntimeSettings {
+  scale_up_debounce_secs: number;
+  target_backlog_secs: number;
+  boot_estimate_secs: number;
+  boot_timeout_secs: number;
+  check_interval_secs: number;
   enabled: boolean;
   max_instances: number;
   idle_shutdown_secs: number;
   allow_pay_as_you_go_fallback: boolean;
 }
 
-export type UpdateAutoscalerSettingsInput = Partial<AutoscalerRuntimeSettings>;
+export type UpdateAutoscalerSettingsInput = Partial<AutoscalerRuntimeSettings> & { expected_state_version: number };
 
 export interface AutoscalerProviderInfo {
   region_id: string;
@@ -650,6 +656,8 @@ export type CloudBillingKind = 'spot' | 'pay_as_you_go';
 export type ManagedInstanceLifecycle = 'booting' | 'running' | 'draining';
 
 export interface ManagedInstanceView {
+  worker_id: number | null;
+  session_id: string | null;
   instance_id: string;
   name: string;
   instance_type: string;
@@ -666,6 +674,15 @@ export interface ManagedInstanceView {
 }
 
 export interface AutoscalerSnapshot {
+  state_version: number;
+  release_pending: boolean;
+  release_summary: { instance_ids: string[]; active_batches: number; op_id: string } | null;
+  decision: {
+    demand: { unassigned: number; worker_queued: number; in_flight_remaining: number; forecast_core_secs: number; data_fetch_ms: number };
+    online_threads: number; booting_threads: number; gap_core_secs: number; gap_duration_secs: number;
+    target_backlog_secs: number; boot_estimate_secs: number; eta_secs: number | null;
+    projected_eta_secs: number | null; requested_instances: number; reason: string;
+  };
   configured: boolean;
   settings: AutoscalerRuntimeSettings;
   defaults: AutoscalerRuntimeSettings;
@@ -677,16 +694,26 @@ export interface AutoscalerSnapshot {
   last_error: string | null;
 }
 
-export interface SiteSettings {
+export interface SiteResources {
+  state_version: number;
+  max_active_tasks: number;
+  local_enabled: boolean;
+  compute_threads: number | null;
+  memory_limit_mb: number | null;
+  field_cache_mb: number | null;
+  dedup_panel_cache_mb: number | null;
+  idle_timeout_secs: number;
+}
+export interface SiteSettings extends SiteResources {
   max_concurrent_jobs: number;
   usd_to_cny: Decimal;
-  defaults: {
+  defaults: SiteResources & {
     max_concurrent_jobs: number;
     usd_to_cny: Decimal;
   };
 }
 
-export interface UpdateSiteSettings {
+export interface UpdateSiteSettings extends Partial<SiteResources> {
   max_concurrent_jobs?: number;
   usd_to_cny?: Decimal;
 }

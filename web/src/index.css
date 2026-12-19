@@ -732,3 +732,19 @@ select.work-select, input.work-select:not([type='checkbox']) { width: auto; max-
 .set-choice { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .combine-form .field-grid > label { min-width: 0; }
 .combine-form .dialog-footer { flex-wrap: wrap; }
+
+.console-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  gap: 16px;
+}
+.console-stats strong { display: block; margin-top: 4px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.view > .toolbar-actions > :is(input, select), .settings-card > input[type="search"], .dialog-body.view > input[type="search"] {
+  width: auto;
+  max-width: 100%;
+  padding: 6px 10px;
+  justify-self: start;
+}
+.drawer-body.view { align-content: start; }
+.data-table tr.linked-task { background: var(--surface); outline: 1px solid var(--blue); outline-offset: -1px; }
+.drawer-body.view > * { flex-shrink: 0; }

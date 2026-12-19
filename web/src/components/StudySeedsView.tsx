@@ -130,6 +130,10 @@ export default function StudySeedsView({
     interval: poll ? 2000 : undefined,
   });
   const runs = query.data ?? [];
+  useEffect(() => {
+    const id = Number(new URLSearchParams(location.search).get('task'));
+    if (id && query.data) document.getElementById('seed-' + id)?.scrollIntoView({ block: 'center' });
+  }, [!!query.data]);
   const hasActive = runs.some(isActive);
 
   useEffect(() => {
@@ -228,10 +232,10 @@ export default function StudySeedsView({
               const canRetry = canCreate && !hasActive && run.status === 'failed';
               const canRetryNow = run.status === 'running' && run.consecutive_failures > 0;
               return (
-                <tr key={run.id}>
+                <tr key={run.id} id={'seed-' + run.id} className={String(run.id) === new URLSearchParams(location.search).get('task') ? 'linked-task' : ''}>
                   <td>
                     <div className="mono">
-                      <span className="muted">#{run.id}</span>
+                      <span className="muted"><a className="text-button" onClick={e => e.stopPropagation()} href={'/tasks/' + run.id}>#{run.id}</a></span>
                       {run.resume_count > 0 && (
                         <span className="seed-resume-tag" title="已自动或手动从检查点恢复执行">
                           断点恢复 {run.resume_count} 次

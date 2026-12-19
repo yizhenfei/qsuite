@@ -6,6 +6,8 @@ import StudiesView from './components/StudiesView';
 import StrategiesView from './components/StrategiesView';
 import StrategyWorkspaceView from './components/StrategyWorkspaceView';
 import StudyWorkspaceView from './components/StudyWorkspaceView';
+import { TaskCenter, Alerts } from './components/TaskCenter';
+import { Cluster, Autoscaler } from './components/Compute';
 import BackgroundTasksView from './components/BackgroundTasksView';
 import MaintenanceView from './components/MaintenanceView';
 import PricingView from './components/PricingView';
@@ -20,16 +22,17 @@ const views: Record<View, string> = {
   strategy: '策略库',
   studies: '研究课题',
   study: '研究课题',
-  tasks: '后台任务',
+  tasks: '全局任务中心', workers: '算力集群', autoscaler: '自动扩缩容', alerts: '后台告警', curation: '因子治理',
   maintenance: '维护事件',
   pricing: '模型配置',
   settings: '全站配置',
 };
 
-type NavGroup = 'research' | 'maintenance';
+type NavGroup = 'research' | 'maintenance' | 'compute';
 const navGroups: { id: NavGroup; label: string; items: View[] }[] = [
   { id: 'research', label: '研究', items: ['studies', 'strategies'] },
-  { id: 'maintenance', label: '维护任务', items: ['tasks', 'maintenance', 'pricing', 'settings'] },
+  { id: 'compute', label: '任务与算力', items: ['tasks','workers','autoscaler','alerts'] },
+  { id: 'maintenance', label: '维护任务', items: ['curation', 'maintenance', 'pricing', 'settings'] },
 ];
 
 export default function App() {
@@ -252,8 +255,12 @@ export default function App() {
           status={status.data} pending={pending}
           openMaintenance={() => navigate({ view: 'maintenance', tab: 'pending' })}
           notify={notify} refreshStatus={refreshStatus} />}
-        {route.view === 'tasks' && <BackgroundTasksView tab={route.tab}
-          onTabChange={(tab) => navigate({ view: 'tasks', tab })}
+        {route.view === 'tasks' && <TaskCenter id={route.id} open={id => navigate({ view: 'tasks', id })} />}
+        {route.view === 'workers' && <Cluster id={route.id} open={id => navigate({ view: 'workers', id })} />}
+        {route.view === 'alerts' && <Alerts />}
+        {route.view === 'autoscaler' && <Autoscaler />}
+        {route.view === 'curation' && <BackgroundTasksView tab={route.tab}
+          onTabChange={(tab) => navigate({ view: 'curation', tab })}
           notify={notify} refreshStatus={refreshStatus} />}
         {route.view === 'maintenance' && <MaintenanceView tab={route.tab}
           onTabChange={(tab) => navigate({ view: 'maintenance', tab })}

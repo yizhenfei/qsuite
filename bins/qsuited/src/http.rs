@@ -1208,6 +1208,8 @@ fn file_size(path: &FsPath, missing: Option<u64>) -> Option<u64> {
 
 #[derive(Serialize)]
 pub struct WorkerView {
+    pub session_id: String,
+    pub state_version: u64,
     pub worker_id: u64,
     pub name: String,
     pub kind: &'static str,
@@ -1249,6 +1251,8 @@ impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
         active_jobs.sort_unstable();
         Self {
             worker_id: node.worker_id,
+            session_id: hello.session_id.clone(),
+            state_version: node.state_version,
             name: hello.name,
             kind: match hello.kind {
                 WorkerKind::Local => "local",
