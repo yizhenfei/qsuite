@@ -375,6 +375,10 @@ fn remaining_routes() {
             "factor list --segment 2 --kind expr",
             "GET /factors?kind=expr&segment_seq=2",
         ),
+        (
+            "factor list --segment 2 --kind gru",
+            "GET /factors?kind=gru&segment_seq=2",
+        ),
         ("factor show a/b", "GET /factors/a%2Fb"),
         ("factor status a accepted", "PUT /factors/a"),
         ("curate stats", "GET /curation/stats"),

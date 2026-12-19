@@ -51,7 +51,7 @@ pub enum Factor {
     List {
         #[arg(long)]
         segment: Option<i32>,
-        #[arg(long,value_parser=["expr","lgbm"])]
+        #[arg(long, value_parser = ["expr", "lgbm", "gru"])]
         kind: Option<String>,
         #[arg(long)]
         status: Option<String>,
