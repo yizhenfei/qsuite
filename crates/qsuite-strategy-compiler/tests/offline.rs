@@ -20,19 +20,20 @@ fn build_qworker() -> PathBuf {
         return PathBuf::from(path);
     }
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let output = Command::new(env!("CARGO"))
-        .current_dir(workspace)
-        .args([
-            "build",
-            "--offline",
-            "--message-format=json",
-            "-p",
-            "qworker",
-            "--bin",
-            "qworker",
-        ])
-        .output()
-        .unwrap();
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(workspace).args([
+        "build",
+        "--offline",
+        "--message-format=json",
+        "-p",
+        "qworker",
+        "--bin",
+        "qworker",
+    ]);
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
+    }
+    let output = cmd.output().unwrap();
     assert!(
         output.status.success(),
         "{}",

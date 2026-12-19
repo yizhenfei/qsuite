@@ -64,10 +64,12 @@ pub fn market_fixture(layout: &StorageLayout) -> Vec<TradeDate> {
 }
 
 pub fn build_bin(name: &str) -> PathBuf {
-    let output = Command::new(env!("CARGO"))
-        .args(["build", "--offline", "-p", name, "--message-format=json"])
-        .output()
-        .unwrap();
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(["build", "--offline", "-p", name, "--message-format=json"]);
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
+    }
+    let output = cmd.output().unwrap();
     assert!(
         output.status.success(),
         "{}",
