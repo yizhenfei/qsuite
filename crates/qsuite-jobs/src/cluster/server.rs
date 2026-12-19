@@ -215,7 +215,17 @@ async fn upgrade(
 struct Registration(Arc<WorkerCluster>, u64);
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.0.nodes.lock().unwrap().remove(&self.1);
+        if let Some(n) = self.0.nodes.lock().unwrap().remove(&self.1)
+            && n.state == WorkerState::Active
+            && (n.hello.kind == WorkerKind::Remote || !n.pending.is_empty())
+        {
+            self.0
+                .observations
+                .lock()
+                .unwrap()
+                .offline
+                .insert(self.1, n.hello.name);
+        }
         self.0.changed();
     }
 }
@@ -248,6 +258,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let (control, mut controls) = mpsc::unbounded_channel();
     let id = cluster.next_id();
     let mut node = Node {
+        state_version: 1,
         control: control.clone(),
         manual: false,
         refilling: true,
@@ -261,7 +272,9 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     };
     {
         let mut nodes = cluster.nodes.lock().unwrap();
-        if kind == WorkerKind::Local && cluster.local_limit() == 0 {
+        if kind == WorkerKind::Local
+            && (cluster.local_limit() == 0 || cluster.stale_child.load(Ordering::Acquire))
+        {
             node.drain(cluster.grace)
         }
         nodes.insert(id, node);
@@ -282,7 +295,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     let mut nodes=cluster.nodes.lock().unwrap();
                     let Some(n)=nodes.get_mut(&id) else{return Ok(())};
                     if n.pending.get(&req).is_none_or(|p|p.reply.is_closed()){
-                        n.pending.remove(&req);
+                        n.complete(req, cluster.grace);
                         cluster.updates.send_replace(());
                         continue;
                     }
@@ -313,6 +326,9 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     };
                     match msg {
                         WorkerToMaster::Draining => {
+                            if node.active() || node.manual {
+                                node.state_version += 1;
+                            }
                             node.manual = false;
                             node.state = WorkerState::Draining;
                             cluster.changed();
@@ -333,7 +349,19 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                                 continue;
                             }
                             accept_report(&node.hello, &mut node.telemetry, telemetry);
-                            if let Some(pending) = node.pending.remove(&req_id) {
+                            if let Some(pending) = node.complete(req_id, cluster.grace) {
+                                #[allow(clippy::float_arithmetic)]
+                                {
+                                    let mut observations = cluster.observations.lock().unwrap();
+                                    let sums = observations
+                                        .completed
+                                        .entry(node.hello.session_id.clone())
+                                        .or_default();
+                                    sums.0 = sums.0.saturating_add(stats.memory_wait_ms);
+                                    if result.is_ok() {
+                                        sums.1 += stats.compute_core_secs.max(0.0);
+                                    }
+                                }
                                 let _ = pending.reply.send((result, stats));
                                 cluster.updates.send_replace(());
                             }

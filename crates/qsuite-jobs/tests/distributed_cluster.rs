@@ -481,10 +481,8 @@ async fn interrupted_batch_waits_for_capacity_and_resumes_on_settings_change() {
     cluster
         .manager
         .update_site_settings(UpdateSiteSettingsInput {
-            max_active_tasks: None,
-            local_enabled: None,
             max_concurrent_jobs: Some(1),
-            usd_to_cny: None,
+            ..Default::default()
         })
         .unwrap();
     let job = cluster.terminal(id).await;
@@ -591,16 +589,46 @@ async fn spot_disconnect_replays_eval_without_repeating_llm() {
     cluster
         .manager
         .update_site_settings(UpdateSiteSettingsInput {
-            max_active_tasks: None,
-            local_enabled: None,
             max_concurrent_jobs: Some(0),
-            usd_to_cny: None,
+            ..Default::default()
         })
         .unwrap();
     wait(|| cluster.manager.cluster_status().workers.is_empty()).await;
     assert_eq!(cluster.manager.cluster_max_concurrent_jobs(), 0);
     cluster.finish().await
 }
+#[tokio::test]
+async fn hot_update_replaces_local_session_with_new_thread_count() {
+    let server = Server::new(0).await;
+    let cluster = Cluster::start(&server, 2).await;
+    let manager = &cluster.manager;
+    manager
+        .update_site_settings(UpdateSiteSettingsInput {
+            idle_timeout_secs: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = cluster.submit();
+    respond(server.request().await.0, &["to_raw_number(volume)"]).await;
+    assert_eq!(cluster.terminal(id).await.status, JobStatus::Completed);
+    let previous = manager.cluster_status().workers[0].clone();
+    assert_eq!(previous.hello.compute_threads, 2);
+    manager
+        .update_site_settings(UpdateSiteSettingsInput {
+            compute_threads: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    wait(|| {
+        let workers = manager.cluster_status().workers;
+        workers.len() == 1
+            && workers[0].hello.session_id != previous.hello.session_id
+            && workers[0].hello.compute_threads == 1
+    })
+    .await;
+    cluster.finish().await;
+}
+
 #[tokio::test]
 async fn local_reuse_cancel_idle_and_daemon_drain() {
     let server = Server::new(0).await;

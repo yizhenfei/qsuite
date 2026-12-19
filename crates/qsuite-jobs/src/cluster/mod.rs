@@ -1,4 +1,10 @@
 mod backend;
+#[derive(Default)]
+pub(crate) struct Observations {
+    pub offline: HashMap<u64, String>,
+    pub failures: HashSet<i64>,
+    pub completed: HashMap<String, (u64, f64)>,
+}
 mod batch;
 mod scheduler;
 mod server;
@@ -36,6 +42,7 @@ pub enum WorkerState {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkerNodeSnapshot {
+    pub state_version: u64,
     pub worker_id: u64,
     pub hello: WorkerHello,
     pub peer_addr: SocketAddr,
@@ -72,6 +79,7 @@ struct Pending {
     reply: oneshot::Sender<Reply>,
 }
 struct Node {
+    state_version: u64,
     refilling: bool,
     manual: bool,
     control: mpsc::UnboundedSender<(u64, WsMessage)>,
@@ -90,9 +98,29 @@ impl Node {
         }
     }
     fn drain(&mut self, grace_secs: u64) {
+        if self.active() || self.manual {
+            self.state_version += 1;
+        }
         self.manual = false;
         self.state = WorkerState::Draining;
         self.send(MasterToWorker::Drain { grace_secs });
+    }
+    fn retire(&mut self, grace: u64) {
+        if self.active() || self.manual {
+            self.state_version += 1;
+            self.manual = false;
+            self.state = WorkerState::Draining;
+            if self.pending.is_empty() {
+                self.drain(grace);
+            }
+        }
+    }
+    fn complete(&mut self, id: u64, grace: u64) -> Option<Pending> {
+        let pending = self.pending.remove(&id)?;
+        if self.pending.is_empty() && !self.active() && !self.manual {
+            self.drain(grace);
+        }
+        Some(pending)
     }
     fn remote(&self) -> bool {
         self.hello.kind == WorkerKind::Remote
@@ -136,6 +164,7 @@ pub(crate) struct WorkerCluster {
     starting: AtomicBool,
     pool: SqlitePool,
     cost_writer: Mutex<()>,
+    pub(crate) observations: Mutex<Observations>,
     last_job_workers: Mutex<HashMap<i64, JobWorkers>>,
     nodes: Mutex<BTreeMap<u64, Node>>,
     seq: AtomicU64,
@@ -146,7 +175,8 @@ pub(crate) struct WorkerCluster {
     remote_addr: Mutex<Option<SocketAddr>>,
     server: WorkerServerConfig,
     token: String,
-    worker: WorkerConfig,
+    worker: Mutex<WorkerConfig>,
+    stale_child: AtomicBool,
     lightgbm: Option<PathBuf>,
     root: PathBuf,
     home: PathBuf,
@@ -181,6 +211,7 @@ impl WorkerCluster {
             scheduler: Mutex::new(ComputeScheduler::load(&pool)?),
             pool,
             cost_writer: Mutex::default(),
+            observations: Mutex::default(),
             scale_wake: Notify::new(),
             cloud_enabled: AtomicBool::new(
                 cfg.autoscaler.aliyun.is_some()
@@ -192,11 +223,12 @@ impl WorkerCluster {
             nodes: Mutex::default(),
             last_job_workers: Mutex::default(),
             seq: AtomicU64::new(1),
-            limit: AtomicUsize::new(limit),
+            limit: AtomicUsize::new(if cfg.worker.local_enabled { limit } else { 0 }),
             wake,
             updates: watch::channel(()).0,
             server,
-            worker: cfg.worker,
+            worker: Mutex::new(cfg.worker),
+            stale_child: AtomicBool::new(false),
             root: cfg.layout.market_dir(),
             lightgbm: cfg.lightgbm_library_path.clone(),
             home: cfg.layout.home_dir.clone(),
@@ -222,19 +254,38 @@ impl WorkerCluster {
         self.wake.notify_one()
     }
     fn local_limit(&self) -> usize {
-        if self.worker.local_enabled {
-            self.limit.load(Ordering::Acquire)
-        } else {
-            0
-        }
+        self.limit.load(Ordering::Acquire)
     }
-    pub(crate) fn set_limit(&self, limit: usize) {
+    #[cfg(test)]
+    pub(crate) fn set_limit(self: &Arc<Self>, limit: usize) {
+        let worker = *self.worker.lock().unwrap();
+        self.configure_local(worker, limit);
+    }
+    pub(crate) fn configure_local(self: &Arc<Self>, worker: WorkerConfig, limit: usize) {
+        let mut nodes = self.nodes.lock().unwrap();
+        let mut current = self.worker.lock().unwrap();
+        let limit = if worker.local_enabled { limit } else { 0 };
+        let rebuild = current.compute_threads != worker.compute_threads
+            || current.memory_limit_mb != worker.memory_limit_mb
+            || current.field_cache_mb != worker.field_cache_mb
+            || current.dedup_panel_cache_mb != worker.dedup_panel_cache_mb
+            || current.idle_timeout_secs != worker.idle_timeout_secs;
+        *current = worker;
         self.local_failed.store(false, Ordering::Release);
         self.limit.store(limit, Ordering::Release);
-        if limit == 0 {
-            self.drain_local()
+        if rebuild || limit == 0 {
+            self.stale_child.store(true, Ordering::Release);
+            for node in nodes.values_mut().filter(|n| !n.remote()) {
+                node.retire(self.grace);
+            }
         }
-        self.changed()
+        let restart = rebuild && nodes.values().any(|n| !n.remote());
+        drop(current);
+        drop(nodes);
+        self.changed();
+        if restart {
+            self.respawn_if_stale();
+        }
     }
     pub(crate) fn updates(&self) -> watch::Receiver<()> {
         self.updates.subscribe()
@@ -243,7 +294,7 @@ impl WorkerCluster {
     pub(crate) fn drain_worker(&self, worker_id: u64) {
         if let Some(node) = self.nodes.lock().unwrap().get_mut(&worker_id)
             && node.remote()
-            && node.active()
+            && (node.active() || node.manual)
         {
             node.drain(self.grace);
             self.changed();
@@ -251,21 +302,65 @@ impl WorkerCluster {
     }
 
     pub(crate) fn manual_drain(&self, worker_id: u64, drain: bool) -> bool {
+        self.control_worker(worker_id, None, None, drain).is_ok()
+    }
+
+    pub(crate) fn control_worker(
+        &self,
+        id: u64,
+        session: Option<&str>,
+        version: Option<u64>,
+        drain: bool,
+    ) -> crate::Result<WorkerNodeSnapshot> {
         let mut nodes = self.nodes.lock().unwrap();
-        let Some(n) = nodes.get_mut(&worker_id) else {
-            return false;
-        };
-        if (!n.active() && !n.manual) || (!n.remote() && self.local_limit() == 0) {
-            return false;
+        let n = nodes.get_mut(&id).ok_or(JobsError::NotFound("worker"))?;
+        if session.is_some_and(|s| s != n.hello.session_id)
+            || (!n.active() && !n.manual)
+            || (!n.remote() && self.local_limit() == 0)
+        {
+            return Err(JobsError::Conflict("worker session unavailable".into()));
         }
-        n.manual = drain;
-        n.state = if drain {
-            WorkerState::Draining
-        } else {
-            WorkerState::Active
-        };
+        if n.manual != drain {
+            if version.is_some_and(|v| v != n.state_version) {
+                return Err(JobsError::Conflict("worker state changed".into()));
+            }
+            n.state_version += 1;
+            n.manual = drain;
+            n.state = if drain {
+                WorkerState::Draining
+            } else {
+                WorkerState::Active
+            };
+            self.changed();
+        }
+        Ok(self
+            .snapshot_locked(&nodes)
+            .workers
+            .into_iter()
+            .find(|w| w.worker_id == id)
+            .unwrap())
+    }
+
+    pub(crate) fn release_worker(
+        &self,
+        id: u64,
+        session: &str,
+        version: Option<u64>,
+        persist: impl FnOnce(&[WorkerNodeSnapshot]) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        let mut nodes = self.nodes.lock().unwrap();
+        let n = nodes.get(&id).ok_or(JobsError::NotFound("worker"))?;
+        if !n.remote()
+            || n.hello.session_id != session
+            || (!n.active() && !n.manual)
+            || version.is_some_and(|v| v != n.state_version)
+        {
+            return Err(JobsError::Conflict("worker session unavailable".into()));
+        }
+        persist(&self.snapshot_locked(&nodes).workers)?;
+        nodes.get_mut(&id).unwrap().retire(self.grace);
         self.changed();
-        true
+        Ok(())
     }
     fn drain_local(&self) {
         for n in self
@@ -338,6 +433,7 @@ impl WorkerCluster {
                     id,
                     WorkerNodeSnapshot {
                         worker_id: id,
+                        state_version: n.state_version,
                         hello: n.hello.clone(),
                         peer_addr: n.peer,
                         connected_at: n.connected_at,
@@ -387,6 +483,7 @@ impl WorkerCluster {
     pub(crate) async fn shutdown(&self) {
         let limit = self.limit.swap(0, Ordering::AcqRel);
         self.drain_local();
+        self.changed();
         let mut child = self.child.lock().await;
         if timeout(Duration::from_secs(self.grace), child.join_next())
             .await
@@ -429,6 +526,11 @@ impl WorkerCluster {
         struct LocalMarket<'a> {
             dir: &'a std::path::Path,
         }
+        let worker = {
+            let current = self.worker.lock().unwrap();
+            self.stale_child.store(false, Ordering::Release);
+            *current
+        };
         let settings = toml::to_string(&LocalConfig {
             node: LocalNode {
                 master: addr,
@@ -436,7 +538,7 @@ impl WorkerCluster {
                 kind: "local",
             },
             market: LocalMarket { dir: &self.root },
-            worker: self.worker,
+            worker,
             lightgbm: self
                 .lightgbm
                 .as_deref()
@@ -474,6 +576,30 @@ impl WorkerCluster {
             cluster.starting.store(false, Ordering::Release);
         });
     }
+    fn respawn_if_stale(self: &Arc<Self>) {
+        if !self.stale_child.load(Ordering::Acquire) || self.local_limit() == 0 {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let cluster = self.clone();
+        runtime.spawn(async move {
+            let drain = AtomicBool::new(false);
+            for _ in 0..2 {
+                if !cluster.stale_child.load(Ordering::Acquire)
+                    || cluster.local_limit() == 0
+                    || *cluster.closing.borrow()
+                {
+                    break;
+                }
+                if let Err(error) = cluster.ensure_local(&drain).await {
+                    tracing::warn!(%error, "local worker restart failed");
+                    break;
+                }
+            }
+        });
+    }
     async fn ensure_local(&self, drain: &AtomicBool) -> Result<(), ProtoError> {
         let result = self.register_local(drain).await;
         if !matches!(result, Err(ProtoError::Cancelled)) {
@@ -495,6 +621,18 @@ impl WorkerCluster {
                 .any(|n| !n.remote() && (n.active() || n.manual))
         {
             return Ok(());
+        }
+        while self
+            .nodes
+            .lock()
+            .unwrap()
+            .values()
+            .any(|n| !n.remote() && !n.pending.is_empty())
+        {
+            if self.local_limit() == 0 || *self.closing.borrow() {
+                return Ok(());
+            }
+            let _ = updates.changed().await;
         }
         let _ = child.try_join_next();
         let started = child.is_empty();

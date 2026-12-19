@@ -40,6 +40,8 @@ mod combine_runs;
 pub use combine_runs::CombineRunListFilter;
 mod background;
 mod backtests;
+mod control;
+mod monitor;
 mod strategies;
 mod tasks;
 pub use TaskManager as JobManager;
@@ -60,6 +62,7 @@ struct Inner {
     cfg: JobsConfig,
     autoscaler: crate::autoscaler::CloudAutoscaler,
     runtime: std::sync::RwLock<SiteSettingsValues>,
+    provider_changes: Mutex<()>,
     scheduler: tokio::sync::Mutex<()>,
     daemon: std::sync::atomic::AtomicBool,
     cluster: Arc<crate::cluster::WorkerCluster>,
@@ -87,6 +90,12 @@ struct Inner {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SiteSettingsValues {
+    pub state_version: i64,
+    pub compute_threads: Option<usize>,
+    pub memory_limit_mb: Option<u64>,
+    pub field_cache_mb: Option<u64>,
+    pub dedup_panel_cache_mb: Option<u64>,
+    pub idle_timeout_secs: u64,
     pub max_active_tasks: u32,
     pub local_enabled: bool,
     pub max_concurrent_jobs: usize,
@@ -96,6 +105,12 @@ pub struct SiteSettingsValues {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SiteSettings {
+    pub state_version: i64,
+    pub compute_threads: Option<usize>,
+    pub memory_limit_mb: Option<u64>,
+    pub field_cache_mb: Option<u64>,
+    pub dedup_panel_cache_mb: Option<u64>,
+    pub idle_timeout_secs: u64,
     pub max_active_tasks: u32,
     pub local_enabled: bool,
     pub max_concurrent_jobs: usize,
@@ -104,13 +119,104 @@ pub struct SiteSettings {
     pub defaults: SiteSettingsValues,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateSiteSettingsInput {
+    #[serde(alias = "expected_state_version")]
+    pub state_version: Option<i64>,
+    pub compute_threads: Option<usize>,
+    pub memory_limit_mb: Option<u64>,
+    pub field_cache_mb: Option<u64>,
+    pub dedup_panel_cache_mb: Option<u64>,
+    pub idle_timeout_secs: Option<u64>,
     pub max_active_tasks: Option<u32>,
     pub local_enabled: Option<bool>,
     pub max_concurrent_jobs: Option<usize>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub usd_to_cny: Option<Decimal>,
+}
+
+impl SiteSettingsValues {
+    fn resolve(cfg: &JobsConfig, saved: &crate::store::SiteSettingsOverride) -> Self {
+        let limit = saved.max_concurrent_jobs.unwrap_or(cfg.max_concurrent_jobs);
+        let enabled = saved
+            .local_enabled
+            .unwrap_or(cfg.worker.local_enabled && limit > 0);
+        Self {
+            state_version: saved.state_version.max(1),
+            max_active_tasks: saved.max_active_tasks.unwrap_or(32),
+            local_enabled: enabled,
+            max_concurrent_jobs: if enabled { limit.max(1) } else { 0 },
+            compute_threads: saved.compute_threads.or(cfg.worker.compute_threads),
+            memory_limit_mb: saved.memory_limit_mb.or(cfg.worker.memory_limit_mb),
+            field_cache_mb: saved.field_cache_mb.or(cfg.worker.field_cache_mb),
+            dedup_panel_cache_mb: saved
+                .dedup_panel_cache_mb
+                .or(cfg.worker.dedup_panel_cache_mb),
+            idle_timeout_secs: saved
+                .idle_timeout_secs
+                .unwrap_or(cfg.worker.idle_timeout_secs),
+            usd_to_cny: saved.usd_to_cny.unwrap_or(cfg.usd_to_cny),
+        }
+    }
+
+    fn worker(&self) -> qsuite_storage::config::WorkerConfig {
+        qsuite_storage::config::WorkerConfig {
+            local_enabled: self.local_enabled,
+            compute_threads: self.compute_threads,
+            memory_limit_mb: self.memory_limit_mb,
+            field_cache_mb: self.field_cache_mb,
+            dedup_panel_cache_mb: self.dedup_panel_cache_mb,
+            idle_timeout_secs: self.idle_timeout_secs,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let invalid = |field: &str| JobsError::Invalid(format!("{field} out of range"));
+        if self.max_active_tasks == 0 {
+            return Err(invalid("max_active_tasks"));
+        }
+        if self
+            .compute_threads
+            .is_some_and(|n| n == 0 || n > i64::MAX as usize)
+        {
+            return Err(invalid("compute_threads"));
+        }
+        if self
+            .memory_limit_mb
+            .is_some_and(|n| !(512..=i64::MAX as u64).contains(&n))
+        {
+            return Err(invalid("memory_limit_mb"));
+        }
+        let cap = self.memory_limit_mb.unwrap_or(i64::MAX as u64);
+        let field = self.field_cache_mb.unwrap_or(0);
+        if field > cap {
+            return Err(invalid("field_cache_mb"));
+        }
+        if self.dedup_panel_cache_mb.unwrap_or(0) > cap - field {
+            return Err(invalid("dedup_panel_cache_mb + field_cache_mb"));
+        }
+        if self.idle_timeout_secs > i64::MAX as u64 {
+            return Err(invalid("idle_timeout_secs"));
+        }
+        Ok(())
+    }
+
+    fn view(&self, cfg: &JobsConfig) -> SiteSettings {
+        SiteSettings {
+            state_version: self.state_version,
+            max_active_tasks: self.max_active_tasks,
+            local_enabled: self.local_enabled,
+            compute_threads: self.compute_threads,
+            memory_limit_mb: self.memory_limit_mb,
+            field_cache_mb: self.field_cache_mb,
+            dedup_panel_cache_mb: self.dedup_panel_cache_mb,
+            idle_timeout_secs: self.idle_timeout_secs,
+            max_concurrent_jobs: self.max_concurrent_jobs,
+            usd_to_cny: self.usd_to_cny,
+            defaults: Self::resolve(cfg, &Default::default()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -293,23 +399,14 @@ impl JobManager {
             .collect();
         store.backfill_efforts(efforts)?;
         let saved = store.get_site_settings()?;
-        let legacy = saved
-            .max_concurrent_jobs
-            .filter(|&n| n <= 64)
-            .unwrap_or(cfg.max_concurrent_jobs);
-        let runtime = SiteSettingsValues {
-            max_active_tasks: saved.max_active_tasks.filter(|&n| n > 0).unwrap_or(32),
-            local_enabled: legacy > 0,
-            max_concurrent_jobs: legacy,
-            usd_to_cny: saved
-                .usd_to_cny
-                .filter(|rate| *rate > Decimal::ZERO)
-                .unwrap_or(cfg.usd_to_cny),
-        };
+        let runtime = SiteSettingsValues::resolve(&cfg, &saved);
+        runtime.validate()?;
         let market_data = DataStore::new(cfg.layout.market_dir());
         let wake = Arc::new(Notify::new());
+        let mut effective = cfg.clone();
+        effective.worker = runtime.worker();
         let cluster = crate::cluster::WorkerCluster::new(
-            &cfg,
+            &effective,
             store.pool().clone(),
             runtime.max_concurrent_jobs,
             wake.clone(),
@@ -333,6 +430,7 @@ impl JobManager {
                 autoscaler: crate::autoscaler::CloudAutoscaler::new(&cfg, &store)?,
                 cfg,
                 runtime: std::sync::RwLock::new(runtime),
+                provider_changes: Mutex::new(()),
                 codex_probe_cache: Mutex::default(),
                 scheduler: tokio::sync::Mutex::new(()),
                 daemon: Default::default(),
@@ -525,17 +623,68 @@ impl JobManager {
         &self,
         input: crate::UpdateAutoscalerSettingsInput,
     ) -> Result<crate::AutoscalerSnapshot> {
-        self.change_autoscaler(input, false).await
+        self.change_autoscaler(input, None).await
     }
 
     pub async fn release_all_autoscaler_instances(&self) -> Result<crate::AutoscalerSnapshot> {
-        self.change_autoscaler(Default::default(), true).await
+        self.release_all(crate::ReleaseAllInput {
+            op_id: Some(format!(
+                "release-{}",
+                Utc::now().timestamp_nanos_opt().unwrap()
+            )),
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn release_all(
+        &self,
+        input: crate::ReleaseAllInput,
+    ) -> Result<crate::AutoscalerSnapshot> {
+        let mut input = input;
+        if !input.preview && input.op_id.is_none() && self.inner.cfg.autoscaler.aliyun.is_none() {
+            input.op_id = Some(format!("disabled-{}", Utc::now().timestamp_micros()));
+        }
+        self.change_autoscaler(Default::default(), Some(input))
+            .await
+    }
+
+    pub async fn worker_action(
+        &self,
+        id: u64,
+        action: &str,
+        input: crate::WorkerActionInput,
+    ) -> Result<crate::WorkerActionResult> {
+        if input.session_id.trim().is_empty() {
+            return Err(JobsError::Invalid("session_id is required".into()));
+        }
+        match action {
+            "drain" | "resume" => {
+                let worker = self.inner.cluster.control_worker(
+                    id,
+                    Some(&input.session_id),
+                    input.state_version,
+                    action == "drain",
+                )?;
+                Ok(crate::WorkerActionResult::Worker(Box::new(worker)))
+            }
+            "release" => {
+                self.blocking(move |m| {
+                    m.inner
+                        .autoscaler
+                        .release_worker(m.store(), &m.inner.cluster, id, input)
+                        .map(crate::WorkerActionResult::Release)
+                })
+                .await
+            }
+            _ => Err(JobsError::Invalid("unknown worker action".into())),
+        }
     }
 
     async fn change_autoscaler(
         &self,
         input: crate::UpdateAutoscalerSettingsInput,
-        release: bool,
+        release: Option<crate::ReleaseAllInput>,
     ) -> Result<crate::AutoscalerSnapshot> {
         self.blocking(move |m| {
             m.inner.autoscaler.update(
@@ -576,24 +725,28 @@ impl JobManager {
     }
 
     pub fn site_settings(&self) -> SiteSettings {
-        let current = self
-            .inner
-            .runtime
-            .read()
-            .expect("site settings lock")
-            .clone();
-        SiteSettings {
-            max_active_tasks: current.max_active_tasks,
-            local_enabled: current.local_enabled,
-            max_concurrent_jobs: current.max_concurrent_jobs,
-            usd_to_cny: current.usd_to_cny,
-            defaults: SiteSettingsValues {
-                max_active_tasks: 32,
-                local_enabled: self.inner.cfg.max_concurrent_jobs > 0,
-                max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
-                usd_to_cny: self.inner.cfg.usd_to_cny,
-            },
-        }
+        self.inner.runtime.read().unwrap().view(&self.inner.cfg)
+    }
+
+    pub fn create_provider(
+        &self,
+        input: &crate::LlmProviderInput,
+    ) -> Result<crate::LlmProviderRecord> {
+        let _guard = self.inner.provider_changes.lock().unwrap();
+        let provider = self.store().create_provider(input)?;
+        self.inner.wake.notify_one();
+        Ok(provider)
+    }
+
+    pub fn update_provider(
+        &self,
+        id: &str,
+        input: &crate::LlmProviderInput,
+    ) -> Result<crate::LlmProviderRecord> {
+        let _guard = self.inner.provider_changes.lock().unwrap();
+        let provider = self.store().update_provider(id, input)?;
+        self.inner.wake.notify_one();
+        Ok(provider)
     }
 
     pub fn update_site_settings(&self, input: UpdateSiteSettingsInput) -> Result<SiteSettings> {
@@ -610,47 +763,34 @@ impl JobManager {
             return Err(JobsError::Invalid("usd_to_cny must be positive".into()));
         }
         let mut runtime = self.inner.runtime.write().expect("site settings lock");
-        if input.max_active_tasks == Some(0) {
-            return Err(JobsError::Invalid(
-                "max_active_tasks must be positive".into(),
-            ));
+        if input
+            .state_version
+            .is_some_and(|v| v != runtime.state_version)
+        {
+            return Err(JobsError::Conflict("site settings changed".into()));
         }
-        let local = input
-            .max_concurrent_jobs
-            .unwrap_or(runtime.max_concurrent_jobs);
-        let local = match input.local_enabled {
-            Some(false) => 0,
-            Some(true) => local.max(1),
-            None => local,
-        };
-        let next = SiteSettingsValues {
-            local_enabled: local > 0,
-            max_concurrent_jobs: local,
-            max_active_tasks: input.max_active_tasks.unwrap_or(runtime.max_active_tasks),
-            usd_to_cny: input.usd_to_cny.unwrap_or(runtime.usd_to_cny),
-        };
-        let saved = crate::store::SiteSettingsOverride {
-            max_active_tasks: Some(next.max_active_tasks),
-            max_concurrent_jobs: Some(next.max_concurrent_jobs),
-            usd_to_cny: Some(next.usd_to_cny),
-        };
+        let mut saved = self.store().get_site_settings()?;
+        saved.state_version = runtime.state_version + 1;
+        saved.max_active_tasks = input.max_active_tasks.or(saved.max_active_tasks);
+        saved.max_concurrent_jobs = input.max_concurrent_jobs.or(saved.max_concurrent_jobs);
+        saved.local_enabled = input
+            .local_enabled
+            .or_else(|| input.max_concurrent_jobs.map(|n| n > 0))
+            .or(saved.local_enabled);
+        saved.compute_threads = input.compute_threads.or(saved.compute_threads);
+        saved.memory_limit_mb = input.memory_limit_mb.or(saved.memory_limit_mb);
+        saved.field_cache_mb = input.field_cache_mb.or(saved.field_cache_mb);
+        saved.dedup_panel_cache_mb = input.dedup_panel_cache_mb.or(saved.dedup_panel_cache_mb);
+        saved.idle_timeout_secs = input.idle_timeout_secs.or(saved.idle_timeout_secs);
+        saved.usd_to_cny = input.usd_to_cny.or(saved.usd_to_cny);
+        let next = SiteSettingsValues::resolve(&self.inner.cfg, &saved);
+        next.validate()?;
         self.store().set_site_settings(&saved)?;
-        *runtime = next.clone();
-        self.inner.cluster.set_limit(next.max_concurrent_jobs);
-        drop(runtime);
-        self.inner.wake.notify_one();
-        Ok(SiteSettings {
-            max_active_tasks: next.max_active_tasks,
-            local_enabled: next.local_enabled,
-            max_concurrent_jobs: next.max_concurrent_jobs,
-            usd_to_cny: next.usd_to_cny,
-            defaults: SiteSettingsValues {
-                max_active_tasks: 32,
-                local_enabled: self.inner.cfg.max_concurrent_jobs > 0,
-                max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
-                usd_to_cny: self.inner.cfg.usd_to_cny,
-            },
-        })
+        self.inner
+            .cluster
+            .configure_local(next.worker(), next.max_concurrent_jobs);
+        *runtime = next;
+        Ok(runtime.view(&self.inner.cfg))
     }
 
     pub fn status(&self) -> Result<ServiceStatus> {
@@ -1072,6 +1212,9 @@ impl JobManager {
         self.blocking(|m| m.recover_running_jobs()).await?;
         let mut listeners = self.inner.cluster.serve().await?;
         let mut services = JoinSet::new();
+        let observer = self.clone();
+        let stop = self.inner.seed_shutdown.subscribe();
+        services.spawn(async move { observer.monitor(stop).await });
         if self.inner.cfg.autoscaler.aliyun.is_some() {
             let manager = self.clone();
             let stop = self.inner.seed_shutdown.subscribe();

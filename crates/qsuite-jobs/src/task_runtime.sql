@@ -1,3 +1,8 @@
+CREATE TRIGGER IF NOT EXISTS task_display_event AFTER UPDATE OF stage,wait_reason ON tasks
+WHEN NEW.stage IS NOT OLD.stage OR NEW.wait_reason IS NOT OLD.wait_reason BEGIN
+INSERT INTO task_events(task_id,run_epoch,event_kind,stage,wait_reason,created_at)
+VALUES(NEW.task_id,NEW.run_epoch,CASE WHEN NEW.stage IS NOT OLD.stage THEN 'stage' ELSE 'wait' END,NEW.stage,NEW.wait_reason,NEW.updated_at);
+END;
 CREATE TABLE IF NOT EXISTS task_retries(
     source_task_id INTEGER NOT NULL REFERENCES tasks(task_id),
     op_id TEXT NOT NULL,

@@ -247,7 +247,7 @@ impl TaskManager {
             }
             let caps = Business(task.kind).capabilities();
             let next = match (task.status, action) {
-                (Queued,Pausing) if caps.supports_pause && expected.is_none()=>{
+(Queued,Pausing) if caps.supports_pause=>{
                     tx.execute("UPDATE tasks SET status='paused',state_version=state_version+1,updated_at=? WHERE task_id=? AND state_version=? AND status='queued'",params![now(),id,version])?;
                     return current(tx,id)
                 }
@@ -577,6 +577,14 @@ impl TaskManager {
         Ok(())
     }
     pub fn retry(&self, id: i64, op_id: &str) -> Result<TaskRecord> {
+        self.retry_checked(id, op_id, None)
+    }
+    pub(super) fn retry_checked(
+        &self,
+        id: i64,
+        op_id: &str,
+        version: Option<i64>,
+    ) -> Result<TaskRecord> {
         if op_id.trim().is_empty() {
             return Err(JobsError::Invalid("op_id required".into()));
         }
@@ -585,6 +593,7 @@ impl TaskManager {
                 return current(tx,existing)
             }
             let old=current(tx,id)?;
+if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
             if !matches!(old.status,Cancelled|Completed|Failed){return Err(conflict(id))}
             let stamp=now();
             let new=TaskStore::create_task_in(tx,old.kind,&old.title,old.study_id,old.priority,Some(id),&stamp)?;

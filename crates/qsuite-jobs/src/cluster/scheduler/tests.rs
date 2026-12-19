@@ -261,6 +261,7 @@ fn node(id: u64, threads: usize) -> (Node, mpsc::UnboundedReceiver<(u64, WsMessa
     };
     (
         Node {
+            state_version: 1,
             hello,
             control: tx.clone(),
             tx,
@@ -280,6 +281,55 @@ fn attach(c: &WorkerCluster, id: u64) -> mpsc::UnboundedReceiver<(u64, WsMessage
     c.nodes.lock().unwrap().insert(id, n);
     rx
 }
+#[test]
+fn resource_update_waits_for_last_batch_and_cannot_be_resumed() {
+    let (_dir, cluster) = cluster();
+    let mut local = attach(&cluster, 1);
+    let mut remote = attach(&cluster, 2);
+    let (reply, _rx) = oneshot::channel();
+    cluster
+        .nodes
+        .lock()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .pending
+        .insert(
+            10,
+            Pending {
+                load: None,
+                progress_tx: None,
+                workload: WorkloadId::CurationRun(1),
+                reply,
+            },
+        );
+    let mut cfg = *cluster.worker.lock().unwrap();
+    cluster.configure_local(cfg, 2);
+    assert_eq!(cluster.snapshot().workers[0].state, WorkerState::Active);
+    cfg.compute_threads = Some(3);
+    cluster.configure_local(cfg, 2);
+    assert!(!cluster.manual_drain(1, false));
+    assert_eq!(cluster.snapshot().workers[0].state, WorkerState::Draining);
+    assert!(local.try_recv().is_err());
+    cluster
+        .nodes
+        .lock()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .complete(10, cluster.grace)
+        .unwrap();
+    let (_, WsMessage::Binary(frame)) = local.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(matches!(
+        MasterToWorker::decode(&frame).unwrap(),
+        MasterToWorker::Drain { .. }
+    ));
+    assert!(remote.try_recv().is_err());
+    assert_eq!(cluster.worker.lock().unwrap().compute_threads, Some(3));
+}
+
 fn backend(c: &Arc<WorkerCluster>) -> ClusterComputeBackend {
     ClusterComputeBackend::new(
         c.clone(),

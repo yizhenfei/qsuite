@@ -890,6 +890,8 @@ pub enum JobSortOrder {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoscalerSettingsOverride {
+    #[serde(default, alias = "expected_state_version")]
+    pub state_version: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale_up_debounce_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -913,6 +915,14 @@ pub struct AutoscalerSettingsOverride {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SiteSettingsOverride {
+    #[serde(default)]
+    pub state_version: i64,
+    pub local_enabled: Option<bool>,
+    pub compute_threads: Option<usize>,
+    pub memory_limit_mb: Option<u64>,
+    pub field_cache_mb: Option<u64>,
+    pub dedup_panel_cache_mb: Option<u64>,
+    pub idle_timeout_secs: Option<u64>,
     #[serde(default)]
     pub max_active_tasks: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1820,15 +1830,44 @@ impl Store {
         self.get_settings("autoscaler_release_pending")
     }
 
+    pub(crate) fn release_receipt(&self, op_id: &str) -> Result<Option<crate::ReleaseSummary>> {
+        self.get_settings(&format!("autoscaler_release/{op_id}"))
+    }
+
+    pub(crate) fn save_release_in(
+        tx: &rusqlite::Transaction<'_>,
+        summary: &crate::ReleaseSummary,
+    ) -> Result<()> {
+        let inserted = tx.execute(
+            "INSERT INTO settings(key,value_json,updated_at)
+             SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM cloud_instance_ops WHERE op_id=?4)
+             ON CONFLICT(key) DO NOTHING",
+            params![
+                format!("autoscaler_release/{}", summary.op_id),
+                serde_json::to_string(summary)?,
+                now(),
+                summary.op_id,
+            ],
+        )?;
+        if inserted == 0 {
+            return Err(JobsError::Conflict("op_id already used".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn save_autoscaler_change(
         &self,
         value: &AutoscalerSettingsOverride,
-        release: bool,
+        release: Option<&crate::ReleaseSummary>,
+        configured: bool,
     ) -> Result<()> {
         let raw = serde_json::to_string(value)?;
         self.pool.write_tx(|tx| {
             Self::set_settings_in(tx, "autoscaler_settings", &raw)?;
-            if release {
+            if let Some(summary) = release {
+                Self::save_release_in(tx, summary)?;
+            }
+            if release.is_some() && configured {
                 Self::set_settings_in(tx, "autoscaler_release_pending", "true")?;
             }
             Ok(())

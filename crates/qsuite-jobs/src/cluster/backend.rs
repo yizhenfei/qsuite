@@ -133,7 +133,8 @@ impl Dispatch {
             return Ok(());
         };
         if !n.active() || n.hello.session_id != a.session_id {
-            n.pending.remove(&a.req_id);
+            n.complete(a.req_id, self.cluster.grace);
+            self.cluster.updates.send_replace(());
         } else if n.tx.send((a.req_id, WsMessage::Binary(frame))).is_err() {
             nodes.remove(&a.worker);
             self.cluster.changed();
@@ -162,6 +163,16 @@ impl Dispatch {
         }
         let mut c = a.chunk;
         c.failures += 1;
+        if c.failures >= 3
+            && let Some(id) = self.workload.task_id()
+        {
+            self.cluster
+                .observations
+                .lock()
+                .unwrap()
+                .failures
+                .insert(id);
+        }
         if c.failures >= 4 {
             return Err(error);
         }
@@ -347,7 +358,8 @@ impl Dispatch {
                 if let Some((a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
                     if let Err(e) = self.send(&input, &a) {
                         if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
-                            n.pending.remove(&a.req_id);
+                            n.complete(a.req_id, cluster.grace);
+                            cluster.updates.send_replace(());
                         }
                         return Err(e);
                     }
@@ -473,7 +485,8 @@ impl ClusterComputeBackend {
                     Ok(Err(_)) => Ok(()),
                     Err(_) => {
                         if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&id) {
-                            n.pending.remove(&req_id);
+                            n.complete(req_id, cluster.grace);
+                            cluster.updates.send_replace(());
                         }
                         Err(ProtoError::Storage("finalize timed out".into()))
                     }

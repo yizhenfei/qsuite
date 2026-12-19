@@ -130,13 +130,13 @@ impl Journal {
         };
         self.pool.write_tx(|tx| -> qsuite_storage::Result<()> {
             TaskStore::record_autoscaler_event_in(tx, &event)?;
-            alert(tx, "capacity_limit", cap_alert)
+            alert(tx, "capacity_capped", cap_alert)
         })?;
         Ok(())
     }
     pub fn failure_alert(&self, active: bool) -> Result<()> {
         self.pool
-            .write_tx(|tx| alert(tx, "cloud_operation_failed", active))?;
+            .write_tx(|tx| alert(tx, "cloud_op_failed", active))?;
         Ok(())
     }
 }

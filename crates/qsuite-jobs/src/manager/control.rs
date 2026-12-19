@@ -1,0 +1,227 @@
+use super::{JobsError, Result, TaskManager};
+use qsuite_storage::tasks::TaskPriority;
+use rusqlite::{Connection, params, types::ValueRef};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+type Filters = BTreeMap<String, String>;
+fn invalid(field: &str) -> JobsError {
+    JobsError::Invalid(format!("invalid {field}"))
+}
+fn number(q: &Filters, k: &str, default: i64, min: i64, max: i64) -> Result<i64> {
+    match q.get(k) {
+        None => Ok(default),
+        Some(s) => s
+            .parse()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or_else(|| invalid(k)),
+    }
+}
+fn choice<'a>(q: &'a Filters, key: &str, options: &[&str]) -> Result<Option<&'a str>> {
+    let v = q.get(key).map(String::as_str);
+    if v.is_some_and(|s| !options.contains(&s)) {
+        return Err(invalid(key));
+    }
+    Ok(v)
+}
+fn priority(s: &str) -> Result<(TaskPriority, i64)> {
+    match s {
+        "high" | "4" => Ok((TaskPriority::High, 4)),
+        "normal" | "2" => Ok((TaskPriority::Normal, 2)),
+        "low" | "1" => Ok((TaskPriority::Low, 1)),
+        _ => Err(invalid("priority")),
+    }
+}
+fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Value>> {
+    let mut st = db.prepare(sql)?;
+    let cols: Vec<_> = st.column_names().into_iter().map(String::from).collect();
+    Ok(st
+        .query_map(args, |row| {
+            let mut obj = json!({});
+            for (i, key) in cols.iter().enumerate() {
+                obj[key] = match row.get_ref(i)? {
+                    ValueRef::Integer(n) => json!(n),
+                    ValueRef::Real(n) => json!(n),
+                    ValueRef::Text(_) => json!(row.get::<_, String>(i)?),
+                    _ => Value::Null,
+                };
+            }
+            Ok(obj)
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd FROM tasks t LEFT JOIN task_stats s USING(task_id)";
+fn decorate(t: &mut Value) {
+    let actions: &[&str] = match (t["status"].as_str(), t["kind"].as_str()) {
+        (Some("running" | "queued"), Some("curation")) => &["pause", "cancel"],
+        (Some("paused"), Some("curation")) => &["resume", "cancel"],
+        (Some("queued" | "running" | "pausing" | "paused"), _) => &["cancel"],
+        (Some("completed" | "failed" | "cancelled"), _) => &["retry"],
+        _ => &[],
+    };
+    t["allowed_actions"] = json!(actions);
+    t["progress"] =
+        json!({"done":t["progress_done"],"total":t["progress_total"],"unit":t["progress_unit"]});
+    let path = match t["kind"].as_str() {
+        Some("mining") => "jobs".into(),
+        Some("curation") => "background-tasks".into(),
+        Some("seed") => format!("studies/{}/seed-runs", t["study_id"]),
+        Some("combine") => format!("studies/{}/combine-runs", t["study_id"]),
+        _ => "backtests".into(),
+    };
+    t["detail_route"] = json!(format!("/api/{path}/{}", t["task_id"]));
+}
+impl TaskManager {
+    pub fn task_view(&self, id: i64) -> Result<Value> {
+        let mut t = rows(
+            &self.db_pool().read(),
+            &format!("{TASK} WHERE t.task_id=?"),
+            [id],
+        )?
+        .pop()
+        .ok_or(JobsError::NotFound("task"))?;
+        decorate(&mut t);
+        Ok(t)
+    }
+    pub fn task_command(&self, id: i64, action: &str, body: &Value) -> Result<Value> {
+        let v = body["expected_state_version"]
+            .as_i64()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| invalid("expected_state_version"))?;
+        let task = match action {
+            "pause" => self.pause(id, v)?,
+            "resume" => self.resume(id, v)?,
+            "cancel" => self.cancel(id, v)?,
+            "retry" => self.retry_checked(
+                id,
+                body["op_id"]
+                    .as_str()
+                    .filter(|s| s.len() <= 128)
+                    .ok_or_else(|| invalid("op_id"))?,
+                Some(v),
+            )?,
+            "priority" => {
+                let p = &body["priority"];
+                self.set_priority(id, priority(p.as_str().unwrap_or(&p.to_string()))?.0, v)?
+            }
+            _ => return Err(invalid("action")),
+        };
+        self.task_view(task.task_id)
+    }
+    pub fn task_page(&self, q: &Filters) -> Result<Value> {
+        let kind = choice(
+            q,
+            "kind",
+            &["mining", "seed", "combine", "curation", "backtest"],
+        )?;
+        let statuses = [
+            "queued",
+            "running",
+            "pausing",
+            "paused",
+            "cancelling",
+            "cancelled",
+            "completed",
+            "failed",
+        ];
+        let status = choice(q, "status", &statuses)?;
+        let study = number(q, "study_id", 0, 1, i64::MAX)?;
+        let p = q
+            .get("priority")
+            .map(|s| priority(s))
+            .transpose()?
+            .map(|a| a.1);
+        let search = q.get("q");
+        let page = number(q, "page", 1, 1, 100000000)?;
+        let limit = number(q, "limit", number(q, "page_size", 50, 1, 200)?, 1, 200)?;
+        let offset = number(q, "offset", (page - 1) * limit, 0, i64::MAX)?;
+        let filter = "WHERE (?1 IS NULL OR kind=?1) AND (?2=0 OR study_id=?2) AND (?3 IS NULL OR priority=?3) AND (?4 IS NULL OR instr(lower(title),lower(?4)) OR cast(t.task_id AS TEXT)=?4)";
+        let conn = self.db_pool().read();
+        let db = conn.unchecked_transaction()?;
+        let mut counts = json!({});
+        for s in statuses {
+            counts[s] = json!(0);
+        }
+        let mut total = 0;
+        for r in rows(
+            &db,
+            &format!("SELECT status,count(*) n FROM tasks t {filter} GROUP BY status"),
+            params![kind, study, p, search],
+        )? {
+            let s = r["status"].as_str().unwrap();
+            counts[s] = r["n"].clone();
+            if status.is_none_or(|v| s == v) {
+                total += r["n"].as_i64().unwrap();
+            }
+        }
+        let mut items = rows(
+            &db,
+            &format!(
+                "{TASK} {filter} AND (?5 IS NULL OR status=?5) ORDER BY t.task_id DESC LIMIT ?6 OFFSET ?7"
+            ),
+            params![kind, study, p, search, status, limit, offset],
+        )?;
+        items.iter_mut().for_each(decorate);
+        Ok(json!({"items":items,"total":total,"status_counts":counts,"page":page,"limit":limit}))
+    }
+    pub fn event_page(&self, id: Option<i64>, q: &Filters) -> Result<Value> {
+        let after = number(q, "after_event_id", 0, 0, i64::MAX)?;
+        let limit = number(q, "limit", 100, 1, 500)?;
+        let items = if let Some(id) = id {
+            self.task(id)?;
+            rows(
+                &self.db_pool().read(),
+                "SELECT event_id,task_id,run_epoch,event_kind,actor,from_status,to_status,stage,wait_reason,created_at FROM task_events WHERE task_id=? AND event_id>? ORDER BY event_id LIMIT ?",
+                params![id, after, limit],
+            )?
+        } else {
+            rows(
+                &self.db_pool().read(),
+                "SELECT * FROM autoscaler_events WHERE event_id>? ORDER BY event_id LIMIT ?",
+                [after, limit],
+            )?
+        };
+        Ok(json!({"items":items,"next_after_event_id":items.last().map(|r|&r["event_id"])}))
+    }
+    pub fn alert_page(&self, q: &Filters) -> Result<Value> {
+        let status = choice(q, "status", &["active", "resolved"])?;
+        let limit = number(q, "limit", 100, 1, 500)?;
+        let since = time(q, "since")?;
+        let items = rows(
+            &self.db_pool().read(),
+            "SELECT alert_id,target_kind,target_id,alert_reason,severity,status,occurrence_count,first_seen_at,last_seen_at,resolved_at FROM system_alerts WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR target_kind=?2) AND (?3 IS NULL OR target_id=?3) AND (?4 IS NULL OR julianday(last_seen_at)>=julianday(?4)) ORDER BY last_seen_at DESC,alert_id DESC LIMIT ?5",
+            params![
+                status,
+                q.get("target_kind"),
+                q.get("target_id"),
+                since,
+                limit
+            ],
+        )?;
+        Ok(json!({"items":items}))
+    }
+    pub fn metric_series(&self, id: &str, q: &Filters) -> Result<Value> {
+        let g = choice(q, "granularity", &["1m", "1h"])?.unwrap_or("1m");
+        let from = time(q, "from")?;
+        let to = time(q, "to")?;
+        if matches!((&from,&to),(Some(a),Some(b)) if a>=b) {
+            return Err(invalid("to"));
+        }
+        let items = rows(
+            &self.db_pool().read(),
+            "SELECT *,sample_secs/(CASE WHEN granularity='1m' THEN 60.0 ELSE 3600.0 END) coverage_ratio,busy_thread_secs/nullif(capacity_thread_secs,0) utilization_weighted,remaining_core_secs_weighted/nullif(sample_secs,0) remaining_core_secs_avg,1.0*cache_hits/nullif(cache_requests,0) cache_hit_ratio FROM worker_metrics WHERE granularity=?1 AND worker_id=?2 AND (?3 IS NULL OR julianday(bucket_utc)>=julianday(?3)) AND (?4 IS NULL OR julianday(bucket_utc)<julianday(?4)) ORDER BY bucket_utc",
+            params![g, id, from, to],
+        )?;
+        Ok(json!({"items":items}))
+    }
+}
+fn time(q: &Filters, key: &str) -> Result<Option<String>> {
+    q.get(key)
+        .map(|s| {
+            s.parse::<chrono::DateTime<chrono::Utc>>()
+                .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+                .map_err(|_| invalid(key))
+        })
+        .transpose()
+}

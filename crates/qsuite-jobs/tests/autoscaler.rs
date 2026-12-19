@@ -52,7 +52,7 @@ fn instance(id: &str, name: &str) -> Value {
     json!({
         "InstanceId":id,"InstanceName":format!("instance-{name}"),"HostName":name,
         "InstanceType":"ecs.c8a.4xlarge","ZoneId":"cn-test-a","Status":"Running",
-        "VpcAttributes":{"VSwitchId":"vsw-a","PrivateIpAddress":{"IpAddress":["10.0.0.2"]}},
+        "VpcAttributes":{"VSwitchId":"vsw-a","PrivateIpAddress":{"IpAddress":["127.0.0.1"]}},
         "Cpu":16,"Memory":32768,"InstanceChargeType":"PostPaid","SpotStrategy":"SpotAsPriceGo",
         "CreationTime":Utc::now().to_rfc3339(),
         "Tags":{"Tag":[{"TagKey":"qsuite:managed","TagValue":"cloud-worker"},{"TagKey":"qsuite:cluster","TagValue":"default"}]}
@@ -533,7 +533,24 @@ async fn disabled_gc_restart_and_release_during_compute() {
     let live = s.manager.autoscaler_snapshot().await;
     assert!(live.instances[0].worker_connected);
     assert_eq!(live.instances[0].active_batches, 1);
-    let released = s.manager.release_all_autoscaler_instances().await.unwrap();
+    let preview = s
+        .manager
+        .release_all(qsuite_jobs::ReleaseAllInput {
+            preview: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(preview.release_summary.unwrap().active_batches, 1);
+    assert!(s.manager.autoscaler_snapshot().await.settings.enabled);
+    let released = s
+        .manager
+        .release_all(qsuite_jobs::ReleaseAllInput {
+            op_id: Some("live-release".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert!(!released.settings.enabled);
     let summary = released.release_summary.unwrap();
     assert_eq!(summary.instance_ids, ["live"]);
@@ -915,6 +932,121 @@ async fn retained_fixed_worker_and_demand_spike_resume_cloud() {
     })
     .await;
     assert!(mock.lock().unwrap().events.is_empty());
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn release_requires_live_owned_session_and_replays_after_disconnect() {
+    let server = Server::new(0).await;
+    let (mut cfg, mock) = fixture(&server).await;
+    cfg.autoscaler.idle_shutdown_secs = 600;
+    mock.lock()
+        .unwrap()
+        .instances
+        .insert("vm".into(), instance("vm", "elastic"));
+    let s = Scheduler::start(cfg, &server).await;
+    s.wait(|v| v.instances.len() == 1).await;
+    let _fixed = s.connect("fixed").await;
+    let mut socket = s.connect("elastic").await;
+    let snapshot = s
+        .wait(|v| v.instances[0].worker_connected && s.manager.cluster_status().workers.len() == 2)
+        .await;
+    let managed = snapshot.instances[0].worker_id.unwrap();
+    let fixed = s
+        .manager
+        .cluster_status()
+        .workers
+        .into_iter()
+        .find(|w| w.hello.name == "fixed")
+        .unwrap()
+        .worker_id;
+    let command = |session: &str, version| qsuite_jobs::WorkerActionInput {
+        op_id: Some("release-vm".into()),
+        session_id: session.into(),
+        state_version: Some(version),
+    };
+    let live = "test-session";
+    assert!(
+        s.manager
+            .worker_action(fixed, "release", command(live, 1))
+            .await
+            .is_err()
+    );
+    assert!(
+        s.manager
+            .worker_action(managed, "release", command("stale", 1))
+            .await
+            .is_err()
+    );
+    s.manager
+        .worker_action(managed, "drain", command(live, 1))
+        .await
+        .unwrap();
+    assert!(
+        s.manager
+            .worker_action(managed, "resume", command(live, 1))
+            .await
+            .is_err()
+    );
+    s.manager
+        .worker_action(managed, "resume", command(live, 2))
+        .await
+        .unwrap();
+    assert!(mock.lock().unwrap().events.is_empty());
+    let release = || {
+        s.manager
+            .worker_action(managed, "release", command(live, 3))
+    };
+    release().await.unwrap();
+    assert!(matches!(
+        next(&mut socket).await,
+        MasterToWorker::Drain { .. }
+    ));
+    drop(socket);
+    s.wait(|v| v.instances.is_empty()).await;
+    release().await.unwrap();
+    assert!(
+        s.manager
+            .worker_action(fixed, "release", command(live, 1))
+            .await
+            .is_err()
+    );
+    assert_eq!(mock.lock().unwrap().events, ["delete vm"]);
+    assert!(s.manager.autoscaler_snapshot().await.settings.enabled);
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn release_all_replay_does_not_disable_or_release_new_capacity() {
+    let server = Server::new(0).await;
+    let (cfg, mock) = fixture(&server).await;
+    let s = Scheduler::start(cfg.clone(), &server).await;
+    let input = || qsuite_jobs::ReleaseAllInput {
+        op_id: Some("once".into()),
+        ..Default::default()
+    };
+    let first = s.manager.release_all(input()).await.unwrap();
+    assert!(!first.settings.enabled);
+    s.wait(|v| !v.release_pending).await;
+    s.manager
+        .update_autoscaler_settings(UpdateAutoscalerSettingsInput {
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    s.finish().await;
+    mock.lock()
+        .unwrap()
+        .instances
+        .insert("new".into(), instance("new", "new"));
+    let s = Scheduler::start(cfg, &server).await;
+    s.wait(|v| v.instances.len() == 1).await;
+    let replay = s.manager.release_all(input()).await.unwrap();
+    assert!(replay.settings.enabled);
+    assert!(replay.release_summary.unwrap().instance_ids.is_empty());
+    assert!(!replay.release_pending);
+    assert_eq!(replay.instances[0].instance_id, "new");
     s.finish().await;
 }
 

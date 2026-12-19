@@ -628,6 +628,7 @@ impl WorkerCluster {
         let nodes = self.nodes.lock().unwrap();
         let local = self.local_limit() > 0;
         let demand = scheduler.snapshot(&nodes, local, Instant::now());
+        let worker = *self.worker.lock().unwrap();
         let boot = (local
             && !self.local_failed.load(Ordering::Acquire)
             && !nodes
@@ -636,11 +637,10 @@ impl WorkerCluster {
             && (demand.unassigned > 0. || demand.forecast_core_secs > 0.))
             .then(|| Capacity {
                 ready_secs: 1.,
-                threads: self
-                    .worker
+                threads: worker
                     .compute_threads
                     .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
-                memory_mb: self.worker.memory_limit_mb.unwrap_or(u64::MAX),
+                memory_mb: worker.memory_limit_mb.unwrap_or(u64::MAX),
                 capabilities: WorkerCapabilities::new(true),
             });
         (demand, self.snapshot_locked(&nodes), boot)

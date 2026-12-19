@@ -1,4 +1,5 @@
 mod backtests;
+mod control;
 mod strategies;
 mod universes;
 
@@ -53,9 +54,11 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
 pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthService) -> Router {
     let api = Router::new()
         .merge(strategies::routes())
+        .merge(control::routes())
         .merge(backtests::routes())
         .route("/status", get(status))
         .route("/workers", get(list_workers))
+        .route("/workers/{id}/{action}", post(worker_action))
         .route("/autoscaler", get(autoscaler))
         .route("/autoscaler/settings", put(update_autoscaler_settings))
         .route(
@@ -1223,6 +1226,17 @@ pub struct WorkerView {
     pub cas_disk_used_mb: u64,
     pub cas_disk_limit_mb: u64,
     pub warm_scopes_count: usize,
+    pub effective_threads: usize,
+    pub busy_threads: usize,
+    pub utilization: Option<f64>,
+    pub remaining_core_secs: f64,
+    pub inflight_chunks: usize,
+    pub reserve_secs: Option<f64>,
+    pub memory_used_mb: u64,
+    pub memory_limit_mb: u64,
+    pub memory_reserved_mb: u64,
+    pub cache_hit_ratio: Option<f64>,
+    pub wait_reason: Option<String>,
 }
 
 impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
@@ -1258,11 +1272,31 @@ impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
             cas_disk_used_mb: telemetry.cas_disk_used_mb,
             cas_disk_limit_mb: hello.cas_disk_limit_mb,
             warm_scopes_count: telemetry.warm_scopes.len(),
+            effective_threads: telemetry.effective_threads,
+            busy_threads: telemetry.busy_threads,
+            utilization: control::ratio(
+                telemetry.busy_threads as f64,
+                telemetry.effective_threads as u64,
+            ),
+            remaining_core_secs: telemetry.remaining_core_secs,
+            inflight_chunks: telemetry.inflight_chunks,
+            reserve_secs: control::ratio(
+                telemetry.remaining_core_secs,
+                telemetry.effective_threads as u64,
+            ),
+            memory_used_mb: telemetry.memory_used_mb,
+            memory_limit_mb: telemetry.memory_safe_limit_mb,
+            memory_reserved_mb: telemetry.memory_reserved_mb,
+            cache_hit_ratio: control::ratio(telemetry.cache_hits as f64, telemetry.cache_requests),
+            wait_reason: telemetry.wait_reason,
         }
     }
 }
 
-async fn list_workers(State(manager): State<JobManager>) -> Json<Vec<WorkerView>> {
+async fn list_workers(
+    State(manager): State<JobManager>,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> Json<Value> {
     let mut workers = manager.cluster_status().workers;
     workers.sort_unstable_by_key(|w| {
         (
@@ -1270,7 +1304,19 @@ async fn list_workers(State(manager): State<JobManager>) -> Json<Vec<WorkerView>
             w.worker_id,
         )
     });
-    Json(workers.into_iter().map(WorkerView::from).collect())
+    let nodes: Vec<_> = workers.into_iter().map(WorkerView::from).collect();
+    if q.get("summary").is_some_and(|s| s == "true") {
+        let threads = nodes
+            .iter()
+            .map(|n| n.effective_threads as u64)
+            .sum::<u64>();
+        let busy = nodes.iter().map(|n| n.busy_threads).sum::<usize>();
+        let remaining = manager.scheduler_demand().scalable_core_secs();
+        return Json(
+            json!({"node_count":nodes.len(),"nodes":nodes,"effective_threads":threads,"utilization":control::ratio(busy as f64,threads),"remaining_core_secs":remaining,"eta_secs":control::ratio(remaining,threads)}),
+        );
+    }
+    Json(json!(nodes))
 }
 
 #[derive(Serialize)]
@@ -1576,17 +1622,71 @@ async fn autoscaler(State(manager): State<JobManager>) -> Json<AutoscalerSnapsho
     Json(manager.autoscaler_snapshot().await)
 }
 
+fn control_response<T: Serialize>(
+    result: Result<T, ApiError>,
+    latest: impl FnOnce() -> Value,
+) -> Result<Response, ApiError> {
+    match result {
+        Ok(value) => Ok(Json(value).into_response()),
+        Err(ApiError(StatusCode::CONFLICT, code, message)) => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({"error":{"code":code,"message":message},"current":latest()})),
+        )
+            .into_response()),
+        Err(error) => Err(error),
+    }
+}
+
+async fn worker_action(
+    State(manager): State<JobManager>,
+    ApiPath((id, action)): ApiPath<(u64, String)>,
+    ApiJson(input): ApiJson<qsuite_jobs::WorkerActionInput>,
+) -> Result<Response, ApiError> {
+    let result = manager
+        .worker_action(id, &action, input)
+        .await
+        .map_err(ApiError::from);
+    control_response(result, || {
+        json!(
+            manager
+                .cluster_status()
+                .workers
+                .into_iter()
+                .find(|w| w.worker_id == id)
+        )
+    })
+}
+
+async fn autoscaler_response(
+    manager: &JobManager,
+    result: Result<AutoscalerSnapshot, JobsError>,
+) -> Result<Response, ApiError> {
+    if let Err(JobsError::Conflict(message)) = &result {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": {"code":"conflict","message":message},
+                "current":manager.autoscaler_snapshot().await
+            })),
+        )
+            .into_response());
+    }
+    Ok(Json(result?).into_response())
+}
+
 async fn update_autoscaler_settings(
     State(manager): State<JobManager>,
     ApiJson(input): ApiJson<UpdateAutoscalerSettingsInput>,
-) -> Result<Json<AutoscalerSnapshot>, ApiError> {
-    Ok(Json(manager.update_autoscaler_settings(input).await?))
+) -> Result<Response, ApiError> {
+    autoscaler_response(&manager, manager.update_autoscaler_settings(input).await).await
 }
 
 async fn release_all_autoscaler_instances(
     State(manager): State<JobManager>,
-) -> Result<Json<AutoscalerSnapshot>, ApiError> {
-    Ok(Json(manager.release_all_autoscaler_instances().await?))
+    DefaultJson(input): DefaultJson<qsuite_jobs::ReleaseAllInput>,
+) -> Result<Response, ApiError> {
+    let result = manager.release_all(input).await;
+    autoscaler_response(&manager, result).await
 }
 
 async fn get_site_settings(State(manager): State<JobManager>) -> Json<SiteSettings> {
@@ -1596,10 +1696,10 @@ async fn get_site_settings(State(manager): State<JobManager>) -> Json<SiteSettin
 async fn update_site_settings(
     State(manager): State<JobManager>,
     ApiJson(body): ApiJson<UpdateSiteSettingsInput>,
-) -> Result<Json<SiteSettings>, ApiError> {
-    Ok(Json(
-        blocking(move || manager.update_site_settings(body)).await?,
-    ))
+) -> Result<Response, ApiError> {
+    let writer = manager.clone();
+    let result = blocking(move || writer.update_site_settings(body)).await;
+    control_response(result, || json!(manager.site_settings()))
 }
 
 async fn list_providers(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
@@ -1614,7 +1714,7 @@ async fn create_provider(
 ) -> Result<impl IntoResponse, ApiError> {
     Ok((
         StatusCode::CREATED,
-        Json(blocking(move || manager.store().create_provider(&input)).await?),
+        Json(blocking(move || manager.create_provider(&input)).await?),
     ))
 }
 
@@ -1624,7 +1724,7 @@ async fn update_provider(
     ApiJson(input): ApiJson<LlmProviderInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(
-        blocking(move || manager.store().update_provider(&id, &input)).await?,
+        blocking(move || manager.update_provider(&id, &input)).await?,
     ))
 }
 

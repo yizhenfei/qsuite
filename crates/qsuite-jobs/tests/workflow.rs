@@ -2316,6 +2316,44 @@ async fn restart_matrix_and_invalid_checkpoint_release_capacity() {
     stop_scheduler(stop, handle).await;
 }
 
+#[test]
+fn site_resource_overrides_validate_merge_and_survive_restart() {
+    let (_dir, mut cfg) = fixture(|_| 0);
+    cfg.worker.local_enabled = false;
+    let manager = JobManager::new(cfg.clone()).unwrap();
+    let initial = manager.site_settings();
+    assert!(!initial.local_enabled);
+    let apply = |body| manager.update_site_settings(serde_json::from_value(body).unwrap());
+    let updated = apply(serde_json::json!({
+        "state_version":initial.state_version, "local_enabled":true,
+        "max_active_tasks":7, "compute_threads":3, "memory_limit_mb":1024,
+        "field_cache_mb":300, "dedup_panel_cache_mb":200, "idle_timeout_secs":9
+    }))
+    .unwrap();
+    assert!(updated.local_enabled);
+    assert!(!updated.defaults.local_enabled);
+    for body in [
+        serde_json::json!({"max_active_tasks":0}),
+        serde_json::json!({"compute_threads":0}),
+        serde_json::json!({"memory_limit_mb":511}),
+        serde_json::json!({"field_cache_mb":825}),
+        serde_json::json!({"state_version":initial.state_version, "idle_timeout_secs":100}),
+    ] {
+        assert!(apply(body).is_err());
+    }
+    assert_eq!(manager.site_settings().state_version, updated.state_version);
+    apply(serde_json::json!({"field_cache_mb":0})).unwrap();
+    drop(manager);
+    let current = JobManager::new(cfg).unwrap().site_settings();
+    assert!(current.local_enabled);
+    assert_eq!(current.max_active_tasks, 7);
+    assert_eq!(current.compute_threads, Some(3));
+    assert_eq!(current.memory_limit_mb, Some(1024));
+    assert_eq!(current.field_cache_mb, Some(0));
+    assert_eq!(current.dedup_panel_cache_mb, Some(200));
+    assert_eq!(current.idle_timeout_secs, 9);
+}
+
 #[tokio::test]
 async fn provider_capacity_changes_and_request_scope() {
     let (_dir, cfg) = fixture(|_| 0);
@@ -2326,6 +2364,18 @@ async fn provider_capacity_changes_and_request_scope() {
             .unwrap()
             .max_concurrent_requests,
         Some(1)
+    );
+    let mut input = m.store().get_provider("codex").unwrap().input;
+    input.max_concurrent_requests = Some(0);
+    assert!(m.update_provider("codex", &input).is_err());
+    input.max_concurrent_requests = Some(2);
+    m.update_provider("codex", &input).unwrap();
+    assert_eq!(
+        m.store()
+            .get_provider("codex")
+            .unwrap()
+            .max_concurrent_requests,
+        Some(2)
     );
     let pool = qsuite_jobs::ProviderPermitPool::default();
     pool.resize("codex", 1).unwrap();
