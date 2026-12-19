@@ -51,9 +51,11 @@ interface Page {
 }
 function stats(t: Task) {
   const p = t.progress;
+  const status = statuses[t.status];
+  const stage = label(t.stage);
   return {
-    状态: statuses[t.status],
-    阶段: label(t.stage),
+    状态: status,
+    阶段: stage === status || (t.wait_reason && t.stage === '等待算力节点接入') ? '—' : stage,
     进度: number(p.done) + ' / ' + (p.total ? number(p.total) : '待定') + ' ' + label(p.unit, ''),
     等待原因: label(t.wait_reason),
     耗时: durationLabel(

@@ -1022,6 +1022,61 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
     cluster.finish().await;
 }
 
+#[tokio::test]
+async fn seed_task_records_worker_wait_reason_until_remote_worker_connects() {
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let store = FactorStore::open_cli_default(m.layout().db_path());
+    add_expressions(&store, 12);
+    seed_study(&store, "destination");
+    let run = m
+        .start_study_seed(
+            "destination".into(),
+            StudySeedOptions {
+                auto_curate: false,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    wait(|| {
+        let task = m.task(run.id).unwrap();
+        task.stage.as_deref() == Some("selecting")
+            && task.wait_reason.as_deref() == Some("worker")
+            && task.wait_started_at.is_some()
+    })
+    .await;
+    let _spot = cluster.remote("seed-spot", 2).await;
+    wait(|| {
+        matches!(
+            store.get_study_seed_run(run.id).unwrap().status,
+            StudySeedRunStatus::Completed | StudySeedRunStatus::Failed
+        )
+    })
+    .await;
+    let task = m.task(run.id).unwrap();
+    assert_eq!(
+        task.status,
+        qsuite_storage::tasks::TaskStatus::Completed,
+        "{task:?}"
+    );
+    assert!(task.wait_reason.is_none(), "{task:?}");
+    assert!(task.wait_started_at.is_none(), "{task:?}");
+    let wait_events: Vec<Option<String>> = m
+        .db_pool()
+        .read()
+        .prepare("SELECT wait_reason FROM task_events WHERE task_id=? AND event_kind='wait' ORDER BY event_id")
+        .unwrap()
+        .query_map([run.id], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(wait_events, vec![Some("worker".to_string()), None]);
+    cluster.finish().await;
+}
+
 fn seed_kernel(server: &Server) -> ComputeKernel {
     use qsuite_eval::{ComputePool, DedupPanelCache};
     ComputeKernel::new(

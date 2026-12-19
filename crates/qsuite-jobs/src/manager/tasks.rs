@@ -83,7 +83,27 @@ impl TaskContext {
         )
     }
     pub fn set_wait_reason(&self, reason: Option<&str>) -> Result<()> {
-        self.display("wait_reason=?1,wait_started_at=CASE WHEN wait_reason IS ?1 THEN wait_started_at ELSE ?2 END",params![reason,reason.map(|_|now()),now(),self.task.task_id])
+        let ts = now();
+        self.manager.db_pool().write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks
+                 SET wait_reason = ?1,
+                     wait_started_at = CASE WHEN wait_reason IS ?1 THEN wait_started_at ELSE ?2 END,
+                     updated_at = ?3
+                 WHERE task_id = ?4
+                   AND run_epoch = ?5
+                   AND status = 'running'
+                   AND wait_reason IS NOT ?1",
+                params![
+                    reason,
+                    reason.map(|_| ts.as_str()),
+                    ts,
+                    self.task.task_id,
+                    self.task.run_epoch
+                ],
+            )?;
+            Ok(())
+        })
     }
     pub fn commit_step(
         &self,
@@ -121,7 +141,7 @@ impl TaskExecutor for Business {
         let run = async {
             let (stage, unit) = match self.0 {
                 TaskKind::Mining => ("生成候选", "轮"),
-                TaskKind::Seed => ("选择", "因子"),
+                TaskKind::Seed => ("扫描候选", "因子"),
                 TaskKind::Curation => ("准备范围", "因子"),
                 TaskKind::Combine => ("样本准备", "折"),
                 TaskKind::Backtest => ("准备数据", "交易日"),
@@ -179,11 +199,16 @@ impl TaskExecutor for Business {
                     };
                     let Some(delay) = delay else { break };
                     resume = true;
-                    tokio::select! {
-                        _=sleep(delay)=>{},
-                        _=stop.wait_for(|s| *s!=ControlSignal::Run)=>break,
-                        _=shutdown_requested(&mut shutdown)=>break,
-                        _=wait_retry(id,&mut retry)=>{},
+                    ctx.set_wait_reason(Some("backoff"))?;
+                    let interrupted = tokio::select! {
+                        _=sleep(delay)=>false,
+                        _=stop.wait_for(|s| *s!=ControlSignal::Run)=>true,
+                        _=shutdown_requested(&mut shutdown)=>true,
+                        _=wait_retry(id,&mut retry)=>false,
+                    };
+                    ctx.set_wait_reason(None)?;
+                    if interrupted {
+                        break;
                     }
                 }
             }

@@ -43,10 +43,81 @@ impl Drop for BatchAccounting {
     }
 }
 
-#[derive(Default)]
 struct WorkerWait {
-    waiting: bool,
+    cluster: Arc<WorkerCluster>,
+    task: Option<(i64, i64)>,
+    on_waiting: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    reason: Option<&'static str>,
     startup_failed: bool,
+}
+
+impl WorkerWait {
+    fn set(&mut self, next: Option<&'static str>) {
+        if self.reason == next {
+            return;
+        }
+        let was_waiting = self.reason.is_some();
+        let is_waiting = next.is_some();
+        let prev = std::mem::replace(&mut self.reason, next);
+        if was_waiting != is_waiting
+            && let Some(callback) = &self.on_waiting
+        {
+            callback(is_waiting);
+        }
+        self.persist(prev, next);
+    }
+
+    fn persist(&self, prev: Option<&'static str>, next: Option<&'static str>) {
+        let Some((task_id, run_epoch)) = self.task else {
+            return;
+        };
+        let now = crate::store::timestamp(Utc::now());
+        if let Err(error) = self
+            .cluster
+            .pool
+            .write_tx(|tx| -> qsuite_storage::Result<()> {
+                match next {
+                    Some(reason) => {
+                        tx.execute(
+                            "UPDATE tasks
+                             SET wait_reason = ?1,
+                                 wait_started_at = CASE WHEN wait_reason IS ?1 THEN wait_started_at ELSE ?2 END,
+                                 updated_at = ?2
+                             WHERE task_id = ?3
+                               AND run_epoch = ?4
+                               AND status = 'running'
+                               AND wait_reason IS NOT ?1",
+                            rusqlite::params![reason, now, task_id, run_epoch],
+                        )?;
+                    }
+                    None => {
+                        tx.execute(
+                            "UPDATE tasks
+                             SET wait_reason = NULL,
+                                 wait_started_at = NULL,
+                                 updated_at = ?1
+                             WHERE task_id = ?2
+                               AND run_epoch = ?3
+                               AND status = 'running'
+                               AND (?4 IS NULL OR wait_reason = ?4)",
+                            rusqlite::params![now, task_id, run_epoch, prev],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+        {
+            tracing::warn!(%error, task_id, ?next, "failed to persist task wait_reason");
+        }
+    }
+}
+
+impl Drop for WorkerWait {
+    fn drop(&mut self) {
+        if let Some(prev) = self.reason.take() {
+            self.persist(Some(prev), None);
+        }
+    }
 }
 
 fn wire_error(e: ComputeErrorWire) -> ProtoError {
@@ -86,6 +157,15 @@ impl Dispatch {
             task: self.workload.task_id().zip(self.epoch),
             samples: Vec::new(),
             core_secs: 0.,
+        }
+    }
+    fn worker_wait(&self) -> WorkerWait {
+        WorkerWait {
+            cluster: self.cluster.clone(),
+            task: self.workload.task_id().zip(self.epoch),
+            on_waiting: self.on_waiting.clone(),
+            reason: None,
+            startup_failed: false,
         }
     }
     fn context(&self) -> Result<(i64, TaskPriority), ProtoError> {
@@ -392,13 +472,14 @@ impl Dispatch {
             if !online && self.drain.load(Ordering::Acquire) {
                 return Err(ProtoError::Cancelled);
             }
-            let waiting = !online;
-            if state.waiting != waiting {
-                state.waiting = waiting;
-                if let Some(callback) = &self.on_waiting {
-                    callback(state.waiting);
-                }
-            }
+            let reason = if !online || !capable {
+                Some("worker")
+            } else if min_memory > 0 && !memory {
+                Some("memory")
+            } else {
+                None
+            };
+            state.set(reason);
             return Ok(online);
         }
     }
@@ -408,7 +489,8 @@ impl Dispatch {
         stop: &AtomicBool,
     ) -> Result<Vec<ScreenShardNode>, ProtoError> {
         let mut updates = self.cluster.updates();
-        let mut state = WorkerWait::default();
+        self.epoch = Some(self.context()?.0);
+        let mut state = self.worker_wait();
         loop {
             if stop.load(Ordering::Acquire) {
                 return Err(ProtoError::Cancelled);
@@ -446,7 +528,7 @@ impl Dispatch {
         let mut tasks = JoinSet::<AttemptResult>::new();
         let mut output = BTreeMap::new();
         let mut accounting = self.accounting(input.payload.kind());
-        let mut state = WorkerWait::default();
+        let mut state = self.worker_wait();
         loop {
             while let Some(done) = tasks.try_join_next() {
                 self.complete(

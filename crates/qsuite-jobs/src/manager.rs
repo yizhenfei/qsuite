@@ -1298,6 +1298,7 @@ impl JobManager {
             let delay = delays[failures.saturating_sub(1).min((delays.len() - 1) as u64) as usize];
             log.write(format!("[qsuited] {message}; retrying in {delay}s\n"))
                 .await?;
+            ctx.set_wait_reason(Some("backoff"))?;
             tokio::select! {
                 _ = sleep(Duration::from_secs(delay)) => {}
                 _ = wait_retry(id, &mut retry_rx) => {
@@ -1307,6 +1308,7 @@ impl JobManager {
                 _ = shutdown_requested(&mut shutdown) => {}
                 _ = self.wait_cancelled(id, &mut cancellation) => {}
             }
+            ctx.set_wait_reason(None)?;
         }
     }
 

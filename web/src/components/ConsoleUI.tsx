@@ -1,5 +1,6 @@
 import { useCallback, useState, type ReactNode } from 'react';
 import { ApiRequestError, request } from '../api/client';
+import type { StudySeedRunPhase } from '../api/types';
 import { Empty, ErrorText, Pagination, dateLabel, useQuery } from './ui';
 
 export const size = 20;
@@ -28,8 +29,20 @@ export const reasons = {
   backoff: '等待重试',
   ownership_mismatch: '实例归属不匹配',
 };
+export const seedPhases: Record<StudySeedRunPhase, string> = {
+  queued: statuses.queued,
+  curating: '全局治理',
+  selecting: '扫描候选',
+  evaluating: '样本段评测',
+  deduping: '整理指纹',
+  admitting: '归档入池',
+  completed: statuses.completed,
+  cancelled: statuses.cancelled,
+  failed: statuses.failed,
+};
 const words: Record<string, string> = {
   ...statuses,
+  ...seedPhases,
   ...reasons,
   delete: '释放',
   status: '状态变化',

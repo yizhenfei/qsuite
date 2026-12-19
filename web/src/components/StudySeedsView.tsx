@@ -1,20 +1,9 @@
 import { api } from '../api/client';
-import type { StudyRecord, StudySeedRunPhase, StudySeedRunRecord } from '../api/types';
+import type { StudyRecord, StudySeedRunRecord } from '../api/types';
+import { seedPhases } from './ConsoleUI';
 import { Empty, ErrorText, dateLabel, durationLabel, errorMessage } from './ui';
 import type { Notify } from './ui';
 import { useEffect, useState } from 'react';
-
-const phaseLabels: Record<StudySeedRunPhase, string> = {
-  queued: '排队中',
-  curating: '全局治理',
-  selecting: '扫描候选',
-  evaluating: '样本段评测',
-  deduping: '整理指纹',
-  admitting: '归档入池',
-  completed: '已完成',
-  cancelled: '已取消',
-  failed: '失败',
-};
 
 export function isActiveSyncRun(run: StudySeedRunRecord) {
   return run.status === 'queued' || run.status === 'running';
@@ -41,7 +30,7 @@ function progressSummary(run: StudySeedRunRecord) {
   }
   return {
     pct: run.status === 'completed' ? 100 : undefined,
-    label: run.status === 'completed' ? '无新增候选' : phaseLabels[run.phase],
+    label: run.status === 'completed' ? '无新增候选' : seedPhases[run.phase],
     sub: undefined,
   };
 }
@@ -58,7 +47,7 @@ function RunState({ run }: { run: StudySeedRunRecord }) {
     return (
       <span className="job-state green">
         <span className="dot live" aria-hidden="true" />
-        运行中 · {phaseLabels[run.phase]}
+        运行中 · {seedPhases[run.phase]}
       </span>
     );
   }
