@@ -197,7 +197,9 @@ async fn upgrade(
     tokio::spawn(async move {
         if let Ok(io) = upgraded.await {
             let ws = WebSocket::new(TokioIo::new(io), WsRole::Server);
-            let _ = pump(app.cluster, ws, peer, kind).await;
+            if let Err(error) = pump(app.cluster, ws, peer, kind).await {
+                eprintln!("qworker {peer}: {error}");
+            }
         }
     });
     Ok((
@@ -230,17 +232,18 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     else {
         return Err(ProtoError::Invalid("hello"));
     };
-    let WorkerToMaster::Hello(hello) = WorkerToMaster::decode(&data)? else {
-        return Err(ProtoError::Invalid("hello"));
+    let hello = match WorkerToMaster::decode(&data) {
+        Ok(WorkerToMaster::Hello(h)) => validate_hello(h, kind),
+        _ => Err("invalid worker hello or unsupported protocol version"),
     };
-    if hello.protocol_version != PROTOCOL_VERSION
-        || hello.build_id != QSUITE_BUILD_ID
-        || hello.kind != kind
-        || hello.compute_threads == 0
-        || hello.name.trim().is_empty()
-    {
-        return Err(ProtoError::Invalid("worker hello"));
-    }
+    let hello = match hello {
+        Ok(h) => h,
+        Err(reason) => {
+            ws.send(WsMessage::Close(Some((1008, reason.into()))))
+                .await?;
+            return Err(ProtoError::Invalid(reason));
+        }
+    };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let id = cluster.next_id();
     let mut node = Node {
@@ -298,15 +301,18 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             node.state = WorkerState::Draining;
                             cluster.changed();
                         }
-                        WorkerToMaster::Telemetry(t) => node.telemetry = t,
+                        WorkerToMaster::Telemetry(t) => {
+                            accept_report(&node.hello, &mut node.telemetry, t)
+                        }
                         WorkerToMaster::Response {
                             req_id,
                             result,
                             telemetry,
+                            stats,
                         } => {
-                            node.telemetry = telemetry;
+                            accept_report(&node.hello, &mut node.telemetry, telemetry);
                             if let Some(pending) = node.pending.remove(&req_id) {
-                                let _ = pending.reply.send(result);
+                                let _ = pending.reply.send((result, stats));
                                 if !node.remote() || (!node.active() && node.pending.is_empty()) {
                                     cluster.updates.send_replace(());
                                 }
@@ -342,4 +348,107 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         result = writer => result,
         _ = closing.wait_for(|s| *s) => Ok(())
     }
+}
+
+fn validate_hello(h: WorkerHello, kind: WorkerKind) -> Result<WorkerHello, &'static str> {
+    if h.protocol_version != PROTOCOL_VERSION {
+        return Err("qworker protocol version mismatch");
+    }
+    if h.build_id != QSUITE_BUILD_ID {
+        return Err("qworker build_id mismatch");
+    }
+    if h.kind != kind
+        || h.name.trim().is_empty()
+        || h.worker_id.trim().is_empty()
+        || h.session_id.trim().is_empty()
+    {
+        return Err("invalid qworker identity or role");
+    }
+    if h.compute_threads == 0
+        || h.cpu_cores == 0
+        || h.memory_limit_mb < 512
+        || h.memory_limit_mb > h.total_memory_mb
+        || h.field_cache_limit_mb
+            .saturating_add(h.dedup_cache_limit_mb)
+            > h.memory_limit_mb
+    {
+        return Err("invalid qworker resource budget");
+    }
+    if h.capabilities.compute_kinds.is_empty()
+        || (!h.capabilities.lightgbm_available
+            && h.capabilities
+                .compute_kinds
+                .iter()
+                .any(|k| matches!(k, ComputeKind::RunCombine | ComputeKind::EvalLgbm)))
+    {
+        return Err("incompatible qworker capabilities");
+    }
+    Ok(h)
+}
+fn accept_report(h: &WorkerHello, current: &mut WorkerTelemetry, next: WorkerTelemetry) {
+    if h.session_id == next.session_id && next.report_seq > current.report_seq {
+        *current = next;
+    }
+}
+#[test]
+fn handshake_and_session_reports() {
+    let hello = WorkerHello {
+        worker_id: "worker".into(),
+        session_id: "a".into(),
+        memory_limit_mb: 768,
+        capabilities: WorkerCapabilities::new(false),
+        name: "n".into(),
+        kind: WorkerKind::Remote,
+        build_id: QSUITE_BUILD_ID.into(),
+        protocol_version: PROTOCOL_VERSION,
+        pid: 1,
+        cpu_cores: 2,
+        compute_threads: 2,
+        total_memory_mb: 1024,
+        field_cache_limit_mb: 128,
+        dedup_cache_limit_mb: 128,
+        cas_disk_limit_mb: 0,
+    };
+    let validate = |h| validate_hello(h, WorkerKind::Remote);
+    validate(hello.clone()).unwrap();
+    assert!(
+        validate(WorkerHello {
+            protocol_version: PROTOCOL_VERSION - 1,
+            ..hello.clone()
+        })
+        .unwrap_err()
+        .contains("protocol")
+    );
+    assert!(
+        validate(WorkerHello {
+            build_id: format!("{QSUITE_BUILD_ID}-old"),
+            ..hello.clone()
+        })
+        .unwrap_err()
+        .contains("build")
+    );
+    assert!(
+        validate(WorkerHello {
+            capabilities: WorkerCapabilities {
+                lightgbm_available: false,
+                ..WorkerCapabilities::new(true)
+            },
+            ..hello.clone()
+        })
+        .is_err()
+    );
+    let mut current = WorkerTelemetry::default();
+    for (id, seq, busy) in [("a", 2, 2), ("a", 1, 0), ("a", 2, 1), ("b", 3, 0)] {
+        accept_report(
+            &hello,
+            &mut current,
+            WorkerTelemetry {
+                session_id: id.into(),
+                report_seq: seq,
+                busy_threads: busy,
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!((current.report_seq, current.busy_threads), (2, 2));
 }

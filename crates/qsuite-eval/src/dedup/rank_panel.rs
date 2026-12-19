@@ -350,6 +350,14 @@ impl Ranks {
     }
 }
 
+impl DedupRankPanel {
+    pub fn is_unshared(&self) -> bool {
+        match &self.0 {
+            Representation::Raw(p) => Arc::strong_count(p) == 1,
+            Representation::Dense(p) => Arc::strong_count(p) == 1,
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

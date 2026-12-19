@@ -1714,6 +1714,7 @@ impl<B: ComputeBackend> ComputeBackend for TracedBackend<'_, B> {
         let mut result = self.backend.execute(req, stop)?;
         if self.wire {
             let msg = WorkerToMaster::Response {
+                stats: Default::default(),
                 req_id: 7,
                 result: Ok(result),
                 telemetry: self.backend.telemetry(),

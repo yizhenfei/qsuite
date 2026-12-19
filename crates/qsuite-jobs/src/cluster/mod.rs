@@ -48,7 +48,7 @@ pub struct ClusterStatusSnapshot {
     pub cluster_max_concurrent_jobs: usize,
     pub worker_server_addr: Option<SocketAddr>,
 }
-type Reply = Result<ComputeResponse, ComputeErrorWire>;
+type Reply = (Result<ComputeResponse, ComputeErrorWire>, ChunkExecStats);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum WorkloadId {
     MiningJob(i64),
@@ -90,8 +90,14 @@ impl Node {
     fn active(&self) -> bool {
         self.state == WorkerState::Active
     }
+    fn effective_threads(&self) -> usize {
+        match self.telemetry.effective_threads {
+            0 => self.hello.compute_threads,
+            n => n.min(self.hello.compute_threads),
+        }
+    }
     fn weight(&self) -> usize {
-        (self.hello.compute_threads.saturating_mul(100) / (self.pending.len() + 1)).max(1)
+        (self.effective_threads().saturating_mul(100) / (self.pending.len() + 1)).max(1)
     }
 }
 #[derive(Default)]
@@ -393,11 +399,22 @@ impl WorkerCluster {
             .kill_on_drop(true)
             .spawn()?)
     }
-    async fn ensure_local(&self, drain: &AtomicBool) -> Result<(), ProtoError> {
+    async fn ensure_local(
+        &self,
+        drain: &AtomicBool,
+        req: &ComputeRequest,
+    ) -> Result<(), ProtoError> {
         let finishing_round = drain.load(Ordering::Acquire);
         let mut updates = self.updates.subscribe();
         let mut child = self.child.lock().await;
-        if self.local_limit() == 0 || self.nodes.lock().unwrap().values().any(Node::active) {
+        if self.local_limit() == 0
+            || self
+                .nodes
+                .lock()
+                .unwrap()
+                .values()
+                .any(|n| n.active() && (!n.remote() || n.hello.capabilities.supports(req)))
+        {
             return Ok(());
         }
         let _ = child.try_join_next();
@@ -411,7 +428,13 @@ impl WorkerCluster {
                 if *self.closing.borrow() || (!finishing_round && drain.load(Ordering::Acquire)) {
                     return Err(ProtoError::Cancelled);
                 }
-                if self.local_limit() == 0 || self.nodes.lock().unwrap().values().any(Node::active)
+                if self.local_limit() == 0
+                    || self
+                        .nodes
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .any(|n| n.active() && (!n.remote() || n.hello.capabilities.supports(req)))
                 {
                     return Ok(());
                 }
@@ -469,4 +492,25 @@ fn allocator_settings_only_fill_worker_defaults() {
         Some(std::ffi::OsStr::new("1048576"))
     );
     assert!(!vars.contains_key(std::ffi::OsStr::new("MALLOC_ARENA_MAX")));
+}
+
+#[test]
+fn local_worker_resource_settings_are_forwarded() {
+    let cfg = WorkerConfig {
+        memory_limit_mb: Some(1024),
+        field_cache_mb: Some(400),
+        dedup_panel_cache_mb: Some(250),
+        compute_threads: Some(3),
+        ..Default::default()
+    };
+    let settings = toml::Value::try_from(cfg).unwrap();
+    for (key, value) in [
+        ("memory_limit_mb", 1024),
+        ("field_cache_mb", 400),
+        ("dedup_panel_cache_mb", 250),
+        ("compute_threads", 3),
+    ] {
+        assert_eq!(settings[key].as_integer(), Some(value));
+    }
+    assert!(settings.get("local_enabled").is_none());
 }

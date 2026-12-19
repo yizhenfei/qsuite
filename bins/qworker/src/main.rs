@@ -32,10 +32,90 @@ struct Args {
     config: PathBuf,
 }
 
+struct SessionReports {
+    session_id: String,
+    sequence: Mutex<u64>,
+    drain: Arc<AtomicBool>,
+    estimates: Mutex<HashMap<u64, (Instant, Duration)>>,
+    output: mpsc::UnboundedSender<WsMessage>,
+}
+impl SessionReports {
+    fn send(
+        &self,
+        worker: &Worker,
+        done: Option<(
+            u64,
+            Result<ComputeResponse, ComputeErrorWire>,
+            ChunkExecStats,
+        )>,
+    ) -> Result<(), ProtoError> {
+        let mut seq = self.sequence.lock().unwrap();
+        let mut telemetry = worker.kernel.report(&worker.guard);
+        telemetry.warm_scopes = worker.warm.lock().unwrap().clone();
+        if let Some(cas) = &worker.cas {
+            telemetry.cas_disk_used_mb = cas.used_disk_bytes() / 1048576;
+        }
+        *seq += 1;
+        telemetry.session_id.clone_from(&self.session_id);
+        telemetry.report_seq = *seq;
+        {
+            let mut estimates = self.estimates.lock().unwrap();
+            if let Some((id, _, _)) = &done {
+                estimates.remove(id);
+            }
+            telemetry.inflight_chunks = estimates.len();
+            if estimates.is_empty() {
+                telemetry.busy_threads = 0;
+            }
+            telemetry.remaining_core_secs = estimates
+                .values()
+                .map(|(start, estimate)| {
+                    if telemetry.wait_reason.is_some() {
+                        *estimate
+                    } else {
+                        estimate
+                            .saturating_sub(start.elapsed())
+                            .max(Duration::from_millis(1))
+                    }
+                })
+                .sum::<Duration>()
+                .as_secs_f64();
+        }
+        let frame = if let Some((req_id, result, stats)) = done {
+            WorkerToMaster::Response {
+                req_id,
+                result,
+                stats,
+                telemetry: telemetry.clone(),
+            }
+            .encode()
+            .or_else(|error| match error {
+                ProtoError::TooLarge => WorkerToMaster::Response {
+                    req_id,
+                    result: Err(error.into()),
+                    stats: ChunkExecStats {
+                        completed_units: 0,
+                        ..stats
+                    },
+                    telemetry,
+                }
+                .encode(),
+                other => Err(other),
+            })?
+        } else {
+            WorkerToMaster::Telemetry(telemetry).encode()?
+        };
+        self.output
+            .send(WsMessage::Binary(frame))
+            .map_err(|_| ProtoError::Invalid("writer closed"))
+    }
+}
 struct Worker {
     kernel: ComputeKernel,
     cas: Option<Arc<CasMarketStore>>,
     warm: Mutex<Vec<String>>,
+    guard: Arc<IncrementalMemoryGuard>,
+    capabilities: WorkerCapabilities,
 }
 impl Worker {
     fn new(cfg: &Config) -> Result<Self, ProtoError> {
@@ -70,6 +150,8 @@ impl Worker {
         )
         .with_lgbm_library_path(cfg.lightgbm_library_path.clone());
         Ok(Self {
+            guard: kernel.memory_guard(hello),
+            capabilities: hello.capabilities.clone(),
             kernel,
             cas,
             warm: Mutex::default(),
@@ -80,20 +162,46 @@ impl Worker {
         req_id: u64,
         manifest: Option<String>,
         payload: ComputeRequest,
-        flag: &AtomicBool,
-        output: &mpsc::UnboundedSender<WsMessage>,
-    ) -> Result<Vec<u8>, ProtoError> {
+        flag: Arc<AtomicBool>,
+        reports: &SessionReports,
+        queued: Instant,
+    ) -> Result<(), ProtoError> {
+        let mut stats = ChunkExecStats {
+            queue_wait_ms: queued.elapsed().as_millis() as u64,
+            ..Default::default()
+        };
         let result = catch_unwind(AssertUnwindSafe(|| {
+            if flag.load(Ordering::Acquire) || reports.drain.load(Ordering::Acquire) {
+                return Err(ProtoError::Cancelled);
+            }
+            if !self.capabilities.supports(&payload) {
+                return Err(ProtoError::CapabilityUnavailable(format!(
+                    "unsupported {:?}",
+                    payload.kind()
+                )));
+            }
+            let fetch = Instant::now();
             let _batch = self.cas.as_ref().map(|c| c.pin());
             let _snapshot = self
                 .cas
                 .as_ref()
                 .map(|cas| cas.sync_manifest(manifest.as_deref()))
-                .transpose()
-                .map_err(|e| ProtoError::Storage(e.to_string()))?;
-            self.kernel.execute_with_progress(
+                .transpose();
+            stats.data_fetch_ms = fetch.elapsed().as_millis() as u64;
+            let _snapshot = _snapshot.map_err(|e| match e {
+                qsuite_store::StoreError::IntegrityMismatch { .. } => {
+                    ProtoError::ManifestMismatch(e.to_string())
+                }
+                _ => ProtoError::Storage(e.to_string()),
+            })?;
+            self.kernel.execute_chunk(
                 payload,
-                flag,
+                ChunkContext {
+                    stop: flag.clone(),
+                    drain: reports.drain.clone(),
+                    manifest,
+                    guard: self.guard.clone(),
+                },
                 Some(&mut |KernelProgress { done, total, line }| {
                     let frame = WorkerToMaster::Progress {
                         req_id,
@@ -102,17 +210,18 @@ impl Worker {
                         line,
                     }
                     .encode();
-                    if !frame.is_ok_and(|data| output.send(WsMessage::Binary(data)).is_ok()) {
+                    if !frame.is_ok_and(|data| reports.output.send(WsMessage::Binary(data)).is_ok())
+                    {
                         flag.store(true, Ordering::Release);
                     }
                 }),
+                &mut stats,
             )
         }))
         .unwrap_or(Err(ProtoError::Invalid("compute task panicked")));
-        let mut telemetry = self.kernel.telemetry();
+
         if let Some(cas) = &self.cas {
             cas.check_status()?;
-            telemetry.cas_disk_used_mb = cas.used_disk_bytes() / 1048576;
         }
         {
             let mut warm = self.warm.lock().unwrap();
@@ -136,23 +245,8 @@ impl Worker {
                 warm.insert(0, scope.clone());
                 warm.truncate(32)
             }
-            telemetry.warm_scopes = warm.clone();
         }
-        WorkerToMaster::Response {
-            req_id,
-            result: result.map_err(Into::into),
-            telemetry,
-        }
-        .encode()
-        .or_else(|error| match error {
-            ProtoError::TooLarge => WorkerToMaster::Response {
-                req_id,
-                result: Err(error.into()),
-                telemetry: self.kernel.telemetry(),
-            }
-            .encode(),
-            other => Err(other),
-        })
+        reports.send(self, Some((req_id, result.map_err(Into::into), stats)))
     }
 }
 
@@ -192,6 +286,13 @@ async fn session(
 ) -> Result<(), ProtoError> {
     let (mut read, mut write) = ws.split();
     let (output, mut frames) = mpsc::unbounded_channel();
+    let reports = Arc::new(SessionReports {
+        session_id: cfg.hello.session_id.clone(),
+        sequence: Mutex::default(),
+        drain: Arc::default(),
+        estimates: Mutex::default(),
+        output: output.clone(),
+    });
     let writer = async move {
         while let Some(frame) = frames.recv().await {
             let close = matches!(frame, WsMessage::Close(_));
@@ -203,7 +304,7 @@ async fn session(
         Ok::<_, ProtoError>(())
     };
     tokio::pin!(writer);
-    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Result<Vec<u8>, ProtoError>)>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Result<(), ProtoError>)>();
     let mut active = Active::default();
     let mut idle = Instant::now();
     let mut deadline = None;
@@ -217,66 +318,73 @@ async fn session(
             return Ok(());
         }
         let grace = tokio::select! {
-                   done = &mut writer => return done,
-                   _ = shutdown.changed(), if deadline.is_none() => 300,
-                   _ = sleep_until(idle + Duration::from_secs(cfg.idle.min(u32::MAX.into()))),
-                       if deadline.is_none() && active.0.is_empty() && cfg.idle > 0 => 0,
-                   _ = sleep_until(deadline.unwrap_or(idle)), if deadline.is_some() => continue,
-                   _ = refresh.tick(), if cfg!(target_os="linux") && !active.0.is_empty() => {
-                       let kernel = &worker.kernel;
-                       kernel.memory.refresh(&kernel.engine, &kernel.panel_cache, &kernel.pool);
-                       continue;
-                   }
-                   Some((id, result)) = rx.recv() => {
-                       active.0.remove(&id);
-                       let _ = output.send(WsMessage::Binary(result?));
-                       if active.0.is_empty() { idle = Instant::now() }
-                       continue;
-                   }
-                   msg = &mut incoming => {
-                       drop(incoming);
-                       incoming = Box::pin(read.recv());
-                       let bytes = match msg? {
-                           WsMessage::Ping(data) => {
-                               let _ = output.send(WsMessage::Pong(data));
-                               continue;
-                           }
-                           WsMessage::Close(_) => return Err(ProtoError::Invalid("master closed connection")),
-                           WsMessage::Binary(bytes) => bytes,
-                           _ => continue,
-                       };
-                       match MasterToWorker::decode(&bytes)? {
-                           MasterToWorker::Request { req_id, payload, manifest_id } => {
-                               if deadline.is_some() { continue }
-                               if active.0.contains_key(&req_id) {
-                                   return Err(ProtoError::Invalid("duplicate request"));
-                               }
-                               let flag = Arc::new(AtomicBool::new(false));
-                               active.0.insert(req_id, flag.clone());
-                               let worker = worker.clone();
-                               let tx = tx.clone();
-        let output=output.clone();
-                               tokio::task::spawn_blocking(move || {
-                                   let result = worker.execute(req_id, manifest_id, payload, &flag,&output);
-                                   let _ = tx.send((req_id, result));
-                               });
-                               continue;
-                           }
-                           MasterToWorker::Cancel { req_id } => {
-                               if let Some(flag) = active.0.get(&req_id) {
-                                   flag.store(true, Ordering::Release);
-                               }
-                               continue;
-                           }
-                           MasterToWorker::InvalidateFactors { factor_ids } => {
-                               worker.kernel.invalidate_factors(&factor_ids);
-                               continue;
-                           }
-                           MasterToWorker::Drain { grace_secs } => grace_secs,
-                       }
-                   }
-               };
+            done = &mut writer => return done,
+            _ = shutdown.changed(), if deadline.is_none() => 300,
+            _ = sleep_until(idle + Duration::from_secs(cfg.idle.min(u32::MAX.into()))),
+                if deadline.is_none() && active.0.is_empty() && cfg.idle > 0 => 0,
+            _ = sleep_until(deadline.unwrap_or(idle)), if deadline.is_some() => continue,
+            _ = refresh.tick(), if !active.0.is_empty() => {
+                let reports=reports.clone();
+                let worker=worker.clone();
+                tokio::task::spawn_blocking(move||{let _=reports.send(&worker,None);});
+                continue;
+            }
+            Some((id, result)) = rx.recv() => {
+                active.0.remove(&id);
+                result?;
+                if active.0.is_empty() { idle = Instant::now() }
+                continue;
+            }
+            msg = &mut incoming => {
+                drop(incoming);
+                incoming = Box::pin(read.recv());
+                let bytes = match msg? {
+                    WsMessage::Ping(data) => {
+                        let _ = output.send(WsMessage::Pong(data));
+                        continue;
+                    }
+                    WsMessage::Close(Some((1008,body)))=>return Err(ProtoError::UpgradeRequired{status:426,body}),
+                    WsMessage::Close(_) => return Err(ProtoError::Invalid("master closed connection")),
+                    WsMessage::Binary(bytes) => bytes,
+                    _ => continue,
+                };
+                match MasterToWorker::decode(&bytes)? {
+                    MasterToWorker::Request { req_id, payload, manifest_id } => {
+                        if deadline.is_some() { continue }
+                        if active.0.contains_key(&req_id) {
+                            return Err(ProtoError::Invalid("duplicate request"));
+                        }
+                        let flag = Arc::new(AtomicBool::new(false));
+                        active.0.insert(req_id, flag.clone());
+                        let worker = worker.clone();
+                        let tx = tx.clone();
+                        let reports=reports.clone();
+                        let queued=Instant::now();
+                        reports.estimates.lock().unwrap().insert(req_id,(queued,Duration::from_millis((payload.estimated_units().max(1) as u64).saturating_mul(100))));
+                        tokio::task::spawn_blocking(move || {
+                            let result = worker.execute(req_id, manifest_id, payload, flag,&reports,queued);
+                            let _ = tx.send((req_id, result));
+                        });
+                        continue;
+                    }
+                    MasterToWorker::Cancel { req_id } => {
+                        if let Some(flag) = active.0.get(&req_id) {
+                            flag.store(true, Ordering::Release);
+                            worker.guard.wake_waiters();
+                        }
+                        continue;
+                    }
+                    MasterToWorker::InvalidateFactors { factor_ids } => {
+                        worker.kernel.invalidate_factors(&factor_ids);
+                        continue;
+                    }
+                    MasterToWorker::Drain { grace_secs } => grace_secs,
+                }
+            }
+        };
         if deadline.is_none() {
+            reports.drain.store(true, Ordering::Release);
+            worker.guard.wake_waiters();
             deadline = Some(Instant::now() + Duration::from_secs(grace.min(u32::MAX.into())));
             let _ = output.send(WsMessage::Binary(WorkerToMaster::Draining.encode()?));
         }
@@ -299,7 +407,7 @@ async fn run() -> Result<(), ProtoError> {
         signal().await;
         tx.send_replace(true);
     });
-    let cfg = Arc::new(cfg);
+    let mut cfg = Arc::new(cfg);
     let init = tokio::task::spawn_blocking({
         let cfg = cfg.clone();
         move || Worker::new(&cfg)
@@ -333,6 +441,10 @@ async fn run() -> Result<(), ProtoError> {
             Err(_) if cfg.hello.kind == WorkerKind::Local || *shutdown.borrow() => return Ok(()),
             Err(e) => eprintln!("qworker disconnected: {e}"),
         }
+        Arc::get_mut(&mut cfg)
+            .expect("worker initialized")
+            .hello
+            .session_id = config::session_id();
         let delay = [1, 2, 5][failures];
         failures = (failures + 1).min(2);
         tokio::select! {_=shutdown.changed()=>return Ok(()),_=sleep(Duration::from_secs(delay))=>{}}

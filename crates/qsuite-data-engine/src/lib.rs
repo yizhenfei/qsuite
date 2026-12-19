@@ -210,7 +210,13 @@ impl DataEngine {
         }
     }
     pub fn prepare(&mut self, c: &DataRequest) -> Result<&DataView, DataEngineError> {
-        self.session.prepare(c)
+        let admission = self.session.admission.clone();
+        let start = Instant::now();
+        let result = self.session.prepare(c);
+        if let Some(a) = admission {
+            a.prepared(start.elapsed());
+        }
+        result
     }
     pub fn manifest_id(&self) -> Option<&ManifestId> {
         self.session.manifest_id()
@@ -241,13 +247,105 @@ impl DataEngine {
         self.session.shared.field_cache_len()
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LoadKey {
+    Base(ManifestId, AssetAxis, TimePartition),
+    Field(BlockKey),
+}
+#[derive(Default)]
+pub struct LoadPlan {
+    pub missing: Vec<LoadKey>,
+    pub peak_bytes: u64,
+    pub requests: usize,
+}
+pub trait LoadAdmission: Send + Sync {
+    fn reserve(&self, plan: &mut dyn FnMut() -> LoadPlan)
+    -> Result<Box<dyn Send>, DataEngineError>;
+    fn prepared(&self, elapsed: std::time::Duration);
+    fn check_manifest(&self, id: &ManifestId) -> Result<(), DataEngineError>;
+}
 pub struct JobDataSession {
+    admission: Option<Arc<dyn LoadAdmission>>,
     shared: Arc<SharedDataEngine>,
     active_blocks: HashMap<BlockKey, Arc<FieldBlock>>,
     active_bases: HashMap<BaseKey, Arc<PartitionBase>>,
     resident: Option<Resident>,
 }
 impl JobDataSession {
+    pub fn with_admission(mut self, admission: Arc<dyn LoadAdmission>) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+    fn missing(
+        &mut self,
+        snap: &ManifestSnapshot,
+        bases: &HashSet<BaseKey>,
+        required: &HashSet<BlockKey>,
+    ) -> LoadPlan {
+        let mut plan = LoadPlan {
+            requests: bases.len() + required.len(),
+            ..Default::default()
+        };
+        let mut decode = 0;
+        let cells = |axis, part| snap.dates(part).len() as u64 * snap.securities(axis).len() as u64;
+        let shared = self.shared.clone();
+        let cached = shared.bases.read().unwrap();
+        for key in bases {
+            if self.active_bases.contains_key(key) {
+                continue;
+            }
+            if let Some(base) = cached.get(key).and_then(std::sync::Weak::upgrade) {
+                self.active_bases.insert(key.clone(), base);
+            } else {
+                plan.missing
+                    .push(LoadKey::Base(key.0.clone(), key.1, key.2));
+                let bytes = cells(key.1, key.2)
+                    * (size_of::<f64>()
+                        + size_of::<Option<qsuite_core::TradeStatus>>()
+                        + size_of::<Option<qsuite_core::RiskStatus>>()
+                        + 3 * size_of::<u16>()) as u64;
+                plan.peak_bytes += bytes;
+                decode = decode.max(bytes);
+            }
+        }
+        drop(cached);
+        let blocks = shared.blocks.read().unwrap();
+        let mut batches = HashMap::new();
+        for key in required {
+            if self.active_blocks.contains_key(key) {
+                continue;
+            }
+            if let Some(block) = blocks.get(key).and_then(std::sync::Weak::upgrade) {
+                shared.touch_block(key, &block);
+                self.active_blocks.insert(key.clone(), block);
+            } else {
+                plan.missing.push(LoadKey::Field(key.clone()));
+                let count = if series(key.field) {
+                    snap.dates(key.partition).len() as u64
+                } else {
+                    cells(key.asset_axis, key.partition)
+                };
+                let width = if matches!(
+                    key.field.expr_type().value_type,
+                    qsuite_factor::ValueType::Bool
+                ) {
+                    size_of::<qsuite_factor::BoolVal>()
+                } else {
+                    size_of::<f64>()
+                };
+                let bytes = count * width as u64;
+                plan.peak_bytes += bytes;
+                let ds = DatasetKey::of(key.field);
+                let batch = batches
+                    .entry((key.asset_axis, ds, (!ds.batch()).then_some(key.partition)))
+                    .or_insert(0);
+                *batch += bytes;
+                decode = decode.max(*batch);
+            }
+        }
+        plan.peak_bytes += decode;
+        plan
+    }
     pub fn manifest_id(&self) -> Option<&ManifestId> {
         self.resident.as_ref().map(|r| &r.layout.keys[0][0].0)
     }
@@ -255,6 +353,9 @@ impl JobDataSession {
         use qsuite_factor::BuiltinField::*;
         let started = Instant::now();
         let snap = self.shared.snapshot()?;
+        if let Some(a) = &self.admission {
+            a.check_manifest(&snap.id)?;
+        }
         let end = c.eval_end.unwrap_or(snap.manifest.latest_trade_date()?);
         let mut timing = ContextLoadTiming::default();
         if self
@@ -327,6 +428,11 @@ impl JobDataSession {
         }
         self.active_bases.retain(|key, _| bases.contains(key));
         self.shared.prune();
+        let _reservation = self
+            .admission
+            .clone()
+            .map(|a| a.reserve(&mut || self.missing(&snap, &bases, &required)))
+            .transpose()?;
         let batches = self.schedule(required);
         if let Some(grid::Grid {
             layout,

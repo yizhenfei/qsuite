@@ -2031,6 +2031,10 @@ async fn seed_worker(manager: &JobManager) -> WebSocket<TcpStream> {
     .await
     .unwrap();
     let hello = WorkerHello {
+        worker_id: "seed-worker".into(),
+        session_id: "test-session".into(),
+        memory_limit_mb: 768,
+        capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
         name: "seed-worker".into(),
         kind: WorkerKind::Remote,
         build_id: QSUITE_BUILD_ID.into(),
@@ -2086,12 +2090,14 @@ async fn seed_reply(ws: &mut WebSocket<TcpStream>, req_id: u64, success: bool) {
         }))
     } else {
         Err(ComputeErrorWire {
+            kind: qsuite_worker_proto::ErrorKind::DeterministicInput,
             message: "evaluation failed".into(),
             retryable: false,
             cancelled: false,
         })
     };
     let reply = WorkerToMaster::Response {
+        stats: Default::default(),
         req_id,
         result,
         telemetry: Default::default(),

@@ -290,6 +290,10 @@ impl Scheduler {
         .await
         .unwrap();
         let hello = WorkerHello {
+            worker_id: name.into(),
+            session_id: "test-session".into(),
+            memory_limit_mb: 768,
+            capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
             name: name.into(),
             kind: WorkerKind::Remote,
             build_id: QSUITE_BUILD_ID.into(),

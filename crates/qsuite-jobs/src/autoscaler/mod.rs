@@ -765,6 +765,10 @@ fn live_worker_overlay_tracks_batches_and_disconnects() {
     let mut worker = WorkerNodeSnapshot {
         worker_id: 1,
         hello: qsuite_worker_proto::WorkerHello {
+            worker_id: "cloud-name".into(),
+            session_id: "test-session".into(),
+            memory_limit_mb: 768,
+            capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
             name: "cloud-name".into(),
             kind: WorkerKind::Remote,
             build_id: String::new(),

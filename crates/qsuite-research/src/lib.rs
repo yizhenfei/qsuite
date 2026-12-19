@@ -491,9 +491,10 @@ impl RepLibrary {
                         base = 0;
                         continue 'retry;
                     }
-                    ComputeResponse::CurationScreened(CurateScreenOutput::Screened { matches })
-                        if matches.len() == expected =>
-                    {
+                    ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
+                        matches,
+                        ..
+                    }) if matches.len() == expected => {
                         base = new_revision;
                         if expected > 0 {
                             self.synced_revision = base;

@@ -15,7 +15,7 @@ pub use protocol::*;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 pub const QSUITE_BUILD_ID: &str = env!("QSUITE_RESOLVED_BUILD_ID");
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const EXIT_UPGRADE_REQUIRED: i32 = 75;
 pub fn verify_auth_token(expected: &str, provided: &str) -> bool {
     !expected.trim().is_empty()
@@ -47,6 +47,12 @@ pub enum ProtoError {
     Config(String),
     #[error("{0}")]
     Storage(String),
+    #[error("InsufficientMemory: {0}")]
+    InsufficientMemory(String),
+    #[error("CapabilityUnavailable: {0}")]
+    CapabilityUnavailable(String),
+    #[error("ManifestMismatch: {0}")]
+    ManifestMismatch(String),
     #[error("compute cancelled")]
     Cancelled,
 }
@@ -64,7 +70,7 @@ impl From<qsuite_combine::CombineError> for ProtoError {
         use qsuite_lgbm::LgbmError;
         match error {
             Cancelled | Lgbm(LgbmError::Cancelled) => Self::Cancelled,
-            Lgbm(LgbmError::LibraryLoad(_)) => Self::Storage(error.to_string()),
+            Lgbm(LgbmError::LibraryLoad(_)) => Self::CapabilityUnavailable(error.to_string()),
             Eval(e) => Self::Eval(e),
             Factor(e) => Self::Factor(e),
             _ => Self::Parse(error.to_string()),
@@ -83,7 +89,7 @@ fn combine_errors_keep_cancellation_and_storage_retryability() {
     let load = wire(CombineError::Lgbm(qsuite_lgbm::LgbmError::LibraryLoad(
         "missing library".into(),
     )));
-    assert!(load.retryable && !load.cancelled);
+    assert_eq!(load.kind, ErrorKind::CapabilityUnavailable);
     assert!(load.message.contains("missing library"));
     for e in [
         CombineError::InvalidConfig("invalid horizon".into()),

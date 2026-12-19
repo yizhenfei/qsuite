@@ -395,6 +395,10 @@ async fn running_control_plane_wakes_on_remote_hello() {
 async fn mock_worker(cluster: &Cluster) -> WebSocket<TcpStream> {
     let mut spot = cluster.connect(QSUITE_BUILD_ID, "secret").await.unwrap();
     let hello = WorkerHello {
+        worker_id: "spot".into(),
+        session_id: "test-session".into(),
+        memory_limit_mb: 768,
+        capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
         name: "spot".into(),
         kind: WorkerKind::Remote,
         build_id: QSUITE_BUILD_ID.into(),
@@ -533,6 +537,7 @@ async fn spot_disconnect_replays_eval_without_repeating_llm() {
                         .map_err(Into::into);
                     spot.send(WsMessage::Binary(
                         WorkerToMaster::Response {
+                            stats: Default::default(),
                             req_id,
                             result,
                             telemetry: kernel.telemetry(),

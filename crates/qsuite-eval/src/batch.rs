@@ -75,6 +75,7 @@ struct Queue {
 
 #[derive(Default)]
 struct Shared {
+    busy: AtomicUsize,
     queue: Mutex<Queue>,
     ready: Condvar,
 }
@@ -100,6 +101,15 @@ impl Shared {
     }
 }
 
+#[derive(Default, Copy, Clone)]
+pub struct BatchMeter {
+    pub wall: Duration,
+    pub busy: Duration,
+    pub queue: Duration,
+}
+thread_local! {
+    static METER:std::cell::Cell<BatchMeter>=std::cell::Cell::new(BatchMeter::default());
+}
 pub struct ComputePool {
     shared: Arc<Shared>,
     pub(crate) reserved_bytes: Arc<AtomicUsize>,
@@ -120,11 +130,27 @@ impl ComputePool {
             let shared = pool.shared.clone();
             pool.workers.push(thread::spawn(move || {
                 while let Some(item) = shared.next(index) {
+                    shared.busy.fetch_add(1, Ordering::Relaxed);
                     let _ = catch_unwind(AssertUnwindSafe(item));
+                    shared.busy.fetch_sub(1, Ordering::Relaxed);
                 }
             }));
         }
         pool
+    }
+    pub fn busy_threads(&self) -> usize {
+        self.shared.busy.load(Ordering::Relaxed)
+    }
+    pub fn effective_threads(&self) -> usize {
+        self.shared
+            .queue
+            .lock()
+            .unwrap()
+            .worker_limit
+            .unwrap_or(self.num_threads())
+    }
+    pub fn take_batch_meter() -> BatchMeter {
+        METER.with(std::cell::Cell::take)
     }
     pub fn set_worker_limit(&self, limit: usize) {
         self.shared.queue.lock().unwrap().worker_limit = Some(limit.clamp(1, self.num_threads()));
@@ -208,7 +234,15 @@ impl ComputePool {
             results.push((index, result));
         }
         assert_eq!(results.len(), count);
-        let wall_ms = start.elapsed().as_millis() as u64;
+        let wall = start.elapsed();
+        METER.with(|cell| {
+            let mut m = cell.get();
+            m.wall += wall;
+            m.busy += busy;
+            m.queue += queue_wait;
+            cell.set(m)
+        });
+        let wall_ms = wall.as_millis() as u64;
         let worker_busy_sum_ms = busy.as_millis() as u64;
         let active_workers = self.num_threads().min(count);
         let tail_idle_ms = wall_ms

@@ -100,6 +100,11 @@ async fn hello_ping_and_graceful_idle_or_drain() {
                 panic!()
             };
             assert_eq!(h.compute_threads, 2);
+            assert!(!h.worker_id.is_empty() && !h.session_id.is_empty());
+            assert_eq!(
+                h.capabilities.lightgbm_available,
+                WorkerCapabilities::probe(None).lightgbm_available
+            );
             assert_eq!(h.kind, WorkerKind::Remote);
             ws.send(WsMessage::Ping(vec![5])).await.unwrap();
             assert_eq!(ws.recv().await.unwrap(), WsMessage::Pong(vec![5]));
@@ -152,10 +157,47 @@ fn qworker_binary_links_no_sqlite_or_outbound_llm_http_client() {
         stack.truncate(depth);
         stack.push(pkg);
         assert!(
-            !["libsqlite3-sys", "rusqlite", "ureq"].contains(&pkg),
+            ![
+                "libsqlite3-sys",
+                "rusqlite",
+                "ureq",
+                "qsuite-factor-store",
+                "qsuite-llm-client",
+                "reqwest",
+                "hyper"
+            ]
+            .contains(&pkg),
             "stateless qworker binary must not link SQLite or outbound LLM HTTP clients; offending chain: {}",
             stack.join(" -> ")
         );
     }
     assert!(!stack.is_empty(), "empty dependency tree for qworker");
+}
+
+#[tokio::test]
+async fn reconnect_changes_session_and_preserves_identity() {
+    let (listener, mut child, _dir) = launch(0).await;
+    timeout(Duration::from_secs(12), async {
+        let mut first = None;
+        for _ in 0..2 {
+            let mut ws = WebSocket::server(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let WsMessage::Binary(frame) = ws.recv().await.unwrap() else {
+                panic!()
+            };
+            let WorkerToMaster::Hello(h) = WorkerToMaster::decode(&frame).unwrap() else {
+                panic!()
+            };
+            if let Some((worker, session)) = first.take() {
+                assert_eq!(h.worker_id, worker);
+                assert_ne!(h.session_id, session);
+            }
+            first = Some((h.worker_id, h.session_id));
+            ws.send(WsMessage::Close(None)).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    child.kill().await.unwrap();
 }

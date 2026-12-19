@@ -32,8 +32,26 @@ impl WorkerCluster {
     }
 
     fn routes(&self, affinity: Option<u64>, scope: &str) -> Vec<(u64, usize)> {
+        self.compatible_routes(affinity, scope, None)
+    }
+    fn compatible_routes(
+        &self,
+        affinity: Option<u64>,
+        scope: &str,
+        req: Option<&ComputeRequest>,
+    ) -> Vec<(u64, usize)> {
         let nodes = self.nodes.lock().unwrap();
-        let mut tier = self.routable(&nodes).collect::<Vec<_>>();
+        let mut tier = nodes
+            .iter()
+            .filter(|(_, n)| {
+                n.active()
+                    && (n.remote() || self.local_limit() > 0)
+                    && req.is_none_or(|r| n.hello.capabilities.supports(r))
+            })
+            .collect::<Vec<_>>();
+        if tier.iter().any(|(_, n)| n.remote()) {
+            tier.retain(|(_, n)| n.remote());
+        }
         tier.sort_by_key(|(id, n)| {
             std::cmp::Reverse((
                 Some(**id) == affinity,
@@ -67,10 +85,13 @@ impl WorkerCluster {
                     return Ok(None);
                 };
                 if !n.active()
+                    || !n.hello.capabilities.supports(payload)
                     || (!matches!(payload, ComputeRequest::FinalizeRound(_))
                         && !n.remote()
                         && (self.local_limit() == 0
-                            || nodes.values().any(|n| n.remote() && n.active())))
+                            || nodes.values().any(|n| {
+                                n.remote() && n.active() && n.hello.capabilities.supports(payload)
+                            })))
                 {
                     return Ok(None);
                 }
@@ -119,16 +140,20 @@ impl WorkerCluster {
             worker: id,
             req_id,
         };
-        match rx.await {
-            Err(_) => Ok(None),
-            Ok(Ok(out)) => Ok(Some(out)),
-            Ok(Err(e)) if e.retryable => Err(ProtoError::Storage(e.message)),
-            Ok(Err(e)) if e.cancelled => Err(ProtoError::Cancelled),
-            Ok(Err(e)) if e.message == ProtoError::TooLarge.to_string() => {
-                Err(ProtoError::TooLarge)
+        let Ok((result, _stats)) = rx.await else {
+            return Ok(None);
+        };
+        result.map(Some).map_err(|e| match e.kind {
+            ErrorKind::Cancelled => ProtoError::Cancelled,
+            ErrorKind::InsufficientMemory => ProtoError::InsufficientMemory(e.message),
+            ErrorKind::CapabilityUnavailable => ProtoError::CapabilityUnavailable(e.message),
+            ErrorKind::ManifestMismatch => ProtoError::ManifestMismatch(e.message),
+            ErrorKind::Transient => ProtoError::Storage(e.message),
+            ErrorKind::DeterministicInput if e.message == ProtoError::TooLarge.to_string() => {
+                ProtoError::TooLarge
             }
-            Ok(Err(e)) => Err(ProtoError::Config(e.message)),
-        }
+            ErrorKind::DeterministicInput => ProtoError::Config(e.message),
+        })
     }
 }
 #[derive(Clone)]
@@ -160,18 +185,44 @@ impl Dispatch {
         loop {
             if let Some(id) = target.take().or_else(|| {
                 self.cluster
-                    .routes(self.affinity, &self.scope)
+                    .compatible_routes(self.affinity, &self.scope, Some(&req))
                     .first()
                     .map(|r| r.0)
             }) {
                 if let Some(out) = self.cluster.request(id, &self, &req).await? {
                     return Ok((id, out));
                 }
-            } else if self.cluster.local_limit() > 0 {
-                self.cluster.ensure_local(&self.drain).await?;
+            } else if self.cluster.local_limit() > 0
+                && !self
+                    .cluster
+                    .nodes
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|n| n.active() && !n.remote())
+            {
+                self.cluster.ensure_local(&self.drain, &req).await?;
                 continue;
             } else {
                 self.check_drain()?;
+                if self
+                    .cluster
+                    .nodes
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|n| n.active() && (n.remote() || self.cluster.local_limit() > 0))
+                {
+                    return Err(ProtoError::CapabilityUnavailable(format!(
+                        "no qworker supports {:?}{}",
+                        req.kind(),
+                        if req.requires_lightgbm() {
+                            " with LightGBM"
+                        } else {
+                            ""
+                        }
+                    )));
+                }
                 if let Some(on_waiting) = &self.on_waiting {
                     on_waiting();
                 }
@@ -269,10 +320,11 @@ impl ClusterComputeBackend {
         if let ComputeRequest::ExactDedup(batch) = &req {
             self.dispatch.scope.clone_from(&batch.panel_scope)
         }
-        let mut routes = self
-            .dispatch
-            .cluster
-            .routes(self.dispatch.affinity, &self.dispatch.scope);
+        let mut routes = self.dispatch.cluster.compatible_routes(
+            self.dispatch.affinity,
+            &self.dispatch.scope,
+            Some(&req),
+        );
         let split = match &req {
             ComputeRequest::EvalCandidates(batch) => batch
                 .items
@@ -359,7 +411,7 @@ impl KernelBackend for ClusterComputeBackend {
         let nodes = cluster.nodes.lock().unwrap();
         cluster
             .routable(&nodes)
-            .map(|(_, n)| n.hello.compute_threads)
+            .map(|(_, n)| n.effective_threads())
             .sum::<usize>()
             .max(1)
     }
@@ -457,6 +509,10 @@ async fn local_capacity_distinguishes_equal_ids_and_drains_waiters() {
         1,
         Node {
             hello: WorkerHello {
+                worker_id: "local".into(),
+                session_id: "test-session".into(),
+                memory_limit_mb: 768,
+                capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
                 name: "local".into(),
                 kind: WorkerKind::Local,
                 build_id: QSUITE_BUILD_ID.into(),
@@ -481,6 +537,28 @@ async fn local_capacity_distinguishes_equal_ids_and_drains_waiters() {
     let dispatch = |workload| {
         ClusterComputeBackend::new(cluster.clone(), workload, rx.clone(), Arc::default()).dispatch
     };
+    let start = "2025-01-01".parse().unwrap();
+    let combine = ComputeRequest::RunCombine(RunCombineRequest {
+        segment_start: start,
+        segment_end: None,
+        eval_template: qsuite_eval::EvalConfig::new(start),
+        combine_config: Default::default(),
+        inputs: vec![],
+    });
+    assert_eq!(cluster.compatible_routes(None, "", Some(&combine)).len(), 1);
+    cluster
+        .nodes
+        .lock()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .hello
+        .capabilities = WorkerCapabilities::new(false);
+    assert!(matches!(
+        dispatch(WorkloadId::CombineRun(1)).run(None, combine).await,
+        Err(ProtoError::CapabilityUnavailable(_))
+    ));
+    assert!(messages.try_recv().is_err());
     let req = ComputeRequest::PrepareCuration(Default::default());
     let background = dispatch(WorkloadId::BackgroundTask(1));
     let running = cluster.request(1, &background, &req);
@@ -526,7 +604,10 @@ async fn local_capacity_distinguishes_equal_ids_and_drains_waiters() {
         .unwrap();
     pending
         .reply
-        .send(Ok(ComputeResponse::RoundFinalized))
+        .send((
+            Ok(ComputeResponse::RoundFinalized),
+            ChunkExecStats::default(),
+        ))
         .unwrap();
     assert!(matches!(
         running.await,
