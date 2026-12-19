@@ -401,7 +401,13 @@ fn live_security_sample_reconcile_and_publish() {
     let read = |path: &str| cache.read_verified(path).unwrap().0;
     let exchange = parse_exchange_security_raw(&cache).unwrap();
     let em_stocks = parse_eastmoney_stocks(&read(EM_STOCK_ORGINFO_REL)).unwrap();
-    let em_etfs = parse_eastmoney_etf_catalog(&read(EM_FUND_SEARCH_REL)).unwrap();
+    let mut em_etfs = parse_eastmoney_etf_catalog(&read(EM_FUND_SEARCH_REL)).unwrap();
+    for (code, name) in MarketPatchSet::embedded().unwrap().delisted_etfs() {
+        let etf_id = id(code);
+        if !em_etfs.iter().any(|r| r.security_id == etf_id) {
+            em_etfs.push(record(code, name, ""));
+        }
+    }
     let mut sina_stocks = parse_sina_hq_stocks(&read(SINA_STOCK_SH_REL)).unwrap();
     sina_stocks.extend(parse_sina_hq_stocks(&read(SINA_STOCK_SZ_REL)).unwrap());
     let sina_etfs = parse_sina_hq_etfs(&read(SINA_ETF_LIST_REL)).unwrap();
@@ -515,7 +521,7 @@ fn fetch_sample_profiles(
     let bounds = delisted
         .into_iter()
         .map(|id| {
-            let bounds = parse_sohu_etf_bounds(&read(&sohu_delisted_etf_rel(id)))
+            let bounds = read_cached_delisted_etf_bounds(cache, id)
                 .unwrap()
                 .unwrap_or_else(|| panic!("missing trade bounds for {id}"));
             (id, bounds)
@@ -675,6 +681,10 @@ fn archived_catalog_and_baostock_cache_infer_etf_lifecycles() {
         ("510110.SH", "2018-01-02", "2019-12-31"),
         ("159900.SZ", "2019-03-04", "2019-03-05"),
     ] {
+        assert_eq!(
+            read_cached_delisted_etf_bounds(&cache, id(code)).unwrap(),
+            Some((date(first), date(end)))
+        );
         let row = rows.iter().find(|r| r.security_id == id(code)).unwrap();
         assert_eq!(
             (row.list_date, row.delist_date),
