@@ -259,31 +259,6 @@ impl WorkerCluster {
     fn local_limit(&self) -> usize {
         self.limit.load(Ordering::Acquire)
     }
-    pub(crate) fn parallel_threads(&self) -> usize {
-        let local = self.local_limit() > 0;
-        let threads = self
-            .nodes
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|n| n.usable(local))
-            .map(Node::effective_threads)
-            .sum::<usize>();
-        if threads > 0 {
-            threads
-        } else if local {
-            self.worker
-                .lock()
-                .unwrap()
-                .compute_threads
-                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
-                .max(1)
-        } else if self.cloud_enabled.load(Ordering::Acquire) {
-            16
-        } else {
-            1
-        }
-    }
     #[cfg(test)]
     pub(crate) fn set_limit(self: &Arc<Self>, limit: usize) {
         let worker = *self.worker.lock().unwrap();

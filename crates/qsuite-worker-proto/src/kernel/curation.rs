@@ -86,6 +86,10 @@ fn compile(raw: &str) -> Result<CheckedFactor> {
     Ok(check_factor(&FactorSpec::parse_toml(raw)?)?)
 }
 
+#[cfg(test)]
+thread_local! {
+    static SEED_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 impl KernelSession<'_> {
     pub(super) fn prepare_curation(
         &mut self,
@@ -253,27 +257,42 @@ impl KernelSession<'_> {
         let EvalSeedBatch {
             eval,
             warmup_days,
-            shared_exprs,
             fp,
             items,
         } = r;
-        let shared = shared_exprs
-            .iter()
-            .map(|s| compile(s))
-            .collect::<Result<Vec<_>>>()?;
         let jobs = items
             .into_iter()
             .map(|item| Ok((compile(&item.expr_toml)?, item)))
             .collect::<Result<Vec<_>>>()?;
-        let fields = FieldSet::from_batch(shared.iter().chain(jobs.iter().map(|(c, _)| c)));
+        let fields = FieldSet::from_batch(jobs.iter().map(|(c, _)| c));
         let view = self
             .data
             .prepare_shared(&eval.data_request(warmup_days, fields)?)?;
         let meta = super::meta(&view, &eval, &fp);
         let panel_scope = meta.panel_scope.clone();
-        let batch = EvalBatch::new(self.pool, view, eval, shared.len().max(jobs.len()))
-            .with_shared_expressions(&shared);
-        let (results, _) =
+        let eval_count = jobs.iter().filter(|(_, item)| item.need_eval).count();
+        let (results, _) = if eval_count == 0 {
+            self.pool
+                .evaluate_cancellable(jobs, stop, move |(checked, item), stop| -> Result<_> {
+                    check_stop(stop)?;
+                    let ctx = EvalContext(&view);
+                    let fingerprint = item
+                        .need_fingerprint
+                        .then(|| ctx.extract_fingerprint(&checked.spec, &eval, &fp))
+                        .transpose()?;
+                    Ok((item.factor_id, None, fingerprint))
+                })
+        } else {
+            #[cfg(test)]
+            SEED_BATCHES.set(SEED_BATCHES.get() + 1);
+            let mut batch = EvalBatch::new(self.pool, view, eval, eval_count);
+            if eval_count >= 2 {
+                batch = batch.with_shared_expressions(
+                    jobs.iter()
+                        .filter(|(_, item)| item.need_eval)
+                        .map(|(c, _)| c),
+                );
+            }
             self.pool
                 .evaluate_cancellable(jobs, stop, move |(checked, item), stop| -> Result<_> {
                     check_stop(stop)?;
@@ -304,7 +323,8 @@ impl KernelSession<'_> {
                         )
                     };
                     Ok((item.factor_id, report, fingerprint))
-                });
+                })
+        };
         check_stop(stop)?;
         let mut blobs = Vec::new();
         let mut items = Vec::with_capacity(results.len());
@@ -703,4 +723,87 @@ fn parallel_screen_preserves_bits_ties_and_cache_revisions() {
     };
     assert!(matches[0].is_empty());
     assert_eq!(kernel.curation.usage(), (0, 0));
+}
+
+#[test]
+fn fingerprint_only_seeds_skip_forward_batch() {
+    use qsuite_core::*;
+    let dir = tempfile::tempdir().unwrap();
+    let store = qsuite_store::DataStore::new(dir.path());
+    let days = (1..=20)
+        .map(|day| TradeDate::from_ymd(2024, 1, day).unwrap())
+        .collect::<Vec<_>>();
+    let listed = date("2020-01-01");
+    let mut securities =
+        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+    let mut bars = Vec::new();
+    for i in 0..32u32 {
+        let id = format!("6000{i:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        let price = 10000 + i;
+        for &trade_date in &days {
+            bars.push(DailyBar {
+                security_id: id,
+                trade_date,
+                open: price.into(),
+                high: price.into(),
+                low: price.into(),
+                close: price.into(),
+                pre_close: price.into(),
+                volume: 1000.into(),
+                amount: (1000 * price).into(),
+                has_price_limit: false,
+                limit_up: Default::default(),
+                limit_down: Default::default(),
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    store
+        .publish_trading_calendar(
+            &TradingCalendar::new(std::iter::once(date("1990-12-19")).chain(days).collect())
+                .unwrap(),
+        )
+        .unwrap();
+    store.publish_security_info(&securities).unwrap();
+    store
+        .publish_market_tables(&[], &[(2024, bars)].into(), true)
+        .unwrap();
+    let mut data = DataEngine::new(store);
+    let mut eval = EvalConfig::new(date("2024-01-03"));
+    eval.universe = UniverseSpec::AllStock;
+    eval.neutralize = Some(NeutralizeMode::None);
+    eval.min_list_days = 0;
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |session| {
+        for need_eval in [false, true] {
+            let items = (1..=2)
+                .map(|factor_id| EvalSeedItem {
+                    factor_id,
+                    expr_toml: "[steps]\noutput='close'".into(),
+                    need_eval,
+                    need_fingerprint: true,
+                })
+                .collect();
+            let before = SEED_BATCHES.get();
+            let out = session
+                .eval_seeds(
+                    EvalSeedBatch {
+                        eval: eval.clone(),
+                        fp: Default::default(),
+                        warmup_days: 0,
+                        items,
+                    },
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            assert_eq!(SEED_BATCHES.get() - before, usize::from(need_eval));
+            assert_eq!(out.items.len(), 2);
+            assert!(
+                out.items
+                    .iter()
+                    .all(|r| r.report.is_some() == need_eval && r.fingerprint.is_some())
+            );
+        }
+    });
 }

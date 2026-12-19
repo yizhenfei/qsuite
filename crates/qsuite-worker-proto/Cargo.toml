@@ -33,6 +33,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 qsuite-store.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -1879,42 +1879,43 @@ impl MiningSession<'_> {
             .map(|r| (r.id, r.expr_toml.clone()))
             .collect::<Vec<_>>();
         if !missing.is_empty() {
-            let out = self.backend.compute_fingerprints(
-                self.fingerprint_request(meta.warmup_days, missing),
-                self.stop,
-            )?;
-            if meta != out.meta {
-                return Err(LlmError::Config("fingerprint context changed".into()));
-            }
-            self.perf.engine.merge(out.perf);
-            let computed = out
-                .fingerprints
-                .into_iter()
-                .map(|(id, wire)| Ok((id, wire.unpack(&out.blobs)?)))
-                .collect::<Result<Vec<_>, LlmError>>()?;
-            let expected = records
-                .iter()
-                .map(|r| r.id)
-                .filter(|id| !cached.contains_key(id))
-                .collect::<HashSet<_>>();
-            if computed.len() != expected.len()
-                || computed.iter().map(|(id, _)| *id).collect::<HashSet<_>>() != expected
-                || computed.iter().any(|(_, fp)| {
-                    fp.fp_config_hash != meta.fp_config_hash
-                        || (fp.security_count, fp.sample_days) != meta.expected_dims
-                })
-            {
-                return Err(LlmError::Parse("invalid fingerprint response".into()));
-            }
-            store.upsert_fingerprints(
-                &computed
-                    .iter()
-                    .map(|(id, fp)| (*id, fp))
-                    .collect::<Vec<_>>(),
-            )?;
-            self.perf.dedup.fingerprints_computed += computed.len();
-            for (id, fp) in computed {
-                cached.insert(id, Arc::new(PreparedFingerprint::new(fp)));
+            let expected = missing.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
+            let mut seen = HashSet::new();
+            let invalid = || LlmError::Parse("invalid fingerprint response".into());
+            let req = self.fingerprint_request(meta.warmup_days, missing);
+            self.backend
+                .compute_fingerprints_stream(req, self.stop, &mut |out| {
+                    if meta != out.meta {
+                        return Err(LlmError::Config("fingerprint context changed".into()));
+                    }
+                    self.perf.engine.merge(out.perf);
+                    let mut chunk = Vec::with_capacity(out.fingerprints.len());
+                    for (id, wire) in out.fingerprints {
+                        let fp = wire.unpack(&out.blobs)?;
+                        if !expected.contains(&id)
+                            || !seen.insert(id)
+                            || fp.fp_config_hash != meta.fp_config_hash
+                            || (fp.security_count, fp.sample_days) != meta.expected_dims
+                        {
+                            return Err(invalid());
+                        }
+                        chunk.push((id, fp));
+                    }
+                    let refs = chunk.iter().map(|(id, fp)| (*id, fp)).collect::<Vec<_>>();
+                    store.upsert_fingerprints(&refs)?;
+                    self.perf.dedup.fingerprints_computed += chunk.len();
+                    let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
+                    for (id, fp) in chunk {
+                        let fp = Arc::new(PreparedFingerprint::new(fp));
+                        if state.active.contains_key(&id) {
+                            state.fingerprints(&meta).insert(id, fp.clone());
+                        }
+                        cached.insert(id, fp);
+                    }
+                    Ok(())
+                })?;
+            if seen.len() != expected.len() {
+                return Err(invalid());
             }
         }
         let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
@@ -2563,5 +2564,162 @@ mod telemetry_tests {
         let serialized = json!(eval.slowest_candidates);
         assert_eq!(serialized[0]["probe_window"], json!(60));
         assert!(serialized[2].get("probe_window").is_none());
+    }
+}
+
+#[test]
+fn history_fingerprints_persist_and_index_each_stream_chunk() {
+    use qsuite_worker_proto::{
+        ComputeFingerprintsOutput, ComputeRequest, ComputeResponse, WireFingerprint,
+    };
+    struct Chunks<'a> {
+        store: &'a FactorStore,
+        index: Arc<Mutex<StudyIndex>>,
+        meta: ContextMeta,
+    }
+    impl ComputeBackend for Chunks<'_> {
+        fn execute(
+            &mut self,
+            _: ComputeRequest,
+            _: &AtomicBool,
+        ) -> Result<ComputeResponse, LlmError> {
+            panic!()
+        }
+        fn compute_fingerprints_stream(
+            &mut self,
+            req: ComputeFingerprintsBatch,
+            _: &AtomicBool,
+            on_chunk: &mut dyn FnMut(ComputeFingerprintsOutput) -> Result<(), LlmError>,
+        ) -> Result<(), LlmError> {
+            assert_eq!(req.items.len(), 2);
+            let date = "2024-01-03".parse().unwrap();
+            for (id, _) in req.items {
+                let data = vec![1, id as i8, -3, -1];
+                let fp = FactorFingerprint {
+                    fp_config_hash: self.meta.fp_config_hash.clone(),
+                    data_latest_date: date,
+                    start_date: date,
+                    end_date: date,
+                    universe: "all-stock".into(),
+                    neutralize: qsuite_eval::NeutralizeMode::None,
+                    sample_days: 1,
+                    security_count: 4,
+                    coverage_ratio: 1.,
+                    data: data.clone(),
+                };
+                let mut blobs = vec![];
+                let wire = WireFingerprint::attach(fp, &mut blobs)?;
+                on_chunk(ComputeFingerprintsOutput {
+                    meta: self.meta.clone(),
+                    fingerprints: vec![(id, wire)],
+                    perf: Default::default(),
+                    blobs,
+                })?;
+                let cache = self.store.research_session(false)?.seed_cache_snapshot(
+                    &[id],
+                    "",
+                    &self.meta.fp_config_hash,
+                )?;
+                assert!(cache[&id].1);
+                let mut index = self.index.lock().unwrap();
+                let indexed = &index.fingerprints(&self.meta)[&id];
+                assert_eq!(indexed.raw().data, data);
+                assert_eq!(indexed.raw().coverage_ratio.to_bits(), 1f64.to_bits());
+            }
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = FactorStore::open_cli_default(dir.path().join("history.db"));
+    let study = store
+        .create_study(CreateStudyInput {
+            name: "test",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "train".into(),
+                start_date: "2024-01-01".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorMining,
+                segment_seq: 1,
+            }],
+            set_default: true,
+        })
+        .unwrap();
+    for expr in ["close", "open"] {
+        store
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    expr_toml: &format!("[steps]\noutput='{expr}'"),
+                    name: None,
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+    }
+    let records = store
+        .list_factors(&ListFactorsQuery {
+            study_id: Some(study.id),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|mut row| {
+            row.factor.status = FactorStatus::Accepted;
+            row.factor
+        })
+        .collect::<Vec<_>>();
+    let index = FingerprintIndex::default().study(study.id);
+    index.lock().unwrap().sync(&records);
+    let meta = ContextMeta {
+        warmup_days: 0,
+        panel_scope: "scope".into(),
+        fp_config_hash: "fp".into(),
+        expected_dims: (4, 1),
+    };
+    let mut backend = Chunks {
+        store: &store,
+        index: index.clone(),
+        meta: meta.clone(),
+    };
+    let mut session = MiningSession {
+        study_id: study.id,
+        segment_seq: 1,
+        perf: Default::default(),
+        backend: &mut backend,
+        stop: &AtomicBool::new(false),
+        index,
+        seen_epoch: 0,
+        portfolios: Default::default(),
+        corrs: Default::default(),
+        invalidated: vec![],
+        cleanup: Default::default(),
+        eval: EvalConfig::new("2024-01-03".parse().unwrap()),
+        fp: Default::default(),
+        context: Some(meta),
+        fingerprints: vec![],
+        round_accepted: Default::default(),
+        round_fields: FieldSet::new(),
+        accepted: vec![],
+        hashes: Default::default(),
+    };
+    let first = session.history_fingerprints(&store, &records).unwrap();
+    let second = session.history_fingerprints(&store, &records).unwrap();
+    assert_eq!(session.perf.dedup.fingerprints_computed, 2);
+    assert_eq!(session.perf.dedup.fingerprints_shared, 2);
+    for ((id, a), (other, b)) in first.iter().zip(&second) {
+        assert_eq!(id, other);
+        assert!(Arc::ptr_eq(a, b));
     }
 }

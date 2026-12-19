@@ -13,7 +13,53 @@ macro_rules! operation {
         }
     };
 }
+pub fn stream_kernel_fingerprints(
+    backend: &mut dyn KernelBackend,
+    req: ComputeFingerprintsBatch,
+    stop: &AtomicBool,
+    on_chunk: &mut dyn FnMut(ComputeFingerprintsOutput) -> Result<(), LlmError>,
+) -> Result<(), LlmError> {
+    let mut error = None;
+    let result = backend.execute_request_stream(
+        ComputeRequest::ComputeFingerprints(req),
+        None,
+        stop,
+        &mut |_, _, resp| {
+            let ComputeResponse::FingerprintsComputed(out) = resp else {
+                return Err(ProtoError::Parse("unexpected compute response".into()));
+            };
+            on_chunk(out).map_err(|e| {
+                error = Some(e);
+                ProtoError::Cancelled
+            })
+        },
+    );
+    if let Some(e) = error {
+        return Err(e);
+    }
+    Ok(result?)
+}
+macro_rules! kernel_stream {
+    () => {
+        fn compute_fingerprints_stream(
+            &mut self,
+            req: ComputeFingerprintsBatch,
+            stop: &AtomicBool,
+            on_chunk: &mut dyn FnMut(ComputeFingerprintsOutput) -> Result<(), LlmError>,
+        ) -> Result<(), LlmError> {
+            stream_kernel_fingerprints(self, req, stop, on_chunk)
+        }
+    };
+}
 pub trait ComputeBackend {
+    fn compute_fingerprints_stream(
+        &mut self,
+        req: ComputeFingerprintsBatch,
+        stop: &AtomicBool,
+        on_chunk: &mut dyn FnMut(ComputeFingerprintsOutput) -> Result<(), LlmError>,
+    ) -> Result<(), LlmError> {
+        on_chunk(self.compute_fingerprints(req, stop)?)
+    }
     fn execute(
         &mut self,
         req: ComputeRequest,
@@ -73,10 +119,6 @@ impl LocalComputeBackend {
     }
 }
 impl KernelBackend for LocalComputeBackend {
-    fn parallel_threads(&self) -> usize {
-        self.kernel.parallel_threads()
-    }
-
     fn execute_request(
         &mut self,
         req: ComputeRequest,
@@ -86,6 +128,7 @@ impl KernelBackend for LocalComputeBackend {
     }
 }
 impl ComputeBackend for LocalComputeBackend {
+    kernel_stream!();
     fn execute(
         &mut self,
         req: ComputeRequest,
@@ -98,6 +141,7 @@ impl ComputeBackend for LocalComputeBackend {
     }
 }
 impl ComputeBackend for KernelSession<'_> {
+    kernel_stream!();
     fn execute(
         &mut self,
         req: ComputeRequest,
@@ -145,6 +189,7 @@ impl ShardedComputeBackend {
     }
 }
 impl ComputeBackend for ShardedComputeBackend {
+    kernel_stream!();
     fn max_sub_batches(&self, _: &str) -> Vec<usize> {
         self.workers.iter().map(|w| w.0).collect()
     }
@@ -160,14 +205,6 @@ impl ComputeBackend for ShardedComputeBackend {
     }
 }
 impl KernelBackend for ShardedComputeBackend {
-    fn parallel_threads(&self) -> usize {
-        self.workers
-            .iter()
-            .map(|(_, k)| k.parallel_threads())
-            .sum::<usize>()
-            .max(1)
-    }
-
     fn execute_request(
         &mut self,
         req: ComputeRequest,
