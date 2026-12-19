@@ -1489,3 +1489,45 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     check_cache(m, ["training", "holdout"]);
     cluster.finish().await;
 }
+
+#[tokio::test]
+async fn auto_flip_sign_negative_rank_ic_completes_over_worker_cluster() {
+    let server = Server::new(0).await;
+    let cluster = Cluster::start(&server, 1).await;
+    let id = cluster
+        .manager
+        .submit_mining_job(SubmitMiningJobRequest {
+            study_id: None,
+            title: None,
+            model_id: 1,
+            config_toml: Some(
+                CONFIG
+                    .replace("[eval]", "[eval]\nend_date = ''")
+                    .replace("auto_flip_sign = false", "auto_flip_sign = true")
+                    .replace("max_rounds = 2", "max_rounds = 1")
+                    .replace("reasoning_effort = \"medium\"", ""),
+            ),
+            config_path: None,
+            extra_prompt: None,
+            cost_policy: CostPolicy {
+                max_cost_per_factor: None,
+                window_secs: 3600,
+                max_total_cost: Some(Decimal::ONE),
+                max_total_output_tokens: None,
+            },
+        })
+        .unwrap()
+        .id;
+    respond(server.request().await.0, &["-to_raw_number(volume)"]).await;
+    let job = cluster.terminal(id).await;
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(
+        (
+            job.total_rounds,
+            job.total_accepted,
+            job.consecutive_failures
+        ),
+        (1, 1, 0)
+    );
+    cluster.finish().await;
+}
