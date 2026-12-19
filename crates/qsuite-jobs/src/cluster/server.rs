@@ -245,15 +245,19 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let (control, mut controls) = mpsc::unbounded_channel();
     let id = cluster.next_id();
     let mut node = Node {
+        control: control.clone(),
+        manual: false,
+        refilling: true,
         hello,
         peer,
         connected_at: Utc::now(),
         state: WorkerState::Active,
         telemetry: Default::default(),
         pending: Default::default(),
-        tx: tx.clone(),
+        tx,
     };
     {
         let mut nodes = cluster.nodes.lock().unwrap();
@@ -272,7 +276,18 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let writer = async {
         loop {
             let frame = tokio::select! {
-                Some(frame)=rx.recv()=>frame,
+                biased;
+                Some((_,frame))=controls.recv()=>frame,
+                Some((req,frame))=rx.recv()=>{
+                    let mut nodes=cluster.nodes.lock().unwrap();
+                    let Some(n)=nodes.get_mut(&id) else{return Ok(())};
+                    if n.pending.get(&req).is_none_or(|p|p.reply.is_closed()){
+                        n.pending.remove(&req);
+                        cluster.updates.send_replace(());
+                        continue;
+                    }
+                    frame
+                },
                 _=ticks.tick()=>WsMessage::Ping(Vec::new())
             };
             timeout(limit, write.send(frame))
@@ -287,7 +302,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 .map_err(|_| ProtoError::Invalid("heartbeat timeout"))??
             {
                 WsMessage::Ping(data) => {
-                    let _ = tx.send(WsMessage::Pong(data));
+                    let _ = control.send((0, WsMessage::Pong(data)));
                 }
                 WsMessage::Close(_) => return Ok(()),
                 WsMessage::Binary(data) => {
@@ -298,11 +313,13 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     };
                     match msg {
                         WorkerToMaster::Draining => {
+                            node.manual = false;
                             node.state = WorkerState::Draining;
                             cluster.changed();
                         }
                         WorkerToMaster::Telemetry(t) => {
-                            accept_report(&node.hello, &mut node.telemetry, t)
+                            accept_report(&node.hello, &mut node.telemetry, t);
+                            cluster.updates.send_replace(());
                         }
                         WorkerToMaster::Response {
                             req_id,
@@ -310,12 +327,15 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             telemetry,
                             stats,
                         } => {
+                            if !telemetry.session_id.is_empty()
+                                && telemetry.session_id != node.hello.session_id
+                            {
+                                continue;
+                            }
                             accept_report(&node.hello, &mut node.telemetry, telemetry);
                             if let Some(pending) = node.pending.remove(&req_id) {
                                 let _ = pending.reply.send((result, stats));
-                                if !node.remote() || (!node.active() && node.pending.is_empty()) {
-                                    cluster.updates.send_replace(());
-                                }
+                                cluster.updates.send_replace(());
                             }
                         }
                         WorkerToMaster::Progress {

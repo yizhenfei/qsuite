@@ -91,6 +91,7 @@ impl Panels {
     }
 }
 pub struct ChunkContext {
+    pub req_id: u64,
     pub guard: Arc<IncrementalMemoryGuard>,
     pub stop: Arc<AtomicBool>,
     pub drain: Arc<AtomicBool>,
@@ -200,12 +201,13 @@ impl ComputeKernel {
         stats: &mut ChunkExecStats,
     ) -> Result<ComputeResponse, ProtoError> {
         let ChunkContext {
+            req_id,
             guard,
             stop,
             drain,
             manifest,
         } = context;
-        let admission = guard.enter(stop.clone(), drain, manifest);
+        let admission = guard.enter(req_id, stop.clone(), drain, manifest);
         let bytes = match &request {
             ComputeRequest::CurateScreen(r) => r.blobs.len().saturating_mul(2),
             ComputeRequest::RunBacktest(r) => r.blobs.len(),

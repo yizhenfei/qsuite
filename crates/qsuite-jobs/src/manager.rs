@@ -308,8 +308,12 @@ impl JobManager {
         };
         let market_data = DataStore::new(cfg.layout.market_dir());
         let wake = Arc::new(Notify::new());
-        let cluster =
-            crate::cluster::WorkerCluster::new(&cfg, runtime.max_concurrent_jobs, wake.clone())?;
+        let cluster = crate::cluster::WorkerCluster::new(
+            &cfg,
+            store.pool().clone(),
+            runtime.max_concurrent_jobs,
+            wake.clone(),
+        )?;
         let engine = Arc::new(
             qsuite_data_engine::SharedDataEngine::with_field_cache_bytes(
                 market_data.clone(),
@@ -456,6 +460,18 @@ impl JobManager {
 
     pub fn cluster_max_concurrent_jobs(&self) -> usize {
         self.inner.cluster.capacity()
+    }
+    pub fn scheduler_demand(&self) -> crate::SchedulerDemandSnapshot {
+        self.inner.cluster.demand_snapshot()
+    }
+    pub fn report_compute_supply(&self, forecast: crate::SupplyForecast) {
+        self.inner.cluster.forecast(forecast)
+    }
+    pub fn drain_worker(&self, id: u64) -> bool {
+        self.inner.cluster.manual_drain(id, true)
+    }
+    pub fn resume_worker(&self, id: u64) -> bool {
+        self.inner.cluster.manual_drain(id, false)
     }
     pub fn cluster_status(&self) -> crate::ClusterStatusSnapshot {
         self.inner.cluster.snapshot()

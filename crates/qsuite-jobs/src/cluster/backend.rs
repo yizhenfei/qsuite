@@ -1,234 +1,371 @@
 use super::*;
+use super::{
+    batch::{Input, result_size},
+    scheduler::{Attempt, ComputeBatch},
+};
 use qsuite_mining::ComputeBackend;
+use qsuite_storage::tasks::{TaskPriority, TaskStatus};
 use sha2::{Digest, Sha256};
+use std::time::Instant;
+use tokio::sync::oneshot::error::RecvError;
 
-struct InFlight {
-    cluster: Arc<WorkerCluster>,
-    worker: u64,
-    req_id: u64,
-}
-impl Drop for InFlight {
+struct Ticket(Arc<WorkerCluster>, u64);
+impl Drop for Ticket {
     fn drop(&mut self) {
-        if let Some(node) = self.cluster.nodes.lock().unwrap().get_mut(&self.worker)
-            && node.pending.remove(&self.req_id).is_some()
-        {
-            node.send(MasterToWorker::Cancel {
-                req_id: self.req_id,
-            });
-            self.cluster.updates.send_replace(());
-        }
+        self.0.release_batch(self.1);
     }
 }
-impl WorkerCluster {
-    fn routable<'a>(
-        &self,
-        nodes: &'a BTreeMap<u64, Node>,
-    ) -> impl Iterator<Item = (&'a u64, &'a Node)> {
-        let remote = nodes.values().any(|n| n.active() && n.remote());
-        let enabled = remote || self.local_limit() > 0;
-        nodes
-            .iter()
-            .filter(move |(_, n)| enabled && n.active() && n.remote() == remote)
-    }
 
-    fn routes(&self, affinity: Option<u64>, scope: &str) -> Vec<(u64, usize)> {
-        self.compatible_routes(affinity, scope, None)
-    }
-    fn compatible_routes(
-        &self,
-        affinity: Option<u64>,
-        scope: &str,
-        req: Option<&ComputeRequest>,
-    ) -> Vec<(u64, usize)> {
-        let nodes = self.nodes.lock().unwrap();
-        let mut tier = nodes
-            .iter()
-            .filter(|(_, n)| {
-                n.active()
-                    && (n.remote() || self.local_limit() > 0)
-                    && req.is_none_or(|r| n.hello.capabilities.supports(r))
-            })
-            .collect::<Vec<_>>();
-        if tier.iter().any(|(_, n)| n.remote()) {
-            tier.retain(|(_, n)| n.remote());
+fn wire_error(e: ComputeErrorWire) -> ProtoError {
+    match e.kind {
+        ErrorKind::Cancelled => ProtoError::Cancelled,
+        ErrorKind::InsufficientMemory => ProtoError::InsufficientMemory(e.message),
+        ErrorKind::CapabilityUnavailable => ProtoError::CapabilityUnavailable(e.message),
+        ErrorKind::ManifestMismatch => ProtoError::ManifestMismatch(e.message),
+        ErrorKind::Transient => ProtoError::Storage(e.message),
+        ErrorKind::DeterministicInput if e.message == ProtoError::TooLarge.to_string() => {
+            ProtoError::TooLarge
         }
-        tier.sort_by_key(|(id, n)| {
-            std::cmp::Reverse((
-                Some(**id) == affinity,
-                n.telemetry.warm_scopes.iter().any(|s| s == scope),
-                n.weight(),
-            ))
-        });
-        tier.into_iter().map(|(&id, n)| (id, n.weight())).collect()
-    }
-    async fn request(
-        self: &Arc<Self>,
-        id: u64,
-        dispatch: &Dispatch,
-        payload: &ComputeRequest,
-    ) -> Result<Option<ComputeResponse>, ProtoError> {
-        let req_id = self.next_id();
-        let workload = dispatch.workload;
-        let batch = dispatch.batch;
-        let msg = MasterToWorker::Request {
-            req_id,
-            manifest_id: dispatch.manifest.clone(),
-            payload: payload.clone(),
-        };
-        let frame = msg.encode()?;
-        let (reply, rx) = oneshot::channel();
-        let mut updates = self.updates.subscribe();
-        loop {
-            {
-                let mut nodes = self.nodes.lock().unwrap();
-                let Some(n) = nodes.get(&id) else {
-                    return Ok(None);
-                };
-                if !n.active()
-                    || !n.hello.capabilities.supports(payload)
-                    || (!matches!(payload, ComputeRequest::FinalizeRound(_))
-                        && !n.remote()
-                        && (self.local_limit() == 0
-                            || nodes.values().any(|n| {
-                                n.remote() && n.active() && n.hello.capabilities.supports(payload)
-                            })))
-                {
-                    return Ok(None);
-                }
-                let full = !n.remote()
-                    && !n.pending.values().any(|p| p.workload == workload)
-                    && n.pending
-                        .values()
-                        .map(|p| p.workload)
-                        .collect::<HashSet<_>>()
-                        .len()
-                        >= self.local_limit();
-                if !full {
-                    if n.tx.send(WsMessage::Binary(frame)).is_err() {
-                        nodes.remove(&id);
-                        self.changed();
-                        return Ok(None);
-                    }
-                    nodes.get_mut(&id).unwrap().pending.insert(
-                        req_id,
-                        Pending {
-                            workload,
-                            reply,
-                            progress_tx: dispatch.progress_tx.clone(),
-                        },
-                    );
-                    if let WorkloadId::MiningJob(job) = workload
-                        && let Some(last) = self.last_job_workers.lock().unwrap().get_mut(&job)
-                    {
-                        if last.batch != batch {
-                            last.batch = batch;
-                            last.ids.clear();
-                        }
-                        if !last.ids.contains(&id) {
-                            last.ids.push(id);
-                        }
-                    }
-                    break;
-                }
-            }
-            dispatch.check_drain()?;
-            let _ = updates.changed().await;
-            dispatch.check_drain()?;
-        }
-        let _flight = InFlight {
-            cluster: self.clone(),
-            worker: id,
-            req_id,
-        };
-        let Ok((result, _stats)) = rx.await else {
-            return Ok(None);
-        };
-        result.map(Some).map_err(|e| match e.kind {
-            ErrorKind::Cancelled => ProtoError::Cancelled,
-            ErrorKind::InsufficientMemory => ProtoError::InsufficientMemory(e.message),
-            ErrorKind::CapabilityUnavailable => ProtoError::CapabilityUnavailable(e.message),
-            ErrorKind::ManifestMismatch => ProtoError::ManifestMismatch(e.message),
-            ErrorKind::Transient => ProtoError::Storage(e.message),
-            ErrorKind::DeterministicInput if e.message == ProtoError::TooLarge.to_string() => {
-                ProtoError::TooLarge
-            }
-            ErrorKind::DeterministicInput => ProtoError::Config(e.message),
-        })
+        ErrorKind::DeterministicInput => ProtoError::Config(e.message),
     }
 }
-#[derive(Clone)]
 struct Dispatch {
-    progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     cluster: Arc<WorkerCluster>,
     workload: WorkloadId,
-    batch: u64,
     manifest: Option<String>,
     scope: String,
     affinity: Option<u64>,
     on_waiting: Option<Arc<dyn Fn() + Send + Sync>>,
     drain: Arc<AtomicBool>,
+    epoch: Option<i64>,
+    #[cfg(test)]
+    timeout: Option<Duration>,
 }
+type AttemptResult = (
+    Attempt,
+    Result<Result<Reply, RecvError>, tokio::time::error::Elapsed>,
+);
 impl Dispatch {
+    fn context(&self) -> Result<(i64, TaskPriority), ProtoError> {
+        let Some(id) = self.workload.task_id() else {
+            return Ok((0, TaskPriority::Normal));
+        };
+        let (epoch, priority, status): (i64, TaskPriority, TaskStatus) = self
+            .cluster
+            .pool
+            .read()
+            .query_row(
+                "SELECT run_epoch,priority,status FROM tasks WHERE task_id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| ProtoError::Storage(e.to_string()))?;
+        if self.epoch.is_some_and(|old| old != epoch)
+            || matches!(
+                status,
+                TaskStatus::Cancelling
+                    | TaskStatus::Cancelled
+                    | TaskStatus::Completed
+                    | TaskStatus::Failed
+            )
+        {
+            return Err(ProtoError::Cancelled);
+        }
+        Ok((epoch, priority))
+    }
     fn check_drain(&self) -> Result<(), ProtoError> {
-        if self.drain.load(Ordering::Acquire) || *self.cluster.closing.borrow() {
+        if *self.cluster.closing.borrow()
+            || (self.drain.load(Ordering::Acquire)
+                && !matches!(self.workload, WorkloadId::MiningJob(_)))
+        {
             Err(ProtoError::Cancelled)
         } else {
             Ok(())
         }
     }
-    async fn run(
-        self,
-        mut target: Option<u64>,
-        req: ComputeRequest,
-    ) -> Result<(u64, ComputeResponse), ProtoError> {
-        let mut updates = self.cluster.updates.subscribe();
+    async fn admit(&mut self, input: Arc<Input>) -> Result<Ticket, ProtoError> {
+        if input.bytes > 4 * MAX_MESSAGE_BYTES {
+            return Err(ProtoError::TooLarge);
+        }
+        let (run_epoch, priority) = self.context()?;
+        self.epoch = Some(run_epoch);
+        let cluster = &self.cluster;
+        let batch_id = cluster.next_id();
+        let mut updates = cluster.updates();
         loop {
-            if let Some(id) = target.take().or_else(|| {
-                self.cluster
-                    .compatible_routes(self.affinity, &self.scope, Some(&req))
-                    .first()
-                    .map(|r| r.0)
-            }) {
-                if let Some(out) = self.cluster.request(id, &self, &req).await? {
-                    return Ok((id, out));
-                }
-            } else if self.cluster.local_limit() > 0
-                && !self
-                    .cluster
-                    .nodes
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .any(|n| n.active() && !n.remote())
+            self.check_drain()?;
             {
-                self.cluster.ensure_local(&self.drain, &req).await?;
-                continue;
-            } else {
-                self.check_drain()?;
-                if self
-                    .cluster
-                    .nodes
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .any(|n| n.active() && (n.remote() || self.cluster.local_limit() > 0))
+                let mut scheduler = cluster.scheduler.lock().unwrap();
+                if scheduler.fits(self.workload, input.bytes, true) {
+                    scheduler.submit(
+                        ComputeBatch {
+                            task_id: self.workload,
+                            run_epoch,
+                            batch_id,
+                            submitted_at: Instant::now(),
+                            cursor: 0,
+                            retries: vec![],
+                            active: HashMap::new(),
+                            scope: self.scope.clone(),
+                            affinity: self.affinity,
+                            bytes: input.bytes,
+                            input,
+                        },
+                        priority,
+                    );
+                    cluster.updates.send_replace(());
+                    return Ok(Ticket(cluster.clone(), batch_id));
+                }
+            }
+            let _ = updates.changed().await;
+        }
+    }
+    fn send(&self, input: &Input, a: &Attempt) -> Result<(), ProtoError> {
+        let frame = MasterToWorker::Request {
+            req_id: a.req_id,
+            manifest_id: input.manifest_id.clone(),
+            payload: input.slice(a.chunk.range.clone()),
+        }
+        .encode()?;
+        let mut nodes = self.cluster.nodes.lock().unwrap();
+        let Some(n) = nodes.get_mut(&a.worker) else {
+            return Ok(());
+        };
+        if !n.active() || n.hello.session_id != a.session_id {
+            n.pending.remove(&a.req_id);
+        } else if n.tx.send((a.req_id, WsMessage::Binary(frame))).is_err() {
+            nodes.remove(&a.worker);
+            self.cluster.changed();
+        } else if let WorkloadId::MiningJob(job) = self.workload
+            && let Some(last) = self.cluster.last_job_workers.lock().unwrap().get_mut(&job)
+        {
+            if last.batch != a.batch_id {
+                last.batch = a.batch_id;
+                last.ids.clear();
+            }
+            if !last.ids.contains(&a.worker) {
+                last.ids.push(a.worker);
+            }
+        }
+        Ok(())
+    }
+    fn retry(
+        &self,
+        a: Attempt,
+        error: ProtoError,
+        stats: ChunkExecStats,
+    ) -> Result<(), ProtoError> {
+        let mut s = self.cluster.scheduler.lock().unwrap();
+        if !s.settle(&a, stats, false) {
+            return Ok(());
+        }
+        let mut c = a.chunk;
+        c.failures += 1;
+        if c.failures >= 4 {
+            return Err(error);
+        }
+        c.avoid = Some(a.worker);
+        c.retry_at = Instant::now() + Duration::from_millis(100 << (c.failures - 1));
+        match error {
+            ProtoError::InsufficientMemory(_) => {
+                c.min_memory = a.memory.saturating_add(1);
+                c.retry_at = Instant::now();
+            }
+            ProtoError::ManifestMismatch(_) | ProtoError::Storage(_) => {}
+            _ => return Err(error),
+        }
+        s.batches.get_mut(&a.batch_id).unwrap().retries.push(c);
+        self.cluster.updates.send_replace(());
+        Ok(())
+    }
+    fn complete(
+        &self,
+        done: AttemptResult,
+        input: &Input,
+        output: &mut BTreeMap<usize, (usize, u64, ComputeResponse)>,
+        samples: &mut Vec<ChunkExecStats>,
+    ) -> Result<(), ProtoError> {
+        let (a, result) = done;
+        let (response, stats) = match result {
+            Err(_) => {
+                if let Some(n) = self.cluster.nodes.lock().unwrap().get_mut(&a.worker)
+                    && let Some(p) = n.pending.get_mut(&a.req_id)
                 {
+                    p.progress_tx = None;
+                    n.send(MasterToWorker::Cancel { req_id: a.req_id });
+                }
+                return self.retry(
+                    a,
+                    ProtoError::Storage("worker chunk timeout".into()),
+                    Default::default(),
+                );
+            }
+            Ok(Err(_)) => {
+                return self.retry(
+                    a,
+                    ProtoError::Storage("worker disconnected".into()),
+                    Default::default(),
+                );
+            }
+            Ok(Ok(reply)) => reply,
+        };
+        let response = match response {
+            Ok(o) => o,
+            Err(e) => return self.retry(a, wire_error(e), stats),
+        };
+        self.context()?;
+        input.validate(a.chunk.range.clone(), &response)?;
+        let bytes = result_size(&response)?;
+        let mut scheduler = self.cluster.scheduler.lock().unwrap();
+        if !scheduler.settle(&a, stats, true) {
+            return Ok(());
+        }
+        if !scheduler.fits(self.workload, bytes, false) {
+            return Err(ProtoError::TooLarge);
+        }
+        scheduler.batches.get_mut(&a.batch_id).unwrap().bytes += bytes;
+        if stats.completed_units > 0 && stats.completed_units == response.completed_units() {
+            samples.push(stats);
+        }
+        if output
+            .insert(a.chunk.range.start, (a.chunk.range.end, a.worker, response))
+            .is_some()
+        {
+            return Err(ProtoError::Invalid("duplicate chunk"));
+        }
+        self.cluster.updates.send_replace(());
+        Ok(())
+    }
+
+    async fn run(
+        &mut self,
+        req: ComputeRequest,
+        progress: Option<mpsc::UnboundedSender<KernelProgress>>,
+    ) -> Result<(Ticket, Vec<(u64, ComputeResponse)>, Vec<ChunkExecStats>), ProtoError> {
+        let input = Arc::new(Input::new(req, self.manifest.clone())?);
+        let ticket = self.admit(input.clone()).await?;
+        let cluster = &self.cluster;
+        let mut updates = cluster.updates();
+        let mut tasks = JoinSet::<AttemptResult>::new();
+        let mut output = BTreeMap::new();
+        let mut samples = Vec::new();
+        let mut waiting = false;
+        let mut startup_failed = false;
+        loop {
+            while let Some(done) = tasks.try_join_next() {
+                self.complete(
+                    done.map_err(std::io::Error::other)?,
+                    &input,
+                    &mut output,
+                    &mut samples,
+                )?;
+            }
+            let (pending, min_memory) = {
+                let s = cluster.scheduler.lock().unwrap();
+                let b = &s.batches[&ticket.1];
+                (
+                    b.pending(),
+                    b.retries.iter().map(|c| c.min_memory).max().unwrap_or(0),
+                )
+            };
+            if !pending && tasks.is_empty() {
+                self.context()?;
+                let mut covered = 0;
+                let mut ordered = Vec::with_capacity(output.len());
+                for (start, (end, worker, response)) in output {
+                    if start != covered || end <= start {
+                        return Err(ProtoError::Invalid("overlapping or missing chunk"));
+                    }
+                    covered = end;
+                    ordered.push((worker, response));
+                }
+                if covered != input.len() {
+                    return Err(ProtoError::Invalid("incomplete batch"));
+                }
+                return Ok((ticket, ordered, samples));
+            }
+            if *cluster.closing.borrow() {
+                return Err(ProtoError::Cancelled);
+            }
+            if pending {
+                self.check_drain()?;
+                let (local, online, capable, memory) = {
+                    let nodes = cluster.nodes.lock().unwrap();
+                    let mut local = false;
+                    let mut online = false;
+                    let mut capable = false;
+                    let mut memory = false;
+                    for n in nodes.values() {
+                        local |= !n.remote() && (n.active() || n.manual);
+                        if n.active() && (n.remote() || cluster.local_limit() > 0) {
+                            online = true;
+                            if n.hello.capabilities.supports(&input.payload) {
+                                capable = true;
+                                memory |= n.hello.memory_limit_mb >= min_memory;
+                            }
+                        }
+                    }
+                    (local, online, capable, memory)
+                };
+                if !local && cluster.local_limit() > 0 && !startup_failed {
+                    if let Err(e) = cluster.ensure_local(&self.drain).await {
+                        if !capable {
+                            return Err(e);
+                        }
+                        tracing::warn!(error=%e,"local worker startup failed");
+                        startup_failed = true;
+                    }
+                    continue;
+                }
+                if online && !capable {
                     return Err(ProtoError::CapabilityUnavailable(format!(
                         "no qworker supports {:?}{}",
-                        req.kind(),
-                        if req.requires_lightgbm() {
+                        input.payload.kind(),
+                        if input.payload.requires_lightgbm() {
                             " with LightGBM"
                         } else {
                             ""
                         }
                     )));
                 }
-                if let Some(on_waiting) = &self.on_waiting {
-                    on_waiting();
+                if min_memory > 0 && !memory {
+                    return Err(ProtoError::InsufficientMemory(format!(
+                        "no compatible worker with at least {min_memory} MiB"
+                    )));
                 }
-                let _ = updates.changed().await;
+                if !online && self.drain.load(Ordering::Acquire) {
+                    return Err(ProtoError::Cancelled);
+                }
+                if !online
+                    && !waiting
+                    && let Some(callback) = &self.on_waiting
+                {
+                    callback();
+                }
+                waiting = !online;
+                if let Some((a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
+                    if let Err(e) = self.send(&input, &a) {
+                        if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
+                            n.pending.remove(&a.req_id);
+                        }
+                        return Err(e);
+                    }
+                    let deadline = a.deadline;
+                    #[cfg(test)]
+                    let deadline = self.timeout.take().map_or(deadline, |d| Instant::now() + d);
+                    tasks.spawn(async move {
+                        let reply = tokio::time::timeout_at(deadline.into(), rx).await;
+                        (a, reply)
+                    });
+                    tokio::task::yield_now().await;
+                    continue;
+                }
             }
-            self.check_drain()?;
+            tokio::select! {
+                Some(done)=tasks.join_next()=>self.complete(done.map_err(std::io::Error::other)?,&input,&mut output,&mut samples)?,
+                _=updates.changed()=>{},
+                _=tokio::time::sleep(Duration::from_millis(100)),if pending=>{},
+            }
         }
     }
 }
@@ -240,6 +377,10 @@ pub(crate) struct ClusterComputeBackend {
     telemetry: WorkerTelemetry,
 }
 impl ClusterComputeBackend {
+    #[cfg(test)]
+    pub(super) fn expire_first_attempt(&mut self) {
+        self.dispatch.timeout = Some(Duration::from_millis(20));
+    }
     pub(crate) fn new(
         cluster: Arc<WorkerCluster>,
         workload: WorkloadId,
@@ -251,8 +392,9 @@ impl ClusterComputeBackend {
                 cluster,
                 workload,
                 on_waiting: None,
-                progress_tx: None,
-                batch: 0,
+                epoch: None,
+                #[cfg(test)]
+                timeout: None,
                 manifest: None,
                 scope: String::new(),
                 affinity: None,
@@ -271,9 +413,18 @@ impl ClusterComputeBackend {
     async fn finalize(&mut self, batch: FinalizeRoundBatch) -> Result<ComputeResponse, ProtoError> {
         let cluster = &self.dispatch.cluster;
         let primary = cluster
-            .routes(self.dispatch.affinity, &batch.panel_scope)
-            .first()
-            .map(|r| r.0);
+            .nodes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, n)| n.active())
+            .max_by_key(|(id, n)| {
+                (
+                    Some(**id) == self.dispatch.affinity,
+                    n.telemetry.warm_scopes.contains(&batch.panel_scope),
+                )
+            })
+            .map(|(&id, _)| id);
         if let Some(id) = primary {
             self.touched.insert(id);
         }
@@ -290,11 +441,42 @@ impl ClusterComputeBackend {
                     });
                 }
             }
-            let d = self.dispatch.clone();
+            let req_id = cluster.next_id();
+            let frame = MasterToWorker::Request {
+                req_id,
+                manifest_id: None,
+                payload: ComputeRequest::FinalizeRound(req),
+            }
+            .encode()?;
+            let (reply, rx) = oneshot::channel();
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let Some(n) = nodes.get_mut(&id) else {
+                continue;
+            };
+            if n.control.send((0, WsMessage::Binary(frame))).is_err() {
+                continue;
+            }
+            n.pending.insert(
+                req_id,
+                Pending {
+                    workload: self.dispatch.workload,
+                    progress_tx: None,
+                    reply,
+                    load: None,
+                },
+            );
+            let cluster = cluster.clone();
             tasks.spawn(async move {
-                d.cluster
-                    .request(id, &d, &ComputeRequest::FinalizeRound(req))
-                    .await
+                match timeout(Duration::from_secs(60), rx).await {
+                    Ok(Ok((result, _))) => result.map(|_| ()).map_err(wire_error),
+                    Ok(Err(_)) => Ok(()),
+                    Err(_) => {
+                        if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&id) {
+                            n.pending.remove(&req_id);
+                        }
+                        Err(ProtoError::Storage("finalize timed out".into()))
+                    }
+                }
             });
         }
         while let Some(out) = tasks.join_next().await {
@@ -304,12 +486,11 @@ impl ClusterComputeBackend {
         self.dispatch.affinity = None;
         Ok(ComputeResponse::RoundFinalized)
     }
-    async fn compute(
+    pub(super) async fn compute(
         &mut self,
         req: ComputeRequest,
         progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<ComputeResponse, ProtoError> {
-        self.dispatch.batch = self.dispatch.cluster.next_id();
         if let ComputeRequest::FinalizeRound(batch) = req {
             return self.finalize(batch).await;
         }
@@ -320,41 +501,11 @@ impl ClusterComputeBackend {
         if let ComputeRequest::ExactDedup(batch) = &req {
             self.dispatch.scope.clone_from(&batch.panel_scope)
         }
-        let mut routes = self.dispatch.cluster.compatible_routes(
-            self.dispatch.affinity,
-            &self.dispatch.scope,
-            Some(&req),
-        );
-        let split = match &req {
-            ComputeRequest::EvalCandidates(batch) => batch
-                .items
-                .windows(2)
-                .any(|pair| !batch.probe || pair[0].candidate_index != pair[1].candidate_index),
-            ComputeRequest::ComputeFingerprints(batch) => batch.items.len() > 1,
-            ComputeRequest::CurateInspect(batch) => batch.items.len() > 1,
-            ComputeRequest::EvalSeeds(batch) => batch.items.len() > 1,
-            _ => false,
-        };
-        if split {
-            routes.sort_by_key(|(_, weight)| std::cmp::Reverse(*weight));
-        }
-        let weights = routes.iter().map(|r| r.1).collect::<Vec<_>>();
-        let requests = split_compute_request(req, &weights);
-        let mut tasks = JoinSet::new();
-        for (i, req) in requests.into_iter().enumerate() {
-            let mut dispatch = self.dispatch.clone();
-            dispatch.progress_tx = progress_tx.clone();
-            let target = routes.get(i).map(|r| r.0);
-            tasks.spawn(async move { dispatch.run(target, req).await.map(|out| (i, out)) });
-        }
-        let mut results = BTreeMap::new();
-        while let Some(out) = tasks.join_next().await {
-            let (i, result) = out.map_err(std::io::Error::other)??;
-            results.insert(i, result);
-        }
+        let kind = req.kind();
+        let (_ticket, results, samples) = self.dispatch.run(req, progress_tx).await?;
         let mut best = 0;
         let mut responses = Vec::new();
-        for (id, out) in results.into_values() {
+        for (id, out) in results {
             self.touched.insert(id);
             match &out {
                 ComputeResponse::CurationScreened(_) | ComputeResponse::DedupCompleted(_) => {
@@ -402,20 +553,12 @@ impl ClusterComputeBackend {
             }
             responses.push(out)
         }
-        merge_compute_responses(responses)
+        let merged = merge_compute_responses(responses)?;
+        self.dispatch.cluster.record(kind, samples);
+        Ok(merged)
     }
 }
 impl KernelBackend for ClusterComputeBackend {
-    fn parallel_threads(&self) -> usize {
-        let cluster = &self.dispatch.cluster;
-        let nodes = cluster.nodes.lock().unwrap();
-        cluster
-            .routable(&nodes)
-            .map(|(_, n)| n.effective_threads())
-            .sum::<usize>()
-            .max(1)
-    }
-
     fn execute_request(
         &mut self,
         req: ComputeRequest,
@@ -487,131 +630,4 @@ impl ComputeBackend for ClusterComputeBackend {
     fn telemetry(&self) -> WorkerTelemetry {
         self.telemetry.clone()
     }
-    fn max_sub_batches(&self, scope: &str) -> Vec<usize> {
-        self.dispatch
-            .cluster
-            .routes(None, scope)
-            .into_iter()
-            .map(|r| r.1)
-            .collect()
-    }
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn local_capacity_distinguishes_equal_ids_and_drains_waiters() {
-    use qsuite_storage::{PathSource, StorageLayout};
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
-    let cluster = WorkerCluster::new(&cfg, 1, Arc::default()).unwrap();
-    let (tx, mut messages) = mpsc::unbounded_channel();
-    cluster.nodes.lock().unwrap().insert(
-        1,
-        Node {
-            hello: WorkerHello {
-                worker_id: "local".into(),
-                session_id: "test-session".into(),
-                memory_limit_mb: 768,
-                capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
-                name: "local".into(),
-                kind: WorkerKind::Local,
-                build_id: QSUITE_BUILD_ID.into(),
-                protocol_version: PROTOCOL_VERSION,
-                pid: 1,
-                cpu_cores: 2,
-                compute_threads: 2,
-                total_memory_mb: 1024,
-                field_cache_limit_mb: 128,
-                dedup_cache_limit_mb: 128,
-                cas_disk_limit_mb: 0,
-            },
-            peer: "127.0.0.1:1".parse().unwrap(),
-            connected_at: Utc::now(),
-            state: WorkerState::Active,
-            telemetry: Default::default(),
-            pending: Default::default(),
-            tx,
-        },
-    );
-    let (_cancel, rx) = watch::channel(false);
-    let dispatch = |workload| {
-        ClusterComputeBackend::new(cluster.clone(), workload, rx.clone(), Arc::default()).dispatch
-    };
-    let start = "2025-01-01".parse().unwrap();
-    let combine = ComputeRequest::RunCombine(RunCombineRequest {
-        segment_start: start,
-        segment_end: None,
-        eval_template: qsuite_eval::EvalConfig::new(start),
-        combine_config: Default::default(),
-        inputs: vec![],
-    });
-    assert_eq!(cluster.compatible_routes(None, "", Some(&combine)).len(), 1);
-    cluster
-        .nodes
-        .lock()
-        .unwrap()
-        .get_mut(&1)
-        .unwrap()
-        .hello
-        .capabilities = WorkerCapabilities::new(false);
-    assert!(matches!(
-        dispatch(WorkloadId::CombineRun(1)).run(None, combine).await,
-        Err(ProtoError::CapabilityUnavailable(_))
-    ));
-    assert!(messages.try_recv().is_err());
-    let req = ComputeRequest::PrepareCuration(Default::default());
-    let background = dispatch(WorkloadId::BackgroundTask(1));
-    let running = cluster.request(1, &background, &req);
-    tokio::pin!(running);
-    tokio::select! {
-        _=&mut running=>panic!("missing worker response"),
-        frame=messages.recv()=>assert!(matches!(frame,Some(WsMessage::Binary(_)))),
-    }
-    assert!(cluster.snapshot().workers[0].active_jobs.is_empty());
-    assert!(cluster.active_workers(1).is_empty());
-    for workload in [
-        WorkloadId::MiningJob(1),
-        WorkloadId::SeedRun(1),
-        WorkloadId::CurationRun(1),
-    ] {
-        let waiting = dispatch(workload);
-        let request = cluster.request(1, &waiting, &req);
-        tokio::pin!(request);
-        tokio::select! {
-            biased;
-            _=&mut request=>panic!("local slot was busy"),
-            _=tokio::task::yield_now()=>{}
-        }
-        assert!(messages.is_empty());
-        waiting.drain.store(true, Ordering::Release);
-        cluster.changed();
-        assert!(matches!(
-            timeout(Duration::from_secs(1), request).await.unwrap(),
-            Err(ProtoError::Cancelled)
-        ));
-    }
-    background.drain.store(true, Ordering::Release);
-    cluster.changed();
-    let (_, pending) = cluster
-        .nodes
-        .lock()
-        .unwrap()
-        .get_mut(&1)
-        .unwrap()
-        .pending
-        .drain()
-        .next()
-        .unwrap();
-    pending
-        .reply
-        .send((
-            Ok(ComputeResponse::RoundFinalized),
-            ChunkExecStats::default(),
-        ))
-        .unwrap();
-    assert!(matches!(
-        running.await,
-        Ok(Some(ComputeResponse::RoundFinalized))
-    ));
-    assert!(messages.is_empty());
 }

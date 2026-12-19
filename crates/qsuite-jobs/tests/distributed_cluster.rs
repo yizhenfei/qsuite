@@ -293,7 +293,7 @@ async fn remote_fanout_cas_and_capacity() {
         (30, 25, 10)
     );
     let home = &m.layout().home_dir;
-    assert!(!home.join(".local-qworker.toml").exists());
+    assert!(home.join(".local-qworker.toml").exists());
     for name in ["a", "b"] {
         let cache = home.join(name);
         let manifest = qsuite_store::DataStore::new(&cache)
@@ -554,7 +554,13 @@ async fn spot_disconnect_replays_eval_without_repeating_llm() {
     })
     .await
     .unwrap();
-    assert_eq!(cluster.manager.active_workers(id), ["spot"]);
+    assert!(
+        cluster
+            .manager
+            .active_workers(id)
+            .iter()
+            .any(|name| name == "spot")
+    );
     drop(spot);
     let job = cluster.terminal(id).await;
     assert_eq!(
@@ -954,7 +960,7 @@ fn seed_kernel(server: &Server) -> ComputeKernel {
 }
 
 #[tokio::test]
-async fn seed_batches_follow_changing_thread_capacity() {
+async fn seed_batches_are_independent_of_thread_capacity() {
     struct ResizingBackend {
         kernel: ComputeKernel,
         sizes: Vec<usize>,
@@ -1000,7 +1006,7 @@ async fn seed_batches_follow_changing_thread_capacity() {
     store
         .execute_study_seed_run_with_backend(run.id, &mut backend, None)
         .unwrap();
-    assert_eq!(backend.sizes, [128, 192, 5]);
+    assert_eq!(backend.sizes, [128, 128, 69]);
 }
 
 #[tokio::test]

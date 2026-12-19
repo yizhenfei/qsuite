@@ -293,6 +293,7 @@ impl TaskManager {
             if tx.execute("UPDATE tasks SET priority=?1,state_version=state_version+(priority<>?1),updated_at=?2 WHERE task_id=?3 AND state_version=?4 AND status NOT IN ('cancelled','failed','completed','cancelling')",params![priority,now(),id,version])?!=1{return Err(conflict(id))}
             current(tx,id)
         })?;
+        self.inner.cluster.set_priority(id, priority);
         self.inner.wake.notify_one();
         Ok(task)
     }
@@ -444,6 +445,7 @@ impl TaskManager {
     }
     fn finish(&self, task: &TaskRecord, outcome: TaskOutcome, elapsed: i64) -> Result<()> {
         let id = task.task_id;
+        self.inner.cluster.end_epoch(id, task.run_epoch);
         self.db_pool().write_tx(|tx| {
             let row = current(tx, id)?;
             if row.run_epoch != task.run_epoch {

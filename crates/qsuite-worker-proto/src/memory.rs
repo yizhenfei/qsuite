@@ -269,6 +269,7 @@ use std::{collections::HashSet, sync::Arc, time::Instant};
 
 #[derive(Default)]
 struct AdmissionState {
+    memory_waiters: HashSet<u64>,
     reserved: u64,
     flights: HashSet<LoadKey>,
     executing: usize,
@@ -299,6 +300,7 @@ impl Drop for Reservation {
     }
 }
 pub(crate) struct ChunkAdmission {
+    req_id: u64,
     guard: Arc<IncrementalMemoryGuard>,
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
@@ -346,12 +348,14 @@ impl IncrementalMemoryGuard {
     }
     pub(crate) fn enter(
         self: &Arc<Self>,
+        req_id: u64,
         stop: Arc<AtomicBool>,
         drain: Arc<AtomicBool>,
         manifest: Option<String>,
     ) -> Arc<ChunkAdmission> {
         self.lock_state().executing += 1;
         Arc::new(ChunkAdmission {
+            req_id,
             guard: self.clone(),
             stop,
             drain,
@@ -373,6 +377,7 @@ impl IncrementalMemoryGuard {
             || safe.saturating_sub(rss) < self.safe_static / 32;
         if state.waiting > 0 {
             t.wait_reason = Some("memory".into());
+            t.memory_waiters.extend(&state.memory_waiters);
         }
         t.inflight_chunks = state.executing + state.waiting;
     }
@@ -428,6 +433,7 @@ impl ChunkAdmission {
             let start = Instant::now();
             state.executing -= 1;
             state.waiting += 1;
+            state.memory_waiters.insert(self.req_id);
             waited = true;
             state = g
                 .wake
@@ -435,6 +441,7 @@ impl ChunkAdmission {
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
             state.waiting -= 1;
+            state.memory_waiters.remove(&self.req_id);
             state.executing += 1;
             *self.wait.lock().unwrap() += start.elapsed();
             evicted = false;
@@ -497,7 +504,7 @@ mod admission_tests {
         })
     }
     fn chunk(g: &Arc<IncrementalMemoryGuard>) -> Arc<ChunkAdmission> {
-        g.enter(Arc::default(), Arc::default(), None)
+        g.enter(0, Arc::default(), Arc::default(), None)
     }
     #[test]
     fn pressure_reduces_capacity_and_recovers() {

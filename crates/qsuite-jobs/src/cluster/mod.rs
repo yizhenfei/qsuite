@@ -1,8 +1,13 @@
 mod backend;
+mod batch;
+mod scheduler;
 mod server;
 use crate::{JobsConfig, JobsError};
 pub(crate) use backend::ClusterComputeBackend;
 use chrono::{DateTime, Utc};
+use qsuite_storage::sqlite::SqlitePool;
+use scheduler::{ComputeScheduler, Load};
+pub use scheduler::{SchedulerDemandSnapshot, SupplyForecast};
 
 use qsuite_storage::config::{WorkerConfig, WorkerServerConfig};
 use qsuite_worker_proto::{ws::WsMessage, *};
@@ -61,26 +66,31 @@ pub(crate) enum WorkloadId {
 }
 
 struct Pending {
+    load: Option<Load>,
     progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     workload: WorkloadId,
     reply: oneshot::Sender<Reply>,
 }
 struct Node {
+    refilling: bool,
+    manual: bool,
+    control: mpsc::UnboundedSender<(u64, WsMessage)>,
     hello: WorkerHello,
     peer: SocketAddr,
     connected_at: DateTime<Utc>,
     state: WorkerState,
     telemetry: WorkerTelemetry,
     pending: HashMap<u64, Pending>,
-    tx: mpsc::UnboundedSender<WsMessage>,
+    tx: mpsc::UnboundedSender<(u64, WsMessage)>,
 }
 impl Node {
     fn send(&self, msg: MasterToWorker) {
         if let Ok(frame) = encode_frame(&msg, &[]) {
-            let _ = self.tx.send(WsMessage::Binary(frame));
+            let _ = self.control.send((0, WsMessage::Binary(frame)));
         }
     }
     fn drain(&mut self, grace_secs: u64) {
+        self.manual = false;
         self.state = WorkerState::Draining;
         self.send(MasterToWorker::Drain { grace_secs });
     }
@@ -95,9 +105,6 @@ impl Node {
             0 => self.hello.compute_threads,
             n => n.min(self.hello.compute_threads),
         }
-    }
-    fn weight(&self) -> usize {
-        (self.effective_threads().saturating_mul(100) / (self.pending.len() + 1)).max(1)
     }
 }
 #[derive(Default)]
@@ -122,6 +129,9 @@ impl Drop for WaveWorkers<'_> {
 }
 
 pub(crate) struct WorkerCluster {
+    scheduler: Mutex<ComputeScheduler>,
+    pool: SqlitePool,
+    cost_writer: Mutex<()>,
     last_job_workers: Mutex<HashMap<i64, JobWorkers>>,
     nodes: Mutex<BTreeMap<u64, Node>>,
     seq: AtomicU64,
@@ -145,6 +155,7 @@ pub(crate) struct WorkerCluster {
 impl WorkerCluster {
     pub(crate) fn new(
         cfg: &JobsConfig,
+        pool: SqlitePool,
         limit: usize,
         wake: Arc<Notify>,
     ) -> crate::Result<Arc<Self>> {
@@ -163,6 +174,9 @@ impl WorkerCluster {
             s
         });
         Ok(Arc::new(Self {
+            scheduler: Mutex::new(ComputeScheduler::load(&pool)?),
+            pool,
+            cost_writer: Mutex::default(),
             nodes: Mutex::default(),
             last_job_workers: Mutex::default(),
             seq: AtomicU64::new(1),
@@ -222,13 +236,30 @@ impl WorkerCluster {
         }
     }
 
+    pub(crate) fn manual_drain(&self, worker_id: u64, drain: bool) -> bool {
+        let mut nodes = self.nodes.lock().unwrap();
+        let Some(n) = nodes.get_mut(&worker_id) else {
+            return false;
+        };
+        if (!n.active() && !n.manual) || (!n.remote() && self.local_limit() == 0) {
+            return false;
+        }
+        n.manual = drain;
+        n.state = if drain {
+            WorkerState::Draining
+        } else {
+            WorkerState::Active
+        };
+        self.changed();
+        true
+    }
     fn drain_local(&self) {
         for n in self
             .nodes
             .lock()
             .unwrap()
             .values_mut()
-            .filter(|n| !n.remote() && n.active())
+            .filter(|n| !n.remote() && (n.active() || n.manual))
         {
             n.drain(self.grace)
         }
@@ -258,9 +289,11 @@ impl WorkerCluster {
         let mut names: Vec<_> = nodes
             .values()
             .filter(|node| {
-                node.pending
-                    .values()
-                    .any(|p| p.workload == WorkloadId::MiningJob(job))
+                node.pending.values().any(|p| {
+                    p.load.is_some()
+                        && !p.reply.is_closed()
+                        && p.workload == WorkloadId::MiningJob(job)
+                })
             })
             .map(|node| node.hello.name.clone())
             .collect();
@@ -292,11 +325,16 @@ impl WorkerCluster {
                         peer_addr: n.peer,
                         connected_at: n.connected_at,
                         state: n.state,
-                        active_batches: n.pending.len(),
+                        active_batches: n
+                            .pending
+                            .values()
+                            .filter(|p| p.load.is_some() && !p.reply.is_closed())
+                            .count(),
                         telemetry: n.telemetry.clone(),
                         active_jobs: n
                             .pending
                             .values()
+                            .filter(|p| p.load.is_some() && !p.reply.is_closed())
                             .filter_map(|p| match p.workload {
                                 WorkloadId::MiningJob(id) => Some(id),
                                 _ => None,
@@ -399,11 +437,7 @@ impl WorkerCluster {
             .kill_on_drop(true)
             .spawn()?)
     }
-    async fn ensure_local(
-        &self,
-        drain: &AtomicBool,
-        req: &ComputeRequest,
-    ) -> Result<(), ProtoError> {
+    async fn ensure_local(&self, drain: &AtomicBool) -> Result<(), ProtoError> {
         let finishing_round = drain.load(Ordering::Acquire);
         let mut updates = self.updates.subscribe();
         let mut child = self.child.lock().await;
@@ -413,7 +447,7 @@ impl WorkerCluster {
                 .lock()
                 .unwrap()
                 .values()
-                .any(|n| n.active() && (!n.remote() || n.hello.capabilities.supports(req)))
+                .any(|n| !n.remote() && (n.active() || n.manual))
         {
             return Ok(());
         }
@@ -434,7 +468,7 @@ impl WorkerCluster {
                         .lock()
                         .unwrap()
                         .values()
-                        .any(|n| n.active() && (!n.remote() || n.hello.capabilities.supports(req)))
+                        .any(|n| !n.remote() && (n.active() || n.manual))
                 {
                     return Ok(());
                 }

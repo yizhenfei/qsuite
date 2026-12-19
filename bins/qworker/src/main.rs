@@ -36,7 +36,7 @@ struct SessionReports {
     session_id: String,
     sequence: Mutex<u64>,
     drain: Arc<AtomicBool>,
-    estimates: Mutex<HashMap<u64, (Instant, Duration)>>,
+    estimates: Mutex<HashMap<u64, (Option<Instant>, Duration)>>,
     output: mpsc::UnboundedSender<WsMessage>,
 }
 impl SessionReports {
@@ -63,6 +63,10 @@ impl SessionReports {
             if let Some((id, _, _)) = &done {
                 estimates.remove(id);
             }
+            telemetry.request_running_ms = estimates
+                .iter()
+                .filter_map(|(&id, (start, _))| start.map(|t| (id, t.elapsed().as_millis() as u64)))
+                .collect();
             telemetry.inflight_chunks = estimates.len();
             if estimates.is_empty() {
                 telemetry.busy_threads = 0;
@@ -74,7 +78,7 @@ impl SessionReports {
                         *estimate
                     } else {
                         estimate
-                            .saturating_sub(start.elapsed())
+                            .saturating_sub(start.map_or(Duration::ZERO, |s| s.elapsed()))
                             .max(Duration::from_millis(1))
                     }
                 })
@@ -194,9 +198,13 @@ impl Worker {
                 }
                 _ => ProtoError::Storage(e.to_string()),
             })?;
+            if let Some(entry) = reports.estimates.lock().unwrap().get_mut(&req_id) {
+                entry.0 = Some(Instant::now());
+            }
             self.kernel.execute_chunk(
                 payload,
                 ChunkContext {
+                    req_id,
                     stop: flag.clone(),
                     drain: reports.drain.clone(),
                     manifest,
@@ -360,7 +368,9 @@ async fn session(
                         let tx = tx.clone();
                         let reports=reports.clone();
                         let queued=Instant::now();
-                        reports.estimates.lock().unwrap().insert(req_id,(queued,Duration::from_millis((payload.estimated_units().max(1) as u64).saturating_mul(100))));
+                        if !matches!(payload,ComputeRequest::FinalizeRound(_)) {
+                            reports.estimates.lock().unwrap().insert(req_id,(None,Duration::from_millis((payload.estimated_units().max(1) as u64).saturating_mul(100))));
+                        }
                         tokio::task::spawn_blocking(move || {
                             let result = worker.execute(req_id, manifest_id, payload, flag,&reports,queued);
                             let _ = tx.send((req_id, result));

@@ -1,0 +1,578 @@
+use super::*;
+
+#[tokio::test]
+async fn binary_fingerprints_preserve_bytes_and_offsets_across_nodes() {
+    let (_d, c) = cluster();
+    let mut local = attach(&c, 1);
+    let mut remote = attach(&c, 2);
+    let mut backend = backend(&c);
+    let req = ComputeRequest::ComputeFingerprints(ComputeFingerprintsBatch {
+        eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
+        fp: Default::default(),
+        warmup_days: 0,
+        items: (0..7).map(|id| (id, format!("factor{id}"))).collect(),
+    });
+    let serve = async {
+        for (id, rx) in [(2, &mut remote), (1, &mut local)] {
+            let Some((_, WsMessage::Binary(data))) =
+                timeout(Duration::from_secs(2), rx.recv()).await.unwrap()
+            else {
+                panic!()
+            };
+            let MasterToWorker::Request {
+                req_id,
+                payload: ComputeRequest::ComputeFingerprints(b),
+                ..
+            } = MasterToWorker::decode(&data).unwrap()
+            else {
+                panic!()
+            };
+            let mut blobs = vec![];
+            let fingerprints = b
+                .items
+                .into_iter()
+                .map(|(factor, _)| {
+                    let data = BlobRef {
+                        offset: blobs.len() as u32,
+                        len: 2,
+                    };
+                    blobs.extend([factor as u8, 255 - factor as u8]);
+                    (
+                        factor,
+                        WireFingerprint {
+                            data,
+                            fp_config_hash: "fp".into(),
+                            data_latest_date: "2025-01-02".into(),
+                            start_date: "2025-01-02".into(),
+                            end_date: "2025-01-02".into(),
+                            universe: "all-stock".into(),
+                            neutralize: qsuite_eval::NeutralizeMode::None,
+                            sample_days: 1,
+                            security_count: 2,
+                            coverage_ratio: 1.,
+                        },
+                    )
+                })
+                .collect();
+            let response = ComputeResponse::FingerprintsComputed(ComputeFingerprintsOutput {
+                meta: ContextMeta {
+                    warmup_days: 0,
+                    panel_scope: "scope".into(),
+                    fp_config_hash: "fp".into(),
+                    expected_dims: (2, 1),
+                },
+                fingerprints,
+                perf: Default::default(),
+                blobs,
+            });
+            let pending = c
+                .nodes
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .pending
+                .remove(&req_id)
+                .unwrap();
+            pending
+                .reply
+                .send((Ok(response), Default::default()))
+                .unwrap();
+        }
+    };
+    let (out, ()) = tokio::join!(backend.compute(req, None), serve);
+    let ComputeResponse::FingerprintsComputed(o) = out.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        o.blobs,
+        (0..7).flat_map(|i| [i, 255 - i]).collect::<Vec<u8>>()
+    );
+    for (i, (id, fp)) in o.fingerprints.iter().enumerate() {
+        assert_eq!((*id, fp.data.offset), (i as i64, 2 * i as u32));
+        assert_eq!(fp.data.bytes(&o.blobs).unwrap(), &[i as u8, 255 - i as u8]);
+    }
+}
+
+#[tokio::test]
+async fn timeout_cancels_and_reserves_until_late_response() {
+    let (_d, c) = cluster();
+    let mut local = attach(&c, 1);
+    let mut large = attach(&c, 2);
+    let mut backend = backend(&c);
+    backend.expire_first_attempt();
+    let serve = async {
+        let (stale, items) = request(&mut local).await;
+        let Some((_, WsMessage::Binary(cancel))) =
+            timeout(Duration::from_secs(2), local.recv()).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            matches!(MasterToWorker::decode(&cancel).unwrap(),MasterToWorker::Cancel{req_id} if req_id==stale)
+        );
+        let (current, range) = request(&mut large).await;
+        assert_ne!(current, stale);
+        assert_eq!(range, items);
+        assert_eq!(c.demand_snapshot().available_threads, 3);
+        let pending = c
+            .nodes
+            .lock()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .pending
+            .remove(&stale)
+            .unwrap();
+        assert!(
+            pending
+                .reply
+                .send((Ok(ComputeResponse::RoundFinalized), Default::default()))
+                .is_err()
+        );
+        assert_eq!(c.demand_snapshot().available_threads, 4);
+        reply(&c, 2, current, &range, None);
+    };
+    let (result, ()) = tokio::join!(backend.compute(seeds(1), None), serve);
+    assert!(matches!(result, Ok(ComputeResponse::SeedsEvaluated(_))));
+    assert_eq!(
+        c.scheduler.lock().unwrap().costs["EvalSeeds"].sample_count,
+        1
+    );
+}
+
+#[tokio::test]
+async fn typed_errors_and_lightgbm_filter() {
+    let (_d, c) = cluster();
+    let mut local = attach(&c, 1);
+    let mut backend = backend(&c);
+    c.nodes
+        .lock()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .hello
+        .capabilities = WorkerCapabilities::new(false);
+    let start = "2025-01-01".parse().unwrap();
+    let req = ComputeRequest::RunCombine(RunCombineRequest {
+        segment_start: start,
+        segment_end: None,
+        eval_template: qsuite_eval::EvalConfig::new(start),
+        combine_config: Default::default(),
+        inputs: vec![],
+    });
+    assert!(matches!(
+        backend.compute(req, None).await,
+        Err(ProtoError::CapabilityUnavailable(_))
+    ));
+    assert!(local.is_empty());
+    let serve = async {
+        let mut last = None;
+        for err in [
+            ProtoError::ManifestMismatch("version".into()),
+            ProtoError::Storage("retry".into()),
+            ProtoError::Config("invalid".into()),
+        ] {
+            let (req, range) = request(&mut local).await;
+            assert_ne!(last, Some(req));
+            last = Some(req);
+            assert_eq!(range, [0, 1]);
+            reply(&c, 1, req, &range, Some(err));
+        }
+    };
+    let (result, ()) = tokio::join!(backend.compute(seeds(2), None), serve);
+    assert!(matches!(result, Err(ProtoError::Config(_))));
+    assert!(local.is_empty());
+    assert!(c.scheduler.lock().unwrap().costs.is_empty());
+}
+use qsuite_storage::{PathSource, StorageLayout};
+
+fn seeds(len: usize) -> ComputeRequest {
+    ComputeRequest::EvalSeeds(EvalSeedBatch {
+        eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
+        warmup_days: 0,
+        shared_exprs: vec![],
+        min_rank_ic_mean: 0.,
+        min_fitness: 0.,
+        min_ir: None,
+        max_two_sided_turnover: None,
+        min_positive_year_ratio: None,
+        auto_flip_sign: false,
+        items: (0..len)
+            .map(|i| EvalSeedItem {
+                factor_id: i as i64,
+                expr_toml: format!("expr{i}"),
+                flip_only: false,
+            })
+            .collect(),
+    })
+}
+fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
+    ComputeBatch {
+        task_id: WorkloadId::SeedRun(task),
+        run_epoch: 1,
+        batch_id: id,
+        submitted_at: Instant::now(),
+        cursor: 0,
+        retries: vec![],
+        active: HashMap::new(),
+        scope: String::new(),
+        affinity: None,
+        bytes: input.bytes,
+        input,
+    }
+}
+fn cluster() -> (tempfile::TempDir, Arc<WorkerCluster>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
+    cfg.worker.local_enabled = true;
+    let pool = SqlitePool::open_with_init(
+        dir.path().join("scheduler.db"),
+        &Default::default(),
+        2,
+        qsuite_storage::tasks::migrate_task_schema,
+    )
+    .unwrap();
+    let cluster = WorkerCluster::new(&cfg, pool, 1, Arc::default()).unwrap();
+    (dir, cluster)
+}
+fn node(id: u64, threads: usize) -> (Node, mpsc::UnboundedReceiver<(u64, WsMessage)>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let hello = WorkerHello {
+        worker_id: id.to_string(),
+        session_id: format!("session{id}"),
+        name: id.to_string(),
+        kind: if id == 1 {
+            WorkerKind::Local
+        } else {
+            WorkerKind::Remote
+        },
+        memory_limit_mb: id * 1024,
+        capabilities: WorkerCapabilities::new(true),
+        build_id: QSUITE_BUILD_ID.into(),
+        protocol_version: PROTOCOL_VERSION,
+        pid: 1,
+        cpu_cores: threads,
+        compute_threads: threads,
+        total_memory_mb: 8192,
+        field_cache_limit_mb: 128,
+        dedup_cache_limit_mb: 128,
+        cas_disk_limit_mb: 0,
+    };
+    (
+        Node {
+            hello,
+            control: tx.clone(),
+            tx,
+            peer: "127.0.0.1:1".parse().unwrap(),
+            connected_at: Utc::now(),
+            state: WorkerState::Active,
+            manual: false,
+            refilling: true,
+            telemetry: Default::default(),
+            pending: Default::default(),
+        },
+        rx,
+    )
+}
+fn attach(c: &WorkerCluster, id: u64) -> mpsc::UnboundedReceiver<(u64, WsMessage)> {
+    let (n, rx) = node(id, 2);
+    c.nodes.lock().unwrap().insert(id, n);
+    rx
+}
+fn backend(c: &Arc<WorkerCluster>) -> ClusterComputeBackend {
+    ClusterComputeBackend::new(
+        c.clone(),
+        WorkloadId::CurationRun(1),
+        watch::channel(false).1,
+        Arc::default(),
+    )
+}
+async fn request(rx: &mut mpsc::UnboundedReceiver<(u64, WsMessage)>) -> (u64, Vec<i64>) {
+    let Some((_, WsMessage::Binary(data))) =
+        timeout(Duration::from_secs(2), rx.recv()).await.unwrap()
+    else {
+        panic!()
+    };
+    let MasterToWorker::Request {
+        req_id,
+        payload: ComputeRequest::EvalSeeds(b),
+        ..
+    } = MasterToWorker::decode(&data).unwrap()
+    else {
+        panic!()
+    };
+    (req_id, b.items.into_iter().map(|x| x.factor_id).collect())
+}
+fn reply(c: &WorkerCluster, id: u64, req: u64, items: &[i64], err: Option<ProtoError>) {
+    let mut nodes = c.nodes.lock().unwrap();
+    let p = nodes.get_mut(&id).unwrap().pending.remove(&req).unwrap();
+    let result = if let Some(e) = err {
+        Err(e.into())
+    } else {
+        Ok(ComputeResponse::SeedsEvaluated(EvalSeedOutput {
+            panel_scope: "scope".into(),
+            items: items
+                .iter()
+                .map(|&factor_id| EvalSeedResult {
+                    factor_id,
+                    signal_passed: factor_id % 2 == 0,
+                    winner: None,
+                })
+                .collect(),
+        }))
+    };
+    let stats = ChunkExecStats {
+        compute_core_secs: items.len() as f64,
+        completed_units: items.len() as u64,
+        data_fetch_ms: 10000,
+        queue_wait_ms: 200,
+        memory_wait_ms: 400,
+        ..Default::default()
+    };
+    p.reply.send((result, stats)).unwrap();
+    c.updates.send_replace(());
+}
+#[tokio::test]
+async fn unified_pool_out_of_order_replay_preserves_siblings_and_cost() {
+    let (_d, c) = cluster();
+    let mut local = attach(&c, 1);
+    let mut remote = attach(&c, 2);
+    let mut backend = backend(&c);
+    let serve = async {
+        let (l, left) = request(&mut local).await;
+        let (r, right) = request(&mut remote).await;
+        assert_eq!(left, [0, 1, 2, 3]);
+        assert_eq!(right, [4, 5, 6, 7]);
+        let first = c
+            .scheduler
+            .lock()
+            .unwrap()
+            .batches
+            .values()
+            .next()
+            .unwrap()
+            .active
+            .values()
+            .find(|a| a.req_id == l)
+            .unwrap()
+            .clone();
+        assert_eq!(c.demand_snapshot().worker_queued, 4.);
+        reply(&c, 2, r, &right, None);
+        c.nodes.lock().unwrap().remove(&1);
+        c.set_limit(0);
+        let (retry, range) = request(&mut remote).await;
+        assert_eq!(left, range);
+        {
+            let mut s = c.scheduler.lock().unwrap();
+            let active = s.batches[&first.batch_id].active.values().next().unwrap();
+            assert_ne!(active.attempt_id, first.attempt_id);
+            assert_eq!(active.chunk.chunk_id, first.chunk.chunk_id);
+            assert!(!s.settle(&first, Default::default(), true));
+        }
+        reply(&c, 2, retry, &range, None);
+    };
+    let (out, ()) = tokio::join!(backend.compute(seeds(8), None), serve);
+    let ComputeResponse::SeedsEvaluated(out) = out.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        out.items
+            .iter()
+            .map(|i| (i.factor_id, i.signal_passed))
+            .collect::<Vec<_>>(),
+        (0..8).map(|i| (i, i % 2 == 0)).collect::<Vec<_>>()
+    );
+    let s = ComputeScheduler::load(&c.pool).unwrap();
+    assert_eq!(s.costs["EvalSeeds"].sample_count, 2);
+    assert!((s.unit(ComputeKind::EvalSeeds) - 0.595).abs() < 1e-9);
+    let snapshot = c.demand_snapshot();
+    assert_eq!(snapshot.scalable_core_secs(), 0.);
+    assert_eq!(snapshot.compute_core_secs, 8.);
+    assert_eq!(snapshot.data_fetch_ms, 20000);
+}
+#[tokio::test]
+async fn memory_failure_escalates_once_and_drain_is_reversible() {
+    let (_d, c) = cluster();
+    let mut local = attach(&c, 1);
+    let mut large = attach(&c, 2);
+    assert!(c.manual_drain(2, true));
+    assert_eq!(c.demand_snapshot().available_threads, 2);
+    let mut backend = backend(&c);
+    let serve = async {
+        let (req, items) = request(&mut local).await;
+        assert!(c.manual_drain(2, false));
+        reply(
+            &c,
+            1,
+            req,
+            &items,
+            Some(ProtoError::InsufficientMemory("small".into())),
+        );
+        let (retry, range) = request(&mut large).await;
+        assert_eq!(range, items);
+        reply(
+            &c,
+            2,
+            retry,
+            &range,
+            Some(ProtoError::InsufficientMemory("large".into())),
+        );
+    };
+    let (result, ()) = tokio::join!(backend.compute(seeds(2), None), serve);
+    assert!(matches!(result, Err(ProtoError::InsufficientMemory(_))));
+    assert_eq!(c.demand_snapshot().retry_core_secs, 4.);
+    assert!(c.scheduler.lock().unwrap().costs.is_empty());
+}
+#[test]
+fn wfq_sustained_service_is_per_task_and_corrected_by_actual_cost() {
+    let mut s = ComputeScheduler::default();
+    let (n, _rx) = node(1, 1);
+    let mut nodes = BTreeMap::from([(1, n)]);
+    let input = Arc::new(Input::new(seeds(10000), None).unwrap());
+    use TaskPriority::*;
+    for (id, p) in [Normal, Normal, High, Low].into_iter().enumerate() {
+        s.submit(batch(id as i64, id as u64, input.clone()), p);
+    }
+    for i in 4..10 {
+        s.submit(batch(0, i, input.clone()), Normal);
+    }
+    let mut counts = [0; 4];
+    for i in 1..=900 {
+        let now = Instant::now();
+        let choice = s.next(&mut nodes, true, now).unwrap().unwrap();
+        let a = s.charge(choice, &nodes[&1], i, i, now);
+        let task = s.batches[&a.batch_id].task_id.task_id().unwrap() as usize;
+        counts[task] += 1;
+        assert!(s.settle(
+            &a,
+            ChunkExecStats {
+                compute_core_secs: 8.,
+                ..Default::default()
+            },
+            true
+        ));
+        assert!(!s.settle(&a, Default::default(), true));
+    }
+    assert_eq!(counts, [200, 200, 400, 100]);
+    assert_eq!(s.flows[&WorkloadId::SeedRun(0)].service, 800.);
+    s.submit(batch(4, 20, input), Normal);
+    s.next(&mut nodes, true, Instant::now()).unwrap();
+    assert_eq!(s.flows[&WorkloadId::SeedRun(4)].service, 800.);
+}
+#[test]
+fn reserve_hysteresis_serial_capacity_and_monotonic_demand() {
+    let (_d, c) = cluster();
+    let (mut n, _rx) = node(1, 16);
+    let (reply, _serial) = oneshot::channel();
+    n.pending.insert(
+        999,
+        Pending {
+            load: Some(Load {
+                estimate: 100.,
+                threads: 1,
+                serial: true,
+                report_seq: 0,
+            }),
+            reply,
+            workload: WorkloadId::BacktestTask(1),
+            progress_tx: None,
+        },
+    );
+    n.telemetry.report_seq = 1;
+    n.telemetry.request_running_ms.insert(999, 1000);
+    assert_eq!(n.gap().unwrap().0, 150.);
+    c.nodes.lock().unwrap().insert(1, n);
+    let input = Arc::new(Input::new(seeds(500), None).unwrap());
+    c.forecast(SupplyForecast {
+        task_id: 1,
+        run_epoch: 1,
+        kind: ComputeKind::EvalSeeds,
+        units: 510,
+        max_parallelism: 8,
+        expires_at: Instant::now() + Duration::from_secs(2),
+    });
+    c.scheduler
+        .lock()
+        .unwrap()
+        .submit(batch(1, 1, input), TaskPriority::High);
+    let (a, _reply) = c.allocate(1, None).unwrap().unwrap();
+    assert_eq!(a.chunk.estimate, 150.);
+    let s = c.demand_snapshot();
+    assert_eq!((s.available_threads, s.serial_threads), (15, 1));
+    assert_eq!(
+        (
+            s.unassigned,
+            s.worker_queued,
+            s.in_flight_remaining,
+            s.forecast_core_secs
+        ),
+        (100., 150., 0., 5.)
+    );
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        let n = nodes.get_mut(&1).unwrap();
+        n.telemetry.report_seq = 2;
+        n.telemetry.request_running_ms.insert(a.req_id, 9000);
+        n.telemetry.wait_reason = Some("memory".into());
+        assert!(n.gap().is_none());
+    }
+    let s = c.demand_snapshot();
+    assert_eq!(s.memory_wait_core_secs, 150.);
+    assert_eq!(s.worker_queued, 0.);
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        let n = nodes.get_mut(&1).unwrap();
+        n.telemetry.wait_reason = None;
+        n.telemetry.report_seq = 3;
+        assert!(n.gap().is_none());
+        n.telemetry.request_running_ms.insert(a.req_id, 11000);
+        n.telemetry.report_seq = 4;
+        assert!(n.gap().is_some());
+    }
+    let s = c.demand_snapshot();
+    assert_eq!((s.worker_queued, s.in_flight_remaining), (0., 62.));
+}
+#[test]
+fn caps_grouping_and_response_identity() {
+    let mut s = ComputeScheduler::default();
+    let input = Arc::new(Input::new(seeds(1), None).unwrap());
+    for id in 0..PER_TASK {
+        s.submit(batch(1, id as u64, input.clone()), TaskPriority::Low);
+    }
+    assert!(!s.fits(WorkloadId::SeedRun(1), 1, true));
+    assert!(!s.fits(WorkloadId::SeedRun(2), TASK_BYTES + 1, true));
+    assert!(s.fits(WorkloadId::SeedRun(2), 1, true));
+    assert!(
+        input
+            .validate(
+                0..1,
+                &ComputeResponse::SeedsEvaluated(EvalSeedOutput {
+                    panel_scope: String::new(),
+                    items: vec![]
+                })
+            )
+            .is_err()
+    );
+    let req = ComputeRequest::EvalCandidates(EvalCandidatesBatch {
+        eval: qsuite_eval::EvalConfig::new("2025-01-01".parse().unwrap()),
+        fp: Default::default(),
+        quality_gate: Default::default(),
+        warmup_days: 0,
+        probe: true,
+        extra_fields: vec![],
+        items: [0, 1, 0, 2, 2, 3]
+            .into_iter()
+            .enumerate()
+            .map(|(key_id, candidate_index)| EvalCandidateItem {
+                key_id,
+                candidate_index,
+                expr_toml: String::new(),
+                unflipped_toml: None,
+            })
+            .collect(),
+    });
+    let probe = Input::new(req, None).unwrap();
+    assert_eq!(probe.end(0, 1).unwrap(), 3);
+    assert_eq!(probe.end(3, 1).unwrap(), 5);
+}

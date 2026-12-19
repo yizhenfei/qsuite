@@ -3,7 +3,9 @@ pub use autoscaler::*;
 mod background;
 pub use background::*;
 mod cluster;
-pub use cluster::{ClusterStatusSnapshot, WorkerNodeSnapshot, WorkerState};
+pub use cluster::{
+    ClusterStatusSnapshot, SchedulerDemandSnapshot, SupplyForecast, WorkerNodeSnapshot, WorkerState,
+};
 pub mod config;
 mod job_logs;
 pub mod maintenance;

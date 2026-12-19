@@ -35,6 +35,10 @@ pub struct WorkerHello {
 pub struct WorkerTelemetry {
     pub session_id: String,
     pub report_seq: u64,
+    #[serde(default)]
+    pub request_running_ms: BTreeMap<u64, u64>,
+    #[serde(default)]
+    pub memory_waiters: Vec<u64>,
     pub effective_threads: usize,
     pub busy_threads: usize,
     pub inflight_chunks: usize,
