@@ -65,6 +65,13 @@ fn decode_limited<T: DeserializeOwned>(
     bytes.drain(..start);
     Ok((msg, bytes))
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FingerprintEncoding {
+    #[default]
+    Raw,
+    Zlib,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireFingerprint {
     pub fp_config_hash: String,
@@ -76,6 +83,8 @@ pub struct WireFingerprint {
     pub sample_days: usize,
     pub security_count: usize,
     pub coverage_ratio: f64,
+    #[serde(default)]
+    pub encoding: FingerprintEncoding,
     pub data: BlobRef,
 }
 impl WireFingerprint {
@@ -99,12 +108,36 @@ impl WireFingerprint {
             sample_days: fp.sample_days,
             security_count: fp.security_count,
             coverage_ratio: fp.coverage_ratio,
+            encoding: FingerprintEncoding::Raw,
             data,
         })
     }
+    pub fn expanded_len(&self) -> Result<usize, ProtoError> {
+        self.security_count
+            .checked_mul(self.sample_days)
+            .filter(|&n| n <= MAX_MESSAGE_BYTES)
+            .ok_or(ProtoError::Invalid("fingerprint dimensions"))
+    }
     pub fn unpack(self, blobs: &[u8]) -> Result<FactorFingerprint, ProtoError> {
-        let data = self.data.bytes(blobs)?;
-        if self.security_count.checked_mul(self.sample_days) != Some(data.len()) {
+        let raw = self.data.bytes(blobs)?;
+        let expected = self.expanded_len()?;
+        let mut expanded;
+        let data = match self.encoding {
+            FingerprintEncoding::Raw => raw,
+            FingerprintEncoding::Zlib => {
+                use flate2::{Decompress, FlushDecompress, Status};
+                let mut decoder = Decompress::new(true);
+                expanded = Vec::with_capacity(expected + 1);
+                let status = decoder
+                    .decompress_vec(raw, &mut expanded, FlushDecompress::Finish)
+                    .map_err(|_| ProtoError::Invalid("compressed fingerprint"))?;
+                if status != Status::StreamEnd || decoder.total_in() != raw.len() as u64 {
+                    return Err(ProtoError::Invalid("compressed fingerprint length"));
+                }
+                expanded.as_slice()
+            }
+        };
+        if expected != data.len() {
             return Err(ProtoError::Invalid("fingerprint dimensions"));
         }
         let date = |s: String| s.parse().map_err(|_| ProtoError::Invalid("date"));
@@ -154,6 +187,23 @@ mod tests {
         let frame = encode_frame(&wires, &[&raw[..4], &[], &raw[4..]]).unwrap();
         let (wires, raw) = decode_frame::<Vec<WireFingerprint>>(&frame).unwrap();
         assert_eq!(raw, [128, 255, 0, 127, 1, 2]);
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&raw[..4]).unwrap();
+        let mut compressed = z.finish().unwrap();
+        let mut wire = wires[0].clone();
+        wire.encoding = FingerprintEncoding::Zlib;
+        wire.data.len = compressed.len() as u32;
+        assert_eq!(wire.clone().unpack(&compressed).unwrap().data, fps[0]);
+        for size in [0, 3, 5, usize::MAX] {
+            let mut bad = wire.clone();
+            bad.security_count = size;
+            assert!(bad.unpack(&compressed).is_err());
+        }
+        wire.data.len -= 1;
+        assert!(wire.clone().unpack(&compressed).is_err());
+        wire.data.len += 2;
+        compressed.push(0);
+        assert!(wire.unpack(&compressed).is_err());
         for (w, v) in wires.into_iter().zip(fps) {
             let fp = w.unpack(&raw).unwrap();
             assert_eq!(fp.data, v);

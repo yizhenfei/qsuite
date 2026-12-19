@@ -624,8 +624,7 @@ impl Run<'_> {
                 .load_raw_fingerprint_rows(&fp.fp_config_hash, chunk)?
             {
                 if (raw.security_count, raw.sample_days) == self.meta.expected_dims {
-                    let (id, other) = raw.decode()?;
-                    cached.insert(id, other);
+                    cached.insert(raw.factor_id, raw);
                 }
             }
             let mut remaining = chunk;
@@ -640,14 +639,15 @@ impl Run<'_> {
                     let offset = blobs.len();
                     let item = if let Some(other) = cached.get(&id) {
                         if !history.is_empty()
-                            && blobs.len() + other.data.len() + json_bytes > SCREEN_BLOB_BUDGET
+                            && blobs.len() + other.compressed_blob.len() + json_bytes
+                                > SCREEN_BLOB_BUDGET
                         {
                             break;
                         }
-                        GruReference::Cached(
-                            WireFingerprint::attach(other.clone(), &mut blobs)
-                                .map_err(proto_error)?,
-                        )
+                        GruReference::Cached(attach_stored(
+                            cached.remove(&id).unwrap(),
+                            &mut blobs,
+                        )?)
                     } else {
                         let source = self.source(id, &mut blobs)?;
                         json_bytes += serde_json::to_vec(&source)?.len();

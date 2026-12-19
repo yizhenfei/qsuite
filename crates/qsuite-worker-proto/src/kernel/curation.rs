@@ -385,6 +385,7 @@ impl KernelSession<'_> {
         stop: &AtomicBool,
     ) -> Result<CurateScreenOutput> {
         use CurateScreenOutput::*;
+        r.expanded_bytes()?;
         let CurateScreenBatch {
             bucket_key,
             include_intra_candidates,
@@ -393,6 +394,7 @@ impl KernelSession<'_> {
             fp,
             base_revision,
             new_revision,
+            representative_count: _,
             added_reps,
             removed_rep_ids,
             candidates,
@@ -546,6 +548,7 @@ fn screen_batch(
         fp: CURATION_FP,
         base_revision,
         new_revision,
+        representative_count: added.len(),
         added_reps: added.iter().map(&mut wire).collect(),
         removed_rep_ids: removed.to_vec(),
         candidates: candidates.iter().map(&mut wire).collect(),

@@ -1,5 +1,6 @@
 use super::*;
 use curation_screen::RepLibrary;
+use sha2::{Digest, Sha256};
 
 struct Candidate {
     id: i64,
@@ -72,19 +73,23 @@ fn pack(
         .collect();
     let mut wires = Vec::new();
     let mut blobs = Vec::new();
+    let mut expanded = 0usize;
     for id in ids {
         check_stop(stop)?;
         let row = raw
             .remove(&id)
             .ok_or_else(|| invalid("missing candidate fingerprint"))?;
-        let size = row.sample_days.saturating_mul(row.security_count);
-        if !wires.is_empty() && blobs.len().saturating_add(size) > SCREEN_BLOB_BUDGET / 2 {
+        let size = row
+            .sample_days
+            .saturating_mul(row.security_count)
+            .max(row.compressed_blob.len());
+        if !wires.is_empty() && expanded.saturating_add(size) > SCREEN_BLOB_BUDGET / 2 {
             break;
         }
-        let (factor_id, fp) = row.decode()?;
+        expanded += size;
         wires.push(WireCurationRep {
-            factor_id,
-            fingerprint: WireFingerprint::attach(fp, &mut blobs).map_err(proto_error)?,
+            factor_id: id,
+            fingerprint: attach_stored(row, &mut blobs)?,
         });
     }
     Ok((wires, blobs))
@@ -96,6 +101,7 @@ struct Representatives<'a> {
     rank: HashMap<i64, usize>,
     meta: HashMap<i64, &'a Candidate>,
     folded: HashMap<i64, usize>,
+    exact_pairs: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +112,75 @@ struct Hit {
 }
 
 impl<'a> Representatives<'a> {
+    fn add(&mut self, candidate: &'a Candidate, folded: usize) {
+        let id = candidate.id;
+        self.rank.insert(id, self.rank.len());
+        self.meta.insert(id, candidate);
+        self.folded.insert(id, folded);
+        self.library.add_persisted(id);
+    }
+
+    fn restore(
+        &mut self,
+        saved: &FactorSetProgress,
+        candidates: &'a [Candidate],
+        digest: &str,
+    ) -> Result<()> {
+        let bad = || invalid("factor set checkpoint does not match candidates");
+        if saved.input_digest != digest || saved.processed > candidates.len() {
+            return Err(bad());
+        }
+        let mut ordered = candidates[..saved.processed].iter();
+        let mut count = 0usize;
+        for &(id, folded) in &saved.representatives {
+            let candidate = ordered.find(|c| c.id == id).ok_or_else(bad)?;
+            count = count
+                .checked_add(1)
+                .and_then(|n| n.checked_add(folded))
+                .ok_or_else(bad)?;
+            self.add(candidate, folded);
+        }
+        if count != saved.processed
+            || (saved.processed > 0 && !self.folded.contains_key(&candidates[0].id))
+        {
+            return Err(bad());
+        }
+        self.exact_pairs = saved.exact_pairs;
+        Ok(())
+    }
+
+    fn snapshot(&self, processed: usize, digest: &str) -> FactorSetProgress {
+        let mut representatives = vec![(0, 0); self.rank.len()];
+        for (&id, &rank) in &self.rank {
+            representatives[rank] = (id, self.folded[&id]);
+        }
+        FactorSetProgress {
+            input_digest: digest.into(),
+            processed,
+            representatives,
+            exact_pairs: self.exact_pairs,
+        }
+    }
+
+    fn forecast(&self, backend: &mut dyn KernelBackend, offset: usize, remaining: usize) {
+        let historical = remaining.saturating_mul(self.rank.len());
+        let future = remaining.saturating_mul(remaining.saturating_sub(1)) / 2;
+        let expected = future
+            .saturating_mul(self.rank.len())
+            .checked_div(offset)
+            .unwrap_or(future);
+        backend.report_supply(
+            ComputeKind::CurateScreen,
+            historical.saturating_add(expected),
+            remaining,
+        );
+        let comparisons = self
+            .exact_pairs
+            .saturating_mul(remaining)
+            .div_ceil(offset.max(1));
+        backend.report_supply(ComputeKind::ExactDedup, comparisons, comparisons);
+    }
+
     fn resolve(
         &mut self,
         wave: &'a [Candidate],
@@ -187,9 +262,9 @@ impl<'a> Representatives<'a> {
                     .collect(),
                 intra_round_pairs: pairs,
             };
-            let ComputeResponse::DedupCompleted(out) =
-                compute(backend, ComputeRequest::ExactDedup(batch), stop)?
-            else {
+            let request = ComputeRequest::ExactDedup(batch);
+            self.exact_pairs += request.estimated_units();
+            let ComputeResponse::DedupCompleted(out) = compute(backend, request, stop)? else {
                 return Err(invalid("expected DedupCompleted"));
             };
             for (i, hits) in out.historical_conflicts_by_pos {
@@ -218,11 +293,7 @@ impl<'a> Representatives<'a> {
             if let Some(h) = winner {
                 *self.folded.get_mut(&h.id).unwrap() += 1;
             } else {
-                let id = wave[i].id;
-                self.rank.insert(id, self.rank.len());
-                self.meta.insert(id, &wave[i]);
-                self.folded.insert(id, 0);
-                self.library.add_persisted(id);
+                self.add(&wave[i], 0);
             }
         }
         Ok(())
@@ -256,28 +327,84 @@ pub(super) fn execute(
     }
     let hash = &prepared.fp_config_hash;
     let ids = compiled.iter().map(|c| c.id).collect::<Vec<_>>();
-    let missing = store.missing_fingerprint_factor_ids(hash, &ids)?;
-    if !missing.is_empty() {
+    let mut fingerprints = store.factor_set_fingerprints(hash, &ids)?;
+    if fingerprints.len() != ids.len() {
         let jobs: Vec<_> = compiled
             .iter()
-            .filter(|c| missing.contains(&c.id))
+            .filter(|c| !fingerprints.contains_key(&c.id))
             .collect();
         backfill(store, backend, &prepared, &jobs, stop, progress)?;
+        fingerprints.extend(
+            store.factor_set_fingerprints(hash, &jobs.iter().map(|c| c.id).collect::<Vec<_>>())?,
+        );
     }
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(&(
+        plan.study.id,
+        plan.set_id,
+        plan.segment_seq,
+        &plan.spec,
+        &prepared.eval_config_hash,
+        hash,
+        &prepared.panel_scope,
+    ))?);
+    for candidate in &compiled {
+        let fp = fingerprints
+            .get(&candidate.id)
+            .ok_or_else(|| invalid("missing candidate fingerprint"))?;
+        digest.update(candidate.id.to_le_bytes());
+        digest.update(candidate.hash.as_bytes());
+        digest.update(fp.blob_sha256.as_bytes());
+    }
+    let digest = format!("{:x}", digest.finalize());
     let mut reps = Representatives::default();
+    reps.library.fingerprints = fingerprints;
     let mut offset = 0;
+    let mut commit_seq = plan.commit_seq;
+    let mut checkpoint = |reps: &Representatives<'_>, offset| -> Result<()> {
+        check_stop(stop)?;
+        commit_seq += 1;
+        if !store.checkpoint_factor_set_build(
+            task_id,
+            plan.run_epoch,
+            commit_seq,
+            compiled.len(),
+            &reps.snapshot(offset, &digest),
+        )? {
+            return Err(FactorStoreError::Interrupted(
+                "factor set build stopped".into(),
+            ));
+        }
+        Ok(())
+    };
+    if let Some(saved) = &plan.progress {
+        reps.restore(saved, &compiled, &digest)?;
+        offset = saved.processed;
+    } else {
+        checkpoint(&reps, offset)?;
+    }
     progress("正交去重", offset, compiled.len())?;
     let screen_fp = FingerprintConfig {
         sample_days: FingerprintConfig::default().sample_days,
         coarse_margin: 0.0,
         low_coverage_fallback: 0.0,
     };
-    let supply = SupplyClear(backend, ComputeKind::CurateScreen);
+    let screen_supply = SupplyClear(backend, ComputeKind::CurateScreen);
+    let supply = SupplyClear(screen_supply.0, ComputeKind::ExactDedup);
     while offset < compiled.len() {
         check_stop(stop)?;
         let remaining = compiled.len() - offset;
-        supply.0.report_supply(supply.1, remaining, remaining);
-        let wave = &compiled[offset..(offset + 256).min(compiled.len())];
+        reps.forecast(supply.0, offset, remaining);
+        let mut bytes = 0usize;
+        let mut width = 0;
+        for candidate in compiled[offset..].iter().take(256) {
+            bytes = bytes.saturating_add(reps.library.fingerprints[&candidate.id].expanded_bytes);
+            if width > 0 && bytes > SCREEN_BLOB_BUDGET / 2 {
+                break;
+            }
+            width += 1;
+        }
+        let wave = &compiled[offset..offset + width];
         let (wires, blobs) = pack(store, hash, wave, stop)?;
         let rows = reps
             .library
@@ -298,9 +425,11 @@ pub(super) fn execute(
         }
         reps.resolve(&wave[..n], rows, limit, &prepared, supply.0, stop)?;
         offset += n;
+        checkpoint(&reps, offset)?;
         progress("正交去重", offset, compiled.len())?;
     }
     drop(supply);
+    drop(screen_supply);
     for id in plan.spec.exclude_ids {
         reps.folded.remove(&id);
     }
@@ -312,6 +441,7 @@ pub(super) fn execute(
     check_stop(stop)?;
     if !store.complete_factor_set_build(
         task_id,
+        plan.run_epoch,
         plan.study.id,
         plan.segment_seq,
         plan.set_id,

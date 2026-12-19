@@ -838,14 +838,10 @@ impl ClusterComputeBackend {
         if let ComputeRequest::ExactDedup(batch) = &req {
             self.dispatch.scope.clone_from(&batch.panel_scope)
         }
+        let input = Arc::new(Input::new(req, self.dispatch.manifest.clone())?);
         let (_ticket, results) = self
             .dispatch
-            .run(
-                Arc::new(Input::new(req, self.dispatch.manifest.clone())?),
-                pinned_worker,
-                None,
-                progress_tx,
-            )
+            .run(input.clone(), pinned_worker, None, progress_tx)
             .await?;
         let mut best = 0;
         let mut responses = Vec::new();
@@ -853,7 +849,7 @@ impl ClusterComputeBackend {
             self.observe_response(id, &out, &mut best);
             responses.push(out)
         }
-        merge_compute_responses(responses)
+        input.merge(responses)
     }
     fn observe_response(&mut self, id: u64, out: &ComputeResponse, best: &mut usize) {
         self.touched.insert(id);

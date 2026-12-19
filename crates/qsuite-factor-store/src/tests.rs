@@ -4089,7 +4089,7 @@ fn queued_factor_set_blocks_consumers_and_late_commits() {
         Err(FactorStoreError::Conflict(_))
     ));
     assert!(
-        !s.complete_factor_set_build(task, queued.study_id, 1, id, &[(a, 0)])
+        !s.complete_factor_set_build(task, 0, queued.study_id, 1, id, &[(a, 0)])
             .unwrap()
     );
 }

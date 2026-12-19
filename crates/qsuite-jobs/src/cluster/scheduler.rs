@@ -253,7 +253,7 @@ pub(super) struct ComputeScheduler {
     pub batches: BTreeMap<u64, ComputeBatch>,
     flows: HashMap<WorkloadId, Flow>,
     costs: HashMap<String, ComputeCostStat>,
-    forecasts: HashMap<i64, SupplyForecast>,
+    forecasts: HashMap<(i64, ComputeKind), SupplyForecast>,
     stats: SchedulerDemandSnapshot,
     surplus: HashSet<u64>,
 }
@@ -328,9 +328,8 @@ impl ComputeScheduler {
     }
     pub fn submit(&mut self, b: ComputeBatch, priority: TaskPriority) {
         if let Some(id) = b.task_id.task_id()
-            && let Some(f) = self.forecasts.get_mut(&id)
+            && let Some(f) = self.forecasts.get_mut(&(id, b.input.payload.kind()))
             && f.run_epoch == b.run_epoch
-            && f.kind == b.input.payload.kind()
         {
             f.units = f.units.saturating_sub(b.input.work_units);
         }
@@ -366,7 +365,9 @@ impl ComputeScheduler {
                     && n.hello.capabilities.supports(&b.input.payload)
             };
             let memory_retry = c.is_some_and(|c| c.memory_retry);
+            let exact = matches!(b.input.payload, ComputeRequest::ExactDedup(_));
             let retained_capable = !memory_retry
+                && !exact
                 && !self.surplus.is_empty()
                 && nodes.iter().any(|(id, n)| {
                     !self.surplus.contains(id) && n.usable(local) && eligible(*id, n)
@@ -432,6 +433,11 @@ impl ComputeScheduler {
                     let left = b.input.len() - b.cursor;
                     let target = ((gap / unit).floor() as usize).max(1);
                     let share = left.div_ceil(idle.max(1));
+                    let share = if exact {
+                        share.min(threads.saturating_mul(2))
+                    } else {
+                        share
+                    };
                     let end = b.input.end(b.cursor, target.min(share))?;
                     (end, b.input.units(b.cursor..end) as f64 * unit)
                 };
@@ -483,15 +489,11 @@ impl ComputeScheduler {
             })
             .reduce(f64::min)
             .unwrap_or_default();
-        for b in self.batches.values() {
-            let f = self.flows.get_mut(&b.task_id).unwrap();
-            if choices.contains_key(&b.task_id) {
-                if !f.ready {
-                    f.service = f.service.max(floor);
-                }
+        for id in choices.keys() {
+            let f = self.flows.get_mut(id).unwrap();
+            if !f.ready {
+                f.service = f.service.max(floor);
                 f.ready = true;
-            } else if !choices.is_empty() {
-                f.ready = false;
             }
         }
         Ok(choices
@@ -747,24 +749,27 @@ impl WorkerCluster {
         scheduler
             .forecasts
             .retain(|_, v| v.expires_at > now && v.units > 0);
+        let key = (f.task_id, f.kind);
         if f.units == 0 || f.max_parallelism == 0 {
             if scheduler
                 .forecasts
-                .get(&f.task_id)
+                .get(&key)
                 .is_some_and(|old| old.run_epoch == f.run_epoch)
             {
-                scheduler.forecasts.remove(&f.task_id);
+                scheduler.forecasts.remove(&key);
             }
             self.scale_wake.notify_one();
         } else if f.kind != ComputeKind::FinalizeRound && f.expires_at > now {
-            scheduler.forecasts.insert(f.task_id, f);
+            scheduler.forecasts.insert(key, f);
             self.scale_wake.notify_one();
         }
     }
     pub(crate) fn end_epoch(&self, id: i64, epoch: i64) {
         let mut s = self.scheduler.lock().unwrap();
-        if s.forecasts.get(&id).is_some_and(|f| f.run_epoch == epoch) {
-            s.forecasts.remove(&id);
+        let before = s.forecasts.len();
+        s.forecasts
+            .retain(|_, f| f.task_id != id || f.run_epoch != epoch);
+        if s.forecasts.len() != before {
             self.scale_wake.notify_one();
         }
         if !s.batches.values().any(|b| b.task_id.task_id() == Some(id)) {

@@ -132,35 +132,28 @@ impl TaskManager {
             let drain = drain.clone();
             let ctx = ctx.clone();
             move |m| {
-                let waiting = ctx.clone();
                 let mut current = String::new();
-                m.with_backend(
-                    WorkloadId::FactorSetBuild(id),
-                    rx,
-                    drain,
-                    Some(Box::new(move |waiting_for_workers| {
-                        let _ = waiting
-                            .set_wait_reason(waiting_for_workers.then_some("waiting_for_workers"));
-                    })),
-                    |backend| {
-                        Ok(m.factor_store()
-                            .execute_study_factor_set_build_with_backend(
-                                id,
-                                backend,
-                                Some(&stop),
-                                &mut |stage, done, total| {
-                                    if stage != current {
-                                        ctx.update_stage(stage, "因子")
-                                            .map_err(jobs_err_to_factor_store_err)?;
-                                        current = stage.to_string();
-                                    }
-                                    ctx.report_progress(done as i64, Some(total as i64))
-                                        .map_err(jobs_err_to_factor_store_err)
-                                },
-                            )
-                            .map(|_| ()))
-                    },
-                )
+                m.with_backend(WorkloadId::FactorSetBuild(id), rx, drain, None, |backend| {
+                    Ok(m.factor_store()
+                        .execute_study_factor_set_build_with_backend(
+                            id,
+                            backend,
+                            Some(&stop),
+                            &mut |stage, done, total| {
+                                if stage == "正交去重" {
+                                    return Ok(());
+                                }
+                                if stage != current {
+                                    ctx.update_stage(stage, "因子")
+                                        .map_err(jobs_err_to_factor_store_err)?;
+                                    current = stage.to_string();
+                                }
+                                ctx.report_progress(done as i64, Some(total as i64))
+                                    .map_err(jobs_err_to_factor_store_err)
+                            },
+                        )
+                        .map(|_| ()))
+                })
             }
         });
         tokio::pin!(work);

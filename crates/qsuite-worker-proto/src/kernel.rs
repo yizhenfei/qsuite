@@ -211,7 +211,9 @@ impl ComputeKernel {
         } = context;
         let admission = guard.enter(req_id, stop.clone(), drain, manifest);
         let bytes = match &request {
-            ComputeRequest::CurateScreen(r) => r.blobs.len().saturating_mul(2),
+            ComputeRequest::CurateScreen(r) => {
+                r.blobs.len().max(r.expanded_bytes()?).saturating_mul(2)
+            }
             ComputeRequest::RunBacktest(r) => r.blobs.len(),
             ComputeRequest::EvalGru(r) => r.blobs.len().saturating_mul(2),
             _ => 0,
@@ -921,20 +923,7 @@ struct DedupPerf {
     extract: Duration,
     corr: Duration,
 }
-impl DedupPerf {
-    fn correlation(
-        &mut self,
-        id: i64,
-        panel: &DedupRankPanel,
-        other: &DedupRankPanel,
-    ) -> Result<f64, ProtoError> {
-        let start = Instant::now();
-        let corr = panel.correlate(id, other)?.abs_mean_rank_corr;
-        self.dedup.history_pairs += 1;
-        self.corr += start.elapsed();
-        Ok(corr)
-    }
-}
+type HistoryPair = (usize, i64, DedupRankPanel, DedupRankPanel);
 
 struct DedupWork<'a> {
     pool: &'a ComputePool,
@@ -944,6 +933,32 @@ struct DedupWork<'a> {
     perf: DedupPerf,
 }
 impl DedupWork<'_> {
+    fn compare(
+        &mut self,
+        pairs: Vec<HistoryPair>,
+        conflicts: &mut [Vec<(i64, f64)>],
+        gate: &DedupGateConfig,
+        stop: &AtomicBool,
+    ) -> Result<(), ProtoError> {
+        let start = Instant::now();
+        let (rows, _) =
+            self.pool
+                .evaluate_cancellable(pairs, stop, |(pos, id, panel, other), stop| {
+                    check_stop(stop)?;
+                    Ok::<_, ProtoError>((pos, id, panel.correlate(id, &other)?.abs_mean_rank_corr))
+                });
+        check_stop(stop)?;
+        self.perf.corr += start.elapsed();
+        self.perf.dedup.history_pairs += rows.len();
+        for row in rows {
+            let (pos, id, corr) = row?;
+            if corr >= gate.max_abs_rank_corr && (gate.allow_replace || conflicts[pos].is_empty()) {
+                conflicts[pos].push((id, corr));
+                self.perf.dedup.early_exits += usize::from(!gate.allow_replace);
+            }
+        }
+        Ok(())
+    }
     fn history_sources(
         &self,
         manifest: Option<&qsuite_data_engine::ManifestId>,
@@ -974,45 +989,36 @@ impl DedupWork<'_> {
         let panel_scope = &req.panel_scope;
         let gate = &req.dedup_gate;
         let mut priority_hits = HashMap::new();
-        let mut needed = HashSet::new();
-        let mut plans = Vec::new();
-        for (c, conflicts) in req.candidates.iter().zip(conflicts) {
+        let mut cached = Vec::new();
+        let mut planned = Vec::new();
+        for (i, c) in req.candidates.iter().enumerate() {
             check_stop(stop)?;
-            let panel = &panels[&c.candidate_pos];
-            let hits = &c.historical_suspect_ids;
-            let mut missing = Vec::new();
-            for &id in hits {
+            let mut prefix = true;
+            for &id in &c.historical_suspect_ids {
                 if let std::collections::hash_map::Entry::Vacant(slot) = priority_hits.entry(id)
                     && let Some(other) = self.panel_cache.get(panel_scope, id)
                 {
                     slot.insert(other);
                 }
-                if !gate.allow_replace && !missing.is_empty() {
-                    missing.push(id);
-                } else if let Some(other) = priority_hits.get(&id) {
-                    self.perf.dedup.panel_cache_hits += 1;
-                    let corr = self.perf.correlation(id, panel, other)?;
-                    if corr >= gate.max_abs_rank_corr {
-                        conflicts.push((id, corr));
-                        if !gate.allow_replace {
-                            self.perf.dedup.early_exits += 1;
-                            break;
-                        }
-                    }
+                if prefix && let Some(other) = priority_hits.get(&id) {
+                    cached.push((i, id, panels[&c.candidate_pos].clone(), other.clone()));
                 } else {
-                    missing.push(id);
+                    prefix = false;
+                    planned.push((i, id));
                 }
             }
-            if !missing.is_empty() && (gate.allow_replace || conflicts.is_empty()) {
-                needed.extend(missing.iter().copied());
-                plans.push((panel, missing, conflicts));
-            }
         }
-        if needed.is_empty() {
+        self.perf.dedup.panel_cache_hits += cached.len();
+        self.compare(cached, conflicts, gate, stop)?;
+        planned.retain(|&(i, _)| gate.allow_replace || conflicts[i].is_empty());
+        if planned.is_empty() {
             return Ok(());
         }
-        priority_hits.retain(|id, _| needed.contains(id));
-
+        let needed: HashSet<_> = planned
+            .iter()
+            .map(|&(_, id)| id)
+            .filter(|id| !priority_hits.contains_key(id))
+            .collect();
         let specs = needed
             .iter()
             .map(|&id| {
@@ -1033,7 +1039,7 @@ impl DedupWork<'_> {
             && EvalContext(view).panel_cache_scope(self.eval) == *panel_scope
         {
             sources = self.history_sources(data.manifest_id(), view, &needed);
-            for &id in plans.iter().flat_map(|(_, missing, _)| missing) {
+            for &(_, id) in &planned {
                 if priority_hits.contains_key(&id) || prefetched.contains_key(&id) {
                     continue;
                 }
@@ -1092,109 +1098,95 @@ impl DedupWork<'_> {
         self.perf.dedup.history_prefetched += prefetched.len();
         self.perf.dedup.history_memo_peak_bytes =
             self.perf.dedup.history_memo_peak_bytes.max(retained);
-        let workers = self.pool.num_threads();
+        let workers = self.pool.effective_threads();
         let specs = Arc::new(specs);
-        // Hold Pass-2 refs per chunk; insert each LRU entry once.
         let mut inserted = HashSet::new();
-        let mut last_plan = HashMap::new();
-        for (index, (_, missing, _)) in plans.iter().enumerate() {
-            for &id in missing {
-                last_plan.insert(id, index);
+        let mut last_chunk = HashMap::new();
+        for (index, chunk) in planned.chunks(workers).enumerate() {
+            for &(_, id) in chunk {
+                last_chunk.insert(id, index);
             }
         }
-        for (index, (panel, missing, conflicts)) in plans.into_iter().enumerate() {
-            for chunk in missing.chunks(workers) {
-                check_stop(stop)?;
-                let mut results = HashMap::new();
-                let mut chunk_panels = HashMap::new();
-                let mut jobs = Vec::new();
-                for &id in chunk {
-                    if priority_hits.contains_key(&id)
-                        || results.contains_key(&id)
-                        || jobs.contains(&id)
-                    {
-                        continue;
-                    }
-                    if let Some(hit) = prefetched.get(&id).cloned().or_else(|| {
-                        sources
-                            .get(&id)
-                            .and_then(|origin| self.panel_cache.reusable(panel_scope, id, origin))
-                    }) {
-                        results.insert(id, Ok(hit));
-                    } else {
-                        jobs.push(id);
-                    }
-                }
-                self.perf.dedup.panels_reused += results.len();
-                let start = Instant::now();
-                let (view, specs, eval) = (ctx.clone(), specs.clone(), self.eval.clone());
-                let (panels, stats) = self.pool.evaluate(jobs, move |id| {
-                    let result = EvalContext(&view).extract_dedup_panel(&specs[&id], &eval);
-                    (id, result)
-                });
-                self.perf.extract += start.elapsed();
-                self.perf.dedup.extract_busy_sum_ms += stats.worker_busy_sum_ms;
-                self.perf.dedup.extract_queue_wait_sum_ms += stats.queue_wait_sum_ms;
-                self.perf.dedup.panels_recomputed += panels.len();
-                results.extend(panels);
-                for &id in chunk {
-                    if priority_hits.contains_key(&id) || chunk_panels.contains_key(&id) {
-                        continue;
-                    }
-                    let other = results.remove(&id).expect("scheduled panel")?;
-                    if inserted.insert(id) {
-                        self.perf.dedup.rank_panel_raw_bytes += other.raw_bytes() as u64;
-                        self.perf.dedup.rank_panel_stored_bytes += other.heap_bytes() as u64;
-                        self.panel_cache.insert(
-                            panel_scope,
-                            id,
-                            other.clone(),
-                            sources.get(&id).cloned(),
-                        );
-                    }
-                    let bytes = other.heap_bytes();
-                    // Keep until last_plan[id]; avoids unloaded-field recompute.
-                    if prefetched.remove(&id).is_some() {
-                        retained -= bytes;
-                    }
-                    if last_plan[&id] > index && bytes <= ROUND_MEMO_BYTES - retained {
-                        retained += bytes;
-                        priority_hits.insert(id, other);
-                    } else {
-                        chunk_panels.insert(id, other);
-                    }
-                }
-                self.perf.dedup.history_memo_peak_bytes =
-                    self.perf.dedup.history_memo_peak_bytes.max(retained);
-                self.perf.dedup.history_chunk_peak =
-                    self.perf.dedup.history_chunk_peak.max(chunk_panels.len());
-                for &id in chunk {
-                    let other = priority_hits.get(&id).unwrap_or_else(|| &chunk_panels[&id]);
-                    let corr = self.perf.correlation(id, panel, other)?;
-                    if corr >= gate.max_abs_rank_corr {
-                        conflicts.push((id, corr));
-                        if !gate.allow_replace {
-                            self.perf.dedup.early_exits += 1;
-                            break;
-                        }
-                    }
-                }
-                if !gate.allow_replace && !conflicts.is_empty() {
-                    break;
-                }
-            }
-            // Drop prefetched panels unneeded by later plans so early exits release ROUND_MEMO_BYTES.
-            for &id in &missing {
-                if last_plan[&id] != index {
+        for (index, chunk) in planned.chunks(workers).enumerate() {
+            check_stop(stop)?;
+            let active: Vec<_> = chunk
+                .iter()
+                .copied()
+                .filter(|&(i, _)| gate.allow_replace || conflicts[i].is_empty())
+                .collect();
+            let mut ready = HashMap::new();
+            let mut jobs = Vec::new();
+            for &(_, id) in &active {
+                if ready.contains_key(&id) || jobs.contains(&id) {
                     continue;
                 }
-                if let Some(other) = prefetched.remove(&id) {
-                    retained -= other.heap_bytes();
+                if let Some(hit) = priority_hits.get(&id) {
+                    ready.insert(id, hit.clone());
+                    self.perf.dedup.panel_cache_hits += 1;
+                } else if let Some(hit) = prefetched.get(&id).cloned().or_else(|| {
+                    sources
+                        .get(&id)
+                        .and_then(|origin| self.panel_cache.reusable(panel_scope, id, origin))
+                }) {
+                    ready.insert(id, hit);
+                    self.perf.dedup.panels_reused += 1;
+                } else {
+                    jobs.push(id);
                 }
-                if let Some(other) = priority_hits.remove(&id)
-                    && inserted.contains(&id)
-                {
-                    retained -= other.heap_bytes();
+            }
+            let start = Instant::now();
+            let (view, specs, eval) = (ctx.clone(), specs.clone(), self.eval.clone());
+            let (loaded, stats) = self.pool.evaluate_cancellable(jobs, stop, move |id, stop| {
+                check_stop(stop)?;
+                Ok::<_, ProtoError>((
+                    id,
+                    EvalContext(&view).extract_dedup_panel(&specs[&id], &eval)?,
+                ))
+            });
+            check_stop(stop)?;
+            self.perf.extract += start.elapsed();
+            self.perf.dedup.extract_busy_sum_ms += stats.worker_busy_sum_ms;
+            self.perf.dedup.extract_queue_wait_sum_ms += stats.queue_wait_sum_ms;
+            self.perf.dedup.panels_recomputed += loaded.len();
+            for result in loaded {
+                let (id, other) = result?;
+                if last_chunk[&id] > index && other.heap_bytes() <= ROUND_MEMO_BYTES - retained {
+                    retained += other.heap_bytes();
+                    prefetched.insert(id, other.clone());
+                }
+                ready.insert(id, other);
+            }
+            for &(_, id) in &active {
+                if !priority_hits.contains_key(&id) && inserted.insert(id) {
+                    let other = &ready[&id];
+                    self.perf.dedup.rank_panel_raw_bytes += other.raw_bytes() as u64;
+                    self.perf.dedup.rank_panel_stored_bytes += other.heap_bytes() as u64;
+                    self.panel_cache.insert(
+                        panel_scope,
+                        id,
+                        other.clone(),
+                        sources.get(&id).cloned(),
+                    );
+                }
+            }
+            self.perf.dedup.history_memo_peak_bytes =
+                self.perf.dedup.history_memo_peak_bytes.max(retained);
+            self.perf.dedup.history_chunk_peak =
+                self.perf.dedup.history_chunk_peak.max(ready.len());
+            let pairs = active
+                .into_iter()
+                .map(|(i, id)| {
+                    let pos = req.candidates[i].candidate_pos;
+                    (i, id, panels[&pos].clone(), ready[&id].clone())
+                })
+                .collect();
+            self.compare(pairs, conflicts, gate, stop)?;
+            for &(_, id) in chunk {
+                if last_chunk[&id] == index {
+                    priority_hits.remove(&id);
+                    if let Some(panel) = prefetched.remove(&id) {
+                        retained -= panel.heap_bytes();
+                    }
                 }
             }
         }

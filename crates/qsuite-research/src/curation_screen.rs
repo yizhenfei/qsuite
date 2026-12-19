@@ -15,6 +15,7 @@ struct Shard {
 pub(super) struct RepLibrary {
     pub(super) active_ids: BTreeSet<i64>,
     pub(super) unpersisted: BTreeMap<i64, FactorFingerprint>,
+    pub(super) fingerprints: HashMap<i64, FactorSetFingerprint>,
     shards: Vec<Shard>,
     plan_nodes: Vec<ScreenShardNode>,
     sample_fp_bytes: usize,
@@ -26,6 +27,7 @@ impl Default for RepLibrary {
         Self {
             active_ids: BTreeSet::new(),
             unpersisted: BTreeMap::new(),
+            fingerprints: HashMap::new(),
             shards: Vec::new(),
             plan_nodes: Vec::new(),
             sample_fp_bytes: 340 * 1024,
@@ -39,6 +41,7 @@ fn compute_shard_revision(
     shard_idx: usize,
     total_shards: usize,
     ids_in_shard: impl IntoIterator<Item = i64>,
+    fingerprints: &HashMap<i64, FactorSetFingerprint>,
 ) -> u64 {
     let mut digest = Sha256::new();
     digest.update(hash.as_bytes());
@@ -46,6 +49,9 @@ fn compute_shard_revision(
     digest.update((total_shards as u64).to_le_bytes());
     for id in ids_in_shard {
         digest.update(id.to_le_bytes());
+        if let Some(meta) = fingerprints.get(&id) {
+            digest.update(meta.blob_sha256.as_bytes());
+        }
     }
     u64::from_le_bytes(digest.finalize()[..8].try_into().unwrap()).max(1)
 }
@@ -139,7 +145,12 @@ impl RepLibrary {
         let mut candidate_bytes = 0;
         let mut count = 0;
         for item in candidates {
-            let len = item.fingerprint.data.bytes(blobs)?.len();
+            let len = item
+                .fingerprint
+                .data
+                .bytes(blobs)?
+                .len()
+                .max(item.fingerprint.expanded_len()?);
             if len > SCREEN_BLOB_BUDGET {
                 return Err(ProtoError::TooLarge);
             }
@@ -209,7 +220,13 @@ impl RepLibrary {
                 let shard = &self.shards[idx];
                 let ids = &groups[idx];
                 let hash = screen.hash;
-                let revision = compute_shard_revision(hash, idx, total, ids.iter().copied());
+                let revision = compute_shard_revision(
+                    hash,
+                    idx,
+                    total,
+                    ids.iter().copied(),
+                    &self.fingerprints,
+                );
                 let base = if passes > 1 {
                     0
                 } else {
@@ -237,6 +254,7 @@ impl RepLibrary {
                 };
                 jobs.push(Job {
                     idx,
+                    representative_count: ids.len(),
                     worker: node.worker_id,
                     key,
                     base,
@@ -419,6 +437,7 @@ enum Row<'a> {
 
 struct Job {
     idx: usize,
+    representative_count: usize,
     worker: u64,
     key: Option<String>,
     base: u64,
@@ -435,6 +454,7 @@ struct Sender<'a> {
     removed: Vec<i64>,
     added: Vec<WireCurationRep>,
     data: Vec<u8>,
+    expanded: usize,
 }
 
 impl<'a> Sender<'a> {
@@ -447,30 +467,41 @@ impl<'a> Sender<'a> {
             removed: job.removed.clone(),
             added: vec![],
             data: vec![],
+            expanded: 0,
         }
     }
     fn push(&mut self, row: Row<'_>) -> ScreenResult<bool> {
         if self.screen.stop.load(Ordering::Acquire) {
             return Err(ProtoError::Cancelled);
         }
-        let (factor_id, fp) = match row {
-            Row::New(id, fp) => (id, fp.clone()),
-            Row::Raw(row) => row.decode().map_err(storage)?,
+        let (factor_id, size) = match &row {
+            Row::New(id, fp) => (*id, fp.data.len()),
+            Row::Raw(row) => (
+                row.factor_id,
+                row.sample_days
+                    .saturating_mul(row.security_count)
+                    .max(row.compressed_blob.len()),
+            ),
         };
-        if fp.data.len() > SCREEN_BLOB_BUDGET {
+        if size > SCREEN_BLOB_BUDGET {
             return Err(ProtoError::TooLarge);
         }
-        if self.data.len() + fp.data.len() > SCREEN_BLOB_BUDGET && self.send(false)?.is_none() {
+        if self.expanded + size > SCREEN_BLOB_BUDGET && self.send(false)?.is_none() {
             return Ok(false);
         }
+        let fingerprint = match row {
+            Row::New(_, fp) => WireFingerprint::attach(fp.clone(), &mut self.data)?,
+            Row::Raw(row) => attach_stored(row, &mut self.data).map_err(storage)?,
+        };
+        self.expanded += size;
         self.added.push(WireCurationRep {
             factor_id,
-            fingerprint: WireFingerprint::attach(fp, &mut self.data)?,
+            fingerprint,
         });
         Ok(true)
     }
     fn finish(mut self) -> ScreenResult<Option<Matches>> {
-        if self.data.len() + self.screen.candidate_bytes > SCREEN_BLOB_BUDGET
+        if self.expanded + self.screen.candidate_bytes > SCREEN_BLOB_BUDGET
             && self.send(false)?.is_none()
         {
             return Ok(None);
@@ -500,8 +531,10 @@ impl<'a> Sender<'a> {
             }
             u64::from_le_bytes(digest.finalize()[..8].try_into().unwrap()).max(1)
         };
+        self.expanded = 0;
         let req = CurateScreenBatch {
             bucket_key: self.job.key.clone(),
+            representative_count: self.job.representative_count,
             include_intra_candidates: self.job.idx == 0,
             fp_config_hash: self.screen.hash.into(),
             threshold: self.screen.threshold,

@@ -547,9 +547,12 @@ impl TaskContext {
             let cp=db.query_row("SELECT * FROM task_checkpoints WHERE task_id=?",[id],TaskCheckpoint::from_row).optional()?;
             if let Some(c)=&cp {
                 validate_checkpoint(m.layout(),c)?;
-                let cursor=serde_json::from_str::<serde_json::Value>(&c.cursor_json)?;
+                let mut cursor=serde_json::from_str::<serde_json::Value>(&c.cursor_json)?;
                 let matches_input=match state.kind {
-                    TaskKind::FactorSet=>db.query_row(FACTOR_SET_INPUTS,[id],|r|r.get(0))?,
+                    TaskKind::FactorSet=>{
+                        if let Some(obj)=cursor.as_object_mut(){obj.remove("orthogonal");}
+                        db.query_row(FACTOR_SET_INPUTS,[id],|r|r.get(0))?
+                    },
                     TaskKind::Mining=>db.query_row("SELECT json_object('run',current_run_id,'rounds',total_rounds,'waves',waves_completed) FROM jobs WHERE task_id=?",[id],|r|r.get::<_,String>(0))?,
                     TaskKind::Combine=>db.query_row("SELECT json_object('segment',segment_seq,'inputs',input_factor_ids_json,'config',combine_config_json) FROM study_combine_runs WHERE task_id=?",[id],|r|r.get(0))?,
                     TaskKind::Seed=>db.query_row("SELECT json_object('segment',segment_seq,'phase',phase,'evaluated',evaluated_count,'total',candidates_total) FROM study_seed_runs WHERE task_id=?",[id],|r|r.get(0))?,
