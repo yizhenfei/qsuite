@@ -238,6 +238,16 @@ impl DedupPanelCache {
     }
 
     pub fn get(&self, scope: &str, factor_id: i64) -> Option<DedupRankPanel> {
+        self.get_checked(scope, factor_id, None, None)
+    }
+
+    pub fn get_checked(
+        &self,
+        scope: &str,
+        factor_id: i64,
+        expected_expr: Option<&str>,
+        expected_manifest: Option<&str>,
+    ) -> Option<DedupRankPanel> {
         let key = (scope.to_owned(), factor_id);
         let mut state = self.lock();
         let CacheState {
@@ -247,6 +257,12 @@ impl DedupPanelCache {
             ..
         } = &mut *state;
         let entry = entries.get_mut(&key)?;
+        if let Some(src) = &entry.source
+            && (expected_expr.is_some_and(|e| src.expression.as_ref() != e)
+                || expected_manifest.is_some_and(|m| src.manifest != m))
+        {
+            return None;
+        }
         priority.remove(&entry.tick)?;
         *tick += 1;
         entry.tick = *tick;
@@ -776,6 +792,7 @@ impl EvalContext<'_> {
 
     pub fn panel_cache_scope(&self, config: &EvalConfig) -> String {
         let bytes = serde_json::to_vec(&(
+            self.manifest_id.as_str(),
             self.latest.to_string(),
             config.start.to_string(),
             config.end.unwrap_or(self.latest).to_string(),
@@ -797,6 +814,7 @@ impl EvalContext<'_> {
         fp_config: &FingerprintConfig,
     ) -> String {
         let bytes = serde_json::to_vec(&(
+            self.manifest_id.as_str(),
             self.latest.to_string(),
             config.start.to_string(),
             config.end.unwrap_or(self.latest).to_string(),
@@ -1238,6 +1256,21 @@ mod tests {
         assert!(cache.get("a", 1).is_none());
         assert!(cache.get("a", 2).is_none());
         assert!(cache.get("a", 3).is_some());
+        assert!(
+            cache
+                .get_checked("a", 3, Some("close"), Some("snapshot"))
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_checked("a", 3, Some("open"), Some("snapshot"))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_checked("a", 3, Some("close"), Some("backfilled"))
+                .is_none()
+        );
         assert!(cache.reusable("a", 1, &source).is_some());
         assert!(cache.reusable("b", 1, &source).is_none());
         for different in [
@@ -2084,9 +2117,30 @@ mod tests {
         let ctx = EvalContext(&view);
         let fp_config = FingerprintConfig::default();
         let hash = ctx.fingerprint_config_hash(&config, &fp_config);
-        let scope = br#"["2024-01-06","2024-01-04","2024-01-06","all-stock",60,"none",60]"#;
+        let scope = serde_json::to_vec(&(
+            view.manifest_id.as_str(),
+            "2024-01-06",
+            "2024-01-04",
+            "2024-01-06",
+            "all-stock",
+            60,
+            "none",
+            60,
+        ))
+        .unwrap();
         assert_eq!(hash, format!("{:x}", Sha256::digest(scope)));
         assert_eq!(hash, ctx.fingerprint_config_hash(&config, &fp_config));
+        let panel_scope = ctx.panel_cache_scope(&config);
+        let mut backfilled = view.clone();
+        backfilled.manifest_id = qsuite_data_engine::ManifestId::digest(b"backfilled");
+        assert_ne!(
+            hash,
+            EvalContext(&backfilled).fingerprint_config_hash(&config, &fp_config)
+        );
+        assert_ne!(
+            panel_scope,
+            EvalContext(&backfilled).panel_cache_scope(&config)
+        );
         let mut changed = config.clone();
         changed.end = Some(ctx.latest);
         assert_eq!(hash, ctx.fingerprint_config_hash(&changed, &fp_config));

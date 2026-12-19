@@ -395,6 +395,7 @@ impl JobManager {
         let mounted_factors = self.mounted_factors(task, &mut blobs)?;
         Ok(RunBacktestRequest {
             plugin_sha256: cached.plugin_sha256,
+            plugin_target_abi: qsuite_worker_proto::WorkerTargetAbi::current(),
             plugin_blob: BlobRef {
                 offset: 0,
                 len: plugin_len

@@ -20,6 +20,16 @@ impl KernelSession<'_> {
         library: Option<&Path>,
     ) -> Result<ComputeResponse, ProtoError> {
         check_stop(stop)?;
+        let current_abi = WorkerTargetAbi::current();
+        if req.plugin_target_abi != current_abi {
+            return Err(ProtoError::AbiMismatch(format!(
+                "strategy plugin targets {} but worker runs {}",
+                req.plugin_target_abi, current_abi
+            )));
+        }
+        self.data
+            .verify_pinned_manifest()
+            .map_err(ProtoError::Eval)?;
         let blobs = Arc::new(req.blobs);
         let bytes = req.plugin_blob.bytes(&blobs)?;
         let attachments = blobs.clone();
@@ -59,7 +69,7 @@ impl KernelSession<'_> {
             ..BacktestConfig::new(start, end)
         };
         config.validate().map_err(config_error)?;
-        let shared = self.data.shared().clone();
+        let sessions = self.data.session_factory();
         let library = library.map(Path::to_owned);
         let panel_scope = format!(
             "backtest:{}:{}:{}:{:?}:{}",
@@ -69,7 +79,7 @@ impl KernelSession<'_> {
             self.pool
                 .evaluate_cancellable(req.mounted_factors, stop, move |item, stop| {
                     check_stop(stop)?;
-                    let mut data = shared.new_session().into();
+                    let mut data = sessions.open();
                     let rows = match item.source {
                         WireBacktestFactorSource::Expr { expr_toml } => {
                             compute_factor_signals_cancellable(
@@ -164,8 +174,15 @@ impl KernelSession<'_> {
         drop(file.persist(&path).map_err(|e| e.error)?);
         check_stop(stop)?;
         let _lease = self.lease_external(1, stop)?;
-        let mut strategy =
-            qsuite_plugin_loader::DynamicStrategy::load(&path).map_err(config_error)?;
+        let mut strategy = qsuite_plugin_loader::DynamicStrategy::load(&path).map_err(|err| {
+            use qsuite_plugin_loader::PluginLoadError::*;
+            match err {
+                AbiMismatch { .. } | LayoutMismatch { .. } | LibraryLoad(_) => {
+                    ProtoError::AbiMismatch(err.to_string())
+                }
+                other => config_error(other),
+            }
+        })?;
         let mut logs = Vec::new();
         let result = BacktestEngine::run_with_options(
             store,

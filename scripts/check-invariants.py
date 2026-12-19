@@ -266,6 +266,26 @@ def check_fixed_point_float_allowlist() -> list[str]:
     return errors
 
 
+def check_worker_proto_admission_guard() -> list[str]:
+    """Forbid bare `.new_session(` calls in qsuite-worker-proto kernels outside kernel.rs entrypoints."""
+    errors: list[str] = []
+    proto_src = ROOT / "crates/qsuite-worker-proto/src"
+    allowed = {"crates/qsuite-worker-proto/src/kernel.rs"}
+    call_re = re.compile(r"\.new_session\s*\(")
+    for path in sorted(proto_src.rglob("*.rs")):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in allowed:
+            continue
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if call_re.search(line):
+                errors.append(
+                    f"[admission bypass guard] unapproved `.new_session(` in '{rel}:{lineno}'. "
+                    f"Use `self.data.fork_admitted_session()` or `self.data.session_factory().open()` "
+                    f"so ChunkAdmission (manifest_id + memory guard) is inherited."
+                )
+    return errors
+
+
 def main() -> int:
     checks = [
         ("qworker stateless dependency boundary", lambda: check_forbidden_deps("qworker", QWORKER_FORBIDDEN_DEPS, QWORKER_DEP_EXCEPTIONS)),
@@ -273,6 +293,7 @@ def main() -> int:
         ("qsuite-factor vs factor_core.py DSL sync", check_factor_dsl_sync),
         ("unsafe_code allowlist", check_unsafe_allowlist),
         ("fixed-point domain float_* allowlist", check_fixed_point_float_allowlist),
+        ("worker-proto ChunkAdmission inheritance guard", check_worker_proto_admission_guard),
     ]
 
     all_errors: list[str] = []

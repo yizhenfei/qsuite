@@ -90,6 +90,38 @@ fn compile(raw: &str) -> Result<CheckedFactor> {
 thread_local! {
     static SEED_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub(crate) fn classify_curate_health(
+    forced: bool,
+    shortcut: bool,
+    obs_days: usize,
+    health: &qsuite_eval::SignalHealthSummary,
+) -> CurateHealthVerdict {
+    use CurateHealthVerdict::*;
+    if forced {
+        Keep
+    } else if !health.coverage_ratio.is_finite()
+        || health.coverage_ratio < 0.20
+        || health.valid_days < (obs_days / 2).clamp(1, 120)
+    {
+        LowCoverage
+    } else if !health.max_tie_ratio.is_finite() || health.max_tie_ratio > 0.85 {
+        DegenerateTies
+    } else if health
+        .rank_autocorr_1d
+        .is_some_and(|r| !r.is_finite() || r < -0.25)
+    {
+        UntradableFlicker
+    } else if !shortcut
+        && (!health.max_abs_rank_ic.is_finite()
+            || !health.max_abs_rank_ic_t_stat.is_finite()
+            || (health.max_abs_rank_ic < 0.010 && health.max_abs_rank_ic_t_stat < 1.65))
+    {
+        EmpiricalDeadwood
+    } else {
+        Keep
+    }
+}
+
 impl KernelSession<'_> {
     pub(super) fn prepare_curation(
         &mut self,
@@ -148,24 +180,12 @@ impl KernelSession<'_> {
                     check_stop(stop)?;
                     let health =
                         ctx.inspect_signal_health(&signal, checked.warmup_days, &eval, None)?;
-                    let verdict = if item.forced {
-                        Keep
-                    } else if health.coverage_ratio < 0.20
-                        || health.valid_days < (ctx.obs_dates.len() / 2).clamp(1, 120)
-                    {
-                        LowCoverage
-                    } else if health.max_tie_ratio > 0.85 {
-                        DegenerateTies
-                    } else if health.rank_autocorr_1d.is_some_and(|r| r < -0.25) {
-                        UntradableFlicker
-                    } else if !item.shortcut
-                        && health.max_abs_rank_ic < 0.010
-                        && health.max_abs_rank_ic_t_stat < 1.65
-                    {
-                        EmpiricalDeadwood
-                    } else {
-                        Keep
-                    };
+                    let verdict = classify_curate_health(
+                        item.forced,
+                        item.shortcut,
+                        ctx.obs_dates.len(),
+                        &health,
+                    );
 
                     let fingerprint = if verdict == Keep {
                         Some(
@@ -456,43 +476,41 @@ impl KernelSession<'_> {
         check_stop(stop)?;
         let mut prepared = prepared.into_iter().collect::<Result<Vec<_>>>()?;
         let candidates = prepared.split_off(added);
-        let existing = {
-            let mut cache = self.curation.0.lock().unwrap();
-            let bucket = if base_revision == 0 {
-                let entry = cache.entry(cache_key).or_default();
-                *entry = RepBucket::default();
-                Some(entry)
-            } else {
-                cache
-                    .get_mut(&cache_key)
-                    .filter(|b| b.revision == base_revision)
-            };
-            if let Some(bucket) = bucket {
-                for id in removed_rep_ids {
-                    if let Some(old) = bucket.reps.remove(&id) {
-                        bucket.bytes -= old.heap_bytes();
-                    }
-                }
-                for (id, rep) in &prepared {
-                    bucket.bytes += rep.heap_bytes();
-                    if let Some(old) = bucket.reps.insert(*id, rep.clone()) {
-                        bucket.bytes -= old.heap_bytes();
-                    }
-                }
-                bucket.revision = new_revision;
-                bucket.last_used = Some(Instant::now());
-                match scope {
-                    ScreenScope::Frame => prepared,
-                    ScreenScope::Bucket => bucket
-                        .reps
+        // Phase 1: Under short lock, validate base_revision and construct an immutable
+        // read-only view WITHOUT mutating bucket.reps or bucket.revision until compute finishes.
+        let removed_set: HashSet<i64> = removed_rep_ids.iter().copied().collect();
+        let mut added_dedup: HashMap<i64, Arc<PreparedFingerprint>> =
+            HashMap::with_capacity(prepared.len());
+        for (id, rep) in &prepared {
+            added_dedup.insert(*id, rep.clone());
+        }
+        let existing: Vec<(i64, Arc<PreparedFingerprint>)> = match scope {
+            ScreenScope::Frame => prepared.clone(),
+            ScreenScope::Bucket => {
+                let cache = self.curation.0.lock().unwrap();
+                if base_revision == 0 {
+                    added_dedup
                         .iter()
                         .map(|(&id, rep)| (id, rep.clone()))
-                        .collect::<Vec<_>>(),
+                        .collect()
+                } else {
+                    let Some(bucket) = cache.get(&cache_key) else {
+                        return Ok(NeedsFullSync);
+                    };
+                    if bucket.revision != base_revision {
+                        return Ok(NeedsFullSync);
+                    }
+                    let mut merged = Vec::with_capacity(bucket.reps.len() + added_dedup.len());
+                    for (&id, rep) in &bucket.reps {
+                        if !removed_set.contains(&id) && !added_dedup.contains_key(&id) {
+                            merged.push((id, rep.clone()));
+                        }
+                    }
+                    for (&id, rep) in &added_dedup {
+                        merged.push((id, rep.clone()));
+                    }
+                    merged
                 }
-            } else if scope == ScreenScope::Frame {
-                prepared
-            } else {
-                return Ok(NeedsFullSync);
             }
         };
         let positions: HashMap<_, _> = candidates
@@ -515,6 +533,7 @@ impl KernelSession<'_> {
             .map(|(position, _)| (*position).min(candidates.len()) as u64)
             .sum::<u64>()
             + intra_pairs;
+        // Phase 2: Cancellable screening outside lock.
         let (rows, _) = self.pool.evaluate_cancellable(
             (0..candidates.len()).collect(),
             stop,
@@ -547,9 +566,38 @@ impl KernelSession<'_> {
             },
         );
         check_stop(stop)?;
+        let matches: Vec<Vec<CoarseMatchWire>> = rows.into_iter().collect::<Result<_>>()?;
+        // Phase 3: Commit new revision atomically only after screening completes cleanly.
+        {
+            let mut cache = self.curation.0.lock().unwrap();
+            let bucket = if base_revision == 0 {
+                let entry = cache.entry(cache_key).or_default();
+                *entry = RepBucket::default();
+                Some(entry)
+            } else {
+                cache
+                    .get_mut(&cache_key)
+                    .filter(|b| b.revision == base_revision)
+            };
+            if let Some(bucket) = bucket {
+                for id in removed_rep_ids {
+                    if let Some(old) = bucket.reps.remove(&id) {
+                        bucket.bytes -= old.heap_bytes();
+                    }
+                }
+                for (id, rep) in prepared {
+                    bucket.bytes += rep.heap_bytes();
+                    if let Some(old) = bucket.reps.insert(id, rep) {
+                        bucket.bytes -= old.heap_bytes();
+                    }
+                }
+                bucket.revision = new_revision;
+                bucket.last_used = Some(Instant::now());
+            }
+        }
         Ok(Screened {
             comparisons,
-            matches: rows.into_iter().collect::<Result<_>>()?,
+            matches,
         })
     }
 }
@@ -955,4 +1003,97 @@ fn fingerprint_only_seeds_skip_forward_batch() {
             );
         }
     });
+}
+
+#[test]
+fn curate_screen_cancel_preserves_base_revision_for_idempotent_retry() {
+    use CurateScreenOutput::*;
+    let kernel = screen_kernel();
+
+    // Establish revision 1 cleanly.
+    let ComputeResponse::CurationScreened(Screened { .. }) = kernel
+        .execute(
+            ComputeRequest::CurateScreen(screen_batch(0, 1, &[1, 2], &[], &[3])),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    else {
+        panic!("expected initial Screened");
+    };
+
+    // Cancel revision 1 -> 2 mid-screening: bucket MUST stay at revision 1!
+    let cancelled = AtomicBool::new(true);
+    assert!(matches!(
+        kernel.execute(
+            ComputeRequest::CurateScreen(screen_batch(1, 2, &[4], &[], &[5])),
+            &cancelled,
+        ),
+        Err(ProtoError::Cancelled)
+    ));
+
+    // Retry with the exact same base_revision = 1 -> MUST succeed incrementally (zero NeedsFullSync)!
+    let ComputeResponse::CurationScreened(out) = kernel
+        .execute(
+            ComputeRequest::CurateScreen(screen_batch(1, 2, &[4], &[], &[5])),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    else {
+        panic!("expected CurationScreened");
+    };
+    assert!(
+        matches!(out, Screened { .. }),
+        "retry after cancel must not degrade to NeedsFullSync: {out:?}"
+    );
+}
+
+#[test]
+fn curate_health_rejects_nan_metrics() {
+    use CurateHealthVerdict::*;
+    let healthy = || qsuite_eval::SignalHealthSummary {
+        valid_days: 150,
+        coverage_ratio: 0.85,
+        max_tie_ratio: 0.10,
+        rank_autocorr_1d: Some(0.50),
+        max_pos_rank_ic: 0.04,
+        max_pos_rank_ic_t_stat: 3.0,
+        max_abs_rank_ic: 0.04,
+        max_abs_rank_ic_t_stat: 3.0,
+    };
+    assert_eq!(classify_curate_health(false, false, 200, &healthy()), Keep);
+
+    let mut nan_cov = healthy();
+    nan_cov.coverage_ratio = f64::NAN;
+    assert_eq!(
+        classify_curate_health(false, false, 200, &nan_cov),
+        LowCoverage
+    );
+
+    let mut nan_tie = healthy();
+    nan_tie.max_tie_ratio = f64::NAN;
+    assert_eq!(
+        classify_curate_health(false, false, 200, &nan_tie),
+        DegenerateTies
+    );
+
+    let mut nan_ac = healthy();
+    nan_ac.rank_autocorr_1d = Some(f64::NAN);
+    assert_eq!(
+        classify_curate_health(false, false, 200, &nan_ac),
+        UntradableFlicker
+    );
+
+    let mut nan_ic = healthy();
+    nan_ic.max_abs_rank_ic = f64::NAN;
+    assert_eq!(
+        classify_curate_health(false, false, 200, &nan_ic),
+        EmpiricalDeadwood
+    );
+
+    let mut nan_t = healthy();
+    nan_t.max_abs_rank_ic_t_stat = f64::NAN;
+    assert_eq!(
+        classify_curate_health(false, false, 200, &nan_t),
+        EmpiricalDeadwood
+    );
 }

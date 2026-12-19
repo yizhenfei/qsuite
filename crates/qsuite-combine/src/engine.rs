@@ -774,7 +774,8 @@ fn run_inner(
     normalize_importance(&mut feature_importance, folds.len());
     let combo_hash = combo_hash(&factors, combine_config, eval_config, &ctx)?;
     check_stop()?;
-    let eval = ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, total_warmup, eval_config)?;
+    let eval =
+        ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, max_factor_warmup, eval_config)?;
     Ok((
         ctx.panel_cache_scope(eval_config),
         CombineReport {

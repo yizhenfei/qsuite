@@ -323,3 +323,184 @@ fn field_selection_tracks_builtin_and_expression_inputs() {
     assert!(basic.insert(CircCap));
     assert_eq!(basic, fields(BuiltinFeatureSet::PriceVolumeStd));
 }
+
+#[test]
+fn gru_train_and_archived_inference_match_with_ts_sma_and_suspension() {
+    // Build a market fixture with a stock suspended during [eval_start - total_warmup, eval_start - inference_warmup)
+    // and continuing suspended into eval_start, plus a path-dependent `ts_sma(close, 5, 1)` extra factor.
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let first = TradeDate::from_ymd(1990, 12, 19)
+        .unwrap()
+        .days_since_epoch();
+    let dates: Vec<_> = (0..80)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
+        .collect();
+    let index = "000300.SH".parse().unwrap();
+    let mut securities = vec![SecurityInfo::index(index, "Benchmark", dates[0], None).unwrap()];
+    let index_bars: Vec<_> = dates
+        .iter()
+        .map(|&date| {
+            let price = Decimal::from(1000);
+            IndexDailyBar::new(index, date, price, price, price, price, price, 100, price).unwrap()
+        })
+        .collect();
+    let eval_start_row = 55usize;
+    let mut bars = BTreeMap::<_, Vec<_>>::new();
+    let mut members = Vec::new();
+    for col in 0..14_u32 {
+        let id = format!("6000{col:02}.SH").parse().unwrap();
+        members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
+        for (row, &date) in dates.iter().enumerate() {
+            // Security 0 is suspended across the boundary between total_warmup and inference_warmup
+            // and resumes 3 days after eval_start!
+            let suspended = col == 0 && (10..=eval_start_row + 2).contains(&row);
+            let open = 100 + col * 5 + (row as u32 % 17) * (col + 1) + (row as u32) / 3;
+            let close = open + (col + row as u32) % 4 + 1;
+            let (o, h, l, c, pc) = if suspended {
+                (open, open, open, open, open)
+            } else {
+                (open, close, open, close, open)
+            };
+            bars.entry(date.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: date,
+                open: o.into(),
+                high: h.into(),
+                low: l.into(),
+                close: c.into(),
+                pre_close: pc.into(),
+                volume: if suspended { 0 } else { 100 },
+                amount: if suspended {
+                    Decimal::ZERO
+                } else {
+                    ((open + close) * 50).into()
+                },
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: if suspended {
+                    TradeStatus::Suspended
+                } else {
+                    TradeStatus::Trading
+                },
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    store.publish_security_info(&securities).unwrap();
+    store.publish_index_tables(&index_bars, &members).unwrap();
+    store.publish_market_tables(&[], &bars, true).unwrap();
+
+    let mut eval = EvalConfig::new(dates[eval_start_row]);
+    eval.end = dates.last().copied();
+    eval.universe = UniverseSpec::AllStock;
+    eval.neutralize = Some(NeutralizeMode::Market);
+    eval.min_list_days = 0;
+
+    let extra = FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 5, 1)'").unwrap();
+    let checked_extra = check_factor(&extra).unwrap();
+    let mut config = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        train_window: 10,
+        valid_window: 4,
+        retrain_every: 10,
+        embargo_days: Some(2),
+        label_horizon: 1,
+        seq_len: 3,
+        ..Default::default()
+    };
+    config.gru.epochs = 2;
+    config.gru.hidden_size = 4;
+    config.gru.seeds = vec![7];
+    config.gru.device = DevicePreference::Cpu;
+
+    let inference_warmup = gru_inference_warmup(&config, [checked_extra.warmup_days]);
+    let mut train_engine = DataEngine::new(store.clone());
+    let trained = run_gru_train(
+        &mut train_engine,
+        std::slice::from_ref(&extra),
+        &eval,
+        &config,
+    )
+    .unwrap();
+    assert_eq!(trained.eval.config.warmup_days, inference_warmup);
+
+    let mut infer_engine = DataEngine::new(store);
+    let archived_signals = predict_gru_signals(
+        &mut infer_engine,
+        &eval,
+        std::slice::from_ref(&extra),
+        &config,
+        &trained.fold_models,
+    )
+    .unwrap();
+    assert_eq!(trained.oos_signals.len(), archived_signals.len());
+    let mut finite_compared = 0usize;
+    for (a, b) in trained.oos_signals.iter().zip(&archived_signals) {
+        if a.is_nan() && b.is_nan() {
+            continue;
+        }
+        assert!(
+            (a - b).abs() < 1e-12,
+            "OOS signal drift between train ({a}) and archived inference ({b})"
+        );
+        finite_compared += 1;
+    }
+    assert!(finite_compared > 0);
+
+    let archived_ctx = EvalContext(infer_engine.resident_view().unwrap());
+    let archived_eval = archived_ctx
+        .evaluate_signal_matrix(
+            &archived_signals,
+            &trained.spec_hash,
+            inference_warmup,
+            &eval,
+        )
+        .unwrap();
+    assert_eq!(
+        trained.eval.config.warmup_days,
+        archived_eval.config.warmup_days
+    );
+    assert_eq!(trained.eval.daily.len(), archived_eval.daily.len());
+    let assert_opt_near = |a: Option<f64>, b: Option<f64>, label: &str| match (a, b) {
+        (Some(x), Some(y)) => assert!((x - y).abs() < 1e-12, "{label}: {x} != {y}"),
+        (None, None) => {}
+        other => panic!("{label}: mismatch {other:?}"),
+    };
+    assert!(
+        (trained.eval.portfolio.total_excess_return - archived_eval.portfolio.total_excess_return)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (trained.eval.portfolio.ann_excess_return - archived_eval.portfolio.ann_excess_return)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (trained.eval.portfolio.ann_raw_return - archived_eval.portfolio.ann_raw_return).abs()
+            < 1e-12
+    );
+    assert_opt_near(
+        trained.eval.portfolio.two_sided_turnover,
+        archived_eval.portfolio.two_sided_turnover,
+        "two_sided_turnover",
+    );
+    assert_opt_near(
+        trained.eval.rank_ic.mean,
+        archived_eval.rank_ic.mean,
+        "rank_ic.mean",
+    );
+    for (a, b) in trained.eval.daily.iter().zip(&archived_eval.daily) {
+        assert_eq!(a.date, b.date);
+        assert_eq!(a.long_count, b.long_count);
+        assert!((a.excess_pnl - b.excess_pnl).abs() < 1e-12);
+        assert!((a.two_sided_turnover - b.two_sided_turnover).abs() < 1e-12);
+    }
+}

@@ -16,7 +16,8 @@ pub use manifest::{
     PartitionedTableManifest, TableEntry, YearPartition, hash_and_size_file, immutable_rel_path,
 };
 pub use market_gc::{
-    GcReport, gc_unreferenced_parquet, preview_unreferenced_parquet, validate_market_manifest,
+    GcReport, gc_unreferenced_parquet, gc_unreferenced_parquet_with_pins,
+    preview_unreferenced_parquet, preview_unreferenced_parquet_with_pins, validate_market_manifest,
 };
 pub use qsuite_storage::fs::{sync_dir_for_path, sync_file_for_path};
 pub use store::{

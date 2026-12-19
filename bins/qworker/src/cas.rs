@@ -14,12 +14,16 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+const BLOBS_DIR: &str = "blobs";
+const MANIFESTS_DIR: &str = "manifests";
+
 struct CachedBlob {
-    rel_path: PathBuf,
+    path: PathBuf,
     size: u64,
     last_used_tick: u64,
     verified_mtime: Option<SystemTime>,
 }
+
 #[derive(Default)]
 struct Index {
     blobs: HashMap<String, CachedBlob>,
@@ -27,6 +31,7 @@ struct Index {
     bytes: u64,
     batches: BTreeSet<u64>,
 }
+
 impl Index {
     fn next(&mut self) -> u64 {
         self.tick += 1;
@@ -34,54 +39,68 @@ impl Index {
     }
     fn forget(&mut self, sha: &str) {
         if let Some(old) = self.blobs.remove(sha) {
-            self.bytes -= old.size
+            self.bytes -= old.size;
         }
     }
-    fn record(&mut self, sha: &str, path: &Path, meta: &fs::Metadata) {
+    fn record(&mut self, sha: &str, path: &Path, meta: &fs::Metadata, verified: bool) {
         self.forget(sha);
         let tick = self.next();
         self.bytes += meta.len();
         self.blobs.insert(
             sha.into(),
             CachedBlob {
-                rel_path: path.into(),
+                path: path.into(),
                 size: meta.len(),
                 last_used_tick: tick,
-                verified_mtime: meta.modified().ok(),
+                verified_mtime: verified.then(|| meta.modified().ok()).flatten(),
             },
         );
     }
-    fn scan(&mut self, dir: &Path, known: &HashMap<PathBuf, String>) -> Result<(), StoreError> {
+    fn scan_blobs(&mut self, dir: &Path) -> Result<(), StoreError> {
+        if !dir.is_dir() {
+            return Ok(());
+        }
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                self.scan(&path, known)?
-            } else if entry.file_type()?.is_file() && is_parquet(&path) {
-                let meta = entry.metadata()?;
-                if let Some(sha) = known.get(&path) {
-                    self.record(sha, &path, &meta);
-                    self.blobs.get_mut(sha).unwrap().verified_mtime = None;
-                } else {
-                    let (_, sha) = hash_and_size_file(&path)?;
-                    self.record(&sha, &path, &meta);
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                self.scan_blobs(&path)?;
+            } else if ft.is_file() && is_parquet(&path) {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !is_hex_sha256(stem) {
+                    continue;
                 }
+                let sha = stem.to_ascii_lowercase();
+                let meta = entry.metadata()?;
+                // Defer full hash verification until first read hit; record size for eviction accounting.
+                self.record(&sha, &path, &meta, false);
             }
         }
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests;
+
 fn is_parquet(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "parquet")
 }
+
+fn is_hex_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn mismatch(path: &str) -> StoreError {
     StoreError::IntegrityMismatch {
         path: path.into(),
         detail: "unexpected SHA-256 or byte size".into(),
     }
 }
+
 pub struct CasMarketStore {
     root: PathBuf,
     limit: u64,
@@ -92,6 +111,7 @@ pub struct CasMarketStore {
     manifest: RwLock<()>,
     fatal: AtomicU16,
 }
+
 impl std::fmt::Debug for CasMarketStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CasMarketStore")
@@ -99,6 +119,7 @@ impl std::fmt::Debug for CasMarketStore {
             .finish_non_exhaustive()
     }
 }
+
 pub struct Batch<'a>(&'a CasMarketStore, u64);
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
@@ -107,6 +128,7 @@ impl Drop for Batch<'_> {
         self.0.evict(&mut idx);
     }
 }
+
 impl CasMarketStore {
     pub fn new(
         root: PathBuf,
@@ -115,17 +137,10 @@ impl CasMarketStore {
         token: String,
     ) -> Result<Self, StoreError> {
         fs::create_dir_all(&root)?;
+        fs::create_dir_all(root.join(BLOBS_DIR))?;
+        fs::create_dir_all(root.join(MANIFESTS_DIR))?;
         let mut index = Index::default();
-        let mut known = HashMap::new();
-        if let Ok(bytes) = fs::read(root.join("manifest.json"))
-            && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
-            && manifest.validate_header().is_ok()
-        {
-            for (path, _, sha) in manifest.referenced_files() {
-                known.insert(root.join(path), sha.to_owned());
-            }
-        }
-        index.scan(&root, &known)?;
+        index.scan_blobs(&root.join(BLOBS_DIR))?;
         let store = Self {
             root,
             limit,
@@ -140,15 +155,31 @@ impl CasMarketStore {
         store.evict(&mut store.index.lock().unwrap());
         Ok(store)
     }
+
+    pub fn blob_path(&self, sha: &str) -> PathBuf {
+        let lower = sha.to_ascii_lowercase();
+        self.root
+            .join(BLOBS_DIR)
+            .join(&lower[..2])
+            .join(format!("{lower}.parquet"))
+    }
+
+    fn manifest_cache_path(&self, id: &str) -> PathBuf {
+        let lower = id.to_ascii_lowercase();
+        self.root.join(MANIFESTS_DIR).join(format!("{lower}.json"))
+    }
+
     pub fn pin(&self) -> Batch<'_> {
         let mut index = self.index.lock().unwrap();
         let tick = index.next();
         index.batches.insert(tick);
         Batch(self, tick)
     }
+
     pub fn used_disk_bytes(&self) -> u64 {
         self.index.lock().unwrap().bytes
     }
+
     fn evict(&self, index: &mut Index) {
         let cutoff = index.batches.first().copied().unwrap_or(index.tick);
         while index.bytes > self.limit {
@@ -160,7 +191,7 @@ impl CasMarketStore {
             else {
                 break;
             };
-            if let Err(e) = fs::remove_file(&blob.rel_path)
+            if let Err(e) = fs::remove_file(&blob.path)
                 && e.kind() != io::ErrorKind::NotFound
             {
                 break;
@@ -169,6 +200,7 @@ impl CasMarketStore {
             index.forget(&key);
         }
     }
+
     pub fn check_status(&self) -> Result<(), ProtoError> {
         match self.fatal.load(Ordering::Acquire) {
             426 => Err(ProtoError::UpgradeRequired {
@@ -179,6 +211,7 @@ impl CasMarketStore {
             _ => Ok(()),
         }
     }
+
     fn get(&self, resource: &str) -> Result<impl Read + use<>, StoreError> {
         let mut tcp = TcpStream::connect(&self.master)?;
         tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
@@ -216,20 +249,29 @@ impl CasMarketStore {
             .unwrap_or(u64::MAX);
         Ok(reader.take(size))
     }
+
     pub fn sync_manifest(
         &self,
         expected: Option<&str>,
     ) -> Result<RwLockReadGuard<'_, ()>, StoreError> {
+        if let Some(id) = expected
+            && !is_hex_sha256(id)
+        {
+            return Err(mismatch("manifest.json"));
+        }
+        let expected_lower = expected.map(str::to_ascii_lowercase);
         let path = self.root.join("manifest.json");
-        let matches =
-            |bytes: &[u8]| expected.is_none_or(|id| format!("{:x}", Sha256::digest(bytes)) == id);
-        let current = || {
-            fs::read(&path).is_ok_and(|bytes| {
-                matches(&bytes)
-                    && serde_json::from_slice::<Manifest>(&bytes)
-                        .is_ok_and(|m| m.validate_header().is_ok())
-            })
+        let matches = |bytes: &[u8]| {
+            expected_lower
+                .as_deref()
+                .is_none_or(|id| format!("{:x}", Sha256::digest(bytes)) == id)
         };
+        let valid_manifest = |bytes: &[u8]| {
+            matches(bytes)
+                && serde_json::from_slice::<Manifest>(bytes)
+                    .is_ok_and(|m| m.validate_header().is_ok())
+        };
+        let current = || fs::read(&path).is_ok_and(|bytes| valid_manifest(&bytes));
         loop {
             let read = self.manifest.read().unwrap();
             if current() {
@@ -241,19 +283,43 @@ impl CasMarketStore {
                 continue;
             }
 
-            let mut bytes = Vec::new();
-            self.get("manifest")?
-                .take(64 * 1024 * 1024)
-                .read_to_end(&mut bytes)?;
-            if !matches(&bytes) {
-                return Err(mismatch("manifest.json"));
-            }
-            let manifest: Manifest = serde_json::from_slice(&bytes)?;
-            manifest.validate_header()?;
+            let bytes = if let Some(id) = expected_lower.as_deref() {
+                let cached_path = self.manifest_cache_path(id);
+                if let Ok(cached) = fs::read(&cached_path)
+                    && valid_manifest(&cached)
+                {
+                    cached
+                } else {
+                    let mut fetched = Vec::new();
+                    self.get(&format!("manifests/{id}"))?
+                        .take(64 * 1024 * 1024)
+                        .read_to_end(&mut fetched)?;
+                    if !matches(&fetched) {
+                        return Err(mismatch("manifest.json"));
+                    }
+                    let manifest: Manifest = serde_json::from_slice(&fetched)?;
+                    manifest.validate_header()?;
+                    qsuite_storage::fs::atomic_write_bytes(&cached_path, &fetched)
+                        .map_err(io::Error::other)?;
+                    fetched
+                }
+            } else {
+                let mut fetched = Vec::new();
+                self.get("manifest")?
+                    .take(64 * 1024 * 1024)
+                    .read_to_end(&mut fetched)?;
+                let manifest: Manifest = serde_json::from_slice(&fetched)?;
+                manifest.validate_header()?;
+                let id = format!("{:x}", Sha256::digest(&fetched));
+                let cached_path = self.manifest_cache_path(&id);
+                let _ = qsuite_storage::fs::atomic_write_bytes(&cached_path, &fetched);
+                fetched
+            };
             qsuite_storage::fs::atomic_write_bytes(&path, &bytes).map_err(io::Error::other)?;
             drop(write);
         }
     }
+
     fn hit(&self, path: &Path, size: u64, sha: &str) -> Result<bool, StoreError> {
         let mut idx = self.index.lock().unwrap();
         let meta = match fs::symlink_metadata(path) {
@@ -264,58 +330,61 @@ impl CasMarketStore {
             other => other?,
         };
         let cached = idx.blobs.get(sha).is_some_and(|b| {
-            b.rel_path == path
+            b.path == path
                 && b.size == size
                 && b.verified_mtime.is_some()
                 && b.verified_mtime == meta.modified().ok()
         });
         if meta.is_file() && meta.len() == size && (cached || hash_and_size_file(path)?.1 == sha) {
-            idx.record(sha, path, &meta);
+            idx.record(sha, path, &meta, true);
             return Ok(true);
         }
-        fs::remove_file(path)?;
-        idx.blobs.retain(|_, b| b.rel_path != path);
-        idx.bytes = idx.blobs.values().map(|b| b.size).sum();
+        let _ = fs::remove_file(path);
+        idx.forget(sha);
         Ok(false)
     }
 }
+
 impl MarketFileResolver for CasMarketStore {
-    fn ensure_file(&self, root: &Path, rel: &str, size: u64, sha: &str) -> Result<(), StoreError> {
+    fn ensure_file(
+        &self,
+        root: &Path,
+        rel: &str,
+        size: u64,
+        sha: &str,
+    ) -> Result<PathBuf, StoreError> {
         let relative = Path::new(rel);
         if root != self.root
             || !is_parquet(relative)
             || !relative
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)))
-            || sha.len() != 64
-            || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || !is_hex_sha256(sha)
         {
             return Err(StoreError::InvariantViolation(
                 "invalid CAS reference".into(),
             ));
         }
-        let path = root.join(relative);
+        let sha_lower = sha.to_ascii_lowercase();
+        let path = self.blob_path(&sha_lower);
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
-        if !dir.canonicalize()?.starts_with(root.canonicalize()?) {
-            return Err(mismatch(rel));
-        }
         let flight = {
             let mut flights = self.flights.lock().unwrap();
             flights.retain(|_, v| v.strong_count() > 0);
-            if let Some(flight) = flights.get(sha).and_then(Weak::upgrade) {
+            if let Some(flight) = flights.get(&sha_lower).and_then(Weak::upgrade) {
                 flight
             } else {
                 let lock = Arc::new(Mutex::new(()));
-                flights.insert(sha.into(), Arc::downgrade(&lock));
+                flights.insert(sha_lower.clone(), Arc::downgrade(&lock));
                 lock
             }
         };
         let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
-        if self.hit(&path, size, sha)? {
-            return Ok(());
+        if self.hit(&path, size, &sha_lower)? {
+            return Ok(path);
         }
-        let mut source = self.get(&format!("blobs/{sha}"))?;
+        let mut source = self.get(&format!("blobs/{sha_lower}"))?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         let mut hash = Sha256::new();
         let mut count = 0u64;
@@ -332,14 +401,14 @@ impl MarketFileResolver for CasMarketStore {
             tmp.write_all(&buf[..n])?;
             hash.update(&buf[..n]);
         }
-        if count != size || format!("{:x}", hash.finalize()) != sha {
+        if count != size || format!("{:x}", hash.finalize()) != sha_lower {
             return Err(mismatch(rel));
         }
         tmp.as_file().sync_all()?;
         let file = tmp.persist(&path).map_err(|e| e.error)?;
         let mut idx = self.index.lock().unwrap();
-        idx.record(sha, &path, &file.metadata()?);
+        idx.record(&sha_lower, &path, &file.metadata()?, true);
         self.evict(&mut idx);
-        Ok(())
+        Ok(path)
     }
 }

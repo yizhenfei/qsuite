@@ -742,6 +742,7 @@ fn demand(w: f64, parallelism: usize) -> SchedulerDemandSnapshot {
             kind: ComputeKind::EvalCandidates,
             lightgbm: false,
             required_gru_backend: None,
+            required_target_abi: None,
             min_memory_mb: 0,
             core_secs: w,
             parallelism,
@@ -1184,6 +1185,7 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
             kind: ComputeKind::RunGruTrain,
             lightgbm: false,
             required_gru_backend: Some(qsuite_worker_proto::GruBackendCapability::Cuda),
+            required_target_abi: None,
             min_memory_mb: 0,
             core_secs: 600.,
             parallelism: 1,
@@ -1218,10 +1220,52 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
         kind: ComputeKind::EvalSeeds,
         lightgbm: false,
         required_gru_backend: None,
+        required_target_abi: None,
         min_memory_mb: 12000,
         core_secs: 300.,
         parallelism: 4,
     };
     assert!(!cpu_candidate.supports(&big_mem_demand));
     assert!(gpu_candidate.supports(&big_mem_demand));
+}
+
+#[test]
+fn heterogeneous_backtest_demand_never_scales_incompatible_cloud_abi() {
+    let mut linux_caps = WorkerCapabilities::new(true);
+    linux_caps.target_abi = qsuite_worker_proto::WorkerTargetAbi::for_target("linux", "x86_64");
+    if !linux_caps.compute_kinds.contains(&ComputeKind::RunBacktest) {
+        linux_caps.compute_kinds.push(ComputeKind::RunBacktest);
+    }
+    let linux_cloud = Capacity {
+        threads: 8,
+        ready_secs: 60.,
+        memory_mb: 16384,
+        capabilities: linux_caps,
+    };
+    let mac_abi = qsuite_worker_proto::WorkerTargetAbi::for_target("macos", "aarch64");
+    let bt_demand = SchedulerDemandSnapshot {
+        unassigned: 600.,
+        work: vec![DemandSlice {
+            task_id: Some(7),
+            kind: ComputeKind::RunBacktest,
+            lightgbm: false,
+            required_gru_backend: None,
+            required_target_abi: Some(mac_abi),
+            min_memory_mb: 0,
+            core_secs: 600.,
+            parallelism: 1,
+        }],
+        ..Default::default()
+    };
+    assert!(!linux_cloud.supports(&bt_demand.work[0]));
+    let cfg = AutoscalerRuntimeSettings {
+        enabled: true,
+        max_instances: 2,
+        scale_up_debounce_secs: 0,
+        ..Default::default()
+    };
+    let mut policy = ScalingPolicy::default();
+    let decision = policy.decide(Instant::now(), &cfg, bt_demand, &[], &linux_cloud, 0);
+    assert_eq!(decision.requested_instances, 0);
+    assert_eq!(decision.reason, "incompatible");
 }

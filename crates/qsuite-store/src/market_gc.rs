@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use sha2::{Digest, Sha256};
 
 use crate::store::{
     MarketLock, daily_manifest, sync_dir, verify_file_integrity, write_manifest_atomic,
@@ -34,6 +35,15 @@ pub fn gc_unreferenced_parquet(
     keep_history: usize,
     min_age: Duration,
 ) -> Result<GcReport, StoreError> {
+    gc_unreferenced_parquet_with_pins(root, keep_history, min_age, &HashSet::new())
+}
+
+pub fn gc_unreferenced_parquet_with_pins(
+    root: &Path,
+    keep_history: usize,
+    min_age: Duration,
+    pinned_manifest_ids: &HashSet<String>,
+) -> Result<GcReport, StoreError> {
     let store = DataStore::new(root);
     let _lock = acquire_gc_lock(&store)?;
     collect_gc(
@@ -41,6 +51,7 @@ pub fn gc_unreferenced_parquet(
         GcMode::Market(keep_history),
         min_age,
         SystemTime::now(),
+        pinned_manifest_ids,
     )?
     .apply()
 }
@@ -50,6 +61,15 @@ pub fn preview_unreferenced_parquet(
     keep_history: usize,
     min_age: Duration,
 ) -> Result<GcReport, StoreError> {
+    preview_unreferenced_parquet_with_pins(root, keep_history, min_age, &HashSet::new())
+}
+
+pub fn preview_unreferenced_parquet_with_pins(
+    root: &Path,
+    keep_history: usize,
+    min_age: Duration,
+    pinned_manifest_ids: &HashSet<String>,
+) -> Result<GcReport, StoreError> {
     let store = DataStore::new(root);
     validate_market_root(&store)?;
     store.with_read_lock(|| {
@@ -58,6 +78,7 @@ pub fn preview_unreferenced_parquet(
             GcMode::Market(keep_history),
             min_age,
             SystemTime::now(),
+            pinned_manifest_ids,
         )?
         .report())
     })
@@ -68,7 +89,14 @@ pub(crate) fn gc_legacy(
     min_age: Duration,
 ) -> Result<LegacyGcReport, StoreError> {
     let _lock = acquire_gc_lock(store)?;
-    let report = collect_gc(store, GcMode::Legacy, min_age, SystemTime::now())?.apply()?;
+    let report = collect_gc(
+        store,
+        GcMode::Legacy,
+        min_age,
+        SystemTime::now(),
+        &HashSet::new(),
+    )?
+    .apply()?;
     Ok(LegacyGcReport {
         removed_files: report.deleted_parquet_files,
         reclaimed_bytes: report.freed_bytes,
@@ -311,6 +339,7 @@ fn collect_gc(
     mode: GcMode,
     min_age: Duration,
     now: SystemTime,
+    pinned_manifest_ids: &HashSet<String>,
 ) -> Result<GcPlan, StoreError> {
     let (_, mut references) = verified_current(store)?;
     let history = store.root().join(HISTORY_DIR);
@@ -327,17 +356,24 @@ fn collect_gc(
         };
         let mut retained = 0;
         for (_, path) in history_snapshots(history)?.into_iter().rev() {
-            if keep_history == Some(retained) {
+            let is_pinned = !pinned_manifest_ids.is_empty()
+                && fs::read(&path).ok().is_some_and(|bytes| {
+                    let id = format!("{:x}", Sha256::digest(&bytes));
+                    pinned_manifest_ids.contains(&id)
+                });
+            if !is_pinned && keep_history == Some(retained) {
                 plan.expired.push(path);
                 continue;
             }
             match history_references(store.root(), &path, mode) {
                 Ok(archived) => {
                     references.extend(archived);
-                    retained += 1;
+                    if !is_pinned {
+                        retained += 1;
+                    }
                 }
                 Err(StoreError::Io(err)) => return Err(err.into()),
-                Err(_) if keep_history.is_some() => plan.expired.push(path),
+                Err(_) if keep_history.is_some() && !is_pinned => plan.expired.push(path),
                 Err(_) => (),
             }
         }

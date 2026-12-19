@@ -728,11 +728,16 @@ impl ComputeScheduler {
                 },
                 _ => None,
             };
+            let required_target_abi = match &b.input.payload {
+                ComputeRequest::RunBacktest(r) => Some(r.plugin_target_abi.clone()),
+                _ => None,
+            };
             let slice = |core_secs, parallelism: usize, min_memory_mb: u64| DemandSlice {
                 task_id: b.task_id.task_id(),
                 kind: b.input.payload.kind(),
                 lightgbm: b.input.payload.requires_lightgbm(),
                 required_gru_backend,
+                required_target_abi: required_target_abi.clone(),
                 min_memory_mb,
                 core_secs,
                 parallelism: parallelism.max(1),
@@ -794,6 +799,7 @@ impl ComputeScheduler {
                 kind: f.kind,
                 lightgbm: matches!(f.kind, ComputeKind::RunCombine | ComputeKind::EvalLgbm),
                 required_gru_backend: None,
+                required_target_abi: None,
                 min_memory_mb: 0,
                 core_secs: w,
                 parallelism: f.max_parallelism.min(f.units),

@@ -605,6 +605,9 @@ impl JobManager {
     pub fn cluster_status(&self) -> crate::ClusterStatusSnapshot {
         self.inner.cluster.snapshot()
     }
+    pub fn active_pinned_manifests(&self) -> std::collections::HashSet<String> {
+        self.inner.cluster.active_pinned_manifests()
+    }
     pub fn active_workers(&self, job_id: i64) -> Vec<String> {
         self.inner.cluster.active_workers(job_id)
     }

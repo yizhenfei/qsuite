@@ -287,9 +287,12 @@ async fn remote_fanout_cas_and_capacity() {
         let manifest = qsuite_store::DataStore::new(&cache)
             .read_manifest()
             .unwrap();
+        let sha = &manifest.tables.daily_bar.unwrap().partitions[0].sha256;
         assert!(
             cache
-                .join(&manifest.tables.daily_bar.unwrap().partitions[0].path)
+                .join("blobs")
+                .join(&sha[..2])
+                .join(format!("{sha}.parquet"))
                 .exists()
         );
         assert!(
@@ -770,9 +773,12 @@ fn check_cache(manager: &JobManager, names: [&str; 2]) {
         let manifest = qsuite_store::DataStore::new(&cache)
             .read_manifest()
             .unwrap();
+        let sha = &manifest.tables.daily_bar.unwrap().partitions[0].sha256;
         assert!(
             cache
-                .join(&manifest.tables.daily_bar.unwrap().partitions[0].path)
+                .join("blobs")
+                .join(&sha[..2])
+                .join(format!("{sha}.parquet"))
                 .exists()
         );
     }

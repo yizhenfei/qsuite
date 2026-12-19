@@ -8,7 +8,7 @@ rust-version.workspace = true
 [features]
 metal = ["qsuite-gru/metal"]
 cuda = ["qsuite-gru/cuda"]
-backtest = ["dep:qsuite-backtest", "dep:qsuite-plugin-loader", "dep:qsuite-strategy-sdk", "dep:tempfile"]
+backtest = ["dep:qsuite-backtest", "dep:qsuite-plugin-loader", "dep:tempfile"]
 
 [dependencies]
 qsuite-gru.workspace = true
@@ -16,7 +16,7 @@ qsuite-combine.workspace = true
 qsuite-lgbm.workspace = true
 qsuite-backtest = { workspace = true, optional = true }
 qsuite-plugin-loader = { workspace = true, optional = true }
-qsuite-strategy-sdk = { workspace = true, optional = true }
+qsuite-strategy-sdk.workspace = true
 rust_decimal.workspace = true
 tempfile = { workspace = true, optional = true }
 qsuite-factor-types.workspace = true

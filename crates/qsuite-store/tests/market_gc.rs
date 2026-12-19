@@ -7,7 +7,7 @@ use chrono::{NaiveDateTime, TimeDelta, Utc};
 use qsuite_core::{CALENDAR_START_DATE, TradingCalendar};
 use qsuite_store::{
     DataStore, GcReport, LOCK_FILE, LegacyGcReport, Manifest, StoreError, gc_unreferenced_parquet,
-    preview_unreferenced_parquet, validate_market_manifest,
+    gc_unreferenced_parquet_with_pins, preview_unreferenced_parquet, validate_market_manifest,
 };
 
 const HISTORY: &str = "manifest.history";
@@ -452,4 +452,39 @@ fn publisher_excludes_gc_in_another_process() {
         gc_unreferenced_parquet(dir.path(), 0, MIN_AGE).unwrap(),
         GcReport::default()
     );
+}
+
+#[test]
+fn gc_unreferenced_parquet_with_pins_preserves_pinned_history_and_blobs() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = DataStore::new(root);
+
+    let m1 = publish(&store, "1990-12-20");
+    let m1_bytes = fs::read(store.manifest_path()).unwrap();
+    let m1_id = format!("{:x}", Sha256::digest(&m1_bytes));
+    let m1_file = file(&store, &m1);
+
+    let m2 = publish(&store, "1990-12-21");
+    let m2_bytes = fs::read(store.manifest_path()).unwrap();
+    let m2_file = file(&store, &m2);
+
+    let _m3 = publish(&store, "1990-12-24");
+    let history = root.join(HISTORY);
+    let m1_archive = archive_path(&history, &m1_bytes);
+    let m2_archive = archive_path(&history, &m2_bytes);
+
+    let mut pins = std::collections::HashSet::new();
+    pins.insert(m1_id);
+    // keep_history = 0 would normally prune BOTH m1 and m2, plus their unreferenced parquet files.
+    // Because m1 is actively pinned, m1's history manifest and parquet file MUST survive,
+    // while unpinned m2 is reclaimed cleanly.
+    let report = gc_unreferenced_parquet_with_pins(root, 0, Duration::ZERO, &pins).unwrap();
+    assert_eq!(report.pruned_manifests, 1);
+    assert_eq!(report.deleted_parquet_files, 1);
+    assert!(m1_archive.exists());
+    assert!(m1_file.exists());
+    assert!(!m2_archive.exists());
+    assert!(!m2_file.exists());
 }

@@ -12,6 +12,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper_util::rt::TokioIo;
 use qsuite_store::Manifest;
 use qsuite_worker_proto::ws::{WebSocket, WsMessage, WsRole, websocket_accept};
+use sha2::{Digest, Sha256};
 use std::{
     io,
     path::{Component, Path},
@@ -39,27 +40,33 @@ impl Catalog {
         }
         Ok(())
     }
+    async fn reload(&mut self, root: &Path, version: (SystemTime, u64)) -> io::Result<()> {
+        let current = root.join("manifest.json");
+        let mut new = Self::default();
+        if let Ok(mut history) = fs::read_dir(root.join("manifest.history")).await {
+            while let Some(entry) = history.next_entry().await? {
+                if entry.path().extension().is_some_and(|e| e == "json")
+                    && entry.file_type().await?.is_file()
+                {
+                    let _ = new.read(&entry.path()).await;
+                }
+            }
+        }
+        new.read(&current).await?;
+        new.version = Some(version);
+        *self = new;
+        Ok(())
+    }
     async fn resolve(&mut self, root: &Path, sha: &str) -> io::Result<PathBuf> {
         let current = root.join("manifest.json");
         let meta = fs::metadata(&current).await?;
         let version = (meta.modified()?, meta.len());
-        if self.version != Some(version) {
-            let mut new = Self::default();
-            if let Ok(mut history) = fs::read_dir(root.join("manifest.history")).await {
-                while let Some(entry) = history.next_entry().await? {
-                    if entry.path().extension().is_some_and(|e| e == "json")
-                        && entry.file_type().await?.is_file()
-                    {
-                        let _ = new.read(&entry.path()).await;
-                    }
-                }
-            }
-            new.read(&current).await?;
-            new.version = Some(version);
-            *self = new;
+        let key = sha.to_ascii_lowercase();
+        if self.version != Some(version) || !self.paths.contains_key(&key) {
+            self.reload(root, version).await?;
         }
         self.paths
-            .get(&sha.to_ascii_lowercase())
+            .get(&key)
             .map(|p| root.join(p))
             .ok_or(io::ErrorKind::NotFound.into())
     }
@@ -86,6 +93,10 @@ impl WorkerCluster {
         let router = Router::new()
             .route("/internal/v1/ws", get(upgrade))
             .route("/internal/v1/cas/manifest", get(manifest))
+            .route(
+                "/internal/v1/cas/manifests/{manifest_id}",
+                get(manifest_by_id),
+            )
             .route("/internal/v1/cas/blobs/{sha}", get(blob))
             .layer(middleware::from_fn_with_state(state.clone(), guard))
             .with_state(state);
@@ -144,6 +155,34 @@ async fn manifest(State(app): State<App>) -> Result<Vec<u8>, StatusCode> {
     fs::read(app.cluster.root.join("manifest.json"))
         .await
         .map_err(|_| StatusCode::NOT_FOUND)
+}
+async fn manifest_by_id(
+    State(app): State<App>,
+    Param(manifest_id): Param<String>,
+) -> Result<Vec<u8>, StatusCode> {
+    if manifest_id.len() != 64 || !manifest_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let expected = manifest_id.to_ascii_lowercase();
+    let root = &app.cluster.root;
+    if let Ok(bytes) = fs::read(root.join("manifest.json")).await
+        && format!("{:x}", Sha256::digest(&bytes)) == expected
+    {
+        return Ok(bytes);
+    }
+    if let Ok(mut history) = fs::read_dir(root.join("manifest.history")).await {
+        while let Ok(Some(entry)) = history.next_entry().await {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "json")
+                && entry.file_type().await.is_ok_and(|ft| ft.is_file())
+                && let Ok(bytes) = fs::read(&path).await
+                && format!("{:x}", Sha256::digest(&bytes)) == expected
+            {
+                return Ok(bytes);
+            }
+        }
+    }
+    Err(StatusCode::NOT_FOUND)
 }
 async fn blob(State(app): State<App>, Param(sha): Param<String>) -> Result<Response, StatusCode> {
     let missing = StatusCode::NOT_FOUND;
@@ -517,4 +556,70 @@ fn handshake_and_session_reports() {
         );
     }
     assert_eq!((current.report_seq, current.busy_threads), (2, 2));
+}
+
+#[tokio::test]
+async fn historical_cas_manifest_endpoint_serves_archived_snapshot_and_pin_registry_tracks_refs() {
+    use qsuite_core::{CALENDAR_START_DATE, TradingCalendar};
+    use qsuite_store::DataStore;
+    let dir = tempfile::tempdir().unwrap();
+    let market_dir = dir.path().join("market");
+    let store = DataStore::new(&market_dir);
+    let publish_day = |date: &str| {
+        let cal = TradingCalendar::new(vec![CALENDAR_START_DATE, date.parse().unwrap()]).unwrap();
+        store.publish_trading_calendar(&cal).unwrap();
+        let bytes = std::fs::read(store.manifest_path()).unwrap();
+        let id = format!("{:x}", Sha256::digest(&bytes));
+        (id, bytes)
+    };
+    let (id_v1, bytes_v1) = publish_day("1990-12-20");
+
+    let mut cfg = crate::JobsConfig::new(qsuite_storage::StorageLayout::new(
+        dir.path().to_path_buf(),
+        qsuite_storage::PathSource::Derived,
+    ));
+    cfg.layout.market_dir = market_dir.clone();
+    let pool = SqlitePool::open_with_init(
+        cfg.layout.db_path(),
+        &Default::default(),
+        1,
+        qsuite_storage::tasks::migrate_task_schema,
+    )
+    .unwrap();
+    let cluster = WorkerCluster::new(&cfg, pool, 0, Arc::new(Notify::new())).unwrap();
+
+    // Pin v1 before v2 is published.
+    let pin_v1 = cluster.pin_current_manifest().unwrap().unwrap();
+    assert_eq!(pin_v1.manifest_id(), id_v1);
+    assert!(cluster.active_pinned_manifests().contains(&id_v1));
+
+    // Publish v2, which archives v1 into manifest.history/.
+    let (id_v2, bytes_v2) = publish_day("1990-12-21");
+    assert_ne!(id_v1, id_v2);
+
+    let app = App {
+        cluster: cluster.clone(),
+        catalog: Default::default(),
+    };
+    // Historical endpoint resolves archived v1 AND current v2 by exact SHA-256!
+    assert_eq!(
+        manifest_by_id(State(app.clone()), Param(id_v1.clone()))
+            .await
+            .unwrap(),
+        bytes_v1
+    );
+    assert_eq!(
+        manifest_by_id(State(app.clone()), Param(id_v2.clone()))
+            .await
+            .unwrap(),
+        bytes_v2
+    );
+    assert_eq!(
+        manifest_by_id(State(app), Param("f".repeat(64))).await,
+        Err(StatusCode::NOT_FOUND)
+    );
+
+    // Dropping ManifestPin releases the reference cleanly.
+    drop(pin_v1);
+    assert!(!cluster.active_pinned_manifests().contains(&id_v1));
 }

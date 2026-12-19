@@ -228,6 +228,18 @@ impl SharedDataEngine {
     pub fn store(&self) -> &DataStore {
         &self.store
     }
+    /// Best-effort estimate of total securities in the active market snapshot (used for
+    /// private peak memory reservation before a chunk allocates feature/backtest buffers).
+    pub fn security_count_hint(&self) -> usize {
+        if let Some(snap) = self.snapshot.read().unwrap().as_ref() {
+            return snap.all_securities.len();
+        }
+        self.store
+            .read_manifest()
+            .ok()
+            .and_then(|m| m.tables.security_info.map(|s| s.row_count as usize))
+            .unwrap_or(0)
+    }
     pub fn new(store: DataStore) -> Self {
         Self::with_field_cache_bytes(store, 0)
     }

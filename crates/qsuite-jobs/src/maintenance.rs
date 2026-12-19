@@ -267,10 +267,12 @@ impl StorageMaintenanceWorker {
             tracing::info!(path = %path.display(), "market Parquet GC skipped (read-only market)");
             return None;
         }
-        qsuite_store::gc_unreferenced_parquet(
+        let pinned = self.manager.active_pinned_manifests();
+        qsuite_store::gc_unreferenced_parquet_with_pins(
             path,
             self.settings.market_snapshots_keep,
             MARKET_GC_MIN_AGE,
+            &pinned,
         )
         .err()
         .map(|error| {

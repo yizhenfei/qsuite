@@ -143,7 +143,7 @@ impl KernelSession<'_> {
             len: blobs.len().try_into().map_err(|_| ProtoError::TooLarge)?,
         };
         let fingerprint = if let Some(fp) = req.fingerprint {
-            let mut canonical = DataEngine::from(self.data.shared().new_session());
+            let mut canonical = self.data.fork_admitted_session();
             let base = EvalContext::load(&mut canonical, &req.eval, 0)?;
             let view = self
                 .data
@@ -177,7 +177,7 @@ impl KernelSession<'_> {
             task,
             blobs,
         } = req;
-        let shared = self.data.shared().clone();
+        let sessions = self.data.session_factory();
         let library = self.lgbm_library_path.map(Path::to_owned);
         let output = match task {
             GruEvalTask::Prepare => {
@@ -213,7 +213,8 @@ impl KernelSession<'_> {
                     .any(|(_, r)| matches!(r, GruReference::Source(_)))
                 {
                     Some(
-                        DataEngine::from(shared.new_session())
+                        sessions
+                            .open()
                             .prepare_shared(&eval.data_request(0, FieldSet::new())?)?,
                     )
                 } else {
@@ -227,7 +228,7 @@ impl KernelSession<'_> {
                         let other = match item {
                             GruReference::Cached(wire) => wire.unpack(&blobs)?,
                             GruReference::Source(source) => {
-                                let mut data = shared.new_session().into();
+                                let mut data = sessions.open();
                                 let base = base
                                     .as_deref()
                                     .ok_or(ProtoError::Invalid("missing GRU base view"))?;
@@ -259,7 +260,8 @@ impl KernelSession<'_> {
                 )
             }
             GruEvalTask::Exact { candidate, history } => {
-                let base = DataEngine::from(shared.new_session())
+                let base = sessions
+                    .open()
                     .prepare_shared(&eval.data_request(0, FieldSet::new())?)?;
                 let candidate = panel(
                     self.data,
@@ -274,7 +276,7 @@ impl KernelSession<'_> {
                     history,
                     stop,
                     move |(id, source), stop| -> Result<_, ProtoError> {
-                        let mut data = shared.new_session().into();
+                        let mut data = sessions.open();
                         let other = panel(
                             &mut data,
                             &base,

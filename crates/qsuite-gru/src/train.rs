@@ -166,6 +166,18 @@ fn train_checked(
     )?;
     let device = resolve_device(config.gru.device)?;
     let grid = FeatureGrid::build(panel, ctx.mask(), extras, config)?;
+    let inference_warmup = gru_inference_warmup(config, extras.iter().map(|e| e.warmup_days));
+    let first_obs_idx = ctx
+        .obs_dates()
+        .first()
+        .and_then(|d| panel.dates.binary_search(d).ok())
+        .unwrap_or(oos_start);
+    let oos_feature_start = first_obs_idx
+        .min(oos_start)
+        .saturating_sub(config.seq_len.saturating_sub(1));
+    let oos_grid = (oos_feature_start > 0 && extras.iter().any(crate::features::factor_uses_sma))
+        .then(|| FeatureGrid::build_from(panel, ctx.mask(), extras, config, oos_feature_start))
+        .transpose()?;
 
     let members: Vec<_> = (feature_start..panel.dates.len())
         .flat_map(|day| {
@@ -238,12 +250,13 @@ fn train_checked(
             models.push(model);
         }
         let mut pred_samples = 0;
+        let pred_grid = oos_grid.as_ref().unwrap_or(&grid);
         for day in fold.pred {
             check_stop(stop)?;
             let target = (day - history) * n;
             pred_samples += predict_section(
                 &models,
-                &grid.sequence_window(feature_start + day),
+                &pred_grid.sequence_window(feature_start + day),
                 &mut oos_signals[target..target + n],
             )?;
         }
@@ -262,10 +275,11 @@ fn train_checked(
             seeds,
         });
     }
-    let eval = ctx.evaluate_signal_matrix(&oos_signals, &spec_hash, warmup, eval_config)?;
+    let eval =
+        ctx.evaluate_signal_matrix(&oos_signals, &spec_hash, inference_warmup, eval_config)?;
     Ok(GruTrainOutput {
         fingerprint: fingerprint
-            .map(|fp| ctx.fingerprint_from_signal(&oos_signals, warmup, eval_config, fp))
+            .map(|fp| ctx.fingerprint_from_signal(&oos_signals, inference_warmup, eval_config, fp))
             .transpose()?,
         oos_signals,
         eval,
@@ -594,7 +608,14 @@ fn predict_gru_signals_on_view(
             "at least one fold model is required".into(),
         ));
     }
-    let grid = FeatureGrid::build(panel, mask, extras, config)?;
+    let first_obs_idx = obs_dates
+        .first()
+        .and_then(|d| panel.dates.binary_search(d).ok())
+        .unwrap_or(panel.eval_start_idx);
+    let oos_feature_start = first_obs_idx
+        .min(panel.eval_start_idx)
+        .saturating_sub(config.seq_len.saturating_sub(1));
+    let grid = FeatureGrid::build_from(panel, mask, extras, config, oos_feature_start)?;
     let device = resolve_device(config.gru.device)?;
     folds.sort_by_key(|(range, _)| range.0);
     let ranges: Vec<_> = folds.iter().map(|(range, _)| *range).collect();

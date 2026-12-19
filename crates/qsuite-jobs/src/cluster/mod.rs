@@ -279,8 +279,32 @@ impl WorkerRegistry {
     }
 }
 
+pub(crate) struct ManifestPin {
+    cluster: Arc<WorkerCluster>,
+    manifest_id: String,
+}
+
+impl ManifestPin {
+    pub(crate) fn manifest_id(&self) -> &str {
+        &self.manifest_id
+    }
+}
+
+impl Drop for ManifestPin {
+    fn drop(&mut self) {
+        let mut pinned = self.cluster.pinned_manifests.lock().unwrap();
+        if let Some(count) = pinned.get_mut(&self.manifest_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pinned.remove(&self.manifest_id);
+            }
+        }
+    }
+}
+
 pub(crate) struct WorkerCluster {
     scheduler: Mutex<ComputeScheduler>,
+    pinned_manifests: Mutex<HashMap<String, usize>>,
     pub(crate) scale_wake: Notify,
     pub(crate) cloud_enabled: AtomicBool,
     cloud_capabilities: Mutex<Vec<WorkerCapabilities>>,
@@ -336,6 +360,7 @@ impl WorkerCluster {
         let registry = WorkerRegistry::load(&pool)?;
         Ok(Arc::new(Self {
             scheduler: Mutex::new(scheduler),
+            pinned_manifests: Mutex::default(),
             pool,
             cost_writer: Mutex::default(),
             observations: Mutex::default(),
@@ -384,6 +409,36 @@ impl WorkerCluster {
     }
     pub(crate) fn is_serving(&self) -> bool {
         self.serving.load(Ordering::Acquire)
+    }
+    pub(crate) fn pin_manifest(self: &Arc<Self>, manifest_id: String) -> ManifestPin {
+        let normalized = manifest_id.to_ascii_lowercase();
+        let mut pinned = self.pinned_manifests.lock().unwrap();
+        *pinned.entry(normalized.clone()).or_insert(0) += 1;
+        ManifestPin {
+            cluster: self.clone(),
+            manifest_id: normalized,
+        }
+    }
+    pub(crate) fn pin_current_manifest(
+        self: &Arc<Self>,
+    ) -> Result<Option<ManifestPin>, ProtoError> {
+        use sha2::{Digest, Sha256};
+        match std::fs::read(self.root.join("manifest.json")) {
+            Ok(bytes) => {
+                let id = format!("{:x}", Sha256::digest(&bytes));
+                Ok(Some(self.pin_manifest(id)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub(crate) fn active_pinned_manifests(&self) -> HashSet<String> {
+        self.pinned_manifests
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
     }
     fn next_id(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::Relaxed)

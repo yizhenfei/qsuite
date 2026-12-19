@@ -5,7 +5,6 @@ use super::{
 };
 use qsuite_mining::ComputeBackend;
 use qsuite_storage::tasks::{TaskPriority, TaskStatus};
-use sha2::{Digest, Sha256};
 use std::time::Instant;
 use tokio::sync::oneshot::error::RecvError;
 
@@ -167,6 +166,7 @@ fn wire_error(e: ComputeErrorWire) -> ProtoError {
         ErrorKind::DrainingRejected => ProtoError::DrainingRejected,
         ErrorKind::InsufficientMemory => ProtoError::InsufficientMemory(e.message),
         ErrorKind::CapabilityUnavailable => ProtoError::CapabilityUnavailable(e.message),
+        ErrorKind::AbiMismatch => ProtoError::AbiMismatch(e.message),
         ErrorKind::ManifestMismatch => ProtoError::ManifestMismatch(e.message),
         ErrorKind::Transient => ProtoError::Storage(e.message),
         ErrorKind::DeterministicInput if e.message == ProtoError::TooLarge.to_string() => {
@@ -180,6 +180,7 @@ struct Dispatch {
     cluster: Arc<WorkerCluster>,
     workload: WorkloadId,
     manifest: Option<String>,
+    manifest_pin: Option<Arc<ManifestPin>>,
     scope: String,
     affinity: Option<u64>,
     on_waiting: Option<Arc<dyn Fn(bool) + Send + Sync>>,
@@ -551,6 +552,12 @@ impl Dispatch {
                         && (cluster.local_limit() == 0 || state.startup_failed)))
                 && let Some(payload) = payload
             {
+                if let ComputeRequest::RunBacktest(r) = payload {
+                    return Err(ProtoError::AbiMismatch(format!(
+                        "no qworker matches backtest plugin ABI {}",
+                        r.plugin_target_abi
+                    )));
+                }
                 return Err(ProtoError::CapabilityUnavailable(format!(
                     "no qworker supports {:?}{}",
                     payload.kind(),
@@ -736,6 +743,7 @@ impl ClusterComputeBackend {
         fork.dispatch.on_waiting = self.dispatch.on_waiting.clone();
         fork.dispatch.epoch = self.dispatch.epoch;
         fork.dispatch.manifest = self.dispatch.manifest.clone();
+        fork.dispatch.manifest_pin = self.dispatch.manifest_pin.clone();
         fork.dispatch.scope = self.dispatch.scope.clone();
         fork
     }
@@ -759,6 +767,7 @@ impl ClusterComputeBackend {
                 #[cfg(test)]
                 timeout: None,
                 manifest: None,
+                manifest_pin: None,
                 scope: String::new(),
                 affinity: None,
                 drain,
@@ -875,6 +884,8 @@ impl ClusterComputeBackend {
         }
         self.finalized = true;
         self.dispatch.affinity = None;
+        self.dispatch.manifest_pin = None;
+        self.dispatch.manifest = None;
         Ok(ComputeResponse::RoundFinalized)
     }
     #[cfg(test)]
@@ -957,13 +968,16 @@ impl ClusterComputeBackend {
             self.telemetry = n.telemetry.clone()
         }
     }
-    fn refresh_manifest(&mut self) -> Result<(), ProtoError> {
-        self.dispatch.manifest =
-            match std::fs::read(self.dispatch.cluster.root.join("manifest.json")) {
-                Ok(bytes) => Some(format!("{:x}", Sha256::digest(bytes))),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
-            };
+    fn ensure_manifest_pinned(&mut self) -> Result<(), ProtoError> {
+        if self.dispatch.manifest_pin.is_some() {
+            return Ok(());
+        }
+        if let Some(pin) = self.dispatch.cluster.pin_current_manifest()? {
+            self.dispatch.manifest = Some(pin.manifest_id().to_owned());
+            self.dispatch.manifest_pin = Some(Arc::new(pin));
+        } else {
+            self.dispatch.manifest = None;
+        }
         Ok(())
     }
 
@@ -1060,7 +1074,7 @@ impl ClusterComputeBackend {
             return Err(ProtoError::Cancelled);
         }
         if !matches!(req, ComputeRequest::FinalizeRound(_)) {
-            self.refresh_manifest()?;
+            self.ensure_manifest_pinned()?;
         }
         let runtime = self.runtime.clone();
         let _enter = runtime.as_ref().map(|h| h.enter());
@@ -1135,7 +1149,7 @@ impl KernelBackend for ClusterComputeBackend {
         feed: &mut ExactFeed<'_>,
     ) -> Result<(), ProtoError> {
         use std::collections::VecDeque;
-        self.refresh_manifest()?;
+        self.ensure_manifest_pinned()?;
         self.dispatch.epoch = Some(self.dispatch.context()?.0);
         let handle = self
             .runtime
@@ -1235,7 +1249,7 @@ impl KernelBackend for ClusterComputeBackend {
             let out = self.execute_request(req, stop)?;
             return on_chunk(self, 0..len.unwrap_or(1), out);
         };
-        self.refresh_manifest()?;
+        self.ensure_manifest_pinned()?;
         let input =
             Input::with_max_chunk_items(req, self.dispatch.manifest.clone(), max_chunk_items)?;
         if input.bytes <= 4 * MAX_MESSAGE_BYTES && input.check_frame_budget().is_ok() {

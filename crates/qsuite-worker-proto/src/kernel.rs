@@ -142,11 +142,16 @@ const ROUND_MEMO_BYTES: usize = 192 * 1024 * 1024;
 type PanelKey = (String, usize, String);
 #[derive(Clone)]
 pub struct EphemeralPanelStash(Arc<std::sync::Mutex<Panels>>);
+struct StashedPanel {
+    last: Instant,
+    panel: DedupRankPanel,
+    source: Option<RecomputedPanelSource>,
+}
 struct Panels {
     limit: usize,
     ttl: Duration,
     used: usize,
-    entries: HashMap<PanelKey, (Instant, DedupRankPanel)>,
+    entries: HashMap<PanelKey, StashedPanel>,
 }
 impl Default for EphemeralPanelStash {
     fn default() -> Self {
@@ -168,27 +173,27 @@ impl EphemeralPanelStash {
 }
 impl Panels {
     fn expire(&mut self) {
-        self.entries.retain(|_, (last, panel)| {
-            if last.elapsed() >= self.ttl {
-                self.used -= panel.heap_bytes();
+        self.entries.retain(|_, entry| {
+            if entry.last.elapsed() >= self.ttl {
+                self.used -= entry.panel.heap_bytes();
                 false
             } else {
                 true
             }
         })
     }
-    fn remove(&mut self, key: &PanelKey) -> Option<DedupRankPanel> {
-        let (_, panel) = self.entries.remove(key)?;
-        self.used -= panel.heap_bytes();
-        Some(panel)
+    fn remove(&mut self, key: &PanelKey) -> Option<StashedPanel> {
+        let entry = self.entries.remove(key)?;
+        self.used -= entry.panel.heap_bytes();
+        Some(entry)
     }
-    fn get(&mut self, key: &PanelKey) -> Option<DedupRankPanel> {
+    fn get(&mut self, key: &PanelKey) -> Option<(DedupRankPanel, Option<RecomputedPanelSource>)> {
         self.expire();
-        let (last, p) = self.entries.get_mut(key)?;
-        *last = Instant::now();
-        Some(p.clone())
+        let entry = self.entries.get_mut(key)?;
+        entry.last = Instant::now();
+        Some((entry.panel.clone(), entry.source.clone()))
     }
-    fn put(&mut self, key: PanelKey, panel: DedupRankPanel) {
+    fn put(&mut self, key: PanelKey, panel: DedupRankPanel, source: Option<RecomputedPanelSource>) {
         self.expire();
         self.remove(&key);
         let size = panel.heap_bytes();
@@ -199,14 +204,21 @@ impl Panels {
             let oldest = self
                 .entries
                 .iter()
-                .min_by_key(|(_, v)| v.0)
+                .min_by_key(|(_, v)| v.last)
                 .unwrap()
                 .0
                 .clone();
             self.remove(&oldest);
         }
         self.used += size;
-        self.entries.insert(key, (Instant::now(), panel));
+        self.entries.insert(
+            key,
+            StashedPanel {
+                last: Instant::now(),
+                panel,
+                source,
+            },
+        );
     }
 }
 pub struct ChunkContext {
@@ -332,6 +344,88 @@ impl ComputeKernel {
         };
         self.run_session(request, stop, on_progress, self.engine.new_session().into())
     }
+    fn estimate_private_bytes(&self, request: &ComputeRequest) -> Result<u64, ProtoError> {
+        const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
+        let trading_days =
+            |start: qsuite_core::TradeDate, end: Option<qsuite_core::TradeDate>| -> u64 {
+                let end_naive = end
+                    .or_else(|| {
+                        self.engine
+                            .store()
+                            .read_manifest()
+                            .ok()
+                            .and_then(|m| m.latest_trade_date().ok())
+                    })
+                    .map_or_else(|| start.as_naive_date(), |d| d.as_naive_date());
+                let cal_days = (end_naive - start.as_naive_date()).num_days().max(1) as u64;
+                (cal_days.saturating_mul(5) / 7).max(1)
+            };
+        let sec = self.engine.security_count_hint() as u64;
+        Ok(match request {
+            ComputeRequest::CurateScreen(r) => {
+                r.blobs.len().max(r.expanded_bytes()?).saturating_mul(2) as u64
+            }
+            ComputeRequest::EvalGru(r) => r.blobs.len().saturating_mul(2) as u64,
+            ComputeRequest::RunCombine(r) => {
+                let days = trading_days(r.segment_start, r.segment_end)
+                    .saturating_add(r.combine_config.required_history_days() as u64);
+                let features = r.inputs.len().max(1) as u64;
+                let grid = days
+                    .saturating_mul(sec)
+                    .saturating_mul(features)
+                    .saturating_mul(4)
+                    .min(SPILL_CAP_BYTES);
+                let lgbm_train = (r.combine_config.train_window as u64)
+                    .saturating_mul(sec)
+                    .saturating_mul(features)
+                    .saturating_mul(4)
+                    .min(SPILL_CAP_BYTES);
+                grid.saturating_add(lgbm_train)
+            }
+            ComputeRequest::EvalLgbm(r) => {
+                let days = trading_days(r.segment_start, r.segment_end);
+                let features = r.inputs.len().max(1) as u64;
+                days.saturating_mul(sec)
+                    .saturating_mul(features)
+                    .saturating_mul(4)
+                    .min(SPILL_CAP_BYTES)
+            }
+            ComputeRequest::RunGruTrain(r) => {
+                let days = trading_days(r.eval.start, r.eval.end)
+                    .saturating_add(r.gru_config.required_history_days() as u64);
+                let builtin = match r.gru_config.feature_set {
+                    qsuite_factor_types::gru::BuiltinFeatureSet::None => 0u64,
+                    qsuite_factor_types::gru::BuiltinFeatureSet::OhlcvBasic => 8,
+                    qsuite_factor_types::gru::BuiltinFeatureSet::PriceVolumeStd => 16,
+                };
+                let features = builtin.saturating_add(r.extra_factors.len() as u64).max(1);
+                let grid = days
+                    .saturating_mul(sec)
+                    .saturating_mul(features)
+                    .saturating_mul(4);
+                let autograd = (r.gru_config.gru.days_per_batch.max(1) as u64)
+                    .saturating_mul(sec)
+                    .saturating_mul(r.gru_config.seq_len.max(1) as u64)
+                    .saturating_mul(features)
+                    .saturating_mul(16);
+                grid.saturating_add(autograd)
+            }
+            ComputeRequest::RunBacktest(r) => {
+                let days =
+                    trading_days(r.start_date, r.end_date).saturating_add(r.lookback_days as u64);
+                let market_view = days.saturating_mul(sec).saturating_mul(96);
+                let mounted = (r.mounted_factors.len() as u64)
+                    .saturating_mul(days)
+                    .saturating_mul(sec)
+                    .saturating_mul(16);
+                (r.blobs.len() as u64)
+                    .saturating_add(market_view)
+                    .saturating_add(mounted)
+            }
+            _ => 0,
+        })
+    }
+
     pub fn execute_chunk(
         &self,
         request: ComputeRequest,
@@ -347,15 +441,8 @@ impl ComputeKernel {
             manifest,
         } = context;
         let admission = guard.enter(req_id, stop.clone(), drain, manifest);
-        let bytes = match &request {
-            ComputeRequest::CurateScreen(r) => {
-                r.blobs.len().max(r.expanded_bytes()?).saturating_mul(2)
-            }
-            ComputeRequest::RunBacktest(r) => r.blobs.len(),
-            ComputeRequest::EvalGru(r) => r.blobs.len().saturating_mul(2),
-            _ => 0,
-        };
-        let held = admission.reserve_private(bytes as u64);
+        let bytes = self.estimate_private_bytes(&request)?;
+        let held = admission.reserve_private(bytes);
         stats.memory_wait_ms = admission.wait.lock().unwrap().as_millis() as u64;
         let _private = held?;
         let initial_wait = *admission.wait.lock().unwrap();
@@ -642,12 +729,12 @@ impl KernelSession<'_> {
                     self.panel_cache.invalidate_factor(id);
                 }
                 for (hash, id) in req.accepted_promotions {
-                    if let Some(panel) =
+                    if let Some((panel, source)) =
                         self.stash
                             .lock()
                             .get(&(req.panel_scope.clone(), req.warmup_days, hash))
                     {
-                        self.panel_cache.insert(&req.panel_scope, id, panel, None);
+                        self.panel_cache.insert(&req.panel_scope, id, panel, source);
                     }
                 }
                 for hash in req.clear_stash_hashes {
@@ -673,46 +760,51 @@ impl KernelSession<'_> {
         } = req;
         let jobs = items
             .into_iter()
-            .map(|(id, t)| Ok((id, FactorSpec::parse_toml(&t)?)))
+            .map(|(id, t)| Ok((id, FactorSpec::parse_toml(&t)?, t)))
             .collect::<Result<Vec<_>, ProtoError>>()?;
         let mut perf = DataEnginePerf::default();
         let view = prepare_batch(
             self.data,
             warmup_days,
             &eval,
-            jobs.iter().map(|(_, s)| s),
+            jobs.iter().map(|(_, s, _)| s),
             &mut perf,
             PreparePhase::Sync,
         )?;
         let meta = meta(&view, &eval, &fp);
-        let (results, _) = self
-            .pool
-            .evaluate(jobs, move |(id, s)| -> Result<_, ProtoError> {
-                let ctx = EvalContext(&view);
-                if refresh {
-                    let panel = ctx.extract_neutralized_panel(&s, &eval)?;
-                    let fingerprint = ctx.fingerprint_from_panel(&panel, &eval, &fp);
-                    Ok((
-                        id,
-                        fingerprint,
-                        Some((
-                            check_factor(&s)?.expr_hash,
-                            DedupRankPanel::new(Arc::new(panel)),
-                        )),
-                    ))
-                } else {
-                    Ok((id, ctx.extract_fingerprint(&s, &eval, &fp)?, None))
-                }
-            });
+        let (results, _) =
+            self.pool
+                .evaluate(jobs, move |(id, s, raw_toml)| -> Result<_, ProtoError> {
+                    let ctx = EvalContext(&view);
+                    if refresh {
+                        let panel = ctx.extract_neutralized_panel(&s, &eval)?;
+                        let fingerprint = ctx.fingerprint_from_panel(&panel, &eval, &fp);
+                        let source =
+                            RecomputedPanelSource::new(view.manifest_id(), &view, &raw_toml);
+                        Ok((
+                            id,
+                            fingerprint,
+                            Some((
+                                check_factor(&s)?.expr_hash,
+                                DedupRankPanel::new(Arc::new(panel)),
+                                source,
+                            )),
+                        ))
+                    } else {
+                        Ok((id, ctx.extract_fingerprint(&s, &eval, &fp)?, None))
+                    }
+                });
         let mut blobs = Vec::new();
         let mut fingerprints = Vec::new();
         for result in results {
             check_stop(stop)?;
             let (id, fp, panel) = result?;
-            if let Some((hash, p)) = panel {
-                self.stash
-                    .lock()
-                    .put((meta.panel_scope.clone(), warmup_days, hash), p);
+            if let Some((hash, p, source)) = panel {
+                self.stash.lock().put(
+                    (meta.panel_scope.clone(), warmup_days, hash),
+                    p,
+                    Some(source),
+                );
             }
             fingerprints.push((id, WireFingerprint::attach(fp, &mut blobs)?));
         }
@@ -854,6 +946,7 @@ impl KernelSession<'_> {
         let meta = meta(&view, &eval, &fp);
         let universe_avg = EvalContext(&view).avg_universe_size();
         let start = Instant::now();
+        let view_for_source = view.clone();
         let mut batch = EvalBatch::new(self.pool, view, eval, jobs.len());
         let forward_shared_batches = usize::from(batch.shared_forward_returns());
         let forward_prepare_ms = elapsed_ms(start);
@@ -891,9 +984,15 @@ impl KernelSession<'_> {
             let evaluation = match result {
                 Ok(Some(q)) => {
                     let fingerprint = if let Some((panel, fp)) = q.panel_and_fp {
+                        let source = RecomputedPanelSource::new(
+                            view_for_source.manifest_id(),
+                            &view_for_source,
+                            &p.expr_toml,
+                        );
                         self.stash.lock().put(
                             (meta.panel_scope.clone(), warmup_days, p.checked.expr_hash),
                             panel,
+                            Some(source),
                         );
                         Some(WireFingerprint::attach(fp, &mut blobs)?)
                     } else {
@@ -946,14 +1045,14 @@ impl KernelSession<'_> {
                 req.warmup_days,
                 c.expr_hash.clone(),
             );
-            if let Some(p) = self.stash.lock().get(&key) {
+            if let Some((p, _)) = self.stash.lock().get(&key) {
                 panels.insert(c.candidate_pos, p);
             } else {
                 let spec = FactorSpec::parse_toml(&c.expr_toml)?;
                 if check_factor(&spec)?.expr_hash != c.expr_hash {
                     return Err(ProtoError::Invalid("candidate hash"));
                 }
-                missing.push((c.candidate_pos, key, spec));
+                missing.push((c.candidate_pos, key, spec, c.expr_toml.clone()));
             }
         }
         let mut work = DedupWork {
@@ -972,7 +1071,7 @@ impl KernelSession<'_> {
                 self.data,
                 req.warmup_days,
                 &req.eval,
-                missing.iter().map(|(_, _, s)| s),
+                missing.iter().map(|(_, _, s, _)| s),
                 &mut work.perf.engine,
                 PreparePhase::Dedup,
             )?;
@@ -980,15 +1079,24 @@ impl KernelSession<'_> {
                 return Err(ProtoError::Invalid("panel scope"));
             }
             let eval = req.eval.clone();
-            for (pos, key, result) in self
+            for (pos, key, raw_toml, result) in self
                 .pool
-                .evaluate(missing, move |(pos, key, s)| {
-                    (pos, key, EvalContext(&ctx).extract_dedup_panel(&s, &eval))
+                .evaluate(missing, move |(pos, key, s, raw_toml)| {
+                    (
+                        pos,
+                        key,
+                        raw_toml,
+                        EvalContext(&ctx).extract_dedup_panel(&s, &eval),
+                    )
                 })
                 .0
             {
                 let p = result?;
-                self.stash.lock().put(key, p.clone());
+                let source = self
+                    .data
+                    .resident_view()
+                    .map(|v| RecomputedPanelSource::new(v.manifest_id(), v, &raw_toml));
+                self.stash.lock().put(key, p.clone(), source);
                 panels.insert(pos, p);
             }
         }
@@ -1154,7 +1262,12 @@ impl DedupWork<'_> {
             let mut prefix = true;
             for &id in &c.historical_suspect_ids {
                 if let std::collections::hash_map::Entry::Vacant(slot) = priority_hits.entry(id)
-                    && let Some(other) = self.panel_cache.get(panel_scope, id)
+                    && let Some(other) = self.panel_cache.get_checked(
+                        panel_scope,
+                        id,
+                        self.accepted.get(&id).copied(),
+                        data.manifest_id().map(|m| m.as_str()),
+                    )
                 {
                     slot.insert(other);
                 }
@@ -1414,5 +1527,114 @@ mod broker_tests {
         });
         drop(held);
         assert_eq!(broker.external_leased(), 0);
+    }
+
+    #[test]
+    fn admitted_session_factory_enforces_manifest_mismatch_and_private_memory() {
+        use qsuite_core::{
+            Board, DailyBar, RiskStatus, SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = qsuite_store::DataStore::new(dir.path());
+        let day = TradeDate::from_ymd(2024, 1, 2).unwrap();
+        let listed = TradeDate::from_ymd(2020, 1, 1).unwrap();
+        let sec = "600000.SH".parse().unwrap();
+        store
+            .publish_trading_calendar(
+                &TradingCalendar::new(vec![TradeDate::from_ymd(1990, 12, 19).unwrap(), day])
+                    .unwrap(),
+            )
+            .unwrap();
+        store
+            .publish_security_info(&[
+                SecurityInfo::index("000300.SH".parse().unwrap(), "Idx", listed, None).unwrap(),
+                SecurityInfo::stock(sec, Board::Main, "Stock", listed, None).unwrap(),
+            ])
+            .unwrap();
+        store
+            .publish_market_tables(
+                &[],
+                &[(
+                    2024,
+                    vec![DailyBar {
+                        security_id: sec,
+                        trade_date: day,
+                        open: 10.into(),
+                        high: 10.into(),
+                        low: 10.into(),
+                        close: 10.into(),
+                        pre_close: 10.into(),
+                        volume: 1000,
+                        amount: 10000.into(),
+                        has_price_limit: false,
+                        limit_up: Default::default(),
+                        limit_down: Default::default(),
+                        trade_status: TradeStatus::Trading,
+                        risk_status: RiskStatus::Normal,
+                    }],
+                )]
+                .into(),
+                true,
+            )
+            .unwrap();
+        let shared = Arc::new(SharedDataEngine::new(store));
+        let kernel = ComputeKernel::new(
+            shared.clone(),
+            Arc::new(ComputePool::new(2)),
+            Arc::new(DedupPanelCache::new(0)),
+        );
+        let hello = WorkerHello {
+            worker_id: "w-adm".into(),
+            session_id: "s-adm".into(),
+            memory_limit_mb: 4096,
+            capabilities: WorkerCapabilities::new(true),
+            name: "w-adm".into(),
+            kind: WorkerKind::Local,
+            build_id: QSUITE_BUILD_ID.into(),
+            protocol_version: PROTOCOL_VERSION,
+            pid: 1,
+            cpu_cores: 2,
+            compute_threads: 2,
+            total_memory_mb: 8192,
+            field_cache_limit_mb: 128,
+            dedup_cache_limit_mb: 128,
+            cas_disk_limit_mb: 0,
+        };
+        let guard = kernel.memory_guard(&hello);
+        let stale_manifest = "0".repeat(64);
+        let admission = guard.enter(
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Some(stale_manifest.clone()),
+        );
+        let parent: DataEngine = shared
+            .new_session()
+            .with_admission(admission.clone())
+            .into();
+        let forked = parent.fork_admitted_session();
+        assert!(forked.verify_pinned_manifest().is_err());
+        assert!(matches!(
+            admission.failure.lock().unwrap().take(),
+            Some(ProtoError::ManifestMismatch(_))
+        ));
+
+        // Private peak memory estimates are strictly positive for heavy compute kinds.
+        let gru_req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+            eval: EvalConfig::new(day),
+            gru_config: Default::default(),
+            extra_factors: vec![],
+            device_preference: qsuite_factor_types::gru::DevicePreference::Cpu,
+            fingerprint: None,
+        });
+        assert!(kernel.estimate_private_bytes(&gru_req).unwrap() > 0);
+        let combine_req = ComputeRequest::RunCombine(RunCombineRequest {
+            segment_start: day,
+            segment_end: Some(day),
+            eval_template: EvalConfig::new(day),
+            combine_config: Default::default(),
+            inputs: vec![],
+        });
+        assert!(kernel.estimate_private_bytes(&combine_req).unwrap() > 0);
     }
 }

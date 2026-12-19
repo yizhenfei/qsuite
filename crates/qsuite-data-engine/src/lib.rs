@@ -111,6 +111,7 @@ pub struct PrepareStats {
 
 #[derive(Clone)]
 pub struct DataView {
+    pub manifest_id: ManifestId,
     pub prepare_stats: PrepareStats,
     pub load_timing: ContextLoadTiming,
     pub price_history: Vec<f64>,
@@ -140,6 +141,10 @@ impl qsuite_factor::FactorInputs for DataView {
 }
 
 impl DataView {
+    pub fn manifest_id(&self) -> &ManifestId {
+        &self.manifest_id
+    }
+
     pub fn last_prepare_stats(&self) -> &PrepareStats {
         &self.prepare_stats
     }
@@ -185,6 +190,22 @@ struct Resident {
     lookback: usize,
 }
 
+/// Thread-safe handle to spawn sibling `DataEngine` sessions that inherit a parent session's
+/// `LoadAdmission` (`manifest_id` verification + `IncrementalMemoryGuard` reservation).
+#[derive(Clone)]
+pub struct AdmittedSessionFactory {
+    shared: Arc<SharedDataEngine>,
+    admission: Option<Arc<dyn LoadAdmission>>,
+}
+
+impl AdmittedSessionFactory {
+    pub fn open(&self) -> DataEngine {
+        let mut session = self.shared.new_session();
+        session.admission = self.admission.clone();
+        DataEngine { session }
+    }
+}
+
 pub struct DataEngine {
     session: JobDataSession,
 }
@@ -199,6 +220,28 @@ impl DataEngine {
     }
     pub fn shared(&self) -> &Arc<SharedDataEngine> {
         &self.session.shared
+    }
+    /// Returns a `Clone + Send + Sync` factory that creates sibling sessions inheriting this
+    /// session's `LoadAdmission` for concurrent `ComputePool` worker threads.
+    pub fn session_factory(&self) -> AdmittedSessionFactory {
+        AdmittedSessionFactory {
+            shared: self.session.shared.clone(),
+            admission: self.session.admission.clone(),
+        }
+    }
+    /// Forks a sibling `DataEngine` session sharing the same `SharedDataEngine` and inheriting
+    /// this session's `LoadAdmission` (`manifest_id` pinning + incremental memory reservation).
+    pub fn fork_admitted_session(&self) -> Self {
+        self.session_factory().open()
+    }
+    /// Verifies that the current on-disk market manifest matches this session's pinned
+    /// `LoadAdmission` manifest (if any) and returns the active `ManifestId`.
+    pub fn verify_pinned_manifest(&self) -> Result<ManifestId, DataEngineError> {
+        let snap = self.session.shared.snapshot()?;
+        if let Some(a) = &self.session.admission {
+            a.check_manifest(&snap.id)?;
+        }
+        Ok(snap.id.clone())
     }
     pub fn prepare_shared(&mut self, c: &DataRequest) -> Result<Arc<DataView>, DataEngineError> {
         self.prepare(c)?;
@@ -488,6 +531,7 @@ impl JobDataSession {
             let start = panel.dates.partition_point(|date| *date < c.eval_start);
 
             let view = DataView {
+                manifest_id: snap.id.clone(),
                 prepare_stats: PrepareStats::default(),
                 latest: panel.latest_trade_date,
                 eval_dates: panel.dates[start..].to_vec(),

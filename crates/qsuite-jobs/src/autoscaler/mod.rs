@@ -731,6 +731,7 @@ impl Node<'_> {
 
 pub(crate) fn cloud_capabilities_for_instance(instance_type: &str) -> WorkerCapabilities {
     let mut caps = WorkerCapabilities::new(true);
+    caps.target_abi = qsuite_worker_proto::WorkerTargetAbi::for_target("linux", "x86_64");
     let lower = instance_type.to_ascii_lowercase();
     let family = lower.split('.').nth(1).unwrap_or("");
     if family.starts_with("gn")

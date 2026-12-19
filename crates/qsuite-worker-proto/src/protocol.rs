@@ -73,6 +73,7 @@ impl From<ProtoError> for ComputeErrorWire {
             ProtoError::Cancelled => ErrorKind::Cancelled,
             ProtoError::DrainingRejected => ErrorKind::DrainingRejected,
             ProtoError::CapabilityUnavailable(_) => ErrorKind::CapabilityUnavailable,
+            ProtoError::AbiMismatch(_) => ErrorKind::AbiMismatch,
             ProtoError::InsufficientMemory(_) => ErrorKind::InsufficientMemory,
             ProtoError::ManifestMismatch(_) => ErrorKind::ManifestMismatch,
             ProtoError::Storage(_)
@@ -87,6 +88,7 @@ impl From<ProtoError> for ComputeErrorWire {
                 | ProtoError::Parse(message)
                 | ProtoError::InsufficientMemory(message)
                 | ProtoError::CapabilityUnavailable(message)
+                | ProtoError::AbiMismatch(message)
                 | ProtoError::ManifestMismatch(message) => message,
                 _ => e.to_string(),
             },
@@ -100,6 +102,7 @@ pub enum ErrorKind {
     InsufficientMemory,
     ManifestMismatch,
     CapabilityUnavailable,
+    AbiMismatch,
     DeterministicInput,
     DrainingRejected,
     Cancelled,
@@ -134,12 +137,51 @@ pub enum ComputeKind {
     EvalSingleFactor,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WorkerTargetAbi {
+    pub os: String,
+    pub arch: String,
+    pub strategy_abi_key: String,
+}
+
+impl WorkerTargetAbi {
+    pub fn current() -> Self {
+        Self::for_target(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    pub fn for_target(os: &str, arch: &str) -> Self {
+        Self {
+            os: os.to_owned(),
+            arch: arch.to_owned(),
+            strategy_abi_key: format!(
+                "abi-v{}-{:016x}-{os}-{arch}",
+                qsuite_strategy_sdk::ABI_VERSION,
+                qsuite_strategy_sdk::ffi::LAYOUT_HASH
+            ),
+        }
+    }
+}
+
+impl Default for WorkerTargetAbi {
+    fn default() -> Self {
+        Self::current()
+    }
+}
+
+impl std::fmt::Display for WorkerTargetAbi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{} ({})", self.os, self.arch, self.strategy_abi_key)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerCapabilities {
     pub compute_kinds: Vec<ComputeKind>,
     #[serde(default)]
     pub gru_backend: GruBackendCapability,
     pub lightgbm_available: bool,
+    #[serde(default)]
+    pub target_abi: WorkerTargetAbi,
 }
 impl WorkerCapabilities {
     pub fn probe(path: Option<&std::path::Path>) -> Self {
@@ -175,6 +217,7 @@ impl WorkerCapabilities {
             gru_backend: GruBackendCapability::Cpu,
             compute_kinds,
             lightgbm_available,
+            target_abi: WorkerTargetAbi::current(),
         }
     }
     pub fn supports(&self, req: &ComputeRequest) -> bool {
@@ -185,6 +228,7 @@ impl WorkerCapabilities {
                     DevicePreference::Cuda => self.gru_backend == GruBackendCapability::Cuda,
                     _ => true,
                 },
+                ComputeRequest::RunBacktest(r) => self.target_abi == r.plugin_target_abi,
                 _ => true,
             }
             && (!req.requires_lightgbm() || self.lightgbm_available)
@@ -913,6 +957,8 @@ pub struct WireBacktestFactor {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunBacktestRequest {
     pub plugin_sha256: String,
+    #[serde(default)]
+    pub plugin_target_abi: WorkerTargetAbi,
     pub plugin_blob: BlobRef,
     #[serde(skip)]
     pub blobs: Vec<u8>,
@@ -956,6 +1002,7 @@ fn backtest_request_uses_binary_plugin_attachment() {
         estimated_core_secs: None,
         payload: ComputeRequest::RunBacktest(Box::new(RunBacktestRequest {
             plugin_sha256: "hash".into(),
+            plugin_target_abi: WorkerTargetAbi::current(),
             plugin_blob: BlobRef {
                 offset: 0,
                 len: bytes.len() as u32,
@@ -1087,4 +1134,66 @@ fn gru_device_and_lightgbm_requirements() {
     });
     assert!(!caps.supports(&req));
     assert!(WorkerCapabilities::new(true).supports(&req));
+}
+
+#[test]
+fn heterogeneous_backtest_abi_filtering_and_error_kind() {
+    let mac_abi = WorkerTargetAbi::for_target("macos", "aarch64");
+    let linux_abi = WorkerTargetAbi::for_target("linux", "x86_64");
+    assert_ne!(mac_abi, linux_abi);
+
+    let mut linux_worker = WorkerCapabilities::new(true);
+    linux_worker.target_abi = linux_abi.clone();
+    if !linux_worker
+        .compute_kinds
+        .contains(&ComputeKind::RunBacktest)
+    {
+        linux_worker.compute_kinds.push(ComputeKind::RunBacktest);
+    }
+    let mut mac_worker = WorkerCapabilities::new(true);
+    mac_worker.target_abi = mac_abi.clone();
+    if !mac_worker.compute_kinds.contains(&ComputeKind::RunBacktest) {
+        mac_worker.compute_kinds.push(ComputeKind::RunBacktest);
+    }
+
+    let bt_req = ComputeRequest::RunBacktest(Box::new(RunBacktestRequest {
+        plugin_sha256: "hash".into(),
+        plugin_target_abi: mac_abi,
+        plugin_blob: BlobRef { offset: 0, len: 0 },
+        blobs: vec![],
+        start_date: "2024-01-02".parse().unwrap(),
+        end_date: None,
+        lookback_days: 250,
+        study_universe: UniverseSpec::AllStock,
+        study_benchmark: None,
+        study_min_list_days: 60,
+        benchmark: None,
+        stamp_duty: "historical".into(),
+        dividend_tax: "statutory".into(),
+        initial_cash: rust_decimal::Decimal::from(1_000_000),
+        commission_rate: rust_decimal::Decimal::ZERO,
+        min_commission: rust_decimal::Decimal::ZERO,
+        etf_min_commission: rust_decimal::Decimal::ZERO,
+        transfer_fee_rate: rust_decimal::Decimal::ZERO,
+        slippage_bps: rust_decimal::Decimal::ZERO,
+        max_volume_ratio: rust_decimal::Decimal::ONE,
+        mounted_factors: vec![],
+        params: Default::default(),
+    }));
+    assert!(!linux_worker.supports(&bt_req));
+    assert!(mac_worker.supports(&bt_req));
+
+    // Non-backtest workloads remain platform-agnostic across heterogeneous clusters.
+    let eval_req = ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
+        spec_toml: "[steps]\noutput='close'".into(),
+        params: Default::default(),
+        eval_config: EvalConfig::new("2024-01-02".parse().unwrap()),
+        include_series: false,
+    }));
+    assert!(linux_worker.supports(&eval_req));
+    assert!(mac_worker.supports(&eval_req));
+
+    let wire = ComputeErrorWire::from(ProtoError::AbiMismatch("wrong arch".into()));
+    assert_eq!(wire.kind, ErrorKind::AbiMismatch);
+    assert_ne!(wire.kind, ErrorKind::DeterministicInput);
 }

@@ -3,8 +3,22 @@
 use qsuite_combine::{rank, zscore};
 use qsuite_core::{RiskStatus, TradeStatus};
 use qsuite_factor::{
-    BuiltinField::*, CheckedFactor, FieldSet, MarketPanel, UniverseMask, evaluate_on_panel_from,
+    BuiltinField::*, CheckedFactor, ExprKind, FieldSet, MarketPanel, Op, UniverseMask,
+    evaluate_on_panel_from,
 };
+
+pub(crate) fn factor_uses_sma(checked: &CheckedFactor) -> bool {
+    let mut stack: Vec<_> = checked.spec.steps.iter().map(|step| &step.expr).collect();
+    while let Some(expr) = stack.pop() {
+        if let ExprKind::Call { op, args } = &expr.kind {
+            if *op == Op::TsSma {
+                return true;
+            }
+            stack.extend(args);
+        }
+    }
+    false
+}
 
 use crate::{BuiltinFeatureSet, FeaturePreprocess, GruError, GruTrainConfig};
 
@@ -79,9 +93,24 @@ impl FeatureGrid {
         extras: &[CheckedFactor],
         config: &GruTrainConfig,
     ) -> Result<Self, GruError> {
+        Self::build_from(panel, mask, extras, config, 0)
+    }
+
+    pub fn build_from(
+        panel: &MarketPanel,
+        mask: &UniverseMask,
+        extras: &[CheckedFactor],
+        config: &GruTrainConfig,
+        eval_start_row: usize,
+    ) -> Result<Self, GruError> {
         config.validate(extras.len())?;
         let rows = panel.dates.len();
         let securities = panel.securities.len();
+        if eval_start_row > rows {
+            return Err(GruError::Data(
+                "feature eval_start_row exceeds panel rows".into(),
+            ));
+        }
         let builtin_count = match config.feature_set {
             BuiltinFeatureSet::None => 0,
             BuiltinFeatureSet::OhlcvBasic => OHLCV_BASIC_FEATURES.len(),
@@ -115,7 +144,9 @@ impl FeatureGrid {
         }
         let extra_values = extras
             .iter()
-            .map(|extra| evaluate_on_panel_from(extra, panel, mask, 0).map(|out| out.values))
+            .map(|extra| {
+                evaluate_on_panel_from(extra, panel, mask, eval_start_row).map(|out| out.values)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let mut grid = Self {
             features,
@@ -132,8 +163,9 @@ impl FeatureGrid {
         let mut daily = vec![f64::NAN; securities * features];
         let mut section = Vec::with_capacity(securities);
         let volume = &panel.loaded.numeric[&AdjVolume];
-        for day in 0..rows {
+        for day in eval_start_row..rows {
             daily.fill(f64::NAN);
+            let extra_row = (day - eval_start_row) * securities;
             for (col, security) in panel.securities.iter().enumerate() {
                 let cell = day * securities + col;
                 if !grid.members[cell]
@@ -152,7 +184,7 @@ impl FeatureGrid {
                     builtin_features(raw, panel, day, col, config.feature_set);
                 }
                 for (feature, values) in raw[builtin_count..].iter_mut().zip(&extra_values) {
-                    *feature = values[cell];
+                    *feature = values[extra_row + col];
                 }
                 grid.valid[cell] = raw.iter().any(|value| value.is_finite());
             }

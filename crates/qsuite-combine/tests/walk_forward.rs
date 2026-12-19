@@ -46,10 +46,7 @@ fn walk_forward_report_is_reproducible_and_covers_decay_observations() {
     assert_eq!(report.eval.param_overrides_json, "{}");
     assert_eq!(report.eval.config.start_date, dates[70]);
     assert_eq!(report.eval.config.end_date, dates[119]);
-    assert_eq!(
-        report.eval.config.warmup_days,
-        3 + config.required_history_days()
-    );
+    assert_eq!(report.eval.config.warmup_days, 3);
     assert_eq!(report.eval.daily.len(), 49);
     assert!(report.eval.ic.mean.is_some_and(f64::is_finite));
     assert!(report.eval.quantiles.is_some());
@@ -510,7 +507,7 @@ fn archived_replay_with_inference_warmup_matches_training_eval_for_rolling_and_s
             .map(|input| check_factor(&input.spec).unwrap())
             .collect();
         let inference_warmup = checked.iter().map(|c| c.warmup_days).max().unwrap();
-        assert!(training.eval.config.warmup_days > inference_warmup);
+        assert_eq!(training.eval.config.warmup_days, inference_warmup);
 
         let mut replay_engine = qsuite_data_engine::DataEngine::new(store.clone());
         let (replay_ctx, _) = EvalContext::load_with_timing(
@@ -539,10 +536,8 @@ fn archived_replay_with_inference_warmup_matches_training_eval_for_rolling_and_s
         for (a, b) in training.eval.daily.iter().zip(&replay.daily) {
             assert_eq!(a.long_count, b.long_count, "date={}", a.date);
         }
-        let mut expected_val = serde_json::to_value(&training.eval).unwrap();
-        let mut replay_val = serde_json::to_value(&replay).unwrap();
-        expected_val["config"]["warmup_days"] = serde_json::json!(inference_warmup);
+        let expected_val = serde_json::to_value(&training.eval).unwrap();
+        let replay_val = serde_json::to_value(&replay).unwrap();
         assert_eq!(replay_val, expected_val);
-        let _ = &mut replay_val;
     }
 }

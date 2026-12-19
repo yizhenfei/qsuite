@@ -380,9 +380,12 @@ async fn strategy_workbench() {
     assert!(!manager.layout().local_worker_config_path().exists());
     let cache = home.join("remote");
     let manifest = DataStore::new(&cache).read_manifest().unwrap();
+    let sha = &manifest.tables.daily_bar.unwrap().partitions[0].sha256;
     assert!(
         cache
-            .join(&manifest.tables.daily_bar.unwrap().partitions[0].path)
+            .join("blobs")
+            .join(&sha[..2])
+            .join(format!("{sha}.parquet"))
             .is_file()
     );
     let saved = manager.backtest_store().get_run(&b.to_string()).unwrap();
