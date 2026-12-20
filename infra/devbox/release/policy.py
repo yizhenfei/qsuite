@@ -16,7 +16,7 @@ def need(value):
 def validate(args):
     need(type(args) is list and args and all(type(a) is str for a in args))
     full = lambda s: re.fullmatch(SHA, s)
-    if args in (["check"], ["observe"], ["observe", "--enforce"]):
+    if args in (["check"], ["observe"], ["observe", "--enforce"], ["verify-backup"]):
         return
     if len(args) == 4 and args[:3] == ["run", "--deploy", "--target"] and full(args[3]):
         return

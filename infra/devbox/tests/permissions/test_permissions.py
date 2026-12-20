@@ -1,7 +1,9 @@
 """Offline role boundary and evidence fixtures, without credentials or host commands."""
 
 import ast
+import errno
 import importlib
+import io
 import json
 import multiprocessing as mp
 import sys
@@ -261,7 +263,7 @@ class Boundaries(unittest.TestCase):
                 self.assertFalse(receipt.exists())
 
     def test_release_ops_permissions_rules_and_actions(self):
-        release_ops = ("build-release", "reconcile-release")
+        dev_ops = ("build-release", "reconcile-release", "check-pkg", "test-pkg")
         rules = (LIB / "common.rules").read_text()
         watch_tree = ast.parse(
             (LIB.parent / "heartbeat/approval_watch.py").read_text()
@@ -277,12 +279,13 @@ class Boundaries(unittest.TestCase):
                 actions = set(ast.literal_eval(node.value.args[0]))
                 break
         self.assertIsNotNone(actions)
-        for op in release_ops:
+        for op in dev_ops:
             for role in ("rd", "rd2", "rd3", "rd4", "qa"):
                 self.assertIn(op, ops.PERM[role])
             self.assertNotIn(op, ops.PERM["sre"])
             self.assertIn(f'"{op}"', rules)
             self.assertIn(op, actions)
+        self.assertIn('"verify-backup"', rules)
 
     def test_develop_dispatches_build_release_and_reconcile_release(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -293,6 +296,7 @@ class Boundaries(unittest.TestCase):
             (home / ".cargo/registry").mkdir(parents=True)
             state.mkdir()
             tree.mkdir()
+            (tree / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
             expected_build = [
                 "cargo",
                 "build",
@@ -408,6 +412,227 @@ class Boundaries(unittest.TestCase):
                     argv,
                 )
                 del idx
+
+    def test_rd_handle_validates_pkg_ops_args(self):
+        for op in ("check-pkg", "test-pkg"):
+            with patch.object(rd, "develop", return_value=0) as mocked:
+                self.assertEqual(rd.handle(op, ["rd61", "qsuite-worker-proto"]), 0)
+                mocked.assert_called_once_with(
+                    rd.RD, op, ["rd61", "qsuite-worker-proto"]
+                )
+            for bad in (["rd61"], ["main", "qsuite-worker-proto"], ["qa61", "qsuited"]):
+                with self.assertRaises(ops.Denied):
+                    rd.handle(op, bad)
+
+    def test_rd_quality_and_pkg_ops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            home = base / "home"
+            state = base / "state"
+            tree = base / "tree"
+            (home / ".cargo/registry").mkdir(parents=True)
+            state.mkdir()
+            for rel, pkg, has_lib in (
+                ("crates/qsuite-worker-proto", "qsuite-worker-proto", True),
+                ("bins/qsuited", "qsuited", False),
+            ):
+                d = tree / rel / "src"
+                d.mkdir(parents=True)
+                (tree / rel / "Cargo.toml").write_text(
+                    f'[package]\nname = "{pkg}"\nversion = "0.1.0"\n'
+                )
+                (d / ("lib.rs" if has_lib else "main.rs")).write_text("")
+            (tree / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/qsuite-worker-proto", "bins/qsuited"]\n'
+            )
+            with (
+                patch.multiple(builds, HOME=home, STATE=state),
+                patch.object(builds, "get_tree", return_value=tree),
+                patch.object(builds, "box", return_value=0) as mocked,
+            ):
+                self.assertEqual(builds.develop(THREADS["rd"], "rd-quality", ["rd61"]), 0)
+                cmds = [call.args[2] for call in mocked.call_args_list]
+                self.assertIn(
+                    [
+                        "cargo",
+                        "check",
+                        "--locked",
+                        "--offline",
+                        "-p",
+                        "qsuite-worker-proto",
+                        "--lib",
+                    ],
+                    cmds,
+                )
+                self.assertIn(
+                    [
+                        "cargo",
+                        "check",
+                        "--locked",
+                        "--offline",
+                        "-p",
+                        "qsuited",
+                        "--bins",
+                    ],
+                    cmds,
+                )
+
+                mocked.reset_mock()
+                self.assertEqual(
+                    builds.develop(
+                        THREADS["qa"], "check-pkg", ["qa61", "qsuite-worker-proto"]
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    [call.args[2] for call in mocked.call_args_list],
+                    [
+                        [
+                            "cargo",
+                            "check",
+                            "--locked",
+                            "--offline",
+                            "-p",
+                            "qsuite-worker-proto",
+                            "--lib",
+                        ],
+                        [
+                            "cargo",
+                            "check",
+                            "--locked",
+                            "--offline",
+                            "-p",
+                            "qsuite-worker-proto",
+                            "--all-targets",
+                        ],
+                    ],
+                )
+
+                mocked.reset_mock()
+                self.assertEqual(
+                    builds.develop(THREADS["qa"], "check-pkg", ["qa61", "qsuited"]), 0
+                )
+                self.assertEqual(
+                    [call.args[2] for call in mocked.call_args_list],
+                    [
+                        [
+                            "cargo",
+                            "check",
+                            "--locked",
+                            "--offline",
+                            "-p",
+                            "qsuited",
+                            "--all-targets",
+                        ]
+                    ],
+                )
+
+                mocked.reset_mock()
+                self.assertEqual(
+                    builds.develop(THREADS["qa"], "test-pkg", ["qa61", "qsuited"]), 0
+                )
+                self.assertEqual(
+                    [call.args[2] for call in mocked.call_args_list],
+                    [
+                        ["cargo", "build", "--offline", "--locked", "--bin", "qworker"],
+                        [
+                            "cargo",
+                            "nextest",
+                            "run",
+                            "--offline",
+                            "--locked",
+                            "-p",
+                            "qsuited",
+                            "--profile",
+                            "ci",
+                            "--status-level",
+                            "fail",
+                            "--test-threads",
+                            "8",
+                            "--no-fail-fast",
+                        ],
+                    ],
+                )
+
+                mocked.reset_mock()
+                self.assertEqual(
+                    builds.develop(
+                        THREADS["qa"], "test-pkg", ["qa61", "qsuite-worker-proto"]
+                    ),
+                    0,
+                )
+                self.assertEqual(mocked.call_count, 1)
+
+                for bad_pkg in ("nonexistent-pkg", "--all-targets", "../evil"):
+                    with self.assertRaises(ops.Denied):
+                        builds.develop(THREADS["qa"], "check-pkg", ["qa61", bad_pkg])
+
+    def test_fingerprint_invalidation_and_bin_snapshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "tree"
+            cache = base / "cache"
+            (root / "crates/qsuite-core").mkdir(parents=True)
+            (root / "crates/qsuite-core/Cargo.toml").write_text(
+                '[package]\nname = "qsuite-core"\nversion = "0.1.0"\n'
+            )
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/qsuite-core"]\n'
+            )
+            fp = cache / "target/debug/.fingerprint"
+            (fp / "qsuite-core-1111").mkdir(parents=True)
+            (fp / "qsuite_core-2222").mkdir(parents=True)
+            (fp / "serde-3333").mkdir(parents=True)
+            (cache / "target/debug/qsuite").write_bytes(b"old-cli")
+            (cache / "target/debug/qworker").write_bytes(b"old-worker")
+
+            with patch.object(builds, "tree_head", return_value="a" * 64):
+                builds.invalidate_workspace_fingerprints(cache, root, "qa63", "debug")
+                self.assertFalse((fp / "qsuite-core-1111").exists())
+                self.assertFalse((fp / "qsuite_core-2222").exists())
+                self.assertTrue((fp / "serde-3333").exists())
+                self.assertFalse((cache / "target/debug/qsuite").exists())
+                builds.record_build_state(cache, "qa63", "a" * 64, "debug")
+
+                # Same (tree, sha) keeps fingerprints intact.
+                (fp / "qsuite-core-4444").mkdir(parents=True)
+                (cache / "target/debug/qsuite").write_bytes(b"new-cli")
+                builds.invalidate_workspace_fingerprints(cache, root, "qa63", "debug")
+                self.assertTrue((fp / "qsuite-core-4444").exists())
+                self.assertTrue((cache / "target/debug/qsuite").exists())
+
+                builds.snapshot_bins(cache, "qa63", "a" * 64, "debug")
+                snap_dir = cache / "bins/qa63/debug"
+                self.assertEqual((snap_dir / "qsuite").read_bytes(), b"new-cli")
+                manifest = json.loads((snap_dir / "manifest.json").read_text())
+                self.assertEqual(manifest["tree"], "qa63")
+                self.assertEqual(manifest["sha"], "a" * 64)
+                self.assertEqual(manifest["binaries"], ["qsuite"])
+
+            # Switching tree or sha invalidates workspace fingerprints again.
+            with patch.object(builds, "tree_head", return_value="b" * 64):
+                builds.invalidate_workspace_fingerprints(cache, root, "qa63", "debug")
+                self.assertFalse((fp / "qsuite-core-4444").exists())
+                self.assertTrue((fp / "serde-3333").exists())
+                # Snapshot for qa63 remains isolated.
+                self.assertEqual((snap_dir / "qsuite").read_bytes(), b"new-cli")
+
+    def test_ops_main_reports_sanitized_errno(self):
+        for exc, expected in (
+            (OSError(errno.EROFS, "Read-only file system /secret/path"), "OSError(EROFS) (check .rules and restart codex app-server)"),
+            (FileNotFoundError(errno.ENOENT, "No such file /secret/path"), "FileNotFoundError(ENOENT)"),
+        ):
+            buf = io.StringIO()
+            with (
+                patch.object(ops, "dispatch", side_effect=exc),
+                patch.object(sys, "stderr", buf),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                ops.main(["who"])
+            self.assertEqual(ctx.exception.code, 64)
+            text = buf.getvalue()
+            self.assertIn(expected, text)
+            self.assertNotIn("/secret/path", text)
 
 
 if __name__ == "__main__":

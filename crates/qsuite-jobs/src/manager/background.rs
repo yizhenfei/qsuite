@@ -198,8 +198,11 @@ impl JobManager {
     pub async fn resume_background_task(&self, id: i64) -> Result<BackgroundTask> {
         self.blocking(move |m| {
             m.store().get_background_task(id)?;
-            m.resume(id, m.task(id)?.state_version)?;
-            m.store().get_background_task(id)
+            let version = m.task(id)?.state_version;
+            let (_, task) = m.resume_with_snapshot(id, version, |tx, _| {
+                crate::store::Store::get_background_task_in(tx, id)
+            })?;
+            Ok(task)
         })
         .await
     }

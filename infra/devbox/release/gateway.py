@@ -115,6 +115,9 @@ def main(cmd):
         # Run only the installed copy, with the original JSON state/lock protocol.
         signal.alarm(0)
         os.execv("/usr/bin/python3", ["python3", "-I", "-B", str(HERE / "control.py")])
+    if cmd == "python3 -I -B -c " + shlex.quote((HERE / "backup_verify.py").read_text()):
+        signal.alarm(300)
+        os.execv("/usr/bin/python3", ["python3", "-I", "-B", str(HERE / "backup_verify.py")])
     if cmd == "python3 -I -B -c " + shlex.quote(
         "import sys; exec(sys.stdin.read(int(sys.stdin.readline())))"
     ):

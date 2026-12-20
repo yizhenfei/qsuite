@@ -1690,12 +1690,7 @@ async fn reconcile_llm_request(
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
         blocking(move || {
-            let task = manager.reconcile_mining_llm_request(
-                id,
-                body.expected_state_version,
-                body.action,
-            )?;
-            manager.task_view(task.task_id)
+            manager.reconcile_mining_llm_request_view(id, body.expected_state_version, body.action)
         })
         .await?,
     ))

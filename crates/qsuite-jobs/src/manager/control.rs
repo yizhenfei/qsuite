@@ -134,41 +134,52 @@ fn decorate(t: &mut Value, usd_to_cny: rust_decimal::Decimal) {
     t["detail_route"] = json!(route);
 }
 impl TaskManager {
-    pub fn task_view(&self, id: i64) -> Result<Value> {
-        let mut t = rows(
-            &self.db_pool().read(),
-            &format!("{TASK} WHERE t.task_id=?"),
-            [id],
-        )?
-        .pop()
-        .ok_or(JobsError::NotFound("task"))?;
+    pub(super) fn task_view_in(&self, db: &Connection, id: i64) -> Result<Value> {
+        let mut t = rows(db, &format!("{TASK} WHERE t.task_id=?"), [id])?
+            .pop()
+            .ok_or(JobsError::NotFound("task"))?;
         decorate(&mut t, self.usd_to_cny());
         Ok(t)
+    }
+    pub fn task_view(&self, id: i64) -> Result<Value> {
+        self.task_view_in(&self.db_pool().read(), id)
     }
     pub fn task_command(&self, id: i64, action: &str, body: &Value) -> Result<Value> {
         let v = body["expected_state_version"]
             .as_i64()
             .filter(|v| *v > 0)
             .ok_or_else(|| invalid("expected_state_version"))?;
-        let task = match action {
-            "pause" => self.pause(id, v)?,
-            "resume" => self.resume(id, v)?,
-            "cancel" => self.cancel(id, v)?,
-            "retry" => self.retry_checked(
-                id,
-                body["op_id"]
-                    .as_str()
-                    .filter(|s| s.len() <= 128)
-                    .ok_or_else(|| invalid("op_id"))?,
-                Some(v),
-            )?,
+        match action {
+            "pause" => {
+                let task = self.pause(id, v)?;
+                self.task_view(task.task_id)
+            }
+            "resume" => self
+                .resume_with_snapshot(id, v, |tx, t| self.task_view_in(tx, t.task_id))
+                .map(|(_, view)| view),
+            "cancel" => {
+                let task = self.cancel(id, v)?;
+                self.task_view(task.task_id)
+            }
+            "retry" => self
+                .retry_checked_with_snapshot(
+                    id,
+                    body["op_id"]
+                        .as_str()
+                        .filter(|s| s.len() <= 128)
+                        .ok_or_else(|| invalid("op_id"))?,
+                    Some(v),
+                    |tx, t| self.task_view_in(tx, t.task_id),
+                )
+                .map(|(_, view)| view),
             "priority" => {
                 let p = &body["priority"];
-                self.set_priority(id, priority(p.as_str().unwrap_or(&p.to_string()))?.0, v)?
+                let task =
+                    self.set_priority(id, priority(p.as_str().unwrap_or(&p.to_string()))?.0, v)?;
+                self.task_view(task.task_id)
             }
-            _ => return Err(invalid("action")),
-        };
-        self.task_view(task.task_id)
+            _ => Err(invalid("action")),
+        }
     }
     pub fn task_page(&self, q: &Filters) -> Result<Value> {
         let kind = choice(

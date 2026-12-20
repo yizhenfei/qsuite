@@ -106,6 +106,10 @@ impl Store {
         get(&self.pool.read(), id)
     }
 
+    pub(crate) fn get_background_task_in(conn: &Connection, id: i64) -> Result<BackgroundTask> {
+        get(conn, id)
+    }
+
     pub(crate) fn list_background_tasks(
         &self,
         filter: Option<BackgroundTaskFilter>,

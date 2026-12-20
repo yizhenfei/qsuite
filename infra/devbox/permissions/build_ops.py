@@ -2,8 +2,12 @@
 
 import fcntl
 import hashlib
+import json
+import os
 import re
 import shutil
+import tempfile
+import tomllib
 from pathlib import Path
 
 from ops import (
@@ -115,7 +119,136 @@ def git_action(tid, op, tail):
     r = run([GIT, "worktree", "remove", str(dest)])
     if not r.returncode:
         flag.unlink()
+        bins_dir = STATE / tid / "cache" / "bins" / name
+        if bins_dir.exists() and not bins_dir.is_symlink() and bins_dir.resolve() == bins_dir:
+            shutil.rmtree(bins_dir)
     return r.returncode
+
+
+BINARIES = ("qsuite", "qsuited", "qworker", "qdata")
+
+
+def workspace_packages(root):
+    data = tomllib.loads(secure_read(root / "Cargo.toml", 500000).decode())
+    members = data.get("workspace", {}).get("members", [])
+    packages = {}
+    for member in members:
+        rel = Path(member)
+        require(
+            isinstance(member, str)
+            and not rel.is_absolute()
+            and ".." not in rel.parts,
+            "invalid workspace member",
+        )
+        member_dir = root / rel
+        if not member_dir.is_dir() or member_dir.resolve() != member_dir:
+            continue
+        manifest = tomllib.loads(
+            secure_read(member_dir / "Cargo.toml", 200000).decode()
+        )
+        pkg_name = manifest.get("package", {}).get("name")
+        if isinstance(pkg_name, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", pkg_name):
+            packages[pkg_name] = {
+                "member": member,
+                "has_lib": (member_dir / "src/lib.rs").is_file(),
+            }
+    return packages
+
+
+def tree_head(root):
+    if (root / ".git").exists():
+        res = run([GIT, "-C", str(root), "rev-parse", "--verify", "HEAD"], capture=True)
+        if res.returncode == 0:
+            return res.stdout.decode().strip()
+    return ""
+
+
+def invalidate_workspace_fingerprints(cache, root, name, profile):
+    state_file = cache / f"last-{profile}.json"
+    sha = tree_head(root)
+    current = {"tree": name, "sha": sha}
+    if state_file.is_file() and state_file.resolve() == state_file:
+        try:
+            if json.loads(secure_read(state_file, 4096)) == current:
+                return sha
+        except (ValueError, Denied):
+            pass
+    if state_file.exists() or state_file.is_symlink():
+        state_file.unlink()
+    stems = set()
+    for pkg in workspace_packages(root):
+        stems.add(pkg)
+        stems.add(pkg.replace("-", "_"))
+    profile_dir = cache / "target" / profile
+    fp_dir = profile_dir / ".fingerprint"
+    if fp_dir.is_dir() and not fp_dir.is_symlink() and fp_dir.resolve() == fp_dir:
+        prefixes = tuple(stem + "-" for stem in stems)
+        for entry in list(fp_dir.iterdir()):
+            if entry.name.startswith(prefixes):
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink(missing_ok=True)
+    if (
+        profile_dir.is_dir()
+        and not profile_dir.is_symlink()
+        and profile_dir.resolve() == profile_dir
+    ):
+        for binary in BINARIES:
+            path = profile_dir / binary
+            if path.is_symlink() or path.is_file():
+                path.unlink(missing_ok=True)
+    return sha
+
+
+def record_build_state(cache, name, sha, profile):
+    dest = cache / f"last-{profile}.json"
+    with tempfile.NamedTemporaryFile("w", dir=cache, delete=False) as f:
+        json.dump({"tree": name, "sha": sha}, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, dest)
+
+
+def snapshot_bins(cache, name, sha, profile):
+    profile_dir = cache / "target" / profile
+    if (
+        not profile_dir.is_dir()
+        or profile_dir.is_symlink()
+        or profile_dir.resolve() != profile_dir
+    ):
+        return
+    copied = []
+    dest = None
+    for binary in BINARIES:
+        src = profile_dir / binary
+        if not src.is_file() or src.is_symlink() or src.resolve() != src:
+            continue
+        if dest is None:
+            dest = private(cache / "bins" / name / profile)
+        with tempfile.NamedTemporaryFile(dir=dest, delete=False) as out:
+            tmp = Path(out.name)
+            try:
+                with src.open("rb") as inp:
+                    shutil.copyfileobj(inp, out)
+                out.flush()
+                os.fchmod(out.fileno(), 0o700)
+                os.fsync(out.fileno())
+                os.replace(tmp, dest / binary)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+        copied.append(binary)
+    if copied and dest is not None:
+        manifest = dest / "manifest.json"
+        with tempfile.NamedTemporaryFile("w", dir=dest, delete=False) as f:
+            json.dump(
+                {"tree": name, "sha": sha, "profile": profile, "binaries": copied}, f
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, manifest)
+        print(f"qsuite-ops bins ({profile}): {dest} @ {sha[:12] or 'unknown'}")
 
 
 def verify_inputs(root):
@@ -321,8 +454,14 @@ def develop(tid, op, tail):
         with (STATE / "git.lock").open("a") as f:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return git_action(tid, op, tail)
-    require(len(tail) <= 1)
-    name = tail[0] if tail else "main"
+    if op in ("check-pkg", "test-pkg"):
+        require(len(tail) == 2)
+        name, pkg = tail
+        require(re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", pkg), "invalid package name")
+    else:
+        require(len(tail) <= 1)
+        name = tail[0] if tail else "main"
+        pkg = None
     root = get_tree(tid, name)
     # Build caches live outside the checkout. Never share writable artifacts across threads.
     cache = private(STATE / tid / "cache")
@@ -331,6 +470,7 @@ def develop(tid, op, tail):
         if not (cache / "registry").exists():
             shutil.copytree(HOME / ".cargo/registry", cache / "registry", symlinks=True)
         if op == "rd-quality":
+            sha = invalidate_workspace_fingerprints(cache, root, name, "debug")
             for cmd in (
                 ["cargo", "fmt", "--check"],
                 ["bash", "scripts/qa-check.sh", "guards"],
@@ -344,12 +484,86 @@ def develop(tid, op, tail):
                     "-D",
                     "warnings",
                 ],
+                [
+                    "cargo",
+                    "check",
+                    "--locked",
+                    "--offline",
+                    "-p",
+                    "qsuite-worker-proto",
+                    "--lib",
+                ],
+                [
+                    "cargo",
+                    "check",
+                    "--locked",
+                    "--offline",
+                    "-p",
+                    "qsuited",
+                    "--bins",
+                ],
             ):
                 print("Checking", " ".join(cmd), flush=True)
                 rc = box(root, cache, cmd)
                 if rc:
                     return rc
+            record_build_state(cache, name, sha, "debug")
             return 0
+        if op == "check-pkg":
+            info = workspace_packages(root).get(pkg)
+            require(info is not None, "unknown workspace package")
+            sha = invalidate_workspace_fingerprints(cache, root, name, "debug")
+            if info["has_lib"]:
+                rc = box(
+                    root,
+                    cache,
+                    ["cargo", "check", "--locked", "--offline", "-p", pkg, "--lib"],
+                )
+                if rc:
+                    return rc
+            rc = box(
+                root,
+                cache,
+                ["cargo", "check", "--locked", "--offline", "-p", pkg, "--all-targets"],
+            )
+            if rc == 0:
+                record_build_state(cache, name, sha, "debug")
+            return rc
+        if op == "test-pkg":
+            info = workspace_packages(root).get(pkg)
+            require(info is not None, "unknown workspace package")
+            sha = invalidate_workspace_fingerprints(cache, root, name, "debug")
+            if pkg == "qsuited":
+                rc = box(
+                    root,
+                    cache,
+                    ["cargo", "build", "--offline", "--locked", "--bin", "qworker"],
+                )
+                if rc:
+                    return rc
+            rc = box(
+                root,
+                cache,
+                [
+                    "cargo",
+                    "nextest",
+                    "run",
+                    "--offline",
+                    "--locked",
+                    "-p",
+                    pkg,
+                    "--profile",
+                    "ci",
+                    "--status-level",
+                    "fail",
+                    "--test-threads",
+                    "8",
+                    "--no-fail-fast",
+                ],
+            )
+            if rc == 0:
+                record_build_state(cache, name, sha, "debug")
+            return rc
         if op == "rd-web-check":
             rc = box(
                 root,
@@ -429,13 +643,18 @@ def develop(tid, op, tail):
         require(op in ("quick", "build", "build-release", "reconcile-release", "test"))
         flags = ["--offline", "--locked"]
         if op in ("build-release", "reconcile-release"):
+            sha = invalidate_workspace_fingerprints(cache, root, name, "release")
             rc = box(
                 root,
                 cache,
                 ["cargo", "build", "--release", *flags, "--workspace", "--bins"],
             )
-            if rc or op == "build-release":
+            if rc:
                 return rc
+            record_build_state(cache, name, sha, "release")
+            snapshot_bins(cache, name, sha, "release")
+            if op == "build-release":
+                return 0
             return box(
                 root,
                 cache,
@@ -452,6 +671,7 @@ def develop(tid, op, tail):
                 ],
                 target_profile="release",
             )
+        sha = invalidate_workspace_fingerprints(cache, root, name, "debug")
         rc = box(
             root,
             cache,
@@ -462,8 +682,12 @@ def develop(tid, op, tail):
                 *(["--bin", "qworker"] if op == "quick" else ["--workspace", "--bins"]),
             ],
         )
-        if rc or op == "build":
+        if rc:
             return rc
+        record_build_state(cache, name, sha, "debug")
+        snapshot_bins(cache, name, sha, "debug")
+        if op == "build":
+            return 0
         return box(
             root,
             cache,

@@ -34,6 +34,8 @@ ACTIONS = frozenset(
         "deps",
         "build",
         "build-release",
+        "check-pkg",
+        "test-pkg",
         "test",
         "quick",
         "web",

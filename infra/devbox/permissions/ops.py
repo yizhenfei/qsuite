@@ -1,5 +1,6 @@
 """Host-scoped QSuite actions. The command never dispatches a free-form shell."""
 
+import errno
 import hashlib
 import json
 import os
@@ -34,6 +35,8 @@ DEV = {
     "deps",
     "build",
     "build-release",
+    "check-pkg",
+    "test-pkg",
     "test",
     "quick",
     "web",
@@ -276,9 +279,18 @@ def main(args):
         IndexError,
         subprocess.SubprocessError,
     ) as e:
+        if isinstance(e, Denied):
+            detail = str(e)
+        elif isinstance(e, OSError) and e.errno is not None:
+            code = errno.errorcode.get(e.errno, str(e.errno))
+            detail = f"{type(e).__name__}({code})"
+            if code in ("EROFS", "EACCES", "EPERM"):
+                detail += " (check .rules and restart codex app-server)"
+        else:
+            detail = type(e).__name__
         print(
             "qsuite-ops denied:",
-            str(e) if isinstance(e, Denied) else type(e).__name__,
+            detail,
             file=sys.stderr,
         )
         raise SystemExit(64)
