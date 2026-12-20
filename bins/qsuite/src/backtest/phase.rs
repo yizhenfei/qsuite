@@ -68,6 +68,10 @@ pub(super) fn collect(
     Ok(json!({"group_id":group,"task_ids":ids,"phase_sweep_summary":summarize(phases)}))
 }
 
+#[expect(
+    clippy::float_arithmetic,
+    reason = "Population statistics of dimensionless return and risk metrics"
+)]
 fn summary_stats(rows: &[Value], key: &str) -> Value {
     let mut values = rows
         .iter()

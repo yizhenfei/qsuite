@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
+use crate::metrics::Regression;
 use qsuite_core::TradeDate;
-use qsuite_factor_types::backtest::{HoldingsAttribution, IndexExposure};
+use qsuite_factor_types::backtest::HoldingsAttribution;
 use qsuite_strategy_sdk::{AdjustMode, PositionView, Symbol, TradeStatus};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
@@ -10,39 +11,8 @@ use crate::{FillRecord, MarketView};
 const BENCHMARKS: [&str; 2] = ["000300.SH", "000852.SH"];
 
 #[derive(Default)]
-struct Regression {
-    pairs: usize,
-    x: f64,
-    y: f64,
-    xx: f64,
-    yy: f64,
-    xy: f64,
-}
-
-impl Regression {
-    fn add(&mut self, x: f64, y: f64) {
-        self.pairs += 1;
-        let (dx, dy) = (x - self.x, y - self.y);
-        self.x += dx / self.pairs as f64;
-        self.y += dy / self.pairs as f64;
-        self.xx += dx * (x - self.x);
-        self.yy += dy * (y - self.y);
-        self.xy += dx * (y - self.y);
-    }
-    fn finish(self) -> IndexExposure {
-        let valid = self.pairs >= 2 && self.xx > 0.;
-        IndexExposure {
-            pairs: self.pairs,
-            beta: valid.then(|| self.xy / self.xx),
-            correlation: (valid && self.yy > 0.)
-                .then(|| (self.xy / (self.xx * self.yy).sqrt()).clamp(-1., 1.)),
-        }
-    }
-}
-
-#[derive(Default)]
 struct Distribution {
-    coverage: f64,
+    coverage: Decimal,
     days: usize,
     weighted: Decimal,
     quantile: Decimal,
@@ -54,7 +24,7 @@ impl Distribution {
         if valid == 0 {
             return;
         }
-        self.coverage += valid as f64 / total as f64;
+        self.coverage += Decimal::from(valid) / Decimal::from(total);
         self.days += 1;
         rows.sort_unstable_by_key(|r| r.0);
         let mut cumulative = 0i128;
@@ -107,12 +77,12 @@ pub(super) struct Attribution {
     participation: Decimal,
     days: usize,
     cap: Distribution,
-    weights: [f64; 4],
+    weights: [Decimal; 4],
     amount: Distribution,
     sector_days: usize,
-    sector_coverage: f64,
-    top3: f64,
-    peak: f64,
+    sector_coverage: Decimal,
+    top3: Decimal,
+    peak: Decimal,
     sectors: usize,
     exposure: [Regression; 2],
     limit: Option<(Decimal, TradeDate, Symbol)>,
@@ -179,7 +149,7 @@ impl Attribution {
                 .filter(|&v| v > 0)
             {
                 let cap = Decimal::new(v, 12);
-                self.weights[bucket(cap)] += value as f64 / total as f64;
+                self.weights[bucket(cap)] += Decimal::from(value) / Decimal::from(total);
                 caps.push((cap, value));
             }
             if let Some(i) = market.industry(symbol).filter(|i| i.sector_len > 0) {
@@ -225,14 +195,16 @@ impl Attribution {
         values.sort_unstable_by(|a, b| b.cmp(a));
         self.sector_days += 1;
         self.sectors += values.len();
-        self.sector_coverage += values.iter().sum::<i128>() as f64 / total as f64;
-        self.peak = self.peak.max(values[0] as f64 / total as f64);
-        self.top3 += values.iter().take(3).sum::<i128>() as f64 / total as f64;
+        self.sector_coverage += Decimal::from(values.iter().sum::<i128>()) / Decimal::from(total);
+        self.peak = self
+            .peak
+            .max(Decimal::from(values[0]) / Decimal::from(total));
+        self.top3 += Decimal::from(values.iter().take(3).sum::<i128>()) / Decimal::from(total);
     }
 
     pub(super) fn finish(self) -> HoldingsAttribution {
-        let coverage = |v: f64| (self.days > 0).then(|| v / self.days as f64);
-        let sector_mean = |v: f64| (self.sector_days > 0).then(|| v / self.sector_days as f64);
+        let coverage = |v: Decimal| v.checked_div(Decimal::from(self.days))?.to_f64();
+        let sector_mean = |v: Decimal| v.checked_div(Decimal::from(self.sector_days))?.to_f64();
         let reason = if self.participation <= Decimal::ZERO {
             Some("participation_disabled")
         } else if self.missing_trades {
@@ -248,11 +220,12 @@ impl Attribution {
             cap_coverage: coverage(self.cap.coverage),
             mean_circ_cap_yi: self.cap.mean(self.cap.weighted),
             median_circ_cap_yi: self.cap.mean(self.cap.quantile),
-            cap_weights: (self.cap.days > 0).then(|| self.weights.map(|w| w / self.days as f64)),
+            cap_weights: (self.cap.days > 0)
+                .then(|| self.weights.map(|w| coverage(w).expect("nonempty sample"))),
             sector_coverage: coverage(self.sector_coverage),
             mean_top3_sector_weight: sector_mean(self.top3),
-            peak_sector_weight: (self.sector_days > 0).then_some(self.peak),
-            mean_sector_count: sector_mean(self.sectors as f64),
+            peak_sector_weight: (self.sector_days > 0).then(|| self.peak.to_f64()).flatten(),
+            mean_sector_count: sector_mean(Decimal::from(self.sectors)),
             amount_coverage: coverage(self.amount.coverage),
             mean_amount_20d_wan: self.amount.mean(self.amount.weighted),
             p10_amount_20d_wan: self.amount.mean(self.amount.quantile),
@@ -284,7 +257,7 @@ mod tests {
         a.days = 1;
         let mut rows = [500, 200, 49, 50].map(|v| (Decimal::from(v), 25));
         for (cap, _) in rows {
-            a.weights[bucket(cap)] += 0.25;
+            a.weights[bucket(cap)] += Decimal::new(25, 2);
         }
         a.cap.observe(&mut rows, 100, 50);
         a.amount.observe(&mut rows, 100, 10);
@@ -309,8 +282,8 @@ mod tests {
     #[test]
     fn regression_needs_pairs_and_nonconstant_benchmark() {
         let mut r = Regression::default();
-        for i in [1., 2., 3.] {
-            r.add(i, 7. - 2. * i);
+        for (x, y) in [(1., 5.), (2., 3.), (3., 1.)] {
+            r.add(x, y);
         }
         let out = r.finish();
         assert_eq!(out.correlation, Some(-1.));
