@@ -50,6 +50,15 @@ fn walk_forward_report_is_reproducible_and_covers_decay_observations() {
     assert_eq!(report.eval.daily.len(), 49);
     assert!(report.eval.ic.mean.is_some_and(f64::is_finite));
     assert!(report.eval.quantiles.is_some());
+    let metrics = report.eval.research.as_ref().unwrap();
+    assert!(metrics.rank_ic_5d.is_some_and(f64::is_finite));
+    assert!(metrics.rank_ic_10d.is_some_and(f64::is_finite));
+    assert!(metrics.top5_ann_excess_5d.is_some_and(f64::is_finite));
+    assert!(
+        metrics
+            .top10_one_sided_turnover_5d
+            .is_some_and(|x| (0.0..=1.0).contains(&x))
+    );
     assert_eq!(report.folds.len(), 8);
     assert_eq!(report.folds[0].pred_start, dates[67]);
     assert_eq!(report.folds[0].train_samples, 300);

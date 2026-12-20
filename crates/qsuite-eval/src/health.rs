@@ -10,7 +10,7 @@ fn sampled<T>(items: &[T]) -> impl Iterator<Item = &T> {
     (0..n).map(move |k| &items[k * items.len() / n])
 }
 
-fn ties(days: &[Observation<'_>]) -> f64 {
+pub(crate) fn ties(days: &[Observation<'_>]) -> f64 {
     let eligible: Vec<_> = days.iter().filter(|o| o.members.len() >= 5).collect();
     let mut bits = Vec::new();
     let mut total = 0.0;
@@ -175,6 +175,83 @@ mod tests {
         assert_eq!(low.rank_autocorr_1d, None);
         let alternating = inspect(&[1., 2., 3., 4., 5., 5., 4., 3., 2., 1.].repeat(4));
         assert!(alternating.rank_autocorr_1d.unwrap() < -0.25);
+    }
+
+    #[test]
+    fn research_exposures_require_paired_samples_and_complete_past_windows() {
+        use qsuite_factor::BuiltinField::{AdjClose, Amount, CircCap};
+        for width in [29, 30, 100] {
+            let (mut view, c) = fixture(21, width);
+            let row = (1..=width).map(|i| i as f64).collect::<Vec<_>>();
+            let signal = row.iter().map(|x| -x).collect::<Vec<_>>().repeat(21);
+            let cols = &mut view.panel.loaded.numeric;
+            cols.insert(CircCap, ColumnBuffer::contiguous(row.repeat(23), width));
+            cols.insert(Amount, ColumnBuffer::contiguous(row.repeat(23), width));
+            let mut prices = vec![100.; 23 * width];
+            for (i, v) in prices[20 * width..21 * width].iter_mut().enumerate() {
+                *v += i as f64;
+            }
+            cols.insert(AdjClose, ColumnBuffer::contiguous(prices, width));
+            let compute = |view: &qsuite_data_engine::DataView| {
+                let ctx = EvalContext(view);
+                let sample = ctx.build_sample_from_factor_signal(&signal, 0).unwrap();
+                let primary = crate::sim::prepare_ic(&sample, &c, ctx.mode(), None)
+                    .0
+                    .summary(1);
+                crate::research::summarize(&ctx, &sample, &c, &primary, None)
+            };
+            let r = compute(&view);
+            for corr in [r.corr_size, r.corr_liq, r.corr_vol] {
+                if width < 30 {
+                    assert!(corr.is_none());
+                } else {
+                    assert!((corr.unwrap() + 1.).abs() < 1e-12);
+                }
+            }
+            view.panel.loaded.numeric.insert(
+                CircCap,
+                ColumnBuffer::contiguous(vec![2.; 23 * width], width),
+            );
+            assert!(compute(&view).corr_size.is_none());
+        }
+    }
+
+    #[test]
+    fn research_horizons_use_independent_signal_dates_and_drift_weights() {
+        let (mut view, mut c) = fixture(10, 100);
+        c.ic_horizon = 5;
+        for p in &mut view.prices[1..] {
+            p[0] = 2.;
+        }
+        let mut signal = (0..100).map(|i| -(i as f64)).collect::<Vec<_>>().repeat(10);
+        for day in [1, 5, 6, 7, 8, 9] {
+            signal[day * 100] = -100.;
+        }
+        let ctx = EvalContext(&view);
+        let sample = ctx.build_sample_from_factor_signal(&signal, 0).unwrap();
+        let direct = |h| {
+            let mut cfg = c.clone();
+            cfg.ic_horizon = h;
+            crate::sim::prepare_ic(&sample, &cfg, ctx.mode(), None)
+                .0
+                .summary(h)
+        };
+        let r = crate::research::summarize(&ctx, &sample, &c, &direct(5), None);
+        assert_eq!(r.rank_ic_1d, direct(1).mean);
+        assert_eq!(r.rank_ic_5d, direct(5).mean);
+        assert_eq!(r.rank_ic_10d, direct(10).mean);
+        assert!((r.ic_decay_5d.unwrap() - 5.).abs() < 1e-10);
+        assert!((r.top5_one_sided_turnover.unwrap() - 0.6 / 9.).abs() < 1e-12);
+        assert!((r.top5_one_sided_turnover_5d.unwrap() - 1. / 3.).abs() < 1e-12);
+        assert!((r.top10_one_sided_turnover_5d.unwrap() - 2. / 11.).abs() < 1e-12);
+        assert!((r.top5_ann_excess_5d.unwrap() - 4.598).abs() < 1e-12);
+        assert!((r.top5_ann_excess.unwrap() - 4.598).abs() < 1e-12);
+        assert!(r.q1_spread_share.is_none() && r.corr_vol.is_none());
+        let mut zero = direct(1);
+        zero.mean = Some(1e-7);
+        c.ic_horizon = 1;
+        let r = crate::research::summarize(&ctx, &sample, &c, &zero, None);
+        assert!(r.ic_decay_5d.is_none());
     }
 
     #[test]

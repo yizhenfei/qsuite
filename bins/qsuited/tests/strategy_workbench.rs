@@ -287,7 +287,7 @@ async fn strategy_workbench() {
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let dates = market_fixture(&layout);
+    let dates = market_fixture(&layout, 10);
     let mut cfg = JobsConfig::new(layout);
     cfg.max_concurrent_jobs = 0;
     cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
@@ -763,7 +763,7 @@ async fn external_factor_workflow() {
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let dates = market_fixture(&layout);
+    let dates = market_fixture(&layout, 10);
     let mut cfg = JobsConfig::new(layout);
     cfg.qworker_bin = build_bin("qworker");
     let manager = JobManager::new(cfg).unwrap();
@@ -961,7 +961,7 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let dates = market_fixture(&layout);
+    let dates = market_fixture(&layout, 10);
     let mut cfg = JobsConfig::new(layout);
     cfg.max_concurrent_jobs = 0;
     cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
