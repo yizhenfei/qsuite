@@ -14,7 +14,7 @@ use qsuite_storage::{
 };
 use std::{ops::Range, time::Instant};
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 const PER_TASK: usize = 8;
 pub(super) const MAX_EXACT_WAVES: usize = 6;
 const GLOBAL: usize = 128;

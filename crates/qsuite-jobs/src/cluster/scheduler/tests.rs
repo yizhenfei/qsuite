@@ -1924,3 +1924,70 @@ fn short_window_backtest_samples_do_not_skew_ema() {
     assert_eq!(s.costs["RunBacktest"].sample_count, 2);
     assert!((after_outlier - baseline * 1.3).abs() < 1e-9);
 }
+
+#[test]
+fn run_backtest_cost_version_v3_ignores_legacy_v2_and_cold_starts_from_0_05() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = SqlitePool::open_with_init(
+        dir.path().join("scheduler.db"),
+        &Default::default(),
+        2,
+        qsuite_storage::tasks::migrate_task_schema,
+    )
+    .unwrap();
+    pool.write_tx(|tx| {
+        tx.execute(
+            "INSERT INTO compute_cost_stats
+                (compute_kind, cost_version, work_unit, sample_count, ema_core_secs_per_unit, updated_at)
+             VALUES ('RunBacktest', 2, 'trading_day', 40, 1.0, '2026-12-01T00:00:00Z')",
+            [],
+        )
+    })
+    .unwrap();
+
+    let cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
+    let cluster = WorkerCluster::new(&cfg, pool.clone(), 1, Arc::default()).unwrap();
+    {
+        let s = cluster.scheduler.lock().unwrap();
+        assert!((s.unit(ComputeKind::RunBacktest) - 0.05).abs() < 1e-12);
+        assert!(!s.costs.contains_key("RunBacktest"));
+    }
+
+    cluster.record(
+        ComputeKind::RunBacktest,
+        &[ChunkExecStats {
+            compute_core_secs: 4.0,
+            completed_units: 200,
+            ..Default::default()
+        }],
+        None,
+        0.0,
+    );
+
+    let rows: Vec<(i64, i64, f64)> = pool
+        .read()
+        .prepare(
+            "SELECT cost_version, sample_count, ema_core_secs_per_unit
+             FROM compute_cost_stats
+             WHERE compute_kind='RunBacktest'
+             ORDER BY cost_version",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, 2);
+    assert_eq!(rows[0].1, 40);
+    assert!((rows[0].2 - 1.0).abs() < 1e-12);
+    let expected_v3 = 0.9 * 0.05 + 0.1 * (4.0 / 200.0);
+    assert_eq!(rows[1].0, 3);
+    assert_eq!(rows[1].1, 1);
+    assert!((rows[1].2 - expected_v3).abs() < 1e-12);
+
+    let reloaded = ComputeScheduler::load(&pool).unwrap();
+    assert!((reloaded.unit(ComputeKind::RunBacktest) - rows[1].2).abs() < 1e-12);
+    assert_eq!(reloaded.costs["RunBacktest"].cost_version, 3);
+    assert_eq!(reloaded.costs["RunBacktest"].sample_count, 1);
+}
