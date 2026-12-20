@@ -145,6 +145,14 @@ async fn external_cli() {
     let shown = cli(&format!("backtest show {id}"));
     assert_eq!(shown["id"], id);
     assert_eq!(shown["summary"], run["summary"]);
+    let priced = cli("backtest run --strategy demo --slippage-bps 15 --risk-free-rate 0.02 --wait");
+    let other_id = priced["id"].as_i64().unwrap();
+    assert_eq!(priced["summary"]["config"]["slippage_bps"], "15");
+    assert_eq!(priced["summary"]["config"]["risk_free_rate"], "0.02");
+    let comparison = cli(&format!("backtest compare {id} {other_id}"));
+    assert_eq!(comparison["delta"].as_object().unwrap().len(), 9);
+    assert_eq!(comparison["warnings"].as_array().unwrap().len(), 2);
+    assert_eq!(comparison["items"][1]["summary"]["id"], other_id);
     cli(&format!("backtest export {id} --out exported"));
     let export: Value =
         serde_json::from_slice(&fs::read(repo.join("exported/export.json")).unwrap()).unwrap();
