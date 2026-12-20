@@ -188,6 +188,91 @@ class SreProbeTest(unittest.TestCase):
         self.assertEqual(report["coverage"]["backtest_binding_unknown"], 6)
         self.assertEqual(report["findings"], [])
 
+    def test_budget_favors_recent_completions_independent_of_task_id(self):
+        self.db.execute(
+            "CREATE TABLE backtest_tasks(task_id INTEGER PRIMARY KEY, strategy_build_id INTEGER, "
+            "request_json TEXT)"
+        )
+
+        def request(size, factor):
+            raw = json.dumps(
+                {"factor_bindings": [{"slot": "SECRET_SLOT", "factor_id": factor}], "params": {}}
+            )
+            return raw.ljust(size)
+
+        for i in range(1, 258):
+            age = -604700 if i == 1 else -10 - (257 - i) * 500
+            duration = 300 if i == 257 else 100
+            self.task(
+                i, "completed", age, stage="保存报告", progress_done=100, started_at=self.at(age - duration)
+            )
+            self.db.execute(
+                "INSERT INTO backtest_tasks VALUES(?,10,?)",
+                (i, request(139 if i == 257 else 65536, 1 if i >= 252 else 2)),
+            )
+            self.db.execute(
+                "INSERT INTO task_stats(task_id,total_wall_ms,updated_at) VALUES(?,?,?)",
+                (i, duration * 1000, self.at(age)),
+            )
+
+        for timing in (False, True):
+            if timing:
+                self.db.execute(
+                    "UPDATE task_stats SET stage_durations_json=?,biz_counters_json=?",
+                    ('{"engine_exec_ms":1}', '{"mounted_factor_count":1,"market_cache_status":"hit"}'),
+                )
+            for excess in (0, 1):
+                with self.subTest(timing=timing, excess=excess):
+                    self.db.execute(
+                        "UPDATE backtest_tasks SET request_json=? WHERE task_id=1",
+                        (request(65397 + excess, 2),),
+                    )
+                    self.db.commit()
+                    snapshot, report, state = self.inspect_backtests()
+                    unknown = [t["task_id"] for t in snapshot["completed"] if t["binding_group"] is None]
+                    self.assertEqual(unknown, [1] if excess else [])
+                    (event,) = report["findings"]
+                    self.assertEqual((event["samples"], event["ratio"]), (5, 3))
+                    self.now += 300
+                    try:
+                        _, later, _ = self.inspect_backtests(state)
+                        self.assertEqual(later["coverage"]["backtest_binding_unknown"], 0)
+                        self.assertEqual(later["findings"], [])
+                    finally:
+                        self.now -= 300
+
+    def test_incomplete_backtests_are_rechecked_until_comparable(self):
+        self.backtests()
+        self.bindings([("SECRET_SLOT", 1)])
+        for missing in (6, 1):
+            with self.subTest(missing=missing):
+                self.db.execute("UPDATE backtest_tasks SET request_json=NULL WHERE task_id=?", (missing,))
+                self.db.commit()
+                _, report, state = self.inspect_backtests()
+                self.assertEqual(report["findings"], [])
+                self.bindings([("SECRET_SLOT", 1)], missing)
+                self.now += 300
+                _, report, state = self.inspect_backtests(state)
+                self.assertEqual([(f["samples"], f["ratio"]) for f in report["findings"]], [(5, 3)])
+                _, report, _ = self.inspect_backtests(state)
+                self.assertEqual(report["findings"], [])
+
+    def test_active_request_has_priority_and_missing_peer_recovers_once(self):
+        self.backtests()
+        self.task(7)
+        self.db.execute("INSERT INTO backtest_tasks VALUES(7,10,NULL)")
+        self.bindings([("SECRET_SLOT", 1)])
+        size = self.db.execute("SELECT length(request_json) FROM backtest_tasks LIMIT 1").fetchone()[0]
+        with patch.object(sre_probe, "BINDING_READ_BUDGET", 6 * size):
+            snapshot, report, state = self.inspect_backtests()
+            self.assertIsNotNone(snapshot["active"][0]["binding_group"])
+            self.assertIsNone(snapshot["completed"][-1]["binding_group"])
+            self.assertEqual(report["findings"], [])
+        self.now += 300
+        _, report, state = self.inspect_backtests(state)
+        self.assertEqual([(f["samples"], f["ratio"]) for f in report["findings"]], [(5, 3)])
+        self.assertEqual(self.inspect_backtests(state)[1]["findings"], [])
+
     def test_binding_groups_span_batches_with_bounded_parsing(self):
         self.backtests()
         self.db.executemany("INSERT INTO backtest_tasks VALUES(?,10,NULL)", ((i,) for i in range(7, 503)))
@@ -195,7 +280,7 @@ class SreProbeTest(unittest.TestCase):
         self.bindings([("SECRET_X", 2)], 501)
         rows = [{"task_id": i, "kind": "backtest"} for i in range(1, 503)]
         gaps = []
-        metadata = sre_probe.backtest_metadata(self.db, [], rows, gaps)
+        metadata = sre_probe.backtest_metadata(self.db, rows, gaps)
         self.assertEqual(metadata[1], metadata[502])
         self.assertNotEqual(metadata[501], metadata[1])
         self.assertEqual(gaps, [])
@@ -203,9 +288,9 @@ class SreProbeTest(unittest.TestCase):
             "SELECT length(CAST(request_json AS BLOB)) FROM backtest_tasks WHERE task_id=1"
         ).fetchone()[0]
         with patch.object(sre_probe, "BINDING_READ_BUDGET", size):
-            metadata = sre_probe.backtest_metadata(self.db, rows[:1], rows, gaps)
-        self.assertIsNotNone(metadata[1][1])
-        self.assertEqual(metadata[2], (10, None, None))
+            metadata = sre_probe.backtest_metadata(self.db, rows[::-1], gaps)
+        self.assertIsNotNone(metadata[502][1])
+        self.assertEqual(metadata[1], (10, None, None))
         self.assertIn("backtest_binding_budget", gaps)
 
     def test_active_backtest_lost_baseline_does_not_imply_recovery(self):

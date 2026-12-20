@@ -191,9 +191,12 @@ def slow_tasks(completed, now, seen, active):
         if not sample or not now - 7 * DAY <= task["finished_at"] <= now:
             continue
         group, units, cost = sample
+        fresh = task["finished_at"] >= now - DAY and task_ref(task) not in seen
         if group is None:
+            if fresh:
+                unconfirmed.add(task_ref(task))
             continue
-        if task["finished_at"] >= now - DAY and task_ref(task) not in seen:
+        if fresh:
             peers = [
                 v
                 for n, v, end in history[group]
@@ -201,6 +204,7 @@ def slow_tasks(completed, now, seen, active):
             ]
             if len(peers) < 5 and task["kind"] == "backtest":
                 insufficient += 1
+                unconfirmed.add(task_ref(task))
             if len(peers) >= 5:
                 checked += 1
                 baseline = statistics.median(peers)
@@ -319,7 +323,6 @@ def analyze(snapshot, previous):
 
     seen = set(previous.get("terminal", []))
     recent = [t for t in failed + completed if now - DAY <= t["finished_at"] <= now]
-    current["terminal"] = [task_ref(t) for t in recent]
     for task in failed:
         if task_ref(task) not in seen:
             terminal_groups[("task_failed", task["kind"], task.get("error_kind"))].append({"task": task})
@@ -330,6 +333,8 @@ def analyze(snapshot, previous):
         gaps.add("backtest_binding_unknown")
     coverage["backtest_binding_unknown"] = unknown
     slower, checked, insufficient, unconfirmed = slow_tasks(completed, now, seen, active)
+    # A transient coverage gap must not consume the one opportunity to report a slow run.
+    current["terminal"] = [task_ref(t) for t in recent if task_ref(t) not in unconfirmed]
     coverage["backtest_insufficient_peers"] = insufficient
     for event in slower:
         task = event["task"]
@@ -474,7 +479,7 @@ def analyze(snapshot, previous):
         if key in current["signals"]:
             continue
         code, _, ref = key.partition(":")
-        if (code == "running_over_baseline" and ref in unconfirmed) or any(
+        if (code == "running_over_baseline" and ref in unconfirmed and ref not in terminal_ok) or any(
             gap.startswith(uncertain.get(code, ("tasks_",))) for gap in gaps
         ):
             current["signals"][key] = old

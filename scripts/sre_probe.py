@@ -198,7 +198,7 @@ def binding_group(raw, groups):
         return None, None
 
 
-def backtest_metadata(conn, active, selected, gaps):
+def backtest_metadata(conn, selected, gaps):
     metadata = {}
     groups = {}
     remaining = BINDING_READ_BUDGET
@@ -210,36 +210,35 @@ def backtest_metadata(conn, active, selected, gaps):
         if not {"task_id", "strategy_build_id"} <= columns:
             gaps.append("strategy_build_unavailable")
             return metadata
-        # Never mix active tasks and history in the same batch near the byte limit.
-        first = sum(r["kind"] == "backtest" for r in active)
-        batches = (
-            part[offset : offset + 500]
-            for part in (ids[:first], ids[first:])
-            for offset in range(0, len(part), 500)
-        )
-        for batch in batches:
-            request = "NULL"
-            if not remaining:
-                gaps.append("backtest_binding_budget")
-            elif "request_json" in columns:
-                request = (
-                    "CASE WHEN typeof(request_json)='text' AND length(CAST(request_json AS BLOB))"
-                    f" <= {MAX_REQUEST_BYTES} THEN CAST(request_json AS BLOB) END"
-                )
+        # SQLite may return IN rows in primary-key order. Reserve bytes in selection order
+        # (active first, then newest completions), without buffering or sorting request blobs.
+        size = "NULL"
+        if "request_json" in columns:
+            size = "CASE WHEN typeof(request_json)='text' THEN length(CAST(request_json AS BLOB)) END"
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset : offset + 500]
             marks = ",".join("?" for _ in batch)
-            sql = (
-                f"SELECT task_id, strategy_build_id, {request} FROM backtest_tasks WHERE task_id IN ({marks})"
-            )
-            for task_id, build, raw in conn.execute(sql, batch):
-                group = count = None
-                if raw is not None and len(raw) <= remaining:
-                    remaining -= len(raw)
-                    group, count = binding_group(raw, groups)
-                elif raw is not None:
+            sql = f"SELECT task_id, strategy_build_id, {size} FROM backtest_tasks WHERE task_id IN ({marks})"
+            sizes = {}
+            for task_id, build, length in conn.execute(sql, batch):
+                metadata[task_id] = (scalar(build), None, None)
+                sizes[task_id] = length
+            admitted = []
+            for task_id in batch:
+                length = sizes.get(task_id)
+                if length is None or length > MAX_REQUEST_BYTES:
+                    continue
+                if length > remaining:
                     if "backtest_binding_budget" not in gaps:
                         gaps.append("backtest_binding_budget")
-                    remaining = 0
-                metadata[task_id] = (scalar(build), group, count)
+                    continue
+                remaining -= length
+                admitted.append(task_id)
+            if admitted:
+                marks = ",".join("?" for _ in admitted)
+                sql = f"SELECT task_id, CAST(request_json AS BLOB) FROM backtest_tasks WHERE task_id IN ({marks})"
+                for task_id, raw in conn.execute(sql, admitted):
+                    metadata[task_id] = (metadata[task_id][0], *binding_group(raw, groups))
     except sqlite3.Error:
         gaps.append("strategy_build_unavailable")
     return metadata
@@ -386,7 +385,7 @@ def collect_db(path, now):
         stats = {}
         for offset in range(0, len(selected), 500):
             stats.update(side("task_stats", [r["task_id"] for r in selected[offset : offset + 500]]))
-        metadata = backtest_metadata(conn, active, selected, gaps)
+        metadata = backtest_metadata(conn, selected, gaps)
         for raw in selected:
             task = {key: scalar(raw.get(key)) for key in TASK_SCALARS}
             task.update({key: epoch(raw.get(key)) for key in TIME_FIELDS})
