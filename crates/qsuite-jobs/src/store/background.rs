@@ -79,6 +79,29 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn curation_task(&self, id: i64) -> Result<crate::CurationTask> {
+        // Read progress and its checkpoint from the same SQLite snapshot.
+        let (task, run_id) = self
+            .pool
+            .read()
+            .query_row(
+                "SELECT * FROM background_tasks WHERE task_id=? AND kind='factor_curation'",
+                [id],
+                |row| {
+                    let checkpoint: Checkpoint = json_field(row, "checkpoint_json")?;
+                    Ok((
+                        task_row(row)?,
+                        checkpoint
+                            .last_run_id
+                            .or_else(|| checkpoint.wave.map(|w| w.run_id)),
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(JobsError::NotFound("curation task"))?;
+        crate::CurationTask::from_task(task, run_id)
+    }
+
     pub(crate) fn get_background_task(&self, id: i64) -> Result<BackgroundTask> {
         get(&self.pool.read(), id)
     }

@@ -378,7 +378,7 @@ fn backtest_cancel_and_poll_ready_paused() {
     );
     assert_eq!(v["status"], "cancelling");
 
-    // Poll recognizes both "ready" (FactorSet) and "paused" (BackgroundTask) as non-error completions.
+    // Ready completes a wait. Pausing is transient, paused stops the wait with an error.
     let (v_ready, _) = m.run(
         "factor eval a --study s --wait",
         vec![
@@ -394,8 +394,8 @@ fn backtest_cancel_and_poll_ready_paused() {
     );
     assert_eq!(v_ready["status"], "ready");
 
-    let (v_paused, _) = m.run(
-        "factor eval a --study s --wait",
+    let (v_paused, _) = m.execute(
+        m.cli("factor eval a --study s --wait"),
         vec![
             (
                 "POST /studies/s/factor-evals",
@@ -410,8 +410,10 @@ fn backtest_cancel_and_poll_ready_paused() {
                 json!({"status":"paused","report":{}}),
             ),
         ],
+        "secret",
+        false,
     );
-    assert_eq!(v_paused["status"], "paused");
+    assert!(v_paused.as_str().unwrap().contains("fe_2 paused"));
 }
 #[test]
 fn backtest() {
@@ -557,9 +559,18 @@ fn remaining_routes() {
     let (curated, bodies) = m.run(
         "curate run --wait --timeout 1 --wait-timeout-secs 5 --poll-ms 20",
         vec![
-            ("POST /curation/run", json!({"id":7,"status":"running"})),
-            ("GET /curation/runs/7", json!({"id":7,"status":"running"})),
-            ("GET /curation/runs/7", json!({"id":7,"status":"completed"})),
+            (
+                "POST /curation/run",
+                json!({"task_id":7,"curation_run_id":null,"status":"queued"}),
+            ),
+            (
+                "GET /curation/tasks/7",
+                json!({"task_id":7,"curation_run_id":8,"status":"running"}),
+            ),
+            (
+                "GET /curation/tasks/7",
+                json!({"task_id":7,"curation_run_id":8,"status":"completed"}),
+            ),
         ],
     );
     assert_eq!(bodies[0], json!({"wait": false}));
@@ -639,4 +650,22 @@ fn credential_permissions_and_unconfigured_init() {
     let out = m.cli("init --force").output().unwrap();
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("sdk sync"));
+}
+
+#[test]
+fn paused_and_cancelled_are_explicit_wait_errors() {
+    for state in ["cancelled", "paused"] {
+        let m = Mock::new();
+        let (err, _) = m.execute(
+            m.cli("study seed s --wait"),
+            vec![(
+                "POST /studies/s/seed",
+                json!({"id":1,"status":state,"extra":"raw-marker"}),
+            )],
+            "secret",
+            false,
+        );
+        let msg = err.as_str().unwrap();
+        assert!(msg.contains(state) && !msg.contains("raw-marker"), "{msg}");
+    }
 }

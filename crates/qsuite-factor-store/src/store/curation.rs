@@ -108,7 +108,7 @@ fn run_by_id(db: &Connection, id: i64) -> Result<CurationRunRecord> {
     read_run(
         stmt.query([id])?
             .next()?
-            .ok_or_else(|| invalid("unknown curation run"))?,
+            .ok_or_else(|| FactorStoreError::NotFound(format!("curation run #{id}")))?,
     )
 }
 fn expression_id(tx: &Connection, target: &str) -> Result<i64> {

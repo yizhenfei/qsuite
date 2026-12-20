@@ -106,26 +106,26 @@ fn print_single_file_datasets(
     out: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     macro_rules! print_table {
-        ($table:ident, $read:ident, $($date:ident),+) => {
+        ($table:ident, $($date:ident),+) => {
             if let Some(entry) = &manifest.tables.$table {
-                let rows = store.$read()?;
+                let dates = [$(stringify!($date)),+];
+                let maxima = store.latest_dates(entry, dates)?;
                 write!(out, "{}: partitions=1 row_count={}", stringify!($table), entry.row_count)?;
-                $(
-                    let latest = display_date(rows.iter().map(|row| row.$date).max());
-                    write!(out, " latest_{}={latest}", stringify!($date))?;
-                )+
+                for (name, date) in dates.into_iter().zip(maxima) {
+                    write!(out, " latest_{name}={}", display_date(date))?;
+                }
                 writeln!(out)?;
             }
         };
     }
-    print_table!(financial_report, read_financial_report, end_date, ann_date);
-    print_table!(forecast, read_forecast, end_date, ann_date);
-    print_table!(express, read_express, end_date, ann_date);
-    print_table!(index_weight, read_index_weight, trade_date);
-    print_table!(share_float, read_share_float, float_date, ann_date);
-    print_table!(holder_trade, read_holder_trade, ann_date);
-    print_table!(repurchase, read_repurchase, ann_date);
-    print_table!(holder_number, read_holder_number, end_date, ann_date);
+    print_table!(financial_report, end_date, ann_date);
+    print_table!(forecast, end_date, ann_date);
+    print_table!(express, end_date, ann_date);
+    print_table!(index_weight, trade_date);
+    print_table!(share_float, float_date, ann_date);
+    print_table!(holder_trade, ann_date);
+    print_table!(repurchase, ann_date);
+    print_table!(holder_number, end_date, ann_date);
     Ok(())
 }
 

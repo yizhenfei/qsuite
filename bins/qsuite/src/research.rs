@@ -332,7 +332,7 @@ impl Curate {
             Self::Run { wait } => {
                 let run = c.post("curation/run", json!({"wait": false}))?;
                 if wait {
-                    c.poll(&format!("curation/runs/{}", id(&run, "id")?), run)
+                    c.poll(&format!("curation/tasks/{}", id(&run, "task_id")?), run)
                 } else {
                     Ok(run)
                 }

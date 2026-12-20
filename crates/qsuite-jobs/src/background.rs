@@ -66,6 +66,51 @@ pub struct BackgroundTask {
     pub updated_at: String,
 }
 
+/// Managed curation progress. A task may span multiple historical runs.
+#[derive(Debug, Serialize)]
+pub struct CurationTask {
+    pub task_id: i64,
+    /// Most recently started wave, absent until this task starts a run.
+    pub curation_run_id: Option<i64>,
+    pub mode: CurationRunMode,
+    pub status: BackgroundTaskStatus,
+    pub scanned_count: usize,
+    pub kept_count: usize,
+    pub dup_count: usize,
+    pub low_quality_count: usize,
+    pub detail: BTreeMap<String, usize>,
+    pub stock_anchor_range: Option<String>,
+    pub etf_anchor_range: Option<String>,
+    pub elapsed_ms: u64,
+    pub error_message: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+impl CurationTask {
+    pub(crate) fn from_task(task: BackgroundTask, curation_run_id: Option<i64>) -> Result<Self> {
+        let params = CurationParams::parse(task.params)?;
+        let summary: CurationSummary = serde_json::from_value(task.summary)?;
+        Ok(Self {
+            task_id: task.id,
+            curation_run_id,
+            mode: params.mode,
+            status: task.status,
+            scanned_count: task.progress_done,
+            kept_count: summary.kept_count,
+            dup_count: summary.dup_count,
+            low_quality_count: summary.low_quality_count,
+            detail: summary.detail,
+            stock_anchor_range: summary.stock_anchor_range,
+            etf_anchor_range: summary.etf_anchor_range,
+            elapsed_ms: task.active_ms,
+            error_message: task.error_message,
+            started_at: task.started_at,
+            finished_at: task.finished_at,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BackgroundTaskPage {
     pub items: Vec<BackgroundTask>,

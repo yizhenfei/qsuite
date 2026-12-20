@@ -973,6 +973,24 @@ export interface FactorCurationDetail {
   folded_variants: FoldedVariantSummary[];
 }
 
+export interface CurationTask {
+  task_id: number;
+  curation_run_id: number | null;
+  mode: CurationRunMode;
+  status: BackgroundTaskStatus;
+  scanned_count: number;
+  kept_count: number;
+  dup_count: number;
+  low_quality_count: number;
+  detail: Record<string, number>;
+  stock_anchor_range: string | null;
+  etf_anchor_range: string | null;
+  elapsed_ms: number;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 export interface CurationRunRecord {
   id: number;
   mode: CurationRunMode;

@@ -826,3 +826,54 @@ fn invalid_publication_preserves_the_active_manifest() {
     assert!(error.to_string().contains("outside the trading calendar"));
     assert_eq!(store.read_manifest().unwrap(), current);
 }
+
+#[test]
+fn date_projection_uses_column_names_across_batches_and_checks_integrity() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let path = dir.path().join("sample.parquet");
+    let count = 8193;
+    let end = date("2023-12-31");
+    let ann = date("2024-02-01");
+    let older = date("2023-01-01");
+    let mut ends = vec![older.days_since_epoch(); count];
+    let mut anns = ends.clone();
+    ends[0] = end.days_since_epoch();
+    anns[count - 1] = ann.days_since_epoch();
+    let batch = RecordBatch::try_from_iter([
+        ("end_date", Arc::new(Date32Array::from(ends)) as ArrayRef),
+        (
+            "unused",
+            Arc::new(Int64Array::from(vec![1; count])) as ArrayRef,
+        ),
+        ("ann_date", Arc::new(Date32Array::from(anns)) as ArrayRef),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let (byte_size, sha256) = hash_and_size_file(&path).unwrap();
+    let mut entry = TableEntry {
+        path: "sample.parquet".into(),
+        row_count: count as u64,
+        byte_size,
+        sha256,
+    };
+    assert_eq!(
+        store
+            .latest_dates(&entry, ["ann_date", "end_date"])
+            .unwrap(),
+        [Some(ann), Some(end)]
+    );
+    assert!(store.latest_dates(&entry, ["missing"]).is_err());
+    assert!(store.latest_dates(&entry, ["unused"]).is_err());
+    entry.row_count += 1;
+    assert!(store.latest_dates(&entry, ["end_date"]).is_err());
+    entry.row_count -= 1;
+    entry.sha256.clear();
+    assert!(matches!(
+        store.latest_dates(&entry, ["end_date"]),
+        Err(StoreError::IntegrityMismatch { .. })
+    ));
+}

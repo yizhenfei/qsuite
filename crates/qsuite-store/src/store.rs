@@ -859,6 +859,58 @@ impl DataStore {
         visit_fund_share_columns
     );
 
+    /// Compute maxima for required Date32 columns in bounded batches, in caller order.
+    /// Keep the normal file integrity check even when projecting a subset of columns.
+    pub fn latest_dates<const N: usize>(
+        &self,
+        entry: &TableEntry,
+        names: [&str; N],
+    ) -> Result<[Option<TradeDate>; N], StoreError> {
+        use arrow_array::{Array, Date32Array};
+        let path = self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+        let indices = names
+            .iter()
+            .map(|name| {
+                builder.schema().index_of(name).map_err(|_| {
+                    StoreError::InvariantViolation(format!(
+                        "missing date column {name} in {}",
+                        entry.path
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let projection = ProjectionMask::roots(builder.parquet_schema(), indices);
+        let reader = builder
+            .with_projection(projection)
+            .with_batch_size(8192)
+            .build()?;
+        let mut maxima = [None; N];
+        let mut count = 0;
+        for batch in reader {
+            let batch = batch?;
+            count += batch.num_rows() as u64;
+            for (name, latest) in names.iter().zip(&mut maxima) {
+                let dates = crate::security_info::column::<Date32Array>(&batch, name)?;
+                if dates.null_count() != 0 {
+                    return Err(StoreError::InvariantViolation(format!(
+                        "null date in {name}"
+                    )));
+                }
+                if let Some(&days) = dates.values().iter().max() {
+                    *latest = (*latest).max(Some(TradeDate::from_days_since_epoch(days)?));
+                }
+            }
+        }
+        if count != entry.row_count {
+            return Err(StoreError::InvariantViolation(format!(
+                "{} row_count {} != {count}",
+                entry.path, entry.row_count
+            )));
+        }
+        Ok(maxima)
+    }
+
     fn visit_partitioned_columns(
         &self,
         name: &str,
@@ -984,12 +1036,20 @@ impl DataStore {
         stage_constituents
     );
 
+    /// Read only published index metadata. Never reconstruct it from price or member history.
+    pub fn published_index_info(&self, manifest: &Manifest) -> Result<Vec<IndexInfo>, StoreError> {
+        let Some(entry) = &manifest.tables.index_info else {
+            return Ok(Vec::new());
+        };
+        let path = self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
+        read_index_info_parquet(&path)
+    }
+
     pub fn read_index_info(&self) -> Result<Vec<IndexInfo>, StoreError> {
         let manifest = self.read_manifest()?;
         let t = &manifest.tables;
-        if let Some(entry) = &t.index_info {
-            let path = self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
-            return read_index_info_parquet(&path);
+        if t.index_info.is_some() {
+            return self.published_index_info(&manifest);
         }
         let securities = self.read_security_from_manifest(&manifest)?;
         let path = |entry: &TableEntry| {
