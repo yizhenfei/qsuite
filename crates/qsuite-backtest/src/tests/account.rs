@@ -73,6 +73,30 @@ fn apply_action(
 }
 
 #[test]
+fn ex_date_bonus_shares_are_sellable_but_new_buys_are_locked() {
+    let ex = day("2024-01-03");
+    for (code, original, adjusted) in [("603183.SH", 5900, 8260), ("000001.SZ", 1100, 1540)] {
+        let sec =
+            SecurityInfo::stock(id(code), Board::Main, "stock", day("2020-01-02"), None).unwrap();
+        let sym = Symbol::from_str(code);
+        let bonus = CorporateAction {
+            share_multiplier: d("1.4"),
+            ..action(&sec, ex, ActionKind::Ordinary)
+        };
+        let (mut account, _) = apply_action(&sec, bonus, original, "100000", "7.14");
+        let view = account.position_views()[0];
+        assert_eq!(view.total_qty, adjusted);
+        assert_eq!(view.sellable_qty, adjusted);
+        account
+            .apply_sell_fill(sym, adjusted, d("7.14"), FillFees::default(), false)
+            .unwrap();
+        assert!(account.position_views().is_empty());
+        buy(&mut account, &sec, ex, 100, "7.14");
+        assert_eq!(account.position_views()[0].sellable_qty, 0);
+    }
+}
+
+#[test]
 fn fills_reservations_fees_and_partial_sell_cost() {
     let mut account = Account::new(d("1000")).unwrap();
     let first = day("2024-01-02");

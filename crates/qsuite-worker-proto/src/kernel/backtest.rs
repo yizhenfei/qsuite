@@ -131,6 +131,8 @@ impl KernelSession<'_> {
             etf_min_commission: req.etf_min_commission,
             transfer_fee_rate: req.transfer_fee_rate,
             slippage_bps: req.slippage_bps,
+            slippage_ticks: req.slippage_ticks,
+            risk_free_rate: req.risk_free_rate,
             max_volume_ratio: req.max_volume_ratio,
             stamp_duty: match req.stamp_duty.as_str() {
                 "historical" => StampDutyMode::Historical,

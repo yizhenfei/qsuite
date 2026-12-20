@@ -6,7 +6,7 @@ use qsuite_storage::StorageLayout;
 use qsuite_store::DataStore;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf, process::Command};
-pub fn market_fixture(layout: &StorageLayout) -> Vec<TradeDate> {
+pub fn market_fixture(layout: &StorageLayout, stock_count: i32) -> Vec<TradeDate> {
     let store = DataStore::new(layout.market_dir());
     let first = CALENDAR_START_DATE.days_since_epoch();
     let dates: Vec<_> = (0..120)
@@ -20,9 +20,16 @@ pub fn market_fixture(layout: &StorageLayout) -> Vec<TradeDate> {
     let mut securities = vec![SecurityInfo::index(index, "Benchmark", dates[0], None).unwrap()];
     let mut bars = BTreeMap::<_, Vec<_>>::new();
     let mut constituents = Vec::new();
-    for col in 0..10 {
+    let mut capital = Vec::new();
+    for col in 0..stock_count {
         let id = format!("6000{col:02}.SH").parse().unwrap();
         let list_row = if col == 9 { 61 } else { 0 };
+        capital.push(qsuite_core::ShareCapital {
+            security_id: id,
+            change_date: dates[list_row],
+            total_shares: 1000,
+            circulating_shares: 800,
+        });
         constituents.push(IndexConstituent::new(index, id, dates[list_row], None).unwrap());
         securities
             .push(SecurityInfo::stock(id, Board::Main, "Stock", dates[list_row], None).unwrap());
@@ -60,6 +67,7 @@ pub fn market_fixture(layout: &StorageLayout) -> Vec<TradeDate> {
         .publish_index_tables(&index_bars, &constituents)
         .unwrap();
     store.publish_market_tables(&[], &bars, true).unwrap();
+    store.publish_share_capital(&capital).unwrap();
     dates
 }
 

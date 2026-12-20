@@ -309,7 +309,10 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 1. **Web 控制台维护事件流（`maintenance_events`）**：
    - 异常发生时写入 `status = 'pending'` 的维护事件，Web 顶栏「维护事件」自动显示待确认红点计数；
    - 同类未处理 `pending` 事件存在时执行去重（仅刷新最新快照与时间戳，不刷屏）；
-   - 当异常条件解除（例如磁盘空间恢复正常、次日热备成功），自动将旧 `pending` 事件置为 `resolved`。
+   - 在[维护事件页](qsuited.md#7-web-控制台一期视图web)点击「确认关闭」仅关闭本次告警。下一次巡检仍有异常时创建新 ID 的 `pending` 事件。重复确认旧 ID 不影响新事件；
+   - 异常解除时自动关闭对应告警。例如磁盘两个探测点均恢复正常、热备成功或完整性检查通过；
+   - 启动及每小时巡检时，在判断每日维护时间前清理停用项。关闭自动备份或日、周保留数均为零时关闭 `backup_failed`，`quick_check_interval_days = 0` 时关闭 `db_integrity_error`，磁盘两个告警阈值均为零时关闭 `disk_low_space`。仅周备份尚未到期、完整性检查尚未到期均保留原告警。通用 `storage_alert` 独立处理；
+   - 上述关闭操作将事件置为 `resolved`，记录关闭时间及原因（人工确认、恢复或停用），移出 `storage.active_alerts` 和 `pending_maintenance_events` 计数，保留历史诊断。
 2. **状态接口实时暴露（`GET /api/status`）**：
    - 返回 `storage` 摘要对象：解析后的 `home_dir` / `blobs_dir` / `log_dir` / `cache_dir` / `backup_dir` 路径与来源、`home_free_bytes`、`home_free_percent`、`backup_free_bytes`、`db_size_bytes`、`wal_size_bytes`、`last_backup_at`、`last_quick_check_at` 及 `active_alerts` 列表。
 3. **结构化日志（`tracing`）**：

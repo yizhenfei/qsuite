@@ -172,6 +172,11 @@ metrics_types! {
     profit_loss_ratio: Option<f64>,
     avg_daily_turnover: Option<f64>,
     annualized_turnover: Option<f64>,
+    avg_utilization: Option<f64>,
+    min_utilization: Option<f64>,
+    utilization_error: Option<String>,
+    total_cost_ratio: Option<f64>,
+    trades_per_year: Option<f64>,
     #[serde(with = "exact_decimal")]
     total_commission: Decimal,
     #[serde(with = "exact_decimal")]

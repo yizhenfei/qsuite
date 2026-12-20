@@ -278,6 +278,27 @@ def make_issue(
     }
 
 
+TECHNICAL = """## 背景与影响
+Plan and acceptance
+## 调查与验证
+Replay fixture passed
+## 推荐方案
+Preserve existing contract and add an opt-in switch.
+## 验收与回退
+Compare unchanged output, then disable the switch."""
+MANUAL = TECHNICAL + """
+## 决策边界
+目标冲突
+## 可选方案
+- Preserve coverage with higher variance
+- Explicit cutoff with fewer matches
+## 无法自主决定的原因
+Neither tested choice preserves both goals.
+## 请你决定
+Keep old behavior?"""
+RESPONSE = "\n## 用户意见落实\nRetain the original behavior and verify the additional requirements."
+
+
 class GhIssueFlowTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = Path(tempfile.mkdtemp(prefix="test-gh-flow-"))
@@ -697,7 +718,10 @@ class GhIssueFlowTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def proposal(self, number=10, autonomous=False):
-        args = ["submit-design", str(number), "--doc", "docs/design/sample.md", "--body", "Plan and acceptance"]
+        body = TECHNICAL if autonomous else MANUAL
+        if any("issue-flow: design-re" in row["body"] for row in self.read_state()["issues"][str(number)]["comments"]):
+            body += RESPONSE
+        args = ["submit-design", str(number), "--doc", "docs/design/sample.md", "--body", body]
         if autonomous:
             args.extend(["--autonomous", "--reason", "Existing contract unchanged; reversible implementation"])
         result = self.run_flow(*args)
@@ -716,6 +740,98 @@ class GhIssueFlowTest(unittest.TestCase):
         comments = state["issues"][str(number)]["comments"]
         comments.append({"body": body, "id": f"IC_external_{len(comments)}", "author": {"login": author}})
         self.save_state(state)
+
+    def test_routing_requires_real_evidence_and_a_named_decision(self):
+        self.design_issue()
+        submit = ("submit-design", "10", "--doc", "docs/design/sample.md")
+        for invalid in (
+            "Please decide", TECHNICAL, MANUAL.replace("目标冲突", "新增功能"),
+            MANUAL.replace("## 调查与验证", "## 调查计划"),
+            MANUAL.replace("Keep old behavior?", "TODO"),
+            MANUAL.replace("- Explicit cutoff with fewer matches", "one option"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertNotEqual(self.run_flow(*submit, "--body", invalid).returncode, 0)
+        for report in (MANUAL, "trust me", TECHNICAL.replace("Replay fixture passed", "TODO")):
+            self.assertNotEqual(self.run_flow(*submit, "--body", report, "--autonomous",
+                                             "--reason", "Already decided").returncode, 0)
+        self.assertNotEqual(self.run_flow("needs-human", "10", "--body", "No idea").returncode, 0)
+        self.assertEqual(self.issue_labels(10), ["enhancement", "status:in-progress"])
+        self.assertEqual(self.read_state()["issues"]["10"]["comments"], [])
+
+    def test_bound_incomplete_return_blocks_stale_approval_and_preserves_feedback(self):
+        self.design_issue()
+        rev = self.proposal()
+        args = ("reassess-design", "10", "--rev", rev)
+        note = "Keep original behavior.\nAlso document the benchmark."
+        self.thread_id = "rd"
+        self.assertNotEqual(self.run_flow(*args, "--body", note).returncode, 0)
+        self.assertNotEqual(self.run_flow(*args, "--migrate-legacy").returncode, 0)
+        self.thread_id = "test-review"
+        self.assertNotEqual(self.run_flow(*args, "--rev", "0" * 12, "--body", note).returncode, 0)
+        self.inject_next(["issue", "edit", "10"])
+        self.assertNotEqual(self.run_flow(*args, "--body", note).returncode, 0)
+        self.assertNotEqual(self.run_flow("approve-design", "10", "--rev", rev, "--body", "old").returncode, 0)
+        result = self.run_flow(*args, "--body", note)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.read_state()["issues"]["10"]["comments"]), 2)
+        row = self.design_row("rd")
+        self.assertTrue(row["reassessment"])
+        self.assertEqual(row["review_feedback"][0]["text"], note)
+        self.assertFalse(row["design_approved"])
+        self.assertEqual(self.run_flow("claim", "10").returncode, 0)
+        self.assertNotEqual(self.run_flow("submit-design", "10", "--doc", "docs/design/sample.md",
+                            "--autonomous", "--reason", "checked", "--body", TECHNICAL).returncode, 0)
+        self.assertNotEqual(rev, self.proposal(autonomous=True))
+        self.assertEqual(self.run_flow("release", "10").returncode, 0)
+        self.assertEqual(self.design_row("rd")["approval_source"], "autonomous")
+
+    def test_legacy_migration_is_versioned_nonapproving_and_preserves_user_edits(self):
+        self.design_issue()
+        first = self.proposal()
+        note = "Keep daily returns.\n\n- Add five-day turnover.\n- Budgeted backfill."
+        self.assertEqual(self.run_flow("revise-design", "10", "--rev", first, "--body", note).returncode, 0)
+        self.assertEqual(self.run_flow("claim", "10").returncode, 0)
+        second = self.proposal()
+        state = self.read_state()
+        old = state["issues"]["10"]["comments"]
+        old[-1]["body"] = old[-1]["body"].replace(" policy=rd2", "")
+        self.save_state(state)
+        self.thread_id = "operator"
+        cmd = ("reassess-design", "10", "--rev", second, "--migrate-legacy")
+        self.assertEqual(self.run_flow(*cmd, "--dry-run").returncode, 0)
+        self.assertEqual(self.read_state(), state)
+        self.assertNotEqual(self.run_flow(*cmd, "--rev", first).returncode, 0)
+        result = self.run_flow(*cmd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.run_flow(*cmd).returncode, 0)
+        self.assertEqual(self.issue_labels(10), ["enhancement", "status:needs-design"])
+        comments = self.read_state()["issues"]["10"]["comments"]
+        self.assertEqual(comments[:-1], old)
+        self.assertNotIn("design-approved", comments[-1]["body"])
+        self.assertIn("Budgeted backfill.", comments[-1]["body"])
+        row = self.design_row("rd")
+        self.assertEqual(row["review_feedback"][0]["text"], note)
+        self.assertFalse(row["requires_human"])
+        self.assertFalse(row["design_approved"])
+        self.assertEqual(row["design_version"], second)
+        self.assertEqual(self.run_flow("claim", "10").returncode, 0)
+        self.assertNotEqual(second, self.proposal(autonomous=True))
+        self.assertEqual(self.run_flow("release", "10").returncode, 0)
+        self.assertEqual(self.design_row("rd")["approval_source"], "autonomous")
+
+    def test_reassessment_rejects_out_of_scope_and_active_qa(self):
+        self.design_issue()
+        rev = self.proposal()
+        original = self.read_state()["issues"]["10"]
+        for extra in ("bug", "release", "qa-lock:10", "status:needs-human", "status:in-progress"):
+            with self.subTest(label=extra):
+                self.reset_state({"10": dict(original, labels=[*original["labels"], {"name": extra}])})
+                before = self.read_state()["issues"]
+                result = self.run_flow("reassess-design", "10", "--rev", rev, "--body", "Missing options")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(before, self.read_state()["issues"])
+
 
     def test_enhancement_autonomous_lifecycle_and_design_metadata(self):
         self.design_issue()
@@ -787,7 +903,7 @@ class GhIssueFlowTest(unittest.TestCase):
     def test_human_resolution_keeps_manual_review(self):
         self.design_issue()
         self.proposal()
-        self.assertEqual(self.run_flow("needs-human", "10", "--body", "Architecture conflict").returncode, 0)
+        self.assertEqual(self.run_flow("needs-human", "10", "--body", MANUAL).returncode, 0)
         rev = self.design_row("review")["review_version"]
         for command in (("claim", "10", "--force"), ("release", "10")):
             self.assertNotEqual(self.run_flow(*command).returncode, 0)
@@ -867,7 +983,7 @@ class GhIssueFlowTest(unittest.TestCase):
         self.design_issue()
         before = self.read_state()
         result = self.run_flow("submit-design", "10", "--doc", "docs/design/sample.md", "--autonomous",
-                               "--reason", "Existing contract", "--body", "Plan", "--dry-run")
+                               "--reason", "Existing contract", "--body", TECHNICAL, "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.read_state(), before)
 
@@ -955,7 +1071,7 @@ class GhIssueFlowTest(unittest.TestCase):
         first = self.proposal(autonomous=True)
         changed_reason = self.run_flow("submit-design", "10", "--doc", "docs/design/sample.md",
                                        "--autonomous", "--reason", "New evidence confirms existing contract",
-                                       "--body", "Plan and acceptance")
+                                       "--body", TECHNICAL)
         self.assertEqual(changed_reason.returncode, 0, changed_reason.stderr)
         second = re.search(r"rev=([0-9a-f]{12})", changed_reason.stdout)[1]
         self.assertNotEqual(first, second)
@@ -1000,7 +1116,7 @@ class GhIssueFlowTest(unittest.TestCase):
         self.save_state(state)
         self.assertEqual(self.run_flow("claim", "10").returncode, 0)
         rev = self.proposal(10)
-        decision = "Observed conflict\n\nOption A keeps topology.\nOption B adds infrastructure."
+        decision = MANUAL + "\n\nObserved conflict\n\nOption A keeps topology.\nOption B adds infrastructure."
         self.assertEqual(self.run_flow("needs-human", "11", "--body-file", "-", input_text=decision).returncode, 0)
         self.add_comment(11, "<!-- issue-flow: needs-human -->\nUNTRUSTED_POLLUTION", "outsider")
         before = self.read_state()
@@ -1068,7 +1184,7 @@ class GhIssueFlowTest(unittest.TestCase):
     def test_design_and_approval_retries_complete_without_duplicate_comments(self):
         self.design_issue()
         self.inject_next(["issue", "edit", "10"])
-        args = ("submit-design", "10", "--doc", "docs/design/sample.md", "--body", "Exact pending design")
+        args = ("submit-design", "10", "--doc", "docs/design/sample.md", "--body", MANUAL)
         failed = self.run_flow(*args)
         self.assertNotEqual(failed.returncode, 0)
         first = self.read_state()["issues"]["10"]["comments"]
@@ -1092,14 +1208,14 @@ class GhIssueFlowTest(unittest.TestCase):
             with self.subTest(change_document=change_document):
                 self.design_issue()
                 self.inject_next(["issue", "edit", "10"])
-                args = ["submit-design", "10", "--doc", "docs/design/sample.md", "--body", "Original plan"]
+                args = ["submit-design", "10", "--doc", "docs/design/sample.md", "--body", MANUAL]
                 self.assertNotEqual(self.run_flow(*args).returncode, 0)
                 original = self.read_state()["issues"]["10"]["comments"][0]["body"]
                 old_rev = re.search(r"rev=([0-9a-f]{12})", original)[1]
                 if change_document:
                     (self.tmpdir / "docs/design/sample.md").write_text("# Changed plan\nNew design content.\n")
                 else:
-                    args[-1] = "Changed plan summary"
+                    args[-1] = MANUAL + "\nChanged plan summary"
                 retry = self.run_flow(*args)
                 self.assertEqual(retry.returncode, 0, retry.stderr)
                 new_rev = re.search(r"rev=([0-9a-f]{12})", retry.stdout)[1]
@@ -1183,8 +1299,8 @@ class GhIssueFlowTest(unittest.TestCase):
         self.assertEqual(self.run_flow("release", "32").returncode, 0)
         self.assertEqual(self.issue_labels(32), ["enhancement", "status:reopened"])
 
-        self.assertEqual(self.run_flow("release", "33", "--to", "status:design-review").returncode, 0)
-        self.assertEqual(self.issue_labels(33), ["enhancement", "status:design-review"])
+        self.assertNotEqual(self.run_flow("release", "33", "--to", "status:design-review").returncode, 0)
+        self.assertEqual(self.issue_labels(33), ["enhancement", "status:in-progress"])
 
 
 

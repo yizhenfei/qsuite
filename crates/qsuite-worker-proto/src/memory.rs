@@ -265,11 +265,15 @@ impl Drop for RoundPermit<'_> {
 
 use crate::{ProtoError, WorkerHello, WorkerTelemetry};
 use qsuite_data_engine::{DataEngineError, LoadAdmission, LoadKey, LoadPlan, ManifestId};
-use std::{collections::HashSet, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 #[derive(Default)]
 struct AdmissionState {
-    memory_waiters: HashSet<u64>,
+    memory_waiters: HashMap<u64, Arc<AtomicU64>>,
     reserved: u64,
     flights: HashSet<LoadKey>,
     executing: usize,
@@ -277,6 +281,16 @@ struct AdmissionState {
     flight_waiting: usize,
     hits: u64,
     requests: u64,
+}
+impl AdmissionState {
+    // A detached reservation can still be released when every admission
+    // is waiting. Read live balances under the same lock as Reservation::drop.
+    fn waiting_bytes(&self) -> u64 {
+        self.memory_waiters
+            .values()
+            .map(|bytes| bytes.load(Ordering::Relaxed))
+            .sum()
+    }
 }
 pub struct IncrementalMemoryGuard {
     state: Mutex<AdmissionState>,
@@ -288,6 +302,7 @@ pub struct IncrementalMemoryGuard {
     last_resort: Option<Box<dyn Fn() + Send + Sync>>,
 }
 struct Reservation {
+    owner_bytes: Arc<AtomicU64>,
     guard: Arc<IncrementalMemoryGuard>,
     plan: LoadPlan,
 }
@@ -295,6 +310,8 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         let mut state = self.guard.lock_state();
         state.reserved -= self.plan.peak_bytes;
+        self.owner_bytes
+            .fetch_sub(self.plan.peak_bytes, Ordering::Relaxed);
         for key in &self.plan.missing {
             state.flights.remove(key);
         }
@@ -307,6 +324,8 @@ pub(crate) struct ChunkAdmission {
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
     manifest: Option<String>,
+    // Includes entry, data loads and private scratch. Updated under the guard mutex.
+    owned: Arc<AtomicU64>,
     entry_reserved: AtomicU64,
     pub(crate) failure: Mutex<Option<ProtoError>>,
     pub(crate) wait: Mutex<Duration>,
@@ -390,11 +409,16 @@ impl IncrementalMemoryGuard {
             stop,
             drain,
             manifest,
+            owned: Arc::default(),
             entry_reserved: AtomicU64::new(0),
             failure: Mutex::default(),
             wait: Mutex::default(),
             prepare: Mutex::default(),
         })
+    }
+    fn pressured(&self, rss: u64, safe: u64, reserved: u64) -> bool {
+        rss.saturating_add(reserved) >= safe.saturating_sub(safe / 10)
+            || safe.saturating_sub(rss) < self.safe_static / 32
     }
     pub(crate) fn report(&self, t: &mut WorkerTelemetry) {
         let (rss, safe) = self.limits();
@@ -404,16 +428,20 @@ impl IncrementalMemoryGuard {
         t.memory_reserved_mb = state.reserved.div_ceil(MIB);
         t.cache_hits = state.hits;
         t.cache_requests = state.requests;
-        t.memory_pressure = rss.saturating_add(state.reserved) >= safe.saturating_sub(safe / 10)
-            || safe.saturating_sub(rss) < self.safe_static / 32;
+        t.memory_pressure = self.pressured(rss, safe, state.reserved);
         if state.waiting > 0 {
             t.wait_reason = Some("memory".into());
-            t.memory_waiters.extend(&state.memory_waiters);
+            t.memory_waiters.extend(state.memory_waiters.keys());
         }
         t.inflight_chunks = state.executing + state.waiting + state.flight_waiting;
     }
 }
 impl ChunkAdmission {
+    pub(crate) fn memory_pressure(&self) -> bool {
+        let (rss, safe) = self.guard.limits();
+        self.guard
+            .pressured(rss, safe, self.guard.lock_state().reserved)
+    }
     fn acquire(&self, plan: &mut dyn FnMut() -> LoadPlan) -> Result<Reservation, ProtoError> {
         let g = &self.guard;
         let mut state = g.lock_state();
@@ -437,10 +465,12 @@ impl ChunkAdmission {
                     <= safe
                 {
                     state.reserved += pending.peak_bytes;
+                    self.owned.fetch_add(pending.peak_bytes, Ordering::Relaxed);
                     state.flights.extend(pending.missing.iter().cloned());
                     state.requests += pending.requests as u64;
                     state.hits += pending.requests.saturating_sub(pending.missing.len()) as u64;
                     return Ok(Reservation {
+                        owner_bytes: self.owned.clone(),
                         guard: g.clone(),
                         plan: pending,
                     });
@@ -452,8 +482,16 @@ impl ChunkAdmission {
                     evicted = true;
                     continue;
                 }
-                if state.executing == 1 && (state.waiting == 0 || waited) {
-                    if let Some(evict) = last_resort.take() {
+                let owned = self.owned.load(Ordering::Relaxed);
+                let peers = state.reserved.saturating_sub(owned);
+                // Only a reservation owner can break a cycle by returning.
+                let stalled = state.executing == 1
+                    && (state.waiting == 0 || waited)
+                    && (peers == 0 || (owned > 0 && peers == state.waiting_bytes()));
+                if stalled {
+                    if peers == 0
+                        && let Some(evict) = last_resort.take()
+                    {
                         drop(state);
                         evict();
                         state = g.lock_state();
@@ -473,7 +511,7 @@ impl ChunkAdmission {
             let start = Instant::now();
             state.executing -= 1;
             state.waiting += 1;
-            state.memory_waiters.insert(self.req_id);
+            state.memory_waiters.insert(self.req_id, self.owned.clone());
             waited = true;
             state = g
                 .wake
@@ -492,6 +530,7 @@ impl ChunkAdmission {
         let mut state = self.guard.lock_state();
         let yielded = self.entry_reserved.swap(0, Ordering::Relaxed);
         state.reserved = state.reserved.saturating_sub(yielded);
+        self.owned.fetch_sub(yielded, Ordering::Relaxed);
         state.executing -= 1;
         state.flight_waiting += 1;
         self.guard.wake.notify_all();
@@ -540,6 +579,7 @@ impl Drop for EntryReservation {
         let mut state = self.admission.guard.lock_state();
         let held = self.admission.entry_reserved.swap(0, Ordering::Relaxed);
         state.reserved = state.reserved.saturating_sub(held);
+        self.admission.owned.fetch_sub(held, Ordering::Relaxed);
         self.admission.guard.wake.notify_all();
     }
 }
@@ -641,15 +681,30 @@ mod admission_tests {
             ))),
             Arc::new(ComputePool::new(4)),
             Arc::new(DedupPanelCache::new(0)),
-        );
+        )
+        .with_shared_cache_budget(8192);
         Arc::get_mut(&mut g).unwrap().sample = Box::new(|| (20 * GB, 2 * GB));
         let pressured = kernel.report(&g);
         assert!(pressured.memory_pressure);
+        assert!(kernel.cache_pressure(Some(&chunk(&g))));
+        #[cfg(feature = "backtest")]
+        assert_eq!(kernel.backtest_budget(Some(&chunk(&g))), 4096);
+        let mut released = None;
+        kernel.release_after_session(Some(&chunk(&g)), false, |pressure| {
+            released = Some(pressure)
+        });
+        assert_eq!(released, Some(true));
         assert_eq!(pressured.effective_threads, 2);
         assert_eq!(kernel.pool.effective_threads(), 2);
         Arc::get_mut(&mut g).unwrap().sample = Box::new(|| (20 * GB, 15 * GB));
         let normal = kernel.report(&g);
         assert!(!normal.memory_pressure);
+        #[cfg(feature = "backtest")]
+        assert_eq!(kernel.backtest_budget(Some(&chunk(&g))), 8192);
+        assert!(!kernel.cache_pressure(Some(&chunk(&g))));
+        kernel.release_after_session(Some(&chunk(&g)), false, |_| {
+            panic!("inspect retains idle data")
+        });
         assert_eq!(normal.memory_safe_limit_mb, 28 * 1024);
         assert_eq!(normal.effective_threads, 4);
     }
@@ -813,6 +868,133 @@ mod admission_tests {
         assert_eq!(g.lock_state().reserved, 0);
         assert_eq!(g.lock_state().flight_waiting, 0);
         assert_eq!(g.lock_state().executing, 4);
+    }
+
+    #[test]
+    fn detached_reservation_releases_before_last_resort() {
+        let g = guard(Arc::default());
+        let held = chunk(&g).reserve_private(4 * GB).unwrap();
+        let other = g.enter(1, Arc::default(), Arc::default(), None);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| other.reserve_private(4 * GB));
+            let start = Instant::now();
+            while !waiter.is_finished()
+                && g.lock_state().waiting == 0
+                && start.elapsed() < Duration::from_secs(1)
+            {
+                std::thread::yield_now();
+            }
+            drop(held);
+            assert!(waiter.join().unwrap().is_ok());
+        });
+    }
+    fn two_waiters_with_detached_reservation(load: bool, entry_mb: u64) {
+        let g = Arc::new(IncrementalMemoryGuard {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            safe_static: 1024 * MIB,
+            headroom: 0,
+            sample: Box::new(|| (512 * MIB, 1024 * MIB)),
+            evict: Box::new(|| {}),
+            last_resort: None,
+        });
+        let held = chunk(&g).reserve_private(448 * MIB).unwrap();
+        let requests = [2, 3].map(|id| g.enter(id, Arc::default(), Arc::default(), None));
+        let entries = requests
+            .each_ref()
+            .map(|r| r.reserve_entry(entry_mb * MIB).unwrap());
+        std::thread::scope(|scope| {
+            let workers = requests.each_ref().map(|r| {
+                scope.spawn(move || {
+                    if load {
+                        r.reserve(&mut || LoadPlan {
+                            peak_bytes: 128 * MIB,
+                            ..Default::default()
+                        })
+                        .map_err(|_| r.failure.lock().unwrap().take().unwrap())
+                    } else {
+                        r.reserve_private(128 * MIB)
+                    }
+                })
+            });
+            let started = Instant::now();
+            while g.lock_state().waiting != 2
+                && !workers.iter().any(|w| w.is_finished())
+                && started.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(160));
+            let early = workers.iter().filter(|w| w.is_finished()).count();
+            let reserved = g.lock_state().reserved;
+            drop(held);
+            let results = workers.map(|w| w.join().unwrap());
+            assert_eq!(
+                early,
+                0,
+                "errors: {:?}",
+                results.each_ref().map(|r| r.as_ref().err())
+            );
+            assert_eq!(reserved, (448 + entry_mb * 2) * MIB);
+            assert!(requests.iter().all(|r| !r.wait.lock().unwrap().is_zero()));
+            assert!(results.iter().all(Result::is_ok));
+            assert_eq!(g.lock_state().reserved, (256 + entry_mb * 2) * MIB);
+        });
+        drop(entries);
+        assert_eq!(g.lock_state().reserved, 0);
+    }
+
+    #[test]
+    fn private_waiters_wait_for_detached_reservation() {
+        two_waiters_with_detached_reservation(false, 0);
+    }
+
+    #[test]
+    fn load_waiters_wait_for_detached_reservation() {
+        two_waiters_with_detached_reservation(true, 0);
+    }
+
+    #[test]
+    fn waiters_with_entries_still_wait_for_detached_reservation() {
+        two_waiters_with_detached_reservation(true, 32);
+    }
+
+    #[test]
+    fn blocked_reservation_owners_break_cycle_and_release_capacity() {
+        let g = guard(Arc::default());
+        let requests = [1, 2].map(|id| g.enter(id, Arc::default(), Arc::default(), None));
+        let stops = requests.each_ref().map(|r| r.stop.clone());
+        let entries = requests
+            .each_ref()
+            .map(|r| r.reserve_entry(2 * GB).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for (r, entry) in requests.into_iter().zip(entries) {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let result = r.reserve_private(3 * GB);
+                    drop(entry);
+                    tx.send(result.map(drop)).unwrap();
+                });
+            }
+            let results = [0, 1].map(|_| rx.recv_timeout(Duration::from_secs(2)));
+            for stop in stops {
+                stop.store(true, Ordering::Release);
+            }
+            g.wake_waiters();
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|r| matches!(r, Ok(Err(ProtoError::InsufficientMemory(_)))))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                results.iter().filter(|r| matches!(r, Ok(Ok(())))).count(),
+                1
+            );
+        });
+        assert_eq!(g.lock_state().reserved, 0);
     }
 
     #[test]

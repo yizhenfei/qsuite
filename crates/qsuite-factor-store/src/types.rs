@@ -250,19 +250,188 @@ impl Default for StudySeedOptions {
 }
 controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "evaluated", Accepted => "accepted", Rejected => "rejected");
 controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm", Gru => "gru");
-controlled_enum!(
-    FactorSortField,
-    "snake_case",
-    Id => "id",
-    Ir => "ir",
-    Fitness => "fitness",
-    RankIcIr => "rank_ic_ir",
-    AnnExcessReturn => "ann_excess_return",
-    MaxDrawdown => "max_drawdown",
-    TwoSidedTurnover => "two_sided_turnover",
-    CreatedAt => "created_at",
-    UpdatedAt => "updated_at"
-);
+pub use qsuite_factor_types::eval::ResearchMetrics;
+
+// With serde_json's arbitrary_precision feature, serde's flatten buffer represents
+// decimal tokens as maps. Restore JSON numbers before decoding the typed fields.
+fn read_flat_metrics<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let fields = serde_json::Map::deserialize(deserializer)?;
+    serde_json::from_value(serde_json::Value::Object(fields)).map_err(serde::de::Error::custom)
+}
+
+macro_rules! research_sorts {
+    ($($variant:ident => $field:ident = $label:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum FactorSortField {
+            Id, Ir, Fitness, RankIcIr, AnnExcessReturn, MaxDrawdown, TwoSidedTurnover, CreatedAt, UpdatedAt,
+            $(#[serde(rename = $label)] $variant,)+
+        }
+
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum FactorSetPriority {
+            #[default]
+            Fitness, Ir, AbsRankIcIr, LowTurnover,
+            $(#[serde(rename = $label)] $variant,)+
+        }
+
+        impl FactorSetPriority {
+            pub(crate) fn score(self, item: &FactorSetItemSummary) -> Option<f64> {
+                match self {
+                    Self::Fitness => item.fitness,
+                    Self::Ir => item.ir,
+                    Self::AbsRankIcIr => item.rank_ic_ir.map(f64::abs),
+                    Self::LowTurnover => item.two_sided_turnover,
+                    $(Self::$variant => item.research.$field,)+
+                }
+            }
+        }
+    };
+}
+
+research_sorts! {
+    RankIc1d => rank_ic_1d = "rank_ic_1d",
+    RankIcIr1d => rank_ic_ir_1d = "rank_ic_ir_1d",
+    RankIcIrAnn1d => rank_ic_ir_ann_1d = "rank_ic_ir_ann_1d",
+    RankIc5d => rank_ic_5d = "rank_ic_5d",
+    RankIcIr5d => rank_ic_ir_5d = "rank_ic_ir_5d",
+    RankIcIrAnn5d => rank_ic_ir_ann_5d = "rank_ic_ir_ann_5d",
+    RankIc10d => rank_ic_10d = "rank_ic_10d",
+    RankIcIr10d => rank_ic_ir_10d = "rank_ic_ir_10d",
+    RankIcIrAnn10d => rank_ic_ir_ann_10d = "rank_ic_ir_ann_10d",
+    IcDecay5d => ic_decay_5d = "ic_decay_5d",
+    Top5AnnExcess => top5_ann_excess = "top5_ann_excess",
+    Top5Ir => top5_ir = "top5_ir",
+    Top5OneSidedTurnover => top5_one_sided_turnover = "top5_one_sided_turnover",
+    Top5AnnExcess5d => top5_ann_excess_5d = "top5_ann_excess_5d",
+    Top5Ir5d => top5_ir_5d = "top5_ir_5d",
+    Top5OneSidedTurnover5d => top5_one_sided_turnover_5d = "top5_one_sided_turnover_5d",
+    Top10AnnExcess => top10_ann_excess = "top10_ann_excess",
+    Top10Ir => top10_ir = "top10_ir",
+    Top10OneSidedTurnover => top10_one_sided_turnover = "top10_one_sided_turnover",
+    Top10AnnExcess5d => top10_ann_excess_5d = "top10_ann_excess_5d",
+    Top10Ir5d => top10_ir_5d = "top10_ir_5d",
+    Top10OneSidedTurnover5d => top10_one_sided_turnover_5d = "top10_one_sided_turnover_5d",
+    Q1SpreadShare => q1_spread_share = "q1_spread_share",
+    CorrSize => corr_size = "corr_size",
+    CorrLiq => corr_liq = "corr_liq",
+    CorrVol => corr_vol = "corr_vol",
+    Coverage => coverage = "coverage",
+    TieRatio => tie_ratio = "tie_ratio",
+}
+
+impl fmt::Display for FactorSortField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = serde_json::to_value(self).map_err(|_| fmt::Error)?;
+        f.write_str(name.as_str().ok_or(fmt::Error)?)
+    }
+}
+
+impl FromStr for FactorSortField {
+    type Err = FactorStoreError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        serde_json::from_value(s.into())
+            .map_err(|_| FactorStoreError::InvalidInput(format!("invalid factor sort: {s}")))
+    }
+}
+
+pub(crate) struct ResearchBound {
+    pub field: &'static str,
+    pub limit: f64,
+    pub upper: bool,
+    pub absolute: bool,
+    pub value: Option<f64>,
+}
+
+// One declaration drives both SQL list predicates and in-memory preview comparisons.
+macro_rules! research_filters {
+    ($($key:ident => $field:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct ResearchFilter {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub min_margin_bps: Option<f64>,
+            $(
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pub $key: Option<f64>,
+            )+
+        }
+
+        impl ResearchFilter {
+            pub(crate) fn bounds(&self, metrics: &ResearchMetrics, margin_bps: Option<f64>) -> impl Iterator<Item=ResearchBound> {
+                [
+                    ("min_margin_bps", "margin_bps", margin_bps, self.min_margin_bps),
+                    $((stringify!($key), stringify!($field), metrics.$field, self.$key),)+
+                ].into_iter().filter_map(|(key,field,value,limit)| Some(ResearchBound {
+                    field, value, limit:limit?, upper:key.starts_with("max_"), absolute:key.contains("_abs_"),
+                }))
+            }
+        }
+    };
+}
+
+research_filters! {
+    min_abs_rank_ic_5d => rank_ic_5d,
+    min_rank_ic_ir_5d => rank_ic_ir_5d,
+    min_ic_decay_5d => ic_decay_5d,
+    min_coverage => coverage,
+    max_tie_ratio => tie_ratio,
+    min_corr_size => corr_size,
+    max_corr_size => corr_size,
+    max_abs_corr_size => corr_size,
+    min_top5_ann_excess => top5_ann_excess,
+    min_top5_ir => top5_ir,
+    max_top5_one_sided_turnover => top5_one_sided_turnover,
+    min_top5_ann_excess_5d => top5_ann_excess_5d,
+    min_top5_ir_5d => top5_ir_5d,
+    max_top5_one_sided_turnover_5d => top5_one_sided_turnover_5d,
+    min_top10_ann_excess => top10_ann_excess,
+    min_top10_ir => top10_ir,
+    max_top10_one_sided_turnover => top10_one_sided_turnover,
+    min_top10_ann_excess_5d => top10_ann_excess_5d,
+    min_top10_ir_5d => top10_ir_5d,
+    max_top10_one_sided_turnover_5d => top10_one_sided_turnover_5d,
+}
+
+#[test]
+fn research_filter_accepts_json_decimal_tokens_in_nested_specs() {
+    let raw = r#"{"name":"screen","spec":{"min_coverage":0.0,"min_margin_bps":15.0,"min_corr_size":-0.25}}"#;
+    let create: CreateStudyFactorSetInput = serde_json::from_str(raw).unwrap();
+    assert_eq!(create.spec.research.min_coverage, Some(0.0));
+    assert_eq!(create.spec.research.min_margin_bps, Some(15.0));
+    assert_eq!(create.spec.research.min_corr_size, Some(-0.25));
+}
+
+impl ResearchFilter {
+    pub(crate) fn validate(&self) -> Result<(), FactorStoreError> {
+        let abs = self.max_abs_corr_size.unwrap_or(1.);
+        let min = self.min_corr_size.unwrap_or(-1.);
+        let max = self.max_corr_size.unwrap_or(1.);
+        if self.bounds(&Default::default(), None).any(|b| {
+            !b.limit.is_finite()
+                || (b.absolute
+                    || matches!(b.field, "coverage" | "tie_ratio")
+                    || b.field.contains("turnover"))
+                    && !(0.0..=1.0).contains(&b.limit)
+        }) || !(-1.0..=1.0).contains(&min)
+            || !(-1.0..=1.0).contains(&max)
+            || min > max
+            || min > abs
+            || (max < 0. && max.abs() > abs)
+        {
+            return Err(FactorStoreError::InvalidInput(
+                "invalid research filter bounds".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 controlled_enum!(FactorSortOrder, "lowercase", Asc => "asc", Desc => "desc");
 
 pub fn validate_factor_name(name: &str) -> Result<(), FactorStoreError> {
@@ -346,6 +515,8 @@ pub struct FactorRecord {
 
 #[derive(Debug, Clone)]
 pub struct ListFactorsQuery {
+    pub research: ResearchFilter,
+    pub missing_research_after: Option<i64>,
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
     pub kind: Option<FactorKind>,
@@ -370,6 +541,8 @@ impl Default for ListFactorsQuery {
             source: None,
             since: None,
             query: None,
+            research: ResearchFilter::default(),
+            missing_research_after: None,
             sort: FactorSortField::Id,
             order: None,
             limit: 50,
@@ -380,6 +553,8 @@ impl Default for ListFactorsQuery {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredEvalDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research: Option<ResearchMetrics>,
     pub yearly_breakdown: Vec<qsuite_factor_types::eval::YearlyMetrics>,
     pub quantiles: Option<qsuite_factor_types::eval::QuantileSummary>,
 }
@@ -502,10 +677,20 @@ fn default_benchmark() -> String {
     qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackfillTarget {
+    pub eval_id: i64,
+    pub evaluated_at: String,
+    pub eval_config_hash: String,
+}
+
 macro_rules! eval_summary {
     ($($field:ident : $ty:ty),+ $(,)?) => {
         #[derive(Debug, Clone, Serialize, Deserialize)]
         pub struct FactorEvalSummary {
+            #[serde(flatten, deserialize_with = "read_flat_metrics")]
+            pub research: ResearchMetrics,
             #[serde(default = "default_benchmark")]
             pub benchmark: String,
             $(pub $field: $ty),+
@@ -513,6 +698,15 @@ macro_rules! eval_summary {
         impl FactorEvalSummary {
             pub(crate) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
                 Ok(Self {
+                    research: {
+                        #[derive(Deserialize)]
+                        struct Slice { research: Option<ResearchMetrics> }
+                        let idx = row.as_ref().column_index("detail_json")?;
+                        let raw: String = row.get("detail_json")?;
+                        serde_json::from_str::<Slice>(&raw).map_err(|err| rusqlite::Error::FromSqlConversionFailure(
+                            idx, rusqlite::types::Type::Text, Box::new(err)
+                        ))?.research.unwrap_or_default()
+                    },
                     benchmark: row.get("benchmark")?,
                     $($field: row.get(stringify!($field))?),+
                 })
@@ -866,21 +1060,14 @@ pub struct SingleFactorBenchmark {
 controlled_enum!(FactorSetStatus, "snake_case", Queued => "queued", Running => "running", Ready => "ready", Cancelled => "cancelled", Failed => "failed");
 controlled_enum!(FactorSetSourceKind,"snake_case",SeedImport=>"seed_import",Derived=>"derived",ModelPrune=>"model_prune",Manual=>"manual");
 controlled_enum!(FactorSetCombineOp,"snake_case",Union=>"union",Intersect=>"intersect",Subtract=>"subtract");
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FactorSetPriority {
-    #[default]
-    Fitness,
-    Ir,
-    AbsRankIcIr,
-    LowTurnover,
-}
 fn default_derived_kind() -> FactorSetSourceKind {
     FactorSetSourceKind::Derived
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FactorSetFilterSpec {
+    #[serde(flatten, deserialize_with = "read_flat_metrics")]
+    pub research: ResearchFilter,
     #[serde(default)]
     pub accepted_only: bool,
     pub parent_set_id: Option<i64>,
@@ -904,6 +1091,9 @@ pub struct FactorSetFilterSpec {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetItemSummary {
+    #[serde(flatten, deserialize_with = "read_flat_metrics")]
+    pub research: ResearchMetrics,
+    pub margin_bps: Option<f64>,
     pub factor_id: i64,
     pub name: Option<String>,
     pub description: Option<String>,
