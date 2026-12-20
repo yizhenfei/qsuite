@@ -265,11 +265,15 @@ impl Drop for RoundPermit<'_> {
 
 use crate::{ProtoError, WorkerHello, WorkerTelemetry};
 use qsuite_data_engine::{DataEngineError, LoadAdmission, LoadKey, LoadPlan, ManifestId};
-use std::{collections::HashSet, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 #[derive(Default)]
 struct AdmissionState {
-    memory_waiters: HashSet<u64>,
+    memory_waiters: HashMap<u64, Arc<AtomicU64>>,
     reserved: u64,
     flights: HashSet<LoadKey>,
     executing: usize,
@@ -277,6 +281,16 @@ struct AdmissionState {
     flight_waiting: usize,
     hits: u64,
     requests: u64,
+}
+impl AdmissionState {
+    // A detached reservation can still be released when every admission
+    // is waiting. Read live balances under the same lock as Reservation::drop.
+    fn waiting_bytes(&self) -> u64 {
+        self.memory_waiters
+            .values()
+            .map(|bytes| bytes.load(Ordering::Relaxed))
+            .sum()
+    }
 }
 pub struct IncrementalMemoryGuard {
     state: Mutex<AdmissionState>,
@@ -417,7 +431,7 @@ impl IncrementalMemoryGuard {
         t.memory_pressure = self.pressured(rss, safe, state.reserved);
         if state.waiting > 0 {
             t.wait_reason = Some("memory".into());
-            t.memory_waiters.extend(&state.memory_waiters);
+            t.memory_waiters.extend(state.memory_waiters.keys());
         }
         t.inflight_chunks = state.executing + state.waiting + state.flight_waiting;
     }
@@ -468,13 +482,13 @@ impl ChunkAdmission {
                     evicted = true;
                     continue;
                 }
-                let peers = state
-                    .reserved
-                    .saturating_sub(self.owned.load(Ordering::Relaxed));
-                // A detached reservation may still be released. Only break a cycle
-                // of blocked admissions after giving each peer a chance to run.
-                let stalled = waited && state.waiting > 0;
-                if state.executing == 1 && ((state.waiting == 0 && peers == 0) || stalled) {
+                let owned = self.owned.load(Ordering::Relaxed);
+                let peers = state.reserved.saturating_sub(owned);
+                // Only a reservation owner can break a cycle by returning.
+                let stalled = state.executing == 1
+                    && (state.waiting == 0 || waited)
+                    && (peers == 0 || (owned > 0 && peers == state.waiting_bytes()));
+                if stalled {
                     if peers == 0
                         && let Some(evict) = last_resort.take()
                     {
@@ -497,7 +511,7 @@ impl ChunkAdmission {
             let start = Instant::now();
             state.executing -= 1;
             state.waiting += 1;
-            state.memory_waiters.insert(self.req_id);
+            state.memory_waiters.insert(self.req_id, self.owned.clone());
             waited = true;
             state = g
                 .wake
@@ -874,6 +888,115 @@ mod admission_tests {
             assert!(waiter.join().unwrap().is_ok());
         });
     }
+    fn two_waiters_with_detached_reservation(load: bool, entry_mb: u64) {
+        let g = Arc::new(IncrementalMemoryGuard {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            safe_static: 1024 * MIB,
+            headroom: 0,
+            sample: Box::new(|| (512 * MIB, 1024 * MIB)),
+            evict: Box::new(|| {}),
+            last_resort: None,
+        });
+        let held = chunk(&g).reserve_private(448 * MIB).unwrap();
+        let requests = [2, 3].map(|id| g.enter(id, Arc::default(), Arc::default(), None));
+        let entries = requests
+            .each_ref()
+            .map(|r| r.reserve_entry(entry_mb * MIB).unwrap());
+        std::thread::scope(|scope| {
+            let workers = requests.each_ref().map(|r| {
+                scope.spawn(move || {
+                    if load {
+                        r.reserve(&mut || LoadPlan {
+                            peak_bytes: 128 * MIB,
+                            ..Default::default()
+                        })
+                        .map_err(|_| r.failure.lock().unwrap().take().unwrap())
+                    } else {
+                        r.reserve_private(128 * MIB)
+                    }
+                })
+            });
+            let started = Instant::now();
+            while g.lock_state().waiting != 2
+                && !workers.iter().any(|w| w.is_finished())
+                && started.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(160));
+            let early = workers.iter().filter(|w| w.is_finished()).count();
+            let reserved = g.lock_state().reserved;
+            drop(held);
+            let results = workers.map(|w| w.join().unwrap());
+            assert_eq!(
+                early,
+                0,
+                "errors: {:?}",
+                results.each_ref().map(|r| r.as_ref().err())
+            );
+            assert_eq!(reserved, (448 + entry_mb * 2) * MIB);
+            assert!(requests.iter().all(|r| !r.wait.lock().unwrap().is_zero()));
+            assert!(results.iter().all(Result::is_ok));
+            assert_eq!(g.lock_state().reserved, (256 + entry_mb * 2) * MIB);
+        });
+        drop(entries);
+        assert_eq!(g.lock_state().reserved, 0);
+    }
+
+    #[test]
+    fn private_waiters_wait_for_detached_reservation() {
+        two_waiters_with_detached_reservation(false, 0);
+    }
+
+    #[test]
+    fn load_waiters_wait_for_detached_reservation() {
+        two_waiters_with_detached_reservation(true, 0);
+    }
+
+    #[test]
+    fn waiters_with_entries_still_wait_for_detached_reservation() {
+        two_waiters_with_detached_reservation(true, 32);
+    }
+
+    #[test]
+    fn blocked_reservation_owners_break_cycle_and_release_capacity() {
+        let g = guard(Arc::default());
+        let requests = [1, 2].map(|id| g.enter(id, Arc::default(), Arc::default(), None));
+        let stops = requests.each_ref().map(|r| r.stop.clone());
+        let entries = requests
+            .each_ref()
+            .map(|r| r.reserve_entry(2 * GB).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for (r, entry) in requests.into_iter().zip(entries) {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let result = r.reserve_private(3 * GB);
+                    drop(entry);
+                    tx.send(result.map(drop)).unwrap();
+                });
+            }
+            let results = [0, 1].map(|_| rx.recv_timeout(Duration::from_secs(2)));
+            for stop in stops {
+                stop.store(true, Ordering::Release);
+            }
+            g.wake_waiters();
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|r| matches!(r, Ok(Err(ProtoError::InsufficientMemory(_)))))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                results.iter().filter(|r| matches!(r, Ok(Ok(())))).count(),
+                1
+            );
+        });
+        assert_eq!(g.lock_state().reserved, 0);
+    }
+
     #[test]
     fn concurrent_reservations_release_cancel_and_drain() {
         for action in 0..3 {
