@@ -3,15 +3,20 @@ set -euo pipefail
 
 for python in python3 python3.15 python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11; do
     if "$python" -c 'import sys; assert sys.version_info >= (3, 10)' >/dev/null 2>&1; then
-        exec "$python" - "$@" <<'PY'
+        exec "$python" /dev/fd/3 "$@" 3<<'PY'
 import argparse
+import hashlib
 import json
-from pathlib import Path
 import re
+import secrets
 import shlex
 import subprocess
 import sys
-
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from email.utils import parsedate_to_datetime
+from pathlib import Path
 
 STATUS_PREFIX = "status:"
 
@@ -36,18 +41,117 @@ class FlowError(RuntimeError):
     pass
 
 
-def run_cmd(cmd, *, capture=True):
-    result = subprocess.run(
-        cmd,
-        text=True,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-    )
+class Busy(FlowError):
+    pass
+
+
+LEASE_SECONDS = 30 * 60
+OP_SECONDS = 3 * 60
+REQUEST_SECONDS = 15
+operation_deadline = ContextVar("operation_deadline", default=None)
+QA_DESCRIPTION = re.compile(r"qsuite-qa-v1 (\d+) ([0-9a-f]{32}) ([0-9a-f]{32})")
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
+def request_timeout():
+    deadline = operation_deadline.get()
+    if deadline is None:
+        return None
+    if time.time() + REQUEST_SECONDS >= deadline:
+        raise FlowError("QA operation timed out; retry with the current claim")
+    return REQUEST_SECONDS
+
+
+def label_api(endpoint, *, method="GET", **fields):
+    cmd = ["gh", "api", "--include", "--method", method, endpoint]
+    for key, value in fields.items():
+        cmd.extend(["-f", f"{key}={value}"])
+    result = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=request_timeout() or REQUEST_SECONDS)
+    headers, _, payload = result.stdout.partition("\n\n")
+    status = re.match(r"HTTP/\S+ (\d+)", headers)
+    date = re.search(r"(?im)^date:\s*(.+)$", headers)
+    try:
+        data = json.loads(payload)
+        now = int(parsedate_to_datetime(date[1]).timestamp()) if date else int(time.time())
+    except (ValueError, TypeError, OverflowError):
+        raise FlowError(f"GitHub {method} {endpoint}: {result.stderr.strip() or 'invalid response'}")
+    if not status or not isinstance(data, dict):
+        raise FlowError(f"Invalid GitHub response for {endpoint}")
+    if status[1] == "404" and method == "GET":
+        return None, now
+    if status[1] == "422" and any(
+        isinstance(e, dict) and e.get("resource") == "Label" and e.get("field") == "name"
+        and e.get("code") == "already_exists" for e in data.get("errors") or ()
+    ):
+        raise Busy(f"label {fields.get('name')} already exists")
+    if result.returncode or status[1] not in ("200", "201") or data.get("errors"):
+        raise FlowError(f"GitHub {method} {endpoint}: {result.stderr.strip() or data.get('message') or data.get('errors')}")
+    return data, now
+
+
+def get_label(repo, name):
+    label, now = label_api(f"repos/{repo}/labels/{name}")
+    if label is not None and (label.get("name") != name or not label.get("node_id")):
+        raise FlowError(f"Unexpected label for {name}")
+    return label, now
+
+
+def create_label(repo, name, description):
+    label, now = label_api(f"repos/{repo}/labels", method="POST", name=name,
+                           color="8250df", description=description)
+    if not label.get("node_id") or label.get("name") != name or label.get("description") != description:
+        raise FlowError(f"Could not confirm creation of {name}")
+    return label, now
+
+
+def delete_label(label):
+    query = "mutation($id:ID!){deleteLabel(input:{id:$id}){clientMutationId}}"
+    result, _ = label_api("graphql", method="POST", query=query, id=label["node_id"])
+    if not (result.get("data") or {}).get("deleteLabel"):
+        raise FlowError(f"Could not confirm deletion of {label['name']}")
+
+
+def lease_fields(label):
+    match = QA_DESCRIPTION.fullmatch(label.get("description") or "")
+    if not match:
+        raise FlowError(f"Refusing to modify unrecognized label {label['name']}")
+    return int(match[1]), match[2], match[3]
+
+
+@contextmanager
+def qa_operation(repo, number, dry_run):
+    if dry_run:
+        yield
+        return
+    name = f"qa-op:{number}"
+    started = time.time()
+    old, now = get_label(repo, name)
+    if old:
+        expiry = re.fullmatch(r"qsuite-op-v1 (\d+)", old.get("description") or "")
+        if not expiry:
+            raise FlowError(f"Refusing to modify unrecognized label {name}")
+        if int(expiry[1]) > now:
+            raise Busy(f"QA operation in progress for #{number}")
+        delete_label(old)
+    op, _ = create_label(repo, name, f"qsuite-op-v1 {now + OP_SECONDS}")
+    deadline = operation_deadline.set(started + OP_SECONDS - 2)
+    try:
+        yield
+    finally:
+        operation_deadline.reset(deadline)
+        delete_label(op)
+
+
+def run_cmd(cmd):
+    result = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=request_timeout())
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
         joined = " ".join(shlex.quote(part) for part in cmd)
         raise FlowError(f"command failed ({joined}): {detail}")
-    return result.stdout if capture else ""
+    return result.stdout
 
 
 def gh_cmd(repo, *args, dry_run=False, mutating=False):
@@ -87,7 +191,7 @@ def resolve_commit(commit_ref, *, skip_check=False):
         raise FlowError("--commit cannot be empty")
     if skip_check:
         return commit_ref
-    out = run_cmd(["git", "rev-parse", "--verify", f"{commit_ref}^{{commit}}"]).strip()
+    out = run_cmd(["git", "rev-parse", "--verify", "--end-of-options", f"{commit_ref}^{{commit}}"]).strip()
     return out[:12]
 
 
@@ -163,26 +267,17 @@ def current_status_labels(issue):
     return [name for name in current_labels(issue) if name.startswith(STATUS_PREFIX)]
 
 
-def extract_latest_ready_commit(comments):
-    latest = None
+def workflow_markers(comments, trusted):
     for comment in comments or ():
-        body = comment.get("body") or ""
-        for action, attrs in MARKER_RE.findall(body):
-            if action == "ready-for-qa":
-                match = re.search(r"\bcommit=([0-9a-fA-F]{7,40})\b", attrs)
-                if match:
-                    latest = match.group(1)
-    return latest
+        if (comment.get("author") or {}).get("login") not in trusted:
+            continue
+        marker = MARKER_RE.match(comment.get("body") or "")
+        if marker:
+            yield comment, *marker.groups()
 
 
-def count_verify_failures(comments):
-    total = 0
-    for comment in comments or ():
-        body = comment.get("body") or ""
-        for action, _ in MARKER_RE.findall(body):
-            if action == "verify-fail":
-                total += 1
-    return total
+def count_verify_failures(comments, trusted):
+    return sum(action == "verify-fail" for _, action, _ in workflow_markers(comments, trusted))
 
 
 def extract_design_state(comments):
@@ -248,7 +343,7 @@ def post_comment(repo, number, marker, body, *, dry_run=False):
         print(f"[dry-run] gh issue comment {number} -R {repo} (marker='{marker}', head={first_line!r})")
         return
     cmd = ["gh", "issue", "comment", str(number), "-R", repo, "--body-file", "-"]
-    result = subprocess.run(cmd, input=payload, text=True, capture_output=True)
+    result = subprocess.run(cmd, check=False, input=payload, text=True, capture_output=True, timeout=request_timeout())
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
         raise FlowError(f"failed to comment on issue #{number}: {detail}")
@@ -278,7 +373,8 @@ def cmd_queue(args, repo, trusted_logins):
         raise FlowError("--stage is only valid with --role rd")
 
     fields = "number,title,labels,updatedAt,author,comments"
-    out = gh_cmd(repo, "issue", "list", "--state", "open", "--limit", str(args.limit), "--json", fields)
+    filters = ["--label", "status:ready-for-qa"] if args.role == "qa" else []
+    out = gh_cmd(repo, "issue", "list", "--state", "open", *filters, "--limit", str(args.limit), "--json", fields)
     issues = json.loads(out)
 
     rows = []
@@ -307,7 +403,11 @@ def cmd_queue(args, repo, trusted_logins):
             if args.stage != "all" and stage != args.stage:
                 continue
         elif args.role == "qa":
-            if status != "status:ready-for-qa":
+            if statuses != ["status:ready-for-qa"]:
+                continue
+            lock = next((item for item in issue["labels"] if item["name"] == f"qa-lock:{issue['number']}"), None)
+            lease = lock and QA_DESCRIPTION.fullmatch(lock.get("description") or "")
+            if lease and int(lease[1]) > time.time():
                 continue
             priority = 0
         else:
@@ -327,8 +427,8 @@ def cmd_queue(args, repo, trusted_logins):
                 "labels": labels,
                 "design_doc": design["doc"],
                 "design_approved": design["approved"],
-                "target_commit": extract_latest_ready_commit(comments),
-                "rejections": count_verify_failures(comments),
+                "target_commit": qa_round(issue, trusted_logins)[0],
+                "rejections": count_verify_failures(comments, trusted_logins),
                 "updated_at": issue.get("updatedAt"),
                 "title": issue["title"],
             }
@@ -380,7 +480,7 @@ def cmd_claim(args, repo, trusted_logins):
             print(f"Claimed #{args.number} -> status:in-progress")
 
 
-def cmd_release(args, repo, _trusted_logins):
+def cmd_release(args, repo, trusted_logins):
     issue = fetch_issue(repo, args.number)
     if issue["state"] != "OPEN":
         raise FlowError(f"issue #{args.number} is {issue['state']}, cannot release")
@@ -388,7 +488,7 @@ def cmd_release(args, repo, _trusted_logins):
         target = args.to
     else:
         comments = issue.get("comments")
-        if count_verify_failures(comments) > 0:
+        if count_verify_failures(comments, trusted_logins) > 0:
             target = "status:reopened"
         elif "enhancement" in current_labels(issue) and not extract_design_state(comments)["approved"]:
             target = "status:needs-design"
@@ -453,66 +553,154 @@ def cmd_ready_for_qa(args, repo, trusted_logins):
     if issue["state"] != "OPEN":
         raise FlowError(f"issue #{args.number} is {issue['state']}; reopen it before submitting to QA")
     check_trusted_author(issue, trusted_logins, allow_untrusted=args.allow_untrusted)
-    if "enhancement" in current_labels(issue) and not args.skip_design_check:
-        if not extract_design_state(issue.get("comments"))["approved"]:
-            raise FlowError(
-                f"enhancement issue #{args.number} has no active design-approved record; "
-                "write docs/design/ and run 'submit-design', wait for user confirmation, "
-                "and run 'approve-design' first (or pass --skip-design-check only if explicitly waived)"
-            )
+    if ("enhancement" in current_labels(issue) and not args.skip_design_check
+            and not extract_design_state(issue.get("comments"))["approved"]):
+        raise FlowError(
+            f"enhancement issue #{args.number} has no active design-approved record; "
+            "write docs/design/ and run 'submit-design', wait for user confirmation, "
+            "and run 'approve-design' first (or pass --skip-design-check only if explicitly waived)"
+        )
     post_comment(repo, args.number, f"ready-for-qa commit={sha}", body, dry_run=args.dry_run)
     edit_status_label(repo, issue, "status:ready-for-qa", dry_run=args.dry_run)
     if not args.dry_run:
         print(f"Marked #{args.number} -> status:ready-for-qa (commit {sha})")
 
 
-def cmd_verify_pass(args, repo, _trusted_logins):
-    sha = resolve_commit(args.commit, skip_check=args.skip_commit_check)
-    body = read_body(args)
-    issue = fetch_issue(repo, args.number)
-    post_comment(repo, args.number, f"verify-pass commit={sha}", body, dry_run=args.dry_run)
-    edit_status_label(repo, issue, None, dry_run=args.dry_run)
-    if issue["state"] == "OPEN":
-        gh_cmd(
-            repo,
-            "issue",
-            "close",
-            str(args.number),
-            "--reason",
-            "completed",
-            dry_run=args.dry_run,
-            mutating=True,
-        )
-    if not args.dry_run:
-        print(f"Verified and closed #{args.number} at commit {sha}")
+def qa_round(issue, trusted):
+    target = revision = report = None
+    for comment, action, attrs in workflow_markers(issue.get("comments"), trusted):
+        fields = dict(part.split("=", 1) for part in attrs.split() if "=" in part)
+        sha = fields.get("commit", "").lower()
+        if action == "ready-for-qa":
+            identity = comment.get("id") or comment.get("url")
+            target = sha if identity and re.fullmatch(r"[0-9a-f]{7,40}", sha) else None
+            revision = digest(f"{identity}:{sha}") if target else None
+            report = None
+        elif action in ("verify-pass", "verify-fail") and revision and fields.get("qa") == revision:
+            report = (action, sha, fields.get("escalated") == "needs-human")
+    return target, revision, report
 
 
-def cmd_verify_fail(args, repo, _trusted_logins):
-    sha = resolve_commit(args.commit, skip_check=args.skip_commit_check)
-    body = read_body(args)
-    issue = fetch_issue(repo, args.number)
-    prior_fails = count_verify_failures(issue.get("comments"))
-    total_fails = prior_fails + 1
-    escalate = total_fails >= args.max_rejections
+def require_ready(issue):
+    if issue["state"] != "OPEN" or current_status_labels(issue) != ["status:ready-for-qa"]:
+        raise FlowError(f"issue #{issue['number']} must be open with only status:ready-for-qa")
 
-    if escalate:
-        target = "status:needs-human"
-        marker = f"verify-fail commit={sha} round={total_fails} escalated=needs-human"
-        body = (
-            f"{body}\n\n"
-            f"> 自动流转熔断：累计 QA 验收未通过已达 {total_fails} 次（阈值 {args.max_rejections}），"
-            "自动转为 `status:needs-human` 等待人工裁决。"
-        )
+
+def finish_report(repo, issue, lock, report, dry_run):
+    action, sha, escalated = report
+    number = issue["number"]
+    if action == "verify-pass":
+        if issue["state"] == "OPEN":
+            gh_cmd(repo, "issue", "close", str(number), "--reason", "completed", dry_run=dry_run, mutating=True)
+        target = None
     else:
-        target = "status:reopened"
-        marker = f"verify-fail commit={sha} round={total_fails}"
+        target = "status:needs-human" if escalated else "status:reopened"
+    edit_status_label(repo, issue, target, dry_run=dry_run)
+    if not dry_run:
+        if lock:
+            delete_label(lock)
+        print(f"{action} #{number} at {sha} -> {target or 'closed'}", file=sys.stderr)
 
-    if issue["state"] != "OPEN":
-        gh_cmd(repo, "issue", "reopen", str(args.number), dry_run=args.dry_run, mutating=True)
-    post_comment(repo, args.number, marker, body, dry_run=args.dry_run)
-    edit_status_label(repo, issue, target, dry_run=args.dry_run)
-    if not args.dry_run:
-        print(f"Rejected #{args.number} (round {total_fails}) -> {target}")
+
+def acquire_qa(args, repo, trusted, issue, lock, now, revision, target, report):
+    if lock:
+        expires, _, _ = lease_fields(lock)
+        if expires > now:
+            raise Busy(f"issue #{args.number} is already claimed for QA")
+    if report:
+        finish_report(repo, issue, lock, report, args.dry_run)
+        return 4
+    if args.dry_run:
+        print(f"[dry-run] would claim #{args.number} at {target}", file=sys.stderr)
+        return 0
+    if lock:
+        delete_label(lock)
+    token = secrets.token_hex(24)
+    name = f"qa-lock:{args.number}"
+    description = f"qsuite-qa-v1 {now + LEASE_SECONDS} {digest(token)} {revision}"
+    lock, _ = create_label(repo, name, description)
+    try:
+        gh_cmd(repo, "issue", "edit", str(args.number), "--add-label", name)
+        fresh = fetch_issue(repo, args.number)
+        require_ready(fresh)
+        if name not in current_labels(fresh) or qa_round(fresh, trusted) != (target, revision, None):
+            raise FlowError("Issue or submission changed during QA claim")
+    except (FlowError, subprocess.TimeoutExpired):
+        delete_label(lock)
+        raise
+    print(f"Claimed #{args.number} for 30 minutes at commit={target}", file=sys.stderr)
+    print(token)
+    return 0
+
+
+def cmd_qa(args, repo, trusted):
+    action = args.subcommand
+    if action.startswith("verify-"):
+        body = read_body(args)
+        sha = resolve_commit(args.commit, skip_check=args.skip_commit_check)
+    with qa_operation(repo, args.number, args.dry_run):
+        issue = fetch_issue(repo, args.number)
+        lock, now = get_label(repo, f"qa-lock:{args.number}")
+        target, revision, report = qa_round(issue, trusted)
+        if action == "qa-claim":
+            require_ready(issue)
+            check_trusted_author(issue, trusted, allow_untrusted=args.allow_untrusted)
+            if not revision:
+                raise FlowError("No valid ready-for-qa submission from a repository collaborator")
+            return acquire_qa(args, repo, trusted, issue, lock, now, revision, target, report)
+
+        if not lock:
+            raise FlowError(f"No active QA claim for #{args.number}")
+        expires, owner, expected = lease_fields(lock)
+        if expires <= now or not secrets.compare_digest(owner, digest(args.claim)):
+            raise FlowError("QA claim expired or owned by another session")
+        if action == "qa-release":
+            if report and revision == expected:
+                raise FlowError("Report already posted; retry the original verification")
+            if not args.dry_run:
+                delete_label(lock)
+            return
+        if expected != revision or lock["name"] not in current_labels(issue):
+            raise FlowError("QA claim no longer matches the latest submission")
+        if report:
+            if action == "qa-renew" or report[:2] != (action, sha):
+                raise FlowError("A different QA report is already recorded for this submission")
+            final_status = [] if action == "verify-pass" else ["status:needs-human" if report[2] else "status:reopened"]
+            if current_status_labels(issue) not in (["status:ready-for-qa"], final_status):
+                raise FlowError("Issue changed after the QA report")
+            if issue["state"] != "OPEN" and action != "verify-pass":
+                raise FlowError("Cannot reject a closed issue")
+            return finish_report(repo, issue, lock, report, args.dry_run)
+
+        require_ready(issue)
+        if action == "qa-renew":
+            description = f"qsuite-qa-v1 {now + LEASE_SECONDS} {owner} {revision}"
+            if not args.dry_run:
+                query = ("mutation($id:ID!,$description:String!){updateLabel(input:"
+                         "{id:$id,description:$description}){label{id description}}}")
+                data, _ = label_api("graphql", method="POST", query=query, id=lock["node_id"], description=description)
+                update = (data.get("data") or {}).get("updateLabel") or {}
+                updated = update.get("label") or {}
+                if updated.get("id") != lock["node_id"] or updated.get("description") != description:
+                    raise FlowError("Could not confirm QA renewal")
+            return
+
+        if args.skip_commit_check:
+            if sha.lower() != target:
+                raise FlowError("--skip-commit-check requires the exact target SHA")
+        else:
+            run_cmd(["git", "merge-base", "--is-ancestor", target, sha])
+        marker = f"{action} commit={sha} qa={revision}"
+        escalated = False
+        if action == "verify-fail":
+            total = count_verify_failures(issue.get("comments"), trusted) + 1
+            marker += f" round={total}"
+            escalated = total >= args.max_rejections
+            if escalated:
+                marker += " escalated=needs-human"
+                body += f"\n\n> 累计 {total} 次验收未通过，已转为 status:needs-human，等待人工裁决。"
+        post_comment(repo, args.number, marker, body, dry_run=args.dry_run)
+        finish_report(repo, issue, lock, (action, sha, escalated), args.dry_run)
 
 
 def cmd_needs_human(args, repo, _trusted_logins):
@@ -527,7 +715,7 @@ def cmd_needs_human(args, repo, _trusted_logins):
 
 
 def build_parser():
-    common = argparse.ArgumentParser(add_help=False)
+    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     common.add_argument("-R", "--repo", metavar="OWNER/REPO", help="GitHub repository (default: current repo)")
     common.add_argument("--dry-run", action="store_true", help="Print mutating gh commands without executing")
 
@@ -591,6 +779,14 @@ def build_parser():
     p_rqa.add_argument("--allow-untrusted", action="store_true")
     add_body_args(p_rqa)
 
+    qa_claim = sub.add_parser("qa-claim", parents=[common], help="Claim a ready issue for 30 minutes. Prints the private claim token")
+    qa_claim.add_argument("number", type=int)
+    qa_claim.add_argument("--allow-untrusted", action="store_true")
+    for name, help_text in (("qa-renew", "Extend a live QA claim"), ("qa-release", "Return an unfinished claim to QA")):
+        command = sub.add_parser(name, parents=[common], help=help_text)
+        command.add_argument("number", type=int)
+        command.add_argument("--claim", required=True)
+
     p_pass = sub.add_parser("verify-pass", parents=[common], help="Post QA verification report, clear status:*, and close issue")
     p_pass.add_argument("number", type=int)
     p_pass.add_argument("--commit", required=True, help="Verified Git commit SHA")
@@ -603,6 +799,8 @@ def build_parser():
     p_fail.add_argument("--skip-commit-check", action="store_true")
     p_fail.add_argument("--max-rejections", type=int, default=2, help="Escalate to status:needs-human on Nth rejection (default: 2)")
     add_body_args(p_fail)
+    for command in (p_pass, p_fail):
+        command.add_argument("--claim", required=True, help="Private token from qa-claim")
 
     p_human = sub.add_parser("needs-human", parents=[common], help="Escalate ambiguous or blocked issue to status:needs-human")
     p_human.add_argument("number", type=int)
@@ -613,7 +811,7 @@ def build_parser():
 
 def main():
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(namespace=argparse.Namespace(repo=None, dry_run=False))
     try:
         repo, trusted_logins = resolve_repo_meta(args.repo)
         dispatch = {
@@ -624,18 +822,40 @@ def main():
             "submit-design": cmd_submit_design,
             "approve-design": cmd_approve_design,
             "ready-for-qa": cmd_ready_for_qa,
-            "verify-pass": cmd_verify_pass,
-            "verify-fail": cmd_verify_fail,
+            "qa-claim": cmd_qa,
+            "qa-renew": cmd_qa,
+            "qa-release": cmd_qa,
+            "verify-pass": cmd_qa,
+            "verify-fail": cmd_qa,
             "needs-human": cmd_needs_human,
         }
-        dispatch[args.subcommand](args, repo, trusted_logins)
+        command = dispatch[args.subcommand]
+        if command is not cmd_qa and hasattr(args, "number"):
+            issue = fetch_issue(repo, args.number)
+            name = f"qa-lock:{args.number}"
+            if "status:ready-for-qa" in current_labels(issue) or name in current_labels(issue):
+                with qa_operation(repo, args.number, args.dry_run):
+                    lock, now = get_label(repo, name)
+                    if lock:
+                        if lease_fields(lock)[0] > now:
+                            raise Busy(f"issue #{args.number} is under QA verification")
+                        if not args.dry_run:
+                            delete_label(lock)
+                    return command(args, repo, trusted_logins)
+        return command(args, repo, trusted_logins)
+    except Busy as err:
+        print(f"busy: {err}", file=sys.stderr)
+        return 3
+    except subprocess.TimeoutExpired:
+        print("error: GitHub request timed out; check the issue before retrying", file=sys.stderr)
+        return 1
     except FlowError as err:
         print(f"error: {err}", file=sys.stderr)
         sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
 PY
     fi
 done

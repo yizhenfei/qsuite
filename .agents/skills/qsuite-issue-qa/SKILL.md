@@ -24,13 +24,27 @@ description: >-
 
 ## 1. 模式 A：独立回归验收（Verify Queue）
 
-当用户要求“验收待测工单”、“跑 QA 队列”或指定验收某个 `#<id>` 时执行：
+当用户要求“验收待测工单”、“跑 QA 队列”或指定验收某个 `#<id>` 时执行。队列模式每次串行验收一单，完成后重新查询，直至没有可认领工单。指定单号时仅处理该单。定时唤醒由用户配置的调度负责，本 Skill 不自行创建定时任务。
 
-### 步骤 1：获取待验队列与目标版本
+### 步骤 1：获取待验队列并认领
 ```bash
-scripts/gh-issue-flow.sh queue --role qa
-gh issue view <id> --comments
+scripts/gh-issue-flow.sh queue --role qa --json
 ```
+
+- 每张单必须先执行 `qa-claim <id>`，指定单号和共用 GitHub 账号的会话也遵循此要求。禁止使用 RD 的 `claim` / `release` 代替 QA 认领。
+- 成功时标准输出仅包含本次不透明凭据，标准错误显示目标提交。将凭据保存到权限为 `600` 的会话临时文件，记录其绝对路径。不要打印凭据、写入 Issue 或仓库文件。后续命令每次显式引用该文件，不依赖上一次终端调用的环境变量。
+
+```bash
+umask 077
+qa_claim_dir="$(mktemp -d)"
+scripts/gh-issue-flow.sh qa-claim <id> > "$qa_claim_dir/claim"
+qa_claim_status=$?
+printf 'claim status=%s, session directory=%s\n' "$qa_claim_status" "$qa_claim_dir"
+```
+
+- 仅退出码 `0` 允许开始验收。退出码 `3` 表示其他会话已占用或正在处理，跳过该单。退出码 `4` 表示脚本已补完上一轮回写，重新查询队列。其他错误应报告并在本轮跳过该单，避免反复认领同一张阻塞单。
+- 认领后执行 `gh issue view <id> --comments`，以本次认领的提测轮次与目标提交为验收对象。后续命令中的 `/absolute/qa-session/claim` 均替换为实际凭据文件路径。
+- 保留一份支持本协议的脚本绝对路径。若测试 worktree 需要检出旧提交，继续使用该脚本操作工单，防止旧版脚本绕过凭据检查。
 - 记录原单的复现步骤、预期不变量，以及 RD 在 `ready-for-qa` 评论中标注的修复/交付 `commit=<sha>`。
 - 若为 `enhancement` 需求单，同时核对 `design-proposal` / `design-approved` 评论引用的 `docs/design/*.md` 设计文档及 Issue 正文中的「最小验收样例」。
 - **独立判断原则**：RD 的根因或实现说明仅用于辅助定位邻近风险面，**不得被 RD 的解释说服而跳过实测**。
@@ -39,7 +53,18 @@ gh issue view <id> --comments
 - 将当前测试 worktree 检出到最新 `origin/main`（或 RD 指定的待测分支），确认 `git merge-base --is-ancestor <fix_sha> HEAD` 成立，记录当前实测 `HEAD` 短哈希。
 - 重新编译待测二进制（及前端产物 `npm --prefix web run build`，若涉及 Web UI / 静态托管），**显式调用当前 worktree `target/` 下的产物**（注意 `qsuited` 托管本机 `qworker` 时 Debug/Release 构建模式需一致，切勿误调 `$PATH` 中 `~/.local/bin` 的旧版本）。
 
-### 步骤 3：原单复现 / 最小验收样例实测 + 同族邻近边界抽检
+### 步骤 3：续期并执行实测
+
+认领租期为 30 分钟。会话执行测试时，每 10 分钟主动续期一次。长时间构建或测试应使用可轮询的命令执行方式，在轮询间隙续期。
+
+```bash
+scripts/gh-issue-flow.sh qa-renew <id> --claim "$(cat /absolute/qa-session/claim)"
+```
+
+- 不创建脱离会话持续运行的后台续期循环。会话中断后停止续期，租期到期后其他 QA 可通过 `qa-claim` 自动接手。
+- 续期失败时停止推进验收，核对锁归属。确认失锁后终止自己启动的测试子进程，禁止再回写。旧会话不得重新认领后直接提交旧结果，新的认领必须重新执行本轮实测。
+- 环境阻塞或主动中止时执行 `qa-release <id> --claim "$(cat /absolute/qa-session/claim)"`，释放后清理自己的进程与临时文件。此类情况不计为验收失败。
+
 1. **核心实测**：
    - **Bug 单（原路径回归）**：在全新隔离沙盒中严格重放原单复现步骤，核对退出码、返回 JSON / CSV 字段、数据库落盘状态与页面展示是否完全符合预期。
    - **Enhancement 需求单（最小验收样例与设计契约）**：在全新隔离沙盒中用真实构建产物端到端跑通 Issue 中的「最小验收样例」，核对已确认 `docs/design/*.md` 声明的接口签名、物理量纲/定点精度、边界语义（缺失值、停牌、预热期、Point-in-Time、权限拦截）及文档一致性。
@@ -49,9 +74,13 @@ gh issue view <id> --comments
    - **市场微观规则边界**：涉及交易/行情时，交叉抽检沪深主板（100 股整手）、科创板（`688*`）、场内 ETF（`all-etf`）、零股清仓与停牌/首日边界。
 
 ### 步骤 4：回写结论并流转状态
+
+- 回写前核对本次认领仍有效、提测轮次未变化，实测提交包含目标提交。相同提交重新提测也需要重新验收。
+- `verify-pass` / `verify-fail` 成功后自动释放认领，再清理凭据文件和本轮临时资源。
+- 报告已发布但后续状态操作失败时，保留凭据并重试同一命令，由脚本补完流转。此时不得执行 `qa-release`，也不得切换验收结论或重复累计失败次数。
 - **全部通过**：提交实测报告（自动清空 `status:*` 并以 `completed` 关闭 Issue）：
   ```bash
-  scripts/gh-issue-flow.sh verify-pass <id> --commit "$(git rev-parse --short HEAD)" --body-file - <<'EOF'
+  scripts/gh-issue-flow.sh verify-pass <id> --claim "$(cat /absolute/qa-session/claim)" --commit "$(git rev-parse --short HEAD)" --body-file - <<'EOF'
   独立验收通过（验证提交 `<sha>`，环境：`<OS/Arch + 沙盒类型>`）。
 
   - **原复现回归 / 最小验收样例实测**：<简述关键命令/接口实测结果与核对指标>
@@ -60,7 +89,7 @@ gh issue view <id> --comments
   ```
 - **仍可复现、修复不完整或引入回归**：附确定性失败证据打回（脚本在累计第 2 次打回时会自动熔断升级为 `status:needs-human`）：
   ```bash
-  scripts/gh-issue-flow.sh verify-fail <id> --commit "$(git rev-parse --short HEAD)" --body-file - <<'EOF'
+  scripts/gh-issue-flow.sh verify-fail <id> --claim "$(cat /absolute/qa-session/claim)" --commit "$(git rev-parse --short HEAD)" --body-file - <<'EOF'
   独立验收未通过（验证提交 `<sha>`，环境：`<OS/Arch + 沙盒类型>`）。
 
   ### 未通过现象与复现
