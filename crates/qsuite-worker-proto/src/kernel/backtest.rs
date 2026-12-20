@@ -180,27 +180,25 @@ impl KernelSession<'_> {
         file.write_all(bytes)?;
         drop(file.persist(&path).map_err(|e| e.error)?);
         check_stop(stop)?;
-        let (manifest_id, first_date, last_date) =
-            MarketSnapshotBase::resolve_window(store, start, end, config.lookback_days)
-                .map_err(config_error)?;
+        let window = MarketSnapshotBase::resolve_window(store, start, end, config.lookback_days)
+            .map_err(config_error)?;
         let market_key = MarketSnapshotKey {
-            manifest_id,
-            first_date,
-            last_date,
+            manifest_id: window.manifest_id,
+            first_date: window.first_date,
+            last_date: window.last_date,
         };
         let (base, origin) = market_cache.get_or_load(market_key, admission, stop, || {
-            let days = (last_date.days_since_epoch() - first_date.days_since_epoch()).max(1) as u64;
-            let trading_days = days.saturating_mul(5) / 7;
-            // Compact SoA base uses 97 B/cell; reserve 112 B/cell for transient load buffers.
-            let reserve = trading_days
-                .max(1)
+            // Compact SoA base uses 97 B/cell; reserve 112 B/cell for transient load buffers
+            // using the exact trading-day count from the calendar.
+            let reserve = (window.loaded_trading_days.max(1) as u64)
                 .saturating_mul(security_count_hint as u64)
                 .saturating_mul(112);
             let _held = admission
                 .filter(|_| reserve > 0)
                 .map(|a| a.reserve_private(reserve))
                 .transpose()?;
-            MarketSnapshotBase::load_range(store, first_date, last_date).map_err(config_error)
+            MarketSnapshotBase::load_range(store, window.first_date, window.last_date)
+                .map_err(config_error)
         })?;
         if origin == MarketLoadOrigin::Miss {
             enforce_budget();

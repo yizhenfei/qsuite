@@ -586,7 +586,7 @@ impl ComputeKernel {
         } = context;
         let admission = guard.enter(req_id, stop.clone(), drain, manifest);
         let bytes = self.estimate_private_bytes(&request)?;
-        let held = admission.reserve_private(bytes);
+        let held = admission.reserve_entry(bytes);
         stats.memory_wait_ms = admission.wait.lock().unwrap().as_millis() as u64;
         let _private = held?;
         let initial_wait = *admission.wait.lock().unwrap();

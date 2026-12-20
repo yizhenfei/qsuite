@@ -198,6 +198,16 @@ impl IndexBase {
     }
 }
 
+/// Resolved snapshot identity and exact trading-day counts for a backtest window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketWindowMeta {
+    pub manifest_id: String,
+    pub first_date: TradeDate,
+    pub last_date: TradeDate,
+    pub loaded_trading_days: usize,
+    pub eval_trading_days: usize,
+}
+
 /// Immutable, snapshot-isolated, compact fixed-point market base shared across concurrent backtests.
 pub struct MarketSnapshotBase {
     manifest_id: String,
@@ -228,13 +238,14 @@ impl MarketSnapshotBase {
         self.heap_bytes
     }
 
-    /// Resolves `(manifest_id, first_date_with_lookback, last_date)` without loading bar tables.
+    /// Resolves snapshot identity, lookback-extended bounds, and exact trading-day counts
+    /// without loading bar tables.
     pub fn resolve_window(
         store: &DataStore,
         start_date: TradeDate,
         end_date: TradeDate,
         lookback_days: usize,
-    ) -> Result<(String, TradeDate, TradeDate), BacktestError> {
+    ) -> Result<MarketWindowMeta, BacktestError> {
         validate_dates(start_date, end_date)?;
         let manifest_id = manifest_digest(store)?;
         let calendar = store.read_trading_calendar()?;
@@ -244,9 +255,14 @@ impl MarketSnapshotBase {
         if start == end {
             return Err(BacktestError::EmptyTradingRange);
         }
-        let first = dates[start.saturating_sub(lookback_days)];
-        let last = dates[end - 1];
-        Ok((manifest_id, first, last))
+        let first_idx = start.saturating_sub(lookback_days);
+        Ok(MarketWindowMeta {
+            manifest_id,
+            first_date: dates[first_idx],
+            last_date: dates[end - 1],
+            loaded_trading_days: end - first_idx,
+            eval_trading_days: end - start,
+        })
     }
 
     /// Loads an immutable compact market base covering `[first_date, last_date]` inclusive.
@@ -453,9 +469,9 @@ impl MarketView {
         lookback_days: usize,
         benchmark: Option<SecurityId>,
     ) -> Result<Self, BacktestError> {
-        let (_, first, last) =
+        let window =
             MarketSnapshotBase::resolve_window(store, start_date, end_date, lookback_days)?;
-        let base = MarketSnapshotBase::load_range(store, first, last)?;
+        let base = MarketSnapshotBase::load_range(store, window.first_date, window.last_date)?;
         Self::from_base(base, store, start_date, end_date, lookback_days, benchmark)
     }
 

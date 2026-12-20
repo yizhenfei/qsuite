@@ -95,33 +95,39 @@ impl MarketFlight {
         stop: &AtomicBool,
         admission: Option<&ChunkAdmission>,
     ) -> Result<Option<Arc<MarketSnapshotBase>>, ProtoError> {
-        let _park = admission.map(ChunkAdmission::park_for_flight);
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match &*s {
-                FlightOutcome::Ready(base) => return Ok(Some(Arc::clone(base))),
-                FlightOutcome::Aborted => return Ok(None),
-                FlightOutcome::Failed(failure) => {
-                    let failure = match failure {
-                        FlightFailure::Config(msg) => FlightFailure::Config(msg.clone()),
-                        FlightFailure::InsufficientMemory(msg) => {
-                            FlightFailure::InsufficientMemory(msg.clone())
-                        }
-                        FlightFailure::Storage(msg) => FlightFailure::Storage(msg.clone()),
-                    };
-                    return Err(failure.into_error());
+        let park = admission.map(ChunkAdmission::park_for_flight);
+        let value = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match &*s {
+                    FlightOutcome::Ready(base) => break Ok(Some(Arc::clone(base))),
+                    FlightOutcome::Aborted => break Ok(None),
+                    FlightOutcome::Failed(failure) => {
+                        let failure = match failure {
+                            FlightFailure::Config(msg) => FlightFailure::Config(msg.clone()),
+                            FlightFailure::InsufficientMemory(msg) => {
+                                FlightFailure::InsufficientMemory(msg.clone())
+                            }
+                            FlightFailure::Storage(msg) => FlightFailure::Storage(msg.clone()),
+                        };
+                        break Err(failure.into_error());
+                    }
+                    FlightOutcome::Pending => {}
                 }
-                FlightOutcome::Pending => {}
+                if stop.load(Ordering::Acquire) {
+                    break Err(ProtoError::Cancelled);
+                }
+                s = self
+                    .wake
+                    .wait_timeout(s, Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
-            if stop.load(Ordering::Acquire) {
-                return Err(ProtoError::Cancelled);
-            }
-            s = self
-                .wake
-                .wait_timeout(s, Duration::from_millis(50))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+        }?;
+        if let Some(park) = park {
+            park.resume()?;
         }
+        Ok(value)
     }
 }
 
@@ -485,8 +491,8 @@ mod tests {
         let d2: TradeDate = "2024-01-03".parse().unwrap();
         let d3: TradeDate = "2024-01-04".parse().unwrap();
         let (_dir, store) = make_store(&[d1, d2, d3], "10.00");
-        let (manifest1, first, last) =
-            MarketSnapshotBase::resolve_window(&store, d1, d3, 0).unwrap();
+        let w1 = MarketSnapshotBase::resolve_window(&store, d1, d3, 0).unwrap();
+        let (manifest1, first, last) = (w1.manifest_id, w1.first_date, w1.last_date);
 
         let cache = Arc::new(MarketSnapshotCache::new());
         let loads = Arc::new(AtomicUsize::new(0));
@@ -631,7 +637,8 @@ mod tests {
             });
         }
         store.publish_market_tables(&[], &by_year, true).unwrap();
-        let (manifest2, f2, l2) = MarketSnapshotBase::resolve_window(&store, d1, d3, 0).unwrap();
+        let w2 = MarketSnapshotBase::resolve_window(&store, d1, d3, 0).unwrap();
+        let (manifest2, f2, l2) = (w2.manifest_id, w2.first_date, w2.last_date);
         assert_ne!(manifest2, manifest1);
         let (new_base, new_origin) = cache
             .get_or_load(
@@ -659,8 +666,8 @@ mod tests {
         let d1: TradeDate = "2024-01-02".parse().unwrap();
         let d2: TradeDate = "2024-01-03".parse().unwrap();
         let (_dir, store) = make_store(&[d1, d2], "12.00");
-        let (manifest_id, first, last) =
-            MarketSnapshotBase::resolve_window(&store, d1, d2, 0).unwrap();
+        let w = MarketSnapshotBase::resolve_window(&store, d1, d2, 0).unwrap();
+        let (manifest_id, first, last) = (w.manifest_id, w.first_date, w.last_date);
 
         let panel_cache = Arc::new(qsuite_eval::DedupPanelCache::new(1024 * 1024));
         let raw_panel = qsuite_eval::NeutralizedPanel::from_rows(
@@ -703,5 +710,61 @@ mod tests {
         kernel.enforce_shared_cache_budget(base_bytes);
         assert_eq!(panel_cache.len(), 0);
         assert_eq!(kernel.market_cache.len(), 1);
+    }
+
+    #[test]
+    fn market_cache_four_concurrent_tight_512m_guard_succeeds_without_cascade_oom() {
+        let d1: TradeDate = "2024-01-02".parse().unwrap();
+        let d2: TradeDate = "2024-01-03".parse().unwrap();
+        let (_dir, store) = make_store(&[d1, d2], "12.00");
+        let w = MarketSnapshotBase::resolve_window(&store, d1, d2, 0).unwrap();
+        let guard = crate::memory::IncrementalMemoryGuard::test_tight_512m_guard();
+        let cache = Arc::new(MarketSnapshotCache::new());
+        let key = MarketSnapshotKey {
+            manifest_id: w.manifest_id,
+            first_date: w.first_date,
+            last_date: w.last_date,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mib = 1024 * 1024u64;
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4u64)
+                .map(|i| {
+                    let guard = guard.clone();
+                    let cache = cache.clone();
+                    let key = key.clone();
+                    let stop = stop.clone();
+                    let store = &store;
+                    scope.spawn(move || {
+                        let adm = guard.enter(i + 1, stop.clone(), Arc::default(), None);
+                        let _entry = adm.reserve_entry(48 * mib).unwrap();
+                        cache
+                            .get_or_load(key, Some(&adm), &stop, || {
+                                let _load = adm.reserve_private(283 * mib)?;
+                                std::thread::sleep(Duration::from_millis(50));
+                                MarketSnapshotBase::load_range(store, d1, d2)
+                                    .map_err(|e| ProtoError::Config(e.to_string()))
+                            })
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results.len(), 4);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|(_, o)| *o == MarketLoadOrigin::Miss)
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|(_, o)| *o == MarketLoadOrigin::SingleFlightShared)
+                .count(),
+            3
+        );
     }
 }

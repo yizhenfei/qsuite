@@ -953,3 +953,26 @@ fn compact_market_base_matches_reference_and_enforces_phase_and_window_bounds() 
         assert_eq!(a.metrics, b.metrics);
     }
 }
+
+#[test]
+fn resolve_window_counts_exact_trading_days_on_sparse_calendar() {
+    let first = day("2024-01-02").days_since_epoch();
+    let dates: Vec<_> = (0..150)
+        .map(|i| {
+            qsuite_core::TradeDate::from_days_since_epoch(first + i + (i + 1) / 5 * 2).unwrap()
+        })
+        .collect();
+    let sec = stock();
+    let bars = vec![
+        bar(&sec, dates[0], "10", "10"),
+        bar(&sec, dates[149], "10", "10"),
+    ];
+    let (_tmp, store) = fixture(&dates, vec![sec], bars, vec![]);
+    let window =
+        crate::MarketSnapshotBase::resolve_window(&store, dates[40], dates[149], 250).unwrap();
+    // fixture prepends CALENDAR_START_DATE (1990-12-19) -> 1 anchor + 150 dates in 2024 = 151.
+    assert_eq!(window.first_date, CALENDAR_START_DATE);
+    assert_eq!(window.last_date, dates[149]);
+    assert_eq!(window.loaded_trading_days, 151);
+    assert_eq!(window.eval_trading_days, 110);
+}

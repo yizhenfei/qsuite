@@ -14,7 +14,7 @@ pub use config::{BacktestConfig, DividendTaxMode, StampDutyMode};
 pub use corporate_action::{CorporateActionEvent, DelistEvent, SettlementEvent};
 pub use engine::{BacktestEngine, BacktestResult};
 pub use error::BacktestError;
-pub use market_view::{MarketSnapshotBase, MarketView};
+pub use market_view::{MarketSnapshotBase, MarketView, MarketWindowMeta};
 pub use metrics::{BacktestMetrics, YearlyMetrics};
 pub use order::{
     DailyEquityRow, FillRecord, OrderRecord, RejectStats, RejectStatsExt, StrategyLogEntry,
