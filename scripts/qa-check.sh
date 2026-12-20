@@ -31,6 +31,16 @@ run_guards() {
     python3 scripts/check-invariants.py
     echo "==> [guards] Testing scripts/gh-issue-flow.sh state machine"
     python3 -m unittest scripts/test_gh_issue_flow.py -v
+    echo "==> [guards] Testing read-only SRE inspections"
+    local py
+    for py in "${QSUITE_RECONCILE_PYTHON:-}" python3 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3.13; do
+        if [[ -n "$py" ]] && command -v "$py" >/dev/null 2>&1 && "$py" -c 'import tomllib' 2>/dev/null; then
+            "$py" -m unittest discover -s scripts -p 'test_sre*.py' -v
+            return
+        fi
+    done
+    echo "SRE tests require Python 3.11 or newer" >&2
+    return 1
 }
 
 run_fmt() {
