@@ -84,6 +84,26 @@ async fn external_cli() {
         repo.join(".qsuite/sdk/qsuite-strategy-sdk/Cargo.toml")
             .is_file()
     );
+    let synced = cli("sdk sync");
+    let sdk = repo.join(".qsuite/sdk/qsuite-strategy-sdk");
+    assert_eq!(
+        synced["sdk_fingerprint"],
+        qsuite_strategy_compiler::sdk_fingerprint()
+    );
+    assert!(sdk.join("src/stats.rs").is_file());
+    let tested = Command::new(env!("CARGO"))
+        .current_dir(&sdk)
+        .args(["test", "--offline"])
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        tested.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tested.stderr)
+    );
+    assert!(String::from_utf8_lossy(&tested.stdout).contains("stats::tests::"));
     let me = cli("auth whoami");
     assert_eq!(me["role"], "research");
     assert_eq!(me["via_token"], true);
@@ -205,6 +225,12 @@ async fn external_cli() {
     let source = original.replace(
         "ctx.log(LogLevel::Debug, \"调仓日\");",
         r#"
+        let stock = ctx.history(Symbol::from_str("600000.SH"), 61, AdjustMode::Raw);
+        let _mean = stats::avg_amount(stock, 15);
+        if let Some((s, b)) = stats::aligned_returns(stock, ctx.index_history(Symbol::from_str("000300.SH"), 61)) {
+            let _beta = stats::rolling_beta(&s, &b, 40);
+            let _vol = stats::realized_vol_annualized(&s);
+        }
         ctx.log(LogLevel::Info, "策略归档");
         if ctx.trade_day_index()==0{
             ctx.order_target_qty(Symbol::from_str("600000.SH"),100,OrderType::Market)?;
@@ -213,6 +239,20 @@ async fn external_cli() {
     );
     assert_ne!(source, original);
     fs::write(src, source).unwrap();
+    for action in ["check", "test"] {
+        let out = Command::new(env!("CARGO"))
+            .current_dir(repo.join("strategies/demo"))
+            .args([action, "--offline"])
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let push = "strategy push strategies/demo --compile --wait";
     let first = cli(push);
     assert_eq!(first["reused"], false);
