@@ -134,6 +134,21 @@ impl<T: KernelBackend> AsKernelBackend for T {
 pub struct ScreenShardNode {
     pub worker_id: u64,
     pub memory_limit_mb: u64,
+    pub dedup_cache_budget_bytes: u64,
+}
+
+/// Effective idle retention ceiling (in bytes) for curation representative
+/// buckets on a worker, matching `ComputeKernel::rebalance_caches`.
+pub fn screen_cache_budget_bytes(
+    dedup_cache_bytes: u64,
+    memory_safe_limit_mb: u64,
+    memory_pressure: bool,
+) -> u64 {
+    if memory_pressure {
+        (dedup_cache_bytes / 2 / 4).min(memory_safe_limit_mb.saturating_mul(1024 * 1024) / 32)
+    } else {
+        dedup_cache_bytes
+    }
 }
 
 pub trait KernelBackend: AsKernelBackend {
@@ -216,6 +231,7 @@ pub trait KernelBackend: AsKernelBackend {
         Ok(vec![ScreenShardNode {
             worker_id: 0,
             memory_limit_mb: u64::MAX,
+            dedup_cache_budget_bytes: u64::MAX,
         }])
     }
 

@@ -756,11 +756,13 @@ async fn pinned_shard_never_spills_to_a_sibling_on_disconnect() {
             [
                 ScreenShardNode {
                     worker_id: 1,
-                    memory_limit_mb: 512
+                    memory_limit_mb: 512,
+                    dedup_cache_budget_bytes: 128 * 1024 * 1024,
                 },
                 ScreenShardNode {
                     worker_id: 2,
-                    memory_limit_mb: 2048
+                    memory_limit_mb: 2048,
+                    dedup_cache_budget_bytes: 128 * 1024 * 1024,
                 },
             ]
         );
@@ -1827,4 +1829,49 @@ fn active_task_ids_tracks_all_task_kinds_and_retire_waits_for_inflight() {
         MasterToWorker::decode(&frame).unwrap(),
         MasterToWorker::Drain { .. }
     ));
+}
+
+#[tokio::test]
+async fn screen_nodes_reports_effective_dedup_cache_budget_under_pressure() {
+    let (_dir, c) = cluster();
+    c.set_limit(0);
+    let _a = attach(&c, 2);
+    let _b = attach(&c, 3);
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        let n2 = nodes.get_mut(&2).unwrap();
+        n2.hello.memory_limit_mb = 512;
+        n2.hello.dedup_cache_limit_mb = 1;
+        n2.telemetry.memory_safe_limit_mb = 400;
+        n2.telemetry.memory_pressure = false;
+
+        let n3 = nodes.get_mut(&3).unwrap();
+        n3.hello.memory_limit_mb = 2048;
+        n3.hello.dedup_cache_limit_mb = 512;
+        n3.telemetry.memory_safe_limit_mb = 1600;
+        n3.telemetry.memory_pressure = true;
+    }
+    let mut backend = backend(&c);
+    let shards = tokio::task::spawn_blocking(move || {
+        let stop = AtomicBool::new(false);
+        backend.screen_nodes(&stop).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        shards,
+        [
+            ScreenShardNode {
+                worker_id: 2,
+                memory_limit_mb: 512,
+                dedup_cache_budget_bytes: 1024 * 1024,
+            },
+            ScreenShardNode {
+                worker_id: 3,
+                memory_limit_mb: 2048,
+                // min(512 MiB / 8 = 64 MiB, 1600 MiB / 32 = 50 MiB) = 50 MiB
+                dedup_cache_budget_bytes: 50 * 1024 * 1024,
+            },
+        ]
+    );
 }
