@@ -1,3 +1,4 @@
+mod archive;
 use super::{
     JobManager, JobsError, LogChunk, PhaseKind, Result, StudyRecord, TradeDate, job_logs,
     shutdown_requested,
@@ -398,8 +399,8 @@ impl JobManager {
         let path = self.backtest_log(id);
         let result = result.and_then(|out| {
             if let Some((hash, out)) = out {
-                path.write_if(out.logs.as_bytes(), || Ok(true))?;
-                store.save_and_complete_backtest_task(id, &hash, out.run)?;
+                let refs = archive::store(&self.layout().blobs_dir(), &path, &out)?;
+                store.complete_with_archive(id, &hash, out.run, Some(&refs))?;
             } else {
                 let _ = store.cancel_backtest_task(id);
                 append_log(&path, "[qsuited] 回测任务已取消");

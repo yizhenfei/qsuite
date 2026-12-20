@@ -106,8 +106,34 @@ impl BacktestEngine {
         params: &BTreeMap<String, String>,
         log_writer: Option<&mut W>,
         stop: Option<&AtomicBool>,
+        on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    ) -> Result<BacktestResult, BacktestError> {
+        Self::run_with_outputs(
+            market,
+            config,
+            strategy,
+            params,
+            (log_writer, None),
+            stop,
+            on_progress,
+        )
+    }
+
+    pub fn run_with_outputs<S: Strategy, W: Write>(
+        market: MarketView,
+        config: BacktestConfig,
+        strategy: &mut S,
+        params: &BTreeMap<String, String>,
+        (log_writer, mut positions): (Option<&mut W>, Option<&mut dyn Write>),
+        stop: Option<&AtomicBool>,
         mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Result<BacktestResult, BacktestError> {
+        if let Some(out) = positions.as_deref_mut() {
+            writeln!(
+                out,
+                "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight"
+            )?;
+        }
         let check_stop = || {
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
                 Err(BacktestError::Cancelled)
@@ -204,7 +230,7 @@ impl BacktestEngine {
                 .values()
                 .map(crate::Position::market_value)
                 .sum::<Decimal>();
-            equity_curve.push(DailyEquityRow {
+            let row = DailyEquityRow {
                 trade_date: date,
                 cash,
                 market_value,
@@ -215,7 +241,11 @@ impl BacktestEngine {
                 drawdown: 0.0,
                 position_count: ctx.positions.len(),
                 turnover_amount,
-            });
+            };
+            if let Some(out) = positions.as_deref_mut() {
+                write_positions(out, &ctx.account, &row)?;
+            }
+            equity_curve.push(row);
 
             let close = strategy.on_bar_close(&mut ctx);
             ctx.callback_result("on_bar_close", close)?;
@@ -258,6 +288,46 @@ impl BacktestEngine {
             config,
         })
     }
+}
+
+fn write_positions(
+    out: &mut dyn Write,
+    account: &Account,
+    row: &DailyEquityRow,
+) -> Result<(), BacktestError> {
+    let mut count = 0usize;
+    let mut value = Decimal::ZERO;
+    for p in account.positions.values().filter(|p| p.total_qty > 0) {
+        let amount = p.market_value();
+        value += amount;
+        count += 1;
+        let weight = if row.total_equity > Decimal::ZERO {
+            let fraction = amount
+                .checked_div(row.total_equity)
+                .ok_or_else(|| io::Error::other("position weight overflow"))?;
+            fraction
+                .round_dp_with_strategy(12, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+                .to_string()
+        } else {
+            String::new()
+        };
+        writeln!(
+            out,
+            "{},{},{},{},{},{},{},{}",
+            row.trade_date,
+            p.security_id,
+            p.total_qty,
+            p.sellable_qty,
+            p.avg_cost,
+            p.last_price,
+            amount,
+            weight
+        )?;
+    }
+    if count != row.position_count || value != row.market_value {
+        return Err(io::Error::other("daily positions disagree with account equity").into());
+    }
+    Ok(())
 }
 
 struct EngineContext<'a> {
