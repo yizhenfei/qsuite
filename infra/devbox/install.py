@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bundle import LIB, RUNTIME, STATE, digest, encoded, render
-from configuration import HERE, ROLES, ROOT, read_config
+from configuration import HERE, ROOT, read_config, roles_of, secondary_rd_roles
 
 
 def validate_host(cfg, *, system):
@@ -41,12 +41,13 @@ def validate_host(cfg, *, system):
 def existing_jobs(home, cfg, generated):
     """Merge only changeable schedule fields, never transfer ownership or replay a turn."""
     jobs = home / STATE / "jobs"
+    roles = set(roles_of(cfg["threads"]))
     for file in jobs.glob("*.json"):
         if file.is_symlink():
             raise ValueError("linked job file")
         old = json.loads(file.read_text())
         name = file.stem
-        if name not in ROLES:
+        if name not in roles:
             if old["thread"] in cfg["threads"].values():
                 raise ValueError("a thread already belongs to another job")
             continue
@@ -154,7 +155,7 @@ def apply(stage, cfg, *, system, upgrade):
         with install_files(
             stage / "user", home, system=False, upgrade=upgrade
         ) as count:
-            for sub in ("rd2", "release"):
+            for sub in (*secondary_rd_roles(cfg["threads"]), "release"):
                 reports = ROOT / ".dev-home/reports" / sub
                 safe_parent(reports, ROOT, system=False)
                 reports.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -244,7 +245,7 @@ def main():
             verify(stage, cfg)
         else:
             print(
-                "Validated system, user and production bundles. Five paused roles. No host changes."
+                f"Validated system, user and production bundles. {len(roles_of(cfg['threads']))} paused roles. No host changes."
             )
 
 

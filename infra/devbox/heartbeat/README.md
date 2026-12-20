@@ -1,9 +1,10 @@
 # Heartbeat runtime
 
 Install with the DevBox installer. The runtime reads generated `devbox.json` beside
-`heartbeat.py`. It requires an absolute `project`, six distinct UUIDs in `threads`
-(`rd`, `rd2`, `qa`, `sre`, `release`, `alerts`), `interval_seconds`, and
-`approval_timeout_seconds`. Missing or invalid configuration stops startup.
+`heartbeat.py`. It requires an absolute `project`, distinct UUIDs in `threads`
+(`rd`, optional contiguous `rd2`–`rd8`, `qa`, `sre`, `release`, `alerts`),
+`interval_seconds`, and `approval_timeout_seconds`. Missing or invalid configuration
+stops startup.
 
 Jobs and rotated event records live in `~/.local/state/heartbeat`; prompts live in
 `~/.config/heartbeat`. Role environment mappings are installed beside the runtime

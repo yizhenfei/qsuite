@@ -15,7 +15,9 @@ LIB = Path(__file__).resolve().parents[2] / "permissions"
 sys.path.insert(0, str(LIB))
 THREADS = {
     role: f"00000000-0000-4000-8000-{index:012d}"
-    for index, role in enumerate(("rd", "rd2", "qa", "sre", "release", "alerts"), 1)
+    for index, role in enumerate(
+        ("rd", "rd2", "rd3", "rd4", "qa", "sre", "release", "alerts"), 1
+    )
 }
 CONFIG = {
     "home": "/fixture/home",
@@ -33,6 +35,11 @@ fixture.CONFIG = CONFIG
 fixture.SCRIPT_ROOT = Path("/fixture/scripts")
 fixture.PINS = {}
 fixture.BUILD_PINS = {}
+real_settings_src = (LIB / "settings.py").read_text().split("CONFIG = ")[0]
+settings_helpers = {"__file__": str(LIB / "settings.py")}
+exec(compile(real_settings_src, str(LIB / "settings.py"), "exec"), settings_helpers)
+fixture.rd_roles = settings_helpers["rd_roles"]
+fixture.validate_threads = settings_helpers["validate_threads"]
 with patch.dict(sys.modules, settings=fixture):
     ops = importlib.import_module("ops")
     rd = importlib.import_module("rd")
@@ -76,11 +83,44 @@ class Boundaries(unittest.TestCase):
                 issues.handle("qa", "queue", ["rd"])
 
     def test_bindings(self):
-        for role in ("rd", "rd2", "qa", "sre"):
+        for role in ("rd", "rd2", "rd3", "rd4", "qa", "sre"):
             self.assertEqual(ops.role_for(THREADS[role]), role)
         for tid in ("", "garbage", THREADS["release"], THREADS["alerts"]):
             with self.assertRaises((ValueError, ops.Denied)):
                 ops.role_for(tid)
+
+    def test_settings_validate_dynamic_rd(self):
+        valid_4 = dict(THREADS)
+        fixture.validate_threads(valid_4)
+        self.assertEqual(fixture.rd_roles(valid_4), ("rd", "rd2", "rd3", "rd4"))
+        non_contig = {k: v for k, v in THREADS.items() if k != "rd2"}
+        with self.assertRaises(ValueError):
+            fixture.validate_threads(non_contig)
+        out_of_range = THREADS | {"rd9": "00000000-0000-4000-8000-000000000099"}
+        with self.assertRaises(ValueError):
+            fixture.validate_threads(out_of_range)
+
+    def test_rd_reports_and_peer_exclusion_scale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for role in ("rd3", "rd4"):
+                report_dir = root / ".dev-home/reports" / role
+                report_dir.mkdir(parents=True)
+                (report_dir / "note.md").write_text(f"from {role}")
+                with patch.multiple(issues, ROOT=root, RD=THREADS[role]):
+                    self.assertEqual(issues.report("note.md"), f"from {role}")
+            state = root / "state"
+            (state / THREADS["rd3"]).mkdir(parents=True)
+            (state / THREADS["rd3"] / "owned.json").write_text(
+                json.dumps({"number": "42", "claimed": True})
+            )
+            (state / THREADS["rd4"]).mkdir(parents=True)
+            (state / THREADS["rd4"] / "tree-rd77").write_bytes(b"gitdir: x")
+            tree77 = root / ".dev-home/ops-trees" / THREADS["rd4"] / "rd77"
+            tree77.mkdir(parents=True)
+            (tree77 / ".git").write_bytes(b"gitdir: x")
+            with patch.multiple(rd, ROOT=root, STATE=state, RD=THREADS["rd"]):
+                self.assertEqual(rd.peer_issues(), {"42", "77"})
 
     def test_scope(self):
         for role, forbidden in {
@@ -92,6 +132,8 @@ class Boundaries(unittest.TestCase):
             for op in forbidden:
                 self.assertNotIn(op, ops.PERM[role])
         self.assertEqual(ops.PERM["rd"], ops.PERM["rd2"])
+        self.assertEqual(ops.PERM["rd"], ops.PERM["rd3"])
+        self.assertEqual(ops.PERM["rd"], ops.PERM["rd4"])
 
     def test_claims_and_cache_separated(self):
         with (
@@ -236,7 +278,7 @@ class Boundaries(unittest.TestCase):
                 break
         self.assertIsNotNone(actions)
         for op in release_ops:
-            for role in ("rd", "rd2", "qa"):
+            for role in ("rd", "rd2", "rd3", "rd4", "qa"):
                 self.assertIn(op, ops.PERM[role])
             self.assertNotIn(op, ops.PERM["sre"])
             self.assertIn(f'"{op}"', rules)
