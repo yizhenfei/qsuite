@@ -933,3 +933,37 @@ fn archive_chunks_follow_live_and_retained_backup_references() {
     backup_now(layout, &worker.settings, at(13, 19), None).unwrap();
     assert!(!copy.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn managed_backups_are_0644_inside_0700_dirs_and_manual_backups_stay_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (root, worker) = fixture(StorageSettings {
+        backup_keep_daily: 1,
+        backup_keep_weekly: 1,
+        ..Default::default()
+    });
+    let layout = worker.manager.layout();
+    let managed = backup_now(layout, &worker.settings, at(6, 19), None).unwrap();
+    assert_eq!(managed.len(), 2);
+    for dir in [layout.backup_daily_dir(), layout.backup_weekly_dir()] {
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    for path in &managed {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+    let manual = root.path().join("manual-backup.db");
+    let created = backup_now(layout, &worker.settings, at(6, 19), Some(&manual)).unwrap();
+    assert_eq!(created, std::slice::from_ref(&manual));
+    assert_eq!(
+        fs::metadata(&manual).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
