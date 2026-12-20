@@ -458,13 +458,11 @@ fn backup_impl(
 
     let source = staged_backup(&stages[0]);
     let config = SqliteConfig::from(settings);
-    if let Some(store) = store {
-        let target = source.clone();
-        store
-            .pool()
-            .with_writer(move |conn| sqlite::vacuum_into(conn, &target))?;
-    } else {
-        let connection = sqlite::open_read_only(&layout.db_path(), &config)?;
+    {
+        // VACUUM writes the destination. The source stays SQLITE_OPEN_READONLY.
+        let path = layout.db_path();
+        let db_path = store.map_or(path.as_path(), |s| s.pool().path());
+        let connection = sqlite::open_read_only(db_path, &config)?;
         connection.pragma_update(None, "query_only", false)?;
         sqlite::vacuum_into(&connection, &source)?;
     }

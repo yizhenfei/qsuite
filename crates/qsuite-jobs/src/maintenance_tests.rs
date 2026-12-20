@@ -742,6 +742,45 @@ fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
 }
 
 #[test]
+fn online_backup_takes_a_committed_snapshot_while_writer_is_busy() {
+    let (root, worker) = fixture(StorageSettings::default());
+    let dest = root.path().join("online.db");
+    let store = worker.manager.store();
+    let layout = worker.manager.layout();
+    let pool = store.pool();
+    pool.write_tx(|tx| tx.execute_batch("CREATE TABLE probe(n); INSERT INTO probe VALUES(1)"))
+        .unwrap();
+    let (done, ready) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let completed = pool
+            .write_tx(|tx| {
+                tx.execute("INSERT INTO probe VALUES(2)", [])?;
+                scope.spawn(|| {
+                    let result = backup_now_with_store(
+                        store,
+                        layout,
+                        &worker.settings,
+                        at(6, 19),
+                        Some(&dest),
+                    );
+                    done.send(result).unwrap();
+                });
+                Ok::<_, JobsError>(ready.recv_timeout(std::time::Duration::from_secs(5)))
+            })
+            .unwrap();
+        completed
+            .expect("backup waited for the pool writer")
+            .unwrap();
+    });
+    let count = |db: &Connection| {
+        db.query_row("SELECT count(*) FROM probe", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(&Connection::open(dest).unwrap()), 1);
+    assert_eq!(count(&pool.read()), 2);
+}
+
+#[test]
 fn fingerprint_gc_and_backup_pruning_follow_independent_references() {
     use qsuite_storage::blobs::{blob_path, put_blob, read_blob};
     let (_root, worker) = fixture(StorageSettings {
