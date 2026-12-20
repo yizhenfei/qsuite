@@ -173,7 +173,7 @@ fn apply(
     )?;
     conn.pragma_update(None, "journal_mode", "MEMORY")?;
     let summary = sources.import(&mut conn, layout, None, Some(assets))?;
-    let blob_hashes = qsuite_factor_store::active_blob_hashes_in(&conn)?;
+    let blob_hashes = qsuite_jobs::maintenance::active_blob_hashes_in(&conn)?;
     conn.close().map_err(|(_, error)| error)?;
     assets.copy_to(stage)?;
     for sha in blob_hashes {

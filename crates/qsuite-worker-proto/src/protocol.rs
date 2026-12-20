@@ -725,6 +725,7 @@ impl WorkerToMaster {
         {
             match response {
                 ComputeResponse::RunGruTrain(o) => Some(&mut o.blobs),
+                ComputeResponse::BacktestCompleted(out) => Some(&mut out.archive),
                 ComputeResponse::FingerprintsComputed(o)
                 | ComputeResponse::FingerprintsRefreshed(o) => Some(&mut o.blobs),
                 ComputeResponse::SeedsEvaluated(o) => Some(&mut o.blobs),
@@ -993,11 +994,15 @@ pub struct RunBacktestRequest {
     pub mounted_factors: Vec<WireBacktestFactor>,
     pub params: BTreeMap<String, String>,
 }
+pub const BACKTEST_CHUNK_SIZE: usize = 256 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunBacktestOutput {
     pub panel_scope: String,
     pub run: qsuite_factor_types::backtest::BacktestRunInput,
-    pub logs: String,
+    pub position_chunks: Vec<u32>,
+    pub log_chunks: Vec<u32>,
+    #[serde(skip)]
+    pub archive: Vec<u8>,
 }
 
 impl RunBacktestRequest {

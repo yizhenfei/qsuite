@@ -266,7 +266,11 @@ impl StorageMaintenanceWorker {
     }
 
     fn collect_model_blobs(&self) -> Result<()> {
-        let keep = self.manager.factor_store().active_blob_hashes()?;
+        let keep = {
+            let db = self.manager.db_pool().read();
+            let tx = db.unchecked_transaction()?;
+            active_blob_hashes_in(&tx)?
+        };
         qsuite_storage::blobs::gc_unreferenced_blobs(
             &self.manager.layout().blobs_dir(),
             &keep,
@@ -468,7 +472,7 @@ fn backup_impl(
     }
     if replace {
         let staged = sqlite::open_read_only(&source, &config)?;
-        let active = qsuite_factor_store::active_blob_hashes_in(&staged)?;
+        let active = active_blob_hashes_in(&staged)?;
         qsuite_storage::blobs::sync_blobs_incremental(
             &layout.blobs_dir(),
             &layout.backup_blobs_dir(),
@@ -536,6 +540,14 @@ fn backup_impl(
     Ok(targets)
 }
 
+pub fn active_blob_hashes_in(
+    db: &rusqlite::Connection,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut all = qsuite_factor_store::active_blob_hashes_in(db)?;
+    all.extend(qsuite_backtest_store::BacktestStore::active_archive_hashes_in(db)?);
+    Ok(all)
+}
+
 fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<()> {
     let mut keep = std::collections::BTreeSet::new();
     for dir in [layout.backup_daily_dir(), layout.backup_weekly_dir()] {
@@ -549,7 +561,7 @@ fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<(
             if entry.file_type()?.is_file() && name.starts_with("qsuite-") && name.ends_with(".db")
             {
                 let conn = sqlite::open_read_only(&entry.path(), config)?;
-                keep.extend(qsuite_factor_store::active_blob_hashes_in(&conn)?);
+                keep.extend(active_blob_hashes_in(&conn)?);
             }
         }
     }
