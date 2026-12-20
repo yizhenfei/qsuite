@@ -25,10 +25,16 @@ pub(super) async fn capabilities(
                 })
             })
             .collect::<Vec<_>>();
+        let mut data_store = build_data_store_capabilities(&manager.layout().market_dir());
+        if !principal.task_actor().is_admin() {
+            data_store.error = data_store
+                .error
+                .map(|e| qsuite_jobs::sanitize_public_text(&e));
+        }
         Ok::<_, ApiError>(Json(json!({
             "server_version": env!("CARGO_PKG_VERSION"),
             "auth": {"subject": principal.subject, "role": principal.role.as_str()},
-            "data_store": build_data_store_capabilities(&manager.layout().market_dir()),
+            "data_store": data_store,
             "factor_dsl": build_factor_dsl_capabilities(),
             "strategy_sdk": {
                 "abi_version": ABI_VERSION,
@@ -134,48 +140,71 @@ pub(super) async fn create(
 
 pub(super) async fn submit(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiJson(input): ApiJson<SubmitFactorEval>,
 ) -> Result<(StatusCode, Json<FactorEvalJobRecord>), ApiError> {
-    let job = blocking(move || manager.submit_factor_eval(&target, input)).await?;
+    let actor = principal.task_actor();
+    let job =
+        blocking(move || manager.submit_factor_eval_for_actor(&actor, &target, input)).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 pub(super) async fn evaluation(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorEvalJobRecord>, ApiError> {
-    blocking(move || manager.get_factor_eval(&target, &id).map(Json)).await
+    let mut job = blocking(move || manager.get_factor_eval(&target, &id)).await?;
+    sanitize_error_opt(&principal, &mut job.error);
+    Ok(Json(job))
 }
 
 pub(super) async fn cancel_evaluation(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorEvalJobRecord>, ApiError> {
-    Ok(Json(manager.cancel_factor_eval(target, id).await?))
+    let mut job = manager
+        .cancel_factor_eval_for_actor(&principal.task_actor(), target, id)
+        .await?;
+    sanitize_error_opt(&principal, &mut job.error);
+    Ok(Json(job))
 }
 
 pub(super) async fn submit_score_export(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiJson(input): ApiJson<SubmitFactorScoreExport>,
 ) -> Result<(StatusCode, Json<FactorScoreExportRecord>), ApiError> {
-    let job = blocking(move || manager.submit_factor_score_export(&target, input)).await?;
+    let actor = principal.task_actor();
+    let job =
+        blocking(move || manager.submit_factor_score_export_for_actor(&actor, &target, input))
+            .await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 pub(super) async fn get_score_export(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorScoreExportRecord>, ApiError> {
-    blocking(move || manager.get_factor_score_export(&target, &id).map(Json)).await
+    let mut job = blocking(move || manager.get_factor_score_export(&target, &id)).await?;
+    sanitize_error_opt(&principal, &mut job.error);
+    Ok(Json(job))
 }
 
 pub(super) async fn cancel_score_export(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorScoreExportRecord>, ApiError> {
-    Ok(Json(manager.cancel_factor_score_export(target, id).await?))
+    let mut job = manager
+        .cancel_factor_score_export_for_actor(&principal.task_actor(), target, id)
+        .await?;
+    sanitize_error_opt(&principal, &mut job.error);
+    Ok(Json(job))
 }
 
 pub(super) async fn score_export_chunk(
@@ -206,23 +235,34 @@ pub(super) async fn score_export_chunk(
 
 pub(super) async fn submit_factor_corr(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiJson(input): ApiJson<SubmitFactorCorr>,
 ) -> Result<(StatusCode, Json<FactorCorrRecord>), ApiError> {
-    let job = blocking(move || manager.submit_factor_corr(&target, input)).await?;
+    let actor = principal.task_actor();
+    let job =
+        blocking(move || manager.submit_factor_corr_for_actor(&actor, &target, input)).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 pub(super) async fn get_factor_corr(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorCorrRecord>, ApiError> {
-    blocking(move || manager.get_factor_corr(&target, &id).map(Json)).await
+    let mut job = blocking(move || manager.get_factor_corr(&target, &id)).await?;
+    sanitize_error_opt(&principal, &mut job.error);
+    Ok(Json(job))
 }
 
 pub(super) async fn cancel_factor_corr(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorCorrRecord>, ApiError> {
-    Ok(Json(manager.cancel_factor_corr(target, id).await?))
+    let mut job = manager
+        .cancel_factor_corr_for_actor(&principal.task_actor(), target, id)
+        .await?;
+    sanitize_error_opt(&principal, &mut job.error);
+    Ok(Json(job))
 }

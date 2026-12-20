@@ -71,8 +71,16 @@ impl Strategy {
                 path,
                 compile,
                 force_compile,
-                wait: _,
-            } => push(c, path, compile || force_compile, force_compile),
+                wait,
+            } => {
+                if wait && !compile && !force_compile {
+                    return Err(CliError::invalid_argument(
+                        "--wait requires --compile or --force-compile",
+                    )
+                    .into());
+                }
+                push(c, path, compile || force_compile, force_compile, wait)
+            }
             Self::List { status, q, limit } => c.get(&query(
                 "strategies",
                 json!({ "status":status,"q":q,"limit":limit}),
@@ -126,7 +134,48 @@ fn write_strategy(dir: &Path, sdk: &Path, name: &str, s: &Value) -> Result<Value
     fs::write(dir.join("Cargo.toml"), cargo)?;
     Ok(metadata)
 }
-fn push(c: &Client, path: PathBuf, compile: bool, force: bool) -> Result<Value> {
+fn verify_build_signature(build: &Value, strategy: &Value, sha: &str) -> Result<()> {
+    let status = build
+        .get("status")
+        .and_then(Value::as_str)
+        .or_else(|| strategy.get("last_compile_status").and_then(Value::as_str))
+        .unwrap_or_default();
+    if !matches!(status, "succeeded" | "completed" | "ready") {
+        let diag = build
+            .get("diagnostics")
+            .or_else(|| strategy.get("last_diagnostics"))
+            .map(scalar)
+            .unwrap_or_default();
+        return Err(CliError::task_error(
+            "task_failed",
+            format!("strategy build did not succeed (status={status}): {diag}"),
+            build.get("id").map(scalar),
+            Some(status.to_owned()),
+        )
+        .into());
+    }
+    if build["source_sha256"].as_str() != Some(sha) {
+        return Err(CliError::invalid_response(
+            "compiled build source_sha256 does not match pushed strategy",
+        )
+        .into());
+    }
+    if build.get("factor_slots").is_some() && build["factor_slots"] != strategy["factor_slots"] {
+        return Err(CliError::invalid_response(
+            "compiled build factor_slots do not match pushed strategy",
+        )
+        .into());
+    }
+    if build.get("param_specs").is_some() && build["param_specs"] != strategy["param_specs"] {
+        return Err(CliError::invalid_response(
+            "compiled build param_specs do not match pushed strategy",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn push(c: &Client, path: PathBuf, compile: bool, force: bool, wait: bool) -> Result<Value> {
     let path = if path.is_dir() {
         path.join("strategy.toml")
     } else {
@@ -164,21 +213,42 @@ fn push(c: &Client, path: PathBuf, compile: bool, force: bool) -> Result<Value> 
         && build["factor_slots"] == detail["strategy"]["factor_slots"]
         && build["param_specs"] == detail["strategy"]["param_specs"]
     {
+        if wait {
+            verify_build_signature(build, &detail["strategy"], &sha)?;
+        }
         return Ok(json!({"reused":true,"build":build,"strategy":detail}));
     }
     let result = c.post(&format!("{path}/compile"), json!({}))?;
     let strategy = &result["strategy"];
-    if strategy["last_compile_status"] != "succeeded" {
-        return Err(format!(
-            "compile failed: {} {}",
-            strategy["last_diagnostics"],
-            scalar(&strategy["last_compile_output"])
+    let mut build = result["latest_build"].clone();
+    let compile_status = strategy["last_compile_status"].as_str().unwrap_or_default();
+    if wait
+        && matches!(
+            build["status"].as_str(),
+            Some("queued" | "running" | "pending" | "compiling" | "submitted")
+        )
+    {
+        let build_id = id(&build, "id")?;
+        build = c.poll(&format!("{path}/builds/{build_id}"), build)?;
+    } else if compile_status != "succeeded" {
+        return Err(CliError::task_error(
+            "task_failed",
+            format!(
+                "compile failed: {} {}",
+                strategy["last_diagnostics"],
+                scalar(&strategy["last_compile_output"])
+            ),
+            build.get("id").map(scalar),
+            Some(compile_status.to_owned()),
         )
         .into());
     }
-    let build = &result["latest_build"];
-    if build["source_sha256"] != sha {
-        return Err("compiled source does not match pushed strategy".into());
+    if wait {
+        verify_build_signature(&build, strategy, &sha)?;
+    } else if build["source_sha256"] != sha {
+        return Err(
+            CliError::invalid_response("compiled source does not match pushed strategy").into(),
+        );
     }
     Ok(json!({"reused":false,"build":build,"strategy":result}))
 }

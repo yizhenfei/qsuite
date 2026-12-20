@@ -425,19 +425,23 @@ impl FactorStore {
             .open_ro_if_exists()?
             .ok_or_else(|| StudyNotFound(target.into()))?;
         let tx = conn.transaction()?;
+        Self::get_study_detail_in(&tx, target)
+    }
+
+    pub fn get_study_detail_in(tx: &Connection, target: &str) -> Result<StudyDetail> {
         let StudyListItem {
             study,
             accepted_expr_count,
             evaluated_expr_count,
             total_factor_count,
-        } = item(&tx, resolve_id(&tx, Some(target))?)?;
+        } = item(tx, resolve_id(tx, Some(target))?)?;
         let accepted_lgbm_count: usize = tx.query_row(
             "SELECT count(*) FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
              WHERE sf.study_id=? AND sf.status='accepted' AND f.kind='lgbm'",
             [study.id],
             |r| r.get(0),
         )?;
-        let is_draft = is_draft(&tx, &study)?;
+        let is_draft = is_draft(tx, &study)?;
         let mut advance_warnings = Vec::new();
         let next = study.current_segment_seq + 1;
         if study.status == StudyStatus::Active
@@ -507,7 +511,7 @@ impl FactorStore {
                     ),
                 });
             }
-            if has_table(&tx, "study_factor_eval_tasks")? && has_table(&tx, "tasks")? {
+            if has_table(tx, "study_factor_eval_tasks")? && has_table(tx, "tasks")? {
                 let n: usize = tx.query_row(
                     "SELECT count(*) FROM study_factor_eval_tasks fe JOIN tasks t USING(task_id)
                      WHERE fe.study_id=? AND t.status IN ('queued','running','pausing','paused')",
@@ -541,7 +545,7 @@ impl FactorStore {
             }
         }
         Ok(StudyDetail {
-            pending_sync_count: curation::pending_sync_count(&tx, &study)?,
+            pending_sync_count: curation::pending_sync_count(tx, &study)?,
             study,
             accepted_expr_count,
             evaluated_expr_count,

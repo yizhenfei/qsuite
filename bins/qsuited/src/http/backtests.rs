@@ -1,7 +1,7 @@
 use super::{
-    ApiError, ApiJson, ApiPath, ApiQuery, JobManager, JobsError, Json, LogQuery, Router, State,
-    StatusCode, StudyRecord, StudyStatus, Value, blocking, factor_store, get, json, page_limit,
-    post,
+    ApiError, ApiJson, ApiPath, ApiQuery, AuthPrincipal, Extension, JobManager, JobsError, Json,
+    Router, State, StatusCode, StudyRecord, StudyStatus, Value, WaitQuery, blocking, factor_store,
+    get, json, mining::LogQuery, page_limit, post, reject_wait, sanitize_error_opt,
 };
 use qsuite_backtest_store::{
     BacktestCompareItem, BacktestRunDetail, BacktestRunPage, BacktestStore, BacktestTaskRecord,
@@ -112,6 +112,7 @@ impl ListParams {
 
 async fn tasks(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiQuery(query): ApiQuery<ListParams>,
 ) -> Result<Json<Value>, ApiError> {
@@ -119,12 +120,15 @@ async fn tasks(
     match query.view.as_deref() {
         None if query.status.is_none() => {
             in_study(manager, target, move |store, study| {
-                let items: Vec<BacktestTaskRecord> = store.list_backtest_tasks_in_study(
+                let mut items: Vec<BacktestTaskRecord> = store.list_backtest_tasks_in_study(
                     study.id,
                     study.current_segment_seq,
                     query.segment(&study)?,
                     limit,
                 )?;
+                for item in &mut items {
+                    sanitize_error_opt(&principal, &mut item.error_message);
+                }
                 Ok(json!(items))
             })
             .await
@@ -132,13 +136,16 @@ async fn tasks(
         Some("summary") => {
             let statuses = parse_status_filter(query.status.as_deref())?;
             in_study(manager, target, move |store, study| {
-                let items = store.list_backtest_task_summaries_in_study(
+                let mut items = store.list_backtest_task_summaries_in_study(
                     study.id,
                     study.current_segment_seq,
                     query.segment(&study)?,
                     &statuses,
                     limit,
                 )?;
+                for item in &mut items {
+                    sanitize_error_opt(&principal, &mut item.error_message);
+                }
                 Ok(json!(BacktestTaskSummaryList { items }))
             })
             .await
@@ -188,9 +195,12 @@ enum Submission {
 
 async fn submit(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WaitQuery>,
     ApiJson(submission): ApiJson<Submission>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    reject_wait(query.wait)?;
     let (body, count) = match submission {
         Submission::Single(body) => (body, None),
         Submission::Sweep {
@@ -221,7 +231,8 @@ async fn submit(
         }
     };
     let task = manager
-        .submit_backtest_tasks_checked(
+        .submit_backtest_tasks_for_actor(
+            &principal.task_actor(),
             target,
             body.name,
             strategy,
@@ -232,7 +243,7 @@ async fn submit(
         )
         .await?;
     Ok((
-        StatusCode::CREATED,
+        StatusCode::ACCEPTED,
         Json(if count.is_some() {
             json!(task)
         } else {
@@ -243,21 +254,27 @@ async fn submit(
 
 async fn task_detail(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, i64)>,
 ) -> Result<Json<BacktestTaskRecord>, ApiError> {
     in_study(manager, target, move |store, study| {
-        Ok(store.get_backtest_task_in_study(study.id, study.current_segment_seq, id)?)
+        let mut task = store.get_backtest_task_in_study(study.id, study.current_segment_seq, id)?;
+        sanitize_error_opt(&principal, &mut task.error_message);
+        Ok(task)
     })
     .await
 }
 
 async fn cancel(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, i64)>,
 ) -> Result<Json<BacktestTaskRecord>, ApiError> {
-    Ok(Json(
-        manager.cancel_backtest_task_in_study(target, id).await?,
-    ))
+    let mut task = manager
+        .cancel_backtest_task_in_study_for_actor(&principal.task_actor(), target, id)
+        .await?;
+    sanitize_error_opt(&principal, &mut task.error_message);
+    Ok(Json(task))
 }
 
 async fn logs(

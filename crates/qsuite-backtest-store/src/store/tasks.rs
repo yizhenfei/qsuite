@@ -213,6 +213,22 @@ impl BacktestStore {
         build: i64,
         request: &BacktestTaskRequest,
     ) -> Result<BacktestTaskRecord> {
+        Self::create_backtest_task_with_submitter_in(
+            tx, study, segment, name, strategy, build, request, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_backtest_task_with_submitter_in(
+        tx: &rusqlite::Transaction<'_>,
+        study: i64,
+        segment: i32,
+        name: Option<&str>,
+        strategy: i64,
+        build: i64,
+        request: &BacktestTaskRequest,
+        submitted_by: Option<&str>,
+    ) -> Result<BacktestTaskRecord> {
         if request.phase.is_some()
             && let Some(label) = name
             && tx.query_row(
@@ -229,13 +245,14 @@ impl BacktestStore {
             return Err(Error::Conflict(format!("相位名称 {label} 已占用")));
         }
         let stamp = now();
-        let task_id = TaskStore::create_task_in(
+        let task_id = TaskStore::create_task_with_submitter_in(
             tx,
             TaskKind::Backtest,
             name.unwrap_or("回测"),
             Some(study),
             TaskPriority::Normal,
             None,
+            submitted_by,
             &stamp,
         )?;
         tx.execute(
@@ -429,7 +446,11 @@ impl BacktestStore {
     }
 
     pub fn count_active_backtest_tasks_in_study(&self, study: i64) -> Result<usize> {
-        Ok(self.pool.read().query_row(
+        Self::count_active_backtest_tasks_in_study_in(&self.pool.read(), study)
+    }
+
+    pub fn count_active_backtest_tasks_in_study_in(db: &Connection, study: i64) -> Result<usize> {
+        Ok(db.query_row(
             "SELECT count(*)
              FROM backtest_tasks bt
              INNER JOIN tasks tk ON tk.task_id = bt.task_id

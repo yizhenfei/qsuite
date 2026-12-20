@@ -76,9 +76,19 @@ pub enum Factor {
         #[arg(long)]
         source: Option<String>,
         #[arg(long)]
+        q: Option<String>,
+        #[arg(long)]
         sort: Option<String>,
         #[arg(long)]
         limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
+    EvalShow {
+        eval_id: String,
+    },
+    EvalCancel {
+        eval_id: String,
     },
     Show {
         target: String,
@@ -256,8 +266,10 @@ impl Factor {
                 kind,
                 status,
                 source,
+                q,
                 sort,
                 limit,
+                offset,
             } => c.get(&query(
                 "factors",
                 json!({
@@ -268,10 +280,25 @@ impl Factor {
                     "kind": kind,
                     "status": status,
                     "source": source,
+                    "q": q,
                     "sort": sort,
-                    "limit": limit
+                    "limit": limit,
+                    "offset": offset,
                 }),
             )),
+            Self::EvalShow { eval_id } => c.get(&format!(
+                "{}/factor-evals/{}",
+                c.cfg.study_path(None)?,
+                encode(&eval_id)
+            )),
+            Self::EvalCancel { eval_id } => c.post(
+                &format!(
+                    "{}/factor-evals/{}/cancel",
+                    c.cfg.study_path(None)?,
+                    encode(&eval_id)
+                ),
+                json!({}),
+            ),
             Self::Show { target } => c.get(&query(&format!("factors/{}", encode(&target)),json!({"study_id":study_id(c)?}))),
             Self::ExportScores {
                 factor,
@@ -386,8 +413,6 @@ pub enum Curate {
         factor: String,
         #[arg(long)]
         state: String,
-        #[arg(long)]
-        note: Option<String>,
     },
 }
 impl Curate {
@@ -403,14 +428,7 @@ impl Curate {
                 }
             }
             Self::Show { factor } => c.get(&format!("factors/{}/curation", encode(&factor))),
-            Self::Override {
-                factor,
-                state,
-                note,
-            } => {
-                if note.is_some() {
-                    eprintln!("warning: curation override does not accept a note")
-                }
+            Self::Override { factor, state } => {
                 let value = if state == "clear" { None } else { Some(state) };
                 c.put(
                     &format!("factors/{}/curation-override", encode(&factor)),
@@ -421,8 +439,34 @@ impl Curate {
     }
 }
 #[derive(Subcommand)]
-pub enum Study {
+pub enum SeedRuns {
     List,
+    Show {
+        run_id: i64,
+    },
+    Cancel {
+        run_id: i64,
+    },
+    Retry {
+        run_id: i64,
+        #[arg(long)]
+        wait: bool,
+    },
+}
+#[derive(Subcommand)]
+pub enum Study {
+    List {
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        universe: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
     Show {
         target: Option<String>,
     },
@@ -440,21 +484,117 @@ pub enum Study {
         #[arg(long)]
         benchmark: Option<String>,
         #[arg(long)]
+        exec_price: Option<String>,
+        #[arg(long)]
+        min_list_days: Option<i32>,
+        #[arg(long)]
         description: Option<String>,
         #[arg(long)]
         set_default: bool,
+    },
+    Update {
+        target: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        universe: Option<String>,
+        #[arg(long)]
+        benchmark: Option<String>,
+        #[arg(long)]
+        neutralize: Option<String>,
+        #[arg(long)]
+        exec_price: Option<String>,
+        #[arg(long)]
+        min_list_days: Option<i32>,
+    },
+    SingleFactorBenchmark {
+        target: Option<String>,
+        #[arg(long)]
+        segment: Option<i32>,
     },
     Seed {
         target: Option<String>,
         #[arg(long)]
         wait: bool,
     },
+    #[command(subcommand)]
+    SeedRuns(SeedRuns),
 }
 impl Study {
     pub fn run(self, c: &Client) -> Result<Value> {
         match self {
-            Self::List => c.get("studies"),
+            Self::List {
+                q,
+                status,
+                universe,
+                limit,
+                offset,
+            } => c.get(&query(
+                "studies",
+                json!({
+                    "q": q,
+                    "status": status,
+                    "universe": universe,
+                    "limit": limit,
+                    "offset": offset,
+                }),
+            )),
             Self::Show { target } => c.get(&c.cfg.study_path(target.as_deref())?),
+            Self::SingleFactorBenchmark { target, segment } => c.get(&query(
+                &format!(
+                    "{}/single-factor-benchmark",
+                    c.cfg.study_path(target.as_deref())?
+                ),
+                json!({ "segment_seq": segment }),
+            )),
+            Self::Update {
+                target,
+                name,
+                description,
+                universe,
+                benchmark,
+                neutralize,
+                exec_price,
+                min_list_days,
+            } => {
+                let body = compact(json!({
+                    "name": name,
+                    "description": description,
+                    "universe": universe,
+                    "benchmark": benchmark,
+                    "neutralize": neutralize,
+                    "exec_price": exec_price,
+                    "min_list_days": min_list_days,
+                }));
+                if body.as_object().is_none_or(serde_json::Map::is_empty) {
+                    return Err(CliError::invalid_argument(
+                        "study update requires at least one field flag",
+                    )
+                    .into());
+                }
+                c.put(&c.cfg.study_path(target.as_deref())?, body)
+            }
+            Self::SeedRuns(action) => {
+                let root = format!("{}/seed-runs", c.cfg.study_path(None)?);
+                match action {
+                    SeedRuns::List => c.get(&root),
+                    SeedRuns::Show { run_id } => c.get(&format!("{root}/{run_id}")),
+                    SeedRuns::Cancel { run_id } => {
+                        c.post(&format!("{root}/{run_id}/cancel"), json!({}))
+                    }
+                    SeedRuns::Retry { run_id, wait } => {
+                        let retried = c.post(&format!("{root}/{run_id}/retry"), json!({}))?;
+                        if wait {
+                            let new_id = id(&retried, "id")?;
+                            c.poll(&format!("{root}/{new_id}"), retried)
+                        } else {
+                            Ok(retried)
+                        }
+                    }
+                }
+            }
             Self::Seed { target, wait } => {
                 let root = c.cfg.study_path(target.as_deref())?;
                 let run = c.post(&format!("{root}/seed"), json!({}))?;
@@ -471,6 +611,8 @@ impl Study {
                 neutralize,
                 segment,
                 benchmark,
+                exec_price,
+                min_list_days,
                 description,
                 set_default,
             } => {
@@ -486,17 +628,17 @@ impl Study {
                     .as_array()
                     .ok_or("missing template segments")?;
                 if segment.len() != template_segments.len() {
-                    return Err(format!(
+                    return Err(CliError::invalid_argument(format!(
                         "expected {} --segment START:END ranges in template order",
                         template_segments.len()
-                    )
+                    ))
                     .into());
                 }
                 let mut segments = Vec::new();
                 for (definition, range) in template_segments.iter().zip(segment) {
-                    let (start, end) = range
-                        .split_once(':')
-                        .ok_or("expected --segment START:END")?;
+                    let (start, end) = range.split_once(':').ok_or_else(|| {
+                        CliError::invalid_argument("expected --segment START:END")
+                    })?;
                     segments.push(json!({
                         "name": required(definition,"name")?,
                         "start_date": start,
@@ -510,6 +652,8 @@ impl Study {
                     "universe": universe,
                     "benchmark": benchmark,
                     "neutralize": neutralize,
+                    "exec_price": exec_price,
+                    "min_list_days": min_list_days,
                     "segments": segments,
                     "phases": t["phases"]
                 });
@@ -526,6 +670,21 @@ pub enum FactorSet {
     },
     Accept {
         set_id: i64,
+    },
+    Cancel {
+        set_id: i64,
+    },
+    Retry {
+        set_id: i64,
+        #[arg(long)]
+        wait: bool,
+    },
+    Update {
+        set_id: i64,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
     },
     Create {
         #[arg(long)]
@@ -551,6 +710,29 @@ impl FactorSet {
             Self::List => c.get(&path),
             Self::Show { set_id } => c.get(&format!("{path}/{set_id}")),
             Self::Accept { set_id } => c.post(&format!("{path}/{set_id}/accept"), json!({})),
+            Self::Cancel { set_id } => c.post(&format!("{path}/{set_id}/cancel"), json!({})),
+            Self::Retry { set_id, wait } => {
+                let retried = c.post(&format!("{path}/{set_id}/retry"), json!({}))?;
+                if wait && retried["status"].as_str() != Some("ready") {
+                    c.poll(&format!("{path}/{set_id}"), retried)
+                } else {
+                    Ok(retried)
+                }
+            }
+            Self::Update {
+                set_id,
+                name,
+                description,
+            } => {
+                let body = compact(json!({ "name": name, "description": description }));
+                if body.as_object().is_none_or(serde_json::Map::is_empty) {
+                    return Err(CliError::invalid_argument(
+                        "factor-set update requires --name or --description",
+                    )
+                    .into());
+                }
+                c.put(&format!("{path}/{set_id}"), body)
+            }
             Self::Preview { filter } => c.post(&format!("{path}/preview"), filter),
             Self::Create {
                 name,
@@ -602,7 +784,16 @@ impl FactorSet {
 }
 #[derive(Subcommand)]
 pub enum Combine {
-    List,
+    List {
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
     Show {
         run_id: i64,
     },
@@ -622,7 +813,20 @@ impl Combine {
     pub fn run(self, c: &Client) -> Result<Value> {
         let path = format!("{}/combine-runs", c.cfg.study_path(None)?);
         match self {
-            Self::List => c.get(&path),
+            Self::List {
+                q,
+                status,
+                limit,
+                offset,
+            } => c.get(&query(
+                &path,
+                json!({
+                    "q": q,
+                    "status": status,
+                    "limit": limit,
+                    "offset": offset,
+                }),
+            )),
             Self::Show { run_id } => c.get(&format!("{path}/{run_id}")),
             Self::Cancel { run_id } => c.post(&format!("{path}/{run_id}/cancel"), json!({})),
             Self::Run {

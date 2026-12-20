@@ -128,11 +128,22 @@ impl Mock {
         }
         let out = child.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.success(), success, "{cmd:?} {err}");
-        assert_eq!(replies.len(), 0, "{err}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.success(),
+            success,
+            "{cmd:?} stdout={stdout} stderr={err}"
+        );
+        assert_eq!(replies.len(), 0, "stdout={stdout} stderr={err}");
         (
             if success {
                 serde_json::from_slice(&out.stdout).unwrap()
+            } else if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+                if let Some(msg) = v.pointer("/error/message").and_then(Value::as_str) {
+                    json!(msg)
+                } else {
+                    v
+                }
             } else {
                 json!(err)
             },
@@ -625,10 +636,24 @@ fn reject_invalid_sdk_paths_and_report_http_errors() {
         "secret",
         false,
     );
+    assert_eq!(err.as_str().unwrap(), "renew token");
+    let mut text_cmd = m.base_cli();
+    text_cmd.args(["auth", "whoami"]);
+    let (err_text, _) = m.execute(
+        text_cmd,
+        vec![(
+            "GET /auth/me",
+            json!({"http_status":401,"code":"expired","message":"renew token"}),
+        )],
+        "secret",
+        false,
+    );
     assert!(
-        err.as_str()
+        err_text
+            .as_str()
             .unwrap()
-            .contains("HTTP 401 expired: renew token")
+            .contains("HTTP 401 expired: renew token"),
+        "{err_text}"
     );
 }
 
@@ -669,4 +694,289 @@ fn paused_and_cancelled_are_explicit_wait_errors() {
         let msg = err.as_str().unwrap();
         assert!(msg.contains(state) && !msg.contains("raw-marker"), "{msg}");
     }
+}
+
+#[test]
+fn issue95_new_commands_error_envelopes_and_factor_binding() {
+    let m = Mock::new();
+
+    // New subcommands and exact routes
+    m.run(
+        "universes",
+        vec![("GET /mining/universes", json!([{"id":"000300.SH"}]))],
+    );
+    m.run(
+        "benchmarks",
+        vec![("GET /mining/benchmarks", json!([{"id":"000300.SH"}]))],
+    );
+
+    fs::write(m.path("gru.json"), r#"{"mode":"train","device":"cpu"}"#).unwrap();
+    let (_, bodies) = m.run(
+        "gru start --study s --config gru.json --factor-set 9 --wait",
+        vec![
+            (
+                "POST /studies/s/gru-runs",
+                json!({"id":11,"status":"queued"}),
+            ),
+            (
+                "GET /studies/s/gru-runs/11",
+                json!({"id":11,"status":"completed"}),
+            ),
+        ],
+    );
+    assert_eq!(bodies[0]["factor_set_id"], 9);
+    m.run(
+        "gru list --study s",
+        vec![("GET /studies/s/gru-runs", json!([]))],
+    );
+    m.run(
+        "gru show 11 --study s",
+        vec![("GET /studies/s/gru-runs/11", json!({"id":11}))],
+    );
+    m.run(
+        "gru cancel 11 --study s",
+        vec![(
+            "POST /studies/s/gru-runs/11/cancel",
+            json!({"id":11,"status":"cancelled"}),
+        )],
+    );
+
+    m.run(
+        "tasks list --study-id 1 --kind seed --status running --priority high --q abc --page 2 --limit 20 --offset 20 --include-short-factor-evals",
+        vec![(
+            "GET /tasks?include_short_factor_evals=true&kind=seed&limit=20&offset=20&page=2&priority=high&q=abc&status=running&study_id=1",
+            json!({"items":[],"total":0,"page":2,"limit":20,"status_counts":{}}),
+        )],
+    );
+    m.run(
+        "tasks show 5",
+        vec![(
+            "GET /tasks/5",
+            json!({"task_id":5,"kind":"seed","status":"queued","state_version":3}),
+        )],
+    );
+    m.run(
+        "tasks events 5 --before-event-id 99 --filter error --limit 10",
+        vec![(
+            "GET /tasks/5/events?before_event_id=99&filter=error&limit=10",
+            json!({"items":[],"next_before_event_id":null}),
+        )],
+    );
+    let (_, bodies) = m.run(
+        "tasks cancel 5",
+        vec![
+            (
+                "GET /tasks/5",
+                json!({"task_id":5,"kind":"seed","status":"running","state_version":4}),
+            ),
+            (
+                "POST /tasks/5/cancel",
+                json!({"task_id":5,"kind":"seed","status":"cancelling","state_version":5}),
+            ),
+        ],
+    );
+    assert_eq!(bodies[1], json!({"expected_state_version":4}));
+
+    m.run(
+        "factor eval-show fe_1 --study s",
+        vec![(
+            "GET /studies/s/factor-evals/fe_1",
+            json!({"eval_id":"fe_1"}),
+        )],
+    );
+    m.run(
+        "factor eval-cancel fe_1 --study s",
+        vec![(
+            "POST /studies/s/factor-evals/fe_1/cancel",
+            json!({"eval_id":"fe_1","status":"cancelled"}),
+        )],
+    );
+
+    m.run(
+        "study list --q alpha --status active --universe 000300.SH --limit 5 --offset 10",
+        vec![(
+            "GET /studies?limit=5&offset=10&q=alpha&status=active&universe=000300.SH",
+            json!({"items":[]}),
+        )],
+    );
+    m.run(
+        "study seed-runs list --study s",
+        vec![("GET /studies/s/seed-runs", json!([]))],
+    );
+    m.run(
+        "study seed-runs show 2 --study s",
+        vec![("GET /studies/s/seed-runs/2", json!({"id":2}))],
+    );
+    m.run(
+        "study seed-runs cancel 2 --study s",
+        vec![(
+            "POST /studies/s/seed-runs/2/cancel",
+            json!({"id":2,"status":"cancelled"}),
+        )],
+    );
+    m.run(
+        "study seed-runs retry 2 --study s --wait",
+        vec![
+            (
+                "POST /studies/s/seed-runs/2/retry",
+                json!({"id":3,"status":"queued"}),
+            ),
+            (
+                "GET /studies/s/seed-runs/3",
+                json!({"id":3,"status":"completed"}),
+            ),
+        ],
+    );
+    let (_, bodies) = m.run(
+        "study update s --description updated --exec-price close --min-list-days 30",
+        vec![("PUT /studies/s", json!({"study":{"id":1}}))],
+    );
+    assert_eq!(
+        bodies[0],
+        json!({"description":"updated","exec_price":"close","min_list_days":30})
+    );
+    m.run(
+        "study single-factor-benchmark s --segment 1",
+        vec![(
+            "GET /studies/s/single-factor-benchmark?segment_seq=1",
+            Value::Null,
+        )],
+    );
+    let (_, bodies) = m.run(
+        "study create --name z --template x --universe abc --segment 2020-01-01: --exec-price close --min-list-days 20",
+        vec![
+            ("GET /study-templates", json!([{"key":"x","segments":[{"seq":1,"name":"research"}],"phases":[]}])),
+            ("POST /studies", json!({"id":2})),
+        ],
+    );
+    assert_eq!(bodies[1]["exec_price"], "close");
+    assert_eq!(bodies[1]["min_list_days"], 20);
+
+    m.run(
+        "factor-set cancel 7 --study s",
+        vec![(
+            "POST /studies/s/factor-sets/7/cancel",
+            json!({"id":7,"status":"cancelled"}),
+        )],
+    );
+    m.run(
+        "factor-set retry 7 --study s --wait",
+        vec![
+            (
+                "POST /studies/s/factor-sets/7/retry",
+                json!({"id":7,"status":"queued"}),
+            ),
+            (
+                "GET /studies/s/factor-sets/7",
+                json!({"id":7,"status":"ready"}),
+            ),
+        ],
+    );
+    let (_, bodies) = m.run(
+        "factor-set update 7 --study s --name renamed",
+        vec![(
+            "PUT /studies/s/factor-sets/7",
+            json!({"id":7,"name":"renamed"}),
+        )],
+    );
+    assert_eq!(bodies[0], json!({"name":"renamed"}));
+    m.run(
+        "combine list --study s --q foo --status running --limit 10 --offset 5",
+        vec![(
+            "GET /studies/s/combine-runs?limit=10&offset=5&q=foo&status=running",
+            json!([]),
+        )],
+    );
+
+    // Exit codes & --json stdout error envelope
+    let help = m.cli("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let ver = m.cli("--version").output().unwrap();
+    assert_eq!(ver.status.code(), Some(0));
+
+    for bad in [
+        "strategy push . --wait",
+        "curate override 2 --state clear --note hi",
+        "study update s",
+        "factor-set update 7 --study s",
+        "backtest run --study s --strategy a --factor signal=1 --factor signal=2",
+        "backtest run --study s --strategy a --factor signal=",
+    ] {
+        let out = m.cli(bad).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{bad}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{bad} stdout must be JSON"));
+        assert_eq!(v["error"]["code"], "invalid_argument", "{bad}: {v}");
+        assert!(v["error"]["status"].is_null());
+    }
+
+    // backtest run --factor name: prefix, exact name lookup, and ambiguous error
+    let (_, bodies) = m.run(
+        "backtest run --study s --strategy a --factor s1=name:12345 --factor s2=my_alpha",
+        vec![
+            (
+                "GET /studies/s",
+                json!({"study":{"id":9,"current_segment_seq":2}}),
+            ),
+            (
+                "GET /factors?limit=200&q=12345&segment_seq=2&study_id=9",
+                json!({"items":[{"id":41,"name":"12345"}]}),
+            ),
+            (
+                "GET /factors?limit=200&q=my_alpha&segment_seq=2&study_id=9",
+                json!({"items":[{"id":42,"name":"my_alpha"},{"id":43,"name":"my_alpha_2"}]}),
+            ),
+            (
+                "POST /studies/s/backtest-tasks",
+                json!({"id":7,"status":"queued"}),
+            ),
+        ],
+    );
+    assert_eq!(
+        bodies[3]["request"]["factor_bindings"],
+        json!([{"slot":"s1","factor_id":41},{"slot":"s2","factor_id":42}])
+    );
+
+    let (ambig, _) = m.execute(
+        m.cli("backtest run --study s --strategy a --factor s1=dup"),
+        vec![
+            (
+                "GET /studies/s",
+                json!({"study":{"id":9,"current_segment_seq":2}}),
+            ),
+            (
+                "GET /factors?limit=200&q=dup&segment_seq=2&study_id=9",
+                json!({"items":[{"id":1,"name":"dup"},{"id":2,"name":"dup"}]}),
+            ),
+        ],
+        "secret",
+        false,
+    );
+    assert!(ambig.as_str().unwrap().contains("ambiguous"), "{ambig}");
+
+    // Non-JSON upstream HTTP error returns safe summary and exit code 1
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf);
+        let body = "<html>bad gateway</html>";
+        write!(sock, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let out = m
+        .cli(&format!("auth whoami --url http://{addr} --token secret"))
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["status"], 502);
+    assert!(!v["error"]["message"].as_str().unwrap().contains("<html>"));
 }

@@ -1,8 +1,6 @@
 use super::*;
 use crate::cluster::WorkloadId;
-use qsuite_factor_store::{
-    CreateGruMiningRunInput, GruMiningRunRecord as Run, GruMiningRunStatus as Status,
-};
+use qsuite_factor_store::{CreateGruMiningRunInput, GruMiningRunRecord as Run};
 use qsuite_factor_types::gru::{
     DevicePreference, GruGate1Config, GruGate2Config, GruMineConfig, GruMineEvalConfig,
     GruSearchConfig, GruTrainConfig, GruWalkForwardConfig,
@@ -113,7 +111,7 @@ impl MineInput {
 }
 
 impl StartGruRun {
-    fn create(self, m: &JobManager, target: &str) -> Result<Run> {
+    fn create(self, m: &JobManager, target: &str, submitted_by: Option<&str>) -> Result<Run> {
         m.db_pool().write_tx(|tx| {
             let study = FactorStore::resolve_study_in(tx, Some(target))?;
             if !study.is_phase_active(PhaseKind::FactorMining) {
@@ -188,7 +186,7 @@ impl StartGruRun {
             };
             let raw = toml::to_string(&config).map_err(invalid)?;
             let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
-            Ok(FactorStore::create_gru_mining_run_in(
+            Ok(FactorStore::create_gru_mining_run_with_submitter_in(
                 tx,
                 CreateGruMiningRunInput {
                     study_id: Some(study.id),
@@ -197,6 +195,7 @@ impl StartGruRun {
                     config_hash: &hash,
                     config_toml: &raw,
                 },
+                submitted_by,
             )?)
         })
     }
@@ -212,22 +211,44 @@ impl JobManager {
             .cloned()
     }
     pub async fn start_gru_run(&self, target: String, input: StartGruRun) -> Result<Run> {
-        let run = self.blocking(move |m| input.create(&m, &target)).await?;
+        self.start_gru_run_for_actor(&TaskActor::Admin, target, input)
+            .await
+    }
+    pub async fn start_gru_run_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        input: StartGruRun,
+    ) -> Result<Run> {
+        let submitter = actor.submitted_by().map(str::to_owned);
+        let run = self
+            .blocking(move |m| input.create(&m, &target, submitter.as_deref()))
+            .await?;
         self.wake_tasks();
         Ok(run)
     }
     pub async fn cancel_gru_run(&self, target: String, id: i64) -> Result<Run> {
+        self.cancel_gru_run_for_actor(&TaskActor::Admin, target, id)
+            .await
+    }
+    pub async fn cancel_gru_run_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        id: i64,
+    ) -> Result<Run> {
+        let actor = actor.clone();
         self.blocking(move |m| {
-            {
-                let mut db = m.db_pool().read();
-                let tx = db.transaction()?;
-                let study = FactorStore::resolve_study_in(&tx, Some(&target))?;
-                let run = FactorStore::gru_run_in(&tx, study.id, id)?;
-                if !matches!(run.status, Status::Running | Status::Queued) {
-                    return Err(JobsError::Conflict("GRU run has ended".into()));
-                }
-            }
-            m.cancel_current(id)?;
+            m.cancel_resolved_for_actor(
+                &actor,
+                None,
+                Some(qsuite_storage::tasks::TaskKind::Gru),
+                |tx| {
+                    let study = FactorStore::resolve_study_in(tx, Some(&target))?;
+                    let _run = FactorStore::gru_run_in(tx, study.id, id)?;
+                    Ok((id, Some(study.id)))
+                },
+            )?;
             Ok(m.factor_store().get_gru_mining_run(id)?)
         })
         .await

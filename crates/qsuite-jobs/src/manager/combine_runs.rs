@@ -39,11 +39,25 @@ impl JobManager {
         input: CreateStudyCombineRunInput,
         wait: bool,
     ) -> Result<StudyCombineRunRecord> {
+        self.start_study_combine_for_actor(&TaskActor::Admin, target, input, wait)
+            .await
+    }
+
+    pub async fn start_study_combine_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        input: CreateStudyCombineRunInput,
+        wait: bool,
+    ) -> Result<StudyCombineRunRecord> {
+        let submitter = actor.submitted_by().map(str::to_owned);
         let (run, standalone) = self
             .blocking(move |m| {
-                let run = m
-                    .factor_store()
-                    .create_study_combine_run(Some(&target), &input)?;
+                let run = m.factor_store().create_study_combine_run_with_submitter(
+                    Some(&target),
+                    &input,
+                    submitter.as_deref(),
+                )?;
                 let standalone = m.wake_tasks();
                 Ok((run, standalone))
             })
@@ -85,13 +99,45 @@ impl JobManager {
         status_filter: Option<CombineRunListFilter>,
         limit: usize,
     ) -> Result<Vec<StudyCombineRunRecord>> {
+        self.list_study_combine_runs_filtered(target, status_filter, None, limit, 0)
+            .await
+    }
+
+    pub async fn list_study_combine_runs_filtered(
+        &self,
+        target: String,
+        status_filter: Option<CombineRunListFilter>,
+        search: Option<String>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<StudyCombineRunRecord>> {
         use CombineRunListFilter as Filter;
         self.blocking(move |m| {
             let store = m.factor_store();
             let study = store.resolve_study(Some(&target))?;
             let status = match status_filter {
-                Some(Filter::Ended) => {
+                Some(Filter::Ended) if search.is_none() && offset == 0 => {
                     return Ok(store.list_ended_study_combine_runs(study.id, limit)?);
+                }
+                Some(Filter::Ended) => {
+                    let all = store.list_study_combine_runs_filtered(
+                        study.id,
+                        None,
+                        search.as_deref(),
+                        usize::MAX,
+                        0,
+                    )?;
+                    return Ok(all
+                        .into_iter()
+                        .filter(|r| {
+                            matches!(
+                                r.status,
+                                Status::Completed | Status::Cancelled | Status::Failed
+                            )
+                        })
+                        .skip(offset)
+                        .take(limit)
+                        .collect());
                 }
                 Some(Filter::Queued) => Some(Status::Queued),
                 Some(Filter::Running) => Some(Status::Running),
@@ -100,7 +146,13 @@ impl JobManager {
                 Some(Filter::Failed) => Some(Status::Failed),
                 None => None,
             };
-            Ok(store.list_study_combine_runs(study.id, status, limit)?)
+            Ok(store.list_study_combine_runs_filtered(
+                study.id,
+                status,
+                search.as_deref(),
+                limit,
+                offset,
+            )?)
         })
         .await
     }
@@ -127,13 +179,27 @@ impl JobManager {
         target: String,
         run_id: i64,
     ) -> Result<StudyCombineRunRecord> {
+        self.cancel_study_combine_run_for_actor(&TaskActor::Admin, target, run_id)
+            .await
+    }
+
+    pub async fn cancel_study_combine_run_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        run_id: i64,
+    ) -> Result<StudyCombineRunRecord> {
+        let actor = actor.clone();
         self.blocking(move |m| {
             let store = m.factor_store();
-            let run = store.get_study_combine_run(run_id)?.run;
-            if run.study_id != store.resolve_study(Some(&target))?.id {
-                return Err(JobsError::NotFound("study combine run"));
-            }
-            m.cancel_current(run_id)?;
+            let study = store.resolve_study(Some(&target))?;
+            m.cancel_for_actor(
+                &actor,
+                run_id,
+                None,
+                Some(qsuite_storage::tasks::TaskKind::Combine),
+                Some(study.id),
+            )?;
             Ok(store.get_study_combine_run(run_id)?.run)
         })
         .await

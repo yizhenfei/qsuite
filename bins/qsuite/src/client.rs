@@ -5,8 +5,163 @@ use std::time::{Duration, Instant};
 #[error("HTTP {status} {code}: {message}")]
 pub struct HttpError {
     pub status: u16,
-    code: String,
-    message: String,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, thiserror::Error)]
+#[error("{message}")]
+pub struct CliError {
+    pub code: String,
+    pub message: String,
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<String>,
+    #[serde(skip)]
+    pub exit_code: i32,
+}
+
+impl CliError {
+    pub fn invalid_argument(message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_argument".into(),
+            message: message.into(),
+            status: None,
+            task_id: None,
+            task_status: None,
+            exit_code: 2,
+        }
+    }
+
+    pub fn configuration(message: impl Into<String>) -> Self {
+        Self {
+            code: "configuration".into(),
+            message: message.into(),
+            status: None,
+            task_id: None,
+            task_status: None,
+            exit_code: 1,
+        }
+    }
+
+    pub fn invalid_response(message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_response".into(),
+            message: message.into(),
+            status: None,
+            task_id: None,
+            task_status: None,
+            exit_code: 1,
+        }
+    }
+
+    pub fn timeout(
+        message: impl Into<String>,
+        task_id: Option<String>,
+        task_status: Option<String>,
+    ) -> Self {
+        Self {
+            code: "timeout".into(),
+            message: message.into(),
+            status: None,
+            task_id,
+            task_status,
+            exit_code: 1,
+        }
+    }
+
+    pub fn task_error(
+        code: &'static str,
+        message: impl Into<String>,
+        task_id: Option<String>,
+        task_status: Option<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            status: None,
+            task_id,
+            task_status,
+            exit_code: 1,
+        }
+    }
+
+    pub fn from_boxed(err: &(dyn std::error::Error + 'static)) -> Self {
+        if let Some(cli) = err.downcast_ref::<CliError>() {
+            return cli.clone();
+        }
+        if let Some(http) = err.downcast_ref::<HttpError>() {
+            let code = if http.code.trim().is_empty() {
+                "http_error".into()
+            } else {
+                http.code.clone()
+            };
+            return Self {
+                code,
+                message: http.message.clone(),
+                status: Some(http.status),
+                task_id: None,
+                task_status: None,
+                exit_code: 1,
+            };
+        }
+        if let Some(ue) = err.downcast_ref::<ureq::Error>() {
+            return match ue {
+                ureq::Error::Timeout(_) => Self::timeout(ue.to_string(), None, None),
+                _ => Self {
+                    code: "transport".into(),
+                    message: ue.to_string(),
+                    status: None,
+                    task_id: None,
+                    task_status: None,
+                    exit_code: 1,
+                },
+            };
+        }
+        if err.downcast_ref::<serde_json::Error>().is_some() {
+            return Self::invalid_response(err.to_string());
+        }
+        Self {
+            code: "error".into(),
+            message: err.to_string(),
+            status: None,
+            task_id: None,
+            task_status: None,
+            exit_code: 1,
+        }
+    }
+}
+
+fn decode_http_error(status: u16, bytes: &[u8]) -> HttpError {
+    if let Ok(parsed) = serde_json::from_slice::<Value>(bytes) {
+        let e = parsed
+            .get("error")
+            .filter(|v| v.is_object())
+            .unwrap_or(&parsed);
+        let code = e["code"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("http_error")
+            .to_owned();
+        let message = e["message"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("request failed with HTTP {status}"));
+        HttpError {
+            status,
+            code,
+            message,
+        }
+    } else {
+        HttpError {
+            status,
+            code: "http_error".into(),
+            message: format!("upstream returned non-JSON HTTP {status} response"),
+        }
+    }
 }
 
 pub fn encode(s: &str) -> String {
@@ -87,7 +242,9 @@ impl Client {
     }
     pub fn get_bytes(&self, path: &str) -> Result<(Vec<u8>, Option<String>)> {
         if self.cfg.url.is_empty() {
-            return Err("configure a client profile or specify --url".into());
+            return Err(
+                CliError::configuration("configure a client profile or specify --url").into(),
+            );
         }
         let url = format!("{}/api/{path}", self.cfg.url.trim_end_matches('/'));
         let mut req = ureq::http::Request::builder()
@@ -111,17 +268,7 @@ impl Client {
             .limit(128 * 1024 * 1024)
             .read_to_vec()?;
         if !status.is_success() {
-            let e: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            let e = e.get("error").filter(|v| v.is_object()).unwrap_or(&e);
-            return Err(HttpError {
-                status: status.as_u16(),
-                code: e["code"].as_str().unwrap_or_default().into(),
-                message: e["message"]
-                    .as_str()
-                    .map(String::from)
-                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
-            }
-            .into());
+            return Err(decode_http_error(status.as_u16(), &bytes).into());
         }
         Ok((bytes, chunk_sha))
     }
@@ -139,7 +286,9 @@ impl Client {
         remaining: Option<Duration>,
     ) -> Result<Value> {
         if self.cfg.url.is_empty() {
-            return Err("configure a client profile or specify --url".into());
+            return Err(
+                CliError::configuration("configure a client profile or specify --url").into(),
+            );
         }
         let url = format!("{}/api/{path}", self.cfg.url.trim_end_matches('/'));
         let mut req = ureq::http::Request::builder()
@@ -170,33 +319,49 @@ impl Client {
             .limit(512 * 1024 * 1024)
             .read_to_vec()?;
         if !status.is_success() {
-            let e: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            let e = e.get("error").filter(|v| v.is_object()).unwrap_or(&e);
-            return Err(HttpError {
-                status: status.as_u16(),
-                code: e["code"].as_str().unwrap_or_default().into(),
-                message: e["message"]
-                    .as_str()
-                    .map(String::from)
-                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
-            }
-            .into());
+            return Err(decode_http_error(status.as_u16(), &bytes).into());
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
     pub fn poll(&self, path: &str, mut value: Value) -> Result<Value> {
         let start = Instant::now();
         let mut initial = true;
+        let extract_id = |v: &Value| {
+            ["task_id", "id", "eval_id", "export_id", "corr_id"]
+                .into_iter()
+                .find_map(|k| {
+                    v.get(k)
+                        .filter(|f| f.is_string() || f.is_number())
+                        .map(scalar)
+                })
+        };
         loop {
-            match value["status"].as_str() {
+            let status_opt = value["status"].as_str().map(str::to_owned);
+            let task_id = extract_id(&value);
+            match status_opt.as_deref() {
                 Some("succeeded" | "completed" | "ready") => return Ok(value),
                 Some(
                     "running" | "queued" | "pending" | "compiling" | "canceling" | "cancelling"
                     | "pausing" | "submitted",
                 ) => {}
                 None if initial => {}
-                Some(status @ ("paused" | "cancelled" | "canceled")) => {
-                    return Err(format!("{path} {status}").into());
+                Some(st @ ("cancelled" | "canceled")) => {
+                    return Err(CliError::task_error(
+                        "task_cancelled",
+                        format!("{path} {st}"),
+                        task_id,
+                        Some(st.into()),
+                    )
+                    .into());
+                }
+                Some("paused") => {
+                    return Err(CliError::task_error(
+                        "task_paused",
+                        format!("{path} paused"),
+                        task_id,
+                        Some("paused".into()),
+                    )
+                    .into());
                 }
                 Some("failed") => {
                     for field in ["diagnostics", "compiler_output"] {
@@ -209,15 +374,31 @@ impl Client {
                         .or_else(|| value.get("error_message"))
                         .or_else(|| value.get("message"))
                         .unwrap_or(&value);
-                    return Err(format!("{path} failed: {}", scalar(reason)).into());
+                    return Err(CliError::task_error(
+                        "task_failed",
+                        format!("{path} failed: {}", scalar(reason)),
+                        task_id,
+                        Some("failed".into()),
+                    )
+                    .into());
                 }
-                _ => return Err(format!("{path}: {value}").into()),
+                _ => {
+                    return Err(CliError::invalid_response(format!(
+                        "unexpected status in response from {path}"
+                    ))
+                    .into());
+                }
             }
             initial = false;
             let left = || self.limit.map(|d| d.saturating_sub(start.elapsed()));
             std::thread::sleep(left().map_or(self.interval, |t| t.min(self.interval)));
             if left() == Some(Duration::ZERO) {
-                return Err(format!("wait timeout for {path}").into());
+                return Err(CliError::timeout(
+                    format!("wait timeout for {path}"),
+                    task_id,
+                    status_opt,
+                )
+                .into());
             }
             value = self.request("GET", path, None, left())?;
         }

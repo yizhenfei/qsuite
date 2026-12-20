@@ -40,7 +40,23 @@ impl TaskStore {
         source: Option<i64>,
         now: &str,
     ) -> rusqlite::Result<i64> {
-        tx.execute("INSERT INTO tasks(kind,title,study_id,priority,source_task_id,status,created_at,enqueued_at,updated_at) VALUES(?1,?2,?3,?4,?5,'queued',?6,?6,?6)",params![kind,title,study,priority,source,now])?;
+        Self::create_task_with_submitter_in(tx, kind, title, study, priority, source, None, now)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_task_with_submitter_in(
+        tx: &Transaction<'_>,
+        kind: TaskKind,
+        title: &str,
+        study: Option<i64>,
+        priority: TaskPriority,
+        source: Option<i64>,
+        submitted_by: Option<&str>,
+        now: &str,
+    ) -> rusqlite::Result<i64> {
+        tx.execute(
+            "INSERT INTO tasks(kind,title,study_id,priority,source_task_id,submitted_by,status,created_at,enqueued_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,'queued',?7,?7,?7)",
+            params![kind, title, study, priority, source, submitted_by, now],
+        )?;
         Ok(tx.last_insert_rowid())
     }
     pub fn get_task_in(tx: &Transaction<'_>, id: i64) -> Result<Option<TaskRecord>> {

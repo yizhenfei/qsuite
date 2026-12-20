@@ -49,6 +49,7 @@ pub use gru::{GruLiveProgress, StartGruRun};
 mod background;
 mod backtests;
 mod control;
+pub use control::sanitize_public_text;
 mod monitor;
 mod strategies;
 pub(crate) mod tasks;
@@ -61,6 +62,53 @@ mod curation;
 mod factor_sets;
 mod seed_runs;
 mod wave;
+
+use qsuite_storage::tasks::TaskKind;
+
+/// Domain-level caller identity passed from HTTP/auth middleware into `JobManager`.
+/// Keeps RBAC ownership checks and `tasks.submitted_by` persistence decoupled from Axum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskActor {
+    Admin,
+    ReadOnly,
+    Research { principal_id: String },
+}
+
+impl TaskActor {
+    pub fn is_admin(&self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
+    pub fn submitted_by(&self) -> Option<&str> {
+        match self {
+            Self::Research { principal_id } => Some(principal_id.as_str()),
+            Self::Admin | Self::ReadOnly => None,
+        }
+    }
+
+    pub fn can_read_task_kind(&self, kind: TaskKind) -> bool {
+        self.is_admin() || kind != TaskKind::Mining
+    }
+
+    pub fn can_cancel_task(&self, kind: TaskKind, submitted_by: Option<&str>) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::ReadOnly => false,
+            Self::Research { principal_id } => {
+                matches!(
+                    kind,
+                    TaskKind::Seed
+                        | TaskKind::FactorSet
+                        | TaskKind::FactorEval
+                        | TaskKind::Combine
+                        | TaskKind::Gru
+                        | TaskKind::Backtest
+                        | TaskKind::Curation
+                ) && submitted_by == Some(principal_id.as_str())
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct TaskManager {
@@ -1053,6 +1101,54 @@ impl JobManager {
 
     pub fn job_counts_in_study(&self, study_id: Option<i64>) -> Result<BTreeMap<JobStatus, u64>> {
         self.store().job_counts_in_study(study_id)
+    }
+
+    /// Reads study detail, mining job counts, and active backtest task counts
+    /// within a single read transaction snapshot and assembles ordered `advance_warnings`.
+    pub fn study_detail_snapshot(
+        &self,
+        target: &str,
+    ) -> Result<(qsuite_factor_store::StudyDetail, BTreeMap<JobStatus, u64>)> {
+        let conn = self.db_pool().read();
+        let tx = conn.unchecked_transaction()?;
+        let mut detail = FactorStore::get_study_detail_in(&tx, target)?;
+        let job_counts = Store::job_counts_in_study_in(&tx, Some(detail.study.id))?;
+        let active_jobs = job_counts.get(&JobStatus::Queued).copied().unwrap_or(0)
+            + job_counts.get(&JobStatus::Running).copied().unwrap_or(0);
+        let active_bt =
+            qsuite_backtest_store::BacktestStore::count_active_backtest_tasks_in_study_in(
+                &tx,
+                detail.study.id,
+            )?;
+        let can_advance = detail.study.status == StudyStatus::Active
+            && detail
+                .study
+                .segment(detail.study.current_segment_seq + 1)
+                .is_some();
+        if can_advance && active_jobs > 0 {
+            detail.advance_warnings.insert(
+                0,
+                qsuite_factor_store::AdvanceWarning {
+                    code: "active_jobs".into(),
+                    message: format!(
+                        "当前课题仍有 {active_jobs} 个运行或排队中的挖掘任务，确认推进后将自动取消。"
+                    ),
+                },
+            );
+        }
+        if can_advance && active_bt > 0 {
+            detail.advance_warnings.push(qsuite_factor_store::AdvanceWarning {
+                code: "active_backtest_tasks".into(),
+                message: format!(
+                    "当前课题仍有 {active_bt} 个运行或排队中的策略回测任务，确认推进后将自动取消。"
+                ),
+            });
+        }
+        Ok((detail, job_counts))
+    }
+
+    pub fn list_job_conversations(&self, job_id: i64) -> Result<Vec<crate::RunConversationRecord>> {
+        self.store().list_job_conversations(job_id)
     }
 
     pub fn advance_study(

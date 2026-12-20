@@ -220,6 +220,15 @@ impl FactorStore {
         study_target: Option<&str>,
         input: &CreateStudyCombineRunInput,
     ) -> Result<StudyCombineRunRecord> {
+        self.create_study_combine_run_with_submitter(study_target, input, None)
+    }
+
+    pub fn create_study_combine_run_with_submitter(
+        &self,
+        study_target: Option<&str>,
+        input: &CreateStudyCombineRunInput,
+        submitted_by: Option<&str>,
+    ) -> Result<StudyCombineRunRecord> {
         self.write_tx(|tx| {
             let study = load_study(tx, Some(study::resolve_id(tx, study_target)?))?;
             require_phase(&study, PhaseKind::FactorCombine)?;
@@ -268,13 +277,14 @@ impl FactorStore {
             )?;
             check_duplicates(tx, study.id, name, &ids, &input.combine_config)?;
             let stamp = now();
-            let task_id = TaskStore::create_task_in(
+            let task_id = TaskStore::create_task_with_submitter_in(
                 tx,
                 TaskKind::Combine,
                 name.unwrap_or("因子组合"),
                 Some(study.id),
                 TaskPriority::Normal,
                 None,
+                submitted_by,
                 &stamp,
             )?;
             tx.execute(
@@ -308,7 +318,18 @@ impl FactorStore {
         status: Option<StudyCombineRunStatus>,
         limit: usize,
     ) -> Result<Vec<StudyCombineRunRecord>> {
-        self.list_combine_runs(study_id, status, false, limit)
+        self.list_study_combine_runs_filtered(study_id, status, None, limit, 0)
+    }
+
+    pub fn list_study_combine_runs_filtered(
+        &self,
+        study_id: i64,
+        status: Option<StudyCombineRunStatus>,
+        search: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<StudyCombineRunRecord>> {
+        self.list_combine_runs(study_id, status, false, search, limit, offset)
     }
 
     pub fn list_ended_study_combine_runs(
@@ -316,7 +337,7 @@ impl FactorStore {
         study_id: i64,
         limit: usize,
     ) -> Result<Vec<StudyCombineRunRecord>> {
-        self.list_combine_runs(study_id, None, true, limit)
+        self.list_combine_runs(study_id, None, true, None, limit, 0)
     }
 
     fn list_combine_runs(
@@ -324,19 +345,32 @@ impl FactorStore {
         study_id: i64,
         status: Option<StudyCombineRunStatus>,
         ended: bool,
+        search: Option<&str>,
         limit: usize,
+        offset: usize,
     ) -> Result<Vec<StudyCombineRunRecord>> {
         let Some(db) = self.open_ro_if_exists()? else {
             return Ok(vec![]);
         };
-        let mut stmt = db.prepare(&format!("{RUN_SELECT} WHERE r.study_id=?1
+        let search = search.map(str::trim).filter(|s| !s.is_empty());
+        let mut stmt = db.prepare(&format!(
+            "{RUN_SELECT} WHERE r.study_id=?1
             AND (?2 IS NULL OR CASE t.status WHEN 'pausing' THEN 'running' WHEN 'paused' THEN 'running' WHEN 'cancelling' THEN 'running' ELSE t.status END = ?2)
-            AND (NOT ?4 OR t.status IN ('completed','cancelled','failed')) ORDER BY r.task_id DESC LIMIT ?3"))?;
+            AND (NOT ?4 OR t.status IN ('completed','cancelled','failed'))
+            AND (?5 IS NULL
+                 OR CAST(r.task_id AS TEXT) = ?5
+                 OR instr(lower(coalesce(r.target_name,'')), lower(?5)) > 0
+                 OR instr(lower(coalesce(s.name,'')), lower(?5)) > 0
+                 OR instr(lower(coalesce(f.name,'')), lower(?5)) > 0)
+            ORDER BY r.task_id DESC LIMIT ?3 OFFSET ?6"
+        ))?;
         let mut rows = stmt.query(params![
             study_id,
             status.map(|s| s.to_string()),
             i64::try_from(limit).unwrap_or(i64::MAX),
-            ended
+            ended,
+            search,
+            i64::try_from(offset).unwrap_or(i64::MAX),
         ])?;
         let mut runs = vec![];
         while let Some(row) = rows.next()? {

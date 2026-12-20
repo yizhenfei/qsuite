@@ -176,7 +176,14 @@ async fn study(router: &Router, name: &str, days: &[TradeDate]) -> i64 {
 }
 
 async fn submit(router: &Router, tasks: &str, body: Value) -> i64 {
-    let task = api(router, Method::POST, tasks, Some(body), StatusCode::CREATED).await;
+    let task = api(
+        router,
+        Method::POST,
+        tasks,
+        Some(body),
+        StatusCode::ACCEPTED,
+    )
+    .await;
     assert_eq!(task["status"], "queued");
     assert_eq!(task["request"]["params"]["hold_buffer_k"], "30");
     assert_eq!(

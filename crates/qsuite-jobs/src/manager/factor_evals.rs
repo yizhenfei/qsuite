@@ -177,6 +177,17 @@ impl JobManager {
         target: String,
         id: String,
     ) -> Result<FactorEvalJobRecord> {
+        self.cancel_factor_eval_for_actor(&TaskActor::Admin, target, id)
+            .await
+    }
+
+    pub async fn cancel_factor_eval_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        id: String,
+    ) -> Result<FactorEvalJobRecord> {
+        let actor = actor.clone();
         self.blocking(move |m| {
             let task_id =
                 parse_eval_task_id(&id).ok_or(JobsError::NotFound("factor evaluation"))?;
@@ -189,7 +200,13 @@ impl JobManager {
                     return Err(JobsError::NotFound("factor evaluation"));
                 }
             }
-            m.cancel_current(task_id)?;
+            m.cancel_for_actor(
+                &actor,
+                task_id,
+                None,
+                Some(TaskKind::FactorEval),
+                Some(study.id),
+            )?;
             let conn = m.db_pool().read();
             load_factor_eval_row(&conn, study.id, study.current_segment_seq, task_id)?
                 .ok_or(JobsError::NotFound("factor evaluation"))
@@ -199,6 +216,15 @@ impl JobManager {
 
     pub fn submit_factor_eval(
         &self,
+        target: &str,
+        input: SubmitFactorEval,
+    ) -> Result<FactorEvalJobRecord> {
+        self.submit_factor_eval_for_actor(&TaskActor::Admin, target, input)
+    }
+
+    pub fn submit_factor_eval_for_actor(
+        &self,
+        actor: &TaskActor,
         target: &str,
         mut input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
@@ -322,13 +348,14 @@ impl JobManager {
         let request_json = serde_json::to_string(&spec)?;
         let stamp = timestamp(Utc::now());
         let task_id = self.db_pool().write_tx(|tx| {
-            let task_id = TaskStore::create_task_in(
+            let task_id = TaskStore::create_task_with_submitter_in(
                 tx,
                 TaskKind::FactorEval,
                 &format!("单因子评测 · {factor_name}"),
                 Some(study_id),
                 TaskPriority::Normal,
                 None,
+                actor.submitted_by(),
                 &stamp,
             )?;
             tx.execute(

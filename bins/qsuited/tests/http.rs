@@ -887,7 +887,7 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
         Method::POST,
         &url,
         Some(combine_body(4)),
-        StatusCode::CREATED,
+        StatusCode::ACCEPTED,
     )
     .await;
     wait_running(run["id"].as_i64().unwrap()).await;
@@ -916,7 +916,7 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
         Method::POST,
         &format!("{other_url}/combine-runs"),
         Some(combine_body(4)),
-        StatusCode::CREATED,
+        StatusCode::ACCEPTED,
     )
     .await;
     wait_running(run["id"].as_i64().unwrap()).await;
@@ -1814,7 +1814,7 @@ async fn curation_and_seed_http() {
         Method::POST,
         &seed,
         Some(json!({"auto_curate":false})),
-        StatusCode::OK,
+        StatusCode::ACCEPTED,
     )
     .await;
     assert_eq!(queued["status"], "queued");
@@ -2141,7 +2141,7 @@ async fn mining_settings_apply_to_new_jobs_only() {
         Method::POST,
         "/api/jobs",
         Some(json!({"model_id":1,"config_toml":"[llm]","cost_policy":{"max_total_cost":"10"}})),
-        StatusCode::CREATED,
+        StatusCode::ACCEPTED,
     )
     .await;
     assert_eq!(job["window_secs"], 7200);
@@ -2164,7 +2164,7 @@ async fn mining_settings_apply_to_new_jobs_only() {
         Some(64)
     );
     let custom = api(&router,Method::POST,"/api/jobs",
-        Some(json!({"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[gate1_quality]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),StatusCode::CREATED).await;
+        Some(json!({"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[gate1_quality]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),StatusCode::ACCEPTED).await;
     assert_eq!(custom["window_secs"], 60);
     let explicit = read_config(&get(&router, &format!("/api/jobs/{}", custom["id"])).await);
     assert_eq!(explicit["quality_gate"]["min_ir"].as_float(), Some(0.8));
@@ -2234,7 +2234,7 @@ async fn submit(router: &Router) -> i64 {
             "model_id":1,"cost_policy": { "max_cost_per_factor": "2", "window_secs": 60
             },
         })),
-        StatusCode::CREATED,
+        StatusCode::ACCEPTED,
     )
     .await;
     assert_eq!(job["status"], "queued");
@@ -2301,7 +2301,9 @@ async fn site_settings_allow_control_plane_only() {
     assert_eq!(status["local_max_concurrent_jobs"], 0);
     assert_eq!(status["cluster_max_concurrent_jobs"], 0);
     assert_eq!(status["total_compute_threads"], 0);
-    assert_eq!(get(&router, "/api/workers").await, json!([]));
+    let workers = get(&router, "/api/workers").await;
+    assert_eq!(workers["node_count"], 0);
+    assert_eq!(workers["nodes"], json!([]));
     api(
         &router,
         Method::PUT,
@@ -2395,14 +2397,15 @@ async fn remote_worker_serves_job_between_model_requests() {
         "model_id":1,
         "config_toml": mining::CONFIG.replace("[eval]", "[eval]\nend_date = ''").replace("reasoning_effort = \"medium\"", ""),
         "cost_policy":{"max_cost_per_factor":"1","window_secs":3600}
-    })), StatusCode::CREATED).await;
+    })), StatusCode::ACCEPTED).await;
     let id = job["id"].as_i64().unwrap();
     assert_eq!(job["active_workers"], json!([]));
     mining::respond(server.request().await.0, &["to_raw_number(volume)"]).await;
     let (_waiting, _) = server.request().await;
     let workers = get(&router, "/api/workers").await;
-    assert_eq!(workers.as_array().unwrap().len(), 1);
-    let node = &workers[0];
+    let nodes = workers["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1);
+    let node = &nodes[0];
     assert_eq!(node["kind"], "remote");
     assert_eq!(node["state"], "active");
     assert_eq!(node["compute_threads"], 2);
@@ -3332,7 +3335,7 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
         Method::POST,
         "/api/jobs",
         Some(body.clone()),
-        StatusCode::CREATED,
+        StatusCode::ACCEPTED,
     )
     .await;
     assert_eq!(job["study_id"], id);
@@ -3592,7 +3595,7 @@ async fn mining_universes_without_market_preserve_defaults_and_reject_unavailabl
         Method::POST,
         "/api/jobs",
         Some(json!({"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='all-stock'"})),
-        StatusCode::CREATED,
+        StatusCode::ACCEPTED,
     )
     .await;
 }
@@ -3686,7 +3689,7 @@ async fn mining_universes_use_published_coverage_and_legacy_tables() {
         Method::POST,
         "/api/jobs",
         Some(json!({"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='000852.SH'"})),
-        StatusCode::CREATED,
+        StatusCode::ACCEPTED,
     )
     .await;
 }
@@ -3999,7 +4002,7 @@ async fn gru_tasks_share_progress_cancellation_and_retry_with_study_runs() {
         Method::POST,
         &runs,
         Some(json!({"mode":"train","device":"cpu","name":"test_gru"})),
-        StatusCode::CREATED,
+        StatusCode::ACCEPTED,
     )
     .await;
     let id = run["id"].as_i64().unwrap();
@@ -4094,7 +4097,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
         Method::POST,
         &url,
         Some(json!({"mode":"train","device":"cpu","gru_config":{"seq_len":12}})),
-        StatusCode::CREATED,
+        StatusCode::ACCEPTED,
     )
     .await;
     let id = train["id"].as_i64().unwrap();
@@ -4124,7 +4127,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
  "eval":{"start_date":"2000-01-01","universe":"000300.SH","exec_price":"close"},
  "walk_forward":{"window_mode":"rolling","train_window":240,"valid_window":40,"retrain_every":20,"embargo_days":11,"label_mode":"cs_rank","preprocess":"cs_zscore"},
  "search":{"strategy":"grid","max_trials":3,"max_accepted":1,"search_seed":1,"device":"cpu","feature_sets":["ohlcv_basic"],"seq_lens":[10,20],"hidden_sizes":[16],"num_layers":[1],"dropouts":[0.1],"losses":["ic_loss"],"label_horizons":[5],"learning_rates":[0.001],"epochs":2,"early_stopping_patience":1,"days_per_batch":4,"seeds_groups":[[42]]}
- }})),StatusCode::CREATED).await;
+ }})),StatusCode::ACCEPTED).await;
     assert_eq!(mine["trials_total"], 2);
     let run_id = mine["id"].as_i64().unwrap();
     let store = m.factor_store();
@@ -4305,7 +4308,7 @@ async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_r
             .cloned()
             .collect::<std::collections::BTreeSet<_>>()
     };
-    assert_eq!(keys(current), keys(&listed[0]));
+    assert_eq!(keys(current), keys(&listed["nodes"][0]));
     assert_eq!(current["state"], "draining");
 
     let seed = api(
@@ -4313,7 +4316,7 @@ async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_r
         Method::POST,
         "/api/studies/target_study/seed",
         Some(json!({"auto_curate": true})),
-        StatusCode::OK,
+        StatusCode::ACCEPTED,
     )
     .await;
     let task_id = seed["id"].as_i64().unwrap();

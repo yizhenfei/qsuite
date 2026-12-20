@@ -1,7 +1,7 @@
 mod archive;
 use super::{
-    JobManager, JobsError, LogChunk, PhaseKind, Result, StudyRecord, TradeDate, job_logs,
-    shutdown_requested,
+    JobManager, JobsError, LogChunk, PhaseKind, Result, StudyRecord, TaskActor, TradeDate,
+    job_logs, shutdown_requested,
 };
 use crate::cluster::WorkloadId;
 use crate::job_logs::RollingLog;
@@ -300,10 +300,36 @@ impl JobManager {
         name: Option<String>,
         strategy_target: String,
         strategy_build_id: Option<i64>,
+        request: BacktestTaskRequest,
+        phase_count: Option<u8>,
+        expected_segment_seq: Option<i32>,
+    ) -> Result<Vec<BacktestTaskRecord>> {
+        self.submit_backtest_tasks_for_actor(
+            &TaskActor::Admin,
+            study_target,
+            name,
+            strategy_target,
+            strategy_build_id,
+            request,
+            phase_count,
+            expected_segment_seq,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_backtest_tasks_for_actor(
+        &self,
+        actor: &TaskActor,
+        study_target: String,
+        name: Option<String>,
+        strategy_target: String,
+        strategy_build_id: Option<i64>,
         mut request: BacktestTaskRequest,
         phase_count: Option<u8>,
         expected_segment_seq: Option<i32>,
     ) -> Result<Vec<BacktestTaskRecord>> {
+        let submitter = actor.submitted_by().map(str::to_owned);
         self.blocking(move |manager| {
             let factors = manager.factor_store();
             let study = factors.resolve_study(Some(&study_target))?;
@@ -345,7 +371,7 @@ impl JobManager {
                             }
                             _ => name.clone(),
                         };
-                        Ok(BacktestStore::create_backtest_task_in(
+                        Ok(BacktestStore::create_backtest_task_with_submitter_in(
                             tx,
                             study.id,
                             study.current_segment_seq,
@@ -353,6 +379,7 @@ impl JobManager {
                             detail.strategy.id,
                             build.id,
                             request,
+                            submitter.as_deref(),
                         )?)
                     })
                     .collect::<Result<Vec<_>>>()
@@ -380,9 +407,27 @@ impl JobManager {
         study_target: String,
         task_id: i64,
     ) -> Result<BacktestTaskRecord> {
+        self.cancel_backtest_task_in_study_for_actor(&TaskActor::Admin, study_target, task_id)
+            .await
+    }
+
+    pub async fn cancel_backtest_task_in_study_for_actor(
+        &self,
+        actor: &TaskActor,
+        study_target: String,
+        task_id: i64,
+    ) -> Result<BacktestTaskRecord> {
+        let actor = actor.clone();
         self.blocking(move |manager| {
+            let study = manager.factor_store().resolve_study(Some(&study_target))?;
             manager.visible_task(&manager.backtest_store(), &study_target, task_id)?;
-            let task = manager.cancel_current(task_id)?;
+            let task = manager.cancel_for_actor(
+                &actor,
+                task_id,
+                None,
+                Some(qsuite_storage::tasks::TaskKind::Backtest),
+                Some(study.id),
+            )?;
             if task.status == qsuite_storage::tasks::TaskStatus::Cancelled {
                 manager.log_queued_cancellation(task_id);
             }

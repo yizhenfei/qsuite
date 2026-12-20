@@ -37,9 +37,21 @@ impl JobManager {
         batch_size: Option<usize>,
         wait: bool,
     ) -> Result<CurationTask> {
+        self.trigger_curation_for_actor(&super::TaskActor::Admin, mode, batch_size, wait)
+            .await
+    }
+
+    pub async fn trigger_curation_for_actor(
+        &self,
+        actor: &super::TaskActor,
+        mode: CurationRunMode,
+        batch_size: Option<usize>,
+        wait: bool,
+    ) -> Result<CurationTask> {
         if batch_size == Some(0) {
             return Err(JobsError::Invalid("batch_size must be positive".into()));
         }
+        let submitter = actor.submitted_by().map(str::to_owned);
         let (task, standalone) = self
             .blocking(move |m| {
                 let params = CurationParams { mode, batch_size };
@@ -48,7 +60,9 @@ impl JobManager {
                     CurationRunMode::FullRebuild => stats.total_expr_factors,
                     CurationRunMode::Incremental => stats.pending_factors,
                 };
-                let task = m.store().queue_curation(params, total)?;
+                let task =
+                    m.store()
+                        .queue_curation_with_submitter(params, total, submitter.as_deref())?;
                 let standalone = m.wake_tasks();
                 m.inner.autoscaler.wake.notify_one();
                 Ok((task, standalone))

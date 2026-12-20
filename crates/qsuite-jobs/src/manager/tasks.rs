@@ -796,6 +796,89 @@ impl TaskManager {
     pub fn cancel(&self, id: i64, version: i64) -> Result<TaskRecord> {
         self.change(id, Some(version), Cancelling)
     }
+    pub fn cancel_for_actor(
+        &self,
+        actor: &crate::TaskActor,
+        id: i64,
+        expected: Option<i64>,
+        expected_kind: Option<TaskKind>,
+        expected_study: Option<i64>,
+    ) -> Result<TaskRecord> {
+        self.cancel_for_actor_with_snapshot(
+            actor,
+            id,
+            expected,
+            expected_kind,
+            expected_study,
+            |_, _| Ok(()),
+        )
+        .map(|(task, _)| task)
+    }
+    pub(super) fn cancel_resolved_for_actor<R>(
+        &self,
+        actor: &crate::TaskActor,
+        expected: Option<i64>,
+        expected_kind: Option<TaskKind>,
+        resolve: R,
+    ) -> Result<TaskRecord>
+    where
+        R: FnOnce(&rusqlite::Connection) -> Result<(i64, Option<i64>)>,
+    {
+        self.change_resolved_with_snapshot(
+            resolve,
+            expected,
+            Cancelling,
+            |task, expected_study| {
+                if expected_kind.is_some_and(|k| task.kind != k)
+                    || expected_study.is_some_and(|s| task.study_id != Some(s))
+                    || !actor.can_read_task_kind(task.kind)
+                {
+                    return Err(JobsError::NotFound("task"));
+                }
+                if !actor.can_cancel_task(task.kind, task.submitted_by.as_deref()) {
+                    return Err(JobsError::Forbidden(
+                        "not authorized to cancel this task".into(),
+                    ));
+                }
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+        .map(|(task, _)| task)
+    }
+    pub(super) fn cancel_for_actor_with_snapshot<T, F>(
+        &self,
+        actor: &crate::TaskActor,
+        id: i64,
+        expected: Option<i64>,
+        expected_kind: Option<TaskKind>,
+        expected_study: Option<i64>,
+        read: F,
+    ) -> Result<(TaskRecord, T)>
+    where
+        F: FnMut(&rusqlite::Connection, &TaskRecord) -> Result<T>,
+    {
+        self.change_checked_with_snapshot(
+            id,
+            expected,
+            Cancelling,
+            |task| {
+                if expected_kind.is_some_and(|k| task.kind != k)
+                    || expected_study.is_some_and(|s| task.study_id != Some(s))
+                    || !actor.can_read_task_kind(task.kind)
+                {
+                    return Err(JobsError::NotFound("task"));
+                }
+                if !actor.can_cancel_task(task.kind, task.submitted_by.as_deref()) {
+                    return Err(JobsError::Forbidden(
+                        "not authorized to cancel this task".into(),
+                    ));
+                }
+                Ok(())
+            },
+            read,
+        )
+    }
     pub(super) fn signal(&self, id: i64, s: ControlSignal) {
         if let Some(sender) = self.inner.active.lock().unwrap().get(&id) {
             sender.send_if_modified(|old| {
@@ -821,13 +904,50 @@ impl TaskManager {
         id: i64,
         expected: Option<i64>,
         action: TaskStatus,
-        mut read: F,
+        read: F,
     ) -> Result<(TaskRecord, T)>
     where
         F: FnMut(&rusqlite::Connection, &TaskRecord) -> Result<T>,
     {
+        self.change_checked_with_snapshot(id, expected, action, |_| Ok(()), read)
+    }
+    fn change_checked_with_snapshot<T, C, F>(
+        &self,
+        id: i64,
+        expected: Option<i64>,
+        action: TaskStatus,
+        authorize_task: C,
+        read: F,
+    ) -> Result<(TaskRecord, T)>
+    where
+        C: FnOnce(&TaskRecord) -> Result<()>,
+        F: FnMut(&rusqlite::Connection, &TaskRecord) -> Result<T>,
+    {
+        self.change_resolved_with_snapshot(
+            |_| Ok((id, None)),
+            expected,
+            action,
+            |task, _| authorize_task(task),
+            read,
+        )
+    }
+    fn change_resolved_with_snapshot<T, R, C, F>(
+        &self,
+        resolve: R,
+        expected: Option<i64>,
+        action: TaskStatus,
+        authorize_task: C,
+        mut read: F,
+    ) -> Result<(TaskRecord, T)>
+    where
+        R: FnOnce(&rusqlite::Connection) -> Result<(i64, Option<i64>)>,
+        C: FnOnce(&TaskRecord, Option<i64>) -> Result<()>,
+        F: FnMut(&rusqlite::Connection, &TaskRecord) -> Result<T>,
+    {
         let (task, snap) = self.db_pool().write_tx(|tx| {
+            let (id, study) = resolve(tx)?;
             let task = current(tx, id)?;
+            authorize_task(&task, study)?;
             let version=task.state_version;
             if expected.is_some_and(|v|v!=version) {
                 return Err(conflict(id));
@@ -886,6 +1006,7 @@ impl TaskManager {
             let snap = read(tx, &updated)?;
             Ok((updated, snap))
         })?;
+        let id = task.task_id;
         let (task, snap) = match task.status {
             Pausing => {
                 self.signal(id, ControlSignal::Pause);
@@ -1481,22 +1602,38 @@ impl TaskManager {
     where
         F: FnOnce(&rusqlite::Connection, &TaskRecord) -> Result<T>,
     {
+        self.retry_for_actor_with_snapshot(&crate::TaskActor::Admin, id, op_id, version, read)
+    }
+    pub(super) fn retry_for_actor_with_snapshot<T, F>(
+        &self,
+        actor: &crate::TaskActor,
+        id: i64,
+        op_id: &str,
+        version: Option<i64>,
+        read: F,
+    ) -> Result<(TaskRecord, T)>
+    where
+        F: FnOnce(&rusqlite::Connection, &TaskRecord) -> Result<T>,
+    {
         if op_id.trim().is_empty() {
             return Err(JobsError::Invalid("op_id required".into()));
         }
         let (record, snap) = self.db_pool().write_tx(|tx|{
+            let old=current(tx,id)?;
+            if !actor.can_cancel_task(old.kind, old.submitted_by.as_deref()) {
+                return Err(JobsError::Forbidden("not authorized to retry this task".into()));
+            }
             if let Some(existing)=tx.query_row("SELECT task_id FROM task_retries WHERE source_task_id=? AND op_id=?",params![id,op_id],|r|r.get(0)).optional()?{
                 let record = current(tx,existing)?;
                 let snap = read(tx, &record)?;
                 return Ok((record, snap));
             }
-            let old=current(tx,id)?;
-if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
+            if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
             if !matches!(old.status,Cancelled|Completed|Failed){return Err(conflict(id))}
             if old.kind==TaskKind::FactorSet && (!matches!(old.status,Cancelled|Failed)||old.study_id.is_none()){return Err(conflict(id))}
             if old.kind==TaskKind::Gru && old.study_id.is_none(){return Err(conflict(id))}
             let stamp=now();
-            let new=TaskStore::create_task_in(tx,old.kind,&old.title,old.study_id,old.priority,Some(id),&stamp)?;
+            let new=TaskStore::create_task_with_submitter_in(tx,old.kind,&old.title,old.study_id,old.priority,Some(id),actor.submitted_by(),&stamp)?;
             if let Some(study)=old.study_id{
                 let study=FactorStore::resolve_study_in(tx,Some(&study.to_string()))?;
                 if study.status!=StudyStatus::Active{return Err(conflict(id))}

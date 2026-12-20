@@ -68,7 +68,8 @@ async fn external_cli() {
             .unwrap();
         assert!(
             out.status.success(),
-            "{args}: {}",
+            "{args}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap()

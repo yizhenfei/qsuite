@@ -27,19 +27,21 @@ pub use manager::{
     FactorEvalJobRecord, FactorEvalOverrides, FactorScoreExportRecord, GruLiveProgress, JobManager,
     LogChunk, ProviderKeyStatus, ScoreExportChunkRead, ServiceStatus, SiteSettings,
     SiteSettingsValues, StartGruRun, SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport,
-    UpdateSiteSettingsInput,
+    TaskActor, UpdateSiteSettingsInput, sanitize_public_text,
 };
 pub use store::{
     CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,
     JobStatus, JobStatusFilter, LlmModelInput, LlmModelRecord, LlmProviderInput, LlmProviderRecord,
-    MaintenanceEvent, PricingSource, PricingSourceInput, RoundMetrics, Store,
-    SubmitMiningJobRequest, WindowSnapshot,
+    MaintenanceEvent, PricingSource, PricingSourceInput, RoundMetrics, RunConversationRecord,
+    Store, SubmitMiningJobRequest, WindowSnapshot,
 };
 
 #[derive(Debug, thiserror::Error)]
 pub enum JobsError {
     #[error("{0}")]
     Invalid(String),
+    #[error("{0}")]
+    Forbidden(String),
     #[error("{0} was not found")]
     NotFound(&'static str),
     #[error("{0} was not found")]

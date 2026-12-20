@@ -3,6 +3,7 @@ use crate::cluster::WorkloadId;
 use qsuite_factor_store::{CreateStudyFactorSetInput, FactorSetStatus, StudyFactorSetDetail};
 use qsuite_research::FactorResearchExt;
 use qsuite_storage::tasks::TaskStatus;
+use rusqlite::OptionalExtension;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const RETRY_SECONDS: [u64; 4] = [3, 10, 20, 30];
@@ -13,10 +14,23 @@ impl TaskManager {
         target: String,
         input: CreateStudyFactorSetInput,
     ) -> Result<StudyFactorSetDetail> {
+        self.create_study_factor_set_for_actor(&TaskActor::Admin, target, input)
+            .await
+    }
+
+    pub async fn create_study_factor_set_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        input: CreateStudyFactorSetInput,
+    ) -> Result<StudyFactorSetDetail> {
+        let submitter = actor.submitted_by().map(str::to_owned);
         self.blocking(move |m| {
-            let result = m
-                .factor_store()
-                .create_study_factor_set(Some(&target), &input)?;
+            let result = m.factor_store().create_study_factor_set_with_submitter(
+                Some(&target),
+                &input,
+                submitter.as_deref(),
+            )?;
             if result.set.build_task_id.is_some() {
                 m.wake_tasks();
             }
@@ -27,13 +41,48 @@ impl TaskManager {
 
     async fn stop_set_build(
         &self,
+        actor: &TaskActor,
         target: String,
         set_id: i64,
         require_active: bool,
         wait_for_terminal: bool,
     ) -> Result<String> {
+        let actor = actor.clone();
         let (target, task) = self
             .blocking(move |m| {
+                if require_active {
+                    let cancelled = m.cancel_resolved_for_actor(
+                        &actor,
+                        None,
+                        Some(qsuite_storage::tasks::TaskKind::FactorSet),
+                        |tx| {
+                            let study = FactorStore::resolve_study_in(tx, Some(&target))?;
+                            let exists: Option<i64> = tx
+                                .query_row(
+                                    "SELECT id FROM study_factor_sets WHERE id=?1 AND study_id=?2",
+                                    rusqlite::params![set_id, study.id],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            if exists.is_none() {
+                                return Err(JobsError::NotFound("study factor set"));
+                            }
+                            let task_id: Option<i64> = tx.query_row(
+                                "SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?1 AND study_id=?2",
+                                rusqlite::params![set_id, study.id],
+                                |r| r.get(0),
+                            )?;
+                            let id = task_id.ok_or_else(|| {
+                                JobsError::Conflict("factor set has no active build".into())
+                            })?;
+                            Ok((id, Some(study.id)))
+                        },
+                    )?;
+                    return Ok((
+                        cancelled.study_id.unwrap().to_string(),
+                        Some(cancelled.task_id),
+                    ));
+                }
                 let set = m
                     .factor_store()
                     .get_study_factor_set(Some(&target), set_id)?
@@ -44,10 +93,14 @@ impl TaskManager {
                     FactorSetStatus::Queued | FactorSetStatus::Running
                 ) && let Some(id) = set.build_task_id
                 {
-                    m.cancel_current(id)?;
+                    m.cancel_for_actor(
+                        &actor,
+                        id,
+                        None,
+                        Some(qsuite_storage::tasks::TaskKind::FactorSet),
+                        Some(set.study_id),
+                    )?;
                     Ok((target, Some(id)))
-                } else if require_active {
-                    Err(JobsError::Conflict("factor set has no active build".into()))
                 } else {
                     Ok((target, None))
                 }
@@ -64,7 +117,19 @@ impl TaskManager {
         target: String,
         set_id: i64,
     ) -> Result<StudyFactorSetDetail> {
-        let target = self.stop_set_build(target, set_id, true, false).await?;
+        self.cancel_study_factor_set_for_actor(&TaskActor::Admin, target, set_id)
+            .await
+    }
+
+    pub async fn cancel_study_factor_set_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        set_id: i64,
+    ) -> Result<StudyFactorSetDetail> {
+        let target = self
+            .stop_set_build(actor, target, set_id, true, false)
+            .await?;
         self.blocking(move |m| {
             Ok(m.factor_store()
                 .get_study_factor_set(Some(&target), set_id)?)
@@ -73,7 +138,9 @@ impl TaskManager {
     }
 
     pub async fn delete_study_factor_set(&self, target: String, set_id: i64) -> Result<bool> {
-        let target = self.stop_set_build(target, set_id, false, true).await?;
+        let target = self
+            .stop_set_build(&TaskActor::Admin, target, set_id, false, true)
+            .await?;
         self.blocking(move |m| {
             Ok(m.factor_store()
                 .delete_study_factor_set(Some(&target), set_id)?)
@@ -86,33 +153,70 @@ impl TaskManager {
         target: String,
         set_id: i64,
     ) -> Result<StudyFactorSetDetail> {
+        self.retry_study_factor_set_for_actor(&TaskActor::Admin, target, set_id)
+            .await
+    }
+
+    pub async fn retry_study_factor_set_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        set_id: i64,
+    ) -> Result<StudyFactorSetDetail> {
+        let actor = actor.clone();
         self.blocking(move |m| {
             let store = m.factor_store();
-            let set = store.get_study_factor_set(Some(&target), set_id)?.set;
-            let id = set
-                .build_task_id
-                .ok_or_else(|| JobsError::Conflict("factor set has no build task".into()))?;
-            let task = m.task(id)?;
-            match task.status {
-                TaskStatus::Running if task.wait_reason.as_deref() == Some("backoff") => {
-                    m.inner
-                        .retry_signal
-                        .send_modify(|p| *p = (id, p.1.wrapping_add(1)));
+            let (study_id, id, wake_backoff) = m.db_pool().write_tx(|tx| {
+                let study = FactorStore::resolve_study_in(tx, Some(&target))?;
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM study_factor_sets WHERE id=?1 AND study_id=?2",
+                        rusqlite::params![set_id, study.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(JobsError::NotFound("study factor set"));
                 }
-                TaskStatus::Failed | TaskStatus::Cancelled => {
-                    m.retry(
-                        id,
-                        &format!("factor-set-{}", Utc::now().timestamp_nanos_opt().unwrap()),
-                    )?;
-                    m.wake_tasks();
-                }
-                _ => {
-                    return Err(JobsError::Conflict(
-                        "factor set build cannot be retried".into(),
+                let task_id: Option<i64> = tx.query_row(
+                    "SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?1 AND study_id=?2",
+                    rusqlite::params![set_id, study.id],
+                    |r| r.get(0),
+                )?;
+                let id = task_id
+                    .ok_or_else(|| JobsError::Conflict("factor set has no build task".into()))?;
+                let task = qsuite_storage::tasks::TaskStore::get_task_in(tx, id)?
+                    .ok_or(JobsError::NotFound("task"))?;
+                if !actor.can_cancel_task(task.kind, task.submitted_by.as_deref()) {
+                    return Err(JobsError::Forbidden(
+                        "not authorized to retry this factor set build".into(),
                     ));
                 }
+                match task.status {
+                    TaskStatus::Running if task.wait_reason.as_deref() == Some("backoff") => {
+                        Ok::<_, JobsError>((study.id, id, true))
+                    }
+                    TaskStatus::Failed | TaskStatus::Cancelled => Ok((study.id, id, false)),
+                    _ => Err(JobsError::Conflict(
+                        "factor set build cannot be retried".into(),
+                    )),
+                }
+            })?;
+            if wake_backoff {
+                m.inner
+                    .retry_signal
+                    .send_modify(|p| *p = (id, p.1.wrapping_add(1)));
+            } else {
+                m.retry_for_actor_with_snapshot(
+                    &actor,
+                    id,
+                    &format!("factor-set-{}", Utc::now().timestamp_nanos_opt().unwrap()),
+                    None,
+                    |_, _| Ok(()),
+                )?;
+                m.wake_tasks();
             }
-            Ok(store.get_study_factor_set(Some(&set.study_id.to_string()), set_id)?)
+            Ok(store.get_study_factor_set(Some(&study_id.to_string()), set_id)?)
         })
         .await
     }

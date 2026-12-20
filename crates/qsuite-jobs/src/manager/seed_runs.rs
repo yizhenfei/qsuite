@@ -13,11 +13,27 @@ impl JobManager {
         options: StudySeedOptions,
         wait: bool,
     ) -> Result<StudySeedRunRecord> {
+        self.start_study_seed_for_actor(&TaskActor::Admin, target, options, wait)
+            .await
+    }
+
+    pub async fn start_study_seed_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        options: StudySeedOptions,
+        wait: bool,
+    ) -> Result<StudySeedRunRecord> {
+        let submitter = actor.submitted_by().map(str::to_owned);
         let (mut run, standalone) = self
             .blocking(move |manager| {
                 let run = manager
                     .factor_store()
-                    .create_study_seed_run(Some(&target), &options)?;
+                    .create_study_seed_run_with_submitter(
+                        Some(&target),
+                        &options,
+                        submitter.as_deref(),
+                    )?;
                 let standalone = manager.wake_tasks();
                 Ok((run, standalone))
             })
@@ -84,9 +100,27 @@ impl JobManager {
         target: String,
         run_id: i64,
     ) -> Result<StudySeedRunRecord> {
+        self.cancel_study_seed_run_for_actor(&TaskActor::Admin, target, run_id)
+            .await
+    }
+
+    pub async fn cancel_study_seed_run_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        run_id: i64,
+    ) -> Result<StudySeedRunRecord> {
+        let actor = actor.clone();
         self.blocking(move |m| {
-            let store = m.seed_store_for_target(&target, run_id)?;
-            m.cancel_current(run_id)?;
+            let store = m.factor_store();
+            let study = store.resolve_study(Some(&target))?;
+            m.cancel_for_actor(
+                &actor,
+                run_id,
+                None,
+                Some(qsuite_storage::tasks::TaskKind::Seed),
+                Some(study.id),
+            )?;
             Ok(store.get_study_seed_run(run_id)?)
         })
         .await
@@ -97,14 +131,36 @@ impl JobManager {
         target: String,
         run_id: i64,
     ) -> Result<StudySeedRunRecord> {
+        self.retry_study_seed_run_for_actor(&TaskActor::Admin, target, run_id)
+            .await
+    }
+
+    pub async fn retry_study_seed_run_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        run_id: i64,
+    ) -> Result<StudySeedRunRecord> {
+        let actor = actor.clone();
         self.blocking(move |m| {
             let store = m.seed_store_for_target(&target, run_id)?;
-            let task = m.task(run_id)?;
-            if task.status == qsuite_storage::tasks::TaskStatus::Running {
-                if store.get_study_seed_run(run_id)?.consecutive_failures == 0 {
-                    return Err(JobsError::Conflict("seed is not waiting to retry".into()));
+            let outcome = m.db_pool().write_tx(|tx| {
+                let task = qsuite_storage::tasks::TaskStore::get_task_in(tx, run_id)?
+                    .ok_or(JobsError::NotFound("study seed run"))?;
+                if !actor.can_cancel_task(task.kind, task.submitted_by.as_deref()) {
+                    return Err(JobsError::Forbidden(
+                        "not authorized to retry this seed run".into(),
+                    ));
                 }
-                m.db_pool().write_tx(|tx| {
+                if task.status == qsuite_storage::tasks::TaskStatus::Running {
+                    let failures: usize = tx.query_row(
+                        "SELECT consecutive_failures FROM study_seed_runs WHERE task_id=?1",
+                        [run_id],
+                        |r| r.get(0),
+                    )?;
+                    if failures == 0 {
+                        return Err(JobsError::Conflict("seed is not waiting to retry".into()));
+                    }
                     let stamp = timestamp(Utc::now());
                     if tx.execute(
                         "UPDATE study_seed_runs SET consecutive_failures=0
@@ -120,17 +176,23 @@ impl JobManager {
                          WHERE task_id=?1 AND status='running'",
                         rusqlite::params![run_id, stamp],
                     )?;
-                    Ok(())
-                })?;
-                let row=store.get_study_seed_run(run_id)?;
+                    return Ok::<_, JobsError>(None);
+                }
+                Ok(Some(()))
+            })?;
+            if outcome.is_none() {
+                let row = store.get_study_seed_run(run_id)?;
                 m.inner
                     .retry_signal
                     .send_modify(|p| *p = (run_id, p.1.wrapping_add(1)));
                 return Ok(row);
             }
-            let new = m.retry(
+            let (new, _) = m.retry_for_actor_with_snapshot(
+                &actor,
                 run_id,
                 &format!("seed-{}", Utc::now().timestamp_nanos_opt().unwrap()),
+                None,
+                |_, _| Ok(()),
             )?;
             m.wake_tasks();
             Ok(store.get_study_seed_run(new.task_id)?)

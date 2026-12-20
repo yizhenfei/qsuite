@@ -142,18 +142,28 @@ impl FactorStore {
         study_target: Option<&str>,
         opts: &StudySeedOptions,
     ) -> Result<StudySeedRunRecord> {
+        self.create_study_seed_run_with_submitter(study_target, opts, None)
+    }
+
+    pub fn create_study_seed_run_with_submitter(
+        &self,
+        study_target: Option<&str>,
+        opts: &StudySeedOptions,
+        submitted_by: Option<&str>,
+    ) -> Result<StudySeedRunRecord> {
         self.write_seed_run(|db| {
             let id = study::resolve_id(db, study_target)?;
             let study = load_study(db, Some(id))?;
             require_sync_phase(&study)?;
             let stamp = now();
-            let task_id = match TaskStore::create_task_in(
+            let task_id = match TaskStore::create_task_with_submitter_in(
                 db,
                 TaskKind::Seed,
                 "因子同步",
                 Some(id),
                 TaskPriority::Normal,
                 None,
+                submitted_by,
                 &stamp,
             ) {
                 Ok(task_id) => task_id,

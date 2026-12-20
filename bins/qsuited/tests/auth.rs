@@ -393,6 +393,16 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     );
     assert_eq!(
         bearer(&router, "GET", "/api/status", &reader, "").await.0,
+        403
+    );
+    assert_eq!(
+        bearer(&router, "GET", "/api/capabilities", &reader, "")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        bearer(&router, "GET", "/api/status", &admin, "").await.0,
         200
     );
     let advance = "/api/studies/missing/advance";
@@ -516,4 +526,461 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     .await;
     assert_eq!(status, 200, "{voided}");
     assert_eq!(voided["study"]["status"], "voided");
+}
+
+async fn bearer_status(router: &Router, method: &str, path: &str, token: &str) -> u16 {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "console.test")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    router.clone().oneshot(req).await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn research_rbac_ownership_and_sanitization_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let password_hash = String::from_utf8(hash(home, "secret").stdout).unwrap();
+    let mut settings = format!(
+        "[paths]\nhome_dir='data'\n[auth]\nusername='admin'\npassword_hash='{}'\n",
+        password_hash.trim()
+    );
+    let mut issue = |args: &[&str]| {
+        let output = generate(home, args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let (line, snippet) = stdout.split_once("\n\n").unwrap();
+        let token = line.split_whitespace().last().unwrap();
+        settings.push_str(snippet);
+        token.to_owned()
+    };
+    let research_a = issue(&["team-a"]);
+    let research_b = issue(&["team-b"]);
+    let admin = issue(&["ops", "--role", "admin"]);
+    let reader = issue(&["reader", "--role", "readonly"]);
+    let file = home.join("qsuited.toml");
+    fs::write(&file, settings).unwrap();
+    let cfg = config::load(Some(file.clone())).unwrap().0.auth.unwrap();
+    let manager = JobManager::new(JobsConfig::new(config::resolve(Some(file)).unwrap())).unwrap();
+    let service = AuthService::from_config(cfg, &manager.layout().home_dir).unwrap();
+    let router = build_router_with_auth(manager.clone(), home.join("web"), service);
+
+    // 1. GET & HEAD denied on sensitive admin routes for ReadOnly and Research.
+    for path in [
+        "/api/status",
+        "/api/workers",
+        "/api/autoscaler",
+        "/api/alerts",
+        "/api/settings/site",
+        "/api/llm/providers",
+        "/api/pricing/sources",
+        "/api/jobs",
+    ] {
+        for method in ["GET", "HEAD"] {
+            assert_eq!(
+                bearer_status(&router, method, path, &reader).await,
+                403,
+                "reader {method} {path}"
+            );
+            assert_eq!(
+                bearer_status(&router, method, path, &research_a).await,
+                403,
+                "research {method} {path}"
+            );
+            assert_eq!(
+                bearer_status(&router, method, path, &admin).await,
+                200,
+                "admin {method} {path}"
+            );
+        }
+    }
+    for path in ["/api/capabilities", "/api/studies", "/api/tasks"] {
+        assert_eq!(bearer_status(&router, "GET", path, &reader).await, 200);
+        assert_eq!(bearer_status(&router, "GET", path, &research_a).await, 200);
+    }
+
+    // 2. Unknown write fields are rejected with 400.
+    let (status, study) = bearer_body(
+        &router,
+        "POST",
+        "/api/studies",
+        &admin,
+        "",
+        json!({
+            "name": "rbac_owner_study",
+            "universe": "all-stock",
+            "neutralize": "sector",
+            "set_default": true,
+            "segments": [
+                {"name": "train", "start_date": "2024-01-02", "end_date": "2024-06-28"},
+                {"name": "holdout", "start_date": "2024-07-01", "end_date": "2024-12-31"}
+            ],
+            "phases": [
+                {"phase_kind": "factor_mining", "segment_seq": 1},
+                {"phase_kind": "factor_combine", "segment_seq": 1},
+                {"phase_kind": "strategy_backtest", "segment_seq": 1},
+                {"phase_kind": "holdout_audit", "segment_seq": 2}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{study}");
+    let sid = study["id"].as_i64().unwrap();
+    let (status, unknown) = bearer_body(
+        &router,
+        "PUT",
+        &format!("/api/studies/{sid}"),
+        &research_a,
+        "",
+        json!({"description": "ok", "unexpected_field": 1}),
+    )
+    .await;
+    assert_eq!(status, 422, "{unknown}");
+    assert_eq!(unknown["error"]["code"], "invalid_json");
+
+    // Seed a factor and a strategy for domain submissions.
+    let (status, factor) = bearer_body(
+        &router,
+        "POST",
+        "/api/factors",
+        &research_a,
+        "",
+        json!({"study": sid.to_string(), "name": "rbac_f", "toml": "[steps]\noutput = 'close'"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{factor}");
+    let _fid = factor["id"].as_i64().unwrap();
+    let (status, strategy) = bearer_body(
+        &router,
+        "POST",
+        "/api/strategies",
+        &research_a,
+        "",
+        json!({"name": "rbac_strat", "source_code": "pub fn x() {}"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{strategy}");
+    let strat_id = strategy["strategy"]["id"].as_i64().unwrap();
+
+    // 3. Admin creates a mining job; verify non-Admin cannot see it in list/count/detail/events.
+    let (status, mining_job) = bearer_body(
+        &router,
+        "POST",
+        "/api/jobs",
+        &admin,
+        "",
+        json!({"model_id": 1, "config_toml": "[llm]\n[eval]\nuniverse='all-stock'\n", "cost_policy": {"max_cost_per_factor": "1", "window_secs": 60}}),
+    )
+    .await;
+    assert_eq!(status, 202, "{mining_job}");
+    let mining_id = mining_job["id"].as_i64().unwrap();
+    let (status, tasks_research) = bearer(&router, "GET", "/api/tasks", &research_a, "").await;
+    assert_eq!(status, 200);
+    assert!(
+        tasks_research["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["task_id"] != mining_id)
+    );
+    assert_eq!(
+        bearer_status(
+            &router,
+            "GET",
+            &format!("/api/tasks/{mining_id}"),
+            &research_a
+        )
+        .await,
+        404
+    );
+    assert_eq!(
+        bearer_status(
+            &router,
+            "GET",
+            &format!("/api/tasks/{mining_id}/events"),
+            &reader
+        )
+        .await,
+        404
+    );
+    assert_eq!(
+        bearer_body(
+            &router,
+            "POST",
+            &format!("/api/tasks/{mining_id}/cancel"),
+            &research_a,
+            "",
+            json!({"expected_state_version": 1}),
+        )
+        .await
+        .0,
+        404
+    );
+
+    // 4. research_a submits Seed, FactorEval, Combine, Gru, Backtest, Curation tasks.
+    let (s, seed) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/studies/{sid}/seed"),
+        &research_a,
+        "",
+        json!({"auto_curate": false}),
+    )
+    .await;
+    assert_eq!(s, 202, "{seed}");
+    let seed_id = seed["id"].as_i64().unwrap();
+
+    let (s, fe) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/studies/{sid}/factor-evals"),
+        &research_a,
+        "",
+        json!({"factor": "rbac_f"}),
+    )
+    .await;
+    assert_eq!(s, 202, "{fe}");
+    let fe_id = fe["eval_id"].as_str().unwrap().to_owned();
+    let fe_task = fe["task_id"].as_i64().unwrap();
+
+    let (s, gru) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/studies/{sid}/gru-runs"),
+        &research_a,
+        "",
+        json!({"mode": "train", "device": "cpu", "name": "rbac_gru"}),
+    )
+    .await;
+    assert_eq!(s, 202, "{gru}");
+    let gru_id = gru["id"].as_i64().unwrap();
+
+    let (s, curation) = bearer_body(
+        &router,
+        "POST",
+        "/api/curation/run",
+        &research_a,
+        "",
+        json!({"mode": "incremental"}),
+    )
+    .await;
+    assert_eq!(s, 202, "{curation}");
+    let curation_task = curation["task_id"].as_i64().unwrap();
+
+    // research_b gets 403 WITHOUT leaking target details on unified and domain cancel endpoints.
+    for (path, body) in [
+        (
+            format!("/api/tasks/{seed_id}/cancel"),
+            json!({"expected_state_version": 1}),
+        ),
+        (
+            format!("/api/tasks/{fe_task}/cancel"),
+            json!({"expected_state_version": 1}),
+        ),
+        (
+            format!("/api/tasks/{gru_id}/cancel"),
+            json!({"expected_state_version": 1}),
+        ),
+        (
+            format!("/api/tasks/{curation_task}/cancel"),
+            json!({"expected_state_version": 1}),
+        ),
+        (
+            format!("/api/studies/{sid}/seed-runs/{seed_id}/cancel"),
+            json!({}),
+        ),
+        (
+            format!("/api/studies/{sid}/factor-evals/{fe_id}/cancel"),
+            json!({}),
+        ),
+        (
+            format!("/api/studies/{sid}/gru-runs/{gru_id}/cancel"),
+            json!({}),
+        ),
+    ] {
+        let (st, err) = bearer_body(&router, "POST", &path, &research_b, "", body).await;
+        assert_eq!(st, 403, "{path}: {err}");
+        assert_eq!(err["error"]["code"], "forbidden_role", "{path}: {err}");
+        assert!(err.get("current").is_none(), "must not leak current: {err}");
+    }
+
+    // Legacy NULL-owner task cannot be cancelled by research_a (403).
+    let legacy_task = manager
+        .db_pool()
+        .write_tx(|tx| {
+            qsuite_storage::tasks::TaskStore::create_task_in(
+                tx,
+                qsuite_storage::tasks::TaskKind::Backtest,
+                "legacy",
+                Some(sid),
+                qsuite_storage::tasks::TaskPriority::Normal,
+                None,
+                "2026-01-01T00:00:00Z",
+            )
+        })
+        .unwrap();
+    let (st, err) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/tasks/{legacy_task}/cancel"),
+        &research_a,
+        "",
+        json!({"expected_state_version": 1}),
+    )
+    .await;
+    assert_eq!(st, 403, "{err}");
+
+    // Stale expected_state_version returns 409 with sanitized current summary to owner.
+    let (st, conflict) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/tasks/{seed_id}/cancel"),
+        &research_a,
+        "",
+        json!({"expected_state_version": 999}),
+    )
+    .await;
+    assert_eq!(st, 409, "{conflict}");
+    assert_eq!(conflict["task"]["task_id"], seed_id);
+    assert!(conflict["task"].get("submitted_by").is_none());
+
+    // research_a can cancel own tasks via domain and unified endpoints.
+    assert_eq!(
+        bearer_body(
+            &router,
+            "POST",
+            &format!("/api/studies/{sid}/seed-runs/{seed_id}/cancel"),
+            &research_a,
+            "",
+            json!({}),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        bearer_body(
+            &router,
+            "POST",
+            &format!("/api/studies/{sid}/factor-evals/{fe_id}/cancel"),
+            &research_a,
+            "",
+            json!({}),
+        )
+        .await
+        .0,
+        200
+    );
+    let gru_ver = bearer(
+        &router,
+        "GET",
+        &format!("/api/tasks/{gru_id}"),
+        &research_a,
+        "",
+    )
+    .await
+    .1["state_version"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        bearer_body(
+            &router,
+            "POST",
+            &format!("/api/tasks/{gru_id}/cancel"),
+            &research_a,
+            "",
+            json!({"expected_state_version": gru_ver}),
+        )
+        .await
+        .0,
+        200
+    );
+    // Ended GRU run still returns 403 (not 409) to research_b (single-tx auth before status check).
+    assert_eq!(
+        bearer_body(
+            &router,
+            "POST",
+            &format!("/api/studies/{sid}/gru-runs/{gru_id}/cancel"),
+            &research_b,
+            "",
+            json!({}),
+        )
+        .await
+        .0,
+        403
+    );
+
+    // 5. Sentinel host-path & Bearer token sanitization in task, event, and strategy outputs.
+    let sentinel_path = "/Users/secret-host/private/file.rs";
+    let sentinel_tok = "Bearer sk-secret123";
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET error_message=?1 WHERE task_id=?2",
+                rusqlite::params![format!("failed at {sentinel_path} with {sentinel_tok}"), seed_id],
+            )?;
+            tx.execute(
+                "INSERT INTO task_events(task_id,run_epoch,event_kind,detail_json,created_at) VALUES(?1,0,'error',?2,'2026-01-01T00:00:00Z')",
+                rusqlite::params![seed_id, json!({"path": sentinel_path, "auth": sentinel_tok}).to_string()],
+            )?;
+            tx.execute(
+                "UPDATE strategies SET last_compile_output=?1 WHERE id=?2",
+                rusqlite::params![format!("rustc error {sentinel_path} {sentinel_tok}"), strat_id],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+
+    for role_tok in [&research_a, &reader] {
+        let (_, task_json) = bearer(
+            &router,
+            "GET",
+            &format!("/api/tasks/{seed_id}"),
+            role_tok,
+            "",
+        )
+        .await;
+        let (_, events_json) = bearer(
+            &router,
+            "GET",
+            &format!("/api/tasks/{seed_id}/events"),
+            role_tok,
+            "",
+        )
+        .await;
+        let (_, strat_json) =
+            bearer(&router, "GET", "/api/strategies/rbac_strat", role_tok, "").await;
+        let (_, seed_json) = bearer(
+            &router,
+            "GET",
+            &format!("/api/studies/{sid}/seed-runs/{seed_id}"),
+            role_tok,
+            "",
+        )
+        .await;
+        for (label, v) in [
+            ("task", task_json),
+            ("events", events_json),
+            ("strategy", strat_json),
+            ("seed", seed_json),
+        ] {
+            let text = v.to_string();
+            assert!(!text.contains(sentinel_path), "{label} leaked path: {text}");
+            assert!(
+                !text.contains("sk-secret123"),
+                "{label} leaked token: {text}"
+            );
+        }
+    }
+    let (_, admin_strat) = bearer(&router, "GET", "/api/strategies/rbac_strat", &admin, "").await;
+    assert!(
+        admin_strat["strategy"]["last_compile_output"]
+            .as_str()
+            .unwrap()
+            .contains(sentinel_path)
+    );
 }

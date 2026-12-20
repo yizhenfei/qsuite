@@ -1,14 +1,29 @@
 use super::{
-    ApiError, ApiJson, ApiPath, ApiQuery, DefaultJson, JobManager, JobsError, Json, Router, State,
-    StatusCode, Value, blocking, get, json, page_limit, post,
+    ApiError, ApiJson, ApiPath, ApiQuery, AuthPrincipal, DefaultJson, Extension, JobManager,
+    JobsError, Json, Router, State, StatusCode, Value, blocking, get, json, page_limit, post,
+    sanitize_string,
 };
 use qsuite_backtest_store::{
     BacktestStore, BacktestStoreError, CreateStrategyInput, ListStrategiesQuery,
     StrategyBuildRecord, StrategyDetail, StrategyFactorSlot, StrategyFilterStatus, StrategyPage,
-    StrategyParamSpec, UpdateStrategyInput,
+    StrategyParamSpec, StrategyRecord, UpdateStrategyInput,
 };
 use qsuite_strategy_compiler::{StrategyTemplate, builtin_strategy_templates};
 use serde::Deserialize;
+
+fn sanitize_strategy_record(principal: &AuthPrincipal, s: &mut StrategyRecord) {
+    sanitize_string(principal, &mut s.last_compile_output);
+    if !principal.task_actor().is_admin() {
+        for d in &mut s.last_diagnostics {
+            sanitize_string(principal, &mut d.message);
+            sanitize_string(principal, &mut d.rendered);
+        }
+    }
+}
+
+fn sanitize_strategy_detail(principal: &AuthPrincipal, detail: &mut StrategyDetail) {
+    sanitize_strategy_record(principal, &mut detail.strategy);
+}
 
 pub(super) fn routes() -> Router<JobManager> {
     Router::new()
@@ -97,17 +112,24 @@ async fn create(
 
 async fn detail(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<StrategyDetail>, ApiError> {
-    with_store(manager, move |store| store.get_strategy_detail(&target)).await
+    let mut detail = with_store(manager, move |store| store.get_strategy_detail(&target)).await?;
+    sanitize_strategy_detail(&principal, &mut detail);
+    Ok(detail)
 }
 
 async fn update(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiJson(input): ApiJson<UpdateStrategyInput>,
 ) -> Result<Json<StrategyDetail>, ApiError> {
-    with_store(manager, move |store| store.update_strategy(&target, &input)).await
+    let mut detail =
+        with_store(manager, move |store| store.update_strategy(&target, &input)).await?;
+    sanitize_strategy_detail(&principal, &mut detail);
+    Ok(detail)
 }
 
 async fn delete(
@@ -123,11 +145,14 @@ async fn delete(
 
 async fn compile(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     DefaultJson(input): DefaultJson<UpdateStrategyInput>,
 ) -> Result<Json<StrategyDetail>, ApiError> {
     let update = (input != UpdateStrategyInput::default()).then_some(input);
-    Ok(Json(manager.compile_strategy(target, update).await?))
+    let mut detail = manager.compile_strategy(target, update).await?;
+    sanitize_strategy_detail(&principal, &mut detail);
+    Ok(Json(detail))
 }
 
 async fn build(

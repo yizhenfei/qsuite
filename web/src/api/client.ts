@@ -120,7 +120,17 @@ export const api = {
   updateAutoscalerSettings: (input: UpdateAutoscalerSettingsInput) =>
     write<AutoscalerSnapshot>('/autoscaler/settings', 'PUT', input),
   releaseAllAutoscalerInstances: (input: { preview: boolean; op_id: string; expected_state_version?: number }) => write<AutoscalerSnapshot>('/autoscaler/release-all', 'POST', input),
-  workers: (signal?: AbortSignal) => request<WorkerNode[]>('/workers', { signal }),
+  workers: (signal?: AbortSignal) =>
+    request<{
+      node_count: number;
+      nodes: WorkerNode[];
+      connected_threads: number;
+      effective_threads: number;
+      available_threads: number;
+      utilization: number | null;
+      remaining_core_secs: number;
+      eta_secs: number | null;
+    }>('/workers', { signal }),
   studyTemplates: (signal: AbortSignal) => request<StudyTemplate[]>('/study-templates', { signal }),
   studies: (params: { status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>
     request<StudyPage>(`/studies${queryString(params)}`, { signal }),

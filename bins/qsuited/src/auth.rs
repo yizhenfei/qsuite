@@ -35,6 +35,29 @@ pub struct AuthPrincipal {
     pub subject: String,
     pub role: ApiTokenRole,
     pub via_token: bool,
+    pub principal_id: Option<String>,
+}
+
+impl AuthPrincipal {
+    pub fn task_actor(&self) -> qsuite_jobs::TaskActor {
+        match self.role {
+            ApiTokenRole::Admin => qsuite_jobs::TaskActor::Admin,
+            ApiTokenRole::ReadOnly => qsuite_jobs::TaskActor::ReadOnly,
+            ApiTokenRole::Research => match &self.principal_id {
+                Some(id) => qsuite_jobs::TaskActor::Research {
+                    principal_id: id.clone(),
+                },
+                None => qsuite_jobs::TaskActor::ReadOnly,
+            },
+        }
+    }
+}
+
+pub(crate) fn principal_id_from_digest(digest: &[u8; 32]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"qsuite:principal:v1\0");
+    h.update(digest);
+    format!("{:x}", h.finalize())
 }
 
 struct ParsedApiToken {
@@ -221,6 +244,26 @@ pub(crate) enum LoginError {
     Worker(tokio::task::JoinError),
 }
 
+pub(crate) fn authorize_create_study(
+    role: ApiTokenRole,
+    set_default: bool,
+) -> Result<(), &'static str> {
+    if set_default && role != ApiTokenRole::Admin {
+        return Err("setting default study requires admin role");
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_update_study(
+    role: ApiTokenRole,
+    has_status: bool,
+) -> Result<(), &'static str> {
+    if has_status && role != ApiTokenRole::Admin {
+        return Err("changing study status requires admin role (perform in Web console)");
+    }
+    Ok(())
+}
+
 pub(crate) fn authorize(
     role: ApiTokenRole,
     method: &axum::http::Method,
@@ -234,21 +277,92 @@ pub(crate) fn authorize(
         .strip_prefix("/api/")
         .or_else(|| path.strip_prefix('/'))
         .unwrap_or(path);
-    let norm_segments: Vec<_> = normalized.trim_end_matches('/').split('/').collect();
+    let segments: Vec<_> = normalized.trim_end_matches('/').split('/').collect();
+    if segments.contains(&"") {
+        return Err(if role == ApiTokenRole::ReadOnly {
+            "readonly token is not permitted for this operation"
+        } else {
+            "role 'research' is not permitted for this operation"
+        });
+    }
+    if matches!(*method, Method::GET | Method::HEAD) {
+        if matches!(
+            segments.as_slice(),
+            ["studies", _, "factor-score-exports", ..]
+        ) {
+            return if role == ApiTokenRole::ReadOnly {
+                Err("readonly token cannot access factor score exports")
+            } else {
+                Ok(())
+            };
+        }
+        let read_allowed = matches!(
+            segments.as_slice(),
+            ["auth", "me"]
+                | ["capabilities" | "strategy-sdk" | "study-templates" | "strategy-templates"]
+                | ["studies"]
+                | ["studies", _]
+                | [
+                    "studies",
+                    _,
+                    "seed-runs"
+                        | "factor-sets"
+                        | "gru-runs"
+                        | "combine-runs"
+                        | "single-factor-benchmark"
+                        | "backtest-tasks"
+                        | "backtests",
+                ]
+                | ["studies", _, "backtests", "summaries"]
+                | [
+                    "studies",
+                    _,
+                    "seed-runs"
+                        | "factor-sets"
+                        | "gru-runs"
+                        | "combine-runs"
+                        | "factor-evals"
+                        | "factor-corrs"
+                        | "backtest-tasks"
+                        | "backtests",
+                    _,
+                ]
+                | [
+                    "studies",
+                    _,
+                    "backtest-tasks" | "backtests",
+                    _,
+                    "logs" | "positions" | "trades",
+                ]
+                | ["studies", _, "backtests", _, "summary" | "export"]
+                | ["studies", _, "backtests", _, "export", _, _]
+                | ["factors"]
+                | ["factors", _]
+                | ["factors", _, "curation"]
+                | ["curation", "stats"]
+                | ["curation", "tasks" | "runs", _]
+                | ["mining", "universes" | "benchmarks"]
+                | ["strategies"]
+                | ["strategies", _]
+                | ["strategies", _, "builds", _]
+                | ["tasks"]
+                | ["tasks", _]
+                | ["tasks", _, "events"]
+        );
+        return if read_allowed {
+            Ok(())
+        } else {
+            Err("role is not permitted to read this resource")
+        };
+    }
     if role == ApiTokenRole::ReadOnly {
         if matches!(
-            norm_segments.as_slice(),
+            segments.as_slice(),
             ["studies", _, "factor-score-exports", ..]
         ) {
             return Err("readonly token cannot access factor score exports");
         }
-        if matches!(*method, Method::GET | Method::HEAD) {
-            return Ok(());
-        }
         return Err("readonly token cannot perform write operations");
-    }
-    if matches!(*method, Method::GET | Method::HEAD) {
-        return Ok(());
     }
     let denied = Err("role 'research' is not permitted for this operation");
     let Some(path) = path
@@ -270,6 +384,7 @@ pub(crate) fn authorize(
             ["factors", "check"]
             | ["factors" | "studies" | "strategies"]
             | ["curation", "run"]
+            | ["tasks", _, "cancel"]
             | [
                 "studies",
                 _,
@@ -344,6 +459,7 @@ impl EnabledAuth {
                     subject: entry.name.clone(),
                     role: entry.role,
                     via_token: true,
+                    principal_id: Some(principal_id_from_digest(&entry.digest)),
                 })
                 .ok_or(()),
         )
@@ -603,12 +719,14 @@ mod tests {
         headers.insert(header::AUTHORIZATION, "Basic other".parse().unwrap());
         assert_eq!(auth.authenticate_bearer(&headers), None);
         headers.insert(header::AUTHORIZATION, "Bearer good".parse().unwrap());
+        let expected_pid = principal_id_from_digest(&Sha256::digest(b"good").into());
         assert_eq!(
             auth.authenticate_bearer(&headers),
             Some(Ok(AuthPrincipal {
                 subject: "active".into(),
                 role: ApiTokenRole::ReadOnly,
-                via_token: true
+                via_token: true,
+                principal_id: Some(expected_pid),
             }))
         );
         headers.append(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
@@ -648,11 +766,77 @@ mod tests {
     fn role_matrix() {
         use ApiTokenRole::*;
         use axum::http::Method;
-        for role in [ReadOnly, Research, Admin] {
+        for path in [
+            "/api/status",
+            "/api/workers",
+            "/api/workers/w1/metrics",
+            "/api/autoscaler",
+            "/api/autoscaler/events",
+            "/api/alerts",
+            "/api/settings/site",
+            "/api/settings/mining",
+            "/api/settings/pricing-parser",
+            "/api/llm/providers",
+            "/api/llm/models",
+            "/api/pricing/sources",
+            "/api/maintenance/events",
+            "/api/jobs",
+            "/api/jobs/1",
+            "/api/jobs/1/conversations",
+            "/api/jobs/1/logs",
+            "/api/unregistered/route",
+        ] {
             for method in [Method::GET, Method::HEAD] {
-                assert_eq!(authorize(role, &method, "/api/settings/site"), Ok(()));
+                assert!(
+                    authorize(ReadOnly, &method, path).is_err(),
+                    "ReadOnly should be denied {method} {path}"
+                );
+                assert!(
+                    authorize(Research, &method, path).is_err(),
+                    "Research should be denied {method} {path}"
+                );
+                assert_eq!(authorize(Admin, &method, path), Ok(()));
             }
         }
+        for path in [
+            "/api/auth/me",
+            "/api/capabilities",
+            "/api/strategy-sdk",
+            "/api/study-templates",
+            "/api/studies",
+            "/api/studies/1",
+            "/api/studies/1/factor-sets",
+            "/api/studies/1/gru-runs/2",
+            "/api/studies/1/combine-runs",
+            "/api/studies/1/factor-evals/fe_1",
+            "/api/studies/1/factor-corrs/fc_1",
+            "/api/studies/1/backtest-tasks",
+            "/api/studies/1/backtests/1/logs",
+            "/api/studies/1/backtests/1/summary",
+            "/api/studies/1/backtests/1/export",
+            "/api/studies/1/backtests/1/export/positions/0",
+            "/api/factors",
+            "/api/factors/1/curation",
+            "/api/curation/stats",
+            "/api/mining/universes",
+            "/api/mining/benchmarks",
+            "/api/strategies",
+            "/api/tasks",
+            "/api/tasks/1",
+            "/api/tasks/1/events",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(authorize(ReadOnly, &method, path), Ok(()), "{path}");
+                assert_eq!(authorize(Research, &method, path), Ok(()), "{path}");
+                assert_eq!(authorize(Admin, &method, path), Ok(()), "{path}");
+            }
+        }
+        assert!(authorize_create_study(Research, true).is_err());
+        assert!(authorize_create_study(Research, false).is_ok());
+        assert!(authorize_update_study(Research, true).is_err());
+        assert!(authorize_update_study(Research, false).is_ok());
+        assert!(authorize_create_study(Admin, true).is_ok());
+        assert!(authorize_update_study(Admin, true).is_ok());
         for (method, path) in [
             (Method::POST, "/factors/check"),
             (Method::POST, "/factors"),
@@ -682,6 +866,7 @@ mod tests {
             (Method::POST, "/studies/t/backtest-tasks/r/cancel"),
             (Method::POST, "/studies/t/factor-corrs"),
             (Method::POST, "/studies/t/factor-corrs/fc_1/cancel"),
+            (Method::POST, "/tasks/1/cancel"),
         ] {
             assert_eq!(
                 authorize(ReadOnly, &method, path),
@@ -739,7 +924,9 @@ mod tests {
             "/workers/a",
             "/autoscaler/a",
             "/maintenance/a",
-            "/tasks/1/cancel",
+            "/tasks/1/pause",
+            "/tasks/1/resume",
+            "/tasks/1/retry",
             "/studies//seed",
             "/studies/t/seed/more",
             "/apistudies",

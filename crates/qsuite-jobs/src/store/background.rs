@@ -140,10 +140,11 @@ impl Store {
         get(&self.pool.read(), id)
     }
 
-    pub(crate) fn queue_curation(
+    pub(crate) fn queue_curation_with_submitter(
         &self,
         options: CurationParams,
         total: usize,
+        submitted_by: Option<&str>,
     ) -> Result<BackgroundTask> {
         self.pool.write_tx(move |tx| {
             require_available(tx, true)?;
@@ -153,13 +154,14 @@ impl Store {
             };
             let summary = json!({"mode":options.mode,"kept_count":0,"dup_count":0,"low_quality_count":0,"detail":{}});
             let stamp = now();
-            let task_id = TaskStore::create_task_in(
+            let task_id = TaskStore::create_task_with_submitter_in(
                 tx,
                 TaskKind::Curation,
                 title,
                 None,
                 TaskPriority::Normal,
                 None,
+                submitted_by,
                 &stamp,
             )?;
             tx.execute(

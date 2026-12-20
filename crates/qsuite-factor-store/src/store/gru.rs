@@ -196,6 +196,14 @@ impl FactorStore {
         tx: &Transaction<'_>,
         input: CreateGruMiningRunInput<'_>,
     ) -> Result<GruMiningRunRecord> {
+        Self::create_gru_mining_run_with_submitter_in(tx, input, None)
+    }
+
+    pub fn create_gru_mining_run_with_submitter_in(
+        tx: &Transaction<'_>,
+        input: CreateGruMiningRunInput<'_>,
+        submitted_by: Option<&str>,
+    ) -> Result<GruMiningRunRecord> {
         let seq = if input.study_id.is_some() {
             Some(mining_study(tx, input.study_id, input.segment_seq)?.current_segment_seq)
         } else if input.segment_seq.is_some() {
@@ -216,13 +224,14 @@ impl FactorStore {
                 n => format!("GRU 因子挖掘 ({n} 次试验)"),
             });
         let stamp = now();
-        let task_id = TaskStore::create_task_in(
+        let task_id = TaskStore::create_task_with_submitter_in(
             tx,
             TaskKind::Gru,
             &title,
             input.study_id,
             TaskPriority::Normal,
             None,
+            submitted_by,
             &stamp,
         )?;
         tx.execute(

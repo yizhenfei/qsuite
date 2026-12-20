@@ -117,7 +117,7 @@ function Metrics({ id }: { id: string }) {
 }
 export function Cluster({ id, open }: { id?: string; open: (id?: string) => void }) {
   const command = useCommand();
-  const q = useRead<Summary>('/workers?summary=true', command.revision, 5000);
+  const q = useRead<Summary>('/workers', command.revision, 5000);
   const cloud = useRead<AutoscalerSnapshot>('/autoscaler', command.revision, 5000);
   const [page, change] = useState(0);
   const [search, set] = useState('');

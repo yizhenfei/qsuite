@@ -21,6 +21,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RunConversationRecord {
+    #[serde(skip_serializing)]
+    pub appended: i64,
+    pub wave_no: u64,
+    pub run_id: i64,
+    pub model: Option<String>,
+    pub status: Option<String>,
+    pub started_at: Option<String>,
+    pub messages: Vec<qsuite_factor_store::MiningMessageRecord>,
+}
+
 const NAMESPACE: &str = "jobs";
 pub const JOBS_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1750,6 +1762,13 @@ impl Store {
     ) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
         let reader = self.pool.read();
         let db = reader.unchecked_transaction()?;
+        Self::job_counts_in_study_in(&db, study_id)
+    }
+
+    pub fn job_counts_in_study_in(
+        db: &Connection,
+        study_id: Option<i64>,
+    ) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
         JobStatus::ALL
             .into_iter()
             .map(|status| {
@@ -2160,6 +2179,95 @@ impl Store {
             });
         }
         Ok(runs)
+    }
+
+    /// Loads all wave conversations for a mining job in a single read transaction
+    /// using exactly 2 SQL queries (job lookup + single CTE left join), independent of wave count.
+    pub fn list_job_conversations(&self, job_id: i64) -> Result<Vec<RunConversationRecord>> {
+        let reader = self.pool.read();
+        let db = reader.unchecked_transaction()?;
+        let (current_run_id, waves_completed): (Option<i64>, u64) = db
+            .query_row(
+                "SELECT current_run_id, waves_completed FROM jobs WHERE task_id = ?1",
+                [job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(JobsError::NotFound("job"))?;
+        let appended_wave = waves_completed.saturating_add(1);
+        let mut stmt = db.prepare(
+            "WITH wave_runs AS (
+                 SELECT DISTINCT wave_no, run_id, 0 AS appended
+                 FROM mining_round_metrics
+                 WHERE job_id = ?1
+                 UNION ALL
+                 SELECT ?3, ?2, 1
+                 WHERE ?2 IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM mining_round_metrics
+                       WHERE job_id = ?1 AND run_id = ?2
+                   )
+             )
+             SELECT wr.wave_no, wr.run_id, wr.appended,
+                    mr.model, mr.status, mr.started_at,
+                    mm.id, mm.run_id, mm.round_no, mm.seq, mm.role,
+                    mm.content, mm.reasoning_content, mm.parse_error,
+                    mm.prompt_tokens, mm.cached_tokens, mm.completion_tokens,
+                    mm.llm_ms, mm.created_at
+             FROM wave_runs wr
+             LEFT JOIN mining_runs mr ON mr.id = wr.run_id
+             LEFT JOIN mining_messages mm ON mm.run_id = wr.run_id
+             ORDER BY wr.appended ASC, wr.wave_no ASC, wr.run_id ASC, mm.seq ASC, mm.id ASC",
+        )?;
+        let mut rows = stmt.query(params![job_id, current_run_id, appended_wave as i64])?;
+        let mut out: Vec<RunConversationRecord> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let wave_no: u64 = row.get(0)?;
+            let run_id: i64 = row.get(1)?;
+            let appended: i64 = row.get(2)?;
+            let key = (appended, wave_no, run_id);
+            let need_push = out
+                .last()
+                .is_none_or(|g| (g.appended, g.wave_no, g.run_id) != key);
+            if need_push {
+                out.push(RunConversationRecord {
+                    appended,
+                    wave_no,
+                    run_id,
+                    model: row.get(3)?,
+                    status: row.get(4)?,
+                    started_at: row.get(5)?,
+                    messages: Vec::new(),
+                });
+            }
+            if let Some(msg_id) = row.get::<_, Option<i64>>(6)? {
+                let role: String = row.get(10)?;
+                let role: qsuite_factor_store::MiningMessageRole =
+                    role.parse()
+                        .map_err(|e: qsuite_factor_store::FactorStoreError| {
+                            JobsError::External(e.to_string())
+                        })?;
+                out.last_mut()
+                    .unwrap()
+                    .messages
+                    .push(qsuite_factor_store::MiningMessageRecord {
+                        id: msg_id,
+                        run_id: row.get(7)?,
+                        round_no: row.get(8)?,
+                        seq: row.get(9)?,
+                        role,
+                        content: row.get(11)?,
+                        reasoning_content: row.get(12)?,
+                        parse_error: row.get(13)?,
+                        prompt_tokens: row.get(14)?,
+                        cached_tokens: row.get(15)?,
+                        completion_tokens: row.get(16)?,
+                        llm_ms: row.get(17)?,
+                        created_at: row.get(18)?,
+                    });
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_source(&self, id: i64) -> Result<PricingSource> {

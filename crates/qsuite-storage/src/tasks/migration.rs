@@ -5,13 +5,22 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 const NAMESPACE: &str = "tasks";
-pub const TASK_MIGRATIONS: &[Migration] = &[Migration {
-    disable_foreign_keys: false,
-    namespace: NAMESPACE,
-    version: 1,
-    name: "init_tasks",
-    sql: include_str!("schema.sql"),
-}];
+pub const TASK_MIGRATIONS: &[Migration] = &[
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 1,
+        name: "init_tasks",
+        sql: include_str!("schema.sql"),
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 2,
+        name: "task_submitted_by",
+        sql: "ALTER TABLE tasks ADD COLUMN submitted_by TEXT;",
+    },
+];
 
 const LEGACY_TABLES: [&str; 6] = [
     "jobs",

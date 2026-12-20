@@ -3,26 +3,35 @@ use qsuite_factor_store::{GruMiningAttemptRecord, GruMiningRunRecord as Run};
 
 pub(super) async fn start(
     State(m): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WaitQuery>,
     ApiJson(body): ApiJson<qsuite_jobs::StartGruRun>,
 ) -> Result<(StatusCode, Json<Run>), ApiError> {
+    reject_wait(query.wait)?;
     Ok((
-        StatusCode::CREATED,
-        Json(m.start_gru_run(target, body).await?),
+        StatusCode::ACCEPTED,
+        Json(
+            m.start_gru_run_for_actor(&principal.task_actor(), target, body)
+                .await?,
+        ),
     ))
 }
 pub(super) async fn list(
     State(m): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<Vec<Run>>, ApiError> {
-    Ok(Json(
-        blocking(move || {
-            let store = factor_store(&m);
-            let study = store.resolve_study(Some(&target))?;
-            store.list_gru_mining_runs(Some(study.id))
-        })
-        .await?,
-    ))
+    let mut runs = blocking(move || {
+        let store = factor_store(&m);
+        let study = store.resolve_study(Some(&target))?;
+        store.list_gru_mining_runs(Some(study.id))
+    })
+    .await?;
+    for run in &mut runs {
+        sanitize_error_opt(&principal, &mut run.error_message);
+    }
+    Ok(Json(runs))
 }
 #[derive(Serialize)]
 pub(super) struct Detail {
@@ -34,10 +43,13 @@ pub(super) struct Detail {
 }
 pub(super) async fn detail(
     State(m): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, i64)>,
 ) -> Result<Json<Detail>, ApiError> {
     let live_progress = m.gru_live_progress(id);
-    let (run, attempts) = blocking(move || factor_store(&m).gru_run_detail(&target, id)).await?;
+    let (mut run, attempts) =
+        blocking(move || factor_store(&m).gru_run_detail(&target, id)).await?;
+    sanitize_error_opt(&principal, &mut run.error_message);
     Ok(Json(Detail {
         run,
         attempts,
@@ -46,7 +58,12 @@ pub(super) async fn detail(
 }
 pub(super) async fn cancel(
     State(m): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, i64)>,
 ) -> Result<Json<Run>, ApiError> {
-    Ok(Json(m.cancel_gru_run(target, id).await?))
+    let mut run = m
+        .cancel_gru_run_for_actor(&principal.task_actor(), target, id)
+        .await?;
+    sanitize_error_opt(&principal, &mut run.error_message);
+    Ok(Json(run))
 }

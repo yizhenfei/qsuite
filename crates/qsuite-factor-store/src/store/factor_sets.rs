@@ -831,6 +831,15 @@ impl FactorStore {
         target: Option<&str>,
         input: &CreateStudyFactorSetInput,
     ) -> Result<StudyFactorSetDetail> {
+        self.create_study_factor_set_with_submitter(target, input, None)
+    }
+
+    pub fn create_study_factor_set_with_submitter(
+        &self,
+        target: Option<&str>,
+        input: &CreateStudyFactorSetInput,
+        submitted_by: Option<&str>,
+    ) -> Result<StudyFactorSetDetail> {
         self.write_tx(|db| {
             let study = editable(db, target)?;
             let sid = study.id;
@@ -932,13 +941,14 @@ impl FactorStore {
             )?;
             let id = db.last_insert_rowid();
             if build {
-                let task = TaskStore::create_task_in(
+                let task = TaskStore::create_task_with_submitter_in(
                     db,
                     TaskKind::FactorSet,
                     &format!("正交建集 · {name}"),
                     Some(sid),
                     TaskPriority::Normal,
                     None,
+                    submitted_by,
                     &stamp,
                 )?;
                 db.execute(

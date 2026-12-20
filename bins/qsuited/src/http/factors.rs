@@ -1,0 +1,298 @@
+use super::*;
+
+pub(super) fn routes() -> Router<JobManager> {
+    Router::new()
+        .route("/factors", get(list_factors).post(research::create))
+        .route("/factors/{target}", get(get_factor).put(update_factor))
+        .route(
+            "/studies/{target}/factor-sets",
+            get(list_factor_sets).post(create_factor_set),
+        )
+        .route(
+            "/studies/{target}/factor-sets/preview",
+            post(preview_factor_set),
+        )
+        .route(
+            "/studies/{target}/factor-sets/{set_id}/cancel",
+            post(cancel_factor_set),
+        )
+        .route(
+            "/studies/{target}/factor-sets/{set_id}/retry",
+            post(retry_factor_set),
+        )
+        .route(
+            "/studies/{target}/factor-sets/{set_id}/accept",
+            post(accept_study_factor_set),
+        )
+        .route(
+            "/studies/{target}/factor-sets/{set_id}",
+            get(get_factor_set)
+                .put(update_factor_set)
+                .delete(delete_factor_set),
+        )
+}
+
+#[derive(Deserialize)]
+struct ListFactorsParams {
+    filter: Option<String>,
+    missing_research_after: Option<i64>,
+    study_id: Option<i64>,
+    segment_seq: Option<i32>,
+    kind: Option<FactorKind>,
+    status: Option<FactorStatus>,
+    source: Option<FactorSource>,
+    universe: Option<String>,
+    q: Option<String>,
+    sort: Option<FactorSortField>,
+    order: Option<FactorSortOrder>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_factors(
+    State(manager): State<JobManager>,
+    ApiQuery(params): ApiQuery<ListFactorsParams>,
+) -> Result<Json<FactorPage>, ApiError> {
+    let limit = page_limit(params.limit)?;
+    let query = ListFactorsQuery {
+        missing_research_after: params.missing_research_after,
+        research: params
+            .filter
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| JobsError::Invalid(format!("invalid factor filter: {e}")))?
+            .unwrap_or_default(),
+        study_id: params.study_id,
+        segment_seq: params.segment_seq,
+        kind: params.kind,
+        status: params.status,
+        source: params.source,
+        universe: params
+            .universe
+            .as_deref()
+            .and_then(non_blank)
+            .map(str::to_owned),
+        query: params.q.as_deref().and_then(non_blank).map(str::to_owned),
+        sort: params.sort.unwrap_or(FactorSortField::UpdatedAt),
+        order: params.order,
+        limit,
+        offset: params.offset.unwrap_or(0),
+        ..Default::default()
+    };
+    Ok(Json(
+        blocking(move || factor_store(&manager).list_factors_page(&query)).await?,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct FactorScopeParams {
+    study_id: Option<i64>,
+}
+
+async fn get_factor(
+    ApiQuery(params): ApiQuery<FactorScopeParams>,
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<FactorFullDetail>, ApiError> {
+    Ok(Json(
+        blocking(move || {
+            factor_store(&manager).get_factor_full_detail_in_study(params.study_id, &target)
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateFactorBody {
+    study_id: Option<i64>,
+    status: Option<FactorStatus>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    status_note: Option<Option<String>>,
+}
+
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+async fn update_factor(
+    ApiQuery(params): ApiQuery<FactorScopeParams>,
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<UpdateFactorBody>,
+) -> Result<Json<FactorFullDetail>, ApiError> {
+    Ok(Json(
+        blocking(move || {
+            let store = factor_store(&manager);
+            let input = UpdateFactorInput {
+                target: &target,
+                status: body.status,
+                name: body
+                    .name
+                    .as_ref()
+                    .map(|value| value.as_deref().and_then(non_blank)),
+                description: body
+                    .description
+                    .as_ref()
+                    .map(|value| value.as_deref().and_then(non_blank)),
+                status_note: body
+                    .status_note
+                    .as_ref()
+                    .map(|value| value.as_deref().and_then(non_blank)),
+            };
+            if let Some(id) = params.study_id.or(body.study_id) {
+                let updated = store.update_factor_in_study(id, input)?;
+                store.get_factor_full_detail_in_study(Some(id), &updated.id.to_string())
+            } else {
+                let updated = store.update_factor(input)?;
+                store.get_factor_full_detail(&updated.id.to_string())
+            }
+        })
+        .await?,
+    ))
+}
+
+async fn list_factor_sets(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<Vec<StudyFactorSetRecord>>, ApiError> {
+    let mut result = blocking(move || {
+        let store = factor_store(&manager);
+        store.list_study_factor_sets(store.resolve_study(Some(&target))?.id)
+    })
+    .await?;
+    for item in &mut result {
+        sanitize_error_opt(&principal, &mut item.error_message);
+    }
+    Ok(Json(result))
+}
+
+struct CancelOnDrop {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+async fn preview_factor_set(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(input): ApiJson<FactorSetFilterSpec>,
+) -> Result<Json<FactorSetPreview>, ApiError> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut guard = CancelOnDrop {
+        flag: stop.clone(),
+        armed: true,
+    };
+    let result = blocking(move || {
+        let store = factor_store(&manager);
+        store.preview_study_factor_set_cancellable(Some(&target), &input, Some(&stop))
+    })
+    .await;
+    guard.armed = false;
+    Ok(Json(result?))
+}
+
+async fn create_factor_set(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WaitQuery>,
+    ApiJson(input): ApiJson<CreateStudyFactorSetInput>,
+) -> Result<(StatusCode, Json<StudyFactorSetDetail>), ApiError> {
+    reject_wait(query.wait)?;
+    let mut result = manager
+        .create_study_factor_set_for_actor(&principal.task_actor(), target, input)
+        .await?;
+    sanitize_error_opt(&principal, &mut result.set.error_message);
+    let status = if result.set.status == FactorSetStatus::Ready {
+        StatusCode::CREATED
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(result)))
+}
+
+async fn cancel_factor_set(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudyFactorSetDetail>, ApiError> {
+    let mut result = manager
+        .cancel_study_factor_set_for_actor(&principal.task_actor(), target, id)
+        .await?;
+    sanitize_error_opt(&principal, &mut result.set.error_message);
+    Ok(Json(result))
+}
+
+async fn retry_factor_set(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudyFactorSetDetail>, ApiError> {
+    let mut result = manager
+        .retry_study_factor_set_for_actor(&principal.task_actor(), target, id)
+        .await?;
+    sanitize_error_opt(&principal, &mut result.set.error_message);
+    Ok(Json(result))
+}
+
+async fn accept_study_factor_set(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let count =
+        blocking(move || factor_store(&manager).accept_study_factor_set(Some(&target), id)).await?;
+    Ok(Json(serde_json::json!({"accepted_count":count})))
+}
+
+async fn get_factor_set(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudyFactorSetDetail>, ApiError> {
+    let mut result = blocking(move || {
+        let store = factor_store(&manager);
+        store.get_study_factor_set(Some(&target), id)
+    })
+    .await?;
+    sanitize_error_opt(&principal, &mut result.set.error_message);
+    Ok(Json(result))
+}
+
+async fn update_factor_set(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+    ApiJson(input): ApiJson<UpdateStudyFactorSetInput>,
+) -> Result<Json<StudyFactorSetDetail>, ApiError> {
+    let mut result = blocking(move || {
+        let store = factor_store(&manager);
+        store.update_study_factor_set(Some(&target), id, &input)
+    })
+    .await?;
+    sanitize_error_opt(&principal, &mut result.set.error_message);
+    Ok(Json(result))
+}
+
+async fn delete_factor_set(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<Value>, ApiError> {
+    let result = manager.delete_study_factor_set(target, id).await?;
+    Ok(Json(json!({"id":id,"deleted":result})))
+}

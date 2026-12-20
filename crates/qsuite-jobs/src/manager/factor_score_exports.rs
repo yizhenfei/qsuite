@@ -354,6 +354,15 @@ impl JobManager {
         target: &str,
         input: SubmitFactorScoreExport,
     ) -> Result<FactorScoreExportRecord> {
+        self.submit_factor_score_export_for_actor(&TaskActor::Admin, target, input)
+    }
+
+    pub fn submit_factor_score_export_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: &str,
+        input: SubmitFactorScoreExport,
+    ) -> Result<FactorScoreExportRecord> {
         if !(1..=500).contains(&input.top_k) {
             return Err(JobsError::Invalid("top_k must be between 1 and 500".into()));
         }
@@ -558,13 +567,14 @@ impl JobManager {
             if segment_seq > current.current_segment_seq {
                 return Err(JobsError::Conflict("segment is not unlocked".into()));
             }
-            let task_id = TaskStore::create_task_in(
+            let task_id = TaskStore::create_task_with_submitter_in(
                 tx,
                 TaskKind::FactorEval,
                 &format!("因子得分导出 · {factor_name}"),
                 Some(study.id),
                 TaskPriority::Normal,
                 None,
+                actor.submitted_by(),
                 &stamp,
             )?;
             tx.execute(
@@ -628,6 +638,17 @@ impl JobManager {
         target: String,
         id: String,
     ) -> Result<FactorScoreExportRecord> {
+        self.cancel_factor_score_export_for_actor(&TaskActor::Admin, target, id)
+            .await
+    }
+
+    pub async fn cancel_factor_score_export_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        id: String,
+    ) -> Result<FactorScoreExportRecord> {
+        let actor = actor.clone();
         self.blocking(move |m| {
             let task_id =
                 parse_export_task_id(&id).ok_or(JobsError::NotFound("factor score export"))?;
@@ -640,7 +661,13 @@ impl JobManager {
                     return Err(JobsError::NotFound("factor score export"));
                 }
             }
-            m.cancel_current(task_id)?;
+            m.cancel_for_actor(
+                &actor,
+                task_id,
+                None,
+                Some(TaskKind::FactorEval),
+                Some(study.id),
+            )?;
             let conn = m.db_pool().read();
             load_score_export_row(&conn, study.id, study.current_segment_seq, task_id)?
                 .map(|(record, _)| record)

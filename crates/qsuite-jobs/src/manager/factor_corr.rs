@@ -427,6 +427,15 @@ impl JobManager {
         target: &str,
         input: SubmitFactorCorr,
     ) -> Result<FactorCorrRecord> {
+        self.submit_factor_corr_for_actor(&TaskActor::Admin, target, input)
+    }
+
+    pub fn submit_factor_corr_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: &str,
+        input: SubmitFactorCorr,
+    ) -> Result<FactorCorrRecord> {
         validate_factor_ids(&input.factor_ids)?;
         let store = self.factor_store();
         let study = store.resolve_study(Some(target))?;
@@ -538,13 +547,14 @@ impl JobManager {
             if segment_seq > current.current_segment_seq {
                 return Err(JobsError::Conflict("segment is not unlocked".into()));
             }
-            let task_id = TaskStore::create_task_in(
+            let task_id = TaskStore::create_task_with_submitter_in(
                 tx,
                 TaskKind::FactorEval,
                 &title,
                 Some(study.id),
                 TaskPriority::Normal,
                 None,
+                actor.submitted_by(),
                 &stamp,
             )?;
             tx.execute(
@@ -588,6 +598,17 @@ impl JobManager {
     }
 
     pub async fn cancel_factor_corr(&self, target: String, id: String) -> Result<FactorCorrRecord> {
+        self.cancel_factor_corr_for_actor(&TaskActor::Admin, target, id)
+            .await
+    }
+
+    pub async fn cancel_factor_corr_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        id: String,
+    ) -> Result<FactorCorrRecord> {
+        let actor = actor.clone();
         self.blocking(move |m| {
             let task_id =
                 parse_corr_task_id(&id).ok_or(JobsError::NotFound("factor correlation"))?;
@@ -598,7 +619,13 @@ impl JobManager {
                     return Err(JobsError::NotFound("factor correlation"));
                 }
             }
-            m.cancel_current(task_id)?;
+            m.cancel_for_actor(
+                &actor,
+                task_id,
+                None,
+                Some(TaskKind::FactorEval),
+                Some(study.id),
+            )?;
             let conn = m.db_pool().read();
             load_corr_row(&conn, study.id, study.current_segment_seq, task_id)?
                 .ok_or(JobsError::NotFound("factor correlation"))

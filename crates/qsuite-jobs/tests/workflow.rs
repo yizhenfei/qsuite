@@ -709,6 +709,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 16, "converge_task_lifecycle"),
                 ("jobs", 17, "task_resource_waits"),
                 ("tasks", 1, "init_tasks"),
+                ("tasks", 2, "task_submitted_by"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -2800,4 +2801,163 @@ fn daily_logs_and_expired_task_directories_are_collected() {
         #[cfg(unix)]
         assert!(daily(15).is_symlink());
     }
+}
+
+#[test]
+fn study_detail_snapshot_and_conversations_cte_wave_counts() {
+    let (_dir, config) = fixture(|_| 1);
+    let manager = JobManager::new(config).unwrap();
+    let store = manager.store();
+    let factors = qsuite_factor_store::FactorStore::from_pool(manager.db_pool().clone());
+    let study = factors
+        .create_study(qsuite_factor_store::CreateStudyInput {
+            name: "cte_snapshot_study",
+            description: "snapshot test",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[
+                qsuite_factor_store::StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-02".into(),
+                    end_date: Some("2024-06-28".into()),
+                },
+                qsuite_factor_store::StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2024-07-01".into(),
+                    end_date: Some("2024-12-31".into()),
+                },
+            ],
+            phases: &[
+                qsuite_factor_store::StudyPhaseBinding {
+                    phase_kind: qsuite_factor_store::PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                qsuite_factor_store::StudyPhaseBinding {
+                    phase_kind: qsuite_factor_store::PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+            set_default: false,
+        })
+        .unwrap();
+
+    // Unknown job -> NotFound
+    assert!(matches!(
+        store.list_job_conversations(999_999),
+        Err(qsuite_jobs::JobsError::NotFound("job"))
+    ));
+
+    let mut req0 = mining_request(3600, None);
+    req0.config_toml = Some("[llm]\n[eval]\nuniverse='all-stock'\n".into());
+    req0.study_id = Some(study.id);
+    let job0 = manager.submit_mining_job(req0).unwrap();
+    let (detail, counts) = manager
+        .study_detail_snapshot(&study.id.to_string())
+        .unwrap();
+    assert_eq!(detail.study.id, study.id);
+    assert_eq!(counts.get(&JobStatus::Queued).copied(), Some(1));
+    assert!(
+        detail
+            .advance_warnings
+            .iter()
+            .any(|w| w.code == "active_jobs")
+    );
+    assert!(store.list_job_conversations(job0.id).unwrap().is_empty());
+
+    // 1 wave with missing mining_runs row + appended current_run_id with empty messages
+    let mut req1 = mining_request(3600, None);
+    req1.config_toml = Some("[llm]\n[eval]\nuniverse='all-stock'\n".into());
+    let job1 = manager.submit_mining_job(req1).unwrap();
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO mining_round_metrics(job_id,wave_no,run_id,round_no,recorded_at,generated,accepted,quality_failed,too_correlated,hash_dup,rejected_syntax,input_cache_hit_tokens,input_cache_miss_tokens,output_tokens,pricing_tier,round_cost,currency,active_ms,timing_json)
+                 VALUES(?1,1,9001,1,'2026-01-01T00:00:00Z',1,0,0,0,0,0,0,0,0,'default','0','CNY',10,'{}')",
+                [job1.id],
+            )?;
+            tx.execute(
+                "INSERT INTO mining_runs(id,model,endpoint,config_hash,config_toml,status,started_at,updated_at)
+                 VALUES(9002,'m','http://x','h','','running','2026-01-01T00:01:00Z','2026-01-01T00:01:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET current_run_id=9002, waves_completed=1 WHERE task_id=?1",
+                [job1.id],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let conv1 = store.list_job_conversations(job1.id).unwrap();
+    assert_eq!(conv1.len(), 2);
+    assert_eq!(
+        (conv1[0].wave_no, conv1[0].run_id, conv1[0].appended),
+        (1, 9001, 0)
+    );
+    assert!(conv1[0].model.is_none()); // missing run preserved
+    assert_eq!(
+        (conv1[1].wave_no, conv1[1].run_id, conv1[1].appended),
+        (2, 9002, 1)
+    );
+    assert_eq!(conv1[1].model.as_deref(), Some("m"));
+    assert!(conv1[1].messages.is_empty()); // empty messages preserved
+
+    // 32 waves with multi-wave run reuse and messages ordered by (seq, id)
+    let mut req32 = mining_request(3600, None);
+    req32.config_toml = Some("[llm]\n[eval]\nuniverse='all-stock'\n".into());
+    let job32 = manager.submit_mining_job(req32).unwrap();
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO mining_runs(id,model,endpoint,config_hash,config_toml,status,started_at,updated_at)
+                 VALUES(8001,'shared','http://x','h','','completed','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO mining_messages(run_id,round_no,seq,role,content,created_at)
+                 VALUES(8001,1,2,'assistant','second','2026-01-01T00:00:02Z'),
+                       (8001,1,1,'user','first','2026-01-01T00:00:01Z')",
+                [],
+            )?;
+            for wave in 1..=32i64 {
+                let run_id = if wave <= 2 { 8001 } else { 8000 + wave };
+                tx.execute(
+                    "INSERT INTO mining_round_metrics(job_id,wave_no,run_id,round_no,recorded_at,generated,accepted,quality_failed,too_correlated,hash_dup,rejected_syntax,input_cache_hit_tokens,input_cache_miss_tokens,output_tokens,pricing_tier,round_cost,currency,active_ms,timing_json)
+                     VALUES(?1,?2,?3,1,'2026-01-01T00:00:00Z',1,0,0,0,0,0,0,0,0,'default','0','CNY',10,'{}')",
+                    rusqlite::params![job32.id, wave, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE jobs SET current_run_id=8001, waves_completed=32 WHERE task_id=?1",
+                [job32.id],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let conv32 = store.list_job_conversations(job32.id).unwrap();
+    assert_eq!(conv32.len(), 32); // current_run_id 8001 already present -> not duplicated
+    assert_eq!((conv32[0].wave_no, conv32[0].run_id), (1, 8001));
+    assert_eq!((conv32[1].wave_no, conv32[1].run_id), (2, 8001));
+    assert_eq!(
+        conv32[0]
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["first", "second"]
+    );
+    assert_eq!(
+        conv32[1]
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["first", "second"]
+    );
+    assert_eq!(conv32[31].wave_no, 32);
+    assert_eq!(conv32[31].run_id, 8032);
 }

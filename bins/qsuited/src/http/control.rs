@@ -14,27 +14,46 @@ pub(super) fn routes() -> Router<JobManager> {
         .route("/autoscaler/events", get(history))
         .route("/alerts", get(alerts))
 }
-async fn tasks(State(m): State<JobManager>, ApiQuery(q): Filters) -> Result<Json<Value>, ApiError> {
-    blocking(move || m.task_page(&q)).await.map(Json)
+async fn tasks(
+    State(m): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiQuery(q): Filters,
+) -> Result<Json<Value>, ApiError> {
+    let actor = principal.task_actor();
+    blocking(move || m.task_page_for(&actor, &q))
+        .await
+        .map(Json)
 }
 async fn detail(
     State(m): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    blocking(move || m.task_view(id)).await.map(Json)
+    let actor = principal.task_actor();
+    blocking(move || m.task_view_for(&actor, id))
+        .await
+        .map(Json)
 }
 async fn events(
     State(m): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(id): ApiPath<i64>,
     ApiQuery(q): Filters,
 ) -> Result<Json<Value>, ApiError> {
-    blocking(move || m.event_page(Some(id), &q)).await.map(Json)
+    let actor = principal.task_actor();
+    blocking(move || m.event_page_for(&actor, Some(id), &q))
+        .await
+        .map(Json)
 }
 async fn history(
     State(m): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiQuery(q): Filters,
 ) -> Result<Json<Value>, ApiError> {
-    blocking(move || m.event_page(None, &q)).await.map(Json)
+    let actor = principal.task_actor();
+    blocking(move || m.event_page_for(&actor, None, &q))
+        .await
+        .map(Json)
 }
 async fn metrics(
     State(m): State<JobManager>,
@@ -51,6 +70,7 @@ async fn alerts(
 }
 async fn command(
     State(m): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     method: Method,
     ApiPath((id, action)): ApiPath<(i64, String)>,
     body: Result<ApiJson<Value>, ApiError>,
@@ -59,8 +79,9 @@ async fn command(
         return Err(method_not_allowed().await);
     }
     let ApiJson(body) = body?;
+    let actor = principal.task_actor();
     blocking(move || -> Result<_, JobsError> {
-        match m.task_command(id, &action, &body) {
+        match m.task_command_for(&actor, id, &action, &body) {
             Ok(t) => Ok(Json(t).into_response()),
             Err(
                 error @ (JobsError::Conflict(_)
@@ -68,7 +89,7 @@ async fn command(
             ) => Ok((
                 StatusCode::CONFLICT,
                 Json(json!({
-                    "task": m.task_view(id)?,
+                    "task": m.task_view_for(&actor, id)?,
                     "error": {"code": "conflict", "message": error.to_string()}
                 })),
             )

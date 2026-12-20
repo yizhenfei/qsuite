@@ -6,6 +6,119 @@ pub use compare::{multi_table, table};
 pub use sweep::table as sweep_table;
 mod export;
 
+fn parse_factor_binding_pairs(raw: &[String]) -> Result<Vec<(String, String)>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let (slot, target) = entry
+            .split_once('=')
+            .ok_or_else(|| CliError::invalid_argument("expected --factor SLOT=TARGET"))?;
+        let slot = slot.trim();
+        let target = target.trim();
+        if slot.is_empty() || target.is_empty() {
+            return Err(
+                CliError::invalid_argument("factor slot and target cannot be empty").into(),
+            );
+        }
+        if !seen.insert(slot.to_owned()) {
+            return Err(
+                CliError::invalid_argument(format!("duplicate factor slot: {slot}")).into(),
+            );
+        }
+        out.push((slot.to_owned(), target.to_owned()));
+    }
+    Ok(out)
+}
+
+fn resolve_factor_bindings(c: &Client, raw: Vec<String>) -> Result<Vec<Value>> {
+    let pairs = parse_factor_binding_pairs(&raw)?;
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut study_meta: Option<(i64, i32)> = None;
+    let mut out = Vec::with_capacity(pairs.len());
+    for (slot, target) in pairs {
+        let factor_id = if let Some(name) = target.strip_prefix("name:") {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(CliError::invalid_argument(
+                    "factor name after 'name:' cannot be empty",
+                )
+                .into());
+            }
+            let (study_id, max_seg) = match study_meta {
+                Some(meta) => meta,
+                None => {
+                    let detail = c.get(&c.cfg.study_path(None)?)?;
+                    let sid = detail["study"]["id"]
+                        .as_i64()
+                        .ok_or_else(|| CliError::invalid_response("missing study id"))?;
+                    let seg = detail["study"]["current_segment_seq"].as_i64().unwrap_or(1) as i32;
+                    study_meta = Some((sid, seg));
+                    (sid, seg)
+                }
+            };
+            resolve_factor_id_by_name(c, study_id, max_seg, name)?
+        } else if let Ok(id) = target.parse::<i64>() {
+            if id <= 0 {
+                return Err(CliError::invalid_argument(format!(
+                    "factor id must be positive: {target}"
+                ))
+                .into());
+            }
+            id
+        } else {
+            let (study_id, max_seg) = match study_meta {
+                Some(meta) => meta,
+                None => {
+                    let detail = c.get(&c.cfg.study_path(None)?)?;
+                    let sid = detail["study"]["id"]
+                        .as_i64()
+                        .ok_or_else(|| CliError::invalid_response("missing study id"))?;
+                    let seg = detail["study"]["current_segment_seq"].as_i64().unwrap_or(1) as i32;
+                    study_meta = Some((sid, seg));
+                    (sid, seg)
+                }
+            };
+            resolve_factor_id_by_name(c, study_id, max_seg, &target)?
+        };
+        out.push(json!({"slot": slot, "factor_id": factor_id}));
+    }
+    Ok(out)
+}
+
+fn resolve_factor_id_by_name(c: &Client, study_id: i64, max_seg: i32, name: &str) -> Result<i64> {
+    let page = c.get(&query(
+        "factors",
+        json!({
+            "study_id": study_id,
+            "segment_seq": max_seg,
+            "q": name,
+            "limit": 200,
+        }),
+    ))?;
+    let items = page["items"]
+        .as_array()
+        .ok_or_else(|| CliError::invalid_response("missing items in factors response"))?;
+    let matches: Vec<i64> = items
+        .iter()
+        .filter(|it| it["name"].as_str() == Some(name))
+        .filter_map(|it| it["id"].as_i64())
+        .collect();
+    match matches.as_slice() {
+        [id] => Ok(*id),
+        [] => Err(CliError::invalid_argument(format!(
+            "factor '{name}' not found in current study/segment"
+        ))
+        .into()),
+        many => Err(CliError::invalid_argument(format!(
+            "factor name '{name}' is ambiguous ({} matches: {many:?})",
+            many.len()
+        ))
+        .into()),
+    }
+}
+
 pub fn tasks_table(v: &Value) -> String {
     use std::fmt::Write;
     let Some(items) = v.as_array() else {
@@ -298,16 +411,7 @@ impl Backtest {
                 holdings_attribution,
                 wait,
             } => {
-                let bindings = pairs(factor)?;
-                let factors = bindings
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .map(|(slot, value)| -> Result<Value> {
-                        let factor_id = scalar(value).parse::<i64>()?;
-                        Ok(json!({"slot":slot,"factor_id":factor_id}))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let factors = resolve_factor_bindings(c, factor)?;
                 let request = compact(json!({
                     "factor_bindings": factors,
                     "params": pairs(param)?,
