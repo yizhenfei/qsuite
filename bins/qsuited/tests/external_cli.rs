@@ -19,7 +19,7 @@ async fn external_cli() {
     fs::create_dir(&repo).unwrap();
     let layout = StorageLayout::new(root.join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let days = market_fixture(&layout, 100);
+    let days = market_fixture(&layout, 100, true);
     let mut jobs = JobsConfig::new(layout);
     jobs.qworker_bin = build_bin("qworker");
     let bin = build_bin("qsuite");
@@ -88,6 +88,15 @@ async fn external_cli() {
     assert_eq!(me["role"], "research");
     assert_eq!(me["via_token"], true);
     let caps = cli("capabilities");
+    let available = caps["data_store"]["available_safe_haven_etfs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(available.len(), 4);
+    for (item, code) in available.iter().zip(qsuite_store::safe_haven::SYMBOLS) {
+        assert_eq!(item["security_id"], code);
+        assert_eq!(item["start_date"], days[1].to_string());
+        assert_eq!(item["end_date"], days[119].to_string());
+    }
     assert!(caps["factor_dsl"]["operators"].is_array());
     assert!(caps["strategy_sdk"]["templates"].is_array());
     cli(&format!(
@@ -202,12 +211,29 @@ async fn external_cli() {
     );
     let src = repo.join("strategies/demo/strategy.rs");
     let original = fs::read_to_string(&src).unwrap();
+    let original = original
+        .replace(
+            "rebalance_days: usize,",
+            "rebalance_days: usize, haven: Option<Symbol>,",
+        )
+        .replace(
+            "self.rebalance_days = params",
+            r#"self.haven = params.get("safe_haven_etf").map(|code|Symbol::from_str(code));
+        self.rebalance_days = params"#,
+        );
     let source = original.replace(
         "ctx.log(LogLevel::Debug, \"调仓日\");",
         r#"
         ctx.log(LogLevel::Info, "策略归档");
         if ctx.trade_day_index()==0{
-            ctx.order_target_qty(Symbol::from_str("600000.SH"),100,OrderType::Market)?;
+            let target = self.haven.unwrap_or(Symbol::from_str("600000.SH"));
+            for code in ["511260.SH", "511880.SH"] {
+                let sym = Symbol::from_str(code);
+                if ctx.bar(sym).is_some() != (self.haven == Some(sym)) || ctx.factor("signal",sym).is_some() {
+                    return Err("unexpected ETF visibility".into());
+                }
+            }
+            ctx.order_target_qty(target,100,OrderType::Market)?;
         }
     "#,
     );
@@ -219,6 +245,32 @@ async fn external_cli() {
     let second = cli(push);
     assert_eq!(second["reused"], true);
     assert_eq!(first["build"]["id"], second["build"]["id"]);
+    cli(&format!(
+        "study create --name stocks --template standard_2seg --universe all-stock --segment {}:{} --segment {}:{}",
+        days[72], days[92], days[93], days[115]
+    ));
+    let stock_factor = cli("factor --study stocks create alpha.toml")["id"]
+        .as_i64()
+        .unwrap();
+    let result = cli(&format!("factor --study stocks eval {stock_factor} --wait"));
+    assert_eq!(result["status"], "succeeded");
+    for (study, signal, code) in [
+        ("stocks", stock_factor, "511260.SH"),
+        ("stocks", stock_factor, "511880.SH"),
+        ("signals", id, "511260.SH"),
+    ] {
+        let output = cli(&format!(
+            "backtest --study {study} run --strategy demo --factor signal={signal} --param safe_haven_etf={code} --wait"
+        ));
+        let run = output["id"].as_i64().unwrap();
+        let trades = cli(&format!("backtest --study {study} trades {run}"));
+        assert_eq!(trades["total"], 1, "{trades}");
+        let fill = &trades["items"][0];
+        assert_eq!(fill["security_id"], code);
+        assert_eq!(fill["stamp_duty"], "0");
+        assert_eq!(fill["price"], "100.007");
+        assert_eq!(fill["qty"], 100);
+    }
     cli("strategy init strategies/rolling --template factor_topk_staggered");
     assert!(
         Command::new(env!("CARGO"))

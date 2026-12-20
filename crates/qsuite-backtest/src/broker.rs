@@ -283,6 +283,10 @@ fn prepare_fill<'a>(
     if bar.has_price_limit {
         price = price.clamp(bar.limit_down, bar.limit_up);
     }
+    if market.is_safe_haven(order.symbol) {
+        // The ETF tick has already been applied. Preserve its scale in trade archives.
+        price.rescale(3);
+    }
     if price <= Decimal::ZERO {
         return Ok(Match::Reject(PriceOutOfLimit));
     }

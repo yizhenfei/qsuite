@@ -89,6 +89,8 @@ pub struct TableEntry {
 /// Integrity metadata for year-partitioned `DailyBar` Parquet files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailyBarManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_haven: Option<crate::safe_haven::Coverage>,
     pub row_count: u64,
     pub partitions: Vec<YearPartition>,
 }
