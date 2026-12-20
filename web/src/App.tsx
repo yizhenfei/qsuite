@@ -171,7 +171,7 @@ export default function App() {
   if (!enabled) {
     return <LoginView expired={expired} onLogin={() => {
       setExpired(false);
-      setCheckError(undefined);
+      setCheckError('');
       setAuth(undefined);
       setChecking(true);
     }} />;
