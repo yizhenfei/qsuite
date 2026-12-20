@@ -791,7 +791,13 @@ fn research_metrics_filter_before_pagination_and_preview_with_legacy_rows() {
         "min_corr_size":-0.25,"min_top5_ann_excess":0.15,"max_top5_one_sided_turnover_5d":0.3
     }))
     .unwrap();
-    let items = s.preview_study_factor_set(None, &spec).unwrap().items;
+    let wire = serde_json::to_vec(&spec).unwrap();
+    let decoded: FactorSetFilterSpec = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(decoded, spec);
+    let items = s.preview_study_factor_set(None, &decoded).unwrap().items;
+    let raw = serde_json::to_vec(&items).unwrap();
+    let roundtrip: Vec<FactorSetItemSummary> = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(roundtrip, items);
     assert_eq!(
         items.iter().map(|i| i.factor_id).collect::<Vec<_>>(),
         [c.id, b.id]

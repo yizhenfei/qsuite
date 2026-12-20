@@ -19,7 +19,7 @@ async fn external_cli() {
     fs::create_dir(&repo).unwrap();
     let layout = StorageLayout::new(root.join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let days = market_fixture(&layout);
+    let days = market_fixture(&layout, 100);
     let mut jobs = JobsConfig::new(layout);
     jobs.qworker_bin = build_bin("qworker");
     let bin = build_bin("qsuite");
@@ -135,6 +135,18 @@ async fn external_cli() {
     assert_eq!(filtered["total"], 1);
     let selected = cli(r#"factor-set preview --filter {"min_coverage":0,"priority":"rank_ic_5d"}"#);
     assert_eq!(selected["selected_count"], 1);
+    let decimals =
+        cli(r#"factor-set preview --filter {"min_coverage":0.0,"priority":"rank_ic_5d"}"#);
+    assert_eq!(selected, decimals);
+    let whole = cli(r#"factor-set preview --filter {"min_margin_bps":15}"#);
+    assert_eq!(
+        whole,
+        cli(r#"factor-set preview --filter {"min_margin_bps":15.0}"#)
+    );
+    let combined = cli(
+        r#"factor-set preview --filter {"min_abs_rank_ic_5d":0.035,"min_ic_decay_5d":1.4,"min_top5_ann_excess":0.15,"min_margin_bps":15.0,"min_corr_size":-0.25,"min_coverage":0.75,"max_tie_ratio":0.30,"max_two_sided_turnover":0.30,"min_positive_year_ratio":0.80}"#,
+    );
+    assert_eq!(combined["selected_count"], 0);
     let preview = "factor eval-backfill --segment 1 --limit 1";
     let missing = cli(preview);
     assert_eq!(missing["items"][0]["factor_id"], other);
@@ -142,6 +154,38 @@ async fn external_cli() {
     assert_eq!(cli(&format!("{preview} --apply"))["next_after"], other);
     assert_eq!(cli(preview)["missing_before"], 0);
     assert_eq!(show(), original);
+    fs::write(
+        repo.join("inverse.toml"),
+        "[steps]\noutput = '-cs_rank(circ_cap)'",
+    )
+    .unwrap();
+    let inverse = cli("factor create inverse.toml")["id"].as_i64().unwrap();
+    cli(&format!("factor eval {inverse} --wait --neutralize market"));
+    let detail = cli(&format!("factor show {inverse}"));
+    assert!(detail["evals"][0]["corr_size"].as_f64().unwrap() < -0.999);
+    let all = cli(r#"factor-set preview --filter {"min_corr_size":-1.0}"#);
+    let screened = cli(r#"factor-set preview --filter {"min_corr_size":-0.25,"min_coverage":0.0}"#);
+    assert!(
+        all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["factor_id"] == inverse)
+    );
+    assert!(
+        screened["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["factor_id"] != inverse)
+    );
+    assert!(
+        screened["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["factor_id"] == other)
+    );
     let set = cli(&format!(
         "factor-set create --name signals --factors {id},{other}"
     ));

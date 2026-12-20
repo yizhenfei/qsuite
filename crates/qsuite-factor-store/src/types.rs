@@ -252,6 +252,17 @@ controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "eval
 controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm", Gru => "gru");
 pub use qsuite_factor_types::eval::ResearchMetrics;
 
+// With serde_json's arbitrary_precision feature, serde's flatten buffer represents
+// decimal tokens as maps. Restore JSON numbers before decoding the typed fields.
+fn read_flat_metrics<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let fields = serde_json::Map::deserialize(deserializer)?;
+    serde_json::from_value(serde_json::Value::Object(fields)).map_err(serde::de::Error::custom)
+}
+
 macro_rules! research_sorts {
     ($($variant:ident => $field:ident = $label:literal),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,6 +396,15 @@ research_filters! {
     min_top10_ann_excess_5d => top10_ann_excess_5d,
     min_top10_ir_5d => top10_ir_5d,
     max_top10_one_sided_turnover_5d => top10_one_sided_turnover_5d,
+}
+
+#[test]
+fn research_filter_accepts_json_decimal_tokens_in_nested_specs() {
+    let raw = r#"{"name":"screen","spec":{"min_coverage":0.0,"min_margin_bps":15.0,"min_corr_size":-0.25}}"#;
+    let create: CreateStudyFactorSetInput = serde_json::from_str(raw).unwrap();
+    assert_eq!(create.spec.research.min_coverage, Some(0.0));
+    assert_eq!(create.spec.research.min_margin_bps, Some(15.0));
+    assert_eq!(create.spec.research.min_corr_size, Some(-0.25));
 }
 
 impl ResearchFilter {
@@ -669,7 +689,7 @@ macro_rules! eval_summary {
     ($($field:ident : $ty:ty),+ $(,)?) => {
         #[derive(Debug, Clone, Serialize, Deserialize)]
         pub struct FactorEvalSummary {
-            #[serde(flatten)]
+            #[serde(flatten, deserialize_with = "read_flat_metrics")]
             pub research: ResearchMetrics,
             #[serde(default = "default_benchmark")]
             pub benchmark: String,
@@ -1046,7 +1066,7 @@ fn default_derived_kind() -> FactorSetSourceKind {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FactorSetFilterSpec {
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "read_flat_metrics")]
     pub research: ResearchFilter,
     #[serde(default)]
     pub accepted_only: bool,
@@ -1071,7 +1091,7 @@ pub struct FactorSetFilterSpec {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetItemSummary {
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "read_flat_metrics")]
     pub research: ResearchMetrics,
     pub margin_bps: Option<f64>,
     pub factor_id: i64,
