@@ -29,6 +29,110 @@ mod mining;
 mod worker;
 
 #[tokio::test]
+async fn failed_task_detail_and_events_explain_the_failure() {
+    let (_dir, manager, router) = fixture(None);
+    let id = manager.db_pool().write_tx(|tx| -> Result<i64,qsuite_jobs::JobsError>{
+        tx.execute("INSERT INTO tasks(kind,title,priority,status,created_at,enqueued_at,updated_at,error_message)
+            VALUES('gru','training',2,'failed','2026-02-01','2026-02-01','2026-02-01','empty sample')",[])?;
+        let id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO task_events(task_id,run_epoch,event_kind,detail_json,created_at)
+            VALUES(?1,1,'status',?2,'2026-02-01')",params![id,r#"{"stage":"training"}"#])?;
+        Ok(id)
+    }).unwrap();
+    let detail = get(&router, &format!("/api/tasks/{id}")).await;
+    assert_eq!(detail["error_message"], "empty sample");
+    let page = get(&router, "/api/tasks?kind=gru&status=failed").await;
+    assert_eq!(page["items"][0]["error_message"], detail["error_message"]);
+    let events = get(&router, &format!("/api/tasks/{id}/events")).await;
+    assert_eq!(events["items"][0]["detail_json"], r#"{"stage":"training"}"#);
+}
+
+#[tokio::test]
+async fn task_command_errors_include_the_envelope_and_conflict_snapshot() {
+    let (_dir, manager, router) = fixture(None);
+    let id = manager
+        .db_pool()
+        .write_tx(|tx| -> Result<i64, qsuite_jobs::JobsError> {
+            tx.execute(
+                "INSERT INTO tasks(kind,title,priority,status,created_at,enqueued_at,updated_at)
+            VALUES('curation','training',2,'queued','2026-02-01','2026-02-01','2026-02-01')",
+                [],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+    let no_body = api(
+        &router,
+        Method::PUT,
+        &format!("/api/tasks/{id}/cancel"),
+        None,
+        StatusCode::METHOD_NOT_ALLOWED,
+    )
+    .await;
+    assert_eq!(no_body["error"]["code"], "method_not_allowed");
+    let bad_id = api(
+        &router,
+        Method::GET,
+        "/api/tasks/not-an-id",
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(bad_id["error"]["code"], "invalid_path");
+    for (method, action, body, status, code) in [
+        (
+            Method::POST,
+            "cancel",
+            json!({}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            Method::PUT,
+            "cancel",
+            json!({}),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+        ),
+        (
+            Method::POST,
+            "priority",
+            json!({}),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+        ),
+        (
+            Method::POST,
+            "cancel",
+            json!({"expected_state_version":999}),
+            StatusCode::CONFLICT,
+            "conflict",
+        ),
+    ] {
+        let result = api(
+            &router,
+            method,
+            &format!("/api/tasks/{id}/{action}"),
+            Some(body),
+            status,
+        )
+        .await;
+        assert_eq!(result["error"]["code"], code);
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty())
+        );
+        if status == StatusCode::CONFLICT {
+            assert_eq!(result["task"]["task_id"], id);
+        }
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(result["error"]["field"], "expected_state_version");
+        }
+    }
+}
+
+#[tokio::test]
 async fn global_task_controls_and_observation() {
     let (_dir, m, r) = fixture(None);
     let id=m.db_pool().write_tx(|tx|->Result<i64,qsuite_jobs::JobsError>{
@@ -2042,6 +2146,7 @@ async fn remote_worker_serves_job_between_model_requests() {
     assert!(node["cpu_cores"].as_u64().unwrap() > 0);
     assert_eq!(node["active_batches"], 0);
     assert_eq!(node["active_jobs"], json!([id]));
+    assert!(node["active_task_ids"].is_array());
     let status = get(&router, "/api/status").await;
     assert_eq!(status["online_remote_workers"], 1);
     assert_eq!(status["cluster_max_concurrent_jobs"], 1);

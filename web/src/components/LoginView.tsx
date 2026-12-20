@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { api, ApiRequestError } from '../api/client';
 import { BrandMark, errorMessage } from './ui';
 
-type Props = { expired: boolean; onLogin: (username: string) => void };
+type Props = { expired: boolean; onLogin: () => void };
 
 export default function LoginView({ expired, onLogin }: Props) {
   const [visible, setVisible] = useState(false);
@@ -28,8 +28,8 @@ export default function LoginView({ expired, onLogin }: Props) {
     setBusy(true);
     setError('');
     try {
-      const result = await api.login(String(fields.get('username')), String(fields.get('password')));
-      onLogin(result.username);
+      await api.login(String(fields.get('username')), String(fields.get('password')));
+      onLogin();
     } catch (cause) {
       if (cause instanceof ApiRequestError && cause.status === 429 && cause.retryAfterSecs) {
         setSeconds(cause.retryAfterSecs);

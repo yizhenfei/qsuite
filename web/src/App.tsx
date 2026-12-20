@@ -95,13 +95,13 @@ export default function App() {
     return () => controller.abort();
   }, [checking]);
 
-  const enabled = !!auth && (!auth.auth_enabled || auth.authenticated);
+  const enabled = !!auth && (auth.enabled === false || auth.authenticated);
 
   function signedOut(sessionExpired: boolean) {
     setExpired(sessionExpired);
     setOpenGroup(null);
     setToast(undefined);
-    setAuth({ auth_enabled: true, authenticated: false, username: null });
+    setAuth({ enabled: true, authenticated: false, username: null, role: null, via_token: false });
   }
 
   useLayoutEffect(() => {
@@ -169,8 +169,12 @@ export default function App() {
     </main>;
   }
   if (!enabled) {
-    return <LoginView expired={expired} onLogin={(username) =>
-      setAuth({ auth_enabled: true, authenticated: true, username })} />;
+    return <LoginView expired={expired} onLogin={() => {
+      setExpired(false);
+      setCheckError(undefined);
+      setAuth(undefined);
+      setChecking(true);
+    }} />;
   }
 
   return (
@@ -231,7 +235,7 @@ export default function App() {
             <span className="truncate" title={studyName}>{studyName}</span>
           </> : <span>{views[view]}</span>}
         </div>
-        {auth.auth_enabled && (
+        {auth.enabled && (
           <div className="topbar-account">
             <span title={auth.username ?? undefined}>{auth.username}</span>
             <button type="button" className="text-button muted" disabled={loggingOut} onClick={logout}>退出</button>
