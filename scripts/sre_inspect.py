@@ -165,12 +165,18 @@ def comparable(task):
 
 
 def comparison_group(task):
+    binding = None
+    if task["kind"] == "backtest":
+        binding = task.get("binding_group")
+        if type(binding) is not int or binding < 0 or type(task.get("strategy_build_id")) is not int:
+            return None
     return (
         task["kind"],
         task.get("progress_unit"),
         task.get("strategy_build_id"),
         task.get("mounted_factor_count"),
         task.get("market_cache_status"),
+        binding,
     )
 
 
@@ -178,17 +184,23 @@ def slow_tasks(completed, now, seen, active):
     history = defaultdict(list)
     checked = 0
     found = []
+    insufficient = 0
+    unconfirmed = set()
     for task in sorted(completed, key=lambda t: t["finished_at"]):
         sample = comparable(task)
         if not sample or not now - 7 * DAY <= task["finished_at"] <= now:
             continue
         group, units, cost = sample
+        if group is None:
+            continue
         if task["finished_at"] >= now - DAY and task_ref(task) not in seen:
             peers = [
                 v
                 for n, v, end in history[group]
                 if 0.8 * units <= n <= 1.25 * units and end < task["finished_at"]
             ]
+            if len(peers) < 5 and task["kind"] == "backtest":
+                insufficient += 1
             if len(peers) >= 5:
                 checked += 1
                 baseline = statistics.median(peers)
@@ -216,11 +228,16 @@ def slow_tasks(completed, now, seen, active):
             or task.get("progress_unit") in (None, "unknown")
         ):
             continue
+        group = comparison_group(task)
+        if group is None:
+            unconfirmed.add(task_ref(task))
+            continue
         peers = [
-            v
-            for n, v, end in history[comparison_group(task)]
-            if 0.8 * units <= n <= 1.25 * units and end < task["started_at"]
+            v for n, v, end in history[group] if 0.8 * units <= n <= 1.25 * units and end < task["started_at"]
         ]
+        if len(peers) < 5 and task["kind"] == "backtest":
+            insufficient += 1
+            unconfirmed.add(task_ref(task))
         elapsed = now - task["started_at"]
         if len(peers) >= 5 and elapsed >= 60:
             baseline = statistics.median(peers) * units / 1000
@@ -234,7 +251,7 @@ def slow_tasks(completed, now, seen, active):
                         "expected_full_secs": round(baseline, 2),
                     }
                 )
-    return found, checked
+    return found, checked, insufficient, unconfirmed
 
 
 def analyze(snapshot, previous):
@@ -306,7 +323,14 @@ def analyze(snapshot, previous):
     for task in failed:
         if task_ref(task) not in seen:
             terminal_groups[("task_failed", task["kind"], task.get("error_kind"))].append({"task": task})
-    slower, checked = slow_tasks(completed, now, seen, active)
+    unknown = sum(
+        task["kind"] == "backtest" and comparison_group(task) is None for task in completed + active
+    )
+    if unknown:
+        gaps.add("backtest_binding_unknown")
+    coverage["backtest_binding_unknown"] = unknown
+    slower, checked, insufficient, unconfirmed = slow_tasks(completed, now, seen, active)
+    coverage["backtest_insufficient_peers"] = insufficient
     for event in slower:
         task = event["task"]
         if event["code"] == "running_over_baseline":
@@ -450,7 +474,9 @@ def analyze(snapshot, previous):
         if key in current["signals"]:
             continue
         code, _, ref = key.partition(":")
-        if any(gap.startswith(uncertain.get(code, ("tasks_",))) for gap in gaps):
+        if (code == "running_over_baseline" and ref in unconfirmed) or any(
+            gap.startswith(uncertain.get(code, ("tasks_",))) for gap in gaps
+        ):
             current["signals"][key] = old
             continue
         if code in ("control_pending", "long_queue", "no_progress", "long_wait", "running_over_baseline"):
