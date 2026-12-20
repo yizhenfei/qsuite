@@ -444,7 +444,7 @@ impl AliyunEcsClient {
         worker_port: u16,
         worker_token: &str,
         journal: &super::journal::Journal,
-        min_memory_mb: u64,
+        instance_types: &[String],
     ) -> Result<LaunchedInstance> {
         let cfg = &self.cfg;
         let host_name = format!("qsuite-worker-{}", random_hex::<3>()?);
@@ -470,10 +470,7 @@ impl AliyunEcsClient {
             {
                 break;
             }
-            for ty in &cfg.instance_types {
-                if super::estimated_memory(ty) < min_memory_mb {
-                    continue;
-                }
+            for ty in instance_types {
                 let image = match self.resolve_image_id(ty) {
                     Ok(id) => id,
                     Err(e) if e.retry_candidate() => {

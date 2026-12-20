@@ -781,11 +781,54 @@ fn worker_capacity(w: &WorkerNodeSnapshot, d: &crate::SchedulerDemandSnapshot) -
     pool
 }
 
+fn launch_types(
+    types: &[String],
+    min_memory_mb: u64,
+    gru: Option<qsuite_worker_proto::GruBackendCapability>,
+    abi: Option<&qsuite_worker_proto::WorkerTargetAbi>,
+) -> Vec<String> {
+    types
+        .iter()
+        .filter(|ty| {
+            let caps = cloud_capabilities_for_instance(ty);
+            estimated_memory(ty) >= min_memory_mb
+                && gru.is_none_or(|required| required == caps.gru_backend)
+                && abi.is_none_or(|required| required == &caps.target_abi)
+        })
+        .cloned()
+        .collect()
+}
+
+fn blocks_delete(state: WorkerState, active: usize, drain_complete: bool) -> bool {
+    state == WorkerState::Active || active > 0 || !drain_complete
+}
+#[test]
+fn launch_options_match_backend_and_abi_before_billing_fallback() {
+    use qsuite_worker_proto::{GruBackendCapability::Cuda, WorkerTargetAbi};
+    let types = ["ecs.c7.2xlarge".to_owned(), "ecs.gn7i.2xlarge".to_owned()];
+    let linux = WorkerTargetAbi::for_target("linux", "x86_64");
+    let mac = WorkerTargetAbi::for_target("macos", "aarch64");
+    assert_eq!(
+        launch_types(&types, 1, Some(Cuda), Some(&linux)),
+        types[1..]
+    );
+    assert!(launch_types(&types, 1, Some(Cuda), Some(&mac)).is_empty());
+    assert!(launch_types(&types, u64::MAX, None, None).is_empty());
+    assert_eq!(launch_types(&types, 1, None, None), types);
+}
+#[test]
+fn draining_with_no_batches_still_requires_acknowledgment() {
+    assert!(blocks_delete(WorkerState::Draining, 0, false));
+    assert!(blocks_delete(WorkerState::Active, 0, true));
+    assert!(blocks_delete(WorkerState::Draining, 1, true));
+    assert!(!blocks_delete(WorkerState::Draining, 0, true));
+}
+
 struct Plan {
     launches: usize,
     fallback: bool,
     delete: Vec<CloudInstance>,
-    min_memory_mb: u64,
+    instance_types: Vec<String>,
 }
 
 const CONCENTRATE_HORIZON_SECS: u64 = 15;
@@ -931,13 +974,14 @@ impl State {
             .max()
             .unwrap_or(0);
         let required_gru = demand.work.iter().find_map(|w| w.required_gru_backend);
-        let ty = config.aliyun.as_ref().and_then(|a| {
-            a.instance_types.iter().find(|ty| {
-                estimated_memory(ty) >= min_memory_mb
-                    && required_gru
-                        .is_none_or(|req| cloud_capabilities_for_instance(ty).gru_backend == req)
-            })
+        let required_abi = demand
+            .work
+            .iter()
+            .find_map(|w| w.required_target_abi.as_ref());
+        let instance_types = config.aliyun.as_ref().map_or_else(Vec::new, |a| {
+            launch_types(&a.instance_types, min_memory_mb, required_gru, required_abi)
         });
+        let ty = instance_types.first();
         let candidate = Capacity {
             threads: ty.map_or(0, |ty| infer_instance_vcpus(ty)),
             memory_mb: ty.map_or(0, |ty| estimated_memory(ty)),
@@ -1049,9 +1093,11 @@ impl State {
                 } else if w.state == WorkerState::Active {
                     cluster.retire_worker(w.worker_id);
                 }
-                busy |= w.state == WorkerState::Active
-                    || w.active_batches > 0
-                    || !cluster.is_drain_complete(w.worker_id);
+                busy |= blocks_delete(
+                    w.state,
+                    w.active_batches,
+                    cluster.is_drain_complete(w.worker_id),
+                );
             }
             if !busy && !self.pending.contains_key(id) {
                 delete.push(node.inst.clone());
@@ -1073,7 +1119,7 @@ impl State {
             launches: self.snapshot.decision.requested_instances,
             fallback: settings.allow_pay_as_you_go_fallback,
             delete,
-            min_memory_mb,
+            instance_types,
         }
     }
 }
@@ -1203,7 +1249,11 @@ impl CloudAutoscaler {
                     &inst.instance_name,
                     inst.private_ip.as_deref(),
                     w,
-                ) && (w.state == WorkerState::Active || w.active_batches > 0)
+                ) && blocks_delete(
+                    w.state,
+                    w.active_batches,
+                    cluster.is_drain_complete(w.worker_id),
+                )
             }) {
                 self.wake.notify_one();
                 continue;
@@ -1258,7 +1308,7 @@ impl CloudAutoscaler {
                 .and_then(|c| c.auth_token.as_deref())
                 .ok_or_else(|| JobsError::Invalid("未配置节点令牌".into()))?;
             let result =
-                client.launch_worker(plan.fallback, port, token, &journal, plan.min_memory_mb);
+                client.launch_worker(plan.fallback, port, token, &journal, &plan.instance_types);
             let mut state = self.state.lock().unwrap();
             match result {
                 Ok(launched) => {

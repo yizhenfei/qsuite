@@ -55,15 +55,31 @@ fn queue(f: &Fixture, cfg: &RunConfig) -> i64 {
 struct Framed<'a> {
     inner: &'a mut dyn KernelBackend,
     trained: usize,
+    forecast: (usize, usize),
     pass: bool,
     exact: usize,
 }
 impl KernelBackend for Framed<'_> {
+    fn report_supply(&mut self, kind: ComputeKind, units: usize, parallelism: usize) {
+        if kind == ComputeKind::RunGruTrain {
+            self.forecast = (units, parallelism);
+        }
+    }
     fn execute_request(
         &mut self,
         req: ComputeRequest,
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, ProtoError> {
+        if let ComputeRequest::RunGruTrain(train) = &req {
+            let units = req.estimated_units();
+            assert!(units >= train.gru_config.gru.seeds.len());
+            assert!(self.forecast.0 >= units && self.forecast.1 > 0);
+            self.forecast.0 -= units;
+            self.forecast.1 -= 1;
+            if self.forecast.1 == 0 {
+                assert_eq!(self.forecast.0, 0);
+            }
+        }
         let frame = MasterToWorker::Request {
             req_id: 1,
             manifest_id: None,
@@ -118,7 +134,8 @@ impl KernelBackend for Framed<'_> {
 fn gru_train_archive_replay_and_cancel() {
     let f = Fixture::new();
     let blobs = f.dir.join("blobs");
-    let cfg = config();
+    let mut cfg = config();
+    cfg.train.as_mut().unwrap().gru.seeds.push(43);
     let run_id = queue(&f, &cfg);
     let stop = AtomicBool::new(false);
     let mut data = curation_market(&f);
@@ -126,6 +143,7 @@ fn gru_train_archive_replay_and_cancel() {
         let mut backend = Framed {
             inner: kernel,
             trained: 0,
+            forecast: (0, 0),
             pass: false,
             exact: 0,
         };
@@ -180,6 +198,31 @@ fn gru_train_archive_replay_and_cancel() {
             panic!()
         };
         assert_eq!(report.expr_hash, detail.factor.expr_hash);
+        let day = cfg.eval.start;
+        let request = ComputeRequest::EvalLgbm(EvalLgbmRequest {
+            segment_start: day,
+            segment_end: Some(day),
+            eval_template: cfg.eval.clone(),
+            factor_expr_hash: String::new(),
+            preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsZscore,
+            inputs: vec![],
+            fold_models: (0..3)
+                .map(
+                    |fold_index| qsuite_factor_types::combine::FoldModelSnapshot {
+                        fold_index,
+                        pred_start: day,
+                        pred_end: day,
+                        best_iteration: 1,
+                        model_str: String::new(),
+                    },
+                )
+                .collect(),
+        });
+        let result = ComputeResponse::LgbmEvaluated(Box::new(EvalLgbmOutput {
+            panel_scope: String::new(),
+            report: *report,
+        }));
+        assert_eq!(result.completed_units(request.estimated_units()), 3);
         let duplicate = queue(&f, &cfg);
         execute(&f.store, duplicate, &mut backend, &blobs, &stop).unwrap();
         assert_eq!(
@@ -256,6 +299,7 @@ fn gru_mining_rejects_before_cas_and_deduplicates_in_order() {
         let mut backend = Framed {
             inner: kernel,
             trained: 0,
+            forecast: (0, 0),
             pass: false,
             exact: 0,
         };
@@ -356,6 +400,7 @@ fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
         let mut backend = Framed {
             inner: kernel,
             trained: 0,
+            forecast: (0, 0),
             pass: true,
             exact: 0,
         };
