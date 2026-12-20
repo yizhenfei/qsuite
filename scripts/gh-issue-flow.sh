@@ -3,20 +3,28 @@ set -euo pipefail
 
 for python in python3 python3.15 python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11; do
     if "$python" -c 'import sys; assert sys.version_info >= (3, 10)' >/dev/null 2>&1; then
-        exec "$python" /dev/fd/3 "$@" 3<<'PY'
+        QSUITE_FLOW_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+        export QSUITE_FLOW_ROOT
+        exec "$python" -B /dev/fd/3 "$@" 3<<'PY'
 import argparse
 import hashlib
 import json
+import os
 import re
 import secrets
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+
+sys.path.insert(0, os.environ["QSUITE_FLOW_ROOT"])
+import qa_promotion as promotion
 
 STATUS_PREFIX = "status:"
 
@@ -34,7 +42,6 @@ MANAGED_LABELS = (
 )
 
 MARKER_RE = re.compile(r"<!--\s*issue-flow:\s*([a-z-]+)([^>]*)-->")
-DOC_ATTR_RE = re.compile(r"\bdoc=([^\s>]+)")
 
 
 class FlowError(RuntimeError):
@@ -61,7 +68,7 @@ def request_timeout():
     if deadline is None:
         return None
     if time.time() + REQUEST_SECONDS >= deadline:
-        raise FlowError("QA operation timed out; retry with the current claim")
+        raise FlowError("Issue operation timed out; check state before retrying")
     return REQUEST_SECONDS
 
 
@@ -122,7 +129,7 @@ def lease_fields(label):
 
 
 @contextmanager
-def qa_operation(repo, number, dry_run):
+def issue_operation(repo, number, dry_run):
     if dry_run:
         yield
         return
@@ -134,7 +141,7 @@ def qa_operation(repo, number, dry_run):
         if not expiry:
             raise FlowError(f"Refusing to modify unrecognized label {name}")
         if int(expiry[1]) > now:
-            raise Busy(f"QA operation in progress for #{number}")
+            raise Busy(f"Issue operation in progress for #{number}")
         delete_label(old)
     op, _ = create_label(repo, name, f"qsuite-op-v1 {now + OP_SECONDS}")
     deadline = operation_deadline.set(started + OP_SECONDS - 2)
@@ -192,7 +199,7 @@ def resolve_commit(commit_ref, *, skip_check=False):
     if skip_check:
         return commit_ref
     out = run_cmd(["git", "rev-parse", "--verify", "--end-of-options", f"{commit_ref}^{{commit}}"]).strip()
-    return out[:12]
+    return out
 
 
 def read_body(args):
@@ -209,41 +216,45 @@ def read_body(args):
             text = path.read_text(encoding="utf-8")
     else:
         raise FlowError("either --body or --body-file is required")
-    text = text.strip()
+    text = text.replace("\r\n", "\n").strip()
     if not text:
         raise FlowError("comment body cannot be empty")
     return text
 
 
-def read_optional_body(args):
-    if getattr(args, "body", None) is None and getattr(args, "body_file", None) is None:
-        return None
-    return read_body(args)
+def valid_doc_path(doc):
+    path = Path(doc)
+    return (doc.startswith("docs/design/") and doc.endswith(".md") and path.as_posix() == doc
+            and ".." not in path.parts and not re.search(r"[\s<>\\\x00-\x1f]", doc))
 
 
-def normalize_and_validate_doc(doc_path, *, skip_check=False):
-    doc = (doc_path or "").strip().replace("\\", "/")
+def normalize_and_validate_doc(doc_path):
+    doc = doc_path.strip().replace("\\", "/")
     while doc.startswith("./"):
         doc = doc[2:]
-    if not doc:
-        raise FlowError("--doc cannot be empty")
-    if any(ch.isspace() for ch in doc) or "-->" in doc:
-        raise FlowError(f"--doc contains invalid characters: {doc!r}")
-    p = Path(doc)
-    if p.is_absolute() or ".." in p.parts:
-        raise FlowError(f"--doc must be a repository-relative path without '..': {doc}")
-    if not skip_check:
-        if not (doc.startswith("docs/design/") and doc.endswith(".md")):
-            raise FlowError(f"--doc must point to a markdown file under docs/design/: {doc}")
-        if not p.is_file():
-            raise FlowError(f"design document not found: {doc}")
-        if not p.read_text(encoding="utf-8").strip():
-            raise FlowError(f"design document is empty: {doc}")
+    if not valid_doc_path(doc):
+        raise FlowError("--doc must be a repository-relative markdown file under docs/design/")
     return doc
 
 
+def design_fingerprint(doc, commit=None):
+    if commit:
+        tree = run_cmd(["git", "ls-tree", commit, "--", doc])
+        if not tree.startswith(("100644 blob ", "100755 blob ")):
+            raise FlowError(f"No regular design document {doc} at commit {commit}")
+        raw = subprocess.check_output(["git", "cat-file", "blob", tree.split()[2]], timeout=request_timeout())
+    else:
+        path = Path(doc)
+        if not path.is_file() or path.resolve() != Path.cwd() / path:
+            raise FlowError(f"Design must be a local regular file: {doc}")
+        raw = path.read_bytes()
+    if not raw.decode("utf-8").strip():
+        raise FlowError(f"Empty design document: {doc}")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def fetch_issue(repo, number):
-    fields = "number,title,state,labels,comments,author,updatedAt,url"
+    fields = "number,title,body,state,labels,comments,author,updatedAt,url"
     out = gh_cmd(repo, "issue", "view", str(number), "--json", fields)
     return json.loads(out)
 
@@ -280,35 +291,115 @@ def count_verify_failures(comments, trusted):
     return sum(action == "verify-fail" for _, action, _ in workflow_markers(comments, trusted))
 
 
-def extract_design_state(comments):
-    has_proposal = False
-    approved = False
-    doc = None
-    proposal_doc = None
+@dataclass
+class Design:
+    doc: str | None = None
+    rev: str | None = None
+    sha256: str | None = None
+    source: str | None = None
+    phase: str = "none"
+    manual_only: bool = False
+    legacy: bool = False
+    request: str | None = None
+    feedback: str = ""
+    proposal_body: str = ""
+    submitted_rev: str | None = None
+
+    @property
+    def approved(self):
+        return self.phase == "approved" and self.source in ("human", "autonomous")
+
+    def binding(self):
+        return f"doc={self.doc} rev={self.rev} sha256={self.sha256}"
+
+
+def attributes(raw):
+    pairs = [word.partition("=") for word in raw.split()]
+    fields = {k: v for k, sep, v in pairs if sep and v}
+    return fields if len(fields) == len(pairs) else {}
+
+
+def extract_design_state(comments, trusted):
+    state = Design()
     for comment in comments or ():
+        author = (comment.get("author") or {}).get("login")
+        if author not in trusted:
+            continue
         body = comment.get("body") or ""
-        for action, attrs in MARKER_RE.findall(body):
-            if action == "design-proposal":
-                has_proposal = True
-                approved = False
-                match = DOC_ATTR_RE.search(attrs)
-                if match:
-                    proposal_doc = match.group(1)
-                    doc = proposal_doc
-            elif action == "design-approved":
-                approved = True
-                match = DOC_ATTR_RE.search(attrs)
-                if match:
-                    doc = match.group(1)
-    return {
-        "has_proposal": has_proposal,
-        "approved": approved,
-        "doc": doc,
-        "proposal_doc": proposal_doc,
-    }
+        first, _, content = body.replace("\r\n", "\n").partition("\n")
+        marker = MARKER_RE.fullmatch(first.rstrip())
+        if not marker:
+            continue
+        action, raw = marker.groups()
+        fields = attributes(raw)
+        if action == "design-proposal":
+            manual_only = state.manual_only
+            allow_legacy = state.phase == "none" or state.legacy
+            state = Design(phase="invalid", manual_only=True)
+            doc = fields.get("doc", "")
+            if not valid_doc_path(doc):
+                continue
+            state.doc = doc
+            if allow_legacy and set(fields) == {"doc"}:
+                identity = comment.get("id") or comment.get("url")
+                state.rev = digest(str(identity))[:12] if identity else None
+                state.legacy, state.phase = True, "proposal"
+                state.proposal_body = content.strip()
+                continue
+            rev, sha = fields.get("rev", ""), fields.get("sha256", "")
+            if not re.fullmatch("[0-9a-f]{12}", rev) or not re.fullmatch("[0-9a-f]{64}", sha):
+                continue
+            if not content.strip() or digest(content.strip()) != fields.get("evidence"):
+                continue
+            state.rev, state.sha256, state.request = rev, sha, fields.get("request")
+            if fields.get("route") == "human":
+                state.phase, state.proposal_body = "proposal", content.strip()
+            elif fields.get("route") == "autonomous" and not manual_only:
+                approval, _, evidence = content.partition("\n")
+                if (approval.rstrip() == f"<!-- issue-flow: design-approved {state.binding()} mode=autonomous -->"
+                        and evidence.strip()):
+                    state.phase, state.source = "approved", "autonomous"
+                    state.proposal_body, state.manual_only = evidence.strip(), False
+        elif action == "design-approved" and state.phase == "proposal" and fields.get("doc") == state.doc:
+            if state.legacy and set(fields) == {"doc"}:
+                state.source, state.phase = "human", "approved"
+            elif (fields.get("mode") == "human" and fields.get("rev") == state.rev
+                  and re.fullmatch("[0-9a-f]{64}", fields.get("sha256", ""))
+                  and (state.legacy or fields["sha256"] == state.sha256)
+                  and content.strip() and fields.get("via") == "review"
+                  and digest(content.strip()) == fields.get("evidence")):
+                state.sha256 = fields["sha256"]
+                state.source, state.phase = "human", "approved"
+                state.feedback = content.strip()
+                state.legacy = False
+        elif (action == "design-revised" and fields.get("rev") == state.rev and state.rev
+              and fields.get("via") == "review" and digest(content.strip()) == fields.get("evidence")):
+            state.phase, state.source, state.manual_only = "revised", None, True
+            state.feedback = content.strip()
+        elif action in ("needs-human", "human-resolved") or (
+            action == "verify-fail" and fields.get("escalated") == "needs-human"
+        ):
+            phase = "resolved" if action == "human-resolved" else "blocked"
+            state = Design(phase=phase, manual_only=True, feedback=content.strip(), rev=fields.get("rev"))
+        elif action == "ready-for-qa":
+            state.submitted_rev = fields.get("design_rev")
+    return state
+
+
+def require_design(issue, trusted, *, submitted=False, commit=None, local=False):
+    design = extract_design_state(issue.get("comments"), trusted)
+    if not design.approved or (submitted and not design.legacy and design.submitted_rev != design.rev):
+        raise FlowError("enhancement requires a trusted design-approved record for the current proposal")
+    if design.sha256 and (local or commit):
+        actual = design_fingerprint(design.doc, commit)
+        if actual != design.sha256:
+            raise FlowError(f"Design changed since rev={design.rev}; submit the new version for review")
+    return design
 
 
 def issue_kind(labels):
+    if "release" in labels:
+        return "release"
     if "enhancement" in labels:
         return "enhancement"
     if "bug" in labels:
@@ -368,25 +459,126 @@ def cmd_sync_labels(args, repo, _trusted_logins):
         print(f"Synced {len(MANAGED_LABELS)} labels in {repo}.")
 
 
+def review_identity(repo, command, dry_run):
+    thread = os.environ.get("CODEX_THREAD_ID", "").strip()
+    if not thread:
+        raise FlowError("A Codex conversation is required for human decisions")
+    root = Path(run_cmd(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]).strip())
+    binding = root / ("qsuite-review-" + digest(repo.lower()))
+    identity = digest(thread)
+    if command == "review-bind" and not dry_run:
+        try:
+            with binding.open("x", encoding="utf-8") as stream:
+                stream.write(identity)
+        except FileExistsError:
+            pass
+    if binding.is_symlink() or (binding.exists() and binding.read_text() != identity):
+        raise FlowError("Another conversation is bound for human review")
+    if not binding.exists() and command != "review-bind":
+        raise FlowError("Bind the dedicated review conversation with review-bind first")
+    if command == "review-unbind" and not dry_run:
+        binding.unlink()
+    if command in ("review-bind", "review-unbind", "review-check"):
+        print(f"{'[dry-run] ' if dry_run else ''}{command} {repo}")
+
+
+def recommendation(issue, trusted, design):
+    if "status:design-review" in current_labels(issue):
+        return design.rev, design.proposal_body or issue.get("body") or ""
+    for comment, action, attrs in reversed(list(workflow_markers(issue.get("comments"), trusted))):
+        if action == "needs-human" or (
+            action == "verify-fail" and attributes(attrs).get("escalated") == "needs-human"
+        ):
+            raw = comment["body"]
+            return digest(f"{issue['number']}:{comment.get('id')}:{raw}")[:12], MARKER_RE.sub("", raw, 1).strip()
+    text = issue.get("body") or ""
+    return digest(f"{issue['number']}:{issue['title']}:{text}")[:12], text.strip()
+
+
+INBOX = Path("docs/decisions/pending")
+GENERATED = "<!-- qsuite-review "
+
+
+def generated_page(path, repo):
+    if path.is_symlink():
+        return False
+    first, _, text = path.read_text(encoding="utf-8").partition("\n")
+    return first == f"{GENERATED}{repo} {digest(text)} -->"
+
+
+def write_inbox(repo, rows, recommendations):
+    if INBOX.resolve() != Path.cwd() / INBOX:
+        raise FlowError("Inbox path must not contain symlinks")
+    INBOX.mkdir(parents=True, exist_ok=True)
+    pages = {}
+    index = [f"# {MESSAGES['inbox']}", ""]
+    for item in rows:
+        number = item["number"]
+        filename = f"issue-{number}.md"
+        title = " ".join(item["title"].splitlines())
+        version = item["review_version"] or "?"
+        header = f"[#{number}](https://github.com/{repo}/issues/{number})"
+        meta = f"{item['status']} · {version}"
+        index.append(f"- [#{number}]({filename}) {title} · {meta}")
+        text = recommendations[number] or MESSAGES["missing"]
+        pages[filename] = f"# {header} {title}\n\n{meta}\n\n{text}\n"
+        item["review_file"] = (INBOX / filename).as_posix()
+    pages["index.md"] = "\n".join(index) + "\n"
+    for name in pages:
+        path = INBOX / name
+        if path.is_symlink() or (path.exists() and not generated_page(path, repo)):
+            raise FlowError(f"Refusing to overwrite an unmanaged or locally modified file: {path}")
+    with tempfile.TemporaryDirectory(dir=INBOX) as temp:
+        for name, text in pages.items():
+            path = Path(temp) / name
+            path.write_text(f"{GENERATED}{repo} {digest(text)} -->\n{text}", encoding="utf-8")
+            path.replace(INBOX / name)
+    for path in INBOX.glob("issue-*.md"):
+        if path.name not in pages and path.is_file() and generated_page(path, repo):
+            path.unlink()
+
+
 def cmd_queue(args, repo, trusted_logins):
     if args.stage != "all" and args.role != "rd":
         raise FlowError("--stage is only valid with --role rd")
 
+    inbox = args.subcommand == "review-inbox"
     fields = "number,title,labels,updatedAt,author,comments"
-    filters = ["--label", "status:ready-for-qa"] if args.role == "qa" else []
-    out = gh_cmd(repo, "issue", "list", "--state", "open", *filters, "--limit", str(args.limit), "--json", fields)
-    issues = json.loads(out)
+    if args.role == "review":
+        fields += ",body"
+    recommendations = {}
+    by_role = {
+        "qa": ["status:ready-for-qa"],
+        "rd": ["status:reopened", "status:ready-for-rd", "status:needs-design"],
+        "review": ["status:design-review", "status:needs-human"],
+    }
+    if args.include_untagged_bugs:
+        by_role["rd"].append("bug")
+    issues = {}
+    for label in by_role[args.role]:
+        limit = args.limit
+        while True:
+            out = gh_cmd(repo, "issue", "list", "--state", "open", "--label", label,
+                         "--limit", str(limit), "--json", fields)
+            page = json.loads(out)
+            if not inbox or len(page) < limit:
+                break
+            limit *= 2
+        for issue in page:
+            issues[issue["number"]] = issue
 
     rows = []
-    for issue in issues:
+    for issue in issues.values():
         author = (issue.get("author") or {}).get("login") or ""
         if not args.allow_untrusted and author not in trusted_logins:
             continue
         labels = current_labels(issue)
         statuses = [name for name in labels if name.startswith(STATUS_PREFIX)]
+        if len(statuses) > 1:
+            continue
         status = statuses[0] if statuses else ""
         comments = issue.get("comments")
-        design = extract_design_state(comments)
+        design = extract_design_state(comments, trusted_logins)
         kind = issue_kind(labels)
 
         if args.role == "rd":
@@ -400,6 +592,8 @@ def cmd_queue(args, repo, trusted_logins):
                 priority, stage = 3, "impl"
             else:
                 continue
+            if kind == "enhancement" and not design.approved:
+                stage = "design"
             if args.stage != "all" and stage != args.stage:
                 continue
         elif args.role == "qa":
@@ -418,6 +612,10 @@ def cmd_queue(args, repo, trusted_logins):
             else:
                 continue
 
+        review_version = None
+        if args.role == "review":
+            review_version, text = recommendation(issue, trusted_logins, design)
+            recommendations[issue["number"]] = text
         rows.append(
             {
                 "priority": priority,
@@ -425,9 +623,16 @@ def cmd_queue(args, repo, trusted_logins):
                 "status": status or "(untagged)",
                 "kind": kind,
                 "labels": labels,
-                "design_doc": design["doc"],
-                "design_approved": design["approved"],
+                "design_doc": design.doc,
+                "design_version": design.rev if design.doc else None,
+                "design_sha256": design.sha256,
+                "design_approved": design.approved,
+                "approval_source": design.source,
+                "requires_human": (design.manual_only and not design.approved) or status in ("status:needs-human", "status:design-review"),
+                "review_version": review_version,
                 "target_commit": qa_round(issue, trusted_logins)[0],
+                "target_branch": submission(issue, trusted_logins).get("branch"),
+                "release_risk": submission(issue, trusted_logins).get("risk", "review"),
                 "rejections": count_verify_failures(comments, trusted_logins),
                 "updated_at": issue.get("updatedAt"),
                 "title": issue["title"],
@@ -435,6 +640,10 @@ def cmd_queue(args, repo, trusted_logins):
         )
 
     rows.sort(key=lambda item: (item["priority"], item["number"]))
+    if not inbox:
+        rows = rows[:args.limit]
+    elif not args.dry_run:
+        write_inbox(repo, rows, recommendations)
     if args.json:
         for item in rows:
             item.pop("priority", None)
@@ -450,6 +659,12 @@ def cmd_queue(args, repo, trusted_logins):
         extra = ""
         if item["design_doc"] and item["status"] in ("status:design-review", "status:needs-design", "status:ready-for-rd"):
             extra += f" doc={item['design_doc']}"
+        if item["design_version"]:
+            extra += f" rev={item['design_version']}"
+        if item["approval_source"]:
+            extra += f" approved={item['approval_source']}"
+        if item["review_version"] and item["review_version"] != item["design_version"]:
+            extra += f" review={item['review_version']}"
         if item["target_commit"]:
             extra += f" commit={item['target_commit']}"
         if item["rejections"]:
@@ -463,19 +678,20 @@ def cmd_claim(args, repo, trusted_logins):
         raise FlowError(f"issue #{args.number} is {issue['state']}, cannot claim")
     check_trusted_author(issue, trusted_logins, allow_untrusted=args.allow_untrusted)
     statuses = set(current_status_labels(issue))
-    blocked = statuses & {"status:in-progress", "status:design-review", "status:ready-for-qa", "status:needs-human"}
-    if blocked and not args.force:
-        raise FlowError(
-            f"issue #{args.number} already has {sorted(blocked)}; "
-            "pick another issue or pass --force to override stale lock"
-        )
+    if len(statuses) > 1 or statuses & {"status:design-review", "status:ready-for-qa", "status:needs-human"}:
+        raise FlowError(f"issue #{args.number} is protected by {sorted(statuses)}; pick another issue")
+    if "status:in-progress" in statuses and not args.force:
+        raise FlowError(f"issue #{args.number} is already status:in-progress")
     edit_status_label(repo, issue, "status:in-progress", dry_run=args.dry_run)
     if not args.dry_run:
-        if "enhancement" in current_labels(issue) and not extract_design_state(issue.get("comments"))["approved"]:
+        design = extract_design_state(issue.get("comments"), trusted_logins)
+        if "enhancement" in current_labels(issue) and not design.approved:
             print(
                 f"Claimed #{args.number} -> status:in-progress "
                 "(design phase: write docs/design/ and run submit-design before implementation)"
             )
+        elif "enhancement" in current_labels(issue):
+            print(f"Claimed #{args.number} -> status:in-progress (approved={design.source} doc={design.doc} rev={design.rev})")
         else:
             print(f"Claimed #{args.number} -> status:in-progress")
 
@@ -484,13 +700,20 @@ def cmd_release(args, repo, trusted_logins):
     issue = fetch_issue(repo, args.number)
     if issue["state"] != "OPEN":
         raise FlowError(f"issue #{args.number} is {issue['state']}, cannot release")
-    if args.to:
+    if current_status_labels(issue) != ["status:in-progress"]:
+        raise FlowError("Only status:in-progress can be released by RD")
+    design = extract_design_state(issue.get("comments"), trusted_logins)
+    if design.phase == "proposal" and not design.legacy:
+        target = "status:design-review"
+    elif design.phase == "blocked":
+        target = "status:needs-human"
+    elif args.to:
         target = args.to
     else:
         comments = issue.get("comments")
         if count_verify_failures(comments, trusted_logins) > 0:
             target = "status:reopened"
-        elif "enhancement" in current_labels(issue) and not extract_design_state(comments)["approved"]:
+        elif "enhancement" in current_labels(issue) and not design.approved:
             target = "status:needs-design"
         else:
             target = "status:ready-for-rd"
@@ -499,51 +722,106 @@ def cmd_release(args, repo, trusted_logins):
         print(f"Released #{args.number} -> {target}")
 
 
-def cmd_submit_design(args, repo, trusted_logins):
-    doc = normalize_and_validate_doc(args.doc, skip_check=args.skip_doc_check)
-    body = read_body(args)
-    issue = fetch_issue(repo, args.number)
-    if issue["state"] != "OPEN":
-        raise FlowError(f"issue #{args.number} is {issue['state']}, cannot submit design")
-    check_trusted_author(issue, trusted_logins, allow_untrusted=args.allow_untrusted)
-    statuses = set(current_status_labels(issue))
-    blocked = statuses & {"status:ready-for-qa", "status:needs-human"}
-    if blocked and not args.force:
-        raise FlowError(
-            f"issue #{args.number} currently has {sorted(blocked)}; "
-            "cannot submit design without --force"
-        )
-    post_comment(repo, args.number, f"design-proposal doc={doc}", body, dry_run=args.dry_run)
-    edit_status_label(repo, issue, "status:design-review", dry_run=args.dry_run)
-    if not args.dry_run:
-        print(f"Submitted design for #{args.number} (doc={doc}) -> status:design-review")
+MESSAGES = {
+    "manual": "设计已挂起待人工审阅，请前往已绑定的独立审阅对话查看并反馈，工单评论不触发审批。",
+    "auto": "已由研发按低风险边界自主评估批准，记录版本与理由后继续实施。",
+    "human": "已在独立审阅对话完成人工批准，版本核验通过并放行进入开发队列。",
+    "revise": "人工审阅已退回重做，请按反馈修改设计文档并重新提交人工复审。",
+    "resolve": "已在独立审阅对话记录人工裁决结论，工单按流程回流处理。",
+    "inbox": "待决人工审阅总目录",
+    "missing": "当前建议书缺少必要决策材料，请提交方补齐后再审阅。"
+}
 
 
-def cmd_approve_design(args, repo, trusted_logins):
+def active_enhancement(args, repo, trusted):
     issue = fetch_issue(repo, args.number)
-    if issue["state"] != "OPEN":
-        raise FlowError(f"issue #{args.number} is {issue['state']}, cannot approve design")
-    check_trusted_author(issue, trusted_logins, allow_untrusted=args.allow_untrusted)
-    statuses = set(current_status_labels(issue))
-    design = extract_design_state(issue.get("comments"))
-    if not args.force and "status:design-review" not in statuses and not design["has_proposal"]:
-        raise FlowError(
-            f"issue #{args.number} is not in status:design-review and has no design-proposal record; "
-            "run 'submit-design' first (or pass --force to override)"
-        )
-    doc = normalize_and_validate_doc(args.doc, skip_check=args.skip_doc_check) if args.doc else design["doc"]
-    body = read_optional_body(args)
-    if body is None:
-        if doc:
-            body = f"用户已确认设计方案（`{doc}`），转入开发落地。"
+    if issue["state"] != "OPEN" or "enhancement" not in current_labels(issue):
+        raise FlowError("Expected an open enhancement issue")
+    check_trusted_author(issue, trusted, allow_untrusted=getattr(args, "allow_untrusted", False))
+    return issue, extract_design_state(issue.get("comments"), trusted)
+
+
+def cmd_submit_design(args, repo, trusted):
+    doc = normalize_and_validate_doc(args.doc)
+    sha256 = design_fingerprint(doc)
+    summary = read_body(args)
+    reason = (args.reason or "").strip()
+    if args.autonomous != bool(reason):
+        raise FlowError("--autonomous and a non-empty --reason must be supplied together")
+    issue, old = active_enhancement(args, repo, trusted)
+    if current_status_labels(issue) != ["status:in-progress"]:
+        raise FlowError("Claim this enhancement before submitting a design")
+    if args.autonomous:
+        check_trusted_author(issue, trusted)
+        if old.manual_only:
+            raise FlowError("Human review is required for this design")
+    mode = "autonomous" if args.autonomous else "human"
+    target = "status:in-progress" if args.autonomous else "status:design-review"
+    request = digest(json.dumps([doc, sha256, mode, summary, reason]))
+    if old.doc == doc and old.sha256 == sha256 and old.request == request and (
+            old.phase == "proposal" or old.source == "autonomous"):
+        rev = old.rev
+    else:
+        rev = secrets.token_hex(6)
+        binding = f"doc={doc} rev={rev} sha256={sha256}"
+        if args.autonomous:
+            evidence = f"{MESSAGES['auto']}\n\n{reason}\n\n{summary}\n\n{binding}"
+            body = f"<!-- issue-flow: design-approved {binding} mode=autonomous -->\n{evidence}"
         else:
-            body = "用户已确认设计方案，转入开发落地。"
-    marker = f"design-approved doc={doc}" if doc else "design-approved"
-    target = "status:in-progress" if args.claim else "status:ready-for-rd"
-    post_comment(repo, args.number, marker, body, dry_run=args.dry_run)
+            body = f"{summary}\n\n{binding}\n\n{MESSAGES['manual']}"
+        marker = f"design-proposal {binding} route={mode} request={request} evidence={digest(body)}"
+        post_comment(repo, args.number, marker, body, dry_run=args.dry_run)
     edit_status_label(repo, issue, target, dry_run=args.dry_run)
     if not args.dry_run:
-        print(f"Approved design for #{args.number} -> {target}")
+        print(f"Submitted #{args.number} doc={doc} rev={rev} route={mode} -> {target}")
+
+
+def cmd_design_decision(args, repo, trusted):
+    issue, design = active_enhancement(args, repo, trusted)
+    if current_status_labels(issue) != ["status:design-review"]:
+        raise FlowError("Expected status:design-review with an open design-proposal")
+    if not design.doc or not design.rev or design.rev != args.rev:
+        raise FlowError("Missing or stale revision; refresh review-inbox")
+    approved = args.subcommand == "approve-design"
+    target = "status:ready-for-rd" if approved else "status:needs-design"
+    decision = read_body(args)
+    message = MESSAGES["human" if approved else "revise"]
+    body = f"{message}\n\nrev={design.rev}\n\n{decision}"
+    if design.phase == "proposal":
+        if approved:
+            if design.legacy:
+                design.sha256 = design_fingerprint(design.doc)
+            marker = f"design-approved {design.binding()} mode=human"
+        else:
+            marker = f"design-revised rev={design.rev}"
+        post_comment(repo, args.number, f"{marker} via=review evidence={digest(body)}", body, dry_run=args.dry_run)
+    elif design.phase != ("approved" if approved else "revised") or design.feedback != body:
+        raise FlowError("A different decision is already recorded or this proposal is invalid")
+    edit_status_label(repo, issue, target, dry_run=args.dry_run)
+    if not args.dry_run:
+        print(f"Recorded {args.subcommand} #{args.number} rev={design.rev} -> {target}")
+
+
+def cmd_resolve_human(args, repo, trusted):
+    issue = fetch_issue(repo, args.number)
+    if "release" in current_labels(issue) or (issue.get("body") or "").startswith("<!-- qsuite-release:"):
+        raise FlowError("Release decisions require the dedicated release command")
+    if issue["state"] != "OPEN" or current_status_labels(issue) != ["status:needs-human"]:
+        raise FlowError("Only open status:needs-human issues can be resolved")
+    check_trusted_author(issue, trusted, allow_untrusted=args.allow_untrusted)
+    design = extract_design_state(issue.get("comments"), trusted)
+    rev, _ = recommendation(issue, trusted, design)
+    if args.rev != rev:
+        raise FlowError("Stale ruling; refresh review-inbox")
+    target = "status:needs-design" if "enhancement" in current_labels(issue) else "status:ready-for-rd"
+    body = f"{MESSAGES['resolve']}\n\nrev={rev}\n\n{read_body(args)}"
+    if design.phase != "resolved" or design.rev != rev:
+        post_comment(repo, args.number, f"human-resolved rev={rev} via=review", body, dry_run=args.dry_run)
+    elif design.feedback != body:
+        raise FlowError("A different human ruling is already recorded")
+    edit_status_label(repo, issue, target, dry_run=args.dry_run)
+    if not args.dry_run:
+        print(f"Recorded human decision for #{args.number} -> {target}")
 
 
 def cmd_ready_for_qa(args, repo, trusted_logins):
@@ -553,17 +831,41 @@ def cmd_ready_for_qa(args, repo, trusted_logins):
     if issue["state"] != "OPEN":
         raise FlowError(f"issue #{args.number} is {issue['state']}; reopen it before submitting to QA")
     check_trusted_author(issue, trusted_logins, allow_untrusted=args.allow_untrusted)
-    if ("enhancement" in current_labels(issue) and not args.skip_design_check
-            and not extract_design_state(issue.get("comments"))["approved"]):
-        raise FlowError(
-            f"enhancement issue #{args.number} has no active design-approved record; "
-            "write docs/design/ and run 'submit-design', wait for user confirmation, "
-            "and run 'approve-design' first (or pass --skip-design-check only if explicitly waived)"
-        )
-    post_comment(repo, args.number, f"ready-for-qa commit={sha}", body, dry_run=args.dry_run)
+    statuses = current_status_labels(issue)
+    if any(s in statuses for s in ("status:needs-human", "status:design-review", "status:needs-design")):
+        raise FlowError("Resolve the pending decision and obtain design-approved before QA")
+    if args.skip_commit_check or not args.branch:
+        raise FlowError("New QA submissions require an independent remote --branch and full Git validation")
+    if statuses != ["status:in-progress"]:
+        raise FlowError("Claim the issue before submitting the RD branch")
+    promotion.remote_identity(repo)
+    promotion.source(args.branch, sha)
+    promotion.require_unmerged(sha, promotion.fetch())
+    marker = f"ready-for-qa commit={sha} branch={args.branch} risk={args.release_risk}"
+    if "enhancement" in current_labels(issue):
+        design = require_design(issue, trusted_logins, commit=sha)
+        if not design.legacy:
+            marker += f" design_rev={design.rev} mode={design.source}"
+    post_comment(repo, args.number, marker, body, dry_run=args.dry_run)
     edit_status_label(repo, issue, "status:ready-for-qa", dry_run=args.dry_run)
     if not args.dry_run:
         print(f"Marked #{args.number} -> status:ready-for-qa (commit {sha})")
+
+
+def submission(issue, trusted):
+    fields = {}
+    for _, action, attrs in workflow_markers(issue.get("comments"), trusted):
+        if action == "ready-for-qa":
+            fields = attributes(attrs)
+    return fields
+
+
+def promote_report(repo, issue, trusted, sha):
+    entry = submission(issue, trusted)
+    if not entry.get("branch"):
+        return
+    promotion.remote_identity(repo)
+    promotion.publish(issue["number"], entry["branch"], entry["commit"], sha, before_push=request_timeout)
 
 
 def qa_round(issue, trusted):
@@ -573,8 +875,10 @@ def qa_round(issue, trusted):
         sha = fields.get("commit", "").lower()
         if action == "ready-for-qa":
             identity = comment.get("id") or comment.get("url")
-            target = sha if identity and re.fullmatch(r"[0-9a-f]{7,40}", sha) else None
+            target = sha if identity and re.fullmatch(r"[0-9a-f]{7,64}", sha) else None
             revision = digest(f"{identity}:{sha}") if target else None
+            report = None
+        elif action == "qa-invalidated" and fields.get("qa") == revision:
             report = None
         elif action in ("verify-pass", "verify-fail") and revision and fields.get("qa") == revision:
             report = (action, sha, fields.get("escalated") == "needs-human")
@@ -590,6 +894,8 @@ def finish_report(repo, issue, lock, report, dry_run):
     action, sha, escalated = report
     number = issue["number"]
     if action == "verify-pass":
+        if not dry_run:
+            promote_report(repo, issue, resolve_repo_meta(repo)[1], sha)
         if issue["state"] == "OPEN":
             gh_cmd(repo, "issue", "close", str(number), "--reason", "completed", dry_run=dry_run, mutating=True)
         target = None
@@ -608,8 +914,15 @@ def acquire_qa(args, repo, trusted, issue, lock, now, revision, target, report):
         if expires > now:
             raise Busy(f"issue #{args.number} is already claimed for QA")
     if report:
-        finish_report(repo, issue, lock, report, args.dry_run)
-        return 4
+        entry = submission(issue, trusted)
+        if entry.get('branch'):
+            promotion.remote_identity(repo)
+        invalidated = entry.get('branch') and promotion.invalidate_report(
+            repo, args.number, revision, report, post_comment, args.dry_run)
+        if not invalidated:
+            finish_report(repo, issue, lock, report, args.dry_run)
+            return 4
+        issue = fetch_issue(repo, args.number) if not args.dry_run else issue
     if args.dry_run:
         print(f"[dry-run] would claim #{args.number} at {target}", file=sys.stderr)
         return 0
@@ -635,15 +948,21 @@ def acquire_qa(args, repo, trusted, issue, lock, now, revision, target, report):
 
 def cmd_qa(args, repo, trusted):
     action = args.subcommand
-    if action.startswith("verify-"):
+    if action.startswith("verify-") or action == "qa-resubmit":
         body = read_body(args)
+    if action.startswith("verify-"):
         sha = resolve_commit(args.commit, skip_check=args.skip_commit_check)
-    with qa_operation(repo, args.number, args.dry_run):
+    with issue_operation(repo, args.number, args.dry_run):
         issue = fetch_issue(repo, args.number)
         lock, now = get_label(repo, f"qa-lock:{args.number}")
         target, revision, report = qa_round(issue, trusted)
+        entry = submission(issue, trusted)
+        if entry.get('branch'):
+            promotion.remote_identity(repo)
         if action == "qa-claim":
             require_ready(issue)
+            if "enhancement" in current_labels(issue):
+                require_design(issue, trusted, submitted=True)
             check_trusted_author(issue, trusted, allow_untrusted=args.allow_untrusted)
             if not revision:
                 raise FlowError("No valid ready-for-qa submission from a repository collaborator")
@@ -662,8 +981,23 @@ def cmd_qa(args, repo, trusted):
             return
         if expected != revision or lock["name"] not in current_labels(issue):
             raise FlowError("QA claim no longer matches the latest submission")
+        if action == 'qa-resubmit':
+            require_ready(issue)
+            if report:
+                if not entry.get('branch') or not promotion.invalidate_report(
+                    repo, args.number, revision, report, post_comment, args.dry_run):
+                    raise FlowError('A committed verification result must finish before resubmission')
+            post_comment(repo, args.number, f'qa-resubmit qa={revision} commit={target}', body, dry_run=args.dry_run)
+            edit_status_label(repo, issue, 'status:reopened', dry_run=args.dry_run)
+            if not args.dry_run:
+                delete_label(lock)
+            return
+        if report and action == "qa-prepare" and entry.get("branch"):
+            if not promotion.invalidate_report(repo, args.number, revision, report, post_comment, args.dry_run):
+                raise FlowError('A published or rejected verification must be completed before preparing again')
+            report = None
         if report:
-            if action == "qa-renew" or report[:2] != (action, sha):
+            if action in ("qa-renew", "qa-prepare") or report[:2] != (action, sha):
                 raise FlowError("A different QA report is already recorded for this submission")
             final_status = [] if action == "verify-pass" else ["status:needs-human" if report[2] else "status:reopened"]
             if current_status_labels(issue) not in (["status:ready-for-qa"], final_status):
@@ -673,6 +1007,12 @@ def cmd_qa(args, repo, trusted):
             return finish_report(repo, issue, lock, report, args.dry_run)
 
         require_ready(issue)
+        entry = submission(issue, trusted)
+        if action == "qa-prepare":
+            if not entry.get("branch") or args.dry_run:
+                raise FlowError("qa-prepare requires a new branch submission and real Git preparation")
+            print(promotion.prepare(args.number, entry["branch"], target))
+            return
         if action == "qa-renew":
             description = f"qsuite-qa-v1 {now + LEASE_SECONDS} {owner} {revision}"
             if not args.dry_run:
@@ -686,11 +1026,20 @@ def cmd_qa(args, repo, trusted):
             return
 
         if args.skip_commit_check:
+            if entry.get("branch"):
+                raise FlowError("Branch submissions cannot skip Git verification")
             if sha.lower() != target:
                 raise FlowError("--skip-commit-check requires the exact target SHA")
         else:
             run_cmd(["git", "merge-base", "--is-ancestor", target, sha])
+        if "enhancement" in current_labels(issue) and action == "verify-pass":
+            require_design(issue, trusted, submitted=True, commit=None if args.skip_commit_check else sha,
+                           local=args.skip_commit_check)
         marker = f"{action} commit={sha} qa={revision}"
+        if action == "verify-pass" and entry.get("branch"):
+            base = promotion.validate(args.number, entry["branch"], target, sha)
+            risk = "review" if "review" in (entry.get("risk", "review"), args.release_risk) else "normal"
+            marker += f" base={base} risk={risk}"
         escalated = False
         if action == "verify-fail":
             total = count_verify_failures(issue.get("comments"), trusted) + 1
@@ -703,12 +1052,47 @@ def cmd_qa(args, repo, trusted):
         finish_report(repo, issue, lock, (action, sha, escalated), args.dry_run)
 
 
+def cmd_approve_release(args, repo, trusted):
+    issue = fetch_issue(repo, args.number)
+    check_trusted_author(issue, trusted)
+    raw = issue.get("body") or ""
+    if (not re.fullmatch(r"<!-- qsuite-release: (?:deploy|resume) base=(?:[a-f0-9]{40}|[a-f0-9]{64}) "
+                         r"target=(?:[a-f0-9]{40}|[a-f0-9]{64}) block=(?:-|[a-f0-9]{32}) -->", raw.partition("\n")[0])
+            or "release" not in current_labels(issue)):
+        raise FlowError("Not a Release Manager request")
+    version = digest(f"{issue['number']}:{issue['title']}:{raw}")[:12]
+    if args.rev != version:
+        raise FlowError("Stale release request; refresh review-inbox")
+    if issue["title"].endswith(" (baseline_qa_required)") or '"status": "baseline_qa_required"' in raw:
+        evidence = f"<!-- issue-flow: release-baseline-qa rev={version} -->\n"
+        if not any((comment.get("body") or "").startswith(evidence)
+                   and comment["body"][len(evidence):].strip()
+                   for comment, action, _ in workflow_markers(issue.get("comments"), trusted)
+                   if action == "release-baseline-qa"):
+            raise FlowError("Independent QA must attest the historical release first")
+    decision = read_body(args)
+    marker = f"release-approved rev={version}"
+    recorded = [c["body"].split("\n", 1)[-1].strip()
+                for c, action, attrs in workflow_markers(issue.get("comments"), trusted)
+                if action == "release-approved" and attributes(attrs).get("rev") == version]
+    if issue["state"] != "OPEN" or current_status_labels(issue) != ["status:needs-human"]:
+        raise FlowError("Release request is not awaiting manual approval")
+    if recorded and recorded != [decision]:
+        raise FlowError("A different release decision already exists")
+    if not recorded:
+        post_comment(repo, args.number, marker, decision, dry_run=args.dry_run)
+    gh_cmd(repo, "issue", "close", str(args.number), "--reason", "completed", dry_run=args.dry_run, mutating=True)
+    edit_status_label(repo, issue, None, dry_run=args.dry_run)
+
+
 def cmd_needs_human(args, repo, _trusted_logins):
     body = read_body(args)
     issue = fetch_issue(repo, args.number)
     if issue["state"] != "OPEN":
-        gh_cmd(repo, "issue", "reopen", str(args.number), dry_run=args.dry_run, mutating=True)
-    post_comment(repo, args.number, "needs-human", body, dry_run=args.dry_run)
+        raise FlowError("Cannot escalate a closed issue")
+    design = extract_design_state(issue.get("comments"), _trusted_logins)
+    if design.phase != "blocked" or design.feedback != body:
+        post_comment(repo, args.number, "needs-human", body, dry_run=args.dry_run)
     edit_status_label(repo, issue, "status:needs-human", dry_run=args.dry_run)
     if not args.dry_run:
         print(f"Escalated #{args.number} -> status:needs-human")
@@ -736,9 +1120,15 @@ def build_parser():
     p_queue.add_argument("--limit", type=int, default=100)
     p_queue.add_argument("--json", action="store_true")
 
+    for name in ("review-bind", "review-unbind", "review-check"):
+        sub.add_parser(name, parents=[common], help="Manage the local human-review conversation binding")
+    inbox = sub.add_parser("review-inbox", parents=[common], help="Refresh Markdown decision files from GitHub")
+    inbox.set_defaults(role="review", stage="all", include_untagged_bugs=False, allow_untrusted=False, limit=100)
+    inbox.add_argument("--json", action="store_true")
+
     p_claim = sub.add_parser("claim", parents=[common], help="Atomically lock an issue as status:in-progress")
     p_claim.add_argument("number", type=int)
-    p_claim.add_argument("--force", action="store_true", help="Override existing in-progress/design-review/ready-for-qa lock")
+    p_claim.add_argument("--force", action="store_true", help="Recover a stale RD status:in-progress claim")
     p_claim.add_argument("--allow-untrusted", action="store_true")
 
     p_release = sub.add_parser("release", parents=[common], help="Release an aborted in-progress lock back to queue")
@@ -754,42 +1144,52 @@ def build_parser():
         group.add_argument("--body", help="Comment markdown text")
         group.add_argument("--body-file", help="Path to markdown file (or '-' for stdin)")
 
-    p_design = sub.add_parser("submit-design", parents=[common], help="Post RD design proposal summary and transition to status:design-review")
+    p_design = sub.add_parser("submit-design", parents=[common], help="Publish a proposal for review or record a justified autonomous approval")
     p_design.add_argument("number", type=int)
     p_design.add_argument("--doc", required=True, help="Repository-relative design doc path under docs/design/*.md")
-    p_design.add_argument("--skip-doc-check", action="store_true")
-    p_design.add_argument("--force", action="store_true")
+    p_design.add_argument("--autonomous", action="store_true", help="Record a scoped RD decision and continue implementation")
+    p_design.add_argument("--reason", help="Risk assessment and justification for an autonomous decision")
     p_design.add_argument("--allow-untrusted", action="store_true")
     add_body_args(p_design)
 
-    p_approve = sub.add_parser("approve-design", parents=[common], help="Record user design approval and move to ready-for-rd or in-progress")
-    p_approve.add_argument("number", type=int)
-    p_approve.add_argument("--claim", action="store_true", help="Transition directly to status:in-progress to start implementation")
-    p_approve.add_argument("--doc", help="Optional design doc path override under docs/design/*.md")
-    p_approve.add_argument("--skip-doc-check", action="store_true")
-    p_approve.add_argument("--force", action="store_true")
-    p_approve.add_argument("--allow-untrusted", action="store_true")
-    add_body_args(p_approve, required=False)
+    for name in ("approve-design", "revise-design", "resolve-human", "approve-release"):
+        decision = sub.add_parser(name, parents=[common], help={
+            "approve-design": "Record explicit human approval of a design revision",
+            "revise-design": "Return a proposal for changes and require human re-review",
+            "approve-release": "Record the bound review conversation decision on a release request",
+            "resolve-human": "Record a human ruling and resume design or bug triage",
+        }[name])
+        decision.add_argument("number", type=int)
+        decision.add_argument("--allow-untrusted", action="store_true")
+        decision.add_argument("--rev", required=True, help="Current review_version from review-inbox")
+        add_body_args(decision)
 
     p_rqa = sub.add_parser("ready-for-qa", parents=[common], help="Post RD fix/delivery summary and transition to status:ready-for-qa")
     p_rqa.add_argument("number", type=int)
     p_rqa.add_argument("--commit", required=True, help="Git commit SHA containing the fix or feature")
+    p_rqa.add_argument("--branch", required=True)
+    p_rqa.add_argument("--release-risk", choices=("normal", "review"), default="review")
     p_rqa.add_argument("--skip-commit-check", action="store_true")
-    p_rqa.add_argument("--skip-design-check", action="store_true", help="Bypass design-approved guard for enhancement issues")
     p_rqa.add_argument("--allow-untrusted", action="store_true")
     add_body_args(p_rqa)
 
     qa_claim = sub.add_parser("qa-claim", parents=[common], help="Claim a ready issue for 30 minutes. Prints the private claim token")
     qa_claim.add_argument("number", type=int)
     qa_claim.add_argument("--allow-untrusted", action="store_true")
-    for name, help_text in (("qa-renew", "Extend a live QA claim"), ("qa-release", "Return an unfinished claim to QA")):
+    for name, help_text in (("qa-prepare", "Prepare the exact integration commit for independent verification"), ("qa-renew", "Extend a live QA claim"), ("qa-release", "Return an unfinished claim to QA")):
         command = sub.add_parser(name, parents=[common], help=help_text)
         command.add_argument("number", type=int)
         command.add_argument("--claim", required=True)
 
+    resubmit = sub.add_parser("qa-resubmit", parents=[common], help="Return a conflicting or changed branch to RD without a QA rejection")
+    resubmit.add_argument("number", type=int)
+    resubmit.add_argument("--claim", required=True)
+    add_body_args(resubmit)
+
     p_pass = sub.add_parser("verify-pass", parents=[common], help="Post QA verification report, clear status:*, and close issue")
     p_pass.add_argument("number", type=int)
     p_pass.add_argument("--commit", required=True, help="Verified Git commit SHA")
+    p_pass.add_argument("--release-risk", choices=("normal", "review"), default="review")
     p_pass.add_argument("--skip-commit-check", action="store_true")
     add_body_args(p_pass)
 
@@ -814,15 +1214,25 @@ def main():
     args = parser.parse_args(namespace=argparse.Namespace(repo=None, dry_run=False))
     try:
         repo, trusted_logins = resolve_repo_meta(args.repo)
+        if args.subcommand in ("review-bind", "review-unbind", "review-check", "approve-design", "revise-design", "resolve-human", "approve-release"):
+            review_identity(repo, args.subcommand, args.dry_run)
+            if args.subcommand in ("review-bind", "review-unbind", "review-check"):
+                return
         dispatch = {
+            "review-inbox": cmd_queue,
             "sync-labels": cmd_sync_labels,
             "queue": cmd_queue,
             "claim": cmd_claim,
             "release": cmd_release,
             "submit-design": cmd_submit_design,
-            "approve-design": cmd_approve_design,
+            "approve-design": cmd_design_decision,
+            "revise-design": cmd_design_decision,
+            "resolve-human": cmd_resolve_human,
+            "approve-release": cmd_approve_release,
             "ready-for-qa": cmd_ready_for_qa,
             "qa-claim": cmd_qa,
+            "qa-prepare": cmd_qa,
+            "qa-resubmit": cmd_qa,
             "qa-renew": cmd_qa,
             "qa-release": cmd_qa,
             "verify-pass": cmd_qa,
@@ -833,9 +1243,10 @@ def main():
         if command is not cmd_qa and hasattr(args, "number"):
             issue = fetch_issue(repo, args.number)
             name = f"qa-lock:{args.number}"
-            if "status:ready-for-qa" in current_labels(issue) or name in current_labels(issue):
-                with qa_operation(repo, args.number, args.dry_run):
-                    lock, now = get_label(repo, name)
+            check_qa = "status:ready-for-qa" in current_labels(issue) or name in current_labels(issue)
+            if check_qa or command in (cmd_design_decision, cmd_resolve_human, cmd_approve_release, cmd_needs_human):
+                with issue_operation(repo, args.number, args.dry_run):
+                    lock, now = get_label(repo, name) if check_qa else (None, 0)
                     if lock:
                         if lease_fields(lock)[0] > now:
                             raise Busy(f"issue #{args.number} is under QA verification")
@@ -849,7 +1260,7 @@ def main():
     except subprocess.TimeoutExpired:
         print("error: GitHub request timed out; check the issue before retrying", file=sys.stderr)
         return 1
-    except FlowError as err:
+    except (FlowError, promotion.PromotionError, OSError, UnicodeError, subprocess.CalledProcessError) as err:
         print(f"error: {err}", file=sys.stderr)
         sys.exit(1)
 

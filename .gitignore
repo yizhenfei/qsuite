@@ -10,3 +10,4 @@ qworker.toml
 .local-qworker.toml
 .qsuited/
 .dev-home/
+/docs/decisions/pending/

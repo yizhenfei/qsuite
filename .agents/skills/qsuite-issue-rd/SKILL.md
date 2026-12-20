@@ -1,20 +1,12 @@
 ---
 name: qsuite-issue-rd
-description: >-
-  Dual-track RD workflow for QSuite driven by GitHub Issues: handle enhancement
-  requests (status:needs-design -> write docs/design/*.md and submit-design ->
-  pause for user confirmation -> approve-design -> implement & test) and fix
-  bugs (status:reopened, status:ready-for-rd) in isolated git worktrees with
-  offline tests, full cargo/web quality gates, and hand off to
-  status:ready-for-qa without prematurely closing issues. Use whenever asked to
-  act as RD, design or implement feature Issues, fix bug Issues in QSuite, or
-  process the RD issue queue.
+description: Execute the QSuite GitHub issue RD workflow for trusted enhancement requests, design authoring, autonomous or human approval triage, bug fixes, and QA handoff.
 ---
 
 # QSuite GitHub Issue RD 工作流（双轨：需求设计与落地 + 缺陷修复）
 
 本 Skill 定义 RD Agent 在 `qsuite` 仓库中消费 GitHub Issue 队列的标准闭环，统一覆盖两类工单：
-- **能力/演进需求（`enhancement`）**：读取需求 → 落盘设计文档 → 同步方案并**停等用户确认** → 确认后开发落地 → 移交独立 QA 验收；
+- 增强需求（enhancement）按设计、风险分流审批、开发测试与 QA 复核推进，低风险可自主留证，越界转人工。
 - **缺陷修复（`bug`）**：先红复现 → 同族排查与彻底修复 → 离线回归测试 → 移交独立 QA 验收。
 
 ## 0. 权责红线与协作分工（强制遵守）
@@ -22,11 +14,7 @@ description: >-
 1. **运动员不做裁判**：
    - RD **严禁**自行执行 `gh issue close`，也严禁跳过 `status:ready-for-qa` 直接结束工单；一切工单的最终验证与关闭权归属 QA Agent（或人工）。
    - **Commit Message 关键字禁令**：提交标题末尾统一使用 `(#<id>)`（如 `fix(qfactor): ... (#33)` 或 `feat(qfactor): ... (#51)`）或在正文中写 `Refs #<id>`；**绝对禁止**在 Commit Message 或合并说明中使用 `Fixes #<id>`、`Closes #<id>`、`Resolves #<id>`，防止推送 `main` 时触发 GitHub 自动关单绕过 QA 验收。
-2. **需求先落盘设计文档、当场停等确认、严禁抢跑编码**：
-   - 凡 `enhancement` 需求单（无论改动大小），在编写业务实现代码前，**一律先在 `docs/design/` 落盘设计文档**（新能力新建 `docs/design/<topic>.md`，增量扩展更新既有 `docs/design/<module>.md`；涉及 Web UI 同步先提供可预览交互原型）。
-   - 通过 `scripts/gh-issue-flow.sh submit-design <id> --doc docs/design/<file>.md --body-file -` 将方案摘要写入 Issue 并切换为 `status:design-review`。
-   - **始终当场停等确认**：无论用户点名某单还是要求跑队列，一旦产出设计方案并切至 `status:design-review`，**必须立即停在当前对话等待用户明确确认**，严禁未经确认直接编码，也严禁跳过确认继续认领下一单。
-   - `scripts/gh-issue-flow.sh ready-for-qa` 对 `enhancement` 单强制校验存在有效的 `design-approved` 记录（新的 `design-proposal` 会使旧审批失效）。
+2. 严禁替用户审批、把自主决策记录为用户同意、伪造批准、手工绕过状态流转或自行关单，不能仅凭提单角色放行，常规待审、人工裁决中及历史明确要求复审的方案一律不得自动转为自主审批，也不得为通过门禁跳过检查，发现越权须立即停止本单并交 QA 与人工复核，且本流程不包含部署或生产权限。
 3. **沙盒与架构红线**：
    - 本地复现与联调必须通过 [init-dev-home.sh](../../../scripts/init-dev-home.sh) 或独立临时目录隔离，严禁触碰 `~/.config/qsuite/prod.toml` 与生产数据库。
    - 严格遵守 [AGENTS.md](../../../AGENTS.md) 架构约束：价格/资金/复权因子零二进制浮点（`f32`/`f64`）、`qworker` 纯无状态零 SQLite/外网凭证依赖、`qsuited` 单 `SqlitePool` 跨表原子 `write_tx`、生产 Schema 无损迁移。
@@ -35,86 +23,63 @@ description: >-
 
 ---
 
-## 1. 拉取队列与轨道路由
+## 1. 接单与挂起
 
-```bash
-scripts/gh-issue-flow.sh queue --role rd                 # 全部 RD 队列（按 P0→P2 排序）
-scripts/gh-issue-flow.sh queue --role rd --stage design  # 仅看 status:needs-design 需求单
-scripts/gh-issue-flow.sh queue --role rd --stage impl    # 仅看可立即开发/修复的工单
-scripts/gh-issue-flow.sh queue --role review             # 查看待人工确认（status:design-review / status:needs-human）
-gh issue view <id> --comments                            # 精读目标工单全文与评论
-```
+仅查询开发队列即可直接工作，无需查询或等待人工队列。
 
-- **默认优先级**：`status:reopened`（P0）→ `status:ready-for-rd`（P1）→ `status:needs-design`（P2）。
-- **轨道路由表**：
+- `scripts/gh-issue-flow.sh queue --role rd --json`
+- `scripts/gh-issue-flow.sh queue --role rd --stage design`
+- `scripts/gh-issue-flow.sh queue --role rd --stage impl`
+- `scripts/gh-issue-flow.sh claim <id>`
 
-| 工单特征 | 对应轨道 |
-| --- | --- |
-| `enhancement` 且尚无有效 `design-approved`（如 `status:needs-design`） | **轨道一：需求方案设计与确认** |
-| `status:design-review` 已在当前对话获用户明确确认，或带有效 `design-approved` 的 `status:ready-for-rd` | **轨道二：已确认需求开发落地** |
-| `bug`（`status:reopened` / `status:ready-for-rd`） | **轨道三：缺陷复现与修复** |
+- 按优先级依次处理 QA 打回、就绪、待设计。
+- 认领前核实工单当前状态与全文，确认基于最新主线，每单只认领一次。
+- 需要正常放弃认领时执行下方释放命令。
 
-- **原子认领与释放（防多 RD 会话撞单）**：
-  - 认领前先执行 `scripts/gh-issue-flow.sh claim <id>`。若返回该单已处于 `status:in-progress`、`status:design-review`、`status:ready-for-qa` 或 `status:needs-human`，立即换下一单，禁止未经人工确认使用 `--force` 抢锁。
-  - 若中途放弃或会话中断，`scripts/gh-issue-flow.sh release <id>` 会智能退回（有 QA 打回记录 → `status:reopened`；未批准的 `enhancement` → `status:needs-design`；其余 → `status:ready-for-rd`）。
+`scripts/gh-issue-flow.sh release <id>`
+
+- 已授权持续处理队列时，遇单据挂起、错误或待决即继续下一单，同轮不重试阻塞单。
+- 用户仅指定单号时只处理该单。
+- 挂起时保留可恢复的原型与文档分支提交，同轮不再追问，交由独立审阅对话处理。
 
 ---
 
-## 2. 轨道一：需求方案设计与确认（`enhancement` + `status:needs-design`）
+## 2. 设计与分流
 
-1. **原子锁单**：执行 `scripts/gh-issue-flow.sh claim <id>`。
-2. **对齐基线并精读需求与姊妹设计**：
-   - 确保当前开发 `git worktree` 基于最新 `origin/main`（`git fetch origin main && git rebase origin/main` 或从 `origin/main` 检出干净分支）。
-   - 通读 Issue 正文（动机与业务场景、期望规格与边界条件、最小验收样例、来源与环境快照）及全部评论。
-   - 盘点同仓姊妹设计（`docs/design/*.md`、`AGENTS.md`）与既有实现，确保领域抽象、存储协议、CLI/API 风格一致。
-   - **规范冲突熔断**：若需求与 `AGENTS.md` 架构红线或既有 `docs/design/*.md` 存在实质矛盾且需取舍，立即通过 `scripts/gh-issue-flow.sh needs-human <id> --body "..."` 写明冲突点与备选方案挂起等待人工裁决。
-3. **落盘设计文档（`docs/design/<file>.md`）**：
-   - 无论需求大小，均须在 `docs/design/` 新建或更新对应文档，内容保持系统性与可落地性，至少包含：
-     1. **背景与目标**：明确与既有设计保持一致的部分、因本质差异需区分的部分，以及真正待拍板的决策点；
-     2. **关键架构取舍（Design Rationale）**：说明为何选择当前结构/算法/事务边界，而非替代方案；
-     3. **接口与数据契约**：分层架构图、状态机、CLI/HTTP 签名、完整逻辑 DDL（如涉存储）或物理量纲与 Shape 语义（如涉因子 DSL）；
-     4. **边界与不变量**：缺失值、停牌、预热期、Point-in-Time 防未来函数、权限角色矩阵、无损迁移策略；
-     5. **改动范围与验证计划**：涉及的 crate/bin/web 文件列表，以及如何将 Issue 的「最小验收样例」固化为离线自动化测试。
-   - 涉及 **Web UI / 前端界面** 时，除文档外同时提供可预览的交互原型供用户确认视觉与交互。
-4. **同步方案摘要并切至 `status:design-review`**：
-   ```bash
-   scripts/gh-issue-flow.sh submit-design <id> --doc docs/design/<file>.md --body-file - <<'EOF'
-   已完成方案设计并落盘至 `docs/design/<file>.md`。
+所有增强单均先认领并将设计保存至 `docs/design/*.md`，不得凭提单角色放行。文档须包含问题证据、受影响范围、选项与推荐利弊、待决问题、验收样例与回滚方案。重要界面或交互须先附可预览原型。
 
-   **核心方案**：<2~4 句概述架构、接口与数据口径>
+按风险边界执行三路分流。
 
-   **关键取舍**：<列出 1~3 个重要权衡及理由>
+- 低风险优化仅限既定架构内语义不变、可验证可回滚的改动。留存理由并保留认领继续开发。待审或要求人工复审的单据严禁转自主。
 
-   **改动范围与验收**：<列出涉及模块及最小验收样例对应的测试策略>
-   EOF
-   ```
-5. **停等用户确认**：在当前对话中简洁汇报核心方案、链接到设计文档（与交互原型，如有），并显式指出待拍板点，随后**立即暂停等待用户明确确认**。若用户提出修改意见，迭代更新 `docs/design/<file>.md` 并重新执行 `submit-design` 后再次停等确认。
+`scripts/gh-issue-flow.sh submit-design <id> --doc docs/design/<topic>.md --autonomous --reason "<风险评估与授权依据>" --body-file summary.md`
+
+- 涉及架构职责或基础设施变更、新增用户功能、重要界面交互、数据安全风险、精度一致性或业务口径变更、重大成本、重大歧义或明确要求确认时须挂起。将完整 Markdown 建议书原文（含问题证据、受影响范围、选项利弊、待决问题、方案或原型链接、版本及可恢复文档分支提交）写入 `summary.md`，不得只提供本机路径。
+
+`scripts/gh-issue-flow.sh submit-design <id> --doc docs/design/<topic>.md --body-file summary.md`
+
+- 遇规范冲突或越权硬阻塞，同样将完整建议书原文写入 `summary.md` 后挂起裁决。
+
+`scripts/gh-issue-flow.sh needs-human <id> --body-file summary.md`
 
 ---
 
-## 3. 轨道二：已确认需求开发落地（`enhancement` + 用户已确认）
+## 3. 开发与复审
 
-1. **记录确认并锁定开发态**：
-   - 若刚在当前对话获用户明确确认（`status:design-review`），执行：
-     ```bash
-     scripts/gh-issue-flow.sh approve-design <id> --claim --body "用户已在对话中确认设计方案，进入开发落地。"
-     ```
-   - 若单据已带有效 `design-approved` 且处于 `status:ready-for-rd`，执行 `scripts/gh-issue-flow.sh claim <id>`。
-2. **分支策略**：
-   - 边界清晰的小型增强可直接基于最新 `origin/main` 落地；
-   - 跨模块、周期较长或涉及 Schema/协议演进的需求，使用独立主题分支与 `git worktree` 开发。
-3. **严格按方案编码与横向收敛**：
-   - 依据已确认的 `docs/design/<file>.md` 完成实现，并按需同步 `docs/guides/` 或 `README.md`。
-   - **重大变更回炉**：若开发过程中发现原方案存在遗漏、性能瓶颈或须调整对外契约/Schema，**严禁私自魔改绕过**，立即暂停编码，回到轨道一更新设计文档、重新 `submit-design`（该操作会自动撤销旧审批）并停等用户重新确认。
-   - **同族横向收敛**：检查并同步更新对称入口（CLI / HTTP API / 后台任务 / Web 页面 / 文档说明）。
-4. **沉淀最小验收样例与边界测试**：将 Issue 中的「最小验收样例」及设计文档声明的关键边界条件固化为离线可重复执行的自动化测试（不依赖外部实时网络）。
+- 恢复挂起或退回工单时，先从工单记录的分支或提交还原设计文档与原型。
+- 核对最新主线，检查文档 SHA-256、12 位版本与有效授权记录完全匹配后再动工。
+- 按已批准设计与验收样例完成实现，并补齐边界条件测试。
+- 实施期间若方案变更或超出已批准范围，立即更新文档并重新分流。
+- 退回重做或裁决回流的增强单改稿后必须重新提交人工复审，不得转自主批准。
+- 工单开发任务无论改动规模大小，研发均须在独立工作区与独立分支完成，既有设计审批规则继续生效，仅独立 QA 可按规范将验收通过的精确集成版本合入主线。非工单任务沿用既有沟通流程，但凡涉及发版的代码同样须具备独立 QA 验收来源，严禁通过普通主线推送触发自动部署。
+- 禁止在研发对话中直接执行人工审批或修改审阅状态。
 
 ---
 
-## 4. 轨道三：缺陷复现与修复（`bug`）
+## 4. 缺陷复现与修复（`bug`）
 
 1. **原子锁单与基线对齐**：执行 `scripts/gh-issue-flow.sh claim <id>` 并对齐最新 `origin/main`；如为 `status:reopened`，务必先精读底部最新一条 `verify-fail` 实测反馈。
-2. **规范冲突熔断**：阅读 Issue 正文、全部评论及关联的 `docs/design/*.md`。若预期与既有规范或架构原则存在实质矛盾，立即通过 `scripts/gh-issue-flow.sh needs-human <id> --body "..."` 挂起等待人工裁决。
+2. 原契约下的缺陷继续正常开发修复，不要求额外编写增强设计。若修复过程涉及语义取舍、架构边界风险或技术决策冲突，须立即停止本单并执行 `scripts/gh-issue-flow.sh needs-human <id> --body-file summary.md` 挂起转人工裁决，若两次独立验收打回升级本身已转入人工裁决则不要重复调用 `scripts/gh-issue-flow.sh needs-human <id> --body-file summary.md`，待独立审阅对话给出明确决定并解除挂起后再回到修复流程。
 3. **先红复现（Red）**：先通过新增单元/集成测试或隔离沙盒命令稳定复现原问题并确认根因，禁止凭猜测盲改。
    - 若缺陷由外部研究仓库通过 `qsuite-research` 提报（附远程 `qsuite` CLI 命令与环境快照），须先将其转化为本机隔离沙盒（`scripts/init-dev-home.sh`）或离线测试稳定复现。
 4. **同族排查与彻底修复（Green）**：
@@ -139,18 +104,12 @@ cargo nextest run
 - 若修改涉及 `web/` 前端代码或接口契约，同步运行 `scripts/qa-check.sh web`；
 - 若修改涉及 `tools/jq_reconcile/`，同步运行 `scripts/qa-check.sh reconcile`。
 
-### 步骤 2：合入推送与移交 QA
-1. **分支交付策略**：
-   - 边界清晰、改动收敛的常规修复或小型增强：确认与最新 `origin/main` 无冲突且门禁全绿后，提交并推送至 `origin/main`（Commit 标题格式：`fix(<scope>): <summary> (#<id>)` 或 `feat(<scope>): <summary> (#<id>)`）。
-   - 跨度大或涉及重大 Schema/协议演进的需求：推送独立主题分支并创建 PR（PR 正文同样使用 `Refs #<id>` 而非 `Closes #<id>`），在提测评论中附上分支与 PR 链接。
-2. **原子切换至 `status:ready-for-qa`**：
-   撰写简洁直白的摘要，调用脚本写入带提交指纹的评论并更新标签（脚本对 `enhancement` 会自动校验 `design-approved` 标记）：
-   ```bash
-   scripts/gh-issue-flow.sh ready-for-qa <id> --commit "$(git rev-parse --short HEAD)" --body-file - <<'EOF'
-   已完成并合入 `main`（提交 `<short_sha>`）。
+提测前须确认全量必跑测试与验收样例均已通过。若为增强需求，还须核对实际生效设计文档的最新版本编号与 SHA-256 校验值、有效审批来源与依据留证均已完备，且不存在未经重新分流复审的重大改动或设计变更。普通缺陷按原契约完成修复与验证即可，无需额外补齐增强设计，核验无误后执行下方提测移交。
 
-   **背景 / 根因**：<Bug 写 1~2 句真实成因；需求写关联设计文档 `docs/design/<file>.md`>
+交付仅推送同仓独立远端主题分支，保留既有自主或人工设计审批与人工审阅权限，禁止写主线、强推、关单或自动部署。提交标题保留 `(#编号)`，正文以 `Refs #编号` 关联工单，禁止任何自动关单关键词。
 
-   **实现与验证**：<核心改动点、顺手收敛的同族入口，以及新增/覆盖最小验收样例的离线测试名称与范围>
-   EOF
-   ```
+`git push origin HEAD:refs/heads/<branch>`
+
+自测后执行 `scripts/gh-issue-flow.sh ready-for-qa <id> --branch <branch> --commit "$(git rev-parse HEAD)" --release-risk <normal|review> --body-file /absolute/summary.md` 提测，明确绑定同仓远端分支、完整提交哈希、影响范围与风险级别 `normal` 或 `review`。若遇冲突由研发在原分支修复重推。
+
+[持续部署与长任务恢复](../../../docs/design/continuous-release.md)

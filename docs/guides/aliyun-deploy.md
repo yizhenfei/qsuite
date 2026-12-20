@@ -8,13 +8,13 @@
 
 ### 1.1 职责分工与推荐机型
 
-将有状态控制面与重计算彻底解耦、并将编译构建完全移至 GitHub Actions 后，云端成本结构大幅优化：
+生产构建在 Mac 发布机的独立干净工作区内完成，检出固定版本后通过 Docker Buildx 构建 Linux amd64 镜像，经由 SSH 通道配合既有私有镜像仓库分发。主节点拉取后按固定版本严格核对镜像 ID，CI 平台仅负责构建与测试验证，无需在代码托管平台配置生产 SSH 密钥。该流程只更新已完成初始化且具备可核实版本记录的目标环境，严禁对未知基线强行部署。
 
 | 节点角色 | 运行组件 | 推荐阿里云规格 | 网络与磁盘建议 |
 | --- | --- | --- | --- |
 | **常驻主节点**（包年包月，7×24 在线） | `qsuited` 容器 + 私网 `registry:2` 容器（日常常驻内存 `< 1 GB`） | **`2 核 8 GB`** 或 **`4 核 8 GB`**（极限纯控制面可降至 `2 核 4 GB` + Swap；选常规 `u1` / `g7` / `g8i` 等自带千兆内网机型，避开 `t5`/`t6` 突发实例） | 分配公网 IP（放行 `22` 与 `7878`；前置 HTTPS 反代后改放行 `80`/`443`）；`40G` 系统盘 + `100G` `/data` 数据盘 |
 | **弹性算力机**（抢占式 Spot，随开随毁 `1~N` 台） | 无状态 `qworker` 容器（内置本地磁盘 CAS 行情按需缓存，零业务密钥） | **`1 : 2` 计算型 `x86_64`** 甜点规格：**`16 核 32 GB`**（如 `ecs.c8a.4xlarge` / `c8i.4xlarge`）或 **`32 核 64 GB`**（`.8xlarge`）；**严禁选 ARM64（如 `c8y`）** | **不分配公网 IP（`0 Mbps`）**，仅与主节点处于同一地域同一 VPC 私网；**仅保留最小 `40G` 系统盘**（不买数据盘） |
-| **本机 Mac**（日常开发） | 原生 Cargo 工具链 + `scripts/init-dev-home.sh` 隔离沙盒 | Apple Silicon / Intel Mac | 无需运行 Docker；合并 `main` 并 `git push` 即可触发云端全自动构建更新 |
+| **本机 Mac**（日常开发） | 原生 Cargo 工具链 + `scripts/init-dev-home.sh` 隔离沙盒 | Apple Silicon / Intel Mac | 需具备 Docker Buildx 构建能力与生产 SSH 通道，普通主线推送不触发自动发版 |
 
 ### 1.2 主节点磁盘目录布局（防止 40G 系统盘爆满）
 
@@ -191,20 +191,17 @@ docker exec -it qsuited codex login status
 
 ---
 
-## 3. GitHub Actions 免翻墙容器化自动发布
+## 3. 持续部署与发布运维
 
-配置仓库 `Settings → Secrets and variables → Actions` 中的 `DEPLOY_HOST`（主节点公网 IP）、`DEPLOY_USER`、`DEPLOY_SSH_KEY`（可选 `DEPLOY_COMPOSE_DIR`，默认 `/data/qsuite`）后，每次合并推送 `main` 将自动完成闭环（见 [.github/workflows/deploy.yml](../../.github/workflows/deploy.yml)）：
+生产发布遵循 [持续部署与长任务恢复](../design/continuous-release.md)，推送主线或远端分支均不触发部署，全面禁用 Git 钩子自动上线。日常发版由独立 Release Manager 定时运行 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py check` 核验首父历史 QA 来源、主线成功持续集成与互斥状态，仅在常规风险且门禁齐备后调用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py run --deploy --target <full_sha>` 执行单版本升级，严禁跳过脚本或触碰本机日常开发工作区。
 
-```mermaid
-flowchart LR
-    A["Mac 本地开发 / 离线单测"] --> B["合并 main 并 git push"]
-    B --> C["GitHub Actions 构建统一镜像\n(嵌入精确 QSUITE_BUILD_ID)"]
-    C --> D["SSH 端口转发 (-L 5000:127.0.0.1:5000)\n增量 docker push 至主节点 registry:2"]
-    D --> E["主节点平滑重启 qsuited + 健康探活\n自动清理历史旧镜像层"]
-    E --> F["在线远程算力机重连遇 426 (exit 75)\n自动从私网 :5000 拉新镜像无缝对齐"]
-```
+构建过程在独立发布主机的干净隔离工作区内基于固定提交本地构建，并在构建前后核对目标版本，按环境要求产出或拉取对应远端镜像。变更基础镜像或引入不可逆迁移、协议破坏、数据安全隐患、显著成本及影响不明的提交均属高风险，必须转交唯一人工审阅窗口绑定基线与目标版本后人工裁决，定时会话不得代批。
 
-- **国内网络零海外镜像源依赖**：首次部署若主节点尚无 `registry:2` 镜像，Workflow 会直接在海外 Runner 拉取并经 SSH 流式导入主节点；底层 Debian / Python / `lib_lightgbm.so` / `@openai/codex` 环境层仅首次传输一次，日常改代码发版只增量传输顶层 `~15–25 MiB` 二进制与前端资源。
+升级前只读记录任务与节点快照，运行中长任务不阻塞上线且不暂停、不取消、不等待空闲，上线后核验实际版本、健康、节点回连与任务恢复。遇严重不可用、系统性任务失败、数据损坏风险或升级中断时立即暂停后续自动发布并留存现场证据与可回退版本，在独立人工审阅窗口决定处置方案，若存在数据库结构或数据不兼容则严禁盲目回退。
+
+### 本机客户端同步
+
+Release Manager · `--skip-local-cli` · 跳过自动更新本机 qsuite CLI
 
 ---
 
@@ -381,8 +378,8 @@ sudo systemctl enable --now qworker.service
 2. **调整目录与 `/data/qsuite/qsuited.toml`**：
    - 将 Docker `data-root` 迁入 `/data/docker`（见 `2.1`）；若宿主机已有 `~/.codex` 登录态，执行 `mv ~/.codex/* /data/codex-home/`；
    - 将 `/data/qsuite/qsuited.toml` 中的 `web_dir` 改为 `"/app/web/dist"`、`[binaries].qworker` 改为 `"/usr/local/bin/qworker"`、`[lightgbm].library_path` 改为 `"/usr/local/lib/lib_lightgbm.so"`，并加上 `[worker_server]` 段与 `/data/qsuite/.env`。
-3. **触发一次 GitHub Actions 部署并安装透明 CLI 包装脚本**：
-   - 在 GitHub Actions 页面手动点一次 `Run workflow`（或推送 `main`），等待 `qsuite-registry` 与 `qsuited` 容器自动拉起并通过探活；
+3. 首次迁移须先由人工完成环境初始化并验证基线版本记录及镜像 ID 后才能接入自动发布，该过程不会由代码托管服务自动完成。
+
    - 执行 `sudo bash deploy/install-host-clis.sh` 并运行 `qsuited storage check` 核验数据库与行情快照完整无误。
 4. **清理旧编译缓存并按需降配主节点**：
    - 确认运行正常后，可删除旧版云端编译目录 `rm -rf /data/src /data/cargo /data/rustup /data/app` 释放数十 GB 数据盘空间；

@@ -1,0 +1,237 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+try:
+    from . import release_runtime as runtime
+except ImportError:
+    import release_runtime as runtime
+
+
+class ReleaseRuntimeTest(unittest.TestCase):
+    target = "a" * 64
+    previous = "b" * 12
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / ".last_deployed_sha").write_text(self.previous)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        docker = self.bin / "docker"
+        docker.write_text(
+            '#!/bin/sh\ncase "$*" in *State.Running*) printf "true\\n" ;; *) printf "sha256:image\\n" ;; esac\n'
+        )
+        docker.chmod(0o700)
+        self.program = runtime.REMOTE.replace("Path('/data/qsuite')", f"Path({str(self.root)!r})")
+
+    def start(self, request):
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", self.program],
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "PATH": str(self.bin) + ":" + os.environ["PATH"]},
+        )
+        self.addCleanup(self.stop, proc)
+        proc.stdin.write(json.dumps(request) + "\n")
+        proc.stdin.flush()
+        return proc, json.loads(proc.stdout.readline())
+
+    def stop(self, proc):
+        if not proc.stdin.closed:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+        proc.stdout.close()
+        proc.stderr.close()
+
+    def exchange(self, proc, op):
+        proc.stdin.write(json.dumps({"op": op}) + "\n")
+        proc.stdin.flush()
+        return json.loads(proc.stdout.readline())
+
+    def locked(self):
+        return self.start({"op": "lock", "previous": self.previous, "target": self.target, "token": "t"})
+
+    def test_guard_requires_live_owner_and_current_token(self):
+        proc, _ = self.locked()
+        self.exchange(proc, "start")
+        block = self.root / ".release-blocked.json"
+        self.assertEqual(block.stat().st_mode & 0o777, 0o600)
+        _, valid = self.start({"op": "guard", "previous": self.previous, "target": self.target, "token": "t"})
+        self.assertTrue(valid["ok"])
+        _, wrong = self.start(
+            {"op": "guard", "previous": self.previous, "target": self.target, "token": "wrong"}
+        )
+        self.assertIn("error", wrong)
+        self.stop(proc)
+        _, stale = self.start({"op": "guard", "previous": self.previous, "target": self.target, "token": "t"})
+        self.assertIn("error", stale)
+
+    def test_stopped_container_never_matches_and_environment_is_filtered(self):
+        docker = self.bin / "docker"
+        docker.write_text(
+            '#!/bin/sh\ncase "$*" in *State.Running*) echo false ;; *) echo sha256:image ;; esac\n'
+        )
+        _, reply = self.start({"op": "state"})
+        self.assertFalse(reply["image_matches"])
+        _, paused = self.start({"op": "pause", "target": "b" * 64})
+        self.assertTrue(paused["blocked"])
+        _, rejected = self.start({"op": "clear", "target": "b" * 64, "block_id": paused["block_id"]})
+        self.assertIn("error", rejected)
+        with patch.dict(
+            os.environ,
+            {
+                "QSUITE_TOKEN": "private",
+                "AWS_SECRET_ACCESS_KEY": "private",
+                "GH_TOKEN": "private",
+                "DEPLOY_SSH_TARGET": "elsewhere",
+            },
+        ):
+            clean = runtime.clean_environment()
+            self.assertNotIn("private", json.dumps(clean))
+            self.assertNotIn("elsewhere", json.dumps(clean))
+            self.assertIn("PATH", clean)
+
+    def test_state_does_not_create_a_lock_or_pause_file(self):
+        _, reply = self.start({"op": "state"})
+        self.assertFalse(reply["busy"])
+        self.assertFalse((self.root / ".release.lock").exists())
+        self.assertFalse((self.root / ".release-blocked.json").exists())
+
+    def test_lock_is_exclusive_without_persistent_block_before_deploy(self):
+        first, reply = self.locked()
+        self.assertTrue(reply["ready"])
+        _, rejected = self.locked()
+        self.assertIn("error", rejected)
+        self.assertFalse((self.root / ".release-blocked.json").exists())
+        self.stop(first)
+        _, reply = self.locked()
+        self.assertTrue(reply["ready"])
+
+    def test_abandoned_deploy_preserves_pause_and_old_block_cannot_clear_new(self):
+        proc, _ = self.locked()
+        self.assertTrue(self.exchange(proc, "start")["started"])
+        first = json.loads((self.root / ".release-blocked.json").read_text())
+        self.stop(proc)
+        _, rejected = self.locked()
+        self.assertIn("error", rejected)
+        _, rejected = self.start({"op": "clear", "target": self.target, "block_id": "stale"})
+        self.assertIn("error", rejected)
+        self.assertEqual(json.loads((self.root / ".release-blocked.json").read_text()), first)
+        _, reply = self.start({"op": "clear", "target": self.target, "block_id": first["block_id"]})
+        self.assertTrue(reply["ok"])
+
+    def test_complete_only_after_exact_new_image_record(self):
+        proc, _ = self.locked()
+        self.exchange(proc, "start")
+        self.assertIn("error", self.exchange(proc, "complete"))
+        self.stop(proc)
+        data = json.loads((self.root / ".release-blocked.json").read_text())
+        self.start({"op": "clear", "target": self.target, "block_id": data["block_id"]})
+        proc, _ = self.locked()
+        self.exchange(proc, "start")
+        (self.root / ".last_deployed_sha").write_text(self.target[:12])
+        self.assertTrue(self.exchange(proc, "complete")["complete"])
+        self.assertFalse((self.root / ".release-blocked.json").exists())
+
+    def test_pause_requires_actual_current_version_and_new_id(self):
+        _, rejected = self.start({"op": "pause", "target": self.target})
+        self.assertIn("error", rejected)
+        (self.root / ".last_deployed_sha").write_text(self.target[:12])
+        _, paused = self.start({"op": "pause", "target": self.target})
+        self.assertTrue(paused["blocked"])
+        self.assertEqual(paused["blocked_target"], self.target)
+        self.assertRegex(paused["block_id"], r"^[0-9a-f]{32}$")
+
+    def test_build_only_never_connects_to_production(self):
+        docker = self.bin / "docker"
+        docker.write_text("#!/bin/sh\nexit 0\n")
+        ssh = self.bin / "ssh"
+        marker = self.root / "ssh-called"
+        ssh.write_text('#!/bin/sh\ntouch "' + str(marker) + '"\nexit 91\n')
+        ssh.chmod(0o700)
+        script = Path(__file__).with_name("deploy-prod.sh")
+        result = subprocess.run(
+            ["bash", str(script), "--full-image", "--build-only", "--allow-dirty"],
+            env={**os.environ, "PATH": str(self.bin) + ":" + os.environ["PATH"]},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_direct_production_call_rejected_before_any_remote_or_build(self):
+        marker = self.root / "external-called"
+        for name in ("docker", "ssh", "scp"):
+            file = self.bin / name
+            file.write_text('#!/bin/sh\ntouch "' + str(marker) + '"\nexit 91\n')
+            file.chmod(0o700)
+        script = Path(__file__).with_name("deploy-prod.sh")
+        result = subprocess.run(
+            ["bash", str(script)],
+            env={**os.environ, "PATH": str(self.bin) + ":" + os.environ["PATH"]},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(marker.exists())
+
+    def test_api_rejects_untrusted_target_before_remote_execution(self):
+        with patch.object(runtime.subprocess, "run") as run:
+            for target in ("main", ";touch /tmp/x", "a" * 12):
+                with self.assertRaises(ValueError):
+                    runtime.pause_current(target)
+                with self.assertRaises(ValueError):
+                    runtime.clear_block(target, "0" * 32)
+            run.assert_not_called()
+
+    def test_deploy_rejects_dirty_or_different_head_without_starting_remote(self):
+        process = unittest.mock.Mock()
+        release = runtime.Release(process, self.previous, self.target)
+        for values in ([self.target + "\n", " M changed\n"], ["c" * 64 + "\n", ""]):
+            with (
+                patch.object(runtime.subprocess, "check_output", side_effect=values),
+                patch.object(release, "exchange") as exchange,
+            ):
+                with self.assertRaises(RuntimeError):
+                    release.deploy(self.root)
+                exchange.assert_not_called()
+
+    def test_deploy_uses_fixed_candidate_and_does_not_repeat(self):
+        release = runtime.Release(unittest.mock.Mock(), self.previous, self.target)
+        with (
+            patch.object(runtime.subprocess, "check_output", side_effect=[self.target + "\n", ""]),
+            patch.object(release, "exchange") as exchange,
+            patch.object(runtime.subprocess, "run") as run,
+        ):
+            release.deploy(self.root, full_image=True)
+            self.assertIs(run.call_args.kwargs["stdout"], runtime.sys.stderr)
+            self.assertIn("--full-image", run.call_args.args[0])
+            self.assertIn(self.target, run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["env"]["QSUITE_RELEASE_TOKEN"], release.token)
+            exchange.assert_called_once_with({"op": "start"})
+        with (
+            patch.object(runtime.subprocess, "check_output", side_effect=[self.target + "\n", ""]),
+            self.assertRaises(RuntimeError),
+        ):
+            release.deploy(self.root)
+
+
+if __name__ == "__main__":
+    unittest.main()

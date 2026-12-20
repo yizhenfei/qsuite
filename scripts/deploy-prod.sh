@@ -16,25 +16,28 @@ BUILD_ONLY=0
 FULL_IMAGE=0
 NO_CACHE=0
 SKIP_LOCAL_CLI=0
+RELEASE_SHA=""
+EXPECTED_PREVIOUS=""
+RELEASE_TOKEN="${QSUITE_RELEASE_TOKEN:-}"
+unset QSUITE_RELEASE_TOKEN
 
 usage() {
   cat <<'EOF'
 用法: scripts/deploy-prod.sh [选项]
 
 选项:
-  --host <ssh_host>       SSH 目标（默认: aliyun，可用环境变量 DEPLOY_SSH_TARGET 覆盖）
-  --compose-dir <dir>     生产机 compose 目录（默认: /data/qsuite，可用 DEPLOY_COMPOSE_DIR 覆盖）
+  --host <ssh_host>       SSH 目标（aliyun）
+  --compose-dir <dir>     生产机 compose 目录（/data/qsuite）
   --full-image            构建并传输完整 runtime 镜像（仅在修改 Node/Codex/LightGBM/Rust 等基础层时需要）
-  --allow-dirty           允许存在未提交变更时构建并推送（tag 会附加 -dirty）
+  --allow-dirty           --build-only（tag 会附加 -dirty）
   --build-only            仅在本地构建 linux/amd64 产物，不传输不重启
   --no-cache              禁用 Docker 层缓存全量重建
   --skip-local-cli        部署完成后跳过自动更新本机 qsuite CLI
   -h, --help              显示此帮助信息
 
 示例:
-  ./scripts/deploy-prod.sh
   ./scripts/deploy-prod.sh --build-only
-  ./scripts/deploy-prod.sh --full-image
+  ./scripts/deploy-prod.sh --build-only --full-image
 EOF
 }
 
@@ -49,6 +52,16 @@ fail() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --release-sha)
+      [[ $# -ge 2 ]] || fail "missing release SHA"
+      RELEASE_SHA="$2"
+      shift 2
+      ;;
+    --expected-previous)
+      [[ $# -ge 2 ]] || fail "missing previous SHA"
+      EXPECTED_PREVIOUS="$2"
+      shift 2
+      ;;
     --host)
       [[ $# -ge 2 ]] || fail "--host 需要参数"
       DEPLOY_SSH_TARGET="$2"
@@ -90,6 +103,13 @@ while [[ $# -gt 0 ]]; do
 done
 
 cd "${REPO_ROOT}"
+if [[ "$BUILD_ONLY" -ne 1 ]]; then
+  [[ "$DEPLOY_SSH_TARGET" == aliyun && "$DEPLOY_COMPOSE_DIR" == /data/qsuite ]] || fail "invalid production destination"
+  [[ "$ALLOW_DIRTY" -eq 0 && "$RELEASE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$EXPECTED_PREVIOUS" =~ ^[0-9a-f]{7,64}$ ]] || fail "use Release Manager for production deployment"
+  [[ "${RELEASE_TOKEN}" =~ ^[0-9a-f]{48}$ ]] || fail "missing release lock"
+  actual_head=$(git rev-parse HEAD) || fail "cannot read HEAD"
+  [[ "$actual_head" == "$RELEASE_SHA" ]] || fail "candidate changed"
+fi
 
 # 1. 检查 Docker 与 Buildx 环境
 if ! command -v docker >/dev/null 2>&1; then
@@ -110,7 +130,8 @@ fi
 
 # 2. 检查 Git 状态并计算 BUILD_SHA
 DIRTY_SUFFIX=""
-if [[ -n "$(git status --porcelain)" ]]; then
+worktree_status=$(git status --porcelain) || fail "无法读取 Git 工作区状态"
+if [[ -n "$worktree_status" ]]; then
   if [[ "${ALLOW_DIRTY}" -ne 1 ]]; then
     fail "当前工作区有未提交修改。请先提交，或传入 --allow-dirty 强制构建"
   fi
@@ -174,6 +195,12 @@ else
     exit 0
   fi
 fi
+
+"${QSUITE_RELEASE_PYTHON:?missing Release Manager Python}" "${SCRIPT_DIR}/release_manager.py" recheck --target "$RELEASE_SHA" --previous "$EXPECTED_PREVIOUS"
+verify_release_lock() {
+  printf '%s' "$RELEASE_TOKEN" | "$QSUITE_RELEASE_PYTHON" "${SCRIPT_DIR}/release_runtime.py" guard --target "$RELEASE_SHA" --previous "$EXPECTED_PREVIOUS"
+}
+verify_release_lock
 
 # 4. 同步编排文件并确保远端私有 registry 运行
 log "同步 deploy/docker-compose.master.yml 到 ${DEPLOY_SSH_TARGET}:${DEPLOY_COMPOSE_DIR}/docker-compose.yml"
@@ -364,6 +391,7 @@ REMOTE_PACK
 fi
 
 # 6. 远端拉取、平滑重启、健康检查与旧镜像 GC
+verify_release_lock
 log "在 ${DEPLOY_SSH_TARGET} 上平滑重启 qsuited 并验证健康状态..."
 ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" "${BUILD_SHA}" <<'REMOTE_RESTART'
 set -euo pipefail
@@ -376,8 +404,15 @@ if [ -f .last_deployed_sha ]; then
   prev_keep="$(cat .last_deployed_sha)"
 fi
 
-docker compose pull qsuited
-docker compose up -d qsuited
+override=$(mktemp)
+trap 'rm -f "$override"' EXIT
+printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/qsuite:%s\n' "$CURRENT_SHA" > "$override"
+docker compose -f docker-compose.yml -f "$override" pull qsuited
+docker compose -f docker-compose.yml -f "$override" up -d qsuited
+expected_image=$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/qsuite:$CURRENT_SHA")
+actual_image=$(docker inspect --format '{{.Image}}' qsuited)
+running=$(docker inspect --format '{{.State.Running}}' qsuited)
+[[ "$actual_image" == "$expected_image" && "$running" == true ]] || exit 1
 
 healthy=0
 for _ in $(seq 1 120); do
@@ -389,11 +424,14 @@ for _ in $(seq 1 120); do
 done
 if [ "${healthy}" -ne 1 ]; then
   echo "qsuited failed health check on 127.0.0.1:7878/api/health" >&2
-  docker logs --tail 50 qsuited >&2 || true
   exit 1
 fi
 
-printf '%s\n' "${CURRENT_SHA}" > .last_deployed_sha
+actual_image=$(docker inspect --format '{{.Image}}' qsuited)
+running=$(docker inspect --format '{{.State.Running}}' qsuited)
+[[ "$actual_image" == "$expected_image" && "$running" == true ]] || exit 1
+printf '%s\n' "${CURRENT_SHA}" > .last_deployed_sha.tmp
+mv .last_deployed_sha.tmp .last_deployed_sha
 
 # 清理私有 registry 旧 tag（保留 latest + 当前 SHA + 上一个完好 SHA）
 # 注意：Docker 29 (containerd image store) 推送的顶层对象为 OCI Image Index，子 manifest 无独立 tag；

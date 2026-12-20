@@ -29,6 +29,8 @@ description: Inspect long-running production batch tasks for stability, stalls, 
 
 仅在用户已授权自主提单、证据充分且修正符合现有架构时，可直接创建缺陷或增强，无需逐单审批。既有契约被破坏（如计算阻塞控制面）属缺陷，未违反契约的性能或观测改善属增强。涉及架构变更、精度一致性取舍、重大成本或规范冲突的内容，须按上表人工决策行单独处理，不能投递到开发队列，也不能代替审批。证据不足继续观察，纯运维事件直接告警。
 
+需人工裁决的巡检问题须将含证据、影响范围、备选方案与利弊、待决项及可恢复链接的完整 Markdown 建议书原文直接写入新建裁决工单正文，提交后立即继续后续巡检，绝不在本对话等待或催促人工审批。
+
 先用 `gh issue list --state all --limit 200 --search "症状 模块"` 检索历史，并以 `gh issue view ISSUE_NUM --comments` 核对详情。提单前须用稳定指纹与近义词复查，并运行 `gh api --paginate 'repos/{owner}/{repo}/issues?state=open&per_page=100' --jq '.[] | select(.pull_request == null) | [.number, .title, (.body // "" | scan("sre-fp=[A-Za-z0-9_.-]+"))] | @tsv'` 确保未关闭同类工单不遗漏。指纹须跨轮稳定，由模块、症状与触发条件构成，不以单次任务号作指纹。
 
 命中未关闭同类工单时，仅在出现增量新证据时用 `gh issue comment ISSUE_NUM --body-file COMMENT.md` 补充，不重复刷屏。命中已关闭工单时核查是否复发，不自行重开，也不手改已有工单状态。确认新建时，用 `gh issue create --label LABEL_A --label LABEL_B --title "标题" --body-file ISSUE.md` 同时附带上表对应行的两枚标签。写入超时须先复查再决定，不可盲重试。工单正文须包含稳定指纹标记（如 `sre-fp=scheduler.stall.control-plane-block`）、脱敏证据、部署版本、时间窗口、隔离复现步骤、量化验收标准、最小样例以及源码与规范依据。
@@ -36,3 +38,5 @@ description: Inspect long-running production batch tasks for stability, stalls, 
 ## 权限边界与上线后跟踪
 
 GitHub 写动作仅限授权范围。无权修改业务代码、干预线上任务、调整资源、触发部署、代替审批或独立验收，也无权关单。仅新问题、恶化或恢复时输出简报，严重问题即时通知，正常无变化则静默。修复上线后，在后续轮次按新部署版本对比可比样本的耗时与复发情况并汇报是否改善，证据不足不宣称改善。
+
+日常只读巡检须追加升级后恢复复核，调用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py observe` 核对当前线上版本、服务健康、节点回连与长任务运行状态。短暂重排与少量重算可接受，若发现任务丢失、失败、停滞、显著或反复从零重算、需人工重启、重复产出或扣费及结果异常，应判定为恢复缺陷，预期全量重算或语义差异也须逐项核实。个别缺陷按既有流程查重、提单并追踪，发现严重不可用、系统性任务失败、数据损坏风险或升级中断时立即告警并保留现场证据，交由独立人工审阅窗口裁决。本角色严格保持只读边界，严禁自行执行部署、回滚、修改生产配置或外发敏感信息。

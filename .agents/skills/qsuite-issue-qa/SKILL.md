@@ -46,11 +46,21 @@ printf 'claim status=%s, session directory=%s\n' "$qa_claim_status" "$qa_claim_d
 - 认领后执行 `gh issue view <id> --comments`，以本次认领的提测轮次与目标提交为验收对象。后续命令中的 `/absolute/qa-session/claim` 均替换为实际凭据文件路径。
 - 保留一份支持本协议的脚本绝对路径。若测试 worktree 需要检出旧提交，继续使用该脚本操作工单，防止旧版脚本绕过凭据检查。
 - 记录原单的复现步骤、预期不变量，以及 RD 在 `ready-for-qa` 评论中标注的修复/交付 `commit=<sha>`。
-- 若为 `enhancement` 需求单，同时核对 `design-proposal` / `design-approved` 评论引用的 `docs/design/*.md` 设计文档及 Issue 正文中的「最小验收样例」。
+- 仅针对增强类工单执行设计合规核验，逐项核对交付提交中的最新版设计文档及其 SHA-256 校验值，确认 `approval_source` 取值为 human 或 autonomous，同时核查决策依据与最小验收样例是否完整可复现，追溯历史记录时仅采信指向同一文档且来源与校验一致的可信成对留痕。
+- 若核查发现工单已触及人工风险边界却由研发自主放行、实际交付文档版本与已批准记录不符，或缺少有效审批结论，一律不得放行。若当前已认领该工单，须先释放验收锁，再执行 `scripts/gh-issue-flow.sh needs-human <id> --body-file summary.md` 将工单升级转交人工裁决并附明异常原因。
+- 同一工单触发二次验收打回时，须将问题证据、受影响范围、备选方案、推荐利弊与待决问题的 Markdown 建议书原文写入验收报告，交由独立审阅窗口集中收件，绝不在验收对话中等待审批。
 - **独立判断原则**：RD 的根因或实现说明仅用于辅助定位邻近风险面，**不得被 RD 的解释说服而跳过实测**。
 
 ### 步骤 2：精确对齐代码与构建产物
-- 将当前测试 worktree 检出到最新 `origin/main`（或 RD 指定的待测分支），确认 `git merge-base --is-ancestor <fix_sha> HEAD` 成立，记录当前实测 `HEAD` 短哈希。
+
+`target_branch != null`
+
+`git worktree add --detach <qa-dir> origin/main && cd <qa-dir>`
+
+独立 QA 认领后在隔离工作区执行 `scripts/gh-issue-flow.sh qa-prepare <id> --claim "$(cat /absolute/qa-session/claim)"`，基于最新主线与提测分支制备无冲突合并候选，冲突则退回 RD 且严禁强推。验收必须针对该精确合并提交覆盖原场景、邻近边界及集成回归，禁止跳检与自动部署，风险可由 `normal` 上调至 `review` 但不得下调。
+
+仅当主线基线前进导致待验版本过时时，QA 须重新制备集成版本并执行完整重测，严禁复用历史测试报告。若提测分支发生移动或出现合并冲突导致无法制备，调用 `scripts/gh-issue-flow.sh qa-resubmit <id> --claim "$(cat /absolute/qa-session/claim)" --body-file /absolute/summary.md` 写明具体原因退回 RD 重新提交，该情形不计入验收打回。已发布且仅待补录关单的工单只补办关单手续，只有确认发生真实业务验收失败时，才按既有验收失败命令执行打回。
+
 - 重新编译待测二进制（及前端产物 `npm --prefix web run build`，若涉及 Web UI / 静态托管），**显式调用当前 worktree `target/` 下的产物**（注意 `qsuited` 托管本机 `qworker` 时 Debug/Release 构建模式需一致，切勿误调 `$PATH` 中 `~/.local/bin` 的旧版本）。
 
 ### 步骤 3：续期并执行实测
@@ -78,24 +88,14 @@ scripts/gh-issue-flow.sh qa-renew <id> --claim "$(cat /absolute/qa-session/claim
 - 回写前核对本次认领仍有效、提测轮次未变化，实测提交包含目标提交。相同提交重新提测也需要重新验收。
 - `verify-pass` / `verify-fail` 成功后自动释放认领，再清理凭据文件和本轮临时资源。
 - 报告已发布但后续状态操作失败时，保留凭据并重试同一命令，由脚本补完流转。此时不得执行 `qa-release`，也不得切换验收结论或重复累计失败次数。
-- **全部通过**：提交实测报告（自动清空 `status:*` 并以 `completed` 关闭 Issue）：
-  ```bash
-  scripts/gh-issue-flow.sh verify-pass <id> --claim "$(cat /absolute/qa-session/claim)" --commit "$(git rev-parse --short HEAD)" --body-file - <<'EOF'
-  独立验收通过（验证提交 `<sha>`，环境：`<OS/Arch + 沙盒类型>`）。
 
-  - **原复现回归 / 最小验收样例实测**：<简述关键命令/接口实测结果与核对指标>
-  - **扩展边界抽检**：<简述 1~2 个同族边界用例的实测结果>
-  EOF
-  ```
-- **仍可复现、修复不完整或引入回归**：附确定性失败证据打回（脚本在累计第 2 次打回时会自动熔断升级为 `status:needs-human`）：
-  ```bash
-  scripts/gh-issue-flow.sh verify-fail <id> --claim "$(cat /absolute/qa-session/claim)" --commit "$(git rev-parse --short HEAD)" --body-file - <<'EOF'
-  独立验收未通过（验证提交 `<sha>`，环境：`<OS/Arch + 沙盒类型>`）。
+通过后运行 `scripts/gh-issue-flow.sh verify-pass <id> --claim "$(cat /absolute/qa-session/claim)" --commit "$(git rev-parse HEAD)" --release-risk <normal|review> --body-file /absolute/qa.md` 将精确合并提交快进至主线并由脚本写报告关单。失败则运行 `scripts/gh-issue-flow.sh verify-fail <id> --claim "$(cat /absolute/qa-session/claim)" --commit "$(git rev-parse HEAD)" --body-file /absolute/qa.md` 记录结论并退回，不合入且不关单。
 
-  ### 未通过现象与复现
-  <给出在当前提交下依然失败或新暴露问题的精确命令与实际输出>
-  EOF
-  ```
+推送失败须先只读核对远端主线提交与验收报告，确认状态再决定重试，避免重复合并或重复写报告。若报告已落盘而主线未合入，或主线已推进而关单中断，仅针对缺失步骤核实补齐并严禁覆写既有报告或二次合并。
+
+## 首次切换与历史待验单
+
+原有已入主线的历史提测单仅核验原提交与主线归属，不推送主线，不产生新发布资格。每轮额外只读查询 `scripts/gh-issue-flow.sh queue --role review --json` 中的未决发布工单（`kind=release`、`review_version`）。若需首次补验，仅由 QA 在全新隔离工作区检出目标精确完整 SHA，确认变更范围并完成真实运行与全量测试后调用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py attest-baseline <id> --rev <review_version> --body-file /absolute/qa.md` 留证，未通过须写明具体证据。该补验不能代替用户批准或执行发版，也不得干扰普通 QA 队列。
 
 ---
 

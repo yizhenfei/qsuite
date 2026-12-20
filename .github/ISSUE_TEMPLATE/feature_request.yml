@@ -8,7 +8,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        新能力需求经用户确认提交后挂 `status:needs-design` 进入 RD 设计队列：RD 须先在 `docs/design/` 落盘设计文档并切为 `status:design-review`，经用户确认后再转入开发落地与 QA 独立验收。
+        可信增强需求先入 `status:needs-design`，由研发认领并落盘设计。低风险优化由研发自主实施，其余高风险或待决方案挂起至 `status:design-review`。审批与改稿意见仅在绑定的独立审阅对话提交，工单评论不触发审批。
 
   - type: textarea
     id: motivation

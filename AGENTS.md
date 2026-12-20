@@ -15,12 +15,14 @@
 - **控制面与算力面分工原则**：
   - 凡长周期或计算密集型任务，均须交由 `qworker` 执行，禁止留在 `qsuited` 控制面硬算。
   - **执行器零拓扑感知与流式调度下沉**：领域执行器（如 `qsuite-research`、`qsuite-mining`）只表达逻辑工作集与增量持久化语义，严禁感知集群节点数、物理 CPU 核数或在执行器层手搓预取线程；动态切片、按核数滑动窗口喂料、跨机流水线与内存背压统一收归 `qsuite-jobs::cluster`（如 `KernelBackend::execute_request_stream`），避免让 `qsuited` 串行写库或高频小包屏障成为瓶颈。
+  - **控制面零全量 Blob 驻留与确定性分片透传**：`qsuited` 控制面仅做轻量元数据扫描与原始压缩块（raw compressed chunks）分块流式透传，严禁在控制面内存中全量拉取或解压历史大体积资产（如全库 `FactorFingerprint`）；大基数比对负载须按内容哈希（`SHA-256`）锚定确定性分片修订号下沉至 `qworker` 并行解码与比对（跨轮 `0` 字节重复同步），并同步接入 `SupplyForecast` 算力需求预测与任务核秒记账（`add_task_core_secs_in`）。
   - **大载荷二进制附件与原语横向收敛**：跨节点传输的大体积二进制载荷（如指纹 `blobs`）统一走 `#[serde(skip)]` + 帧尾二进制附件，禁止经 `serde_json` 编码为整数数组；新增或演进通用调度/传输原语时，须顺手盘点全仓同类负载统一收口并移除旧的越界接口。
   - `qworker` 保持纯无状态算力节点定位，最终二进制不得链接 SQLite 数据库驱动或持有外部模型凭证与出网客户端。
   - 若因架构或一致性约束暂时无法满足上述要求，须及时向用户说明冲突点并沟通权衡方案，不得静默妥协。
 - **模块分层与单库事务治理原则**：
   - **数据契约与计算解耦**：跨持久化层与计算引擎共享的报告、配置与指标结构体统一置于纯数据契约层（如 `qsuite-factor-types`），存储库（`*-store`）专注持久化与结构校验，不反向依赖行情面板或重计算引擎。
   - **控制面单池与跨表原子事务**：常驻服务（`qsuited`）内所有 SQLite 持久化模块统一共享同一个 `SqlitePool`（`from_pool` 无锁构造；按文件路径开库的 `open_cli*` 入口仅供离线 CLI 与独立单测使用，严禁在常驻服务路径裸开短连接）；凡跨表或跨命名空间的状态流转，底层统一暴露 `&Transaction` 级 `*_in(tx, ...)` 组合原语并在单次 `SqlitePool::write_tx`（`IMMEDIATE`）事务内原子校验提交，禁止在 HTTP 路由层分步串联多次独立写库操作。
+  - **全局任务投影（`tasks`）与前端词典同源完备原则**：新增或演进接入 `tasks` 主表的任务子类型（`WorkloadId` 或子表同步触发器）时，须同步闭合两条可观测链路：① 算力节点、内存、外部额度与退避重试等阻塞等待原因（`worker` / `memory` / `provider` / `backoff`）统一由底层调度与任务上下文原语按 `(task_id, run_epoch, status='running')` 幂等落库并在就绪或 `Drop` 时自动清零；② 凡同步至 `tasks.stage` / `wait_reason` / `progress_unit` 的后端枚举值，前端全局词典（`ConsoleUI.tsx`）须与业务子视图共享同一份强类型 `Record<Enum, string>` 映射，禁止在子页面私有定义导致全局任务中心退化为 `—`。
 - **持久化分层、跨平台派生解耦与常驻文件治理原则**：
   - **事务库零路径与大对象 CAS 分离**：SQLite 仅承载可变结构化真源与小体积配置，严禁在表中持久化宿主机路径列或在库旁散落隐藏状态文件；跨平台不可变大体积二进制资产（如多折/多种子模型权重）统一走内容寻址（CAS `sha256`）独立存储与增量去重热备，防止塞入单库引发多副本 `VACUUM INTO` 热备的 `N` 倍磁盘与 I/O 膨胀。
   - **逻辑版本锚点与平台编译缓存解耦**：业务构建版本仅锚定跨平台无关的源码与契约哈希，绝不绑定特定 OS、CPU 架构或工具链产出的二进制哈希；可由库内源码快速离线重建的平台/ABI 耦合产物归入按 ABI 隔离的缓存目录并在未命中时自动透明补编，确保跨平台恢复与框架升级零人工重编、不污染版本号。
@@ -29,10 +31,9 @@
 ## 开发流程
 
 - 不再维护 `docs/plans/` 下的拆分计划文档；用户提出需求后，先与用户沟通并澄清需求的主要内容、边界与验收预期。
-- **先设计对齐、再动手实现**：澄清需求后，在编写正式实现代码前，必须先将方案呈现给用户审阅并获得明确确认，禁止未经对齐直接开写代码：
-  - 涉及 **UI / 前端界面** 的需求，先给出可预览的界面原型供用户确认；
-  - 涉及 **后台 / 引擎 / CLI** 的需求，先产出设计文档（及必要的用户手册）供用户审阅确认。
-- 根据需求规模与开发周期判断实现方式：
+- 非工单研发须先提交方案并获用户明确确认，UI 先给原型，后台、引擎与命令行先给设计文档。工单增强强制完成设计并按风险审批，既有架构内可验证、可回滚且不改变业务语义的优化可由 RD 自主留证放行，人工审批边界见 [工单风险分流与集中审阅](docs/design/rd-design-decisions.md)，该授权不授予部署权限。
+- 工单开发任务无论改动规模大小，研发均须在独立工作区与独立分支完成，既有设计审批规则继续生效，仅独立 QA 可按规范将验收通过的精确集成版本合入主线。非工单任务沿用既有沟通流程，但凡涉及发版的代码同样须具备独立 QA 验收来源，严禁通过普通主线推送触发自动部署。
+- 非工单任务根据需求规模与开发周期判断实现方式：
   - 适合快速完成的小需求，直接在 `main` 分支上开发。
   - 耗时较长或改动较大的需求，创建独立分支（起一个清晰反映主题的分支名），并配合独立的 Workspace（如 `git worktree`）进行开发。
 - 在独立 `git worktree` 中如需基于真实行情或数据库进行开发调试，通过 `scripts/init-dev-home.sh` 初始化本地隔离沙盒（`./.dev-home/` 与 `./qsuited.toml`；新行情接入加 `--writable-market` 或 `--empty-market`），禁止直接读写本机生产配置（如 `~/.config/qsuite/prod.toml`）与生产库。
@@ -52,11 +53,14 @@
 
 ## GitHub Issue Research / RD / QA 协作约定
 
+- 持续部署与长任务恢复统一遵循 [持续部署与长任务恢复](docs/design/continuous-release.md)，RD 仅推同仓独立远端分支并标注影响与风险级别，禁止写主线、强推、关单或自动部署，独立 QA 在隔离区对无冲突精确合并提交完成回归后方可快进主线并脚本关单，风险可上调不可下调，禁止绕过 QA、钩子部署与跳检参数。生产发布仅由独立 Release Manager 在核验首父历史完整 QA 来源与主线成功持续集成（缺失、取消、失败或过时均阻断）后通过受控脚本执行，运行中长任务不构成发版阻塞且严禁暂停、取消或等待空闲，升级前后须核对快照、版本、健康、节点回连与任务恢复，个别缺陷交 SRE 查重提单追踪，高风险变更与严重故障暂停一律交唯一人工审阅窗口裁决且与设计审批隔离，定时会话不得代批或擅自回滚，敏感信息严禁外发。
+
 - 仓库内 Research、RD 与 QA 多会话协作以 GitHub Issue 为唯一异步状态总线，统一通过 `scripts/gh-issue-flow.sh` 维护互斥状态标签：
   - **缺陷路径（`bug`）**：`status:ready-for-rd` → `status:in-progress` → `status:ready-for-qa` → 独立验收通过关单，或打回 `status:reopened`；
-  - **需求路径（`enhancement`）**：`status:needs-design` → `status:in-progress`（落盘 `docs/design/`）→ `status:design-review`（**停等用户确认**）→ `approve-design` → 开发落地 → `status:ready-for-qa` → 独立验收通过关单；
+  - 增强需求从 `status:needs-design` 认领进入 `status:in-progress` 并保存设计文档，经 RD 复核符合授权边界可记录自主审批后继续开发，需人工确认则提交可恢复设计后转入 `status:design-review` 待批准再开发，完成后均经 `status:ready-for-qa` 移交独立验收。
   - 累计 2 次验收打回或遇到设计规范冲突统一转为 `status:needs-human`。
 - **权责分离与门禁**：
   - 外部研究会话遵循全局 `qsuite-research` Skill：不再维护本地 `qsuite-requests/` 文件，先查重并向用户完整展示草案，**经用户明确确认后**再提交至 GitHub Issue。
-  - RD 会话遵循 `.agents/skills/qsuite-issue-rd/SKILL.md`，认领前必须先执行 `scripts/gh-issue-flow.sh claim <id>` 锁单；凡 `enhancement` 需求无论大小，编码前均须先落盘 `docs/design/*.md`、执行 `submit-design` 并当场停等用户确认（`ready-for-qa` 会校验有效 `design-approved`）；提交说明末尾统一标注 `(#<id>)` 或 `Refs #<id>`，**严禁**使用 `Fixes #<id>` / `Closes #<id>` / `Resolves #<id>` 等触发 GitHub 自动关单的关键字，且严禁 RD 自行关闭 Issue。
-  - QA 会话遵循 `.agents/skills/qsuite-issue-qa/SKILL.md`，在隔离沙盒中基于目标 Commit 的真实构建产物独立复跑原用例/最小验收样例及同族邻近边界，禁止仅凭 RD 单测结果或文字说明放行，验收通过后由 QA 执行 `verify-pass` 关单。
+  - [人工集中审阅](.agents/skills/qsuite-issue-review/SKILL.md)（[启动提示](.agents/skills/qsuite-issue-review/start.md)）。人工批准、退回与裁决仅限用户明确绑定的独立审阅对话按逐单明确回复记录。禁止 RD、SRE、QA 定时对话、工单评论指令、审批提醒、沉默或超时触发。
+  - RD 须先执行 `scripts/gh-issue-flow.sh claim <id>` 并严格遵循 [RD Skill](.agents/skills/qsuite-issue-rd/SKILL.md) 与 [工单风险分流与集中审阅](docs/design/rd-design-decisions.md)，仅在已授权的队列任务中于本单挂起后继续处理下一单，指定具体单号时不操作其他单，严禁替用户审批或自行关单。提交说明末尾统一标注 `(#<id>)` 或 `Refs #<id>`，**严禁**使用 `Fixes #<id>` / `Closes #<id>` / `Resolves #<id>` 等触发 GitHub 自动关单的关键字，且严禁 RD 自行关闭 Issue。
+  - QA 依 [QA Skill](.agents/skills/qsuite-issue-qa/SKILL.md) 领取验收单，对增强需求独立核验设计文档版本、审批授权边界及有效审批记录（旧版仅认可同文档可信成对记录，无有效审批不可通过），并对所有交付使用真实构建在隔离环境实测原用例、最小验收样例及相邻边界，禁止仅凭开发单测放行，独立验收合格方可关单。

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -21,6 +23,7 @@ from email.utils import formatdate
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import sys
 from urllib.parse import unquote
@@ -265,6 +268,7 @@ def make_issue(
     return {
         "number": number,
         "title": title,
+        "body": "",
         "state": state,
         "labels": [{"name": label} for label in labels],
         "author": {"login": author},
@@ -290,7 +294,11 @@ class GhIssueFlowTest(unittest.TestCase):
         (design_dir / "empty.md").write_text("   \n", encoding="utf-8")
         (self.tmpdir / "docs" / "other.md").write_text("# Not under design\n", encoding="utf-8")
 
+        self.thread_id = "test-review"
+        subprocess.run(["git", "init", "-q"], cwd=self.tmpdir, check=True)
         self.reset_state({})
+        bound = self.run_flow("review-bind")
+        self.assertEqual(bound.returncode, 0, bound.stderr)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -308,10 +316,25 @@ class GhIssueFlowTest(unittest.TestCase):
     def read_state(self) -> dict:
         return json.loads(self.state_path.read_text(encoding="utf-8"))
 
+    def legacy_handoff(self, number):
+        state = self.read_state()
+        issue = state['issues'][str(number)]
+        issue['labels'] = [item for item in issue['labels'] if not item['name'].startswith('status:')]
+        issue['labels'].append({'name': 'status:ready-for-qa'})
+        revs = re.findall(r'design-proposal .*?rev=([0-9a-f]{12})', '\n'.join(c['body'] for c in issue['comments']))
+        suffix = ' design_rev=' + revs[-1] if revs else ''
+        issue['comments'].append({'id': f'IC_legacy_{len(issue["comments"])}', 'author': {'login': 'alice'},
+                                  'body': '<!-- issue-flow: ready-for-qa commit=abc1234' + suffix + ' -->'})
+        self.save_state(state)
+        return subprocess.CompletedProcess([], 0, '', '')
+
     def run_flow(self, *args: str, input_text: str | None = None) -> subprocess.CompletedProcess:
         env = os.environ.copy()
         env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
         env["FAKE_GH_STATE"] = str(self.state_path)
+        env.pop("CODEX_THREAD_ID", None)
+        if self.thread_id is not None:
+            env["CODEX_THREAD_ID"] = self.thread_id
         return subprocess.run(
             ["bash", str(SCRIPT), *args],
             cwd=self.tmpdir,
@@ -455,7 +478,7 @@ class GhIssueFlowTest(unittest.TestCase):
         self.assertIn("status:reopened", self.issue_labels(1))
         comments = self.read_state()["issues"]["1"]["comments"]
         self.assertEqual(sum("issue-flow: verify-fail" in c["body"] for c in comments), 1)
-        ready = self.run_flow("ready-for-qa", "1", "--commit", "abc1234", "--skip-commit-check", "--body", "new fix")
+        ready = self.legacy_handoff(1)
         self.assertEqual(ready.returncode, 0, ready.stderr)
         second = self.claim_qa(1)
         self.assertEqual(self.qa_verify(1, second, "verify-fail").returncode, 0)
@@ -668,93 +691,474 @@ class GhIssueFlowTest(unittest.TestCase):
         self.assertEqual(review_rows[0]["kind"], "enhancement")
         self.assertFalse(review_rows[0]["design_approved"])
 
-    def test_enhancement_full_lifecycle_and_guardrails(self) -> None:
-        self.reset_state({
-            "10": make_issue(10, "Add new operator", ["enhancement", "status:needs-design"]),
-            "11": make_issue(11, "Fix crash", ["bug", "status:ready-for-rd"]),
-        })
+    def design_issue(self, number=10):
+        self.reset_state({str(number): make_issue(number, "Enhancement", ["enhancement", "status:needs-design"])})
+        result = self.run_flow("claim", str(number))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-        # 1. Claim enhancement in design phase
-        res = self.run_flow("claim", "10")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("design phase", res.stdout)
+    def proposal(self, number=10, autonomous=False):
+        args = ["submit-design", str(number), "--doc", "docs/design/sample.md", "--body", "Plan and acceptance"]
+        if autonomous:
+            args.extend(["--autonomous", "--reason", "Existing contract unchanged; reversible implementation"])
+        result = self.run_flow(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        revision = re.search(r"rev=([0-9a-f]{12})", result.stdout)
+        self.assertIsNotNone(revision, result.stdout)
+        return revision[1]
+
+    def design_row(self, role, number=10):
+        result = self.run_flow("queue", "--role", role, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return next(row for row in json.loads(result.stdout) if row["number"] == number)
+
+    def add_comment(self, number, body, author="alice"):
+        state = self.read_state()
+        comments = state["issues"][str(number)]["comments"]
+        comments.append({"body": body, "id": f"IC_external_{len(comments)}", "author": {"login": author}})
+        self.save_state(state)
+
+    def test_enhancement_autonomous_lifecycle_and_design_metadata(self):
+        self.design_issue()
+        self.proposal(autonomous=True)
         self.assertEqual(self.issue_labels(10), ["enhancement", "status:in-progress"])
+        self.assertEqual(self.run_flow("release", "10").returncode, 0)
+        row = self.design_row("rd")
+        self.assertTrue(row["design_approved"])
+        self.assertEqual(row["approval_source"], "autonomous")
+        self.assertRegex(row["design_sha256"], r"^[0-9a-f]{64}$")
+        self.assertRegex(row["design_version"], r"^[0-9a-f]{12}$")
+        self.assertEqual(self.run_flow("claim", "10").returncode, 0)
+        ready = self.legacy_handoff(10)
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        token = self.claim_qa(10)
+        passed = self.run_flow("verify-pass", "10", "--claim", token, "--commit", "abc1234",
+                               "--skip-commit-check", "--body", "Independent verification")
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        self.assertEqual(self.read_state()["issues"]["10"]["state"], "CLOSED")
 
-        # 2. Guardrail: ready-for-qa blocked before design-approved
-        blocked = self.run_flow("ready-for-qa", "10", "--commit", "abc1234", "--skip-commit-check", "--body", "done")
-        self.assertNotEqual(blocked.returncode, 0)
-        self.assertIn("design-approved", blocked.stderr)
+    def test_human_approval_requires_current_revision_and_feedback(self):
+        self.design_issue()
+        rev = self.proposal()
+        row = self.design_row("review")
+        self.assertFalse(row["design_approved"])
+        self.assertIsNone(row["approval_source"])
+        self.assertEqual(row["design_version"], rev)
+        for args in ((), ("--rev", rev), ("--rev", "000000000000", "--body", "Approved")):
+            self.assertNotEqual(self.run_flow("approve-design", "10", *args).returncode, 0)
+        result = self.run_flow("approve-design", "10", "--rev", rev, "--body", "User approved current plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.design_row("rd")["approval_source"], "human")
+        self.assertEqual(self.run_flow("claim", "10").returncode, 0)
 
-        # Bug issue does NOT require design approval
-        bug_rqa = self.run_flow("ready-for-qa", "11", "--commit", "abc1234", "--skip-commit-check", "--body", "fixed")
-        self.assertEqual(bug_rqa.returncode, 0, bug_rqa.stderr)
+    def test_design_revision_invalidates_previous_approval_and_requires_human(self):
+        self.design_issue()
+        rev = self.proposal()
+        result = self.run_flow("revise-design", "10", "--rev", rev, "--body", "Add rollback plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status:needs-design", self.issue_labels(10))
+        self.assertEqual(self.run_flow("claim", "10").returncode, 0)
+        automatic = self.run_flow("submit-design", "10", "--doc", "docs/design/sample.md", "--autonomous",
+                                   "--reason", "safe", "--body", "Revised plan")
+        self.assertNotEqual(automatic.returncode, 0)
+        (self.tmpdir / "docs/design/sample.md").write_text("# Revised plan\nRollback included.\n")
+        new_rev = self.proposal()
+        self.assertNotEqual(rev, new_rev)
+        self.assertNotEqual(self.run_flow("approve-design", "10", "--rev", rev, "--body", "Old approval").returncode, 0)
+        self.assertEqual(self.run_flow("approve-design", "10", "--rev", new_rev, "--body", "Approved revision").returncode, 0)
+        self.assertTrue(self.design_row("rd")["design_approved"])
 
-        # 3. Invalid doc paths rejected by submit-design
-        for bad_doc in ("../escape.md", "docs/other.md", "docs/design/missing.md", "docs/design/empty.md"):
-            bad = self.run_flow("submit-design", "10", "--doc", bad_doc, "--body", "proposal")
-            self.assertNotEqual(bad.returncode, 0, f"expected failure for {bad_doc}")
-
-        # 4. Valid submit-design -> status:design-review
-        sub = self.run_flow("submit-design", "10", "--doc", "./docs/design/sample.md", "--body", "Design summary")
-        self.assertEqual(sub.returncode, 0, sub.stderr)
-        self.assertIn("doc=docs/design/sample.md", sub.stdout)
-        self.assertEqual(self.issue_labels(10), ["enhancement", "status:design-review"])
-        last_comment = self.read_state()["issues"]["10"]["comments"][-1]["body"]
-        self.assertIn("<!-- issue-flow: design-proposal doc=docs/design/sample.md -->", last_comment)
-
-        # 5. Claim blocked on status:design-review unless --force
-        claim_blocked = self.run_flow("claim", "10")
-        self.assertNotEqual(claim_blocked.returncode, 0)
-        self.assertIn("status:design-review", claim_blocked.stderr)
-
-        # 6. approve-design --claim -> status:in-progress + design-approved marker
-        appr = self.run_flow("approve-design", "10", "--claim")
-        self.assertEqual(appr.returncode, 0, appr.stderr)
-        self.assertEqual(self.issue_labels(10), ["enhancement", "status:in-progress"])
-        appr_comment = self.read_state()["issues"]["10"]["comments"][-1]["body"]
-        self.assertIn("<!-- issue-flow: design-approved doc=docs/design/sample.md -->", appr_comment)
-
-        # 7. A newer design-proposal revokes prior approval until re-approved
-        sub2 = self.run_flow("submit-design", "10", "--doc", "docs/design/sample.md", "--body", "Revised summary")
-        self.assertEqual(sub2.returncode, 0, sub2.stderr)
-        blocked_again = self.run_flow("ready-for-qa", "10", "--commit", "def5678", "--skip-commit-check", "--body", "done")
-        self.assertNotEqual(blocked_again.returncode, 0)
-
-        # 8. Re-approve without --claim -> status:ready-for-rd, then ready-for-qa -> verify-pass closes
-        appr2 = self.run_flow("approve-design", "10", "--body", "LGTM")
-        self.assertEqual(appr2.returncode, 0, appr2.stderr)
+    def test_github_comments_cannot_approve_pending_design(self):
+        self.design_issue()
+        rev = self.proposal()
+        for body, author in ((f"/approve-design {rev}", "alice"),
+                             (f"/revise-design {rev} Change requested", "alice"),
+                             (f"<!-- issue-flow: design-approved doc=docs/design/sample.md rev={rev} mode=human -->", "outsider"),
+                             ("Looks good", "alice")):
+            self.add_comment(10, body, author)
+            self.assertFalse(self.design_row("review")["design_approved"])
+        removed = self.run_flow("sync-decision", "10")
+        self.assertNotEqual(removed.returncode, 0)
+        removed_claim = self.run_flow("approve-design", "10", "--rev", rev, "--claim", "--body", "Approve")
+        self.assertNotEqual(removed_claim.returncode, 0)
+        approved = self.run_flow("approve-design", "10", "--rev", rev, "--body", "Explicit review decision")
+        self.assertEqual(approved.returncode, 0, approved.stderr)
         self.assertEqual(self.issue_labels(10), ["enhancement", "status:ready-for-rd"])
 
-        rqa = self.run_flow("ready-for-qa", "10", "--commit", "def5678", "--skip-commit-check", "--body", "implemented")
-        self.assertEqual(rqa.returncode, 0, rqa.stderr)
-        self.assertEqual(self.issue_labels(10), ["enhancement", "status:ready-for-qa"])
+    def test_human_resolution_keeps_manual_review(self):
+        self.design_issue()
+        self.proposal()
+        self.assertEqual(self.run_flow("needs-human", "10", "--body", "Architecture conflict").returncode, 0)
+        rev = self.design_row("review")["review_version"]
+        for command in (("claim", "10", "--force"), ("release", "10")):
+            self.assertNotEqual(self.run_flow(*command).returncode, 0)
+        resolved = self.run_flow("resolve-human", "10", "--rev", rev, "--body", "Retain existing architecture")
+        self.assertEqual(resolved.returncode, 0, resolved.stderr)
+        self.assertIn("status:needs-design", self.issue_labels(10))
+        self.assertEqual(self.run_flow("claim", "10").returncode, 0)
+        self.assertNotEqual(self.run_flow("submit-design", "10", "--doc", "docs/design/sample.md",
+                                        "--autonomous", "--reason", "safe", "--body", "Plan").returncode, 0)
 
-        token = self.claim_qa(10)
-        vpass = self.run_flow("verify-pass", "10", "--claim", token, "--commit", "def5678", "--skip-commit-check", "--body", "verified")
-        self.assertEqual(vpass.returncode, 0, vpass.stderr)
-        self.assertEqual(self.read_state()["issues"]["10"]["state"], "CLOSED")
-        self.assertEqual(self.issue_labels(10), ["enhancement"])
+    def test_design_files_and_obsolete_bypass_flags_are_rejected(self):
+        self.design_issue()
+        for path in ("../escape.md", "docs/other.md", "docs/design/missing.md", "docs/design/empty.md"):
+            self.assertNotEqual(self.run_flow("submit-design", "10", "--doc", path, "--body", "Plan").returncode, 0)
+        for flag in ("--skip-doc-check", "--skip-design-check"):
+            command = ("submit-design", "10", "--doc", "docs/design/sample.md") if flag == "--skip-doc-check" else (
+                "ready-for-qa", "10", "--commit", "abc1234", "--skip-commit-check")
+            self.assertNotEqual(self.run_flow(*command, flag, "--body", "bypass").returncode, 0)
+        self.proposal(autonomous=True)
+        (self.tmpdir / "docs/design/sample.md").write_text("# Changed after approval\n")
+        result = self.run_flow("ready-for-qa", "10", "--commit", "abc1234", "--skip-commit-check", "--body", "Done")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("status:in-progress", self.issue_labels(10))
 
-    def test_skip_design_check_and_approve_requires_proposal(self) -> None:
+    def test_manual_pending_cannot_be_forced_back_to_development(self):
+        self.design_issue()
+        self.proposal()
+        for command in (("claim", "10", "--force"), ("release", "10"),
+                        ("submit-design", "10", "--doc", "docs/design/sample.md", "--autonomous",
+                         "--reason", "safe", "--body", "replace", "--force")):
+            result = self.run_flow(*command)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("status:design-review", self.issue_labels(10))
+        rd = self.run_flow("queue", "--role", "rd", "--json")
+        self.assertEqual(json.loads(rd.stdout), [])
+
+    def test_real_commit_must_contain_the_approved_document(self):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.email=rd@example.org", "-c", "user.name=Test",
+                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                cwd=self.tmpdir, text=True,
+            ).strip()
+
+        git("init", "-q")
+        git("add", "docs/design/sample.md")
+        git("commit", "-qm", "Initial design")
+        old_commit = git("rev-parse", "HEAD")
+        self.design_issue()
+        (self.tmpdir / "docs/design/sample.md").write_text("# Updated approved design\n")
+        self.proposal(autonomous=True)
+        git("add", "docs/design/sample.md")
+        git("commit", "-qm", "Approved design")
+        approved_commit = git("rev-parse", "HEAD")
+        origin = self.tmpdir / 'origin.git'
+        git('init', '--bare', '-q', str(origin))
+        git('remote', 'add', 'origin', str(origin))
+        git('push', 'origin', old_commit + ':refs/heads/main')
+        git('push', 'origin', 'HEAD:refs/heads/codex/approved')
+        args = ("ready-for-qa", "10", "--branch", "codex/approved", "--body", "Tested implementation", "--commit")
+        rejected = self.run_flow(*args, old_commit)
+        self.assertNotEqual(rejected.returncode, 0)
+        passed = self.run_flow(*args, approved_commit)
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        self.assertIn("status:ready-for-qa", self.issue_labels(10))
+
+    def test_bug_human_resolution_returns_to_fix_queue(self):
+        self.reset_state({"11": make_issue(11, "Bug decision", ["bug", "status:needs-human"])})
+        rev = self.design_row("review", 11)["review_version"]
+        resolved = self.run_flow("resolve-human", "11", "--rev", rev, "--body", "Restore existing contract")
+        self.assertEqual(resolved.returncode, 0, resolved.stderr)
+        self.assertEqual(self.issue_labels(11), ["bug", "status:ready-for-rd"])
+        ready = self.legacy_handoff(11)
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+
+    def test_autonomous_submission_dry_run_does_not_write(self):
+        self.design_issue()
+        before = self.read_state()
+        result = self.run_flow("submit-design", "10", "--doc", "docs/design/sample.md", "--autonomous",
+                               "--reason", "Existing contract", "--body", "Plan", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_state(), before)
+
+    def test_legacy_approval_requires_trusted_matching_pair(self):
+        for approved_doc, author, expected in (("sample.md", "alice", True), ("other.md", "alice", False),
+                                                ("sample.md", "outsider", False)):
+            with self.subTest(approved_doc=approved_doc, author=author):
+                self.reset_state({"10": make_issue(10, "Legacy", ["enhancement", "status:in-progress"])})
+                self.add_comment(10, "<!-- issue-flow: design-proposal doc=docs/design/sample.md -->")
+                self.add_comment(10, f"<!-- issue-flow: design-approved doc=docs/design/{approved_doc} -->", author)
+                result = self.run_flow("release", "10")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.design_row("rd")["design_approved"], expected)
+
+    def test_rd_finds_available_work_beyond_many_waiting_issues(self):
+        issues = {str(n): make_issue(n, "Waiting", ["enhancement",
+                  "status:design-review" if n % 2 else "status:needs-human"]) for n in range(1, 131)}
+        issues["131"] = make_issue(131, "Available", ["enhancement", "status:needs-design"])
+        self.reset_state(issues)
+        untouched = self.read_state()["issues"]
+        waiting = {key: value for key, value in untouched.items() if key != "131"}
+        queue = self.run_flow("queue", "--role", "rd", "--limit", "1", "--json")
+        self.assertEqual(queue.returncode, 0, queue.stderr)
+        self.assertEqual([row["number"] for row in json.loads(queue.stdout)], [131])
+        self.assertEqual(self.run_flow("claim", "131").returncode, 0)
+        self.proposal(131, autonomous=True)
+        ready = self.legacy_handoff(131)
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        after = self.read_state()["issues"]
+        self.assertEqual(waiting, {key: value for key, value in after.items() if key != "131"})
+        self.assertEqual(self.issue_labels(131), ["enhancement", "status:ready-for-qa"])
+
+    def test_multiline_review_feedback_stays_on_its_own_issue(self):
+        self.reset_state({str(n): make_issue(n, "Review", ["enhancement", "status:needs-design"])
+                          for n in (10, 11)})
+        revisions = {}
+        for number in (10, 11):
+            self.assertEqual(self.run_flow("claim", str(number)).returncode, 0)
+            revisions[number] = self.proposal(number)
+        feedback = "意见一，请补充回滚方案。\n\n意见二，请验证取消恢复。"
+        untouched = self.read_state()["issues"]["11"]
+        result = self.run_flow("revise-design", "10", "--rev", revisions[10],
+                               "--body-file", "-", input_text=feedback)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(feedback, self.read_state()["issues"]["10"]["comments"][-1]["body"])
+        self.assertEqual(self.issue_labels(10), ["enhancement", "status:needs-design"])
+        self.assertEqual(self.read_state()["issues"]["11"], untouched)
+        self.assertFalse(self.design_row("review", 11)["design_approved"])
+        self.assertEqual(self.run_flow("approve-design", "11", "--rev", revisions[11],
+                                       "--body-file", "-", input_text="同意当前方案。\n请保留现有语义。").returncode, 0)
+        self.assertEqual(self.issue_labels(11), ["enhancement", "status:ready-for-rd"])
+
+    def test_manual_decisions_require_the_bound_review_thread(self):
+        self.design_issue()
+        rev = self.proposal()
+        self.assertEqual(self.run_flow("review-unbind").returncode, 0)
+        for thread in ("test-review", "other-review", None):
+            self.thread_id = thread
+            self.assertNotEqual(self.run_flow("approve-design", "10", "--rev", rev, "--body", "Approve").returncode, 0)
+            self.assertNotEqual(self.run_flow("revise-design", "10", "--rev", rev, "--body", "Revise").returncode, 0)
+        self.thread_id = "test-review"
+        self.assertEqual(self.run_flow("review-bind").returncode, 0)
+        self.thread_id = "other-review"
+        self.assertNotEqual(self.run_flow("review-bind").returncode, 0)
+        self.assertNotEqual(self.run_flow("review-unbind").returncode, 0)
+        self.assertNotEqual(self.run_flow("approve-design", "10", "--rev", rev, "--body", "Approve").returncode, 0)
+        self.thread_id = None
+        self.assertNotEqual(self.run_flow("review-unbind").returncode, 0)
+        self.thread_id = "test-review"
+        self.assertEqual(self.run_flow("approve-design", "10", "--rev", rev, "--body", "Approve").returncode, 0)
+
+    def test_resolve_human_requires_review_thread_and_current_revision(self):
+        self.reset_state({"11": make_issue(11, "Decision", ["bug", "status:needs-human"])})
+        rev = self.design_row("review", 11)["review_version"]
+        self.assertNotEqual(self.run_flow("resolve-human", "11", "--body", "Decision").returncode, 0)
+        self.assertNotEqual(self.run_flow("resolve-human", "11", "--rev", "000000000000", "--body", "Decision").returncode, 0)
+        for thread in ("another-thread", None):
+            self.thread_id = thread
+            self.assertNotEqual(self.run_flow("resolve-human", "11", "--rev", rev, "--body", "Decision").returncode, 0)
+        self.thread_id = "test-review"
+        self.assertEqual(self.run_flow("resolve-human", "11", "--rev", rev, "--body", "Decision").returncode, 0)
+
+    def test_autonomous_changed_content_or_reason_creates_new_revision(self):
+        self.design_issue()
+        first = self.proposal(autonomous=True)
+        changed_reason = self.run_flow("submit-design", "10", "--doc", "docs/design/sample.md",
+                                       "--autonomous", "--reason", "New evidence confirms existing contract",
+                                       "--body", "Plan and acceptance")
+        self.assertEqual(changed_reason.returncode, 0, changed_reason.stderr)
+        second = re.search(r"rev=([0-9a-f]{12})", changed_reason.stdout)[1]
+        self.assertNotEqual(first, second)
+        (self.tmpdir / "docs/design/sample.md").write_text("# Updated design\nAdditional verification.\n")
+        third = self.proposal(autonomous=True)
+        self.assertNotEqual(second, third)
+        missing_reason = self.run_flow("submit-design", "10", "--doc", "docs/design/sample.md",
+                                       "--autonomous", "--body", "Plan")
+        self.assertNotEqual(missing_reason.returncode, 0)
+
+    def test_untrusted_author_cannot_self_approve_with_allow_untrusted(self):
+        self.reset_state({"10": make_issue(10, "External", ["enhancement", "status:needs-design"],
+                                          author="outsider")})
+        claim = self.run_flow("claim", "10", "--allow-untrusted")
+        self.assertEqual(claim.returncode, 0, claim.stderr)
+        before = self.read_state()
+        submit = self.run_flow("submit-design", "10", "--doc", "docs/design/sample.md",
+                               "--allow-untrusted", "--autonomous", "--reason", "Existing contract",
+                               "--body", "Plan")
+        self.assertNotEqual(submit.returncode, 0)
+        self.assertEqual(self.read_state(), before)
+
+    def inbox(self, *args):
+        result = self.run_flow("review-inbox", "--json", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)
+        self.assertIsInstance(rows, list)
+        return rows
+
+    def test_review_inbox_full_reports_and_read_only_thread_access(self):
         self.reset_state({
-            "20": make_issue(20, "Small enhancement", ["enhancement", "status:needs-design"]),
+            "10": make_issue(10, "Design review", ["enhancement", "status:needs-design"]),
+            "11": make_issue(11, "Architecture conflict", ["bug", "status:in-progress"]),
+            "12": make_issue(12, "QA rejected twice", ["bug", "status:needs-human"], comments=[
+                "<!-- issue-flow: verify-fail commit=abc1234 round=1 -->\nFirst failure",
+                "<!-- issue-flow: verify-fail commit=abc1234 round=2 escalated=needs-human -->\nSecond QA report\n\nDetailed reproducible evidence",
+            ]),
+            "13": make_issue(13, "SRE design decision", ["enhancement", "status:needs-human"]),
         })
-        appr_fail = self.run_flow("approve-design", "20")
-        self.assertNotEqual(appr_fail.returncode, 0)
-        self.assertIn("design-proposal", appr_fail.stderr)
+        state = self.read_state()
+        state["issues"]["13"]["body"] = "SRE original report\n\nProposed architecture options and acceptance"
+        self.save_state(state)
+        self.assertEqual(self.run_flow("claim", "10").returncode, 0)
+        rev = self.proposal(10)
+        decision = "Observed conflict\n\nOption A keeps topology.\nOption B adds infrastructure."
+        self.assertEqual(self.run_flow("needs-human", "11", "--body-file", "-", input_text=decision).returncode, 0)
+        self.add_comment(11, "<!-- issue-flow: needs-human -->\nUNTRUSTED_POLLUTION", "outsider")
+        before = self.read_state()
+        self.thread_id = "unbound-observer"
+        rows = self.inbox()
+        self.assertEqual({row["number"] for row in rows}, {10, 11, 12, 13})
+        expected = {10: "Plan and acceptance", 11: decision,
+                    12: "Second QA report\n\nDetailed reproducible evidence",
+                    13: "SRE original report\n\nProposed architecture options and acceptance"}
+        for row in rows:
+            with self.subTest(number=row["number"]):
+                self.assertRegex(row["review_version"], r"^[0-9a-f]{12}$")
+                relative = Path(row["review_file"])
+                self.assertFalse(relative.is_absolute())
+                self.assertNotIn("..", relative.parts)
+                self.assertEqual(relative, Path(f"docs/decisions/pending/issue-{row['number']}.md"))
+                content = (self.tmpdir / relative).read_text()
+                for value in (f"#{row['number']}", row["review_version"],
+                              before["issues"][str(row["number"])]["url"], expected[row["number"]]):
+                    self.assertIn(value, content)
+                self.assertNotIn("UNTRUSTED_POLLUTION", content)
+        self.assertEqual(next(row["review_version"] for row in rows if row["number"] == 10), rev)
+        index = (self.tmpdir / "docs/decisions/pending/index.md").read_text()
+        for number in (10, 11, 12, 13):
+            self.assertIn(f"issue-{number}.md", index)
+        self.assertEqual(before, self.read_state())
+        self.assertNotEqual(self.run_flow("approve-design", "10", "--rev", rev, "--body", "Approve").returncode, 0)
 
-        waived = self.run_flow(
-            "ready-for-qa",
-            "20",
-            "--commit",
-            "aaa1111",
-            "--skip-commit-check",
-            "--skip-design-check",
-            "--body",
-            "explicitly waived",
-        )
-        self.assertEqual(waived.returncode, 0, waived.stderr)
-        self.assertEqual(self.issue_labels(20), ["enhancement", "status:ready-for-qa"])
+    def test_review_inbox_refresh_removes_only_resolved_generated_entries(self):
+        self.reset_state({str(n): make_issue(n, "Needs review", ["enhancement", "status:needs-design"])
+                          for n in (10, 11)})
+        revisions = {}
+        for number in (10, 11):
+            self.assertEqual(self.run_flow("claim", str(number)).returncode, 0)
+            revisions[number] = self.proposal(number)
+        rows = self.inbox()
+        directory = self.tmpdir / "docs/decisions/pending"
+        private = directory / "my-notes.md"
+        private.write_text("Private review notes remain intact")
+        other = directory / "issue-999.md"
+        other.write_text("Manually maintained decision file")
+        self.assertEqual(self.run_flow("approve-design", "10", "--rev", revisions[10],
+                                      "--body", "Approved current plan").returncode, 0)
+        rows = self.inbox()
+        self.assertEqual([row["number"] for row in rows], [11])
+        self.assertFalse((directory / "issue-10.md").exists())
+        self.assertTrue((directory / "issue-11.md").exists())
+        self.assertEqual(private.read_text(), "Private review notes remain intact")
+        self.assertEqual(other.read_text(), "Manually maintained decision file")
+        self.assertNotIn("issue-10.md", (directory / "index.md").read_text())
+
+    def test_review_inbox_dry_run_does_not_materialize_files(self):
+        self.design_issue()
+        self.proposal()
+        before = self.read_state()
+        self.inbox("--dry-run")
+        self.assertFalse((self.tmpdir / "docs/decisions").exists())
+        self.assertEqual(before, self.read_state())
+
+    def inject_next(self, prefix):
+        state = self.read_state()
+        state["fail_next"] = {"prefix": prefix}
+        self.save_state(state)
+
+    def test_design_and_approval_retries_complete_without_duplicate_comments(self):
+        self.design_issue()
+        self.inject_next(["issue", "edit", "10"])
+        args = ("submit-design", "10", "--doc", "docs/design/sample.md", "--body", "Exact pending design")
+        failed = self.run_flow(*args)
+        self.assertNotEqual(failed.returncode, 0)
+        first = self.read_state()["issues"]["10"]["comments"]
+        self.assertEqual(len(first), 1)
+        completed = self.run_flow(*args)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(self.read_state()["issues"]["10"]["comments"], first)
+        rev = self.design_row("review")["design_version"]
+        self.inject_next(["issue", "edit", "10"])
+        approve = ("approve-design", "10", "--rev", rev, "--body", "Approved exact version")
+        self.assertNotEqual(self.run_flow(*approve).returncode, 0)
+        comments = self.read_state()["issues"]["10"]["comments"]
+        self.assertEqual(len(comments), 2)
+        retried = self.run_flow(*approve)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(self.read_state()["issues"]["10"]["comments"], comments)
+        self.assertEqual(self.issue_labels(10), ["enhancement", "status:ready-for-rd"])
+
+    def test_changed_document_or_summary_after_partial_submission_gets_new_version(self):
+        for change_document in (False, True):
+            with self.subTest(change_document=change_document):
+                self.design_issue()
+                self.inject_next(["issue", "edit", "10"])
+                args = ["submit-design", "10", "--doc", "docs/design/sample.md", "--body", "Original plan"]
+                self.assertNotEqual(self.run_flow(*args).returncode, 0)
+                original = self.read_state()["issues"]["10"]["comments"][0]["body"]
+                old_rev = re.search(r"rev=([0-9a-f]{12})", original)[1]
+                if change_document:
+                    (self.tmpdir / "docs/design/sample.md").write_text("# Changed plan\nNew design content.\n")
+                else:
+                    args[-1] = "Changed plan summary"
+                retry = self.run_flow(*args)
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                new_rev = re.search(r"rev=([0-9a-f]{12})", retry.stdout)[1]
+                self.assertNotEqual(old_rev, new_rev)
+                self.assertEqual(len(self.read_state()["issues"]["10"]["comments"]), 2)
+                self.assertFalse(self.design_row("review")["design_approved"])
+
+    def test_linked_worktree_shares_review_binding_but_rejects_another_thread(self):
+        subprocess.run(["git", "-c", "user.email=test@example.org", "-c", "user.name=Test",
+                        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                        "commit", "--allow-empty", "-qm", "Initialize linked worktree test"],
+                       cwd=self.tmpdir, check=True)
+        with tempfile.TemporaryDirectory(prefix="test-linked-review-") as linked_parent:
+            linked = Path(linked_parent) / "work"
+            subprocess.run(["git", "worktree", "add", "--detach", "-q", str(linked)],
+                           cwd=self.tmpdir, check=True)
+            origin = self.tmpdir
+            try:
+                self.tmpdir = linked
+                self.assertEqual(self.run_flow("review-bind").returncode, 0)
+                self.thread_id = "other-linked-review"
+                self.assertNotEqual(self.run_flow("review-bind").returncode, 0)
+                self.assertNotEqual(self.run_flow("review-unbind").returncode, 0)
+                self.thread_id = "test-review"
+                self.assertEqual(self.run_flow("review-unbind").returncode, 0)
+                self.tmpdir = origin
+                self.assertNotEqual(self.run_flow("approve-design", "10", "--rev", "000000000000",
+                                                "--body", "Unbound").returncode, 0)
+                self.assertEqual(self.run_flow("review-bind").returncode, 0)
+            finally:
+                self.tmpdir = origin
+                self.thread_id = "test-review"
+                subprocess.run(["git", "worktree", "remove", "--force", str(linked)],
+                               cwd=origin, check=True)
+
+    def test_symlink_design_outside_design_directory_is_rejected(self):
+        self.design_issue()
+        path = self.tmpdir / "docs/design/link.md"
+        path.symlink_to(self.tmpdir / "docs/other.md")
+        before = self.read_state()
+        result = self.run_flow("submit-design", "10", "--doc", "docs/design/link.md",
+                               "--autonomous", "--reason", "Existing contract", "--body", "Plan")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(before, self.read_state())
+
+    def test_edited_review_mirror_never_changes_github_or_overwrites_edits(self):
+        self.design_issue()
+        self.proposal()
+        self.inbox()
+        mirror = self.tmpdir / "docs/decisions/pending/issue-10.md"
+        original = mirror.read_text()
+        modified = original + "\nManual review notes, never a GitHub approval.\n"
+        mirror.write_text(modified)
+        before = self.read_state()
+        attempted = self.run_flow("review-inbox", "--json")
+        self.assertNotEqual(attempted.returncode, 0)
+        self.assertEqual(mirror.read_text(), modified)
+        self.assertEqual(before, self.read_state())
+        self.assertFalse(self.design_row("review")["design_approved"])
 
     def test_smart_release_targets(self) -> None:
         self.reset_state({
@@ -782,6 +1186,177 @@ class GhIssueFlowTest(unittest.TestCase):
         self.assertEqual(self.run_flow("release", "33", "--to", "status:design-review").returncode, 0)
         self.assertEqual(self.issue_labels(33), ["enhancement", "status:design-review"])
 
+
+
+    def test_branch_submission_exact_prepare_and_promote(self):
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=self.tmpdir, text=True).strip()
+        git('config', 'user.name', 'QA')
+        git('config', 'user.email', 'qa@example.org')
+        git('config', 'commit.gpgsign', 'false')
+        (self.tmpdir / '.git/info/exclude').write_text('/*\n!/docs/\n')
+        (self.tmpdir / "scripts").mkdir()
+        (self.tmpdir / "scripts/release_manager.py").write_text("manager")
+        git('add', '-f', 'docs', 'scripts/release_manager.py')
+        git('commit', '-qm', 'baseline')
+        git('branch', '-M', 'main')
+        remote = self.tmpdir / 'origin.git'
+        git('init', '--bare', '-q', str(remote))
+        git('remote', 'add', 'origin', str(remote))
+        git('push', 'origin', 'main')
+        git('checkout', '-qb', 'codex/fix')
+        (self.tmpdir / 'docs/design/sample.md').write_text('# New source version\n')
+        (self.tmpdir / "source.rs").write_text("fn change() {}")
+        git('add', '-f', 'docs/design/sample.md', 'source.rs')
+        git('commit', '-qm', 'fix')
+        target = git('rev-parse', 'HEAD')
+        git('push', 'origin', 'codex/fix')
+        self.reset_state({'1': make_issue(1, 'Fix', ['bug', 'status:in-progress'])})
+        ready = self.run_flow('ready-for-qa', '1', '--branch', 'codex/fix', '--commit', target,
+                              '--release-risk', 'normal', '--body', 'Source tested')
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        token = self.claim_qa(1)
+        state = self.read_state()
+        ready_comment = state['issues']['1']['comments'][-1]
+        revision = hashlib.sha256(f"{ready_comment['id']}:{target}".encode()).hexdigest()[:32]
+        state['issues']['1']['comments'].append({'id': 'IC_abandoned_result', 'author': {'login': 'alice'},
+            'body': f'<!-- issue-flow: verify-pass commit={"f" * 40} qa={revision} base={target} risk=normal -->\nOld verifier disappeared'})
+        self.save_state(state)
+        self.expire_qa(1)
+        token = self.claim_qa(1)
+        self.assertIn('qa-invalidated', self.read_state()['issues']['1']['comments'][-1]['body'])
+        self.assertEqual(self.read_state()['issues']['1']['state'], 'OPEN')
+        prepared = self.run_flow('qa-prepare', '1', '--claim', token)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        merged = prepared.stdout.strip()
+        returned = self.run_flow('qa-resubmit', '1', '--claim', token, '--body', 'Integration requires RD update')
+        self.assertEqual(returned.returncode, 0, returned.stderr)
+        self.assertIn('status:reopened', self.issue_labels(1))
+        self.assertFalse(any('verify-fail' in c['body'] for c in self.read_state()['issues']['1']['comments']))
+        claimed = self.run_flow("claim", "1")
+        self.assertEqual(claimed.returncode, 0, claimed.stderr)
+        ready = self.run_flow('ready-for-qa', '1', '--branch', 'codex/fix', '--commit', target,
+                              '--release-risk', 'normal', '--body', 'RD resubmission')
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        token = self.claim_qa(1)
+        prepared = self.run_flow('qa-prepare', '1', '--claim', token)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        merged = prepared.stdout.strip()
+        before = git('ls-remote', 'origin', 'refs/heads/main').split()[0]
+        dry = self.run_flow('verify-pass', '1', '--claim', token, '--commit', merged,
+                            '--release-risk', 'normal', '--body', 'Dry verification', '--dry-run')
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertEqual(git('ls-remote', 'origin', 'refs/heads/main').split()[0], before)
+        self.assertEqual(self.read_state()['issues']['1']['state'], 'OPEN')
+        passed = self.run_flow('verify-pass', '1', '--claim', token, '--commit', merged,
+                               '--release-risk', 'normal', '--body', 'Exact merge independently verified')
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        self.assertEqual(git('ls-remote', 'origin', 'refs/heads/main').split()[0], merged)
+        report = self.read_state()['issues']['1']['comments'][-1]['body']
+        self.assertIn('risk=normal', report)
+        self.assertIn('base=', report)
+        self.assertEqual(self.read_state()['issues']['1']['state'], 'CLOSED')
+        if __package__:
+            from .release_gate import inspect_range
+        else:
+            from release_gate import inspect_range
+        gate = inspect_range(self.tmpdir, before, merged, lambda n: self.read_state()["issues"][str(n)], {"alice"})
+        self.assertEqual(gate["issues"], [1])
+        self.assertEqual(gate["risk"], "normal")
+        self.assertFalse(gate["docs_only"])
+
+
+    def test_bound_review_cannot_close_a_baseline_before_qa(self):
+        issue = make_issue(38, "Release (baseline_qa_required)", ["release", "status:needs-human"])
+        issue["body"] = f"<!-- qsuite-release: deploy base={'b' * 64} target={'a' * 64} block=- -->\nRisk"
+        self.reset_state({"38": issue})
+        rev = self.inbox()[0]["review_version"]
+        opts = ["38", "--rev", rev, "--body", "I approve this exact deployment"]
+        blocked = self.run_flow("approve-release", *opts)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("Independent QA", blocked.stderr)
+        self.assertEqual(self.read_state()["issues"]["38"]["state"], "OPEN")
+        issue["comments"].append({"id": "QA", "author": issue["author"],
+                                  "body": f"<!-- issue-flow: release-baseline-qa rev={rev} -->\nEvidence"})
+        self.reset_state({"38": issue})
+        result = self.run_flow("approve-release", *opts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_release_ruling_is_separate_and_requires_human_review(self):
+        issue = make_issue(37, "Release decision", ["release", "status:needs-human"])
+        issue["body"] = f"<!-- qsuite-release: deploy base={'b' * 64} target={'a' * 64} block=- -->\nRisk"
+        self.reset_state({"37": issue})
+        rev = self.inbox()[0]["review_version"]
+        opts = ["37", "--rev", rev, "--body", "I approve this exact deployment"]
+        self.assertNotEqual(self.run_flow("resolve-human", *opts).returncode, 0)
+        self.thread_id = "periodic-release-worker"
+        self.assertNotEqual(self.run_flow("approve-release", *opts).returncode, 0)
+        self.thread_id = "test-review"
+        self.assertNotEqual(self.run_flow("approve-release", *opts, "--rev", "f" * 12).returncode, 0)
+        self.assertEqual(self.read_state()["issues"]["37"]["state"], "OPEN")
+        result = self.run_flow("approve-release", *opts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        final = self.read_state()["issues"]["37"]
+        self.assertIn(f"release-approved rev={rev}", final["comments"][-1]["body"])
+        self.assertEqual(final["state"], "CLOSED")
+        self.assertEqual(self.issue_labels(37), ["release"])
+
+
+class QaPromotionTest(unittest.TestCase):
+    def test_exact_integration_publish_and_stale_base_rejection(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("qa_promotion", SCRIPT.with_name("qa_promotion.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            remote, work = root / "origin.git", root / "qa"
+            subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+            old = Path.cwd()
+            os.chdir(work)
+            try:
+                module.git("config", "user.name", "QA")
+                module.git("config", "user.email", "qa@example.org")
+                module.git("config", "commit.gpgsign", "false")
+                module.git("remote", "add", "origin", str(remote))
+                module.git("commit", "--allow-empty", "-qm", "baseline")
+                module.git("push", "origin", "main")
+                base = module.full("HEAD")
+                module.git("checkout", "-qb", "codex/fix")
+                Path("change.txt").write_text("fixed")
+                module.git("add", "change.txt")
+                module.git("commit", "-qm", "fix")
+                source = module.full("HEAD")
+                module.git("push", "origin", "codex/fix")
+                with self.assertRaises(module.PromotionError):
+                    module.prepare(12, 'main', base)
+                module.git('branch', 'codex/already-main', base)
+                module.git('push', 'origin', 'codex/already-main')
+                with self.assertRaises(module.PromotionError):
+                    module.prepare(12, 'codex/already-main', base)
+                module.git('config', 'remote.origin.pushurl', str(root / 'wrong.git'))
+                with self.assertRaises(module.PromotionError):
+                    module.remote_identity('owner/repo')
+                module.git('config', '--unset', 'remote.origin.pushurl')
+                merged = module.prepare(12, "codex/fix", source)
+                self.assertEqual(module.validate(12, "codex/fix", source, merged), base)
+                self.assertEqual(module.git("show", "-s", "--format=%P", merged).split(), [base, source])
+                advanced = module.git('commit-tree', module.git('show', '-s', '--format=%T', base),
+                                      '-p', base, '-m', 'concurrent QA merge')
+                module.git('push', 'origin', advanced + ':refs/heads/main')
+                with self.assertRaises(module.PromotionError):
+                    module.validate(12, 'codex/fix', source, merged)
+                merged = module.prepare(12, 'codex/fix', source)
+                module.publish(12, "codex/fix", source, merged)
+                module.git('checkout', '--detach', source)
+                module.publish(12, "codex/fix", source, merged)
+                self.assertEqual(module.fetch(), merged)
+                Path("change.txt").write_text("unverified")
+                with self.assertRaises(module.PromotionError):
+                    module.validate(12, "codex/fix", source, merged)
+            finally:
+                os.chdir(old)
 
 if __name__ == "__main__":
     unittest.main()

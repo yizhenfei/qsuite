@@ -36,6 +36,8 @@ run_guards() {
     for py in "${QSUITE_RECONCILE_PYTHON:-}" python3 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3.13; do
         if [[ -n "$py" ]] && command -v "$py" >/dev/null 2>&1 && "$py" -c 'import tomllib' 2>/dev/null; then
             "$py" -m unittest discover -s scripts -p 'test_sre*.py' -v
+            echo "==> [guards] Testing offline release gates and recovery"
+            "$py" -m unittest discover -s scripts -p 'test_release*.py' -v
             return
         fi
     done
