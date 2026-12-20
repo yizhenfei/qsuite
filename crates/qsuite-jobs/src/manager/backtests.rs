@@ -14,6 +14,7 @@ use qsuite_worker_proto::{
     BlobRef, ComputeRequest, ComputeResponse, ProtoError, RunBacktestOutput, RunBacktestRequest,
     WireBacktestFactor, WireBacktestFactorSource,
 };
+use rust_decimal::Decimal;
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
@@ -28,6 +29,33 @@ fn date(value: &str) -> Result<TradeDate> {
     value
         .parse()
         .map_err(|_| JobsError::Invalid(format!("invalid date {value:?}")))
+}
+
+fn cost_parameters(request: &BacktestTaskRequest) -> Result<(Decimal, Decimal)> {
+    let decimal = |field: &str, raw: Option<&str>| {
+        let value = raw.unwrap_or("0").trim();
+        if value.contains('_')
+            || value
+                .split_once('.')
+                .is_some_and(|(_, frac)| frac.len() > 28)
+        {
+            return Err(JobsError::Invalid(format!("invalid {field}")));
+        }
+        Decimal::from_str_exact(value).map_err(|_| JobsError::Invalid(format!("invalid {field}")))
+    };
+    let bps = decimal("slippage_bps", request.slippage_bps.as_deref())?;
+    let rate = decimal("risk_free_rate", request.risk_free_rate.as_deref())?;
+    if !(Decimal::ZERO..Decimal::from(10_000)).contains(&bps) {
+        return Err(JobsError::Invalid(
+            "slippage_bps must be in [0, 10000)".into(),
+        ));
+    }
+    if rate <= -Decimal::ONE {
+        return Err(JobsError::Invalid(
+            "risk_free_rate must be greater than -1".into(),
+        ));
+    }
+    Ok((bps, rate))
 }
 
 fn validate_window(study: &StudyRecord, request: &mut BacktestTaskRequest) -> Result<()> {
@@ -139,6 +167,7 @@ impl JobManager {
             let factors = manager.factor_store();
             let study = factors.resolve_study(Some(&study_target))?;
             validate_window(&study, &mut request)?;
+            cost_parameters(&request)?;
             let store = manager.backtest_store();
             let detail = store.get_strategy_detail(&strategy_target)?;
             let build = match strategy_build_id {
@@ -392,6 +421,7 @@ impl JobManager {
 
     fn backtest_request(&self, task: &BacktestTaskRecord) -> Result<RunBacktestRequest> {
         let request = &task.request;
+        let (slippage_bps, risk_free_rate) = cost_parameters(request)?;
         let study = self
             .factor_store()
             .resolve_study(Some(&task.study_id.to_string()))?;
@@ -455,7 +485,9 @@ impl JobManager {
             min_commission: parse(setting(&request.min_commission, "5"))?,
             etf_min_commission: parse(setting(&request.etf_min_commission, "5"))?,
             transfer_fee_rate: parse(setting(&request.transfer_fee_rate, "0.00001"))?,
-            slippage_bps: parse(setting(&request.slippage_bps, "0"))?,
+            slippage_bps,
+            slippage_ticks: request.slippage_ticks.unwrap_or_default(),
+            risk_free_rate,
             max_volume_ratio: parse(setting(&request.max_volume_ratio, "0.10"))?,
             stamp_duty: setting(&request.stamp_duty, "historical").into(),
             dividend_tax: setting(&request.dividend_tax, "statutory").into(),

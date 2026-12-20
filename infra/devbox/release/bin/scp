@@ -1,0 +1,24 @@
+#!/usr/bin/python3 -I
+import os
+import re
+import sys
+from pathlib import Path
+
+src, dest = sys.argv[-2:]
+if (
+    src == "deploy/docker-compose.master.yml"
+    and dest == "aliyun:/data/qsuite/docker-compose.yml"
+):
+    op = "compose"
+elif (
+    match := re.fullmatch(
+        r"/tmp/qsuite-deploy\.[a-zA-Z0-9]+/qsuite-payload-([a-f0-9]{12,64})\.tar\.gz",
+        src,
+    )
+) and dest == "aliyun:/tmp/" + Path(src).name:
+    op = "payload " + match[1]
+else:
+    raise SystemExit("Unapproved transfer")
+with open(src, "rb") as f:
+    os.dup2(f.fileno(), 0)
+    os.execv("/usr/bin/ssh", ["ssh", "-T", "aliyun", "qsuite-upload " + op])

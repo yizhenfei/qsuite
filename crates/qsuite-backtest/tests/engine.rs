@@ -624,6 +624,45 @@ fn after_trading_submit_and_unknown_cancel_log_errors_and_pending_can_be_cancell
 }
 
 #[test]
+fn one_way_bps_affects_fills_cash_budget_and_returns() {
+    let days = [date("2024-01-04"), date("2024-01-05")];
+    let a = stock(STOCK);
+    let bars = days.map(|day| bar(&a, day, "20", "20")).to_vec();
+    let (_tmp, store) = fixture(&days, vec![a], bars);
+    let run = |bps, cash| {
+        Script {
+            orders: vec![
+                (0, OnBarOpen, market(STOCK, Side::Buy, 100)),
+                (1, OnBarOpen, market(STOCK, Side::Sell, 100)),
+            ],
+            ..Script::default()
+        }
+        .run(
+            &store,
+            BacktestConfig {
+                initial_cash: d(cash),
+                commission_rate: Decimal::ZERO,
+                min_commission: Decimal::ZERO,
+                stamp_duty: StampDutyMode::Fixed(Decimal::ZERO),
+                transfer_fee_rate: Decimal::ZERO,
+                slippage_bps: d(bps),
+                risk_free_rate: d("0.02"),
+                ..config(&days)
+            },
+        )
+    };
+    let base = run("0", "10000");
+    let slipped = run("15", "10000");
+    assert_eq!(slipped.fills[0].price, d("20.03"));
+    assert_eq!(slipped.fills[1].price, d("19.97"));
+    assert_eq!(slipped.metrics.total_slippage_cost, d("6"));
+    assert_eq!(slipped.metrics.final_equity, d("9994"));
+    assert!(slipped.metrics.annualized_return.unwrap() < base.metrics.annualized_return.unwrap());
+    assert_eq!(run("0", "2000").fills.len(), 2);
+    assert!(run("15", "2000").fills.is_empty());
+}
+
+#[test]
 fn slippage_rounds_combined_offset_and_clamps_at_price_limits() {
     let days = [date("2024-01-04"), date("2024-01-05")];
     let a = stock(STOCK);

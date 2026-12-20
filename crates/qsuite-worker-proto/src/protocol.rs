@@ -985,6 +985,8 @@ pub struct RunBacktestRequest {
     pub etf_min_commission: Decimal,
     pub transfer_fee_rate: Decimal,
     pub slippage_bps: Decimal,
+    pub slippage_ticks: u32,
+    pub risk_free_rate: Decimal,
     pub max_volume_ratio: Decimal,
     pub mounted_factors: Vec<WireBacktestFactor>,
     pub params: BTreeMap<String, String>,
@@ -1149,6 +1151,8 @@ fn backtest_request_uses_binary_plugin_attachment() {
             etf_min_commission: Decimal::from(5),
             transfer_fee_rate: Decimal::new(1, 5),
             slippage_bps: Decimal::new(12345, 7),
+            slippage_ticks: 3,
+            risk_free_rate: Decimal::new(2, 2),
             max_volume_ratio: Decimal::new(1, 1),
             mounted_factors: Vec::new(),
             params: BTreeMap::new(),
@@ -1167,6 +1171,8 @@ fn backtest_request_uses_binary_plugin_attachment() {
     };
     assert_eq!(decoded.plugin_blob.bytes(&decoded.blobs).unwrap(), bytes);
     assert_eq!(decoded.slippage_bps, Decimal::new(12345, 7));
+    assert_eq!(decoded.slippage_ticks, 3);
+    assert_eq!(decoded.risk_free_rate, Decimal::new(2, 2));
 }
 
 #[test]
@@ -1302,6 +1308,8 @@ fn heterogeneous_backtest_abi_filtering_and_error_kind() {
         etf_min_commission: rust_decimal::Decimal::ZERO,
         transfer_fee_rate: rust_decimal::Decimal::ZERO,
         slippage_bps: rust_decimal::Decimal::ZERO,
+        slippage_ticks: 0,
+        risk_free_rate: Decimal::ZERO,
         max_volume_ratio: rust_decimal::Decimal::ONE,
         mounted_factors: vec![],
         params: Default::default(),
@@ -1346,6 +1354,8 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
         etf_min_commission: rust_decimal::Decimal::ZERO,
         transfer_fee_rate: rust_decimal::Decimal::ZERO,
         slippage_bps: rust_decimal::Decimal::ZERO,
+        slippage_ticks: 0,
+        risk_free_rate: Decimal::ZERO,
         max_volume_ratio: rust_decimal::Decimal::ONE,
         mounted_factors: vec![],
         params: Default::default(),

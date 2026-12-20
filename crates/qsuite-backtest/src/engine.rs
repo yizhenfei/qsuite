@@ -239,6 +239,7 @@ impl BacktestEngine {
             &mut equity_curve,
             ctx.account.initial_cash,
             config.risk_free_rate,
+            config.risk_free_daily_method,
             benchmark_initial_close,
             &ctx.broker,
             &settlement_events,

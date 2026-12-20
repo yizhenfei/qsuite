@@ -15,6 +15,11 @@ impl EvalConfigExt for EvalConfig {
         warmup_days: usize,
         fields: qsuite_factor::FieldSet,
     ) -> Result<DataRequest, EvalError> {
+        use qsuite_factor::BuiltinField::{AdjClose, Amount, CircCap};
+        let mut fields = fields;
+        for field in [AdjClose, Amount, CircCap] {
+            fields.insert(field);
+        }
         Ok(DataRequest {
             eval_start: self.start,
             eval_end: self.end,
