@@ -169,4 +169,39 @@ mod tests {
             assert!(publish(&link, &names, |_, _| Ok(())).is_err());
         }
     }
+    #[test]
+    fn refuse_legacy_csv_report_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = [
+            "summary.json",
+            "equity.csv",
+            "trades.csv",
+            "orders.csv",
+            "positions.csv",
+        ];
+        for file in legacy {
+            let dir = tmp.path().join(format!("has_{file}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(file), "legacy-content").unwrap();
+            assert!(publish(&dir, &["export.json"], |_, _| Ok(())).is_err());
+            assert!(!dir.join("export.json").exists());
+            assert_eq!(
+                fs::read_to_string(dir.join(file)).unwrap(),
+                "legacy-content"
+            );
+        }
+        let all = tmp.path().join("all_legacy");
+        fs::create_dir(&all).unwrap();
+        for file in legacy {
+            fs::write(all.join(file), format!("old-{file}")).unwrap();
+        }
+        assert!(publish(&all, &["export.json"], |_, _| Ok(())).is_err());
+        assert!(!all.join("export.json").exists());
+        for file in legacy {
+            assert_eq!(
+                fs::read_to_string(all.join(file)).unwrap(),
+                format!("old-{file}")
+            );
+        }
+    }
 }

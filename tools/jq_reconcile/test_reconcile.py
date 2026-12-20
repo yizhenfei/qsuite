@@ -568,6 +568,37 @@ class BacktestCompareTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 backtest_compare.qbt_trades(missing_sym)
 
+            # Reject mixed directories containing export.json alongside any legacy report file
+            for legacy_name in ("summary.json", "equity.csv", "trades.csv", "orders.csv"):
+                mixed = root / f"mixed_{legacy_name}"
+                mixed.mkdir()
+                (mixed / "export.json").write_text(
+                    (remote / "export.json").read_text(encoding="utf-8"), encoding="utf-8"
+                )
+                (mixed / legacy_name).write_text("stale", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "mixed backtest report directory"):
+                    backtest_compare.compare(jq_dir, mixed)
+
+            # export.json paired with positions.csv and logs.txt (--include-positions / --include-logs) is valid
+            remote_with_extras = root / "remote_with_extras"
+            remote_with_extras.mkdir()
+            (remote_with_extras / "export.json").write_text(
+                (remote / "export.json").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            (remote_with_extras / "positions.csv").write_text("trade_date,security_id\n", encoding="utf-8")
+            (remote_with_extras / "logs.txt").write_text("ok\n", encoding="utf-8")
+            self.assertEqual(backtest_compare.compare(jq_dir, remote_with_extras), expected)
+
+            # Pure legacy CSV directory including orders.csv and positions.csv continues to work
+            pure_legacy = root / "pure_legacy"
+            pure_legacy.mkdir()
+            (pure_legacy / "summary.json").write_text(json.dumps(archived_summary), encoding="utf-8")
+            (pure_legacy / "equity.csv").write_text(equity_csv, encoding="utf-8")
+            (pure_legacy / "trades.csv").write_text(trades_csv, encoding="utf-8")
+            (pure_legacy / "orders.csv").write_text("order_id\n42\n", encoding="utf-8")
+            (pure_legacy / "positions.csv").write_text("trade_date,security_id\n", encoding="utf-8")
+            self.assertEqual(backtest_compare.compare(jq_dir, pure_legacy), expected)
+
 
 if __name__=="__main__":
     unittest.main()

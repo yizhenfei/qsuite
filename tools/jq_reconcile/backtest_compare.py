@@ -240,13 +240,23 @@ def metric_pair(jq, qbt):
     return {"jq": as_number(jq), "qbt": as_number(qbt), "diff": as_number(difference)}
 
 
+LEGACY_REPORT_FILES = ("summary.json", "equity.csv", "trades.csv", "orders.csv")
+
+
 def qbt_bundle(directory):
+    has_export = (directory / "export.json").is_file()
+    legacy_present = [name for name in LEGACY_REPORT_FILES if (directory / name).is_file()]
+    if has_export and legacy_present:
+        raise ValueError(
+            f"mixed backtest report directory {directory}: "
+            f"export.json conflicts with {', '.join(legacy_present)}"
+        )
     if (directory / "summary.json").is_file():
         summary = read_json(directory, "summary.json")
         equity = date_values(read_csv(directory, "equity.csv"), "trade_date", "total_equity")
         fills = qbt_trades(directory)
         return summary, equity, fills
-    if (directory / "export.json").is_file():
+    if has_export:
         bundle = read_json(directory, "export.json")
         summary = bundle["summary"]
         equity = date_values(bundle["equity_curve"], "trade_date", "total_equity")
