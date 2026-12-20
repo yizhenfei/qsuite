@@ -1,5 +1,6 @@
 use crate::*;
 mod compare;
+mod phase;
 pub use compare::table;
 mod export;
 
@@ -79,6 +80,12 @@ pub enum Backtest {
         /// Annual risk-free rate, e.g. 0.02 for 2%, divided by 252 (default 0)
         #[arg(long, allow_hyphen_values = true, value_parser = annual_rate)]
         risk_free_rate: Option<String>,
+        /// Shift the start by 0..N-1 sessions, keeping equal lengths inside the unlocked segment
+        #[arg(long, value_parser = clap::value_parser!(u8).range(2..=20))]
+        phase_sweep: Option<u8>,
+        /// Include end-of-day style, liquidity, capacity and index exposures (automatic for sweeps)
+        #[arg(long)]
+        holdings_attribution: bool,
         #[arg(long)]
         wait: bool,
     },
@@ -161,6 +168,8 @@ impl Backtest {
                 slippage_bps,
                 slippage_ticks,
                 risk_free_rate,
+                phase_sweep,
+                holdings_attribution,
                 wait,
             } => {
                 let bindings = pairs(factor)?;
@@ -181,17 +190,20 @@ impl Backtest {
                     "initial_cash": cash,
                     "slippage_bps": slippage_bps,
                     "slippage_ticks": slippage_ticks,
+                    "holdings_attribution": holdings_attribution || phase_sweep.is_some(),
                     "risk_free_rate": risk_free_rate
                 }));
-                let task = c.post(
-                    &tasks,
-                    compact(json!({
-                        "strategy":strategy,
-                        "strategy_build_id":build_id,
-                        "name":name,
-                        "request":request
-                    })),
-                )?;
+                let body = compact(json!({
+                    "strategy":strategy,
+                    "strategy_build_id":build_id,
+                    "name":name,
+                    "request":request
+                }));
+                if let Some(count) = phase_sweep {
+                    let records = c.post(&tasks, json!({"phase_sweep":count,"experiment":body}))?;
+                    return phase::collect(c, &tasks, &runs, records, count, wait);
+                }
+                let task = c.post(&tasks, body)?;
                 if !wait {
                     return Ok(task);
                 }

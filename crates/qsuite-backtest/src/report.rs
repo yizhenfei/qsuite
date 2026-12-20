@@ -213,13 +213,17 @@ pub fn export_report_dir(result: &BacktestResult, dir: &Path) -> Result<(), Back
 
 pub fn report_summary(result: &BacktestResult) -> serde_json::Value {
     let meta = &result.strategy_meta;
-    json!({
+    let mut summary = json!({
         "strategy_meta": { "name": meta.name, "version": meta.version, "description": meta.description },
         "data_latest_date": result.data_latest_date.to_string(),
         "config": report_config(&result.config),
         "params": result.params,
         "metrics": result.metrics,
-    })
+    });
+    if let Some(stats) = &result.holdings_attribution {
+        summary["holdings_attribution"] = json!(stats);
+    }
+    summary
 }
 
 pub fn report_config(c: &crate::BacktestConfig) -> serde_json::Value {
@@ -231,6 +235,7 @@ pub fn report_config(c: &crate::BacktestConfig) -> serde_json::Value {
         "start_date": c.start_date.to_string(),
         "end_date": c.end_date.to_string(),
         "lookback_days": c.lookback_days,
+        "holdings_attribution": c.holdings_attribution,
         "initial_cash": c.initial_cash.to_string(),
         "benchmark": c.benchmark.map(|id| id.to_string()),
         "commission_rate": c.commission_rate.to_string(),
@@ -285,6 +290,7 @@ impl From<&BacktestResult> for BacktestRunInput {
             config_json: report_config(config),
             params: result.params.clone(),
             metrics: result.metrics.clone(),
+            holdings_attribution: result.holdings_attribution.clone(),
             equity_curve: result.equity_curve.clone(),
             trades: result
                 .fills

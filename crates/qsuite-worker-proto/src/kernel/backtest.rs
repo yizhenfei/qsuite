@@ -134,6 +134,7 @@ impl KernelSession<'_> {
             slippage_bps: req.slippage_bps,
             slippage_ticks: req.slippage_ticks,
             risk_free_rate: req.risk_free_rate,
+            holdings_attribution: req.holdings_attribution,
             max_volume_ratio: req.max_volume_ratio,
             stamp_duty: match req.stamp_duty.as_str() {
                 "historical" => StampDutyMode::Historical,
@@ -150,6 +151,13 @@ impl KernelSession<'_> {
         let window = MarketSnapshotBase::resolve_window(store, start, end, config.lookback_days)
             .map_err(config_error)?;
         let manifest_id = window.manifest_id;
+        if req
+            .phase_manifest
+            .as_ref()
+            .is_some_and(|expected| expected != &manifest_id)
+        {
+            return Err(ProtoError::Invalid("phase sweep market snapshot changed"));
+        }
         let total_days = window.eval_trading_days;
         let eval_days = total_days.max(1) as u64;
         let sec_hint = security_count_hint as u64;

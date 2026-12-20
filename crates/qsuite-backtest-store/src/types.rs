@@ -1,14 +1,27 @@
 use std::{collections::BTreeMap, error::Error, str::FromStr};
 
 use qsuite_core::TradeDate;
-use qsuite_factor_types::backtest::{BacktestMetrics, BacktestTiming, DailyEquityRow};
+use qsuite_factor_types::backtest::{
+    BacktestMetrics, BacktestTiming, DailyEquityRow, HoldingsAttribution,
+};
 use rusqlite::{Row, types::Type};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+// Retain the flat metrics_json format for older archives.
+#[derive(Serialize)]
+pub(crate) struct StoredMetrics<'a> {
+    #[serde(flatten)]
+    pub metrics: &'a BacktestMetrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holdings_attribution: Option<&'a HoldingsAttribution>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRunSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdings_attribution: Option<HoldingsAttribution>,
     pub strategy_id: Option<i64>,
     pub strategy_build_id: Option<i64>,
     pub factor_bindings: Vec<crate::BacktestFactorBinding>,
@@ -36,6 +49,21 @@ pub struct BacktestRunSummary {
 
 impl BacktestRunSummary {
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        // Parse numeric metrics directly: serde flatten buffers arbitrary-precision
+        // JSON numbers as maps and cannot deserialize the legacy f64 fields.
+        #[derive(Deserialize)]
+        struct Extras {
+            holdings_attribution: Option<HoldingsAttribution>,
+        }
+        let (metrics, holdings_attribution) = text_column(row, "metrics_json", |raw| {
+            let metrics = serde_json::from_str::<BacktestMetrics>(raw)?;
+            let stats = if raw.contains("\"holdings_attribution\"") {
+                serde_json::from_str::<Extras>(raw)?.holdings_attribution
+            } else {
+                None
+            };
+            Ok::<_, serde_json::Error>((metrics, stats))
+        })?;
         Ok(Self {
             id: row.get("id")?,
             strategy_id: row.get("strategy_id")?,
@@ -56,7 +84,8 @@ impl BacktestRunSummary {
             final_equity: row.get("final_equity")?,
             config: json_column(row, "config_json")?,
             params: json_column(row, "params_json")?,
-            metrics: json_column(row, "metrics_json")?,
+            metrics,
+            holdings_attribution,
             timing: optional_json_column(row, "timing_json")?,
             created_at: row.get("created_at")?,
         })

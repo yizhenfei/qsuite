@@ -219,6 +219,50 @@ async fn external_cli() {
     let second = cli(push);
     assert_eq!(second["reused"], true);
     assert_eq!(first["build"]["id"], second["build"]["id"]);
+    cli("strategy init strategies/rolling --template factor_topk_staggered");
+    assert!(
+        Command::new(env!("CARGO"))
+            .current_dir(repo.join("strategies/rolling"))
+            .args(["check", "--offline"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let compiled = cli("strategy push strategies/rolling --compile --wait");
+    let build = compiled["build"]["id"].as_i64().unwrap();
+    let cmd = format!(
+        "backtest run --strategy rolling --build-id {build} --factor signal={id} --param top_k=1 --param rebalance_days=5 --cash 10000000 --wait"
+    );
+    let scan = cli(&format!("{cmd} --phase-sweep 5 --name shifted"));
+    let phases = scan["phase_sweep_summary"]["phases"].as_array().unwrap();
+    assert_eq!(phases.len(), 5);
+    for (k, p) in phases.iter().enumerate() {
+        assert_eq!(p["offset"], k);
+        assert_eq!(p["start_date"], days[72 + k].to_string());
+        assert_eq!(p["end_date"], days[88 + k].to_string());
+        assert_eq!(p["trading_days"], 17);
+        assert_eq!(p["task_id"], scan["task_ids"][k]);
+        let detail = cli(&format!("backtest show {}", p["run_id"]));
+        assert_eq!(
+            detail["summary"]["holdings_attribution"],
+            p["holdings_attribution"]
+        );
+    }
+    let plain = cli(&cmd);
+    let stats = cli(&format!("{cmd} --holdings-attribution"));
+    assert!(plain["summary"].get("holdings_attribution").is_none());
+    assert_eq!(plain["summary"]["metrics"], stats["summary"]["metrics"]);
+    assert_eq!(plain["equity_curve"], stats["equity_curve"]);
+    let attr = &stats["summary"]["holdings_attribution"];
+    assert!(attr["invested_days"].as_u64().unwrap() > 0, "{attr}");
+    assert!(attr["cap_weights"][0].as_f64().unwrap() > 0.99);
+    assert!(
+        attr["index_exposures"]["000300.SH"]["pairs"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    assert!(attr["index_exposures"]["000852.SH"]["beta"].is_null());
     let run = cli("backtest run --strategy demo --wait");
     let id = run["summary"]["id"].as_i64().unwrap();
     assert_eq!(run["id"], id);
