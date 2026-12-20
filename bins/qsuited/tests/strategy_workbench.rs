@@ -469,19 +469,24 @@ async fn strategy_workbench() {
     assert_eq!(first_task_view["progress"]["total"], run_days);
     assert_eq!(first_task_view["progress"]["unit"], "交易日");
     let first_events = get(&router, &format!("/api/tasks/{first}/events")).await;
-    let stages: Vec<_> = first_events["items"]
+    let mut stages: Vec<_> = first_events["items"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|e| e["event_kind"] == "stage")
         .filter_map(|e| e["stage"].as_str())
         .collect();
-    for expected in ["准备数据", "执行", "保存报告"] {
-        assert!(
-            stages.contains(&expected),
-            "missing stage {expected} in {stages:?}"
-        );
-    }
+    stages.reverse();
+    assert_eq!(
+        stages,
+        vec![
+            "准备数据",
+            "因子信号生成",
+            "行情数据装载",
+            "策略回测循环",
+            "保存报告",
+        ]
+    );
     assert_eq!(run["frozen_source_code"], source);
     let trades = get(&router, &format!("{runs}/{a}/trades?limit=1")).await;
     assert_eq!(trades["total"], run["trade_count"]);
@@ -994,20 +999,24 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
     let run2 = completed(&list, second);
 
     let events = get(&router, &format!("/api/tasks/{first}/events")).await;
-    let stages: Vec<&str> = events["items"]
+    let mut stages: Vec<&str> = events["items"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|e| e["event_kind"] == "stage")
         .filter_map(|e| e["stage"].as_str())
         .collect();
-    for expected in ["因子信号生成", "行情数据装载", "策略回测循环", "保存报告"]
-    {
-        assert!(
-            stages.contains(&expected),
-            "missing stage {expected} in {stages:?}"
-        );
-    }
+    stages.reverse();
+    assert_eq!(
+        stages,
+        vec![
+            "准备数据",
+            "因子信号生成",
+            "行情数据装载",
+            "策略回测循环",
+            "保存报告",
+        ]
+    );
 
     let task1 = get(&router, &format!("/api/tasks/{first}")).await;
     assert_eq!(task1["stage"], "保存报告");

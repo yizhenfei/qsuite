@@ -307,15 +307,8 @@ impl JobManager {
                 if bt_store.get_backtest_task(task_id)?.status != BacktestTaskStatus::Running {
                     return Ok(None);
                 }
-                let _ = db_pool.write_tx(|tx| {
-                    tx.execute(
-                        "UPDATE tasks SET stage='执行', updated_at=?1 WHERE task_id=?2 AND status='running'",
-                        rusqlite::params![super::timestamp(chrono::Utc::now()), task_id],
-                    )?;
-                    Ok::<_, rusqlite::Error>(())
-                });
                 let bt_changes = self.inner.bt_changes.clone();
-                let mut last_stage: Option<String> = Some("执行".into());
+                let mut last_stage: Option<String> = Some("准备数据".into());
                 let mut last_write: Option<std::time::Instant> = None;
                 let mut on_progress = |p: qsuite_worker_proto::KernelProgress| {
                     let stage_changed = p
@@ -332,7 +325,7 @@ impl JobManager {
                         .stage
                         .clone()
                         .or_else(|| last_stage.clone())
-                        .unwrap_or_else(|| "执行".into());
+                        .unwrap_or_else(|| "准备数据".into());
                     let done = p.done as i64;
                     let total = (p.total > 0).then_some(p.total as i64);
                     let _ = db_pool.write_tx(|tx| {
