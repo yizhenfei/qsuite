@@ -1,7 +1,10 @@
 use std::{
     collections::BTreeMap,
     io::{self, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use qsuite_core::TradeDate;
@@ -15,8 +18,9 @@ use qsuite_strategy_sdk::{
 use rust_decimal::Decimal;
 
 use crate::{
-    Account, BacktestConfig, BacktestError, BacktestMetrics, DailyEquityRow, FillRecord,
-    MarketView, OrderRecord, SettlementEvent, StrategyLogEntry, broker::Broker, metrics, symbol,
+    Account, BacktestConfig, BacktestError, BacktestMetrics, DailyEquityRow, DailyFactorTable,
+    FillRecord, MarketView, OrderRecord, SettlementEvent, StrategyLogEntry, broker::Broker,
+    metrics, symbol,
 };
 
 #[derive(Debug, Clone)]
@@ -57,7 +61,7 @@ impl BacktestEngine {
     }
     pub fn run_with_options<S: Strategy, W: Write>(
         store: &DataStore,
-        mut config: BacktestConfig,
+        config: BacktestConfig,
         strategy: &mut S,
         params: &BTreeMap<String, String>,
         log_writer: Option<&mut W>,
@@ -71,9 +75,6 @@ impl BacktestEngine {
             }
         };
         config.validate()?;
-        for daily in config.factors.values_mut().flat_map(BTreeMap::values_mut) {
-            daily.sort_by_key(|factor| factor.symbol);
-        }
         check_stop()?;
         let market = MarketView::load_with_benchmark(
             store,
@@ -82,6 +83,26 @@ impl BacktestEngine {
             config.lookback_days,
             config.benchmark,
         )?;
+        Self::run_with_market_view(market, config, strategy, params, log_writer, stop)
+    }
+
+    pub fn run_with_market_view<S: Strategy, W: Write>(
+        market: MarketView,
+        config: BacktestConfig,
+        strategy: &mut S,
+        params: &BTreeMap<String, String>,
+        log_writer: Option<&mut W>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<BacktestResult, BacktestError> {
+        let check_stop = || {
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                Err(BacktestError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        config.validate()?;
+        check_stop()?;
         let trading_days = market.trading_days().to_vec();
         let mut ctx = EngineContext {
             market,
@@ -223,7 +244,7 @@ impl BacktestEngine {
 
 struct EngineContext<'a> {
     market: MarketView,
-    factors: &'a BTreeMap<String, BTreeMap<TradeDate, Vec<FactorView>>>,
+    factors: &'a BTreeMap<String, Arc<DailyFactorTable>>,
     date: TradeDate,
     next_date: Option<TradeDate>,
     account: Account,
@@ -356,8 +377,8 @@ impl StrategyContext for EngineContext<'_> {
             TradingPhase::Init | TradingPhase::Finish => None,
         };
         obs_date
-            .and_then(|date| self.factors.get(name)?.get(&date))
-            .map_or(&[], Vec::as_slice)
+            .and_then(|date| Some(self.factors.get(name)?.slice_on(date)))
+            .unwrap_or(&[])
     }
 
     fn account(&self) -> AccountView {

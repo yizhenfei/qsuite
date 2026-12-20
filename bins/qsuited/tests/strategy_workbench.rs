@@ -374,7 +374,7 @@ async fn strategy_workbench() {
             .telemetry
             .warm_scopes
             .iter()
-            .any(|scope| scope.starts_with("backtest:"))
+            .any(|scope| scope.starts_with("bt:"))
     );
     let home = &manager.layout().home_dir;
     assert!(!manager.layout().local_worker_config_path().exists());

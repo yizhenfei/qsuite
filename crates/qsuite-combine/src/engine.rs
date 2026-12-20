@@ -729,6 +729,28 @@ pub fn predict_on_view_with_runtime(
     compute_threads: Option<usize>,
     stopped: impl Fn() -> bool + Sync,
 ) -> Result<Signals, CombineError> {
+    predict_on_view_with_progress(
+        view,
+        preprocess,
+        checked,
+        fold_models,
+        library_path,
+        compute_threads,
+        stopped,
+        None,
+    )
+}
+#[expect(clippy::too_many_arguments)]
+pub fn predict_on_view_with_progress(
+    view: &DataView,
+    preprocess: FeaturePreprocess,
+    checked: &[CheckedFactor],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stopped: impl Fn() -> bool + Sync,
+    mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<Signals, CombineError> {
     check_stop(&stopped)?;
     if checked.len() < 2 || fold_models.is_empty() {
         return Err(CombineError::InvalidConfig(
@@ -763,41 +785,60 @@ pub fn predict_on_view_with_runtime(
     let mut signals = BTreeMap::new();
     while features.next < dates.len() {
         let block = features.advance(dates.len(), None, &stopped)?;
-        for row in block.rows.clone() {
-            let date = dates[row];
+        let mut r = block.rows.start;
+        while r < block.rows.end {
             check_stop(&stopped)?;
-            let samples = features.layout.samples(row..row + 1);
-            if samples.is_empty() {
-                signals.insert(date, Vec::new());
+            if features.layout.samples(r..r + 1).is_empty() {
+                signals.insert(dates[r], Vec::new());
+                r += 1;
                 continue;
             }
-
-            let fold_idx = select_fold_index(&folds, date);
+            let fold_idx = select_fold_index(&folds, dates[r]);
+            let mut r_end = r + 1;
+            while r_end < block.rows.end && select_fold_index(&folds, dates[r_end]) == fold_idx {
+                r_end += 1;
+            }
+            let batch_samples = features.layout.samples(r..r_end);
             let snapshot = models[fold_idx];
             let booster = match &mut boosters[fold_idx] {
                 Some(booster) => booster,
                 slot => slot.insert(Booster::load_from_string(&library, &snapshot.model_str)?.0),
             };
             let scores = booster.predict_row_major_f32_with_threads(
-                &block.matrix(samples.clone()),
-                samples.len(),
+                &block.matrix(batch_samples.clone()),
+                batch_samples.len(),
                 checked.len(),
                 snapshot.best_iteration,
                 Some(threads),
             )?;
-            let daily = features.layout.sample_cells[samples]
-                .iter()
-                .copied()
-                .zip(scores)
-                .filter(|(_, score)| score.is_finite())
-                .map(|(cell, score)| {
-                    (
-                        panel.securities[cell % features.layout.securities].security_id,
-                        score,
-                    )
-                })
-                .collect();
-            signals.insert(date, daily);
+            let mut offset = 0usize;
+            for (row, &date) in dates.iter().enumerate().take(r_end).skip(r) {
+                let day_samples = features.layout.samples(row..row + 1);
+                let len = day_samples.len();
+                let daily = if len == 0 {
+                    Vec::new()
+                } else {
+                    let row_scores = &scores[offset..offset + len];
+                    offset += len;
+                    features.layout.sample_cells[day_samples]
+                        .iter()
+                        .copied()
+                        .zip(row_scores.iter().copied())
+                        .filter(|(_, score)| score.is_finite())
+                        .map(|(cell, score)| {
+                            (
+                                panel.securities[cell % features.layout.securities].security_id,
+                                score,
+                            )
+                        })
+                        .collect()
+                };
+                signals.insert(date, daily);
+            }
+            if let Some(callback) = &mut on_progress {
+                callback(fold_idx + 1, folds.len());
+            }
+            r = r_end;
         }
     }
     Ok(signals)
@@ -1103,5 +1144,159 @@ mod tests {
         let labels = forward_labels(&grid, &prices, 1, LabelMode::CsRank);
         assert_eq!(labels[..2], [0.5, -0.5]);
         assert!(labels[2..].iter().all(|label| label.is_nan()));
+    }
+
+    #[test]
+    fn batched_fold_prediction_is_bit_exact_with_daily_and_single_thread() {
+        let (_dir, store, dates) = common::fixture(false);
+        let (eval, mut config) = common::configs(&dates);
+        let exprs = [
+            "close",
+            "open",
+            "high",
+            "low",
+            "volume",
+            "amount",
+            "ts_ret(close, 1)",
+            "ts_ret(close, 2)",
+            "ts_ret(close, 3)",
+            "ts_ret(close, 5)",
+            "ts_mean(close, 3)",
+            "ts_mean(close, 5)",
+            "ts_mean(close, 7)",
+            "ts_std(close, 3)",
+            "ts_std(close, 5)",
+            "ts_max(high, 4)",
+            "ts_min(low, 4)",
+            "ts_mean(volume, 3)",
+            "ts_mean(amount, 4)",
+            "high - low",
+        ];
+        assert!(exprs.len() >= 20);
+        let inputs: Vec<_> = exprs
+            .iter()
+            .enumerate()
+            .map(|(i, expr)| CombineInputFactor {
+                id: Some(i as i64 + 1),
+                name: format!("F{i}"),
+                spec: FactorSpec::parse_toml(&format!("[steps]\noutput = '{expr}'")).unwrap(),
+            })
+            .collect();
+        let checked: Vec<_> = inputs
+            .iter()
+            .map(|i| check_factor(&i.spec).unwrap())
+            .collect();
+        let warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
+        let library = LgbmLibrary::load(None).unwrap();
+
+        for mode in [
+            FeaturePreprocess::None,
+            FeaturePreprocess::CsZscore,
+            FeaturePreprocess::CsRank,
+        ] {
+            config.preprocess = mode;
+            let mut engine = DataEngine::new(store.clone());
+            let report = run_combine(&mut engine, &inputs, &eval, &config).unwrap();
+            assert!(report.fold_models.len() >= 2);
+            let view = engine
+                .prepare(&DataRequest {
+                    eval_start: eval.start,
+                    eval_end: eval.end,
+                    warmup_days: warmup,
+                    universe: eval.universe.clone(),
+                    benchmark: eval.benchmark,
+                    min_list_days: eval.min_list_days,
+                    fields: FieldSet::from_batch(&checked),
+                    sim_context: None,
+                })
+                .unwrap();
+
+            let mut progress_hits = 0usize;
+            let batched = predict_on_view_with_progress(
+                view,
+                mode,
+                &checked,
+                &report.fold_models,
+                None,
+                Some(4),
+                || false,
+                Some(&mut |done, total| {
+                    assert!(done >= 1 && done <= total);
+                    progress_hits += 1;
+                }),
+            )
+            .unwrap();
+            assert!(progress_hits >= 2);
+
+            // Reference single-day, single-thread prediction loop.
+            let panel = view.panel_view();
+            let mask = view.mask();
+            let first = panel.eval_start_idx;
+            let obs_dates = &panel.dates[first..];
+            let mut features = Features::new(panel, mask, first, &checked, mode, 1).unwrap();
+            let mut models: Vec<_> = report.fold_models.iter().collect();
+            models.sort_by_key(|m| m.pred_start);
+            let folds: Vec<_> = models.iter().map(|m| (m.pred_start, m.pred_end)).collect();
+            let mut boosters: Vec<Option<Booster>> = Vec::with_capacity(models.len());
+            boosters.resize_with(models.len(), || None);
+            let mut reference = BTreeMap::new();
+            while features.next < obs_dates.len() {
+                let block = features.advance(obs_dates.len(), None, &|| false).unwrap();
+                for row in block.rows.clone() {
+                    let date = obs_dates[row];
+                    let samples = features.layout.samples(row..row + 1);
+                    if samples.is_empty() {
+                        reference.insert(date, Vec::new());
+                        continue;
+                    }
+                    let fold_idx = select_fold_index(&folds, date);
+                    let snapshot = models[fold_idx];
+                    let booster = match &mut boosters[fold_idx] {
+                        Some(b) => b,
+                        slot => slot.insert(
+                            Booster::load_from_string(&library, &snapshot.model_str)
+                                .unwrap()
+                                .0,
+                        ),
+                    };
+                    let scores = booster
+                        .predict_row_major_f32_with_threads(
+                            &block.matrix(samples.clone()),
+                            samples.len(),
+                            checked.len(),
+                            snapshot.best_iteration,
+                            Some(1),
+                        )
+                        .unwrap();
+                    let daily = features.layout.sample_cells[samples]
+                        .iter()
+                        .copied()
+                        .zip(scores)
+                        .filter(|(_, s)| s.is_finite())
+                        .map(|(cell, s)| {
+                            (
+                                panel.securities[cell % features.layout.securities].security_id,
+                                s,
+                            )
+                        })
+                        .collect();
+                    reference.insert(date, daily);
+                }
+            }
+
+            assert_eq!(batched.len(), reference.len());
+            for (date, expected_rows) in &reference {
+                let actual_rows = batched.get(date).expect("missing date in batched output");
+                assert_eq!(actual_rows.len(), expected_rows.len(), "date {date}");
+                for ((a_id, a_val), (e_id, e_val)) in actual_rows.iter().zip(expected_rows) {
+                    assert_eq!(a_id, e_id, "date {date}");
+                    assert_eq!(
+                        a_val.to_bits(),
+                        e_val.to_bits(),
+                        "date {date} security {a_id}: {a_val} != {e_val}"
+                    );
+                }
+            }
+        }
     }
 }

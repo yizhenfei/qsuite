@@ -103,6 +103,17 @@ impl FeatureGrid {
         config: &GruTrainConfig,
         eval_start_row: usize,
     ) -> Result<Self, GruError> {
+        Self::build_from_with_threads(panel, mask, extras, config, eval_start_row, Some(1))
+    }
+
+    pub fn build_from_with_threads(
+        panel: &MarketPanel,
+        mask: &UniverseMask,
+        extras: &[CheckedFactor],
+        config: &GruTrainConfig,
+        eval_start_row: usize,
+        compute_threads: Option<usize>,
+    ) -> Result<Self, GruError> {
         config.validate(extras.len())?;
         let rows = panel.dates.len();
         let securities = panel.securities.len();
@@ -142,12 +153,21 @@ impl FeatureGrid {
                 "incompatible market panel dimensions".into(),
             ));
         }
-        let extra_values = extras
-            .iter()
-            .map(|extra| {
+        let threads = compute_threads.unwrap_or(1).max(1);
+        let extra_values = if threads > 1 && extras.len() > 1 {
+            qsuite_eval::evaluate_batch(extras.iter().collect(), threads, |extra| {
                 evaluate_on_panel_from(extra, panel, mask, eval_start_row).map(|out| out.values)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            extras
+                .iter()
+                .map(|extra| {
+                    evaluate_on_panel_from(extra, panel, mask, eval_start_row).map(|out| out.values)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let mut grid = Self {
             features,
             securities,

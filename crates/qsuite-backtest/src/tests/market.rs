@@ -161,7 +161,7 @@ fn quote_and_history_visibility_and_slice_stability() {
         ));
         assert_eq!(market.all_securities(&filter), &[sym]);
     }
-    assert_eq!(market.raw_bar_on(sym, today), Some(&quote));
+    assert_eq!(market.raw_bar_on(sym, today), Some(quote));
 }
 
 #[test]
@@ -668,4 +668,311 @@ fn monthly_index_changes_reach_the_strategy_only_on_the_next_trading_day() {
         );
         assert_eq!(members.contains(&Symbol::from_str("688050.SH")), i == 3);
     }
+}
+
+#[test]
+fn compact_market_base_matches_reference_and_enforces_phase_and_window_bounds() {
+    use crate::{BacktestConfig, BacktestEngine, MarketSnapshotBase};
+    use qsuite_strategy_sdk::{
+        OrderKind, OrderRequest, Side, Strategy, StrategyContext, StrategyMeta, StrategyResult,
+    };
+    use std::collections::BTreeMap;
+
+    let mut dates = Vec::new();
+    let mut cursor = day("2023-01-03");
+    while dates.len() < 120 {
+        let wd = cursor.as_naive_date().format("%u").to_string();
+        if wd != "6" && wd != "7" {
+            dates.push(cursor);
+        }
+        cursor = cursor.next_day().unwrap();
+    }
+    let idx = id(INDEX);
+    let etf = id(ETF);
+    let stock_a =
+        SecurityInfo::stock(id("600000.SH"), Board::Main, "PFYH", dates[0], None).unwrap();
+    let mut secs = vec![
+        stock_a.clone(),
+        SecurityInfo::stock(
+            id("600001.SH"),
+            Board::Main,
+            "HDGT",
+            dates[0],
+            Some(dates[95]),
+        )
+        .unwrap(),
+        SecurityInfo::etf(etf, "300ETF", dates[0], None, SettlementCycle::TPlus1).unwrap(),
+        SecurityInfo::index(idx, "HS300", dates[0], None).unwrap(),
+    ];
+    secs.sort_by_key(|s| s.security_id);
+    let mut bars = Vec::new();
+    for (i, &date) in dates.iter().enumerate() {
+        for sec in &secs {
+            if sec.security_type == qsuite_core::SecurityType::Index
+                || sec.delist_date.is_some_and(|end| date >= end)
+            {
+                continue;
+            }
+            let px = Decimal::new(1000 + i as i64 * 5, 2);
+            let mut b = bar(sec, date, &px.to_string(), &(px + d("0.10")).to_string());
+            if i == 25 && sec.security_id == id("600000.SH") {
+                b.risk_status = RiskStatus::St;
+                b.has_price_limit = true;
+                b.limit_up = px + d("0.50");
+                b.limit_down = px - d("0.50");
+            }
+            if i == 30 && sec.security_id == id("600000.SH") {
+                b = bar(sec, date, &px.to_string(), &px.to_string());
+                b.trade_status = TradeStatus::Suspended;
+                b.volume = 0;
+                b.amount = Decimal::ZERO;
+            }
+            bars.push(b);
+        }
+    }
+    let actions = vec![
+        qsuite_core::CorporateAction {
+            cash_dividend_per_unit: d("0.20"),
+            share_multiplier: d("1.1"),
+            cum_adj_factor: d("1.15"),
+            ..action(&stock_a, dates[40], ActionKind::Ordinary)
+        },
+        qsuite_core::CorporateAction {
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: Decimal::ONE,
+            rights_ratio: d("0.2"),
+            rights_price: d("5.00"),
+            cum_adj_factor: d("1.25"),
+            ..action(&stock_a, dates[70], ActionKind::RightsIssue)
+        },
+    ];
+    let (_tmp, store) = fixture(&dates, secs, bars, actions);
+    let index_bars: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, &date)| {
+            let p = Decimal::new(350000 + i as i64 * 100, 2);
+            IndexDailyBar::new(idx, date, p, p, p, p, p, 1000, p * d("100")).unwrap()
+        })
+        .collect();
+    store.publish_index_daily_bar(&index_bars).unwrap();
+    store
+        .publish_index_constituent(&[IndexConstituent {
+            index_id: idx,
+            security_id: id("600000.SH"),
+            in_date: dates[0],
+            out_date: None,
+        }])
+        .unwrap();
+
+    // Load wide superset base covering the entire 120-day range.
+    // Non-index securities: 600000.SH (120) + 600001.SH (95) + 510300.SH ETF (120) = 335;
+    // plus HS300 index (120) = 455 bar cells total.
+    let wide = MarketSnapshotBase::load_range(&store, dates[0], dates[119]).unwrap();
+    let total_cells = 120 * 3 + 95;
+    assert!(
+        wide.heap_bytes() / total_cells <= 115,
+        "compact base bytes/cell too large: {} / {}",
+        wide.heap_bytes(),
+        total_cells
+    );
+
+    let sub_start = dates[50];
+    let sub_end = dates[105];
+    let lookback = 5;
+    for bench in [None, Some(idx), Some(etf)] {
+        let mut exact =
+            MarketView::load_with_benchmark(&store, sub_start, sub_end, lookback, bench).unwrap();
+        let mut from_wide =
+            MarketView::from_base(wide.clone(), &store, sub_start, sub_end, lookback, bench)
+                .unwrap();
+        assert_eq!(exact.trading_days(), from_wide.trading_days());
+        let filter = SecurityFilter::all_tradable();
+        let s1 = Symbol::from_str("600000.SH");
+        let s2 = Symbol::from_str("600001.SH");
+        let idx_sym = Symbol::from_str(INDEX);
+        if let Some(b) = bench.map(crate::symbol_from_security_id) {
+            assert_eq!(
+                exact.benchmark_initial_close(b),
+                from_wide.benchmark_initial_close(b)
+            );
+        }
+        for &date in exact.trading_days().to_vec().iter() {
+            for phase in [
+                TradingPhase::BeforeTrading,
+                TradingPhase::OnBarOpen,
+                TradingPhase::OnBarClose,
+                TradingPhase::AfterTrading,
+            ] {
+                exact.set_day_phase(date, phase).unwrap();
+                from_wide.set_day_phase(date, phase).unwrap();
+                assert_eq!(
+                    exact.all_securities(&filter),
+                    from_wide.all_securities(&filter)
+                );
+                assert_eq!(exact.all_bars(&filter), from_wide.all_bars(&filter));
+                assert_eq!(exact.index_bar(idx_sym), from_wide.index_bar(idx_sym));
+                assert_eq!(
+                    exact.index_history(idx_sym, 500),
+                    from_wide.index_history(idx_sym, 500)
+                );
+                assert_eq!(
+                    exact.index_constituents(idx_sym),
+                    from_wide.index_constituents(idx_sym)
+                );
+                for sym in [s1, s2] {
+                    assert_eq!(exact.bar(sym), from_wide.bar(sym));
+                    // Request more than lookback_days to prove window_first hard clipping.
+                    assert_eq!(
+                        exact.history(sym, 500, AdjustMode::Raw),
+                        from_wide.history(sym, 500, AdjustMode::Raw)
+                    );
+                    assert_eq!(
+                        exact.history(sym, 500, AdjustMode::Forward),
+                        from_wide.history(sym, 500, AdjustMode::Forward)
+                    );
+                    assert_eq!(exact.raw_bar_on(sym, date), from_wide.raw_bar_on(sym, date));
+                    assert_eq!(
+                        exact.last_known_close(sym, date),
+                        from_wide.last_known_close(sym, date)
+                    );
+                }
+                assert_eq!(
+                    exact.raw_bar_on(s1, dates[10]),
+                    from_wide.raw_bar_on(s1, dates[10])
+                );
+                assert_eq!(
+                    exact.corporate_actions_on(dates[40]),
+                    from_wide.corporate_actions_on(dates[40])
+                );
+                assert_eq!(
+                    exact.corporate_actions_on(dates[70]),
+                    from_wide.corporate_actions_on(dates[70])
+                );
+            }
+        }
+    }
+
+    // 4 concurrent backtests sharing one Arc<MarketSnapshotBase> must match serial runs exactly.
+    struct HoldStrategy {
+        target: Symbol,
+        qty: i64,
+        bought: bool,
+    }
+    impl Strategy for HoldStrategy {
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "hold".into(),
+                version: "1".into(),
+                description: "test".into(),
+            }
+        }
+        fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+            if !self.bought {
+                let _ = ctx.submit_order(&OrderRequest {
+                    symbol: self.target,
+                    side: Side::Buy,
+                    qty: self.qty,
+                    order_kind: OrderKind::Market,
+                    limit_price: Price(0),
+                    tag: [0; 32],
+                    tag_len: 0,
+                });
+                self.bought = true;
+            }
+            Ok(())
+        }
+    }
+    let qtys = [100i64, 200, 300, 400];
+    let run_cfg = |_qty: i64| {
+        let mut cfg = BacktestConfig::new(dates[10], dates[105]);
+        cfg.lookback_days = 5;
+        cfg.benchmark = Some(idx);
+        cfg
+    };
+    let serial: Vec<_> = qtys
+        .iter()
+        .map(|&qty| {
+            let cfg = run_cfg(qty);
+            let mut s = HoldStrategy {
+                target: Symbol::from_str("600000.SH"),
+                qty,
+                bought: false,
+            };
+            BacktestEngine::run_with_options::<_, std::io::Sink>(
+                &store,
+                cfg,
+                &mut s,
+                &BTreeMap::new(),
+                None,
+                None,
+            )
+            .unwrap()
+        })
+        .collect();
+    let concurrent: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = qtys
+            .iter()
+            .map(|&qty| {
+                let wide = wide.clone();
+                let store = &store;
+                scope.spawn(move || {
+                    let cfg = run_cfg(qty);
+                    let market = MarketView::from_base(
+                        wide,
+                        store,
+                        cfg.start_date,
+                        cfg.end_date,
+                        cfg.lookback_days,
+                        cfg.benchmark,
+                    )
+                    .unwrap();
+                    let mut s = HoldStrategy {
+                        target: Symbol::from_str("600000.SH"),
+                        qty,
+                        bought: false,
+                    };
+                    BacktestEngine::run_with_market_view::<_, std::io::Sink>(
+                        market,
+                        cfg,
+                        &mut s,
+                        &BTreeMap::new(),
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (a, b) in serial.iter().zip(&concurrent) {
+        assert_eq!(a.equity_curve, b.equity_curve);
+        assert_eq!(a.fills, b.fills);
+        assert_eq!(a.settlement_events, b.settlement_events);
+        assert_eq!(a.metrics, b.metrics);
+    }
+}
+
+#[test]
+fn resolve_window_counts_exact_trading_days_on_sparse_calendar() {
+    let first = day("2024-01-02").days_since_epoch();
+    let dates: Vec<_> = (0..150)
+        .map(|i| {
+            qsuite_core::TradeDate::from_days_since_epoch(first + i + (i + 1) / 5 * 2).unwrap()
+        })
+        .collect();
+    let sec = stock();
+    let bars = vec![
+        bar(&sec, dates[0], "10", "10"),
+        bar(&sec, dates[149], "10", "10"),
+    ];
+    let (_tmp, store) = fixture(&dates, vec![sec], bars, vec![]);
+    let window =
+        crate::MarketSnapshotBase::resolve_window(&store, dates[40], dates[149], 250).unwrap();
+    // fixture prepends CALENDAR_START_DATE (1990-12-19) -> 1 anchor + 150 dates in 2024 = 151.
+    assert_eq!(window.first_date, CALENDAR_START_DATE);
+    assert_eq!(window.last_date, dates[149]);
+    assert_eq!(window.loaded_trading_days, 151);
+    assert_eq!(window.eval_trading_days, 110);
 }

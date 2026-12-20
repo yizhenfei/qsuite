@@ -5,7 +5,7 @@ use std::{
     path::Path,
     sync::{
         Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -274,6 +274,7 @@ struct AdmissionState {
     flights: HashSet<LoadKey>,
     executing: usize,
     waiting: usize,
+    flight_waiting: usize,
     hits: u64,
     requests: u64,
 }
@@ -306,6 +307,7 @@ pub(crate) struct ChunkAdmission {
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
     manifest: Option<String>,
+    entry_reserved: AtomicU64,
     pub(crate) failure: Mutex<Option<ProtoError>>,
     pub(crate) wait: Mutex<Duration>,
     pub(crate) prepare: Mutex<Duration>,
@@ -338,6 +340,28 @@ impl IncrementalMemoryGuard {
         self.last_resort = Some(Box::new(evict));
         self
     }
+    #[cfg(test)]
+    pub(crate) fn test_tight_512m_guard() -> Arc<IncrementalMemoryGuard> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            safe_static: 448 * MIB,
+            headroom: 64 * MIB,
+            sample: Box::new(|| (43 * MIB, 512 * MIB)),
+            evict: Box::new(|| {}),
+            last_resort: None,
+        })
+    }
+    #[cfg(all(test, feature = "backtest"))]
+    pub(crate) fn run_evict_for_test(&self) {
+        (self.evict)();
+    }
+    #[cfg(all(test, feature = "backtest"))]
+    pub(crate) fn run_last_resort_for_test(&self) {
+        if let Some(evict) = &self.last_resort {
+            evict();
+        }
+    }
     fn lock_state(&self) -> MutexGuard<'_, AdmissionState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -366,6 +390,7 @@ impl IncrementalMemoryGuard {
             stop,
             drain,
             manifest,
+            entry_reserved: AtomicU64::new(0),
             failure: Mutex::default(),
             wait: Mutex::default(),
             prepare: Mutex::default(),
@@ -385,7 +410,7 @@ impl IncrementalMemoryGuard {
             t.wait_reason = Some("memory".into());
             t.memory_waiters.extend(&state.memory_waiters);
         }
-        t.inflight_chunks = state.executing + state.waiting;
+        t.inflight_chunks = state.executing + state.waiting + state.flight_waiting;
     }
 }
 impl ChunkAdmission {
@@ -462,6 +487,38 @@ impl ChunkAdmission {
             evicted = false;
         }
     }
+    #[cfg(any(feature = "backtest", test))]
+    pub(crate) fn park_for_flight(&self) -> FlightParkGuard<'_> {
+        let mut state = self.guard.lock_state();
+        let yielded = self.entry_reserved.swap(0, Ordering::Relaxed);
+        state.reserved = state.reserved.saturating_sub(yielded);
+        state.executing -= 1;
+        state.flight_waiting += 1;
+        self.guard.wake.notify_all();
+        FlightParkGuard {
+            admission: self,
+            yielded,
+            active: true,
+        }
+    }
+    pub(crate) fn reserve_entry(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<EntryReservation, ProtoError> {
+        if bytes > 0 {
+            let mut res = self.acquire(&mut || LoadPlan {
+                peak_bytes: bytes,
+                ..Default::default()
+            })?;
+            let _state = self.guard.lock_state();
+            res.plan.peak_bytes = 0;
+            self.entry_reserved.store(bytes, Ordering::Relaxed);
+        }
+        Ok(EntryReservation {
+            admission: self.clone(),
+        })
+    }
+    #[cfg(any(feature = "backtest", test))]
     pub(crate) fn reserve_private(&self, bytes: u64) -> Result<Box<dyn Send>, ProtoError> {
         self.acquire(&mut || LoadPlan {
             peak_bytes: bytes,
@@ -473,6 +530,59 @@ impl ChunkAdmission {
         let msg = error.to_string();
         *self.failure.lock().unwrap() = Some(error);
         DataEngineError::DataError(msg)
+    }
+}
+pub(crate) struct EntryReservation {
+    admission: Arc<ChunkAdmission>,
+}
+impl Drop for EntryReservation {
+    fn drop(&mut self) {
+        let mut state = self.admission.guard.lock_state();
+        let held = self.admission.entry_reserved.swap(0, Ordering::Relaxed);
+        state.reserved = state.reserved.saturating_sub(held);
+        self.admission.guard.wake.notify_all();
+    }
+}
+#[cfg(any(feature = "backtest", test))]
+pub(crate) struct FlightParkGuard<'a> {
+    admission: &'a ChunkAdmission,
+    yielded: u64,
+    active: bool,
+}
+#[cfg(any(feature = "backtest", test))]
+impl FlightParkGuard<'_> {
+    pub(crate) fn resume(mut self) -> Result<(), ProtoError> {
+        self.active = false;
+        {
+            let mut state = self.admission.guard.lock_state();
+            state.flight_waiting -= 1;
+            state.executing += 1;
+            self.admission.guard.wake.notify_all();
+        }
+        if self.yielded > 0 {
+            let mut res = self.admission.acquire(&mut || LoadPlan {
+                peak_bytes: self.yielded,
+                ..Default::default()
+            })?;
+            let _state = self.admission.guard.lock_state();
+            res.plan.peak_bytes = 0;
+            self.admission
+                .entry_reserved
+                .store(self.yielded, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+#[cfg(any(feature = "backtest", test))]
+impl Drop for FlightParkGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self.admission.guard.lock_state();
+        state.flight_waiting -= 1;
+        state.executing += 1;
+        self.admission.guard.wake.notify_all();
     }
 }
 impl LoadAdmission for ChunkAdmission {
@@ -634,6 +744,75 @@ mod admission_tests {
         });
         assert_eq!(g.lock_state().executing, 0);
         assert_eq!(g.lock_state().waiting, 0);
+    }
+
+    #[test]
+    fn flight_park_allows_leader_last_resort_and_does_not_report_memory_wait() {
+        let mut g = guard(Arc::default());
+        let last_resort_calls = Arc::new(AtomicUsize::new(0));
+        let calls = last_resort_calls.clone();
+        Arc::get_mut(&mut g).unwrap().last_resort = Some(Box::new(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+        }));
+        let leader = chunk(&g);
+        let followers = [
+            g.enter(1, Arc::default(), Arc::default(), None),
+            g.enter(2, Arc::default(), Arc::default(), None),
+            g.enter(3, Arc::default(), Arc::default(), None),
+        ];
+        let _parks: Vec<_> = followers.iter().map(|c| c.park_for_flight()).collect();
+        let mut t = WorkerTelemetry::default();
+        g.report(&mut t);
+        assert_eq!(t.wait_reason, None);
+        assert_eq!(t.inflight_chunks, 4);
+        assert!(t.memory_waiters.is_empty());
+        assert_eq!(g.lock_state().executing, 1);
+        assert_eq!(g.lock_state().flight_waiting, 3);
+        let res = leader.reserve_private(7 * GB);
+        assert!(matches!(res, Err(ProtoError::InsufficientMemory(_))));
+        assert_eq!(last_resort_calls.load(Ordering::Relaxed), 1);
+        drop(_parks);
+        assert_eq!(g.lock_state().executing, 4);
+        assert_eq!(g.lock_state().flight_waiting, 0);
+    }
+
+    #[test]
+    fn flight_park_yields_entry_reservation_and_resumes_without_cascade_oom() {
+        let g = IncrementalMemoryGuard::test_tight_512m_guard();
+        let leader = g.enter(1, Arc::default(), Arc::default(), None);
+        let f1 = g.enter(2, Arc::default(), Arc::default(), None);
+        let f2 = g.enter(3, Arc::default(), Arc::default(), None);
+        let f3 = g.enter(4, Arc::default(), Arc::default(), None);
+        let e_l = leader.reserve_entry(48 * MIB).unwrap();
+        let e1 = f1.reserve_entry(48 * MIB).unwrap();
+        let e2 = f2.reserve_entry(48 * MIB).unwrap();
+        let e3 = f3.reserve_entry(48 * MIB).unwrap();
+        assert_eq!(g.lock_state().reserved, 192 * MIB);
+
+        // 3 followers park and yield 144 MiB so leader can reserve 283 MiB (43+48+283=374 <= 448).
+        let p1 = f1.park_for_flight();
+        let p2 = f2.park_for_flight();
+        let p3 = f3.park_for_flight();
+        assert_eq!(g.lock_state().reserved, 48 * MIB);
+        assert_eq!(g.lock_state().executing, 1);
+        assert_eq!(g.lock_state().flight_waiting, 3);
+
+        let shared_load = leader.reserve_private(283 * MIB).unwrap();
+        drop(shared_load);
+
+        // Followers resume cleanly once leader releases transient load reservation.
+        p1.resume().unwrap();
+        p2.resume().unwrap();
+        assert_eq!(g.lock_state().reserved, 144 * MIB);
+        // Cancelled follower drops FlightParkGuard without calling resume().
+        drop(p3);
+        drop(e3);
+        drop(e2);
+        drop(e1);
+        drop(e_l);
+        assert_eq!(g.lock_state().reserved, 0);
+        assert_eq!(g.lock_state().flight_waiting, 0);
+        assert_eq!(g.lock_state().executing, 4);
     }
 
     #[test]

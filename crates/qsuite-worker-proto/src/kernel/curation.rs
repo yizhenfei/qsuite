@@ -410,6 +410,30 @@ impl CurationRepCache {
         drop(cache);
         used
     }
+    pub(super) fn oldest_idle_instant(&self) -> Option<Instant> {
+        let cache = self.0.lock().unwrap();
+        cache
+            .values()
+            .filter(|b| b.reps.values().all(|r| Arc::strong_count(r) == 1))
+            .filter_map(|b| b.last_used)
+            .min()
+    }
+    pub(super) fn evict_one_oldest_idle(&self) -> usize {
+        let mut cache = self.0.lock().unwrap();
+        let oldest = cache
+            .iter()
+            .filter(|(_, b)| b.reps.values().all(|r| Arc::strong_count(r) == 1))
+            .min_by_key(|(_, b)| b.last_used)
+            .map(|(k, _)| k.clone());
+        let Some(key) = oldest else {
+            return 0;
+        };
+        let bucket = cache.remove(&key).unwrap();
+        let freed = bucket.bytes;
+        drop(cache);
+        drop(bucket);
+        freed
+    }
     pub(super) fn usage(&self) -> (usize, usize) {
         self.0
             .lock()

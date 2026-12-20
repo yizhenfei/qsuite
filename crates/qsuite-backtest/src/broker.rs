@@ -110,7 +110,7 @@ impl Broker {
             if order.status == OrderStatus::Pending {
                 let intraday = market
                     .raw_bar_on(order.symbol, date)
-                    .is_some_and(|bar| order.limit_price.is_some() && !open_matches(order, bar));
+                    .is_some_and(|bar| order.limit_price.is_some() && !open_matches(order, &bar));
                 let batch = 2 * usize::from(intraday) + usize::from(order.side == Side::Buy);
                 batches[batch].push(index);
             }
@@ -249,7 +249,7 @@ fn prepare_fill<'a>(
     {
         return Ok(Match::Reject(PriceOutOfLimit));
     }
-    let base = base_price(order, bar);
+    let base = base_price(order, &bar);
     if bar.has_price_limit {
         match order.side {
             Side::Buy if bar.low >= bar.limit_up || base.is_some_and(|p| p >= bar.limit_up) => {

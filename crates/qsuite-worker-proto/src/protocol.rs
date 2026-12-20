@@ -992,6 +992,128 @@ pub struct RunBacktestOutput {
     pub logs: String,
 }
 
+impl RunBacktestRequest {
+    pub fn affinity_scope(&self) -> String {
+        let end = self
+            .end_date
+            .map_or_else(|| "latest".to_owned(), |d| d.to_string());
+        let primary = self
+            .mounted_factors
+            .iter()
+            .find(|f| {
+                matches!(
+                    f.source,
+                    WireBacktestFactorSource::Lgbm { .. } | WireBacktestFactorSource::Gru { .. }
+                )
+            })
+            .or_else(|| self.mounted_factors.first());
+        let Some(factor) = primary else {
+            return format!("bt:{}:{end}:{}:none", self.start_date, self.lookback_days);
+        };
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let feed = |h: &mut Sha256, bytes: &[u8]| {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        };
+        match &factor.source {
+            WireBacktestFactorSource::Expr { expr_toml } => {
+                feed(&mut h, b"expr");
+                feed(&mut h, expr_toml.as_bytes());
+                feed(
+                    &mut h,
+                    serde_json::to_string(&self.study_universe)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                feed(
+                    &mut h,
+                    self.study_benchmark
+                        .map_or_else(String::new, |b| b.to_string())
+                        .as_bytes(),
+                );
+                h.update(self.study_min_list_days.to_le_bytes());
+            }
+            WireBacktestFactorSource::Lgbm {
+                preprocess,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                input_exprs,
+                fold_models,
+            } => {
+                feed(&mut h, b"lgbm");
+                feed(
+                    &mut h,
+                    serde_json::to_string(preprocess)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                feed(
+                    &mut h,
+                    serde_json::to_string(train_universe)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                feed(&mut h, train_benchmark.to_string().as_bytes());
+                h.update(train_min_list_days.to_le_bytes());
+                h.update((input_exprs.len() as u64).to_le_bytes());
+                for expr in input_exprs {
+                    feed(&mut h, expr.as_bytes());
+                }
+                h.update((fold_models.len() as u64).to_le_bytes());
+                for model in fold_models {
+                    h.update((model.fold_index as u64).to_le_bytes());
+                    feed(&mut h, model.pred_start.to_string().as_bytes());
+                    feed(&mut h, model.pred_end.to_string().as_bytes());
+                    h.update((model.best_iteration as u64).to_le_bytes());
+                    h.update(Sha256::digest(model.model_str.as_bytes()));
+                }
+            }
+            WireBacktestFactorSource::Gru {
+                spec_hash,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                gru_config,
+                extra_factors,
+                model_blob,
+            } => {
+                feed(&mut h, b"gru");
+                feed(&mut h, spec_hash.as_bytes());
+                feed(
+                    &mut h,
+                    serde_json::to_string(train_universe)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                feed(&mut h, train_benchmark.to_string().as_bytes());
+                h.update(train_min_list_days.to_le_bytes());
+                feed(
+                    &mut h,
+                    serde_json::to_string(gru_config)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                h.update((extra_factors.len() as u64).to_le_bytes());
+                for extra in extra_factors {
+                    feed(&mut h, extra.expr_toml.as_bytes());
+                }
+                if let Ok(bytes) = model_blob.bytes(&self.blobs) {
+                    h.update(Sha256::digest(bytes));
+                }
+            }
+        }
+        let digest = h.finalize();
+        let mut hex = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        format!("bt:{}:{end}:{}:{hex}", self.start_date, self.lookback_days)
+    }
+}
+
 #[test]
 fn backtest_request_uses_binary_plugin_attachment() {
     let bytes: Vec<_> = (0..=255u8).cycle().take(100_000).collect();
@@ -1196,4 +1318,72 @@ fn heterogeneous_backtest_abi_filtering_and_error_kind() {
     let wire = ComputeErrorWire::from(ProtoError::AbiMismatch("wrong arch".into()));
     assert_eq!(wire.kind, ErrorKind::AbiMismatch);
     assert_ne!(wire.kind, ErrorKind::DeterministicInput);
+}
+
+#[test]
+fn backtest_affinity_scope_matches_and_distinguishes_factors() {
+    let base = RunBacktestRequest {
+        plugin_sha256: "hash".into(),
+        plugin_target_abi: WorkerTargetAbi::current(),
+        plugin_blob: BlobRef { offset: 0, len: 0 },
+        blobs: vec![],
+        start_date: "2024-01-02".parse().unwrap(),
+        end_date: Some("2024-12-31".parse().unwrap()),
+        lookback_days: 250,
+        study_universe: UniverseSpec::AllStock,
+        study_benchmark: None,
+        study_min_list_days: 60,
+        benchmark: None,
+        stamp_duty: "historical".into(),
+        dividend_tax: "statutory".into(),
+        initial_cash: rust_decimal::Decimal::from(1_000_000),
+        commission_rate: rust_decimal::Decimal::ZERO,
+        min_commission: rust_decimal::Decimal::ZERO,
+        etf_min_commission: rust_decimal::Decimal::ZERO,
+        transfer_fee_rate: rust_decimal::Decimal::ZERO,
+        slippage_bps: rust_decimal::Decimal::ZERO,
+        max_volume_ratio: rust_decimal::Decimal::ONE,
+        mounted_factors: vec![],
+        params: Default::default(),
+    };
+    assert_eq!(base.affinity_scope(), "bt:2024-01-02:2024-12-31:250:none");
+
+    let mut with_expr_a = base.clone();
+    with_expr_a.mounted_factors.push(WireBacktestFactor {
+        slots: vec!["alpha".into()],
+        source: WireBacktestFactorSource::Expr {
+            expr_toml: "[steps]\noutput = 'close'".into(),
+        },
+    });
+    let mut with_expr_b = with_expr_a.clone();
+    with_expr_b.mounted_factors[0].slots = vec!["signal".into()];
+    // Different slot names / strategy params share the same warm affinity scope.
+    with_expr_b.params.insert("top_k".into(), "10".into());
+    assert_eq!(with_expr_a.affinity_scope(), with_expr_b.affinity_scope());
+    assert!(
+        with_expr_a
+            .affinity_scope()
+            .starts_with("bt:2024-01-02:2024-12-31:250:")
+    );
+
+    let mut with_expr_c = with_expr_a.clone();
+    with_expr_c.mounted_factors[0].source = WireBacktestFactorSource::Expr {
+        expr_toml: "[steps]\noutput = 'open'".into(),
+    };
+    assert_ne!(with_expr_a.affinity_scope(), with_expr_c.affinity_scope());
+
+    // LGBM factor takes priority as primary factor over an earlier Expr factor.
+    let mut with_lgbm = with_expr_a.clone();
+    with_lgbm.mounted_factors.push(WireBacktestFactor {
+        slots: vec!["combo".into()],
+        source: WireBacktestFactorSource::Lgbm {
+            preprocess: FeaturePreprocess::CsRank,
+            train_universe: UniverseSpec::AllStock,
+            train_benchmark: "000300.SH".parse().unwrap(),
+            train_min_list_days: 60,
+            input_exprs: vec!["[steps]\noutput = 'close'".into()],
+            fold_models: vec![],
+        },
+    });
+    assert_ne!(with_expr_a.affinity_scope(), with_lgbm.affinity_scope());
 }

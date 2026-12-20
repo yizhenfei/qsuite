@@ -1,4 +1,9 @@
-use std::{cell::OnceCell, collections::BTreeMap, ops::Range};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::BTreeMap,
+    ops::Range,
+    sync::Arc,
+};
 
 use qsuite_core as core;
 use qsuite_core::{
@@ -14,78 +19,403 @@ use qsuite_strategy_sdk::{
     TradingPhase,
 };
 use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
 
 use crate::{BacktestError, config::validate_dates, date_int, symbol};
 
 const UNIT_FACTOR: i64 = 10_i64.pow(ADJ_FACTOR_SCALE);
+const FLAG_HAS_PRICE_LIMIT: u8 = 1 << 0;
+const FLAG_RISK_MASK: u8 = 0b110;
+const FLAG_RISK_SHIFT: u8 = 1;
 
-struct SecurityHistory {
+fn pack_rule_flags(has_price_limit: bool, risk: core::RiskStatus) -> u8 {
+    let risk_bits = match risk {
+        core::RiskStatus::Normal => 0u8,
+        core::RiskStatus::St => 1u8,
+        core::RiskStatus::Delisting => 2u8,
+    };
+    u8::from(has_price_limit) | (risk_bits << FLAG_RISK_SHIFT)
+}
+
+fn unpack_has_price_limit(flags: u8) -> bool {
+    flags & FLAG_HAS_PRICE_LIMIT != 0
+}
+
+fn unpack_core_risk_status(flags: u8) -> core::RiskStatus {
+    match (flags & FLAG_RISK_MASK) >> FLAG_RISK_SHIFT {
+        1 => core::RiskStatus::St,
+        2 => core::RiskStatus::Delisting,
+        _ => core::RiskStatus::Normal,
+    }
+}
+
+fn unpack_sdk_risk_status(flags: u8) -> RiskStatus {
+    match (flags & FLAG_RISK_MASK) >> FLAG_RISK_SHIFT {
+        1 => RiskStatus::St,
+        2 => RiskStatus::Delisting,
+        _ => RiskStatus::Normal,
+    }
+}
+
+struct SecurityBuilder {
     info: SecurityInfo,
-    raw: Vec<DailyBar>,
     history: Vec<HistoryBar>,
-    factors: Vec<(TradeDate, i64)>,
-    benchmark_prior_close: Option<(TradeDate, Decimal)>,
-    forward: OnceCell<Box<ForwardHistory>>,
+    limit_up: Vec<i64>,
+    limit_down: Vec<i64>,
+    rule_flags: Vec<u8>,
+    factors: Vec<(DateInt, i64)>,
     industry: Vec<SecurityIndustry>,
     capital: Vec<ShareCapital>,
 }
 
-impl SecurityHistory {
+impl SecurityBuilder {
     fn new(info: SecurityInfo) -> Self {
         Self {
             info,
-            raw: Vec::new(),
             history: Vec::new(),
+            limit_up: Vec::new(),
+            limit_down: Vec::new(),
+            rule_flags: Vec::new(),
             factors: Vec::new(),
-            benchmark_prior_close: None,
-            forward: OnceCell::new(),
             industry: Vec::new(),
             capital: Vec::new(),
         }
     }
 
+    fn push_daily(&mut self, row: &DailyBar) -> Result<(), core::CoreError> {
+        self.history.push(history_bar(row)?);
+        self.limit_up
+            .push(to_scaled_i64(row.limit_up, PRICE_SCALE)?);
+        self.limit_down
+            .push(to_scaled_i64(row.limit_down, PRICE_SCALE)?);
+        self.rule_flags
+            .push(pack_rule_flags(row.has_price_limit, row.risk_status));
+        Ok(())
+    }
+
     fn row_on(&self, date: TradeDate) -> Option<usize> {
-        self.raw
-            .binary_search_by_key(&date, |row| row.trade_date)
+        self.history
+            .binary_search_by_key(&date_int(date), |bar| bar.trade_date)
+            .ok()
+    }
+
+    fn freeze(self) -> SecurityBase {
+        SecurityBase {
+            info: self.info,
+            history: self.history.into_boxed_slice(),
+            limit_up: self.limit_up.into_boxed_slice(),
+            limit_down: self.limit_down.into_boxed_slice(),
+            rule_flags: self.rule_flags.into_boxed_slice(),
+            factors: self.factors.into_boxed_slice(),
+            industry: self.industry.into_boxed_slice(),
+            capital: self.capital.into_boxed_slice(),
+        }
+    }
+}
+
+struct SecurityBase {
+    info: SecurityInfo,
+    history: Box<[HistoryBar]>,
+    limit_up: Box<[i64]>,
+    limit_down: Box<[i64]>,
+    rule_flags: Box<[u8]>,
+    factors: Box<[(DateInt, i64)]>,
+    industry: Box<[SecurityIndustry]>,
+    capital: Box<[ShareCapital]>,
+}
+
+impl SecurityBase {
+    fn row_on(&self, date: TradeDate) -> Option<usize> {
+        self.history
+            .binary_search_by_key(&date_int(date), |bar| bar.trade_date)
             .ok()
     }
 
     fn factor_on(&self, date: TradeDate) -> i64 {
-        latest_on(&self.factors, date, |row| row.0).map_or(UNIT_FACTOR, |row| row.1)
+        let key = date_int(date);
+        latest_on(&self.factors, key, |row| row.0).map_or(UNIT_FACTOR, |row| row.1)
     }
 
-    fn forward_history(&self, range: Range<usize>, date: TradeDate) -> &[HistoryBar] {
-        let mut cell = &self.forward;
-        loop {
-            let entry = cell.get_or_init(|| {
-                let base = self.factor_on(date);
-                let bars = self.history[range.clone()]
-                    .iter()
-                    .zip(&self.raw[range.clone()])
-                    .map(|(&bar, row)| {
-                        let factor = self.factor_on(row.trade_date);
-                        let adjust = |price| adjusted_price(price, factor, base);
-                        HistoryBar {
-                            pre_close: adjust(bar.pre_close),
-                            open: adjust(bar.open),
-                            high: adjust(bar.high),
-                            low: adjust(bar.low),
-                            close: adjust(bar.close),
-                            ..bar
-                        }
-                    })
-                    .collect();
-                Box::new(ForwardHistory {
-                    start: range.start,
-                    bars,
-                    next: OnceCell::new(),
-                })
-            });
-            if range.start >= entry.start {
-                return &entry.bars[range.start - entry.start..];
-            }
-            cell = &entry.next;
+    fn daily_bar(&self, row: usize) -> DailyBar {
+        let bar = self.history[row];
+        let flags = self.rule_flags[row];
+        DailyBar {
+            security_id: self.info.security_id,
+            trade_date: TradeDate::from_days_since_epoch(bar.trade_date.0)
+                .expect("loaded trade_date is valid"),
+            pre_close: Decimal::new(bar.pre_close.raw(), PRICE_SCALE),
+            open: Decimal::new(bar.open.raw(), PRICE_SCALE),
+            high: Decimal::new(bar.high.raw(), PRICE_SCALE),
+            low: Decimal::new(bar.low.raw(), PRICE_SCALE),
+            close: Decimal::new(bar.close.raw(), PRICE_SCALE),
+            volume: bar.volume,
+            amount: Decimal::new(bar.amount.raw(), PRICE_SCALE),
+            trade_status: match bar.trade_status {
+                TradeStatus::Trading => core::TradeStatus::Trading,
+                TradeStatus::Suspended => core::TradeStatus::Suspended,
+            },
+            risk_status: unpack_core_risk_status(flags),
+            has_price_limit: unpack_has_price_limit(flags),
+            limit_up: Decimal::new(self.limit_up[row], PRICE_SCALE),
+            limit_down: Decimal::new(self.limit_down[row], PRICE_SCALE),
         }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.history)
+            + std::mem::size_of_val(&*self.limit_up)
+            + std::mem::size_of_val(&*self.limit_down)
+            + std::mem::size_of_val(&*self.rule_flags)
+            + std::mem::size_of_val(&*self.factors)
+            + std::mem::size_of_val(&*self.industry)
+            + std::mem::size_of_val(&*self.capital)
+    }
+}
+
+#[derive(Default)]
+struct IndexBuilder {
+    bars: Vec<IndexBarView>,
+    members: Vec<IndexConstituent>,
+}
+
+impl IndexBuilder {
+    fn freeze(self) -> IndexBase {
+        IndexBase {
+            bars: self.bars.into_boxed_slice(),
+            members: self.members.into_boxed_slice(),
+        }
+    }
+}
+
+struct IndexBase {
+    bars: Box<[IndexBarView]>,
+    members: Box<[IndexConstituent]>,
+}
+
+impl IndexBase {
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.bars) + std::mem::size_of_val(&*self.members)
+    }
+}
+
+/// Resolved snapshot identity and exact trading-day counts for a backtest window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketWindowMeta {
+    pub manifest_id: String,
+    pub first_date: TradeDate,
+    pub last_date: TradeDate,
+    pub loaded_trading_days: usize,
+    pub eval_trading_days: usize,
+}
+
+/// Immutable, snapshot-isolated, compact fixed-point market base shared across concurrent backtests.
+pub struct MarketSnapshotBase {
+    manifest_id: String,
+    latest_date: TradeDate,
+    calendar: TradingCalendar,
+    loaded_first: TradeDate,
+    loaded_last: TradeDate,
+    securities: Box<[(Symbol, SecurityBase)]>,
+    indexes: Box<[(Symbol, IndexBase)]>,
+    actions: BTreeMap<TradeDate, Box<[CorporateAction]>>,
+    heap_bytes: usize,
+}
+
+impl MarketSnapshotBase {
+    pub fn manifest_id(&self) -> &str {
+        &self.manifest_id
+    }
+
+    pub fn loaded_first(&self) -> TradeDate {
+        self.loaded_first
+    }
+
+    pub fn loaded_last(&self) -> TradeDate {
+        self.loaded_last
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.heap_bytes
+    }
+
+    /// Resolves snapshot identity, lookback-extended bounds, and exact trading-day counts
+    /// without loading bar tables.
+    pub fn resolve_window(
+        store: &DataStore,
+        start_date: TradeDate,
+        end_date: TradeDate,
+        lookback_days: usize,
+    ) -> Result<MarketWindowMeta, BacktestError> {
+        validate_dates(start_date, end_date)?;
+        let manifest_id = manifest_digest(store)?;
+        let calendar = store.read_trading_calendar()?;
+        let dates = calendar.dates();
+        let start = dates.partition_point(|&date| date < start_date);
+        let end = dates.partition_point(|&date| date <= end_date);
+        if start == end {
+            return Err(BacktestError::EmptyTradingRange);
+        }
+        let first_idx = start.saturating_sub(lookback_days);
+        Ok(MarketWindowMeta {
+            manifest_id,
+            first_date: dates[first_idx],
+            last_date: dates[end - 1],
+            loaded_trading_days: end - first_idx,
+            eval_trading_days: end - start,
+        })
+    }
+
+    /// Loads an immutable compact market base covering `[first_date, last_date]` inclusive.
+    pub fn load_range(
+        store: &DataStore,
+        first_date: TradeDate,
+        last_date: TradeDate,
+    ) -> Result<Arc<Self>, BacktestError> {
+        validate_dates(first_date, last_date)?;
+        let manifest_id = manifest_digest(store)?;
+        let manifest = store.read_manifest()?;
+        let calendar = store.read_trading_calendar()?;
+        let mut securities: BTreeMap<_, _> = store
+            .read_security_info()?
+            .into_iter()
+            .map(|info| (symbol(info.security_id), SecurityBuilder::new(info)))
+            .collect();
+
+        let mut actions: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        if manifest.tables.corporate_action.is_some() {
+            for action in store.read_corporate_action()? {
+                if action.ex_date > last_date {
+                    continue;
+                }
+                security_builder_mut(&mut securities, action.security_id)?
+                    .factors
+                    .push((
+                        date_int(action.ex_date),
+                        to_scaled_i64(action.cum_adj_factor, ADJ_FACTOR_SCALE)?,
+                    ));
+                if action.ex_date >= first_date {
+                    actions.entry(action.ex_date).or_default().push(action);
+                }
+            }
+        }
+        for year in first_date.year()..=last_date.year() {
+            for row in store.read_daily_bar_year(year)? {
+                if (first_date..=last_date).contains(&row.trade_date) {
+                    security_builder_mut(&mut securities, row.security_id)?.push_daily(&row)?;
+                }
+            }
+        }
+        if manifest.tables.etf_nav.is_some() {
+            for row in store.read_etf_nav()? {
+                if (first_date..=last_date).contains(&row.trade_date) {
+                    let builder = security_builder_mut(&mut securities, row.security_id)?;
+                    if builder.info.security_type == core::SecurityType::Etf
+                        && let Some(index) = builder.row_on(row.trade_date)
+                    {
+                        builder.history[index].unit_nav =
+                            Price(to_scaled_i64(row.unit_nav, PRICE_SCALE)?);
+                    }
+                }
+            }
+        }
+        if manifest.tables.security_industry.is_some() {
+            for row in store.read_security_industry()? {
+                if row.in_date <= last_date && row.out_date.is_none_or(|date| date > first_date) {
+                    security_builder_mut(&mut securities, row.security_id)?
+                        .industry
+                        .push(row);
+                }
+            }
+        }
+        if manifest.tables.share_capital.is_some() {
+            for row in store.read_share_capital()? {
+                if row.change_date <= last_date {
+                    security_builder_mut(&mut securities, row.security_id)?
+                        .capital
+                        .push(row);
+                }
+            }
+        }
+        let mut indexes: BTreeMap<_, IndexBuilder> = BTreeMap::new();
+        if manifest.tables.index_daily_bar.is_some() {
+            for row in store.read_index_daily_bar()? {
+                if (first_date..=last_date).contains(&row.trade_date) {
+                    let view = index_bar(&row)?;
+                    indexes.entry(view.symbol).or_default().bars.push(view);
+                }
+            }
+        }
+        if manifest.tables.index_constituent.is_some() {
+            for row in store.read_index_constituent()? {
+                if row.in_date <= last_date && row.out_date.is_none_or(|date| date > first_date) {
+                    indexes
+                        .entry(symbol(row.index_id))
+                        .or_default()
+                        .members
+                        .push(row);
+                }
+            }
+        }
+        if manifest_digest(store)? != manifest_id || store.read_manifest()? != manifest {
+            return Err(StoreError::InvariantViolation(
+                "snapshot changed during backtest data load".into(),
+            )
+            .into());
+        }
+
+        let securities: Box<[(Symbol, SecurityBase)]> = securities
+            .into_iter()
+            .map(|(sym, builder)| (sym, builder.freeze()))
+            .collect();
+        let indexes: Box<[(Symbol, IndexBase)]> = indexes
+            .into_iter()
+            .map(|(sym, builder)| (sym, builder.freeze()))
+            .collect();
+        let actions: BTreeMap<TradeDate, Box<[CorporateAction]>> = actions
+            .into_iter()
+            .map(|(date, rows)| (date, rows.into_boxed_slice()))
+            .collect();
+
+        let heap_bytes = std::mem::size_of_val(&*securities)
+            + securities
+                .iter()
+                .map(|(_, s)| s.heap_bytes())
+                .sum::<usize>()
+            + std::mem::size_of_val(&*indexes)
+            + indexes.iter().map(|(_, i)| i.heap_bytes()).sum::<usize>()
+            + actions
+                .values()
+                .map(|rows| std::mem::size_of_val(&**rows))
+                .sum::<usize>()
+            + std::mem::size_of_val(calendar.dates());
+
+        Ok(Arc::new(Self {
+            manifest_id,
+            latest_date: manifest.latest_trade_date()?,
+            calendar,
+            loaded_first: first_date,
+            loaded_last: last_date,
+            securities,
+            indexes,
+            actions,
+            heap_bytes,
+        }))
+    }
+
+    fn security_index(&self, sym: Symbol) -> Option<usize> {
+        self.securities.binary_search_by_key(&sym, |&(s, _)| s).ok()
+    }
+
+    fn security(&self, sym: Symbol) -> Option<&SecurityBase> {
+        self.security_index(sym).map(|idx| &self.securities[idx].1)
+    }
+
+    fn index_pos(&self, sym: Symbol) -> Option<usize> {
+        self.indexes.binary_search_by_key(&sym, |&(s, _)| s).ok()
+    }
+
+    fn index(&self, sym: Symbol) -> Option<&IndexBase> {
+        self.index_pos(sym).map(|idx| &self.indexes[idx].1)
     }
 }
 
@@ -95,13 +425,6 @@ struct ForwardHistory {
     next: OnceCell<Box<ForwardHistory>>,
 }
 
-#[derive(Default)]
-struct IndexHistory {
-    bars: Vec<IndexBarView>,
-    members: Vec<IndexConstituent>,
-    constituents: OnceCell<Vec<Symbol>>,
-}
-
 struct FilteredMarket {
     filter: SecurityFilter,
     symbols: Vec<Symbol>,
@@ -109,17 +432,24 @@ struct FilteredMarket {
     next: OnceCell<Box<FilteredMarket>>,
 }
 
+enum BenchmarkPrior {
+    Index(Symbol, TradeDate, Decimal),
+    Security(Symbol, TradeDate, Decimal),
+}
+
 pub struct MarketView {
-    calendar: TradingCalendar,
+    base: Arc<MarketSnapshotBase>,
     range: Range<usize>,
+    window_first: TradeDate,
+    window_first_int: DateInt,
     day: usize,
     phase: TradingPhase,
-    securities: BTreeMap<Symbol, SecurityHistory>,
-    indexes: BTreeMap<Symbol, IndexHistory>,
-    actions: BTreeMap<TradeDate, Vec<CorporateAction>>,
+    benchmark_prior: Option<BenchmarkPrior>,
     filtered: OnceCell<Box<FilteredMarket>>,
-    latest_date: TradeDate,
-    benchmark_prior_index: Option<(Symbol, TradeDate, Decimal)>,
+    forward_slots: Vec<OnceCell<Box<ForwardHistory>>>,
+    touched_forward: RefCell<Vec<usize>>,
+    constituents_slots: Vec<OnceCell<Vec<Symbol>>>,
+    touched_constituents: RefCell<Vec<usize>>,
 }
 
 impl MarketView {
@@ -139,154 +469,60 @@ impl MarketView {
         lookback_days: usize,
         benchmark: Option<SecurityId>,
     ) -> Result<Self, BacktestError> {
+        let window =
+            MarketSnapshotBase::resolve_window(store, start_date, end_date, lookback_days)?;
+        let base = MarketSnapshotBase::load_range(store, window.first_date, window.last_date)?;
+        Self::from_base(base, store, start_date, end_date, lookback_days, benchmark)
+    }
+
+    /// Constructs a lightweight per-task cursor view backed by an immutable shared base.
+    pub fn from_base(
+        base: Arc<MarketSnapshotBase>,
+        store: &DataStore,
+        start_date: TradeDate,
+        end_date: TradeDate,
+        lookback_days: usize,
+        benchmark: Option<SecurityId>,
+    ) -> Result<Self, BacktestError> {
         validate_dates(start_date, end_date)?;
-        let manifest = store.read_manifest()?;
-        let calendar = store.read_trading_calendar()?;
-        let dates = calendar.dates();
+        let dates = base.calendar.dates();
         let start = dates.partition_point(|&date| date < start_date);
         let end = dates.partition_point(|&date| date <= end_date);
         if start == end {
             return Err(BacktestError::EmptyTradingRange);
         }
-        let first = dates[start.saturating_sub(lookback_days)];
+        let window_first = dates[start.saturating_sub(lookback_days)];
         let last = dates[end - 1];
-        let benchmark_prior_date = calendar.prev_trade_date(dates[start]);
-        let mut securities: BTreeMap<_, _> = store
-            .read_security_info()?
-            .into_iter()
-            .map(|info| (symbol(info.security_id), SecurityHistory::new(info)))
+        if base.loaded_first > window_first || base.loaded_last < last {
+            return Err(BacktestError::InvalidConfig(format!(
+                "shared market base [{}, {}] does not cover required window [{}, {}]",
+                base.loaded_first, base.loaded_last, window_first, last
+            )));
+        }
+        let benchmark_prior =
+            resolve_benchmark_prior(&base, store, dates[start], window_first, benchmark)?;
+        let forward_slots = (0..base.securities.len())
+            .map(|_| OnceCell::new())
             .collect();
-
-        let mut actions: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        if manifest.tables.corporate_action.is_some() {
-            for action in store.read_corporate_action()? {
-                if action.ex_date > last {
-                    continue;
-                }
-                security_mut(&mut securities, action.security_id)?
-                    .factors
-                    .push((
-                        action.ex_date,
-                        to_scaled_i64(action.cum_adj_factor, ADJ_FACTOR_SCALE)?,
-                    ));
-                if action.ex_date >= first {
-                    actions.entry(action.ex_date).or_default().push(action);
-                }
-            }
-        }
-        for year in first.year()..=last.year() {
-            for row in store.read_daily_bar_year(year)? {
-                if (first..=last).contains(&row.trade_date) {
-                    let history = security_mut(&mut securities, row.security_id)?;
-                    history.history.push(history_bar(&row)?);
-                    history.raw.push(row);
-                } else if Some(row.security_id) == benchmark
-                    && row.trade_date < first
-                    && row.trade_status == core::TradeStatus::Trading
-                {
-                    security_mut(&mut securities, row.security_id)?.benchmark_prior_close =
-                        Some((row.trade_date, row.close));
-                }
-            }
-        }
-        if manifest.tables.etf_nav.is_some() {
-            for row in store.read_etf_nav()? {
-                if (first..=last).contains(&row.trade_date) {
-                    let history = security_mut(&mut securities, row.security_id)?;
-                    if history.info.security_type == core::SecurityType::Etf
-                        && let Some(index) = history.row_on(row.trade_date)
-                    {
-                        history.history[index].unit_nav =
-                            Price(to_scaled_i64(row.unit_nav, PRICE_SCALE)?);
-                    }
-                }
-            }
-        }
-        if let Some(history) = benchmark.and_then(|id| securities.get_mut(&symbol(id)))
-            && history.info.security_type != core::SecurityType::Index
-            && history.benchmark_prior_close.is_none()
-            && !history
-                .raw
-                .iter()
-                .take_while(|bar| bar.trade_date < dates[start])
-                .any(|bar| bar.trade_status == core::TradeStatus::Trading)
-        {
-            for year in (history.info.list_date.year()..first.year()).rev() {
-                if let Some(row) = store
-                    .read_daily_bar_year(year)?
-                    .into_iter()
-                    .rev()
-                    .find(|row| {
-                        row.security_id == history.info.security_id
-                            && row.trade_status == core::TradeStatus::Trading
-                    })
-                {
-                    history.benchmark_prior_close = Some((row.trade_date, row.close));
-                    break;
-                }
-            }
-        }
-        if manifest.tables.security_industry.is_some() {
-            for row in store.read_security_industry()? {
-                if row.in_date <= last && row.out_date.is_none_or(|date| date > first) {
-                    security_mut(&mut securities, row.security_id)?
-                        .industry
-                        .push(row);
-                }
-            }
-        }
-        if manifest.tables.share_capital.is_some() {
-            for row in store.read_share_capital()? {
-                if row.change_date <= last {
-                    security_mut(&mut securities, row.security_id)?
-                        .capital
-                        .push(row);
-                }
-            }
-        }
-        let mut indexes: BTreeMap<_, IndexHistory> = BTreeMap::new();
-        let mut benchmark_prior_index = None;
-        if manifest.tables.index_daily_bar.is_some() {
-            for row in store.read_index_daily_bar()? {
-                if (first..=last).contains(&row.trade_date) {
-                    let view = index_bar(&row)?;
-                    indexes.entry(view.symbol).or_default().bars.push(view);
-                } else if Some(row.index_id) == benchmark
-                    && Some(row.trade_date) == benchmark_prior_date
-                {
-                    benchmark_prior_index = Some((symbol(row.index_id), row.trade_date, row.close));
-                }
-            }
-        }
-        if manifest.tables.index_constituent.is_some() {
-            for row in store.read_index_constituent()? {
-                if row.in_date <= last && row.out_date.is_none_or(|date| date > first) {
-                    indexes
-                        .entry(symbol(row.index_id))
-                        .or_default()
-                        .members
-                        .push(row);
-                }
-            }
-        }
-        if store.read_manifest()? != manifest {
-            return Err(StoreError::InvariantViolation(
-                "snapshot changed during backtest data load".into(),
-            )
-            .into());
-        }
+        let constituents_slots = (0..base.indexes.len()).map(|_| OnceCell::new()).collect();
         Ok(Self {
-            calendar,
+            base,
             range: start..end,
+            window_first,
+            window_first_int: date_int(window_first),
             day: start,
             phase: TradingPhase::Init,
-            securities,
-            indexes,
-            actions,
+            benchmark_prior,
             filtered: OnceCell::new(),
-            latest_date: manifest.latest_trade_date()?,
-            benchmark_prior_index,
+            forward_slots,
+            touched_forward: RefCell::new(Vec::new()),
+            constituents_slots,
+            touched_constituents: RefCell::new(Vec::new()),
         })
+    }
+
+    pub fn base(&self) -> &Arc<MarketSnapshotBase> {
+        &self.base
     }
 
     pub fn set_day_phase(
@@ -302,18 +538,22 @@ impl MarketView {
             self.day = day;
             self.phase = phase;
             self.filtered = OnceCell::new();
-            for history in self.securities.values_mut() {
-                history.forward.take();
+            for sec_idx in self.touched_forward.get_mut().drain(..) {
+                self.forward_slots[sec_idx].take();
             }
-            for index in self.indexes.values_mut() {
-                index.constituents.take();
+            for idx_pos in self.touched_constituents.get_mut().drain(..) {
+                self.constituents_slots[idx_pos].take();
             }
         }
         Ok(())
     }
 
     fn date(&self) -> TradeDate {
-        self.calendar.dates()[self.day]
+        self.base.calendar.dates()[self.day]
+    }
+
+    fn range_last(&self) -> TradeDate {
+        self.base.calendar.dates()[self.range.end - 1]
     }
 
     pub fn current_date(&self) -> DateInt {
@@ -335,7 +575,7 @@ impl MarketView {
     pub(crate) fn previous_session(&self, offset: usize) -> Option<TradeDate> {
         self.day
             .checked_sub(offset)
-            .map(|index| self.calendar.dates()[index])
+            .map(|index| self.base.calendar.dates()[index])
     }
 
     pub fn is_month_start(&self) -> bool {
@@ -356,29 +596,39 @@ impl MarketView {
 
     fn period_boundary<T: Eq>(&self, neighbor: Option<usize>, period: fn(TradeDate) -> T) -> bool {
         neighbor
-            .and_then(|index| self.calendar.dates().get(index))
+            .and_then(|index| self.base.calendar.dates().get(index))
             .is_none_or(|&other| period(other) != period(self.date()))
     }
 
     pub fn trading_days(&self) -> &[TradeDate] {
-        &self.calendar.dates()[self.range.clone()]
+        &self.base.calendar.dates()[self.range.clone()]
     }
 
-    pub fn raw_bar_on(&self, sym: Symbol, date: TradeDate) -> Option<&DailyBar> {
-        let history = self.securities.get(&sym)?;
-        history.raw.get(history.row_on(date)?)
+    pub fn raw_bar_on(&self, sym: Symbol, date: TradeDate) -> Option<DailyBar> {
+        if date < self.window_first || date > self.range_last() {
+            return None;
+        }
+        let sec = self.base.security(sym)?;
+        let row = sec.row_on(date)?;
+        Some(sec.daily_bar(row))
     }
 
     pub fn security_info_core(&self, sym: Symbol) -> Option<&SecurityInfo> {
-        self.securities.get(&sym).map(|security| &security.info)
+        self.base.security(sym).map(|security| &security.info)
     }
 
     pub fn corporate_actions_on(&self, date: TradeDate) -> &[CorporateAction] {
-        self.actions.get(&date).map_or(&[], Vec::as_slice)
+        if date < self.window_first || date > self.range_last() {
+            return &[];
+        }
+        self.base.actions.get(&date).map_or(&[], |rows| rows)
     }
 
     pub fn index_close_on(&self, index_id: Symbol, date: TradeDate) -> Option<Decimal> {
-        let bars = &self.indexes.get(&index_id)?.bars;
+        if date < self.window_first || date > self.range_last() {
+            return None;
+        }
+        let bars = &self.base.index(index_id)?.bars;
         let date = date_int(date);
         let index = bars
             .binary_search_by_key(&date, |bar| bar.trade_date)
@@ -387,64 +637,79 @@ impl MarketView {
     }
 
     pub fn benchmark_value_on(&self, benchmark: Symbol, date: TradeDate) -> Option<Decimal> {
-        if let Some(close) = self.index_close_on(benchmark, date).or_else(|| {
-            self.benchmark_prior_index
-                .filter(|&(sym, day, _)| sym == benchmark && day == date)
-                .map(|(_, _, close)| close)
-        }) {
+        if let Some(close) =
+            self.index_close_on(benchmark, date)
+                .or_else(|| match self.benchmark_prior {
+                    Some(BenchmarkPrior::Index(sym, day, close))
+                        if sym == benchmark && day == date =>
+                    {
+                        Some(close)
+                    }
+                    _ => None,
+                })
+        {
             return Some(close);
         }
-        let history = self.securities.get(&benchmark)?;
-        if date < history.info.list_date || history.info.delist_date.is_some_and(|end| date >= end)
-        {
+        let sec = self.base.security(benchmark)?;
+        if date < sec.info.list_date || sec.info.delist_date.is_some_and(|end| date >= end) {
             return None;
         }
-        let close = self.last_known_close(benchmark, date).or_else(|| {
-            history
-                .benchmark_prior_close
-                .filter(|&(day, _)| day <= date)
-                .map(|(_, close)| close)
-        })?;
-        close.checked_mul(Decimal::new(history.factor_on(date), ADJ_FACTOR_SCALE))
+        let close =
+            self.last_known_close(benchmark, date)
+                .or_else(|| match self.benchmark_prior {
+                    Some(BenchmarkPrior::Security(sym, day, close))
+                        if sym == benchmark && day <= date =>
+                    {
+                        Some(close)
+                    }
+                    _ => None,
+                })?;
+        close.checked_mul(Decimal::new(sec.factor_on(date), ADJ_FACTOR_SCALE))
     }
 
     pub(crate) fn benchmark_initial_close(&self, benchmark: Symbol) -> Option<Decimal> {
         let first = self.trading_days()[0];
         if let Some(close) = self
+            .base
             .calendar
             .prev_trade_date(first)
             .and_then(|previous| self.benchmark_value_on(benchmark, previous))
         {
             return Some(close);
         }
-        if let Some(bars) = self.indexes.get(&benchmark).map(|history| &history.bars)
+        if let Some(bars) = self.base.index(benchmark).map(|history| &history.bars)
             && let Ok(index) = bars.binary_search_by_key(&date_int(first), |bar| bar.trade_date)
         {
             return Some(Decimal::new(bars[index].pre_close.raw(), PRICE_SCALE));
         }
-        let history = self.securities.get(&benchmark)?;
+        let sec = self.base.security(benchmark)?;
         let bar = self.raw_bar_on(benchmark, first)?;
         bar.pre_close
-            .checked_mul(Decimal::new(history.factor_on(first), ADJ_FACTOR_SCALE))
+            .checked_mul(Decimal::new(sec.factor_on(first), ADJ_FACTOR_SCALE))
     }
 
     pub fn last_known_close(&self, sym: Symbol, up_to: TradeDate) -> Option<Decimal> {
-        let bars = &self.securities.get(&sym)?.raw;
+        let bars = &self.base.security(sym)?.history;
+        let up_to = date_int(up_to.min(self.range_last()));
+        let floor = bars.partition_point(|bar| bar.trade_date < self.window_first_int);
         let end = bars.partition_point(|bar| bar.trade_date <= up_to);
-        bars[..end]
+        if end <= floor {
+            return None;
+        }
+        bars[floor..end]
             .iter()
             .rev()
-            .find(|bar| bar.trade_status == core::TradeStatus::Trading)
-            .map(|bar| bar.close)
+            .find(|bar| bar.trade_status == TradeStatus::Trading)
+            .map(|bar| Decimal::new(bar.close.raw(), PRICE_SCALE))
     }
 
     pub(crate) fn previous_bar_close(&self, sym: Symbol, date: TradeDate) -> Option<Decimal> {
-        let previous = self.calendar.prev_trade_date(date)?;
+        let previous = self.base.calendar.prev_trade_date(date)?;
         self.raw_bar_on(sym, previous).map(|bar| bar.close)
     }
 
     pub fn data_latest_date(&self) -> TradeDate {
-        self.latest_date
+        self.base.latest_date
     }
 
     pub fn security_info(&self, sym: Symbol) -> Option<SecurityInfoView> {
@@ -501,25 +766,21 @@ impl MarketView {
             let entry = cell.get_or_init(|| {
                 let date = self.date();
                 let (symbols, bars) = self
+                    .base
                     .securities
                     .iter()
-                    .filter_map(|(&sym, security)| {
-                        let mask = security_type(security.info.security_type) as u8;
-                        if security.info.security_type == core::SecurityType::Index
+                    .filter_map(|&(sym, ref sec)| {
+                        let mask = security_type(sec.info.security_type) as u8;
+                        if sec.info.security_type == core::SecurityType::Index
                             || filter.security_type_mask & mask == 0
-                            || !listed_on(&security.info, date)
-                            || date.days_since_epoch() - security.info.list_date.days_since_epoch()
+                            || !listed_on(&sec.info, date)
+                            || date.days_since_epoch() - sec.info.list_date.days_since_epoch()
                                 < filter.min_list_days
                         {
                             return None;
                         }
-                        let row = security.row_on(date)?;
-                        let bar = visible_bar(
-                            sym,
-                            &security.raw[row],
-                            &security.history[row],
-                            self.phase,
-                        )?;
+                        let row = sec.row_on(date)?;
+                        let bar = visible_bar(sym, sec, row, self.phase)?;
                         if (filter.exclude_suspended && bar.trade_status == TradeStatus::Suspended)
                             || (filter.exclude_st && bar.risk_status == RiskStatus::St)
                             || (filter.exclude_delisting
@@ -545,30 +806,34 @@ impl MarketView {
     }
 
     pub fn index_constituents(&self, index_id: Symbol) -> &[Symbol] {
-        self.indexes.get(&index_id).map_or(&[], |index| {
-            index
-                .constituents
-                .get_or_init(|| {
-                    let mut members: Vec<_> = index
-                        .members
-                        .iter()
-                        .filter(|row| row.is_active_on(self.date()))
-                        .map(|row| symbol(row.security_id))
-                        .collect();
-                    members.sort_unstable();
-                    members.dedup();
-                    members
-                })
-                .as_slice()
+        let Some(pos) = self.base.index_pos(index_id) else {
+            return &[];
+        };
+        let slot = &self.constituents_slots[pos];
+        if slot.get().is_none() {
+            self.touched_constituents.borrow_mut().push(pos);
+        }
+        slot.get_or_init(|| {
+            let mut members: Vec<_> = self.base.indexes[pos]
+                .1
+                .members
+                .iter()
+                .filter(|row| row.is_active_on(self.date()))
+                .map(|row| symbol(row.security_id))
+                .collect();
+            members.sort_unstable();
+            members.dedup();
+            members
         })
+        .as_slice()
     }
 
     pub fn industry(&self, sym: Symbol) -> Option<IndustryView> {
-        let history = self.securities.get(&sym)?;
+        let sec = self.base.security(sym)?;
         let date = self.date();
-        let row = latest_on(&history.industry, date, |row| row.in_date)
+        let row = latest_on(&sec.industry, date, |row| row.in_date)
             .filter(|row| row.out_date.is_none_or(|out| date < out))?;
-        if !listed_on(&history.info, date) {
+        if !listed_on(&sec.info, date) {
             return None;
         }
         let (sector_code, sector_len) = industry_label(&row.sector);
@@ -583,12 +848,12 @@ impl MarketView {
     }
 
     pub fn share_capital(&self, sym: Symbol) -> Option<ShareCapitalView> {
-        let history = self.securities.get(&sym)?;
+        let sec = self.base.security(sym)?;
         let date = self.date();
-        if !listed_on(&history.info, date) {
+        if !listed_on(&sec.info, date) {
             return None;
         }
-        let row = latest_on(&history.capital, date, |row| row.change_date)?;
+        let row = latest_on(&sec.capital, date, |row| row.change_date)?;
         let bar = self.bar(sym);
         let close = bar.and_then(|bar| bar.close_opt());
         Some(ShareCapitalView {
@@ -607,35 +872,86 @@ impl MarketView {
     }
 
     pub fn bar(&self, sym: Symbol) -> Option<BarView> {
-        let history = self.securities.get(&sym)?;
-        let row = history.row_on(self.date())?;
-        visible_bar(sym, &history.raw[row], &history.history[row], self.phase)
+        let sec = self.base.security(sym)?;
+        let row = sec.row_on(self.date())?;
+        visible_bar(sym, sec, row, self.phase)
     }
 
     pub fn history(&self, sym: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar] {
-        let Some(history) = self.securities.get(&sym) else {
+        let Some(sec_idx) = self.base.security_index(sym) else {
             return &[];
         };
         let Some(include_today) = includes_today(self.phase) else {
             return &[];
         };
+        let sec = &self.base.securities[sec_idx].1;
         let date = self.date();
-        let end = history.raw.partition_point(|row| {
-            row.trade_date < date || (include_today && row.trade_date == date)
+        let today = date_int(date);
+        let floor = sec
+            .history
+            .partition_point(|bar| bar.trade_date < self.window_first_int);
+        let end = sec.history.partition_point(|bar| {
+            bar.trade_date < today || (include_today && bar.trade_date == today)
         });
-        let start = end.saturating_sub(count);
+        if end <= floor {
+            return &[];
+        }
+        let start = end.saturating_sub(count).max(floor);
         if start == end {
             return &[];
         }
         match adj {
-            AdjustMode::Raw => &history.history[start..end],
-            AdjustMode::Forward => history.forward_history(start..end, date),
+            AdjustMode::Raw => &sec.history[start..end],
+            AdjustMode::Forward => self.forward_history(sec_idx, sec, start..end, date),
+        }
+    }
+
+    fn forward_history(
+        &self,
+        sec_idx: usize,
+        sec: &SecurityBase,
+        range: Range<usize>,
+        date: TradeDate,
+    ) -> &[HistoryBar] {
+        let mut cell = &self.forward_slots[sec_idx];
+        if cell.get().is_none() {
+            self.touched_forward.borrow_mut().push(sec_idx);
+        }
+        loop {
+            let entry = cell.get_or_init(|| {
+                let base_factor = sec.factor_on(date);
+                let bars = sec.history[range.clone()]
+                    .iter()
+                    .map(|&bar| {
+                        let factor = latest_on(&sec.factors, bar.trade_date, |row| row.0)
+                            .map_or(UNIT_FACTOR, |row| row.1);
+                        let adjust = |price| adjusted_price(price, factor, base_factor);
+                        HistoryBar {
+                            pre_close: adjust(bar.pre_close),
+                            open: adjust(bar.open),
+                            high: adjust(bar.high),
+                            low: adjust(bar.low),
+                            close: adjust(bar.close),
+                            ..bar
+                        }
+                    })
+                    .collect();
+                Box::new(ForwardHistory {
+                    start: range.start,
+                    bars,
+                    next: OnceCell::new(),
+                })
+            });
+            if range.start >= entry.start {
+                return &entry.bars[range.start - entry.start..];
+            }
+            cell = &entry.next;
         }
     }
 
     pub fn index_bar(&self, index_id: Symbol) -> Option<IndexBarView> {
         let include_today = includes_today(self.phase)?;
-        let bars = &self.indexes.get(&index_id)?.bars;
+        let bars = &self.base.index(index_id)?.bars;
         let date = self.current_date();
         let row = bars
             .binary_search_by_key(&date, |bar| bar.trade_date)
@@ -655,30 +971,134 @@ impl MarketView {
     }
 
     pub fn index_history(&self, index_id: Symbol, count: usize) -> &[IndexBarView] {
-        let Some(index) = self.indexes.get(&index_id) else {
+        let Some(index) = self.base.index(index_id) else {
             return &[];
         };
         let Some(include_today) = includes_today(self.phase) else {
             return &[];
         };
         let date = self.current_date();
+        let floor = index
+            .bars
+            .partition_point(|bar| bar.trade_date < self.window_first_int);
         let end = index.bars.partition_point(|bar| {
             bar.trade_date < date || (include_today && bar.trade_date == date)
         });
-        &index.bars[end.saturating_sub(count)..end]
+        if end <= floor {
+            return &[];
+        }
+        let start = end.saturating_sub(count).max(floor);
+        &index.bars[start..end]
     }
 }
 
-fn security_mut(
-    securities: &mut BTreeMap<Symbol, SecurityHistory>,
+fn manifest_digest(store: &DataStore) -> Result<String, StoreError> {
+    let bytes = std::fs::read(store.manifest_path())?;
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+fn resolve_benchmark_prior(
+    base: &MarketSnapshotBase,
+    store: &DataStore,
+    start_date: TradeDate,
+    window_first: TradeDate,
+    benchmark: Option<SecurityId>,
+) -> Result<Option<BenchmarkPrior>, BacktestError> {
+    let Some(bench_id) = benchmark else {
+        return Ok(None);
+    };
+    let bench_sym = symbol(bench_id);
+    let prior_date = base.calendar.prev_trade_date(start_date);
+    if let Some(prev) = prior_date
+        && prev < window_first
+    {
+        if let Some(index) = base.index(bench_sym)
+            && let Ok(row) = index
+                .bars
+                .binary_search_by_key(&date_int(prev), |bar| bar.trade_date)
+        {
+            return Ok(Some(BenchmarkPrior::Index(
+                bench_sym,
+                prev,
+                Decimal::new(index.bars[row].close.raw(), PRICE_SCALE),
+            )));
+        }
+        if prev < base.loaded_first
+            && (base.index(bench_sym).is_some()
+                || base
+                    .security(bench_sym)
+                    .is_some_and(|s| s.info.security_type == core::SecurityType::Index))
+            && store.read_manifest()?.tables.index_daily_bar.is_some()
+            && let Some(row) = store
+                .read_index_daily_bar()?
+                .into_iter()
+                .find(|row| row.index_id == bench_id && row.trade_date == prev)
+        {
+            return Ok(Some(BenchmarkPrior::Index(bench_sym, prev, row.close)));
+        }
+    }
+    let Some(sec) = base.security(bench_sym) else {
+        return Ok(None);
+    };
+    if sec.info.security_type == core::SecurityType::Index {
+        return Ok(None);
+    }
+    let window_first_int = date_int(window_first);
+    let start_int = date_int(start_date);
+    let has_in_window = sec
+        .history
+        .iter()
+        .skip_while(|bar| bar.trade_date < window_first_int)
+        .take_while(|bar| bar.trade_date < start_int)
+        .any(|bar| bar.trade_status == TradeStatus::Trading);
+    if has_in_window {
+        return Ok(None);
+    }
+    let before_window = sec
+        .history
+        .partition_point(|bar| bar.trade_date < window_first_int);
+    if let Some(bar) = sec.history[..before_window]
+        .iter()
+        .rev()
+        .find(|bar| bar.trade_status == TradeStatus::Trading)
+    {
+        return Ok(Some(BenchmarkPrior::Security(
+            bench_sym,
+            TradeDate::from_days_since_epoch(bar.trade_date.0).expect("valid loaded trade_date"),
+            Decimal::new(bar.close.raw(), PRICE_SCALE),
+        )));
+    }
+    for year in (sec.info.list_date.year()..=base.loaded_first.year()).rev() {
+        if let Some(row) = store
+            .read_daily_bar_year(year)?
+            .into_iter()
+            .rev()
+            .find(|row| {
+                row.security_id == bench_id
+                    && row.trade_date < base.loaded_first
+                    && row.trade_status == core::TradeStatus::Trading
+            })
+        {
+            return Ok(Some(BenchmarkPrior::Security(
+                bench_sym,
+                row.trade_date,
+                row.close,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn security_builder_mut(
+    securities: &mut BTreeMap<Symbol, SecurityBuilder>,
     id: SecurityId,
-) -> Result<&mut SecurityHistory, StoreError> {
+) -> Result<&mut SecurityBuilder, StoreError> {
     securities.get_mut(&symbol(id)).ok_or_else(|| {
         StoreError::InvariantViolation(format!("market data references unknown security {id}"))
     })
 }
 
-fn latest_on<T>(rows: &[T], date: TradeDate, starts: impl Fn(&T) -> TradeDate) -> Option<&T> {
+fn latest_on<T, K: Ord>(rows: &[T], date: K, starts: impl Fn(&T) -> K) -> Option<&T> {
     rows[..rows.partition_point(|row| starts(row) <= date)].last()
 }
 
@@ -731,11 +1151,13 @@ fn history_bar(row: &DailyBar) -> Result<HistoryBar, core::CoreError> {
 
 fn visible_bar(
     sym: Symbol,
-    raw: &DailyBar,
-    bar: &HistoryBar,
+    sec: &SecurityBase,
+    row: usize,
     phase: TradingPhase,
 ) -> Option<BarView> {
     let known = includes_today(phase)?;
+    let bar = &sec.history[row];
+    let flags = sec.rule_flags[row];
     let price = |value| if known { value } else { Price(PRICE_NONE) };
     Some(BarView {
         symbol: sym,
@@ -753,14 +1175,10 @@ fn visible_bar(
         volume: if known { bar.volume } else { QTY_NONE },
         amount: if known { bar.amount } else { Money(MONEY_NONE) },
         trade_status: bar.trade_status,
-        risk_status: match raw.risk_status {
-            core::RiskStatus::Normal => RiskStatus::Normal,
-            core::RiskStatus::St => RiskStatus::St,
-            core::RiskStatus::Delisting => RiskStatus::Delisting,
-        },
-        has_price_limit: raw.has_price_limit,
-        limit_up: Price(to_scaled_i64(raw.limit_up, PRICE_SCALE).ok()?),
-        limit_down: Price(to_scaled_i64(raw.limit_down, PRICE_SCALE).ok()?),
+        risk_status: unpack_sdk_risk_status(flags),
+        has_price_limit: unpack_has_price_limit(flags),
+        limit_up: Price(sec.limit_up[row]),
+        limit_down: Price(sec.limit_down[row]),
     })
 }
 

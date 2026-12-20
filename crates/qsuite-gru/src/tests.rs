@@ -1,6 +1,6 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::AtomicBool};
 
 use candle_core::{Device, Tensor};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW};
@@ -502,5 +502,94 @@ fn gru_train_and_archived_inference_match_with_ts_sma_and_suspension() {
         assert_eq!(a.long_count, b.long_count);
         assert!((a.excess_pnl - b.excess_pnl).abs() < 1e-12);
         assert!((a.two_sided_turnover - b.two_sided_turnover).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn cpu_parallel_fold_prediction_is_bit_exact() {
+    let (_dir, store, dates) = fixture();
+    let eval = eval_config(&dates);
+    let extra_specs = vec![
+        FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap(),
+        FactorSpec::parse_toml("[steps]\noutput = 'open'").unwrap(),
+    ];
+    let extras = check_gru_extras(&extra_specs).unwrap();
+    let config = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        preprocess: FeaturePreprocess::CsRank,
+        train_window: 10,
+        valid_window: 0,
+        retrain_every: 4,
+        label_horizon: 1,
+        seq_len: 3,
+        min_valid_steps_ratio: 0.5,
+        gru: GruHyperParams {
+            hidden_size: 4,
+            num_layers: 1,
+            dropout: 0.0,
+            epochs: 1,
+            days_per_batch: 2,
+            seeds: vec![7],
+            device: DevicePreference::Cpu,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut engine = DataEngine::new(store);
+    let trained = run_gru_train_cancellable(
+        &mut engine,
+        &extra_specs,
+        &eval,
+        &config,
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(trained.folds.len() >= 2);
+    let warmup = gru_inference_warmup(&config, extras.iter().map(|e| e.warmup_days));
+    let view = engine
+        .prepare(&qsuite_data_engine::DataRequest {
+            eval_start: eval.start,
+            eval_end: eval.end,
+            universe: eval.universe.clone(),
+            benchmark: eval.benchmark,
+            min_list_days: eval.min_list_days,
+            warmup_days: warmup,
+            fields: feature_fields(config.feature_set, &extras),
+            sim_context: None,
+        })
+        .unwrap();
+    let obs_dates = &view.panel().dates[view.panel().eval_start_idx..];
+    let stop = AtomicBool::new(false);
+    let serial = predict_gru_signals_on_view_with_threads(
+        view,
+        obs_dates,
+        &extras,
+        &config,
+        &trained.fold_models,
+        Some(1),
+        &stop,
+        None,
+    )
+    .unwrap();
+    let mut progress_hits = 0usize;
+    let parallel = predict_gru_signals_on_view_with_threads(
+        view,
+        obs_dates,
+        &extras,
+        &config,
+        &trained.fold_models,
+        Some(4),
+        &stop,
+        Some(&mut |done, total| {
+            assert!(done >= 1 && done <= total);
+            progress_hits += 1;
+        }),
+    )
+    .unwrap();
+    assert_eq!(progress_hits, trained.folds.len());
+    assert_eq!(serial.len(), parallel.len());
+    for (i, (a, b)) in serial.iter().zip(&parallel).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "cell {i}: {a} != {b}");
     }
 }

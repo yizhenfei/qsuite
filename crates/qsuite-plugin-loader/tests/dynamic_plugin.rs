@@ -326,8 +326,8 @@ fn calls_failing_and_panicking_plugins_and_flushes_error_log() {
     let temp = tempfile::tempdir().unwrap();
     let path = fixture_plugin(temp.path(), &[]);
     let (store, mut config) = backtest_data(&temp.path().join("market"));
-    config.factors.insert(
-        "动量".into(),
+    config.insert_factor_map(
+        "动量",
         BTreeMap::from([(
             "2024-01-31".parse().unwrap(),
             vec![FactorView {

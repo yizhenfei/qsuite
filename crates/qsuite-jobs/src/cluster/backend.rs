@@ -923,8 +923,14 @@ impl ClusterComputeBackend {
             self.finalized = false;
             self.touched.clear();
         }
-        if let ComputeRequest::ExactDedup(batch) = &req {
-            self.dispatch.scope.clone_from(&batch.panel_scope)
+        match &req {
+            ComputeRequest::ExactDedup(batch) => {
+                self.dispatch.scope.clone_from(&batch.panel_scope);
+            }
+            ComputeRequest::RunBacktest(bt) => {
+                self.dispatch.scope = bt.affinity_scope();
+            }
+            _ => {}
         }
         let input = Arc::new(Input::new(req, self.dispatch.manifest.clone())?);
         let (_ticket, results) = self
@@ -947,6 +953,7 @@ impl ClusterComputeBackend {
             }
             ComputeResponse::CombineCompleted(v) => self.dispatch.scope.clone_from(&v.panel_scope),
             ComputeResponse::LgbmEvaluated(v) => self.dispatch.scope.clone_from(&v.panel_scope),
+            ComputeResponse::BacktestCompleted(v) => self.dispatch.scope.clone_from(&v.panel_scope),
             ComputeResponse::CurationPrepared(v) => {
                 self.dispatch.scope.clone_from(&v.stock_panel_scope)
             }
