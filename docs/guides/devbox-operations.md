@@ -33,12 +33,13 @@
 
 ## 审批与角色权限
 
-工具审核使用工作区写沙箱和自动审核。前提为 GitHub 仓库已限制仅协作者可新建 Issue（公开仓库建议同时开启 Interaction limits 阻止外部评论注入）。原 72 小时临时试用机制（`heartbeat trial`）已移除，改为按角色常驻「内松外紧」策略：
+前提为 GitHub 仓库已限制仅协作者可新建 Issue（公开仓库建议同时开启 Interaction limits 阻止外部评论注入）。采用「原生直连 + 仅锁生产读与发布」模型：
 
-- **`rd`、`rd2`–`rd8`、`qa`**：常驻 `networkAccess = true`，可写根目录包含项目目录与 `~/.cache`、`~/.cargo`、`~/.npm`。可在本单/验收工作区内直接调用原生开发与定向测试工具，并与 `qsuite-ops` 共享按角色隔离的 `~/.cache/qsuite-agents/<role>/target` 增量缓存；`qsuite-ops` 不再使用 `bwrap` 或 `build-input-sha256.json`，仅在对外写操作（远端推送、工单流转、正式验收凭证）处保留薄门禁。
-- **`sre`、`release`**：保持 `networkAccess = false` 与仅项目目录可写。`qsuite-release` 受限子命令已纳入 `qsuite-devbox-release.rules` / `qsuite-devbox-common.rules`，生产发布凭据与离线 `bwrap` 验证通道始终归独立账户 `qsrelease` 所有。
+- **`rd`、`rd2`–`rd8`、`qa`**：使用 `dangerFullAccess` 与 `approvalPolicy = "never"`，不再包装 `git`、GitHub Issue 或构建命令。各角色按 `env/*.md` 与对应 `SKILL.md` 直接使用原生 `git`、`gh`、`scripts/gh-issue-flow.sh` 与构建测试工具（`claim` 通过本机 `<git-common-dir>/gh-issue-flow-claim.lock` 串行锁避免并发抢单），共用主机 `sccache`（`~/.cache/sccache`）与各自 `~/.cache/qsuite-agents/<role>/target`。
+- **`sre`**：保持 `workspaceWrite`、`networkAccess = true` 与仅项目目录可写（`on-request` + `auto_review`）。只读生产采集仅走 `/usr/local/bin/qsuite-ops inspect` / `inspect-once`（`qsuite-devbox-sre.rules`），Issue 查重与提单直接使用原生 `gh`。
+- **`release`**：保持 `workspaceWrite`、`networkAccess = false` 与仅项目目录可写（`on-request` + `auto_review`）。`qsuite-release` 受限子命令已纳入 `qsuite-devbox-release.rules` / `qsuite-devbox-common.rules`，生产发布凭据与离线 `bwrap` 验证通道始终归独立账户 `qsrelease` 所有。
 
-只有会话状态为 `waitingOnApproval` 才开始计时，连续满 10 分钟后向告警窗口投递一次。等待解除时发送恢复通知。一般执行缓慢、等待用户补充信息或权限已被拒绝，分别查看原对话和执行记录。所有开发机角色共享同一 Linux 账户，对话绑定用于限制工具路由；需要相互不信任的执行环境时应另行隔离操作系统账户。
+只有受限角色会话状态为 `waitingOnApproval` 才开始计时，连续满 10 分钟后向告警窗口投递一次。等待解除时发送恢复通知。一般执行缓慢、等待用户补充信息或权限已被拒绝，分别查看原对话和执行记录。所有开发机角色共享同一 Linux 账户；需要相互不信任的执行环境时应另行隔离操作系统账户。
 
 ## 升级与恢复
 
@@ -62,5 +63,5 @@
 ### 私有状态清单
 
 - 调度和告警在 `~/.local/state/heartbeat/`，提示词在 `~/.config/heartbeat/`。环境映射在 `~/.local/share/heartbeat/env/`。
-- 工单归属、QA 凭证位于 `~/.local/state/qsuite-ops/`，按角色共享的原生增量构建缓存、二进制快照与 Web lockfile 哈希戳位于 `~/.cache/qsuite-agents/<role>/`。独立工作区在项目的 `.dev-home/ops-trees/`，报告在 `.dev-home/reports/`。同一工单的旧工作区可能仍在等待退回或重提。
+- `qsuite-ops` 仅保存 SRE 只读采集状态于 `~/.local/state/qsuite-ops/sre/`；各研发/验收角色的 Cargo 增量构建目录位于 `~/.cache/qsuite-agents/<role>/target`，主机共享 `sccache` 位于 `~/.cache/sccache/`。独立工作区位于项目的 `.dev-home/worktrees/`（历史旧工作区在 `.dev-home/ops-trees/`），报告在 `.dev-home/reports/`。
 - 发布验证记录在发布账户独立仓库的 Git 公共目录 `qsuite-release/` 下。保留生产端当前版本、发布锁及暂停证据。迁移时检查是否仍在观察期，不能把 `no_history` 当作恢复成功。

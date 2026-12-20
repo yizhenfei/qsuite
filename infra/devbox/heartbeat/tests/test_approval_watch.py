@@ -15,7 +15,7 @@ class Server:
         self.states = {v: "idle" for v in [*h.QSUITE_ROLES.values(), a.INBOX]}
         self.turn = str(uuid.uuid4())
         self.acks = []
-        self.cmd = "/bin/bash -lc '/usr/local/bin/qsuite-ops fetch secret@example.org'"
+        self.cmd = "/bin/bash -lc '/usr/local/bin/qsuite-ops inspect secret@example.org'"
         self.fail_detail = False
         self.wrong = False
 
@@ -185,7 +185,7 @@ class TestAlerts(unittest.TestCase):
         info = (
             self.out.getvalue() + a.state_path().read_text() + str(self.send.call_args)
         )
-        self.assertIn("QSuite fetch", info)
+        self.assertIn("QSuite inspect", info)
         self.assertNotIn("secret", info)
         self.assertNotIn("example.org", info)
         self.assertEqual(a.command_type("gh issue list --token abc"), "GitHub 命令")

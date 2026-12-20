@@ -286,7 +286,6 @@ CONFIG = load_config(
 )
 PROJECT = CONFIG["project"]
 QSUITE_ROLES = {k: v for k, v in CONFIG["threads"].items() if k != "alerts"}
-DEV_CACHE_DIRS = (".cache", ".cargo", ".npm")
 QSUITE_REVIEWER = "auto_review"
 
 
@@ -321,50 +320,61 @@ def roots_match(actual, roots, project):
 
 
 def role_policy(job):
-    if is_dev_role(job["name"]):
-        roots = [job["project"]]
-        for rel in DEV_CACHE_DIRS:
-            folder = HOME / rel
-            folder.mkdir(parents=True, exist_ok=True)
-            resolved = folder.resolve(strict=True)
-            if not resolved.is_dir():
-                raise RuntimeError("unsafe cache root")
-            if str(resolved) not in roots:
-                roots.append(str(resolved))
-        (role_cache(job["name"]) / "target").mkdir(
-            mode=0o700, parents=True, exist_ok=True
+    name = job["name"]
+    if is_dev_role(name):
+        (role_cache(name) / "target").mkdir(mode=0o700, parents=True, exist_ok=True)
+        return "danger-full-access", "never", {"type": "dangerFullAccess"}
+    if name == "sre":
+        return (
+            "workspace-write",
+            "on-request",
+            {
+                "type": "workspaceWrite",
+                "networkAccess": True,
+                "writableRoots": [job["project"]],
+            },
         )
-        return True, roots
-    return False, [job["project"]]
+    return (
+        "workspace-write",
+        "on-request",
+        {
+            "type": "workspaceWrite",
+            "networkAccess": False,
+            "writableRoots": [job["project"]],
+        },
+    )
 
 
 def apply_sandbox(client, job):
     tid = job["thread"]
-    network, roots = role_policy(job)
+    _, approval_policy, sandbox_policy = role_policy(job)
     client.call(
         "thread/settings/update",
         threadId=tid,
         approvalsReviewer=QSUITE_REVIEWER,
-        approvalPolicy="on-request",
-        sandboxPolicy={
-            "type": "workspaceWrite",
-            "networkAccess": network,
-            "writableRoots": roots,
-        },
+        approvalPolicy=approval_policy,
+        sandboxPolicy=sandbox_policy,
     )
     rv = client.call("thread/resume", threadId=tid, excludeTurns=True)
-    if rv.get("approvalsReviewer") != QSUITE_REVIEWER:
-        raise RuntimeError("DevBox 自动审核未生效，停止本次投递")
     p = rv.get("sandbox", {})
     if (
         rv["thread"]["id"] != tid
         or rv["thread"]["cwd"] != job["project"]
-        or rv.get("approvalPolicy") != "on-request"
-        or p.get("type") != "workspaceWrite"
-        or p.get("networkAccess") is not network
-        or not roots_match(p.get("writableRoots", []), roots, job["project"])
+        or rv.get("approvalPolicy") != approval_policy
+        or p.get("type") != sandbox_policy["type"]
     ):
         raise RuntimeError("远程角色权限异常，停止本次投递")
+    if sandbox_policy["type"] == "workspaceWrite":
+        if rv.get("approvalsReviewer") != QSUITE_REVIEWER:
+            raise RuntimeError("DevBox 自动审核未生效，停止本次投递")
+        if p.get("networkAccess") is not sandbox_policy[
+            "networkAccess"
+        ] or not roots_match(
+            p.get("writableRoots", []),
+            sandbox_policy["writableRoots"],
+            job["project"],
+        ):
+            raise RuntimeError("远程角色权限异常，停止本次投递")
     return rv
 
 
@@ -374,12 +384,13 @@ def check_role(job, client):
         return
     if QSUITE_ROLES.get(name) != job["thread"] or job["project"] != PROJECT:
         raise RuntimeError("QSuite 角色绑定不匹配")
+    sandbox_mode, approval_policy, _ = role_policy(job)
     client.call(
         "thread/resume",
         threadId=job["thread"],
         excludeTurns=True,
-        sandbox="workspace-write",
-        approvalPolicy="on-request",
+        sandbox=sandbox_mode,
+        approvalPolicy=approval_policy,
         approvalsReviewer=QSUITE_REVIEWER,
     )
     result = apply_sandbox(client, job)

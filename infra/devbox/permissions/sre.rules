@@ -1,5 +1,5 @@
 prefix_rule(
-    pattern=["/usr/local/bin/qsuite-ops", ['inspect', 'inspect-once', 'sre-create', 'sre-comment']],
+    pattern=["/usr/local/bin/qsuite-ops", ["who", "inspect", "inspect-once"]],
     decision="allow",
-    justification="Bound SRE workflow; arguments and active heartbeat are enforced by qsuite-ops."
+    justification="Bound SRE read-only production inspection; thread binding, active heartbeat and pinned collector scripts are enforced by qsuite-ops.",
 )

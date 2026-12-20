@@ -97,7 +97,7 @@ cargo nextest run
 - 若修改涉及文档测试或未覆盖的 doctest，补充运行 `cargo test --doc`；
 - 若修改涉及 `web/` 前端代码或接口契约，同步运行 `scripts/qa-check.sh web`；
 - 若修改涉及 `tools/jq_reconcile/`，同步运行 `scripts/qa-check.sh reconcile`。
-- 涉及 `release` 优化、数值精度或真实服务对账联调的改动，在 DevBox 上可对本单工作区运行 `qsuite-ops build-release` / `qsuite-ops reconcile-release`；依 [README#目标平台](../../../README.md#目标平台)，正式验收与 CI 仅针对 **Linux x86_64**，不要将 macOS 作为阻塞性验收要求。
+- 涉及 `release` 优化、数值精度或真实服务对账联调的改动，可在本单工作区直接运行 `cargo build --release --workspace --bins` / `scripts/qa-check.sh reconcile`；依 [README#目标平台](../../../README.md#目标平台)，正式验收与 CI 仅针对 **Linux x86_64**，不要将 macOS 作为阻塞性验收要求。
 
 提测前须确认全量必跑测试与验收样例均已通过。若为增强需求，还须核对实际生效设计文档的最新版本编号与 SHA-256 校验值、有效审批来源与依据留证均已完备，且不存在未经重新分流复审的重大改动或设计变更。普通缺陷按原契约完成修复与验证即可，无需额外补齐增强设计，核验无误后执行下方提测移交。
 

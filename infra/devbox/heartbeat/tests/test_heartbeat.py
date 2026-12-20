@@ -137,13 +137,17 @@ class Check(unittest.TestCase):
 
     def role(self, name="qa"):
         self.job.update(name=name, thread=h.QSUITE_ROLES[name], project=h.PROJECT)
-        dev = h.is_dev_role(name)
-        roots = [h.PROJECT]
-        if dev:
-            for rel in h.DEV_CACHE_DIRS:
-                d = self.home / rel
-                d.mkdir(parents=True, exist_ok=True)
-                roots.append(str(d.resolve()))
+        if h.is_dev_role(name):
+            return {
+                "thread": {
+                    "id": self.job["thread"],
+                    "cwd": self.job["project"],
+                    "status": {"type": "idle"},
+                },
+                "sandbox": {"type": "dangerFullAccess"},
+                "approvalPolicy": "never",
+                "approvalsReviewer": "auto_review",
+            }
         return {
             "thread": {
                 "id": self.job["thread"],
@@ -152,8 +156,8 @@ class Check(unittest.TestCase):
             },
             "sandbox": {
                 "type": "workspaceWrite",
-                "networkAccess": dev,
-                "writableRoots": roots,
+                "networkAccess": name == "sre",
+                "writableRoots": [h.PROJECT],
             },
             "approvalPolicy": "on-request",
             "approvalsReviewer": "auto_review",
@@ -169,29 +173,34 @@ class Check(unittest.TestCase):
             self.assertEqual(self.job["prompt"], "ping")
             self.assertIn("qsuite-", h.envelope(self.job))
 
-    def test_dev_and_restricted_role_policies(self):
+    def test_dev_sre_and_release_role_policies(self):
         for role in ("rd", "rd2", "qa"):
             with self.subTest(role=role):
                 result = self.role(role)
                 with patch.object(self, "call", create=True, return_value=result) as call:
                     h.apply_sandbox(self, self.job)
-                policy = call.call_args_list[0].kwargs["sandboxPolicy"]
-                self.assertTrue(policy["networkAccess"])
-                self.assertEqual(policy["writableRoots"][0], self.job["project"])
-                for rel in h.DEV_CACHE_DIRS:
-                    self.assertIn(str((self.home / rel).resolve()), policy["writableRoots"])
+                kw = call.call_args_list[0].kwargs
+                self.assertEqual(kw["approvalPolicy"], "never")
+                self.assertEqual(kw["sandboxPolicy"], {"type": "dangerFullAccess"})
                 self.assertTrue((h.role_cache(role) / "target").is_dir())
         for role in ("rd3", "rd8"):
             self.assertTrue(h.is_dev_role(role))
-        for role in ("sre", "release"):
+        for role, expected_net in (("sre", True), ("release", False)):
             with self.subTest(role=role):
                 self.assertFalse(h.is_dev_role(role))
                 result = self.role(role)
                 with patch.object(self, "call", create=True, return_value=result) as call:
                     h.apply_sandbox(self, self.job)
-                policy = call.call_args_list[0].kwargs["sandboxPolicy"]
-                self.assertFalse(policy["networkAccess"])
-                self.assertEqual(policy["writableRoots"], [self.job["project"]])
+                kw = call.call_args_list[0].kwargs
+                self.assertEqual(kw["approvalPolicy"], "on-request")
+                self.assertEqual(
+                    kw["sandboxPolicy"],
+                    {
+                        "type": "workspaceWrite",
+                        "networkAccess": expected_net,
+                        "writableRoots": [self.job["project"]],
+                    },
+                )
 
     def test_readback_roots(self):
         root = str(self.root / "project")
@@ -212,10 +221,20 @@ class Check(unittest.TestCase):
 
     def test_policy_fail_closed(self):
         cases = [
-            ("qa", "approvalPolicy", "never"),
-            ("qa", "sandbox", {"type": "dangerFullAccess"}),
+            ("qa", "approvalPolicy", "on-request"),
             (
                 "qa",
+                "sandbox",
+                {
+                    "type": "workspaceWrite",
+                    "networkAccess": True,
+                    "writableRoots": [h.PROJECT],
+                },
+            ),
+            ("sre", "approvalPolicy", "never"),
+            ("sre", "sandbox", {"type": "dangerFullAccess"}),
+            (
+                "sre",
                 "sandbox",
                 {
                     "type": "workspaceWrite",
@@ -224,16 +243,7 @@ class Check(unittest.TestCase):
                 },
             ),
             (
-                "qa",
-                "sandbox",
-                {
-                    "type": "workspaceWrite",
-                    "networkAccess": True,
-                    "writableRoots": [h.PROJECT],
-                },
-            ),
-            (
-                "qa",
+                "sre",
                 "sandbox",
                 {
                     "type": "workspaceWrite",
@@ -241,8 +251,11 @@ class Check(unittest.TestCase):
                     "writableRoots": [h.PROJECT, "/tmp/unexpected"],
                 },
             ),
+            ("sre", "approvalsReviewer", "user"),
+            ("sre", "approvalsReviewer", None),
+            ("release", "approvalPolicy", "never"),
             (
-                "sre",
+                "release",
                 "sandbox",
                 {
                     "type": "workspaceWrite",
@@ -250,8 +263,7 @@ class Check(unittest.TestCase):
                     "writableRoots": [h.PROJECT],
                 },
             ),
-            ("qa", "approvalsReviewer", "user"),
-            ("qa", "approvalsReviewer", None),
+            ("release", "approvalsReviewer", None),
         ]
         for name, field, value in cases:
             with self.subTest(role=name, field=field, value=value):
@@ -270,6 +282,8 @@ class Check(unittest.TestCase):
         for role, thread in h.QSUITE_ROLES.items():
             with self.subTest(role=role):
                 response = self.role(role)
+                expected_mode = "danger-full-access" if h.is_dev_role(role) else "workspace-write"
+                expected_policy = "never" if h.is_dev_role(role) else "on-request"
                 with patch.object(
                     self, "call", create=True, return_value=response
                 ) as rpc:
@@ -278,13 +292,13 @@ class Check(unittest.TestCase):
                     "thread/resume",
                     threadId=thread,
                     excludeTurns=True,
-                    sandbox="workspace-write",
-                    approvalPolicy="on-request",
+                    sandbox=expected_mode,
+                    approvalPolicy=expected_policy,
                     approvalsReviewer="auto_review",
                 )
 
     def test_no_reviewer_rejects_without_queueing(self):
-        response = self.role()
+        response = self.role("release")
         del response["approvalsReviewer"]
         with (
             patch.object(self, "call", create=True, return_value=response),

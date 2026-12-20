@@ -1,5 +1,0 @@
-prefix_rule(
-    pattern=["/usr/local/bin/qsuite-ops", ['rd-status', 'rd-claim', 'rd-release', 'rd-human', 'rd-tree', 'rd-merge', 'rd-commit', 'rd-design', 'rd-ready', 'rd-check']],
-    decision="allow",
-    justification="Bound RD workflow; arguments and active heartbeat are enforced by qsuite-ops."
-)

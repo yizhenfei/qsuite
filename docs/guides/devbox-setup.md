@@ -89,4 +89,4 @@ heartbeat alerts
 
 第 1 步预创建的各角色对话可能已常驻在既有 `codex app-server` 进程中；Codex 仅在线程首次加载（`thread_spawn`）时读取 `~/.codex/rules/*.rules`，不会热重载已常驻会话，且 `devbox-codex.service` 的启动/重载检查不会重启已存活的守护进程。先停旧进程再重启 `devbox-codex.service`，可确保守护进程运行在用户级服务 cgroup 中并让所有预建对话重新加载完整规则。
 
-所有配置角色应全部处于暂停状态。研发与验收角色（`rd`、`rd2`–`rd8`、`qa`）默认具备常驻联网及缓存可写根目录，巡检与发布角色（`sre`、`release`）保持断网及仅项目目录可写。按[日常运维](devbox-operations.md)逐个启用并核对首轮。审批提醒和角色指令不得代替人工决定。
+所有配置角色应全部处于暂停状态。研发与验收角色（`rd`、`rd2`–`rd8`、`qa`）默认使用原生工具直连（`dangerFullAccess` + `approvalPolicy = "never"`），建议在 `~/.cargo/config.toml` 配置 `jobs = 4` 与 `rustc-wrapper = "/usr/bin/sccache"` 共享编译缓存；巡检角色（`sre`）仅通过 `qsuite-ops` 访问只读生产采集（可用原生 `gh` 操作 Issue），发布角色（`release`）保持断网及仅项目目录可写。按[日常运维](devbox-operations.md)逐个启用并核对首轮。审批提醒和角色指令不得代替人工决定。

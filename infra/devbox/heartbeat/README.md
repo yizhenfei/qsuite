@@ -14,19 +14,20 @@ under `env/`. Python 3.13+ and the locked websockets dependency are required.
 `pause ROLE` and `resume ROLE` control scheduling. Pending deliveries are persisted
 before queue submission and never automatically retried when delivery is ambiguous.
 
-Per-role sandbox policy is permanent (the temporary 72-hour `heartbeat trial` window
-has been removed):
+Per-role sandbox policy is permanent:
 
 - Dev/test roles (`rd`, optional contiguous `rd2`–`rd8`, and `qa`) run with
-  `workspaceWrite`, `networkAccess=true`, and writable roots
-  `[project, ~/.cache, ~/.cargo, ~/.npm]` so native builds, targeted tests, and local
-  repros share `~/.cache/qsuite-agents/<role>/target`.
-- Ops/release roles (`sre`, `release`) remain restricted to `workspaceWrite`,
-  `networkAccess=false`, and `[project]` only.
+  `dangerFullAccess` and `approvalPolicy="never"` so agents invoke native `git`, `gh`,
+  `scripts/gh-issue-flow.sh`, and build/test tools directly using per-role
+  `~/.cache/qsuite-agents/<role>/target` and shared `~/.cache/sccache`.
+- `sre` runs with `workspaceWrite`, `networkAccess=true`, `[project]` only,
+  `approvalPolicy="on-request"`, and `approvalsReviewer="auto_review"`; production reads
+  remain gated through `/usr/local/bin/qsuite-ops`.
+- `release` runs with `workspaceWrite`, `networkAccess=false`, `[project]` only,
+  `approvalPolicy="on-request"`, and `approvalsReviewer="auto_review"`; production
+  deployments remain gated through `/usr/local/bin/qsuite-release`.
 
 Permission updates are read back before dispatch; failed readback prevents delivery.
-External writes (remote Git push, GitHub issue transitions, and production release)
-remain gated through `/usr/local/bin/qsuite-ops` and `/usr/local/bin/qsuite-release`.
 
 Run offline tests with installed dependencies:
 

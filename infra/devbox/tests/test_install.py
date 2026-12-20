@@ -117,10 +117,22 @@ class StageTests(unittest.TestCase):
         for role in ("rd", "rd2", "qa"):
             env_text = (self.user / bundle.RUNTIME / f"env/{role}.md").read_text()
             self.assertIn(f"~/.cache/qsuite-agents/{role}/target", env_text)
+            self.assertIn("scripts/gh-issue-flow.sh", env_text)
+        sre_env = (self.user / bundle.RUNTIME / "env/sre.md").read_text()
+        self.assertIn("/usr/local/bin/qsuite-ops inspect", sre_env)
+        self.assertIn("`gh`", sre_env)
         self.assertFalse((self.user / bundle.RUNTIME / "trial.py").exists())
-        self.assertTrue(
-            (self.user / ".codex/rules/qsuite-devbox-release.rules").is_file()
-        )
+        for name in ("common", "sre", "release"):
+            self.assertTrue(
+                (self.user / f".codex/rules/qsuite-devbox-{name}.rules").is_file()
+            )
+        for name in ("rd", "qa"):
+            self.assertFalse(
+                (self.user / f".codex/rules/qsuite-devbox-{name}.rules").exists()
+            )
+        self.assertTrue((self.lib / "permissions/ops.py").is_file())
+        for removed in ("rd.py", "build_ops.py", "qa_scope.py", "issues.py"):
+            self.assertFalse((self.lib / "permissions" / removed).exists())
         self.assertFalse((self.user / bundle.STATE / "tools-trial.json").exists())
 
     def test_access_fragments_use_separate_identities_only(self):

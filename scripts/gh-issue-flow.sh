@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -684,28 +684,54 @@ def cmd_queue(args, repo, trusted_logins):
         print(f"#{item['number']:<4} [{item['status']}]{kind_tag}{extra}  {item['title']}")
 
 
+@contextmanager
+def claim_lock():
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    probe = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if probe.returncode != 0 or not probe.stdout.strip():
+        yield
+        return
+    lock_path = Path(probe.stdout.strip()) / "gh-issue-flow-claim.lock"
+    with lock_path.open("a") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def cmd_claim(args, repo, trusted_logins):
-    issue = fetch_issue(repo, args.number)
-    if issue["state"] != "OPEN":
-        raise FlowError(f"issue #{args.number} is {issue['state']}, cannot claim")
-    check_trusted_author(issue, trusted_logins, allow_untrusted=args.allow_untrusted)
-    statuses = set(current_status_labels(issue))
-    if len(statuses) > 1 or statuses & {"status:design-review", "status:ready-for-qa", "status:needs-human"}:
-        raise FlowError(f"issue #{args.number} is protected by {sorted(statuses)}; pick another issue")
-    if "status:in-progress" in statuses and not args.force:
-        raise FlowError(f"issue #{args.number} is already status:in-progress")
-    edit_status_label(repo, issue, "status:in-progress", dry_run=args.dry_run)
-    if not args.dry_run:
-        design = extract_design_state(issue.get("comments"), trusted_logins)
-        if "enhancement" in current_labels(issue) and not design.approved:
-            print(
-                f"Claimed #{args.number} -> status:in-progress "
-                "(design phase: write docs/design/ and run submit-design before implementation)"
-            )
-        elif "enhancement" in current_labels(issue):
-            print(f"Claimed #{args.number} -> status:in-progress (approved={design.source} doc={design.doc} rev={design.rev})")
-        else:
-            print(f"Claimed #{args.number} -> status:in-progress")
+    with (claim_lock() if not args.dry_run else nullcontext()):
+        issue = fetch_issue(repo, args.number)
+        if issue["state"] != "OPEN":
+            raise FlowError(f"issue #{args.number} is {issue['state']}, cannot claim")
+        check_trusted_author(issue, trusted_logins, allow_untrusted=args.allow_untrusted)
+        statuses = set(current_status_labels(issue))
+        if len(statuses) > 1 or statuses & {"status:design-review", "status:ready-for-qa", "status:needs-human"}:
+            raise FlowError(f"issue #{args.number} is protected by {sorted(statuses)}; pick another issue")
+        if "status:in-progress" in statuses and not args.force:
+            raise FlowError(f"issue #{args.number} is already status:in-progress")
+        edit_status_label(repo, issue, "status:in-progress", dry_run=args.dry_run)
+        if not args.dry_run:
+            design = extract_design_state(issue.get("comments"), trusted_logins)
+            if "enhancement" in current_labels(issue) and not design.approved:
+                print(
+                    f"Claimed #{args.number} -> status:in-progress "
+                    "(design phase: write docs/design/ and run submit-design before implementation)"
+                )
+            elif "enhancement" in current_labels(issue):
+                print(f"Claimed #{args.number} -> status:in-progress (approved={design.source} doc={design.doc} rev={design.rev})")
+            else:
+                print(f"Claimed #{args.number} -> status:in-progress")
 
 
 def cmd_release(args, repo, trusted_logins):

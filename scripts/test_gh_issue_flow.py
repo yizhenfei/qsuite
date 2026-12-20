@@ -1418,6 +1418,18 @@ class GhIssueFlowTest(unittest.TestCase):
         self.assertEqual(final["state"], "CLOSED")
         self.assertEqual(self.issue_labels(37), ["release"])
 
+    def test_claim_uses_git_common_dir_lock_and_rejects_in_progress(self):
+        issue = make_issue(38, "Bug to claim", ["bug", "status:ready-for-rd"])
+        self.reset_state({"38": issue})
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.tmpdir)], check=True)
+        first = self.run_flow("claim", "38")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("Claimed #38", first.stdout)
+        self.assertTrue((self.tmpdir / ".git" / "gh-issue-flow-claim.lock").is_file())
+        second = self.run_flow("claim", "38")
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("already status:in-progress", second.stderr)
+
 
 class QaPromotionTest(unittest.TestCase):
     def test_exact_integration_publish_and_stale_base_rejection(self):

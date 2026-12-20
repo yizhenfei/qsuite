@@ -159,17 +159,28 @@ def apply(stage, cfg, *, system, upgrade):
                 reports = ROOT / ".dev-home/reports" / sub
                 safe_parent(reports, ROOT, system=False)
                 reports.mkdir(mode=0o700, parents=True, exist_ok=True)
-            for rel in (".cache", ".cargo", ".npm"):
-                cache_root = home / rel
-                cache_root.mkdir(parents=True, exist_ok=True)
-                resolved_root = cache_root.resolve(strict=True)
-                if not resolved_root.is_dir():
-                    raise ValueError(f"invalid cache directory: {cache_root}")
-            agent_cache_base = (home / ".cache").resolve(strict=True) / "qsuite-agents"
+            cache_root = home / ".cache"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            resolved_cache = cache_root.resolve(strict=True)
+            if not resolved_cache.is_dir():
+                raise ValueError(f"invalid cache directory: {cache_root}")
+            (resolved_cache / "sccache").mkdir(mode=0o700, parents=True, exist_ok=True)
+            agent_cache_base = resolved_cache / "qsuite-agents"
             for role in (*rd_roles(cfg["threads"]), "qa"):
                 (agent_cache_base / role / "target").mkdir(
                     mode=0o700, parents=True, exist_ok=True
                 )
+            for obsolete in (
+                home / ".codex/rules/qsuite-devbox-rd.rules",
+                home / ".codex/rules/qsuite-devbox-qa.rules",
+            ):
+                if (
+                    obsolete.exists()
+                    and not obsolete.is_symlink()
+                    and obsolete.is_file()
+                    and obsolete.stat().st_uid == os.geteuid()
+                ):
+                    obsolete.unlink(missing_ok=True)
             runtime = home / RUNTIME
             subprocess.run(
                 ["uv", "sync", "--locked", "--no-dev", "--project", str(runtime)],
