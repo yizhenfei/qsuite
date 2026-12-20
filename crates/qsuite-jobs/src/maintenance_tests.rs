@@ -92,6 +92,62 @@ fn disk_alert_is_refreshed_and_resolved_only_after_both_probes_recover() {
 }
 
 #[test]
+fn disabled_checks_close_stale_alerts_before_the_daily_window() {
+    let (_root, worker) = fixture(StorageSettings {
+        backup_enabled: false,
+        quick_check_interval_days: 0,
+        disk_warn_free_bytes: 0,
+        disk_warn_free_percent: 0,
+        ..StorageSettings::default()
+    });
+    let store = worker.manager.store();
+    for alert in [
+        BACKUP_FAILED,
+        DB_INTEGRITY_ERROR,
+        DISK_LOW_SPACE,
+        STORAGE_ALERT,
+    ] {
+        store.report(&alert, &["Failure".into()]).unwrap();
+    }
+    worker.run_at(at(7, 1));
+    worker.run_at(at(7, 2));
+    assert_eq!(store.pending_count().unwrap(), 1);
+    assert!(alert(&worker, STORAGE_ALERT.kind).is_some());
+    let history = store.list_events(Some("resolved"), 10, 0).unwrap();
+    assert_eq!(history.len(), 3);
+    for event in history {
+        assert!(event.resolution_note.unwrap().contains("disabled"));
+        assert!(event.resolved_at.is_some());
+    }
+}
+
+#[test]
+fn weekly_only_backups_and_checks_not_yet_due_keep_their_alerts() {
+    let (_root, mut worker) = fixture(StorageSettings {
+        backup_keep_daily: 0,
+        backup_keep_weekly: 1,
+        disk_warn_free_bytes: 0,
+        disk_warn_free_percent: 0,
+        ..StorageSettings::default()
+    });
+    for item in [BACKUP_FAILED, DB_INTEGRITY_ERROR] {
+        worker
+            .manager
+            .store()
+            .report(&item, &["Failure".into()])
+            .unwrap();
+    }
+    worker.run_at(at(7, 19));
+    assert!(alert(&worker, BACKUP_FAILED.kind).is_some());
+    assert!(alert(&worker, DB_INTEGRITY_ERROR.kind).is_some());
+
+    worker.settings.backup_keep_weekly = 0;
+    worker.run_at(at(7, 20));
+    assert!(alert(&worker, BACKUP_FAILED.kind).is_none());
+    assert!(alert(&worker, DB_INTEGRITY_ERROR.kind).is_some());
+}
+
+#[test]
 fn worker_reports_and_resolves_alerts_through_an_injected_sink() {
     #[derive(Default)]
     struct RecordingSink {
