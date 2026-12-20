@@ -722,3 +722,78 @@ fn gru_train_progress_is_monotonic_and_preserves_outputs() {
             >= 1
     );
 }
+
+#[test]
+fn rolling_feature_window_matches_feature_grid_bit_exact_with_recursive_and_origin() {
+    use crate::features::{FeatureGrid, RollingFeatureWindow};
+    let (_dir, store, dates) = sized_market(12, false);
+    let eval = eval_config(&dates);
+    let sma =
+        check_factor(&FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 3, 1)'").unwrap())
+            .unwrap();
+    let ratio =
+        check_factor(&FactorSpec::parse_toml("[steps]\noutput = 'open / close'").unwrap()).unwrap();
+    let extras = vec![sma, ratio];
+    let config = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        seq_len: 4,
+        min_valid_steps_ratio: 0.5,
+        ..Default::default()
+    };
+    let mut engine = DataEngine::new(store);
+    let fields = features::feature_fields(config.feature_set, &extras);
+    let view = engine
+        .prepare(&qsuite_data_engine::DataRequest {
+            eval_start: eval.start,
+            eval_end: eval.end,
+            warmup_days: 3,
+            universe: eval.universe.clone(),
+            benchmark: eval.benchmark,
+            min_list_days: eval.min_list_days,
+            fields,
+            sim_context: None,
+        })
+        .unwrap();
+    let panel = view.panel_view();
+    let mask = view.mask();
+    let origin = 2usize;
+    let stop = AtomicBool::new(false);
+
+    let grid = FeatureGrid::build_from(panel, mask, &extras, &config, origin).unwrap();
+    let mut rolling =
+        RollingFeatureWindow::new(panel, mask, &extras, &config, origin, None).unwrap();
+    assert!(rolling.any_depends_on_start());
+    assert_eq!(rolling.feature_count(), grid.feature_count());
+
+    for day in origin..panel.dates.len() {
+        rolling.advance_to(day + 1, 1, &stop).unwrap();
+        let expected_members: Vec<usize> = grid.sequence_members(day).collect();
+        let actual_members: Vec<usize> = rolling.sequence_members(day).collect();
+        assert_eq!(actual_members, expected_members, "day {day} members");
+
+        let expected = grid.sequence_window(day);
+        let actual = rolling.sequence_window(day);
+        assert_eq!(
+            actual.securities, expected.securities,
+            "day {day} securities"
+        );
+        assert_eq!(actual.steps, expected.steps);
+        assert_eq!(actual.features, expected.features);
+        assert_eq!(
+            actual
+                .values
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .values
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "day {day} values"
+        );
+        if day + 1 >= config.seq_len {
+            rolling.release_before((day + 2).saturating_sub(config.seq_len));
+        }
+    }
+}

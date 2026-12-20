@@ -349,9 +349,7 @@ def check_shared_pool() -> list[str]:
     return errors + check_exceptions("shared pool", found, DB_OPEN_EXCEPTIONS)
 
 
-BLOB_EXCEPTIONS = {
-    "crates/qsuite-factor-types/src/gru.rs:GruModelEntry.safetensors_bytes": "#89 GRU model bytes pending frame attachment migration",
-}
+BLOB_EXCEPTIONS: dict[str, str] = {}
 
 
 def rust_items(source: str, start: int) -> tuple[list[str], int]:

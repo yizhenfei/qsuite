@@ -180,6 +180,7 @@ fn gru_train_archive_replay_and_cancel() {
             train_min_list_days: cfg.eval.min_list_days,
             gru_config: spec.gru_config,
             extra_factors: vec![],
+            model_sha256: spec.model_blob_sha256.clone(),
             model_blob: BlobRef {
                 offset: 0,
                 len: bytes.len() as u32,
@@ -207,17 +208,10 @@ fn gru_train_archive_replay_and_cancel() {
             preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsZscore,
             sampling: None,
             inputs: vec![],
-            fold_models: (0..3)
-                .map(
-                    |fold_index| qsuite_factor_types::combine::FoldModelSnapshot {
-                        fold_index,
-                        pred_start: day,
-                        pred_end: day,
-                        best_iteration: 1,
-                        model_str: String::new(),
-                    },
-                )
-                .collect(),
+            fold_count: Some(3),
+            model_sha256: "0".repeat(64),
+            model_blob: BlobRef { offset: 0, len: 0 },
+            blobs: vec![],
         });
         let result = ComputeResponse::LgbmEvaluated(Box::new(EvalLgbmOutput {
             panel_scope: String::new(),
@@ -455,5 +449,78 @@ fn gru_blob_failure_rolls_back_the_trial() {
             .list_factors(&ListFactorsQuery::default())
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn gru_gate_two_logical_shard_stream_reuses_cached_history_across_trials() {
+    use std::sync::{Arc, Mutex};
+    struct SpyBackend<'a> {
+        inner: &'a mut dyn KernelBackend,
+        screen_added_reps: Arc<Mutex<Vec<usize>>>,
+    }
+    impl KernelBackend for SpyBackend<'_> {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            if let ComputeRequest::CurateScreen(ref batch) = req {
+                self.screen_added_reps
+                    .lock()
+                    .unwrap()
+                    .push(batch.added_reps.len());
+            }
+            self.inner.execute_request(req, stop)
+        }
+    }
+
+    let f = Fixture::empty();
+    let phases = [binding(PhaseKind::FactorMining, 1)];
+    let segments = [StudySegmentInput {
+        name: "train".into(),
+        start_date: "2024-01-17".into(),
+        end_date: None,
+    }];
+    let mut contract = study_input("gru-shard", &segments, &phases);
+    contract.neutralize = "market";
+    f.store.create_study(contract).unwrap();
+    let mut data = curation_market(&f);
+    let blobs = f.dir.join("blobs");
+    let mut cfg = mine_config();
+    cfg.mine.as_mut().unwrap().search.max_trials = 2;
+    cfg.mine.as_mut().unwrap().search.seeds_groups = vec![vec![42], vec![43]];
+    cfg.mine.as_mut().unwrap().gate2.max_abs_rank_corr = 0.0;
+    let stop = AtomicBool::new(false);
+    let screen_added_reps = Arc::new(Mutex::new(Vec::new()));
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |kernel| {
+        let mut framed = Framed {
+            inner: kernel,
+            trained: 0,
+            forecast: (0, 0),
+            pass: true,
+            exact: 0,
+        };
+        let run1 = execute(&f.store, queue(&f, &cfg), &mut framed, &blobs, &stop).unwrap();
+        assert_eq!(run1.total_accepted, 1);
+
+        let id2 = queue(&f, &cfg);
+        f.store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id: id2,
+                status: GruMiningRunStatus::Running,
+                error_message: None,
+            })
+            .unwrap();
+        let mut spy = SpyBackend {
+            inner: kernel,
+            screen_added_reps: Arc::clone(&screen_added_reps),
+        };
+        let _ = execute(&f.store, id2, &mut spy, &blobs, &stop).unwrap();
+    });
+    let added = screen_added_reps.lock().unwrap();
+    assert!(
+        added.contains(&0) || added.is_empty(),
+        "expected warm shard screen reuse (0 added_reps), got {added:?}"
     );
 }

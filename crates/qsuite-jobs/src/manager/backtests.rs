@@ -751,6 +751,7 @@ impl JobManager {
         for b in &task.request.factor_bindings {
             grouped.entry(b.factor_id).or_default().push(b.slot.clone());
         }
+        let mut blob_index = std::collections::HashMap::new();
         grouped
             .into_iter()
             .map(|(id, slots)| {
@@ -764,12 +765,38 @@ impl JobManager {
                         let spec = detail.gru_spec.ok_or_else(|| {
                             JobsError::Invalid("missing GRU specification".into())
                         })?;
-                        qsuite_research::gru::archived_source(
-                            spec,
-                            detail.factor.expr_hash,
+                        let blob = qsuite_storage::blobs::read_blob(
                             &self.layout().blobs_dir(),
+                            &spec.model_blob_sha256,
+                        )?;
+                        let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
+                        qsuite_worker_proto::verify_blob_sha256(&blob, &model_sha256)
+                            .map_err(|e| JobsError::Invalid(e.to_string()))?;
+                        let model_blob = qsuite_worker_proto::attach_dedup_blob(
                             blobs,
-                        )?
+                            &mut blob_index,
+                            &model_sha256,
+                            &blob,
+                        )
+                        .map_err(|e| JobsError::Invalid(e.to_string()))?;
+                        WireBacktestFactorSource::Gru {
+                            spec_hash: detail.factor.expr_hash,
+                            train_universe: parse(&spec.train_universe)?,
+                            train_benchmark: parse(&spec.train_benchmark)?,
+                            train_min_list_days: spec.train_min_list_days,
+                            gru_config: spec.gru_config,
+                            extra_factors: spec
+                                .extra_factors
+                                .into_iter()
+                                .map(|f| qsuite_worker_proto::WireCombineInputFactor {
+                                    id: f.id,
+                                    name: f.name,
+                                    expr_toml: f.expr_toml,
+                                })
+                                .collect(),
+                            model_sha256,
+                            model_blob,
+                        }
                     }
                     FactorKind::Lgbm => {
                         let spec = detail.lgbm_spec.ok_or_else(|| {
@@ -779,9 +806,16 @@ impl JobManager {
                             &self.layout().blobs_dir(),
                             &spec.model_blob_sha256,
                         )?;
-                        let fold_models =
-                            qsuite_factor_types::combine::decode_fold_models_blob(&blob)
-                                .map_err(|e| JobsError::Invalid(e.to_string()))?;
+                        let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
+                        qsuite_worker_proto::verify_blob_sha256(&blob, &model_sha256)
+                            .map_err(|e| JobsError::Invalid(e.to_string()))?;
+                        let model_blob = qsuite_worker_proto::attach_dedup_blob(
+                            blobs,
+                            &mut blob_index,
+                            &model_sha256,
+                            &blob,
+                        )
+                        .map_err(|e| JobsError::Invalid(e.to_string()))?;
                         WireBacktestFactorSource::Lgbm {
                             preprocess: spec.combine_config.preprocess,
                             sampling: spec.combine_config.sampling(),
@@ -793,7 +827,8 @@ impl JobManager {
                                 .into_iter()
                                 .map(|i| i.expr_toml)
                                 .collect(),
-                            fold_models,
+                            model_sha256,
+                            model_blob,
                         }
                     }
                 };

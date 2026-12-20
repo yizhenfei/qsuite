@@ -11,11 +11,50 @@ pub struct BlobRef {
 }
 impl BlobRef {
     pub fn bytes(self, blobs: &[u8]) -> Result<&[u8], ProtoError> {
+        let end = (self.offset as usize)
+            .checked_add(self.len as usize)
+            .ok_or(ProtoError::Invalid("blob range overflow"))?;
         blobs
-            .get(self.offset as usize..)
-            .and_then(|b| b.get(..self.len as usize))
+            .get(self.offset as usize..end)
             .ok_or(ProtoError::Invalid("blob range"))
     }
+}
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+pub fn verify_blob_sha256(bytes: &[u8], expected: &str) -> Result<(), ProtoError> {
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ProtoError::Invalid("invalid blob sha256"));
+    }
+    if !sha256_hex(bytes).eq_ignore_ascii_case(expected) {
+        return Err(ProtoError::Invalid("blob sha256 mismatch"));
+    }
+    Ok(())
+}
+pub fn attach_dedup_blob(
+    blobs: &mut Vec<u8>,
+    index: &mut std::collections::HashMap<String, BlobRef>,
+    sha256: &str,
+    bytes: &[u8],
+) -> Result<BlobRef, ProtoError> {
+    let key = sha256.to_ascii_lowercase();
+    if let Some(&existing) = index.get(&key) {
+        return Ok(existing);
+    }
+    let next_len = blobs
+        .len()
+        .checked_add(bytes.len())
+        .ok_or(ProtoError::TooLarge)?;
+    if next_len > MAX_MESSAGE_BYTES {
+        return Err(ProtoError::TooLarge);
+    }
+    let offset = u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?;
+    let len = u32::try_from(bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+    blobs.extend_from_slice(bytes);
+    let r = BlobRef { offset, len };
+    index.insert(key, r);
+    Ok(r)
 }
 pub fn encode_frame<T: Serialize>(msg: &T, blobs: &[&[u8]]) -> Result<Vec<u8>, ProtoError> {
     let json = serde_json::to_vec(msg)?;

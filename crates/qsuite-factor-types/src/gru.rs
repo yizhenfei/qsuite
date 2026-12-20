@@ -311,8 +311,19 @@ pub struct GruFoldSummary {
     pub seeds: Vec<GruSeedSummary>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GruModelEntry {
+    pub fold_index: usize,
+    pub seed: u64,
+    pub pred_start: TradeDate,
+    pub pred_end: TradeDate,
+    pub best_epoch: usize,
+    pub safetensors_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GruModelHeaderEntry {
     pub fold_index: usize,
     pub seed: u64,
     #[serde(with = "display_serde")]
@@ -320,41 +331,311 @@ pub struct GruModelEntry {
     #[serde(with = "display_serde")]
     pub pred_end: TradeDate,
     pub best_epoch: usize,
-    pub safetensors_bytes: Vec<u8>,
+    pub offset: u64,
+    pub len: u64,
+    pub sha256: String,
 }
 
-const GRU_MODEL_VERSION: u32 = 1;
+pub const GRU_BLOB_MAGIC: &[u8; 4] = b"QGRU";
+pub const GRU_BLOB_VERSION_V2: u32 = 2;
+const GRU_BLOB_VERSION_V1: u64 = 1;
+const GRU_HEADER_PREFIX_LEN: usize = 12;
+pub const MAX_GRU_HEADER_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_GRU_MODELS: usize = 4096;
+pub const MAX_GRU_ENTRY_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_GRU_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GruModelBlob<T = Vec<GruModelEntry>> {
-    pub version: u32,
-    pub models: T,
+fn is_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_v2_header(bytes: &[u8]) -> Result<(Vec<GruModelHeaderEntry>, usize, usize), GruTypeError> {
+    if bytes.len() <= GRU_HEADER_PREFIX_LEN {
+        return Err(GruTypeError::InvalidBlob("truncated v2 header prefix"));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version != GRU_BLOB_VERSION_V2 {
+        return Err(GruTypeError::InvalidBlob("unsupported GRU blob version"));
+    }
+    let header_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if header_len == 0 || header_len > MAX_GRU_HEADER_BYTES {
+        return Err(GruTypeError::InvalidBlob("invalid v2 header length"));
+    }
+    let payload_start = GRU_HEADER_PREFIX_LEN
+        .checked_add(header_len)
+        .ok_or(GruTypeError::InvalidBlob("v2 header offset overflow"))?;
+    if bytes.len() <= payload_start {
+        return Err(GruTypeError::InvalidBlob("truncated v2 header or payload"));
+    }
+    let headers: Vec<GruModelHeaderEntry> =
+        serde_json::from_slice(&bytes[GRU_HEADER_PREFIX_LEN..payload_start])?;
+    if headers.is_empty() || headers.len() > MAX_GRU_MODELS {
+        return Err(GruTypeError::InvalidBlob("invalid v2 model count"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cursor = 0u64;
+    for entry in &headers {
+        if entry.pred_start > entry.pred_end {
+            return Err(GruTypeError::InvalidBlob("invalid prediction date range"));
+        }
+        if !seen.insert((entry.fold_index, entry.seed)) {
+            return Err(GruTypeError::InvalidBlob("duplicate (fold_index, seed)"));
+        }
+        if entry.len == 0 || entry.len > MAX_GRU_ENTRY_BYTES as u64 {
+            return Err(GruTypeError::InvalidBlob("invalid v2 entry length"));
+        }
+        if entry.offset != cursor {
+            return Err(GruTypeError::InvalidBlob("non-contiguous v2 entry offsets"));
+        }
+        if !is_hex_sha256(&entry.sha256) {
+            return Err(GruTypeError::InvalidBlob("invalid v2 entry sha256"));
+        }
+        cursor = cursor
+            .checked_add(entry.len)
+            .ok_or(GruTypeError::InvalidBlob("v2 total length overflow"))?;
+        if cursor > MAX_GRU_TOTAL_BYTES as u64 {
+            return Err(GruTypeError::InvalidBlob("v2 payload exceeds limit"));
+        }
+    }
+    Ok((headers, payload_start, cursor as usize))
+}
+
+fn decode_v1_gru_models(bytes: &[u8]) -> Result<Vec<GruModelEntry>, GruTypeError> {
+    use std::io::Read;
+    let max_json = MAX_GRU_TOTAL_BYTES
+        .saturating_mul(4)
+        .saturating_add(1024 * 1024);
+    let mut cursor = std::io::Cursor::new(bytes);
+    let mut decoder = flate2::read::MultiGzDecoder::new(&mut cursor);
+    let mut json_buf = Vec::new();
+    decoder
+        .by_ref()
+        .take((max_json as u64).saturating_add(1))
+        .read_to_end(&mut json_buf)?;
+    if json_buf.len() > max_json {
+        return Err(GruTypeError::InvalidBlob("v1 payload exceeds limit"));
+    }
+    let root: serde_json::Value = serde_json::from_slice(&json_buf)?;
+    let obj = root
+        .as_object()
+        .ok_or(GruTypeError::InvalidBlob("v1 root must be object"))?;
+    if obj.get("version").and_then(|v| v.as_u64()) != Some(GRU_BLOB_VERSION_V1) {
+        return Err(GruTypeError::InvalidBlob("unsupported version"));
+    }
+    let arr = obj
+        .get("models")
+        .and_then(|v| v.as_array())
+        .ok_or(GruTypeError::InvalidBlob("v1 models must be array"))?;
+    if arr.is_empty() || arr.len() > MAX_GRU_MODELS {
+        return Err(GruTypeError::InvalidBlob("empty model list"));
+    }
+    let mut models = Vec::with_capacity(arr.len());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for item in arr {
+        let m = item
+            .as_object()
+            .ok_or(GruTypeError::InvalidBlob("v1 entry must be object"))?;
+        let fold_index = m
+            .get("fold_index")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or(GruTypeError::InvalidBlob("invalid v1 fold_index"))?;
+        let seed = m
+            .get("seed")
+            .and_then(|v| v.as_u64())
+            .ok_or(GruTypeError::InvalidBlob("invalid v1 seed"))?;
+        if !seen.insert((fold_index, seed)) {
+            return Err(GruTypeError::InvalidBlob("duplicate (fold_index, seed)"));
+        }
+        let pred_start = m
+            .get("pred_start")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<TradeDate>().ok())
+            .ok_or(GruTypeError::InvalidBlob("invalid v1 pred_start"))?;
+        let pred_end = m
+            .get("pred_end")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<TradeDate>().ok())
+            .ok_or(GruTypeError::InvalidBlob("invalid v1 pred_end"))?;
+        if pred_start > pred_end {
+            return Err(GruTypeError::InvalidBlob("invalid prediction date range"));
+        }
+        let best_epoch = m
+            .get("best_epoch")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or(GruTypeError::InvalidBlob("invalid v1 best_epoch"))?;
+        let raw_arr = m
+            .get("safetensors_bytes")
+            .and_then(|v| v.as_array())
+            .ok_or(GruTypeError::InvalidBlob("invalid v1 safetensors_bytes"))?;
+        if raw_arr.is_empty() || raw_arr.len() > MAX_GRU_ENTRY_BYTES {
+            return Err(GruTypeError::InvalidBlob("invalid v1 entry length"));
+        }
+        total = total
+            .checked_add(raw_arr.len())
+            .ok_or(GruTypeError::InvalidBlob("v1 total length overflow"))?;
+        if total > MAX_GRU_TOTAL_BYTES {
+            return Err(GruTypeError::InvalidBlob("v1 payload exceeds limit"));
+        }
+        let mut safetensors_bytes = Vec::with_capacity(raw_arr.len());
+        for b in raw_arr {
+            let byte = b
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or(GruTypeError::InvalidBlob("invalid v1 byte value"))?;
+            safetensors_bytes.push(byte);
+        }
+        models.push(GruModelEntry {
+            fold_index,
+            seed,
+            pred_start,
+            pred_end,
+            best_epoch,
+            safetensors_bytes,
+        });
+    }
+    Ok(models)
 }
 
 pub fn encode_gru_models_blob(models: &[GruModelEntry]) -> Result<Vec<u8>, GruTypeError> {
+    use std::io::Write;
     if models.is_empty() {
         return Err(GruTypeError::InvalidBlob("empty model list"));
     }
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    serde_json::to_writer(
-        &mut encoder,
-        &GruModelBlob {
-            version: GRU_MODEL_VERSION,
-            models,
-        },
-    )?;
+    if models.len() > MAX_GRU_MODELS {
+        return Err(GruTypeError::InvalidBlob("too many GRU models"));
+    }
+    let mut headers = Vec::with_capacity(models.len());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut offset = 0u64;
+    for model in models {
+        if model.pred_start > model.pred_end {
+            return Err(GruTypeError::InvalidBlob("invalid prediction date range"));
+        }
+        if !seen.insert((model.fold_index, model.seed)) {
+            return Err(GruTypeError::InvalidBlob("duplicate (fold_index, seed)"));
+        }
+        let len = model.safetensors_bytes.len();
+        if len == 0 || len > MAX_GRU_ENTRY_BYTES {
+            return Err(GruTypeError::InvalidBlob("invalid GRU model byte length"));
+        }
+        let next = offset
+            .checked_add(len as u64)
+            .ok_or(GruTypeError::InvalidBlob("GRU payload offset overflow"))?;
+        if next > MAX_GRU_TOTAL_BYTES as u64 {
+            return Err(GruTypeError::InvalidBlob("GRU payload exceeds limit"));
+        }
+        headers.push(GruModelHeaderEntry {
+            fold_index: model.fold_index,
+            seed: model.seed,
+            pred_start: model.pred_start,
+            pred_end: model.pred_end,
+            best_epoch: model.best_epoch,
+            offset,
+            len: len as u64,
+            sha256: sha256(&model.safetensors_bytes),
+        });
+        offset = next;
+    }
+    let header_bytes = serde_json::to_vec(&headers)?;
+    if header_bytes.is_empty() || header_bytes.len() > MAX_GRU_HEADER_BYTES {
+        return Err(GruTypeError::InvalidBlob("GRU header exceeds limit"));
+    }
+    let mut out = Vec::with_capacity(GRU_HEADER_PREFIX_LEN + header_bytes.len() + offset as usize);
+    out.extend_from_slice(GRU_BLOB_MAGIC);
+    out.extend_from_slice(&GRU_BLOB_VERSION_V2.to_le_bytes());
+    out.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    let mut encoder = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+    for model in models {
+        encoder.write_all(&model.safetensors_bytes)?;
+    }
     Ok(encoder.finish()?)
 }
 
+pub fn inspect_gru_models_header(bytes: &[u8]) -> Result<Vec<GruModelHeaderEntry>, GruTypeError> {
+    if bytes.starts_with(GRU_BLOB_MAGIC) {
+        return parse_v2_header(bytes).map(|(headers, _, _)| headers);
+    }
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let models = decode_v1_gru_models(bytes)?;
+        let mut offset = 0u64;
+        let mut headers = Vec::with_capacity(models.len());
+        for m in models {
+            let len = m.safetensors_bytes.len() as u64;
+            headers.push(GruModelHeaderEntry {
+                fold_index: m.fold_index,
+                seed: m.seed,
+                pred_start: m.pred_start,
+                pred_end: m.pred_end,
+                best_epoch: m.best_epoch,
+                offset,
+                len,
+                sha256: sha256(&m.safetensors_bytes),
+            });
+            offset = offset
+                .checked_add(len)
+                .ok_or(GruTypeError::InvalidBlob("v1 offset overflow"))?;
+        }
+        return Ok(headers);
+    }
+    Err(GruTypeError::InvalidBlob(
+        "unrecognized GRU model blob header",
+    ))
+}
+
 pub fn decode_gru_models_blob(bytes: &[u8]) -> Result<Vec<GruModelEntry>, GruTypeError> {
-    let blob: GruModelBlob = serde_json::from_reader(flate2::read::MultiGzDecoder::new(bytes))?;
-    if blob.version != GRU_MODEL_VERSION {
-        return Err(GruTypeError::InvalidBlob("unsupported version"));
+    use std::io::Read;
+    if bytes.starts_with(GRU_BLOB_MAGIC) {
+        let (headers, payload_start, total_bytes) = parse_v2_header(bytes)?;
+        let tail = &bytes[payload_start..];
+        let mut cursor = std::io::Cursor::new(tail);
+        let mut decoder = flate2::bufread::GzDecoder::new(&mut cursor);
+        let mut payload = Vec::with_capacity(total_bytes.min(1024 * 1024));
+        decoder
+            .by_ref()
+            .take((total_bytes as u64).saturating_add(1))
+            .read_to_end(&mut payload)?;
+        if payload.len() != total_bytes {
+            return Err(GruTypeError::InvalidBlob("v2 payload length mismatch"));
+        }
+        let mut probe = [0u8; 1];
+        if decoder.read(&mut probe)? != 0 {
+            return Err(GruTypeError::InvalidBlob("v2 payload has trailing bytes"));
+        }
+        drop(decoder);
+        if cursor.position() as usize != tail.len() {
+            return Err(GruTypeError::InvalidBlob(
+                "v2 gzip stream has trailing data",
+            ));
+        }
+        let mut models = Vec::with_capacity(headers.len());
+        for entry in headers {
+            let start = entry.offset as usize;
+            let end = start + entry.len as usize;
+            let slice = &payload[start..end];
+            if !sha256(slice).eq_ignore_ascii_case(&entry.sha256) {
+                return Err(GruTypeError::InvalidBlob("v2 entry sha256 mismatch"));
+            }
+            models.push(GruModelEntry {
+                fold_index: entry.fold_index,
+                seed: entry.seed,
+                pred_start: entry.pred_start,
+                pred_end: entry.pred_end,
+                best_epoch: entry.best_epoch,
+                safetensors_bytes: slice.to_vec(),
+            });
+        }
+        return Ok(models);
     }
-    if blob.models.is_empty() {
-        return Err(GruTypeError::InvalidBlob("empty model list"));
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return decode_v1_gru_models(bytes);
     }
-    Ok(blob.models)
+    Err(GruTypeError::InvalidBlob(
+        "unrecognized GRU model blob header",
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -853,9 +1134,69 @@ mod contract_tests {
         let models = [entry.clone(), GruModelEntry { seed: 43, ..entry }];
         assert!(encode_gru_models_blob(&[]).is_err());
         let blob = encode_gru_models_blob(&models).unwrap();
+        assert!(blob.starts_with(GRU_BLOB_MAGIC));
         assert_eq!(blob, encode_gru_models_blob(&models).unwrap());
+        let headers = inspect_gru_models_header(&blob).unwrap();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0].offset, 0);
+        assert_eq!(headers[1].offset, 256);
         assert_eq!(decode_gru_models_blob(&blob).unwrap(), models);
         assert!(decode_gru_models_blob(&blob[..blob.len() - 1]).is_err());
+
+        // Corrupt v2 header/version/trailing data must fail explicitly (never fall back to v1).
+        let mut bad_ver = blob.clone();
+        bad_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert!(inspect_gru_models_header(&bad_ver).is_err());
+        assert!(decode_gru_models_blob(&bad_ver).is_err());
+        let mut trailing = blob.clone();
+        trailing.extend_from_slice(&[0u8; 4]);
+        assert!(decode_gru_models_blob(&trailing).is_err());
+
+        // Legacy v1 gzipped JSON remains readable via read-only path.
+        let legacy = serde_json::json!({
+            "version": 1,
+            "models": models.iter().map(|m| serde_json::json!({
+                "fold_index": m.fold_index,
+                "seed": m.seed,
+                "pred_start": m.pred_start.to_string(),
+                "pred_end": m.pred_end.to_string(),
+                "best_epoch": m.best_epoch,
+                "safetensors_bytes": m.safetensors_bytes,
+            })).collect::<Vec<_>>()
+        });
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        serde_json::to_writer(&mut enc, &legacy).unwrap();
+        let v1_bytes = enc.finish().unwrap();
+        assert_eq!(decode_gru_models_blob(&v1_bytes).unwrap(), models);
+        assert_eq!(inspect_gru_models_header(&v1_bytes).unwrap().len(), 2);
+
+        // Corrupt v2 payload digest mismatch fails explicitly.
+        let bad_sha = blob.clone();
+        let hlen = u32::from_le_bytes(bad_sha[8..12].try_into().unwrap()) as usize;
+        let mut parsed: Vec<GruModelHeaderEntry> =
+            serde_json::from_slice(&bad_sha[12..12 + hlen]).unwrap();
+        parsed[0].sha256 = "0".repeat(64);
+        let new_header = serde_json::to_vec(&parsed).unwrap();
+        let mut rebuilt = Vec::new();
+        rebuilt.extend_from_slice(GRU_BLOB_MAGIC);
+        rebuilt.extend_from_slice(&GRU_BLOB_VERSION_V2.to_le_bytes());
+        rebuilt.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
+        rebuilt.extend_from_slice(&new_header);
+        rebuilt.extend_from_slice(&blob[12 + hlen..]);
+        assert!(decode_gru_models_blob(&rebuilt).is_err());
+
+        // Overlapping / gapped v2 offsets fail header validation immediately.
+        parsed[0].sha256 = headers[0].sha256.clone();
+        parsed[1].offset = 10;
+        let gap_header = serde_json::to_vec(&parsed).unwrap();
+        let mut gapped = Vec::new();
+        gapped.extend_from_slice(GRU_BLOB_MAGIC);
+        gapped.extend_from_slice(&GRU_BLOB_VERSION_V2.to_le_bytes());
+        gapped.extend_from_slice(&(gap_header.len() as u32).to_le_bytes());
+        gapped.extend_from_slice(&gap_header);
+        gapped.extend_from_slice(&blob[12 + hlen..]);
+        assert!(inspect_gru_models_header(&gapped).is_err());
+        assert!(decode_gru_models_blob(&gapped).is_err());
     }
     #[test]
     fn validate_and_hash_training_specs() {

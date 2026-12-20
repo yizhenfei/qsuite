@@ -184,3 +184,168 @@ fn sync_manifest_fetches_historical_manifest_by_id_and_caches_locally() {
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     server.join().unwrap();
 }
+
+#[test]
+fn verified_handle_reuses_hash_rehashes_after_restart_and_pins_against_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_root = dir.path();
+
+    let cal_bytes = b"PAR1-test-calendar-payload-0123456789".repeat(8);
+    let cal_sha = digest(&cal_bytes);
+    let cal_size = cal_bytes.len() as u64;
+    let cal_rel = format!("trading_calendar.{}.parquet", &cal_sha[..16]);
+
+    let other_bytes = b"PAR1-other-blob-padding-abcdefghij".repeat(8);
+    let other_sha = digest(&other_bytes);
+    let other_size = other_bytes.len() as u64;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let srv_cal = cal_bytes.clone();
+    let srv_cal_sha = cal_sha.clone();
+    let srv_other = other_bytes.clone();
+    let srv_other_sha = other_sha.clone();
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetches_srv = Arc::clone(&fetches);
+    let server = thread::spawn(move || {
+        // Expect: 1 initial cal fetch + 1 other fetch + 1 post-evict cal fetch + 1 tampered cal re-fetch.
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = String::new();
+            let mut reader = BufReader::new(&stream);
+            while !header.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut header).unwrap() > 0);
+            }
+            let body = if header.contains(&format!("GET /internal/v1/cas/blobs/{srv_cal_sha} ")) {
+                fetches_srv.fetch_add(1, Ordering::SeqCst);
+                &srv_cal
+            } else if header.contains(&format!("GET /internal/v1/cas/blobs/{srv_other_sha} ")) {
+                &srv_other
+            } else {
+                panic!("unexpected CAS request: {header}");
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+
+    // 1. Cold download + warm hit reuse verified handle with 0 local SHA-256 re-hashes.
+    let cas = Arc::new(
+        CasMarketStore::new(cache_root.into(), cal_size, addr.clone(), "secret".into()).unwrap(),
+    );
+    let r1 = cas
+        .resolve_file(cache_root, &cal_rel, cal_size, &cal_sha)
+        .unwrap();
+    let ResolvedMarketFile::Verified {
+        file: mut f1,
+        path: p1,
+        lease: l1,
+    } = r1
+    else {
+        panic!("expected Verified handle on download");
+    };
+    let mut got = Vec::new();
+    f1.read_to_end(&mut got).unwrap();
+    assert_eq!(got, cal_bytes);
+    assert_eq!(cas.verify_hash_count(), 0);
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    drop(f1);
+
+    let r2 = cas
+        .resolve_file(cache_root, &cal_rel, cal_size, &cal_sha)
+        .unwrap();
+    let ResolvedMarketFile::Verified {
+        mut file,
+        lease: l2,
+        ..
+    } = r2
+    else {
+        panic!("expected Verified handle on warm hit");
+    };
+    got.clear();
+    file.read_to_end(&mut got).unwrap();
+    assert_eq!(got, cal_bytes);
+    assert_eq!(cas.verify_hash_count(), 0);
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    drop(file);
+    drop(l2);
+
+    // 2. Active lease pins the blob against eviction even when over limit.
+    let _other = cas
+        .ensure_file(cache_root, "other.parquet", other_size, &other_sha)
+        .unwrap();
+    assert!(p1.exists(), "leased blob must not be evicted");
+
+    // Dropping the lease allows eviction to reclaim the older blob.
+    drop(l1);
+    cas.evict(&mut cas.index.lock().unwrap());
+    assert!(!p1.exists(), "unpinned blob should be evicted over limit");
+
+    // Re-fetch cal into a larger cache, then simulate process restart.
+    drop(cas);
+    let cas2 = Arc::new(
+        CasMarketStore::new(
+            cache_root.into(),
+            cal_size * 4,
+            addr.clone(),
+            "secret".into(),
+        )
+        .unwrap(),
+    );
+    let _ = cas2
+        .resolve_file(cache_root, &cal_rel, cal_size, &cal_sha)
+        .unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(cas2.verify_hash_count(), 0);
+    drop(cas2);
+
+    // 3. Simulated process restart re-hashes once on first hit, then 0 times on second hit.
+    let cas3 = Arc::new(
+        CasMarketStore::new(
+            cache_root.into(),
+            cal_size * 4,
+            addr.clone(),
+            "secret".into(),
+        )
+        .unwrap(),
+    );
+    let r3 = cas3
+        .resolve_file(cache_root, &cal_rel, cal_size, &cal_sha)
+        .unwrap();
+    assert!(matches!(r3, ResolvedMarketFile::Verified { .. }));
+    assert_eq!(cas3.verify_hash_count(), 1);
+    let r4 = cas3
+        .resolve_file(cache_root, &cal_rel, cal_size, &cal_sha)
+        .unwrap();
+    assert!(matches!(r4, ResolvedMarketFile::Verified { .. }));
+    assert_eq!(cas3.verify_hash_count(), 1);
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    drop((r3, r4, cas3));
+
+    // 4. Tampering with the cached blob forces re-verify and re-fetch on a fresh store.
+    let mut tampered = cal_bytes.clone();
+    tampered[0] ^= 0xFF;
+    fs::write(&p1, &tampered).unwrap();
+    let cas4 = Arc::new(
+        CasMarketStore::new(cache_root.into(), cal_size * 4, addr, "secret".into()).unwrap(),
+    );
+    let r5 = cas4
+        .resolve_file(cache_root, &cal_rel, cal_size, &cal_sha)
+        .unwrap();
+    let ResolvedMarketFile::Verified { mut file, .. } = r5 else {
+        panic!("expected Verified handle after re-fetch");
+    };
+    got.clear();
+    file.read_to_end(&mut got).unwrap();
+    assert_eq!(got, cal_bytes);
+    assert_eq!(cas4.verify_hash_count(), 1);
+    assert_eq!(fetches.load(Ordering::SeqCst), 3);
+    assert_eq!(fs::read(&p1).unwrap(), cal_bytes);
+
+    server.join().unwrap();
+}

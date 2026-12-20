@@ -338,7 +338,7 @@ impl ComputeRequest {
                     .unwrap_or(1)
             }
             Self::RunGruTrain(b) => gru_training_units(&b.eval, &b.gru_config),
-            Self::EvalLgbm(b) => b.fold_models.len().max(1),
+            Self::EvalLgbm(b) => b.fold_count.unwrap_or(1).max(1),
             Self::EvalGru(b) => match &b.task {
                 GruEvalTask::Prepare => 1,
                 GruEvalTask::Evaluate(_) => 1,
@@ -374,7 +374,7 @@ impl ComputeResponse {
                 .map(|f| f.seeds.len().max(1))
                 .sum::<usize>()
                 .max(1) as u64,
-            Self::CombineCompleted(b) => b.fold_models.len().max(1) as u64,
+            Self::CombineCompleted(b) => b.fold_summaries.len().max(1) as u64,
             Self::BacktestCompleted(b) => b.run.equity_curve.len() as u64,
             Self::CurationInspected(b) => b.items.len() as u64,
             Self::SeedsEvaluated(b) => b.items.len() as u64,
@@ -469,7 +469,11 @@ pub struct RunCombineRequest {
 pub struct RunCombineOutput {
     pub panel_scope: String,
     pub report: qsuite_combine::CombineReport,
-    pub fold_models: Vec<qsuite_combine::FoldModelSnapshot>,
+    pub fold_summaries: Vec<qsuite_factor_types::combine::LgbmFoldMeta>,
+    pub model_sha256: String,
+    pub model_blob: BlobRef,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalLgbmRequest {
@@ -483,7 +487,11 @@ pub struct EvalLgbmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<qsuite_combine::Sampling>,
     pub inputs: Vec<WireCombineInputFactor>,
-    pub fold_models: Vec<qsuite_combine::FoldModelSnapshot>,
+    pub fold_count: Option<usize>,
+    pub model_sha256: String,
+    pub model_blob: BlobRef,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalLgbmOutput {
@@ -518,6 +526,7 @@ pub struct RunGruTrainResponse {
     pub report: FactorEvalReport,
     pub folds: Vec<GruFoldSummary>,
     pub oos_predicted_cells: usize,
+    pub model_sha256: String,
     pub model_blob: BlobRef,
     pub fingerprint: Option<WireFingerprint>,
     #[serde(skip)]
@@ -778,6 +787,10 @@ impl MasterToWorker {
                 payload: ComputeRequest::CurateScreen(batch),
                 ..
             } => Some(&mut batch.blobs),
+            Self::Request {
+                payload: ComputeRequest::EvalLgbm(req),
+                ..
+            } => Some(&mut req.blobs),
             _ => None,
         }
     }
@@ -803,6 +816,7 @@ impl WorkerToMaster {
         {
             match response {
                 ComputeResponse::RunGruTrain(o) => Some(&mut o.blobs),
+                ComputeResponse::CombineCompleted(o) => Some(&mut o.blobs),
                 ComputeResponse::BacktestCompleted(out) => Some(&mut out.archive),
                 ComputeResponse::FingerprintsComputed(o)
                 | ComputeResponse::FingerprintsRefreshed(o) => Some(&mut o.blobs),
@@ -1006,7 +1020,7 @@ pub struct EvalSeedResult {
     pub fingerprint: Option<WireFingerprint>,
 }
 
-use qsuite_factor_types::combine::{FeaturePreprocess, FoldModelSnapshot};
+use qsuite_factor_types::combine::FeaturePreprocess;
 use rust_decimal::Decimal;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireBacktestFactorSource {
@@ -1021,6 +1035,7 @@ pub enum WireBacktestFactorSource {
         train_min_list_days: i32,
         gru_config: GruTrainConfig,
         extra_factors: Vec<WireCombineInputFactor>,
+        model_sha256: String,
         model_blob: BlobRef,
     },
     Lgbm {
@@ -1032,7 +1047,8 @@ pub enum WireBacktestFactorSource {
         train_benchmark: SecurityId,
         train_min_list_days: i32,
         input_exprs: Vec<String>,
-        fold_models: Vec<FoldModelSnapshot>,
+        model_sha256: String,
+        model_blob: BlobRef,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1137,7 +1153,8 @@ impl RunBacktestRequest {
                 train_benchmark,
                 train_min_list_days,
                 input_exprs,
-                fold_models,
+                model_sha256,
+                model_blob: _,
             } => {
                 feed(&mut h, b"lgbm");
                 if let Some(s) = sampling {
@@ -1164,14 +1181,7 @@ impl RunBacktestRequest {
                 for expr in input_exprs {
                     feed(&mut h, expr.as_bytes());
                 }
-                h.update((fold_models.len() as u64).to_le_bytes());
-                for model in fold_models {
-                    h.update((model.fold_index as u64).to_le_bytes());
-                    feed(&mut h, model.pred_start.to_string().as_bytes());
-                    feed(&mut h, model.pred_end.to_string().as_bytes());
-                    h.update((model.best_iteration as u64).to_le_bytes());
-                    h.update(Sha256::digest(model.model_str.as_bytes()));
-                }
+                feed(&mut h, model_sha256.as_bytes());
             }
             WireBacktestFactorSource::Gru {
                 spec_hash,
@@ -1180,7 +1190,8 @@ impl RunBacktestRequest {
                 train_min_list_days,
                 gru_config,
                 extra_factors,
-                model_blob,
+                model_sha256,
+                model_blob: _,
             } => {
                 feed(&mut h, b"gru");
                 feed(&mut h, spec_hash.as_bytes());
@@ -1202,9 +1213,7 @@ impl RunBacktestRequest {
                 for extra in extra_factors {
                     feed(&mut h, extra.expr_toml.as_bytes());
                 }
-                if let Ok(bytes) = model_blob.bytes(&self.blobs) {
-                    h.update(Sha256::digest(bytes));
-                }
+                feed(&mut h, model_sha256.as_bytes());
             }
         }
         let digest = h.finalize();
@@ -1349,6 +1358,7 @@ fn gru_device_and_lightgbm_requirements() {
                 train_min_list_days: 60,
                 gru_config: Default::default(),
                 extra_factors: vec![],
+                model_sha256: "0".repeat(64),
                 model_blob: BlobRef { offset: 0, len: 0 },
             }),
             history: vec![(
@@ -1360,7 +1370,8 @@ fn gru_device_and_lightgbm_requirements() {
                     train_benchmark: eval.resolved_benchmark(),
                     train_min_list_days: 60,
                     input_exprs: vec![],
-                    fold_models: vec![],
+                    model_sha256: "0".repeat(64),
+                    model_blob: BlobRef { offset: 0, len: 0 },
                 },
             )],
         },
@@ -1520,8 +1531,197 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 60,
             input_exprs: vec!["[steps]\noutput = 'close'".into()],
-            fold_models: vec![],
+            model_sha256: "0".repeat(64),
+            model_blob: BlobRef { offset: 0, len: 0 },
         },
     });
     assert_ne!(with_expr_a.affinity_scope(), with_lgbm.affinity_scope());
+}
+
+#[test]
+fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
+    use crate::frame::{attach_dedup_blob, sha256_hex};
+
+    let lgbm_bytes = b"compressed-lgbm-fold-bundle-bytes";
+    let gru_bytes = b"QGRU\x02\x00\x00\x00\x00\x00\x00\x00compressed-gru-bundle";
+    let lgbm_sha = sha256_hex(lgbm_bytes);
+    let gru_sha = sha256_hex(gru_bytes);
+
+    // 1. EvalLgbmRequest carries only BlobRef + digest in JSON header, never raw bytes.
+    let mut eval_req = EvalLgbmRequest {
+        segment_start: "2024-01-02".parse().unwrap(),
+        segment_end: Some("2024-06-28".parse().unwrap()),
+        eval_template: EvalConfig::new("2024-01-02".parse().unwrap()),
+        factor_expr_hash: "deadbeef".into(),
+        preprocess: FeaturePreprocess::CsRank,
+        sampling: None,
+        inputs: vec![],
+        fold_count: None,
+        model_sha256: lgbm_sha.clone(),
+        model_blob: BlobRef { offset: 0, len: 0 },
+        blobs: vec![],
+    };
+    let mut map = std::collections::HashMap::new();
+    eval_req.model_blob =
+        attach_dedup_blob(&mut eval_req.blobs, &mut map, &lgbm_sha, lgbm_bytes).unwrap();
+    let header_json = serde_json::to_string(&eval_req).unwrap();
+    assert!(!header_json.contains("\"blobs\""));
+    assert!(!header_json.contains("compressed-lgbm-fold-bundle-bytes"));
+
+    let frame = MasterToWorker::Request {
+        req_id: 7,
+        manifest_id: None,
+        estimated_core_secs: None,
+        payload: ComputeRequest::EvalLgbm(eval_req),
+    }
+    .encode()
+    .unwrap();
+    let MasterToWorker::Request {
+        payload: ComputeRequest::EvalLgbm(decoded),
+        ..
+    } = MasterToWorker::decode(&frame).unwrap()
+    else {
+        panic!("expected EvalLgbm");
+    };
+    assert_eq!(decoded.model_sha256, lgbm_sha);
+    assert_eq!(
+        decoded.model_blob.bytes(&decoded.blobs).unwrap(),
+        lgbm_bytes
+    );
+
+    // 2. RunBacktestRequest deduplicates shared blobs and affinity_scope ignores BlobRef.offset.
+    let make_bt = |offset_first: bool| {
+        let mut blobs = Vec::new();
+        let mut dedup = std::collections::HashMap::new();
+        let (b_lgbm, b_gru) = if offset_first {
+            let l = attach_dedup_blob(&mut blobs, &mut dedup, &lgbm_sha, lgbm_bytes).unwrap();
+            let l2 = attach_dedup_blob(&mut blobs, &mut dedup, &lgbm_sha, lgbm_bytes).unwrap();
+            assert_eq!(l, l2);
+            let g = attach_dedup_blob(&mut blobs, &mut dedup, &gru_sha, gru_bytes).unwrap();
+            (l, g)
+        } else {
+            let _pad = attach_dedup_blob(&mut blobs, &mut dedup, &gru_sha, gru_bytes).unwrap();
+            let l = attach_dedup_blob(&mut blobs, &mut dedup, &lgbm_sha, lgbm_bytes).unwrap();
+            (l, _pad)
+        };
+        assert_eq!(blobs.len(), lgbm_bytes.len() + gru_bytes.len());
+        let mut req = RunBacktestRequest {
+            plugin_sha256: "plugin".into(),
+            plugin_target_abi: WorkerTargetAbi::current(),
+            plugin_blob: None,
+            blobs,
+            start_date: "2024-01-02".parse().unwrap(),
+            end_date: Some("2024-06-28".parse().unwrap()),
+            lookback_days: 60,
+            study_universe: UniverseSpec::AllStock,
+            study_benchmark: None,
+            study_min_list_days: 60,
+            benchmark: None,
+            stamp_duty: "historical".into(),
+            dividend_tax: "statutory".into(),
+            initial_cash: Decimal::from(1_000_000),
+            commission_rate: Decimal::ZERO,
+            min_commission: Decimal::ZERO,
+            etf_min_commission: Decimal::ZERO,
+            transfer_fee_rate: Decimal::ZERO,
+            slippage_bps: Decimal::ZERO,
+            slippage_ticks: 0,
+            risk_free_rate: Decimal::ZERO,
+            holdings_attribution: false,
+            safe_haven_guard: false,
+            market_manifest: None,
+            max_volume_ratio: Decimal::ONE,
+            mounted_factors: vec![
+                WireBacktestFactor {
+                    slots: vec!["a".into()],
+                    source: WireBacktestFactorSource::Lgbm {
+                        preprocess: FeaturePreprocess::CsRank,
+                        sampling: None,
+                        train_universe: UniverseSpec::AllStock,
+                        train_benchmark: "000300.SH".parse().unwrap(),
+                        train_min_list_days: 60,
+                        input_exprs: vec!["[steps]\noutput='close'".into()],
+                        model_sha256: lgbm_sha.clone(),
+                        model_blob: b_lgbm,
+                    },
+                },
+                WireBacktestFactor {
+                    slots: vec!["b".into()],
+                    source: WireBacktestFactorSource::Gru {
+                        spec_hash: "gru-spec".into(),
+                        train_universe: UniverseSpec::AllStock,
+                        train_benchmark: "000300.SH".parse().unwrap(),
+                        train_min_list_days: 60,
+                        gru_config: GruTrainConfig::default(),
+                        extra_factors: vec![],
+                        model_sha256: gru_sha.clone(),
+                        model_blob: b_gru,
+                    },
+                },
+            ],
+            params: Default::default(),
+        };
+        let bt_json = serde_json::to_string(&req).unwrap();
+        assert!(!bt_json.contains("\"blobs\""));
+        let frame = MasterToWorker::Request {
+            req_id: 8,
+            manifest_id: None,
+            estimated_core_secs: None,
+            payload: ComputeRequest::RunBacktest(Box::new(std::mem::replace(
+                &mut req,
+                RunBacktestRequest {
+                    plugin_sha256: String::new(),
+                    plugin_target_abi: WorkerTargetAbi::current(),
+                    plugin_blob: None,
+                    blobs: vec![],
+                    start_date: "2024-01-02".parse().unwrap(),
+                    end_date: None,
+                    lookback_days: 0,
+                    study_universe: UniverseSpec::AllStock,
+                    study_benchmark: None,
+                    study_min_list_days: 0,
+                    benchmark: None,
+                    stamp_duty: String::new(),
+                    dividend_tax: String::new(),
+                    initial_cash: Decimal::ZERO,
+                    commission_rate: Decimal::ZERO,
+                    min_commission: Decimal::ZERO,
+                    etf_min_commission: Decimal::ZERO,
+                    transfer_fee_rate: Decimal::ZERO,
+                    slippage_bps: Decimal::ZERO,
+                    slippage_ticks: 0,
+                    risk_free_rate: Decimal::ZERO,
+                    holdings_attribution: false,
+                    safe_haven_guard: false,
+                    market_manifest: None,
+                    max_volume_ratio: Decimal::ONE,
+                    mounted_factors: vec![],
+                    params: Default::default(),
+                },
+            ))),
+        }
+        .encode()
+        .unwrap();
+        let MasterToWorker::Request {
+            payload: ComputeRequest::RunBacktest(dec),
+            ..
+        } = MasterToWorker::decode(&frame).unwrap()
+        else {
+            panic!("expected RunBacktest");
+        };
+        dec.affinity_scope()
+    };
+    assert_eq!(make_bt(true), make_bt(false));
+
+    // 3. Overflow / out-of-bounds BlobRef fails closed.
+    let overflow = BlobRef {
+        offset: u32::MAX - 2,
+        len: 8,
+    };
+    assert!(overflow.bytes(lgbm_bytes).is_err());
+    let oob = BlobRef {
+        offset: lgbm_bytes.len() as u32,
+        len: 1,
+    };
+    assert!(oob.bytes(lgbm_bytes).is_err());
 }

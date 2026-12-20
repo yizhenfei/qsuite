@@ -25,6 +25,7 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
         + match out {
             SeedsEvaluated(v) => v.blobs.len(),
             RunGruTrain(v) => v.blobs.len(),
+            CombineCompleted(v) => v.blobs.len(),
             CurationInspected(v) => v.blobs.len(),
             FingerprintsComputed(v) | FingerprintsRefreshed(v) => v.blobs.len(),
             CandidatesEvaluated(v) => v.blobs.len(),
@@ -64,6 +65,7 @@ impl OrderedStreamInput {
             + match req {
                 ComputeRequest::RunBacktest(b) => b.blobs.len(),
                 ComputeRequest::EvalGru(b) => b.blobs.len(),
+                ComputeRequest::EvalLgbm(b) => b.blobs.len(),
                 ComputeRequest::CurateScreen(b) => b.blobs.len(),
                 _ => 0,
             })
@@ -235,6 +237,7 @@ impl Input {
             + match &payload {
                 RunBacktest(b) => b.blobs.len(),
                 EvalGru(b) => b.blobs.len(),
+                EvalLgbm(b) => b.blobs.len(),
                 CurateScreen(b) => b.blobs.len(),
                 _ => 0,
             };
@@ -478,6 +481,7 @@ fn validate_pair(
         }
         (ComputeRequest::RunGruTrain(b), ComputeResponse::RunGruTrain(o)) => {
             let model = o.model_blob.bytes(&o.blobs)?;
+            verify_blob_sha256(model, &o.model_sha256)?;
             if let Some(fp) = &o.fingerprint {
                 fp.data.bytes(&o.blobs)?;
             }
@@ -491,10 +495,13 @@ fn validate_pair(
                 | (GruEvalTask::Exact { .. }, EvalGruResponse::Exact(_))
         ),
         (RunCombine(_), CombineCompleted(o)) => {
-            o.fold_models
-                .windows(2)
-                .all(|p| p[0].fold_index < p[1].fold_index)
-                && o.fold_models
+            let model = o.model_blob.bytes(&o.blobs)?;
+            verify_blob_sha256(model, &o.model_sha256)?;
+            !model.is_empty()
+                && o.fold_summaries
+                    .windows(2)
+                    .all(|p| p[0].fold_index < p[1].fold_index)
+                && o.fold_summaries
                     .iter()
                     .map(|m| (m.fold_index, m.pred_start, m.pred_end))
                     .eq(o

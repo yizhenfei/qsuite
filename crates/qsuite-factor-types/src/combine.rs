@@ -367,6 +367,16 @@ pub struct FoldModelSnapshot {
     pub model_str: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LgbmFoldMeta {
+    pub fold_index: usize,
+    #[serde(with = "display_serde")]
+    pub pred_start: TradeDate,
+    #[serde(with = "display_serde")]
+    pub pred_end: TradeDate,
+    pub best_iteration: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 struct ModelBundle<T> {
     version: u32,

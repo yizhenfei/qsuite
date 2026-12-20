@@ -1,6 +1,6 @@
 use super::*;
 use qsuite_combine::{predict_on_view_with_runtime, signal_matrix};
-use qsuite_eval::{NeutralizedPanel, coarse_screen, exact_rank_corr};
+use qsuite_eval::{DedupRankPanel, coarse_screen};
 use qsuite_gru::{
     DevicePreference, GruError, GruTrainPhase, decode_gru_models_blob, encode_gru_models_blob,
     gru_inference_warmup, predict_gru_signals_cancellable, run_gru_train_cancellable_with_progress,
@@ -55,6 +55,7 @@ fn gru_signals<'a>(
     let WireBacktestFactorSource::Gru {
         gru_config,
         extra_factors,
+        model_sha256,
         model_blob,
         ..
     } = source
@@ -70,7 +71,9 @@ fn gru_signals<'a>(
     let warmup = gru_inference_warmup(gru_config, extras.iter().map(|e| e.warmup_days));
     let mut config = gru_config.clone();
     config.gru.device = DevicePreference::Auto;
-    let models = decode_gru_models_blob(model_blob.bytes(blobs)?).map_err(GruError::from)?;
+    let raw_model = model_blob.bytes(blobs)?;
+    verify_blob_sha256(raw_model, model_sha256)?;
+    let models = decode_gru_models_blob(raw_model).map_err(GruError::from)?;
     check_stop(stop)?;
     let signals = predict_gru_signals_cancellable(data, eval, &inputs, &config, &models, stop)?;
     check_stop(stop)?;
@@ -81,15 +84,17 @@ fn gru_signals<'a>(
     Ok((ctx, signals, warmup))
 }
 
-fn panel(
+#[expect(clippy::too_many_arguments)]
+fn dedup_panel_and_fp(
     data: &mut DataEngine,
     base: &DataView,
     eval: &EvalConfig,
+    fp: &FingerprintConfig,
     source: &WireBacktestFactorSource,
     blobs: &[u8],
     library: Option<&Path>,
     stop: &AtomicBool,
-) -> Result<NeutralizedPanel, ProtoError> {
+) -> Result<(DedupRankPanel, FactorFingerprint), ProtoError> {
     check_stop(stop)?;
     let (ctx, values) = match source {
         WireBacktestFactorSource::Expr { expr_toml } => {
@@ -109,9 +114,14 @@ fn panel(
             preprocess,
             sampling,
             input_exprs,
-            fold_models,
+            model_sha256,
+            model_blob,
             ..
         } => {
+            let model_bytes = model_blob.bytes(blobs)?;
+            verify_blob_sha256(model_bytes, model_sha256)?;
+            let fold_models = qsuite_combine::decode_fold_models_blob(model_bytes)
+                .map_err(|e| ProtoError::Parse(e.to_string()))?;
             let checked = input_exprs
                 .iter()
                 .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
@@ -125,7 +135,7 @@ fn panel(
                     sampling: sampling.clone(),
                 },
                 &checked,
-                fold_models,
+                &fold_models,
                 library,
                 Some(1),
                 || stop.load(Ordering::Acquire),
@@ -140,7 +150,7 @@ fn panel(
     };
     check_stop(stop)?;
     let aligned = qsuite_eval::aligned_signals(ctx.0, base, &values)?;
-    Ok(EvalContext(base).extract_neutralized_panel_from_signals(&aligned, eval)?)
+    Ok(EvalContext(base).dedup_panel_and_fingerprint(&aligned, 0, eval, fp)?)
 }
 
 impl KernelSession<'_> {
@@ -217,7 +227,37 @@ impl KernelSession<'_> {
             Some(&mut forward),
         )?;
         check_stop(stop)?;
+        let extra_checked = parse_inputs(&req.extra_factors)?
+            .iter()
+            .map(check_factor)
+            .collect::<Result<Vec<_>, _>>()?;
+        let feature_count = match req.gru_config.feature_set {
+            qsuite_gru::BuiltinFeatureSet::None => 0,
+            qsuite_gru::BuiltinFeatureSet::OhlcvBasic => {
+                qsuite_gru::features::OHLCV_BASIC_FEATURES.len()
+            }
+            qsuite_gru::BuiltinFeatureSet::PriceVolumeStd => {
+                qsuite_gru::features::OHLCV_BASIC_FEATURES.len()
+                    + qsuite_gru::features::PRICE_VOLUME_EXTRA_FEATURES.len()
+            }
+        } + extra_checked.len();
+        for model in &out.fold_models {
+            if model.safetensors_bytes.is_empty() {
+                return Err(ProtoError::Invalid("empty trained GRU weights"));
+            }
+            qsuite_gru::GruModel::from_bytes(
+                feature_count,
+                &req.gru_config.gru,
+                &model.safetensors_bytes,
+                &qsuite_gru::resolve_device(DevicePreference::Cpu)?,
+            )?;
+        }
         let mut blobs = encode_gru_models_blob(&out.fold_models).map_err(GruError::from)?;
+        let decoded_check = decode_gru_models_blob(&blobs).map_err(GruError::from)?;
+        if decoded_check.len() != out.fold_models.len() {
+            return Err(ProtoError::Invalid("GRU model round-trip count mismatch"));
+        }
+        let model_sha256 = sha256_hex(&blobs);
         let model_blob = BlobRef {
             offset: 0,
             len: blobs.len().try_into().map_err(|_| ProtoError::TooLarge)?,
@@ -240,6 +280,7 @@ impl KernelSession<'_> {
             report: out.eval,
             folds: out.folds,
             oos_predicted_cells: out.oos_predicted_cells,
+            model_sha256,
             model_blob,
             fingerprint,
             blobs,
@@ -289,6 +330,14 @@ impl KernelSession<'_> {
                 history,
             } => {
                 let candidate = candidate.unpack(&blobs)?;
+                let has_gru = history.iter().any(|(_, r)| {
+                    matches!(r, GruReference::Source(s) if matches!(s.as_ref(), WireBacktestFactorSource::Gru { .. }))
+                });
+                let _lease = if has_gru {
+                    Some(self.lease_external(1, stop)?)
+                } else {
+                    None
+                };
                 let base = if history
                     .iter()
                     .any(|(_, r)| matches!(r, GruReference::Source(_)))
@@ -313,16 +362,17 @@ impl KernelSession<'_> {
                                 let base = base
                                     .as_deref()
                                     .ok_or(ProtoError::Invalid("missing GRU base view"))?;
-                                let other = panel(
+                                dedup_panel_and_fp(
                                     &mut data,
                                     base,
                                     &eval,
+                                    &fp,
                                     &source,
                                     &blobs,
                                     library.as_deref(),
                                     stop,
-                                )?;
-                                EvalContext(base).fingerprint_from_panel(&other, &eval, &fp)
+                                )?
+                                .1
                             }
                         };
                         if candidate.fp_config_hash != other.fp_config_hash {
@@ -341,13 +391,23 @@ impl KernelSession<'_> {
                 )
             }
             GruEvalTask::Exact { candidate, history } => {
+                let has_gru = matches!(candidate.as_ref(), WireBacktestFactorSource::Gru { .. })
+                    || history
+                        .iter()
+                        .any(|(_, s)| matches!(s, WireBacktestFactorSource::Gru { .. }));
+                let _lease = if has_gru {
+                    Some(self.lease_external(1, stop)?)
+                } else {
+                    None
+                };
                 let base = sessions
                     .open()
                     .prepare_shared(&eval.data_request(0, FieldSet::new())?)?;
-                let candidate = panel(
+                let (candidate, _) = dedup_panel_and_fp(
                     self.data,
                     &base,
                     &eval,
+                    &fp,
                     &candidate,
                     &blobs,
                     library.as_deref(),
@@ -358,20 +418,18 @@ impl KernelSession<'_> {
                     stop,
                     move |(id, source), stop| -> Result<_, ProtoError> {
                         let mut data = sessions.open();
-                        let other = panel(
+                        let (other, _) = dedup_panel_and_fp(
                             &mut data,
                             &base,
                             &eval,
+                            &fp,
                             &source,
                             &blobs,
                             library.as_deref(),
                             stop,
                         )?;
                         check_stop(stop)?;
-                        Ok((
-                            id,
-                            exact_rank_corr(id, &candidate, &other)?.abs_mean_rank_corr,
-                        ))
+                        Ok((id, candidate.correlate(id, &other)?.abs_mean_rank_corr))
                     },
                 );
                 check_stop(stop)?;

@@ -515,6 +515,68 @@ impl FactorStore {
         Ok(rows)
     }
 
+    pub fn list_accepted_fingerprint_meta_page(
+        &self,
+        study_id: i64,
+        fp_config_hash: &str,
+        (security_count, sample_days): (usize, usize),
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<AcceptedExprFpMeta>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.id, f.expr_hash, fp.blob_sha256, fp.sample_days, fp.security_count
+             FROM study_factors sf
+             JOIN factors f ON f.id = sf.factor_id
+             LEFT JOIN factor_fingerprints fp
+               ON fp.factor_id = f.id
+              AND fp.fp_config_hash = ?2
+              AND fp.security_count = ?3
+              AND fp.sample_days = ?4
+              AND fp.blob_sha256 != ''
+             WHERE sf.study_id = ?1 AND sf.status = 'accepted'
+               AND f.id > ?5
+             ORDER BY f.id ASC
+             LIMIT ?6",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    study_id,
+                    fp_config_hash,
+                    security_count,
+                    sample_days,
+                    after_id,
+                    limit as i64
+                ],
+                |row| {
+                    let factor_id: i64 = row.get(0)?;
+                    let expr_hash: String = row.get(1)?;
+                    let blob_sha: Option<String> = row.get(2)?;
+                    let fp = match blob_sha {
+                        Some(sha) => {
+                            let sd: usize = row.get(3)?;
+                            let sc: usize = row.get(4)?;
+                            Some((sha, sd.saturating_mul(sc)))
+                        }
+                        None => None,
+                    };
+                    Ok(AcceptedExprFpMeta {
+                        factor_id,
+                        expr_hash,
+                        fp,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn load_raw_fingerprint_rows(
         &self,
         fp_config_hash: &str,

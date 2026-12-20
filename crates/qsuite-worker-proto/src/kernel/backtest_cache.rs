@@ -12,7 +12,7 @@ use qsuite_core::{SecurityId, TradeDate};
 use qsuite_eval::UniverseSpec;
 use qsuite_factor::CheckedFactor;
 use qsuite_factor_types::{
-    combine::{FeaturePreprocess, FoldModelSnapshot},
+    combine::FeaturePreprocess,
     gru::{DevicePreference, GruBackendCapability, GruTrainConfig},
 };
 use sha2::{Digest, Sha256};
@@ -102,10 +102,10 @@ impl BacktestSignalKey {
         train_min_list_days: i32,
         checked_inputs: &[CheckedFactor],
         input_exprs: &[String],
-        fold_models: &[FoldModelSnapshot],
+        model_sha256: &str,
     ) -> Self {
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"lgbm:v1");
+        feed_bytes(&mut h, b"lgbm:v2");
         feed_json(&mut h, &preprocess);
         if let Some(s) = sampling {
             feed_json(&mut h, s);
@@ -118,14 +118,7 @@ impl BacktestSignalKey {
             feed_bytes(&mut h, checked.expr_hash.as_bytes());
             feed_bytes(&mut h, expr.as_bytes());
         }
-        h.update((fold_models.len() as u64).to_le_bytes());
-        for model in fold_models {
-            h.update((model.fold_index as u64).to_le_bytes());
-            feed_bytes(&mut h, model.pred_start.to_string().as_bytes());
-            feed_bytes(&mut h, model.pred_end.to_string().as_bytes());
-            h.update((model.best_iteration as u64).to_le_bytes());
-            h.update(Sha256::digest(model.model_str.as_bytes()));
-        }
+        feed_bytes(&mut h, model_sha256.as_bytes());
         Self {
             manifest_id,
             start_date,
@@ -146,7 +139,7 @@ impl BacktestSignalKey {
         backend: GruBackendCapability,
         gru_config: &GruTrainConfig,
         extra_factors: &[WireCombineInputFactor],
-        model_blob_bytes: &[u8],
+        model_sha256: &str,
     ) -> Self {
         let mut normalized = gru_config.clone();
         // Never allow unresolved Auto inside the cache key.
@@ -156,7 +149,7 @@ impl BacktestSignalKey {
             GruBackendCapability::Cuda => DevicePreference::Cuda,
         };
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"gru:v1");
+        feed_bytes(&mut h, b"gru:v2");
         feed_bytes(&mut h, spec_hash.as_bytes());
         feed_json(&mut h, train_universe);
         feed_bytes(&mut h, train_benchmark.to_string().as_bytes());
@@ -167,7 +160,7 @@ impl BacktestSignalKey {
         for extra in extra_factors {
             feed_bytes(&mut h, extra.expr_toml.as_bytes());
         }
-        h.update(Sha256::digest(model_blob_bytes));
+        feed_bytes(&mut h, model_sha256.as_bytes());
         Self {
             manifest_id,
             start_date,

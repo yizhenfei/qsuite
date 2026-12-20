@@ -2,7 +2,7 @@ use super::*;
 use GruMiningOutcome as Outcome;
 use GruMiningRunStatus as Status;
 use qsuite_factor_types::gru::{
-    DevicePreference, GruMineCandidate, GruMineConfig, GruTrainConfig, decode_gru_models_blob,
+    DevicePreference, GruMineCandidate, GruMineConfig, GruTrainConfig, inspect_gru_models_header,
 };
 use qsuite_storage::blobs::{put_blob, read_blob};
 use serde::{Deserialize, Serialize};
@@ -708,7 +708,12 @@ impl Run<'_> {
         self.store.accepted_factor_ids_in_study(self.study_id)
     }
 
-    fn source(&self, id: i64, blobs: &mut Vec<u8>) -> Result<WireBacktestFactorSource> {
+    fn source(
+        &self,
+        id: i64,
+        blobs: &mut Vec<u8>,
+        blob_index: &mut HashMap<String, BlobRef>,
+    ) -> Result<WireBacktestFactorSource> {
         let target = id.to_string();
         let factor = self
             .store
@@ -726,6 +731,16 @@ impl Run<'_> {
                     .lgbm_spec
                     .ok_or_else(|| invalid("missing LightGBM specification"))?;
                 let bytes = read_blob(self.blobs_dir, &spec.model_blob_sha256)?;
+                let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
+                qsuite_worker_proto::verify_blob_sha256(&bytes, &model_sha256)
+                    .map_err(proto_error)?;
+                let model_blob = qsuite_worker_proto::attach_dedup_blob(
+                    blobs,
+                    blob_index,
+                    &model_sha256,
+                    &bytes,
+                )
+                .map_err(proto_error)?;
                 Ok(WireBacktestFactorSource::Lgbm {
                     preprocess: spec.combine_config.preprocess,
                     sampling: spec.combine_config.sampling(),
@@ -737,15 +752,35 @@ impl Run<'_> {
                         .into_iter()
                         .map(|s| s.expr_toml)
                         .collect(),
-                    fold_models: qsuite_combine::decode_fold_models_blob(&bytes)
-                        .map_err(invalid)?,
+                    model_sha256,
+                    model_blob,
                 })
             }
             FactorKind::Gru => {
                 let spec = detail()?
                     .gru_spec
                     .ok_or_else(|| invalid("missing GRU specification"))?;
-                archived_source(spec, factor.expr_hash, self.blobs_dir, blobs)
+                let bytes = read_blob(self.blobs_dir, &spec.model_blob_sha256)?;
+                let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
+                qsuite_worker_proto::verify_blob_sha256(&bytes, &model_sha256)
+                    .map_err(proto_error)?;
+                let model_blob = qsuite_worker_proto::attach_dedup_blob(
+                    blobs,
+                    blob_index,
+                    &model_sha256,
+                    &bytes,
+                )
+                .map_err(proto_error)?;
+                Ok(WireBacktestFactorSource::Gru {
+                    spec_hash: factor.expr_hash,
+                    train_universe: parse_stored(spec.train_universe)?,
+                    train_benchmark: parse_stored(spec.train_benchmark)?,
+                    train_min_list_days: spec.train_min_list_days,
+                    gru_config: spec.gru_config,
+                    extra_factors: inputs(&spec.extra_factors),
+                    model_sha256,
+                    model_blob,
+                })
             }
         }
     }
@@ -759,75 +794,275 @@ impl Run<'_> {
         ids: &[i64],
         threshold: f64,
     ) -> Result<Option<(i64, f64)>> {
-        let mut suspects = Vec::new();
-        let width = (SCREEN_BLOB_BUDGET / fp.data.len().max(1))
-            .saturating_sub(1)
-            .clamp(1, 256);
-        for chunk in ids.chunks(width) {
-            self.running()?;
-            let mut cached = HashMap::new();
-            for raw in self
-                .store
-                .load_raw_fingerprint_rows(&fp.fp_config_hash, chunk)?
-            {
-                if (raw.security_count, raw.sample_days) == self.meta.expected_dims {
-                    cached.insert(raw.factor_id, raw);
+        use qsuite_worker_proto::{
+            DEFAULT_SCREEN_SHARDS, LogicalScreenRequest, LogicalScreenShard, ScreenRepChunk,
+            ScreenShardDelta, ScreenShardProvider, StreamDecision, WireCurationRep,
+            compute_screen_shard_revision, screen_shard_index,
+        };
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        // Page accepted factor fingerprint metadata without loading raw blobs into memory.
+        let allowed: std::collections::BTreeSet<i64> = ids.iter().copied().collect();
+        let mut cached_meta = std::collections::BTreeMap::<i64, (String, usize)>::new();
+        let mut uncached_ids = Vec::<i64>::new();
+        let mut after_id = i64::MIN;
+        loop {
+            let page = self.store.list_accepted_fingerprint_meta_page(
+                self.study_id,
+                &fp.fp_config_hash,
+                self.meta.expected_dims,
+                after_id,
+                256,
+            )?;
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                after_id = row.factor_id;
+                if !allowed.contains(&row.factor_id) {
+                    continue;
+                }
+                match row.fp {
+                    Some(pair) => {
+                        cached_meta.insert(row.factor_id, pair);
+                    }
+                    None => uncached_ids.push(row.factor_id),
                 }
             }
-            let mut remaining = chunk;
-            while !remaining.is_empty() {
-                let mut blobs = Vec::new();
-                let candidate =
-                    WireFingerprint::attach(fp.clone(), &mut blobs).map_err(proto_error)?;
-                let mut history = Vec::new();
-                let mut json_bytes = 0;
-                for &id in remaining {
-                    check_stop(Some(self.stop))?;
-                    let offset = blobs.len();
-                    let item = if let Some(other) = cached.get(&id) {
-                        if !history.is_empty()
-                            && blobs.len() + other.compressed_blob.len() + json_bytes
-                                > SCREEN_BLOB_BUDGET
+        }
+        let mut coarse_hits = Vec::<(i64, f64)>::new();
+
+        // 1. Screen all cached-fingerprint historical factors via shared logical-shard stream.
+        if !cached_meta.is_empty() {
+            let total = DEFAULT_SCREEN_SHARDS;
+            let mut groups: Vec<Vec<i64>> = vec![Vec::new(); total];
+            let mut shas: Vec<std::collections::BTreeMap<i64, String>> =
+                vec![std::collections::BTreeMap::new(); total];
+            for (&id, (sha, _)) in &cached_meta {
+                let idx = screen_shard_index(id, total);
+                groups[idx].push(id);
+                shas[idx].insert(id, sha.clone());
+            }
+            let sample_bytes = cached_meta
+                .values()
+                .next()
+                .map_or(340 * 1024, |(_, exp)| (*exp).max(1024));
+            let shards: Vec<LogicalScreenShard> = groups
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| !g.is_empty())
+                .map(|(idx, g)| {
+                    let target_revision = compute_screen_shard_revision(
+                        &fp.fp_config_hash,
+                        idx,
+                        total,
+                        g.iter()
+                            .map(|&id| (id, shas[idx].get(&id).map(String::as_str))),
+                    );
+                    LogicalScreenShard {
+                        shard_id: idx as u32,
+                        total_shards: total as u32,
+                        probe_base_revision: Some(target_revision),
+                        target_revision,
+                        representative_count: g.len(),
+                        estimated_bytes: (g.len() as u64)
+                            .saturating_mul(sample_bytes.saturating_add(4096) as u64),
+                    }
+                })
+                .collect();
+            struct GruShardProvider<'a> {
+                store: &'a FactorStore,
+                fp_hash: &'a str,
+                dims: (usize, usize),
+                groups: &'a [Vec<i64>],
+                shas: &'a [std::collections::BTreeMap<i64, String>],
+            }
+            impl ScreenShardProvider for GruShardProvider<'_> {
+                fn delta_for(
+                    &self,
+                    _shard_id: u32,
+                    _base_revision: u64,
+                ) -> Option<ScreenShardDelta> {
+                    None
+                }
+                fn full_ids(
+                    &self,
+                    shard_id: u32,
+                    range: std::ops::Range<usize>,
+                ) -> std::result::Result<Vec<i64>, ProtoError> {
+                    let Some(ids) = self.groups.get(shard_id as usize) else {
+                        return Err(ProtoError::Invalid("unknown GRU screen shard"));
+                    };
+                    let start = range.start.min(ids.len());
+                    let end = range.end.min(ids.len());
+                    Ok(ids[start..end].to_vec())
+                }
+                fn load_reps(
+                    &self,
+                    ids: &[i64],
+                    max_expanded_bytes: usize,
+                    max_blob_bytes: usize,
+                    stop: &AtomicBool,
+                ) -> std::result::Result<(usize, ScreenRepChunk), ProtoError> {
+                    if stop.load(Ordering::Acquire) {
+                        return Err(ProtoError::Cancelled);
+                    }
+                    let batch = &ids[..ids.len().min(64)];
+                    let rows = self
+                        .store
+                        .load_raw_fingerprint_rows(self.fp_hash, batch)
+                        .map_err(|e| ProtoError::Storage(e.to_string()))?;
+                    let mut by_id: std::collections::BTreeMap<i64, _> =
+                        rows.into_iter().map(|r| (r.factor_id, r)).collect();
+                    let mut reps = Vec::new();
+                    let mut blobs = Vec::new();
+                    let mut expanded = 0usize;
+                    let mut consumed = 0usize;
+                    for &id in batch {
+                        let Some(row) = by_id.remove(&id) else {
+                            return Err(ProtoError::Storage(format!(
+                                "missing fingerprint blob for factor #{id}"
+                            )));
+                        };
+                        if row.fp_config_hash != self.fp_hash
+                            || (row.security_count, row.sample_days) != self.dims
+                        {
+                            return Err(ProtoError::Storage(format!(
+                                "fingerprint context mismatch for factor #{id}"
+                            )));
+                        }
+                        if let Some(expected_sha) = self
+                            .shas
+                            .get(screen_shard_index(id, self.shas.len()))
+                            .and_then(|m| m.get(&id))
+                            && row.blob_sha256 != *expected_sha
+                        {
+                            return Err(ProtoError::Storage(format!(
+                                "fingerprint blob sha256 mismatch for factor #{id}"
+                            )));
+                        }
+                        let est = row
+                            .sample_days
+                            .checked_mul(row.security_count)
+                            .ok_or(ProtoError::TooLarge)?
+                            .max(row.compressed_blob.len());
+                        if consumed > 0
+                            && (expanded.saturating_add(est) > max_expanded_bytes.max(1)
+                                || blobs.len().saturating_add(row.compressed_blob.len())
+                                    > max_blob_bytes.max(1))
                         {
                             break;
                         }
-                        GruReference::Cached(attach_stored(
-                            cached.remove(&id).unwrap(),
-                            &mut blobs,
-                        )?)
-                    } else {
-                        let source = self.source(id, &mut blobs)?;
-                        json_bytes += serde_json::to_vec(&source)?.len();
-                        GruReference::Source(Box::new(source))
-                    };
-                    if !history.is_empty() && blobs.len() + json_bytes > SCREEN_BLOB_BUDGET {
-                        blobs.truncate(offset);
-                        break;
+                        let wire = attach_stored(row, &mut blobs)
+                            .map_err(|e| ProtoError::Storage(e.to_string()))?;
+                        expanded = expanded.saturating_add(est);
+                        reps.push(WireCurationRep {
+                            factor_id: id,
+                            fingerprint: wire,
+                        });
+                        consumed += 1;
                     }
-                    history.push((id, item));
+                    Ok((consumed, ScreenRepChunk { reps, blobs }))
                 }
-                let (sent, tail) = remaining.split_at(history.len());
-                remaining = tail;
-                let task = GruEvalTask::Screen {
-                    candidate,
-                    threshold,
-                    history,
-                };
-                let EvalGruResponse::Screened(hits) =
-                    dispatch(backend, &self.cfg.eval, &self.fp, task, blobs, self.stop)?
-                else {
-                    return Err(invalid("expected GRU coarse matches"));
-                };
-                if hits.iter().any(|id| sent.binary_search(id).is_err()) {
-                    return Err(invalid("unexpected GRU coarse match"));
+            }
+            let mut candidate_blobs = Vec::new();
+            let candidate_wire =
+                WireFingerprint::attach(fp.clone(), &mut candidate_blobs).map_err(proto_error)?;
+            let req = LogicalScreenRequest {
+                domain: format!("gru:{}:{}", self.study_id, self.meta.panel_scope),
+                snapshot_ref: None,
+                fp_config_hash: fp.fp_config_hash.clone(),
+                expected_dims: Some(self.meta.expected_dims),
+                threshold,
+                fp: self.fp.clone(),
+                include_intra_candidates: false,
+                shards,
+                candidates: vec![WireCurationRep {
+                    factor_id: -1,
+                    fingerprint: candidate_wire,
+                }],
+                candidate_blobs,
+            };
+            let provider = GruShardProvider {
+                store: self.store,
+                fp_hash: &fp.fp_config_hash,
+                dims: self.meta.expected_dims,
+                groups: &groups,
+                shas: &shas,
+            };
+            backend
+                .execute_screen_stream(req, &provider, self.stop, &mut |chunk| {
+                    if let Some(matches) = chunk.matches.into_iter().next() {
+                        for hit in matches {
+                            if hit.id > 0 {
+                                coarse_hits.push((hit.id, hit.approx_abs_corr));
+                            }
+                        }
+                    }
+                    Ok(StreamDecision::Continue)
+                })
+                .map_err(proto_error)?;
+        }
+
+        // 2. Uncached historical factors (no stored fingerprint yet) fall back to GruEvalTask::Screen.
+        let mut remaining = uncached_ids.as_slice();
+        while !remaining.is_empty() {
+            self.running()?;
+            let mut blobs = Vec::new();
+            let mut blob_index = HashMap::new();
+            let candidate = WireFingerprint::attach(fp.clone(), &mut blobs).map_err(proto_error)?;
+            let mut history = Vec::new();
+            let mut json_bytes = 0usize;
+            for &id in remaining {
+                check_stop(Some(self.stop))?;
+                let offset = blobs.len();
+                let source = self.source(id, &mut blobs, &mut blob_index)?;
+                json_bytes += serde_json::to_vec(&source)?.len();
+                let item = GruReference::Source(Box::new(source));
+                if !history.is_empty() && blobs.len() + json_bytes > SCREEN_BLOB_BUDGET {
+                    blobs.truncate(offset);
+                    break;
                 }
-                suspects.extend(hits);
+                history.push((id, item));
+            }
+            let (sent, tail) = remaining.split_at(history.len());
+            remaining = tail;
+            let task = GruEvalTask::Screen {
+                candidate,
+                threshold,
+                history,
+            };
+            let EvalGruResponse::Screened(hits) =
+                dispatch(backend, &self.cfg.eval, &self.fp, task, blobs, self.stop)?
+            else {
+                return Err(invalid("expected GRU coarse matches"));
+            };
+            if hits.iter().any(|id| sent.binary_search(id).is_err()) {
+                return Err(invalid("unexpected GRU coarse match"));
+            }
+            for id in hits {
+                coarse_hits.push((id, f64::INFINITY));
             }
         }
+
+        // Stable merge: descending approx_abs_corr, ascending id, deduplicated.
+        coarse_hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        coarse_hits.dedup_by_key(|h| h.0);
+        let suspects: Vec<i64> = coarse_hits.into_iter().map(|(id, _)| id).collect();
         let mut remaining = suspects.as_slice();
         while !remaining.is_empty() {
             self.running()?;
             let mut blobs = Vec::new();
+            let mut blob_index = HashMap::new();
+            let model_sha256 = qsuite_worker_proto::sha256_hex(model);
+            let model_blob = qsuite_worker_proto::attach_dedup_blob(
+                &mut blobs,
+                &mut blob_index,
+                &model_sha256,
+                model,
+            )
+            .map_err(proto_error)?;
             let candidate = Box::new(WireBacktestFactorSource::Gru {
                 spec_hash: trial.hash.clone(),
                 train_universe: self.cfg.eval.universe.clone(),
@@ -835,14 +1070,15 @@ impl Run<'_> {
                 train_min_list_days: self.cfg.eval.min_list_days,
                 gru_config: trial.candidate.train_config.clone(),
                 extra_factors: inputs(&self.cfg.extra_factors),
-                model_blob: attach(model, &mut blobs)?,
+                model_sha256,
+                model_blob,
             });
             let mut json_bytes = serde_json::to_vec(&candidate)?.len();
             let mut history = Vec::new();
             for &id in remaining.iter().take(64) {
                 check_stop(Some(self.stop))?;
                 let offset = blobs.len();
-                let source = self.source(id, &mut blobs)?;
+                let source = self.source(id, &mut blobs, &mut blob_index)?;
                 json_bytes += serde_json::to_vec(&source)?.len();
                 if !history.is_empty() && blobs.len() + json_bytes > SCREEN_BLOB_BUDGET {
                     blobs.truncate(offset);
@@ -881,6 +1117,8 @@ pub fn archived_source(
     blobs: &mut Vec<u8>,
 ) -> Result<WireBacktestFactorSource> {
     let bytes = read_blob(blobs_dir, &spec.model_blob_sha256)?;
+    let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
+    qsuite_worker_proto::verify_blob_sha256(&bytes, &model_sha256).map_err(proto_error)?;
     Ok(WireBacktestFactorSource::Gru {
         spec_hash,
         train_universe: parse_stored(spec.train_universe)?,
@@ -888,6 +1126,7 @@ pub fn archived_source(
         train_min_list_days: spec.train_min_list_days,
         gru_config: spec.gru_config,
         extra_factors: inputs(&spec.extra_factors),
+        model_sha256,
         model_blob: attach(&bytes, blobs)?,
     })
 }
@@ -900,7 +1139,8 @@ fn attach(bytes: &[u8], blobs: &mut Vec<u8>) -> Result<BlobRef> {
 }
 
 fn validate_models(trial: &Trial, out: &RunGruTrainResponse, bytes: &[u8]) -> Result<()> {
-    let models = decode_gru_models_blob(bytes).map_err(invalid)?;
+    qsuite_worker_proto::verify_blob_sha256(bytes, &out.model_sha256).map_err(proto_error)?;
+    let models = inspect_gru_models_header(bytes).map_err(invalid)?;
     let seeds = &trial.candidate.train_config.gru.seeds;
     if out.folds.len().checked_mul(seeds.len()) != Some(models.len())
         || out
@@ -926,7 +1166,7 @@ fn validate_models(trial: &Trial, out: &RunGruTrainResponse, bytes: &[u8]) -> Re
                 || model.best_epoch != seed.best_epoch
                 || model.pred_start != fold.pred_start
                 || model.pred_end != fold.pred_end
-                || model.safetensors_bytes.is_empty()
+                || model.len == 0
             {
                 return Err(invalid("invalid GRU fold model"));
             }

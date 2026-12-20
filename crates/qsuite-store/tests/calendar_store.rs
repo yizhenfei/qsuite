@@ -213,3 +213,132 @@ fn write_lock_exclusion_tamper_detection_and_schema_version() {
         })
     ));
 }
+
+#[test]
+fn verified_resolver_handle_skips_rehash_while_explicit_verify_still_hashes() {
+    use qsuite_store::{MarketFileResolver, ResolvedMarketFile, manifest_id_of_bytes};
+    use std::path::{Path, PathBuf};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[derive(Debug)]
+    struct MockResolver {
+        manifest_bytes: Vec<u8>,
+        cal_path: PathBuf,
+        cal_size_override: Option<u64>,
+        delete_after_open: AtomicBool,
+        ensure_calls: AtomicUsize,
+        resolve_calls: AtomicUsize,
+    }
+
+    impl MarketFileResolver for MockResolver {
+        fn ensure_file(
+            &self,
+            _root: &Path,
+            _rel_path: &str,
+            _expected_size: u64,
+            _expected_sha256: &str,
+        ) -> Result<PathBuf, StoreError> {
+            self.ensure_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.cal_path.clone())
+        }
+
+        fn resolve_file(
+            &self,
+            _root: &Path,
+            _rel_path: &str,
+            _expected_size: u64,
+            _expected_sha256: &str,
+        ) -> Result<ResolvedMarketFile, StoreError> {
+            self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+            let file = fs::File::open(&self.cal_path)?;
+            if self.delete_after_open.load(Ordering::SeqCst) {
+                let _ = fs::remove_file(&self.cal_path);
+            }
+            if let Some(_bad_size) = self.cal_size_override {
+                // Return a truncated file handle so open_verified_file catches size mismatch.
+                let bad = tempfile::tempfile()?;
+                return Ok(ResolvedMarketFile::Verified {
+                    file: bad,
+                    path: self.cal_path.clone(),
+                    lease: Box::new(()),
+                });
+            }
+            Ok(ResolvedMarketFile::Verified {
+                file,
+                path: self.cal_path.clone(),
+                lease: Box::new(()),
+            })
+        }
+
+        fn read_manifest_bytes(
+            &self,
+            _root: &Path,
+            _manifest_id: &str,
+        ) -> Result<Vec<u8>, StoreError> {
+            Ok(self.manifest_bytes.clone())
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let local = DataStore::new(tmp.path());
+    let calendar = TradingCalendar::new(vec![
+        TradeDate::from_ymd(1990, 12, 19).unwrap(),
+        TradeDate::from_ymd(1990, 12, 20).unwrap(),
+    ])
+    .unwrap();
+    let manifest = local.publish_trading_calendar(&calendar).unwrap();
+    let manifest_bytes = fs::read(local.manifest_path()).unwrap();
+    let manifest_id = manifest_id_of_bytes(&manifest_bytes);
+    let cal_entry = manifest.tables.trading_calendar.unwrap();
+    let cal_path = tmp.path().join(&cal_entry.path);
+
+    // 1. Mismatched open file size fails closed with IntegrityMismatch.
+    let bad_resolver = Arc::new(MockResolver {
+        manifest_bytes: manifest_bytes.clone(),
+        cal_path: cal_path.clone(),
+        cal_size_override: Some(0),
+        delete_after_open: AtomicBool::new(false),
+        ensure_calls: AtomicUsize::new(0),
+        resolve_calls: AtomicUsize::new(0),
+    });
+    let (_, bad_store) = DataStore::with_resolver(tmp.path(), bad_resolver)
+        .open_snapshot(Some(&manifest_id))
+        .unwrap();
+    assert!(matches!(
+        bad_store.read_trading_calendar(),
+        Err(StoreError::IntegrityMismatch { .. })
+    ));
+
+    // 2. Verified handle reads from opened fd even if path is unlinked after open (no re-open/re-hash).
+    let resolver = Arc::new(MockResolver {
+        manifest_bytes: manifest_bytes.clone(),
+        cal_path: cal_path.clone(),
+        cal_size_override: None,
+        delete_after_open: AtomicBool::new(true),
+        ensure_calls: AtomicUsize::new(0),
+        resolve_calls: AtomicUsize::new(0),
+    });
+    let (_, store) = DataStore::with_resolver(tmp.path(), resolver.clone())
+        .open_snapshot(Some(&manifest_id))
+        .unwrap();
+    assert_eq!(store.read_trading_calendar().unwrap(), calendar);
+    assert_eq!(resolver.resolve_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(resolver.ensure_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Explicit integrity verification still invokes ensure_file + full SHA-256 check.
+    let tmp2 = tempfile::TempDir::new().unwrap();
+    let local2 = DataStore::new(tmp2.path());
+    let manifest2 = local2.publish_trading_calendar(&calendar).unwrap();
+    let cal_entry2 = manifest2.tables.trading_calendar.unwrap();
+    let cal_path2 = tmp2.path().join(&cal_entry2.path);
+    let mut tampered = fs::read(&cal_path2).unwrap();
+    tampered[0] ^= 0xFF;
+    fs::write(&cal_path2, &tampered).unwrap();
+    assert!(matches!(
+        local2.verify_trading_calendar(),
+        Err(StoreError::IntegrityMismatch { .. })
+    ));
+}

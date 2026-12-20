@@ -20,8 +20,8 @@ use qsuite_core::{SecurityId, TradeDate};
 use qsuite_factor::{FieldSet, MarketPanel, PanelView, UniverseMask};
 use qsuite_store::DataStore;
 pub use shared::{
-    AssetAxis, BlockKey, DatasetKey, FieldBlock, ManifestId, PartitionBase, SharedDataEngine,
-    TimePartition,
+    AssetAxis, BlockKey, DatasetKey, FieldBlock, ManifestId, PartitionBase, RawSimCol, RawSimKey,
+    SharedDataEngine, TimePartition,
 };
 use shared::{BaseKey, ManifestSnapshot, series};
 use simulation::build_sim;
@@ -33,7 +33,7 @@ use std::{
 use timing::dur_us;
 pub use timing::{ContextLoadTiming, PanelLoadTimingSummary};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Restrictions(u8);
 
 impl Restrictions {
@@ -318,6 +318,7 @@ impl DataEngine {
             session.active_bases.clear();
         }
         session.active_blocks.clear();
+        session.active_raw_sim.clear();
         session.shared.prune();
     }
     pub fn field_cache_used_bytes(&self) -> usize {
@@ -331,6 +332,7 @@ impl DataEngine {
 pub enum LoadKey {
     Base(ManifestId, AssetAxis, TimePartition),
     Field(BlockKey),
+    RawSim(RawSimKey),
 }
 #[derive(Default)]
 pub struct LoadPlan {
@@ -354,8 +356,70 @@ pub struct JobDataSession {
     admission: Option<Arc<dyn LoadAdmission>>,
     shared: Arc<SharedDataEngine>,
     active_blocks: HashMap<BlockKey, Arc<FieldBlock>>,
+    active_raw_sim: HashMap<RawSimKey, Arc<[f64]>>,
     active_bases: HashMap<BaseKey, Arc<PartitionBase>>,
     resident: Option<Resident>,
+}
+fn sim_fields(sim: SimContextRequest) -> &'static [qsuite_factor::BuiltinField] {
+    use qsuite_factor::BuiltinField::*;
+    match sim.exec_price {
+        ExecPriceMode::Open => &[
+            AdjClose,
+            AdjVolume,
+            HasPriceLimit,
+            LimitUp,
+            LimitDown,
+            AdjOpen,
+        ],
+        ExecPriceMode::Vwap => &[
+            AdjClose,
+            AdjVolume,
+            HasPriceLimit,
+            LimitUp,
+            LimitDown,
+            AdjVwap,
+        ],
+    }
+}
+fn sim_raw_cols(sim: SimContextRequest) -> &'static [RawSimCol] {
+    match sim.exec_price {
+        ExecPriceMode::Open => &[RawSimCol::Open],
+        ExecPriceMode::Vwap => &[RawSimCol::Low, RawSimCol::High],
+    }
+}
+fn estimate_sim_output_bytes(
+    total_days: usize,
+    eval_days: usize,
+    obs_start_idx: usize,
+    securities: usize,
+    sim: SimContextRequest,
+    has_projection: bool,
+) -> u64 {
+    let n = securities as u64;
+    let exec_days = eval_days as u64;
+    let quote_start = sim
+        .history_days
+        .map_or(total_days.saturating_sub(eval_days), |days| {
+            obs_start_idx.saturating_sub(days)
+        });
+    let price_history_bytes = sim.history_days.map_or(0, |_| {
+        (total_days.saturating_sub(quote_start) as u64) * n * size_of::<f64>() as u64
+    });
+    let prices_bytes = exec_days * n * size_of::<f64>() as u64;
+    let limits_bytes = exec_days.saturating_sub(1) * n * size_of::<Restrictions>() as u64;
+    let scratch_bytes = n
+        * (size_of::<f64>() + 2 * size_of::<usize>() + 2 * size_of::<Option<(usize, usize)>>())
+            as u64;
+    let projected_bytes = if has_projection {
+        let projected_cols: u64 = match sim.exec_price {
+            ExecPriceMode::Open => 7,
+            ExecPriceMode::Vwap => 8,
+        };
+        projected_cols * total_days as u64 * n * size_of::<f64>() as u64
+    } else {
+        0
+    };
+    prices_bytes + limits_bytes + price_history_bytes + scratch_bytes + projected_bytes
 }
 impl JobDataSession {
     pub fn with_admission(mut self, admission: Arc<dyn LoadAdmission>) -> Self {
@@ -367,9 +431,11 @@ impl JobDataSession {
         snap: &ManifestSnapshot,
         bases: &HashSet<BaseKey>,
         required: &HashSet<BlockKey>,
+        raw_sim_required: &HashSet<RawSimKey>,
+        sim_output_bytes: u64,
     ) -> LoadPlan {
         let mut plan = LoadPlan {
-            requests: bases.len() + required.len(),
+            requests: bases.len() + required.len() + raw_sim_required.len(),
             ..Default::default()
         };
         let mut decode = 0;
@@ -429,7 +495,28 @@ impl JobDataSession {
                 decode = decode.max(*batch);
             }
         }
-        plan.peak_bytes += decode;
+        drop(blocks);
+        let raw_sim = shared.raw_sim_blocks.read().unwrap();
+        let mut raw_batches = HashMap::new();
+        for key in raw_sim_required {
+            if self.active_raw_sim.contains_key(key) {
+                continue;
+            }
+            if let Some(block) = raw_sim.get(key).and_then(std::sync::Weak::upgrade) {
+                shared.touch_raw_sim(key, &block);
+                self.active_raw_sim.insert(key.clone(), block);
+            } else {
+                plan.missing.push(LoadKey::RawSim(key.clone()));
+                let bytes = cells(key.asset_axis, key.partition) * size_of::<f64>() as u64;
+                plan.peak_bytes += bytes;
+                let batch = raw_batches
+                    .entry((key.asset_axis, key.partition))
+                    .or_insert(0);
+                *batch += bytes;
+                decode = decode.max(*batch);
+            }
+        }
+        plan.peak_bytes += decode + sim_output_bytes;
         plan
     }
     pub fn manifest_id(&self) -> Option<&ManifestId> {
@@ -483,16 +570,65 @@ impl JobDataSession {
             None => &self.resident.as_ref().unwrap().layout,
         };
         let bases: HashSet<_> = layout.keys.iter().flatten().cloned().collect();
-        let mut required = HashSet::new();
+        let mut user_required = HashSet::new();
         for (axis, keys) in layout.keys.iter().enumerate() {
             for key in keys {
                 for &f in fields.iter() {
                     if axis == 0 || !series(f) {
-                        required.insert(BlockKey::new(key, f, benchmark));
+                        user_required.insert(BlockKey::new(key, f, benchmark));
                     }
                 }
             }
         }
+        let mut required = user_required.clone();
+        let will_rebuild_sim = match (&self.resident, same) {
+            (Some(r), true) => {
+                r.view.sim_context != c.sim_context
+                    || (!projection && c.sim_context.is_some() && r.view.prices.is_empty())
+            }
+            _ => c.sim_context.is_some(),
+        };
+        let mut raw_sim_required = HashSet::new();
+        let sim_output_bytes = if will_rebuild_sim
+            && !projection
+            && let Some(sim) = c.sim_context
+        {
+            for keys in &layout.keys {
+                for key in keys {
+                    for &f in sim_fields(sim) {
+                        required.insert(BlockKey::new(key, f, benchmark));
+                    }
+                    for &col in sim_raw_cols(sim) {
+                        raw_sim_required.insert(RawSimKey::new(key, col));
+                    }
+                }
+            }
+            let has_proj = layout.has_projection();
+            match (&grid, &self.resident) {
+                (Some(g), _) => {
+                    let start = g.dates.partition_point(|date| *date < c.eval_start);
+                    estimate_sim_output_bytes(
+                        g.dates.len(),
+                        g.dates.len() - start,
+                        g.eval_start_idx,
+                        g.securities.len(),
+                        sim,
+                        has_proj,
+                    )
+                }
+                (None, Some(r)) => estimate_sim_output_bytes(
+                    r.view.panel.dates.len(),
+                    r.view.eval_dates.len(),
+                    r.view.panel.eval_start_idx,
+                    r.view.panel.securities.len(),
+                    sim,
+                    has_proj,
+                ),
+                (None, None) => 0,
+            }
+        } else {
+            0
+        };
         let mut fields_dropped = 0;
         if let Some(r) = &mut self.resident {
             let columns = &mut Arc::make_mut(&mut r.view).panel.loaded;
@@ -518,13 +654,29 @@ impl JobDataSession {
         for (key, block) in &self.active_blocks {
             self.shared.touch_block(key, block);
         }
+        self.active_raw_sim
+            .retain(|key, _| raw_sim_required.contains(key));
+        for (key, block) in &self.active_raw_sim {
+            self.shared.touch_raw_sim(key, block);
+        }
         self.active_bases.retain(|key, _| bases.contains(key));
         self.shared.prune();
         let _reservation = self
             .admission
             .clone()
-            .map(|a| a.reserve(&mut || self.missing(&snap, &bases, &required)))
+            .map(|a| {
+                a.reserve(&mut || {
+                    self.missing(
+                        &snap,
+                        &bases,
+                        &required,
+                        &raw_sim_required,
+                        sim_output_bytes,
+                    )
+                })
+            })
             .transpose()?;
+        let has_sim_fields = required.len() != user_required.len();
         let batches = self.schedule(required);
         if let Some(grid::Grid {
             layout,
@@ -593,6 +745,9 @@ impl JobDataSession {
             });
         }
         let loaded = self.load_fields(&snap, batches, benchmark, &mut timing.panel_load)?;
+        if !raw_sim_required.is_empty() {
+            self.load_raw_sim(&snap, &raw_sim_required, &mut timing.panel_load)?;
+        }
         let Resident {
             view,
             layout,
@@ -621,20 +776,38 @@ impl JobDataSession {
             view.price_history = vec![];
             view.first = 0;
         }
-        if rebuild && let Some(sim) = c.sim_context {
+        let sim_res = if rebuild && let Some(sim) = c.sim_context {
             if !*has_active_constituents {
-                return Err(DataEngineError::DataError(format!(
+                Err(DataEngineError::DataError(format!(
                     "no active constituents for {} in {}..={end}",
                     c.universe, c.eval_start
-                )));
-            }
-            if sim.neutralize.grouped() && !*has_industry {
-                return Err(DataEngineError::DataError(
+                )))
+            } else if sim.neutralize.grouped() && !*has_industry {
+                Err(DataEngineError::DataError(
                     "security_industry missing from manifest".into(),
-                ));
+                ))
+            } else {
+                build_sim(
+                    view,
+                    layout,
+                    &self.active_blocks,
+                    &self.active_raw_sim,
+                    benchmark,
+                    sim,
+                    projection,
+                    &mut timing,
+                )
             }
-            build_sim(view, &snap.store, sim, projection, &mut timing)?;
+        } else {
+            Ok(())
+        };
+        if !raw_sim_required.is_empty() || has_sim_fields {
+            self.active_blocks
+                .retain(|key, _| user_required.contains(key));
+            self.active_raw_sim.clear();
+            self.shared.prune();
         }
+        sim_res?;
         let fields_reused = c.fields.difference(&loaded).iter().count();
         let mut fields_loaded: Vec<_> = c
             .fields

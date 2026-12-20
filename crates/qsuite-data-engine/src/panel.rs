@@ -648,5 +648,44 @@ mod math {
         timing.total_us += crate::dur_us(started.elapsed());
         Ok(out)
     }
+    pub(crate) fn load_raw_sim_columns(
+        store: &DataStore,
+        dates: &[TradeDate],
+        securities: &[qsuite_core::SecurityInfo],
+        trade_status: &[Option<TradeStatus>],
+        cols: &[crate::RawSimCol],
+        timing: &mut crate::PanelLoadTimingSummary,
+    ) -> Result<HashMap<crate::RawSimCol, Vec<f64>>, DataEngineError> {
+        use crate::RawSimCol;
+        let cells = dates.len() * securities.len();
+        let mut out: HashMap<RawSimCol, Vec<f64>> = cols
+            .iter()
+            .map(|&col| (col, vec![f64::NAN; cells]))
+            .collect();
+        if cols.is_empty() || cells == 0 {
+            return Ok(out);
+        }
+        let names: Vec<&str> = cols.iter().map(|c| c.column_name()).collect();
+        let stage = Instant::now();
+        visit(store, dates, securities, &names, |batch, rows| {
+            let bars = Bars::new(batch)?;
+            for &(i, k) in rows {
+                if trade_status[k] != Some(TradeStatus::Trading) {
+                    continue;
+                }
+                for &col in cols {
+                    let value = match col {
+                        RawSimCol::Open => bars.value(AdjOpen, i, 1.0),
+                        RawSimCol::Low => bars.value(AdjLow, i, 1.0),
+                        RawSimCol::High => bars.value(AdjHigh, i, 1.0),
+                    };
+                    out.get_mut(&col).unwrap()[k] = value;
+                }
+            }
+            Ok(())
+        })?;
+        timing.read_daily_bar_us += crate::dur_us(stage.elapsed());
+        Ok(out)
+    }
 }
-pub(crate) use math::{Bars, load_base, load_columns, visit};
+pub(crate) use math::{Bars, load_base, load_columns, load_raw_sim_columns, visit};

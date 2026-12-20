@@ -152,8 +152,13 @@ pub(super) fn execute_study_combine_run_with_backend(
     let ComputeResponse::CombineCompleted(output) = result.map_err(combine_error)? else {
         return Err(invalid("expected CombineCompleted"));
     };
-    let mut report = output.report;
-    report.fold_models = output.fold_models;
+    let report = output.report;
+    let model_bytes = output
+        .model_blob
+        .bytes(&output.blobs)
+        .map_err(combine_error)?;
+    qsuite_worker_proto::verify_blob_sha256(model_bytes, &output.model_sha256)
+        .map_err(combine_error)?;
     if report.combine_config.sampling() != expected_sampling
         || report
             .folds
@@ -162,8 +167,17 @@ pub(super) fn execute_study_combine_run_with_backend(
         || report.combo_hash.len() != 64
         || !report.combo_hash.bytes().all(|b| b.is_ascii_hexdigit())
         || report.factors.len() != factors.len()
-        || report.fold_models.is_empty()
-        || report.fold_models.len() != report.folds.len()
+        || output.fold_summaries.is_empty()
+        || output.fold_summaries.len() != report.folds.len()
+        || !output
+            .fold_summaries
+            .iter()
+            .zip(&report.folds)
+            .all(|(s, f)| {
+                s.fold_index == f.fold_index
+                    && s.pred_start == f.pred_start
+                    && s.pred_end == f.pred_end
+            })
     {
         return Err(invalid("invalid combination result"));
     }
@@ -179,7 +193,10 @@ pub(super) fn execute_study_combine_run_with_backend(
             expr_toml: f.expr_toml.clone(),
         })
         .collect::<Vec<_>>();
-    let sha = write_models(blobs_dir, &report.fold_models)?;
+    let sha = put_blob(blobs_dir, model_bytes)?;
+    if !sha.eq_ignore_ascii_case(&output.model_sha256) {
+        return Err(invalid("combination model CAS digest mismatch"));
+    }
     let saved = store.complete_study_combine_run(run_id, &report, &snapshots, &sha, Some(stop));
     match saved {
         Ok(Some(run)) => Ok(run),
@@ -196,7 +213,13 @@ pub fn lgbm_eval_request(
     eval_template: EvalConfig,
     blobs_dir: &Path,
 ) -> Result<ComputeRequest> {
-    let fold_models = read_models(&spec, blobs_dir)?;
+    let blobs = read_blob(blobs_dir, &spec.model_blob_sha256)?;
+    let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
+    qsuite_worker_proto::verify_blob_sha256(&blobs, &model_sha256).map_err(combine_error)?;
+    let model_blob = qsuite_worker_proto::BlobRef {
+        offset: 0,
+        len: u32::try_from(blobs.len()).map_err(invalid)?,
+    };
     let inputs = spec
         .input_factors
         .into_iter()
@@ -214,7 +237,10 @@ pub fn lgbm_eval_request(
         preprocess: spec.combine_config.preprocess,
         sampling: spec.combine_config.sampling(),
         inputs,
-        fold_models,
+        fold_count: None,
+        model_sha256,
+        model_blob,
+        blobs,
     }))
 }
 

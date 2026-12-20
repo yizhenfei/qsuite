@@ -73,6 +73,27 @@ pub struct LegacyGcReport {
     pub reclaimed_bytes: u64,
 }
 
+/// Result of resolving a content-addressed market file.
+#[derive(Debug)]
+pub enum ResolvedMarketFile {
+    /// Path that must still be verified before reading.
+    Unverified(PathBuf),
+    /// Open file handle already verified against the expected digest and byte size.
+    /// `lease` pins the underlying cache object against eviction until dropped.
+    Verified {
+        file: File,
+        path: PathBuf,
+        lease: Box<dyn std::any::Any + Send + Sync>,
+    },
+}
+
+pub(crate) struct OpenedMarketFile {
+    pub file: File,
+    #[allow(dead_code)]
+    pub path: PathBuf,
+    _lease: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
 pub trait MarketFileResolver: Send + Sync + std::fmt::Debug {
     fn ensure_file(
         &self,
@@ -81,6 +102,19 @@ pub trait MarketFileResolver: Send + Sync + std::fmt::Debug {
         expected_size: u64,
         expected_sha256: &str,
     ) -> Result<PathBuf, StoreError>;
+
+    /// Resolve a market file for reading, optionally returning a verified open handle pinned
+    /// against eviction for the lifetime of the returned lease.
+    fn resolve_file(
+        &self,
+        root: &Path,
+        rel_path: &str,
+        expected_size: u64,
+        expected_sha256: &str,
+    ) -> Result<ResolvedMarketFile, StoreError> {
+        self.ensure_file(root, rel_path, expected_size, expected_sha256)
+            .map(ResolvedMarketFile::Unverified)
+    }
 
     fn read_manifest_bytes(&self, root: &Path, manifest_id: &str) -> Result<Vec<u8>, StoreError> {
         let _ = (root, manifest_id);
@@ -416,6 +450,44 @@ impl DataStore {
         Ok(abs)
     }
 
+    pub(crate) fn open_verified_file(
+        &self,
+        rel: &str,
+        size: u64,
+        sha: &str,
+    ) -> Result<OpenedMarketFile, StoreError> {
+        let resolved = if let Some(resolver) = &self.resolver {
+            resolver.resolve_file(&self.root, rel, size, sha)?
+        } else {
+            ResolvedMarketFile::Unverified(self.root.join(rel))
+        };
+        match resolved {
+            ResolvedMarketFile::Verified { file, path, lease } => {
+                let actual_size = file.metadata()?.len();
+                if actual_size != size {
+                    return Err(StoreError::IntegrityMismatch {
+                        path: rel.into(),
+                        detail: format!("expected size {size}, got {actual_size}"),
+                    });
+                }
+                Ok(OpenedMarketFile {
+                    file,
+                    path,
+                    _lease: Some(lease),
+                })
+            }
+            ResolvedMarketFile::Unverified(path) => {
+                verify_path_integrity(&path, rel, size, sha)?;
+                let file = File::open(&path)?;
+                Ok(OpenedMarketFile {
+                    file,
+                    path,
+                    _lease: None,
+                })
+            }
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -557,8 +629,8 @@ impl DataStore {
         let entry = manifest.tables.trading_calendar.as_ref().ok_or_else(|| {
             StoreError::InvariantViolation("trading_calendar missing from manifest".into())
         })?;
-        let path = self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
-        read_trading_calendar_parquet(&path)
+        let opened = self.open_verified_file(&entry.path, entry.byte_size, &entry.sha256)?;
+        crate::calendar::read_trading_calendar_file(opened.file)
     }
 
     /// Acquires the exclusive `.lock` and opens a staged Route B publishing session.
@@ -653,8 +725,8 @@ impl DataStore {
         manifest: &Manifest,
     ) -> Result<Vec<SecurityInfo>, StoreError> {
         let entry = security_info_entry(manifest)?;
-        let path = self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
-        read_security_info_parquet(&path)
+        let opened = self.open_verified_file(&entry.path, entry.byte_size, &entry.sha256)?;
+        crate::security_info::read_security_info_file(opened.file)
     }
 
     pub fn verify_security_info(&self) -> Result<Vec<SecurityInfo>, StoreError> {
@@ -1001,8 +1073,8 @@ impl DataStore {
         names: [&str; N],
     ) -> Result<[Option<TradeDate>; N], StoreError> {
         use arrow_array::{Array, Date32Array};
-        let path = self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+        let opened = self.open_verified_file(&entry.path, entry.byte_size, &entry.sha256)?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(opened.file)?;
         let indices = names
             .iter()
             .map(|name| {
@@ -1060,9 +1132,8 @@ impl DataStore {
             }
         }
         for part in partitions.iter().filter(|part| years.contains(&part.year)) {
-            let path = self.ensure_and_verify_file(&part.path, part.byte_size, &part.sha256)?;
-            let file = File::open(&path)?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+            let opened = self.open_verified_file(&part.path, part.byte_size, &part.sha256)?;
+            let builder = ParquetRecordBatchReaderBuilder::try_new(opened.file)?;
             let indices = required
                 .iter()
                 .map(|col| {

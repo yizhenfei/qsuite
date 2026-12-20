@@ -1,15 +1,15 @@
-use qsuite_store::{Manifest, MarketFileResolver, StoreError, hash_and_size_file};
+use qsuite_store::{Manifest, MarketFileResolver, ResolvedMarketFile, StoreError};
 use qsuite_worker_proto::{ProtoError, QSUITE_BUILD_ID};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::TcpStream,
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU16, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -17,16 +17,29 @@ use std::{
 const BLOBS_DIR: &str = "blobs";
 const MANIFESTS_DIR: &str = "manifests";
 
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
 struct CachedBlob {
     path: PathBuf,
     size: u64,
     last_used_tick: u64,
     verified_mtime: Option<SystemTime>,
+    verified_id: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
 struct Index {
     blobs: HashMap<String, CachedBlob>,
+    active_reads: HashMap<String, usize>,
     tick: u64,
     bytes: u64,
     batches: BTreeSet<u64>,
@@ -53,8 +66,20 @@ impl Index {
                 size: meta.len(),
                 last_used_tick: tick,
                 verified_mtime: verified.then(|| meta.modified().ok()).flatten(),
+                verified_id: verified.then(|| file_identity(meta)).flatten(),
             },
         );
+    }
+    fn acquire_read(&mut self, sha: &str) {
+        *self.active_reads.entry(sha.to_owned()).or_insert(0) += 1;
+    }
+    fn release_read(&mut self, sha: &str) {
+        if let Some(count) = self.active_reads.get_mut(sha) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.active_reads.remove(sha);
+            }
+        }
     }
     fn scan_blobs(&mut self, dir: &Path) -> Result<(), StoreError> {
         if !dir.is_dir() {
@@ -101,14 +126,27 @@ fn mismatch(path: &str) -> StoreError {
     }
 }
 
+struct CasReadLease {
+    index: Arc<Mutex<Index>>,
+    sha: String,
+}
+
+impl Drop for CasReadLease {
+    fn drop(&mut self) {
+        let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.release_read(&self.sha);
+    }
+}
+
 pub struct CasMarketStore {
     root: PathBuf,
     limit: u64,
     master: String,
     token: String,
-    index: Mutex<Index>,
+    index: Arc<Mutex<Index>>,
     flights: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     fatal: AtomicU16,
+    verify_hashes: AtomicUsize,
 }
 
 impl std::fmt::Debug for CasMarketStore {
@@ -145,13 +183,19 @@ impl CasMarketStore {
             limit,
             master,
             token,
-            index: Mutex::new(index),
+            index: Arc::new(Mutex::new(index)),
             flights: Mutex::default(),
             fatal: AtomicU16::new(0),
+            verify_hashes: AtomicUsize::new(0),
         };
         let _ = store.index.lock().unwrap().next();
         store.evict(&mut store.index.lock().unwrap());
         Ok(store)
+    }
+
+    #[cfg(test)]
+    pub fn verify_hash_count(&self) -> usize {
+        self.verify_hashes.load(Ordering::Acquire)
     }
 
     pub fn blob_path(&self, sha: &str) -> PathBuf {
@@ -192,7 +236,11 @@ impl CasMarketStore {
             let Some((sha, blob)) = index
                 .blobs
                 .iter()
-                .filter(|(k, b)| b.last_used_tick < cutoff && !active.contains(*k))
+                .filter(|(k, b)| {
+                    b.last_used_tick < cutoff
+                        && !active.contains(*k)
+                        && index.active_reads.get(*k).copied().unwrap_or(0) == 0
+                })
                 .min_by_key(|(_, b)| b.last_used_tick)
             else {
                 break;
@@ -319,39 +367,88 @@ impl CasMarketStore {
         }
     }
 
-    fn hit(&self, path: &Path, size: u64, sha: &str) -> Result<bool, StoreError> {
-        let mut idx = self.index.lock().unwrap();
-        let meta = match fs::symlink_metadata(path) {
+    fn hash_file_matches(
+        &self,
+        file: &mut fs::File,
+        expected_size: u64,
+        expected_sha: &str,
+    ) -> Result<bool, StoreError> {
+        self.verify_hashes.fetch_add(1, Ordering::AcqRel);
+        file.seek(SeekFrom::Start(0))?;
+        let mut hash = Sha256::new();
+        let mut count = 0u64;
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            count = count.saturating_add(n as u64);
+            hash.update(&buf[..n]);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        Ok(count == expected_size && format!("{:x}", hash.finalize()) == expected_sha)
+    }
+
+    fn try_open_hit(
+        &self,
+        path: &Path,
+        size: u64,
+        sha: &str,
+    ) -> Result<Option<(fs::File, CasReadLease)>, StoreError> {
+        let mut file = match fs::File::open(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut idx = self.index.lock().unwrap();
                 idx.forget(sha);
-                return Ok(false);
+                return Ok(None);
             }
             other => other?,
         };
-        let cached = idx.blobs.get(sha).is_some_and(|b| {
-            b.path == path
-                && b.size == size
-                && b.verified_mtime.is_some()
-                && b.verified_mtime == meta.modified().ok()
-        });
-        if meta.is_file() && meta.len() == size && (cached || hash_and_size_file(path)?.1 == sha) {
+        let meta = file.metadata()?;
+        let id = file_identity(&meta);
+        let mtime = meta.modified().ok();
+        let symlink_is_file = fs::symlink_metadata(path)
+            .map(|sm| sm.is_file() && file_identity(&sm) == id)
+            .unwrap_or(false);
+        let cached = {
+            let idx = self.index.lock().unwrap();
+            idx.blobs.get(sha).is_some_and(|b| {
+                b.path == path
+                    && b.size == size
+                    && b.verified_mtime.is_some()
+                    && b.verified_mtime == mtime
+                    && b.verified_id.is_some()
+                    && b.verified_id == id
+            })
+        };
+        if symlink_is_file
+            && meta.is_file()
+            && meta.len() == size
+            && (cached || self.hash_file_matches(&mut file, size, sha)?)
+        {
+            let mut idx = self.index.lock().unwrap();
             idx.record(sha, path, &meta, true);
-            return Ok(true);
+            idx.acquire_read(sha);
+            let lease = CasReadLease {
+                index: Arc::clone(&self.index),
+                sha: sha.to_owned(),
+            };
+            return Ok(Some((file, lease)));
         }
+        drop(file);
         let _ = fs::remove_file(path);
+        let mut idx = self.index.lock().unwrap();
         idx.forget(sha);
-        Ok(false)
+        Ok(None)
     }
-}
 
-impl MarketFileResolver for CasMarketStore {
-    fn ensure_file(
+    fn ensure_verified_open(
         &self,
         root: &Path,
         rel: &str,
         size: u64,
         sha: &str,
-    ) -> Result<PathBuf, StoreError> {
+    ) -> Result<(PathBuf, fs::File, CasReadLease), StoreError> {
         let relative = Path::new(rel);
         if root != self.root
             || !is_parquet(relative)
@@ -370,8 +467,8 @@ impl MarketFileResolver for CasMarketStore {
         fs::create_dir_all(dir)?;
         let flight = self.flight(&sha_lower);
         let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
-        if self.hit(&path, size, &sha_lower)? {
-            return Ok(path);
+        if let Some((file, lease)) = self.try_open_hit(&path, size, &sha_lower)? {
+            return Ok((path, file, lease));
         }
         let mut source = self.get(&format!("blobs/{sha_lower}"))?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -394,12 +491,55 @@ impl MarketFileResolver for CasMarketStore {
             return Err(mismatch(rel));
         }
         tmp.as_file().sync_all()?;
-        let file = tmp.persist(&path).map_err(|e| e.error)?;
+        let mut file = tmp.persist(&path).map_err(|e| e.error)?;
+        file.seek(SeekFrom::Start(0))?;
+        let meta = file.metadata()?;
         let mut idx = self.index.lock().unwrap();
-        idx.record(&sha_lower, &path, &file.metadata()?, true);
+        idx.record(&sha_lower, &path, &meta, true);
+        idx.acquire_read(&sha_lower);
+        let lease = CasReadLease {
+            index: Arc::clone(&self.index),
+            sha: sha_lower,
+        };
         drop(_guard);
         self.evict(&mut idx);
+        Ok((path, file, lease))
+    }
+}
+
+impl MarketFileResolver for CasMarketStore {
+    fn ensure_file(
+        &self,
+        root: &Path,
+        rel: &str,
+        size: u64,
+        sha: &str,
+    ) -> Result<PathBuf, StoreError> {
+        let (path, _file, _lease) = self.ensure_verified_open(root, rel, size, sha)?;
         Ok(path)
+    }
+
+    fn resolve_file(
+        &self,
+        root: &Path,
+        rel: &str,
+        size: u64,
+        sha: &str,
+    ) -> Result<ResolvedMarketFile, StoreError> {
+        let (path, file, lease) = self.ensure_verified_open(root, rel, size, sha)?;
+        #[cfg(unix)]
+        {
+            Ok(ResolvedMarketFile::Verified {
+                file,
+                path,
+                lease: Box::new(lease),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, lease);
+            Ok(ResolvedMarketFile::Unverified(path))
+        }
     }
 
     fn read_manifest_bytes(&self, root: &Path, manifest_id: &str) -> Result<Vec<u8>, StoreError> {

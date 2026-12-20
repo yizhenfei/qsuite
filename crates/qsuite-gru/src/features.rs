@@ -4,22 +4,11 @@ use qsuite_combine::preprocess_section;
 use qsuite_core::{RiskStatus, TradeStatus};
 use qsuite_data_engine::SamplePool;
 use qsuite_factor::{
-    BuiltinField::*, CheckedFactor, ExprKind, FieldSet, MarketPanel, Op, UniverseMask,
+    BuiltinField::*, CheckedFactor, FactorStream, FieldSet, MarketPanel, UniverseMask,
     evaluate_on_panel_from,
 };
-
-pub(crate) fn factor_uses_sma(checked: &CheckedFactor) -> bool {
-    let mut stack: Vec<_> = checked.spec.steps.iter().map(|step| &step.expr).collect();
-    while let Some(expr) = stack.pop() {
-        if let ExprKind::Call { op, args } = &expr.kind {
-            if *op == Op::TsSma {
-                return true;
-            }
-            stack.extend(args);
-        }
-    }
-    false
-}
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{BuiltinFeatureSet, GruError, GruTrainConfig};
 
@@ -209,52 +198,32 @@ impl FeatureGrid {
         let mut section = Vec::with_capacity(securities);
         let volume = &panel.loaded.numeric[&AdjVolume];
         for day in eval_start_row..rows {
-            daily.fill(f64::NAN);
             let extra_row = (day - eval_start_row) * securities;
-            for (col, security) in panel.securities.iter().enumerate() {
-                let cell = day * securities + col;
-                if !grid.members[cell]
-                    || (pool.is_none() && panel.risk_status[cell] != Some(RiskStatus::Normal))
-                    || panel.trade_status[cell] != Some(TradeStatus::Trading)
-                    || !volume[cell].is_finite()
-                    || volume[cell] <= 0.0
-                    || security
-                        .delist_date
-                        .is_some_and(|date| panel.dates[day] >= date)
-                {
-                    continue;
-                }
-                let raw = &mut daily[col * features..(col + 1) * features];
-                if builtin {
-                    builtin_features(raw, panel, day, col, config.feature_set);
-                }
-                for (feature, values) in raw[builtin_count..].iter_mut().zip(&extra_values) {
-                    *feature = values[extra_row + col];
-                }
-                grid.valid[cell] = raw.iter().any(|value| value.is_finite());
-            }
-            for feature in 0..features {
-                section.clear();
-                section.extend((0..securities).filter_map(|col| {
-                    let raw = daily[col * features + feature];
-                    raw.is_finite().then_some((col, raw))
-                }));
-                if let Some(reference) = pool.filter(|p| p.policy.rank_within_filtered) {
-                    preprocess_section(
-                        &mut section,
-                        config.preprocess,
-                        Some(&|col| reference.members[day * securities + col]),
-                    );
-                } else {
-                    preprocess_section(&mut section, config.preprocess, None);
-                }
-                for &(col, value) in &section {
-                    let value = value as f32;
-                    if value.is_finite() {
-                        grid.values[(day * securities + col) * features + feature] = value;
-                    }
-                }
-            }
+            let vol_row = volume.row(day);
+            let trade_row = panel.trade_status.row(day);
+            let risk_row = panel.risk_status.row(day);
+            let out_row =
+                &mut grid.values[day * securities * features..(day + 1) * securities * features];
+            let valid_row = &mut grid.valid[day * securities..(day + 1) * securities];
+            let member_row = &grid.members[day * securities..(day + 1) * securities];
+            fill_day_features(
+                panel,
+                day,
+                config,
+                builtin,
+                builtin_count,
+                features,
+                pool,
+                member_row,
+                vol_row,
+                trade_row,
+                risk_row,
+                |f, col| extra_values[f][extra_row + col],
+                &mut daily,
+                &mut section,
+                valid_row,
+                out_row,
+            );
         }
         if let Some(pool) = pool {
             for (k, member) in grid.members.iter_mut().enumerate() {
@@ -317,6 +286,315 @@ impl FeatureGrid {
     }
 }
 
+struct DayFeatureRow {
+    members: Vec<bool>,
+    valid: Vec<bool>,
+    values: Vec<f32>,
+}
+
+const ROLLING_CHUNK_DAYS: usize = 64;
+
+pub(crate) struct RollingFeatureWindow<'a> {
+    panel: &'a MarketPanel,
+    mask: &'a UniverseMask,
+    pool: Option<&'a SamplePool>,
+    config: &'a GruTrainConfig,
+    streams: Vec<FactorStream<'a>>,
+    builtin: bool,
+    builtin_count: usize,
+    features: usize,
+    securities: usize,
+    rows: usize,
+    origin: usize,
+    next_row: usize,
+    base_row: usize,
+    window: VecDeque<DayFeatureRow>,
+    daily: Vec<f64>,
+    section: Vec<(usize, f64)>,
+}
+
+impl<'a> RollingFeatureWindow<'a> {
+    pub(crate) fn new(
+        panel: &'a MarketPanel,
+        mask: &'a UniverseMask,
+        extras: &[CheckedFactor],
+        config: &'a GruTrainConfig,
+        origin: usize,
+        pool: Option<&'a SamplePool>,
+    ) -> Result<Self, GruError> {
+        config.validate(extras.len())?;
+        if config.sample_filter.is_some() != pool.is_some() {
+            return Err(GruError::Data(
+                "sample_filter requires the matching market view".into(),
+            ));
+        }
+        let rows = panel.dates.len();
+        let securities = panel.securities.len();
+        if origin > rows {
+            return Err(GruError::Data("feature origin exceeds panel rows".into()));
+        }
+        let builtin_count = match config.feature_set {
+            BuiltinFeatureSet::None => 0,
+            BuiltinFeatureSet::OhlcvBasic => OHLCV_BASIC_FEATURES.len(),
+            BuiltinFeatureSet::PriceVolumeStd => {
+                OHLCV_BASIC_FEATURES.len() + PRICE_VOLUME_EXTRA_FEATURES.len()
+            }
+        };
+        let features = builtin_count + extras.len();
+        let cells = rows
+            .checked_mul(securities)
+            .ok_or_else(|| GruError::Data("panel size overflow".into()))?;
+        let builtin = config.feature_set != BuiltinFeatureSet::None;
+        if mask.rows() != rows
+            || mask.cols() != securities
+            || panel.trade_status.len() != cells
+            || panel.risk_status.len() != cells
+            || feature_fields(config.feature_set, &[]).iter().any(|field| {
+                panel
+                    .loaded
+                    .numeric
+                    .get(field)
+                    .is_none_or(|v| v.len() != cells)
+            })
+        {
+            return Err(GruError::Data(
+                "incompatible market panel dimensions".into(),
+            ));
+        }
+        let streams = extras
+            .iter()
+            .map(|extra| FactorStream::new(extra, panel, mask, origin))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            panel,
+            mask,
+            pool,
+            config,
+            streams,
+            builtin,
+            builtin_count,
+            features,
+            securities,
+            rows,
+            origin,
+            next_row: origin,
+            base_row: origin,
+            window: VecDeque::new(),
+            daily: vec![f64::NAN; securities * features],
+            section: Vec::with_capacity(securities),
+        })
+    }
+
+    pub(crate) fn any_depends_on_start(&self) -> bool {
+        self.streams.iter().any(FactorStream::depends_on_start)
+    }
+
+    pub(crate) fn feature_count(&self) -> usize {
+        self.features
+    }
+
+    pub(crate) fn advance_to(
+        &mut self,
+        target_end_row: usize,
+        threads: usize,
+        stop: &AtomicBool,
+    ) -> Result<(), GruError> {
+        let target = target_end_row.min(self.rows);
+        while self.next_row < target {
+            if stop.load(Ordering::Acquire) {
+                return Err(GruError::Cancelled);
+            }
+            let chunk_start = self.next_row;
+            let chunk_end = target.min(chunk_start + ROLLING_CHUNK_DAYS);
+            let extra_chunks: Vec<Vec<f64>> = if threads > 1 && self.streams.len() > 1 {
+                qsuite_eval::evaluate_batch(self.streams.iter_mut().collect(), threads, |stream| {
+                    stream.advance(chunk_end)
+                })
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?
+            } else {
+                self.streams
+                    .iter_mut()
+                    .map(|stream| stream.advance(chunk_end))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let volume = &self.panel.loaded.numeric[&AdjVolume];
+            for day in chunk_start..chunk_end {
+                let extra_row = (day - chunk_start) * self.securities;
+                let mut members = self.mask.row(day).to_vec();
+                let mut valid = vec![false; self.securities];
+                let mut values = vec![0.0_f32; self.securities * self.features];
+                fill_day_features(
+                    self.panel,
+                    day,
+                    self.config,
+                    self.builtin,
+                    self.builtin_count,
+                    self.features,
+                    self.pool,
+                    &members,
+                    volume.row(day),
+                    self.panel.trade_status.row(day),
+                    self.panel.risk_status.row(day),
+                    |f, col| extra_chunks[f][extra_row + col],
+                    &mut self.daily,
+                    &mut self.section,
+                    &mut valid,
+                    &mut values,
+                );
+                if let Some(pool) = self.pool {
+                    let base = day * self.securities;
+                    for (col, m) in members.iter_mut().enumerate() {
+                        *m &= pool.predicts(base + col);
+                    }
+                }
+                self.window.push_back(DayFeatureRow {
+                    members,
+                    valid,
+                    values,
+                });
+            }
+            self.next_row = chunk_end;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_before(&mut self, min_keep_row: usize) {
+        let keep = min_keep_row.max(self.base_row);
+        let drop_count = keep.saturating_sub(self.base_row).min(self.window.len());
+        for _ in 0..drop_count {
+            self.window.pop_front();
+        }
+        self.base_row += drop_count;
+    }
+
+    fn day_row(&self, day: usize) -> Option<&DayFeatureRow> {
+        let idx = day.checked_sub(self.base_row)?;
+        self.window.get(idx)
+    }
+
+    pub(crate) fn sequence_members(&self, day: usize) -> impl Iterator<Item = usize> + '_ {
+        let start = day.saturating_add(1).saturating_sub(self.config.seq_len);
+        let ok = day < self.rows
+            && day + 1 >= self.config.seq_len
+            && start.max(self.origin) >= self.base_row
+            && day < self.next_row;
+        let length = if ok { self.securities } else { 0 };
+        let seq_len = self.config.seq_len;
+        let ratio = self.config.min_valid_steps_ratio;
+        (0..length).filter(move |&col| {
+            let Some(today) = self.day_row(day) else {
+                return false;
+            };
+            if !today.members[col] {
+                return false;
+            }
+            let valid_steps = (day + 1 - seq_len..=day)
+                .filter(|&row| self.day_row(row).is_some_and(|r| r.valid[col]))
+                .count();
+            valid_steps as f64 / seq_len as f64 >= ratio
+        })
+    }
+
+    pub(crate) fn sequence_window(&self, day: usize) -> SequenceBatch {
+        self.window_filter(day, |_| true)
+    }
+
+    pub(crate) fn window_filter(
+        &self,
+        day: usize,
+        include: impl Fn(usize) -> bool,
+    ) -> SequenceBatch {
+        let mut batch = SequenceBatch {
+            securities: Vec::new(),
+            values: Vec::new(),
+            steps: self.config.seq_len,
+            features: self.features,
+        };
+        if day + 1 < self.config.seq_len {
+            return batch;
+        }
+        let start = day + 1 - self.config.seq_len;
+        for col in self.sequence_members(day).filter(|&col| include(col)) {
+            batch.securities.push(col);
+            for row in start..=day {
+                if row < self.origin {
+                    batch.values.resize(batch.values.len() + self.features, 0.0);
+                } else {
+                    let r = self.day_row(row).expect("rolling window row retained");
+                    batch.values.extend_from_slice(
+                        &r.values[col * self.features..(col + 1) * self.features],
+                    );
+                }
+            }
+        }
+        batch
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn fill_day_features(
+    panel: &MarketPanel,
+    day: usize,
+    config: &GruTrainConfig,
+    builtin: bool,
+    builtin_count: usize,
+    features: usize,
+    pool: Option<&SamplePool>,
+    member_row: &[bool],
+    vol_row: &[f64],
+    trade_row: &[Option<TradeStatus>],
+    risk_row: &[Option<RiskStatus>],
+    extra_at: impl Fn(usize, usize) -> f64,
+    daily: &mut [f64],
+    section: &mut Vec<(usize, f64)>,
+    valid_row: &mut [bool],
+    out_row: &mut [f32],
+) {
+    let securities = panel.securities.len();
+    daily.fill(f64::NAN);
+    for (col, security) in panel.securities.iter().enumerate() {
+        if !member_row[col]
+            || (pool.is_none() && risk_row[col] != Some(RiskStatus::Normal))
+            || trade_row[col] != Some(TradeStatus::Trading)
+            || !vol_row[col].is_finite()
+            || vol_row[col] <= 0.0
+            || security
+                .delist_date
+                .is_some_and(|date| panel.dates[day] >= date)
+        {
+            continue;
+        }
+        let raw = &mut daily[col * features..(col + 1) * features];
+        if builtin {
+            builtin_features(raw, panel, day, col, config.feature_set);
+        }
+        for (f, slot) in raw[builtin_count..].iter_mut().enumerate() {
+            *slot = extra_at(f, col);
+        }
+        valid_row[col] = raw.iter().any(|value| value.is_finite());
+    }
+    for feature in 0..features {
+        section.clear();
+        section.extend((0..securities).filter_map(|col| {
+            let raw = daily[col * features + feature];
+            raw.is_finite().then_some((col, raw))
+        }));
+        if let Some(reference) = pool.filter(|p| p.policy.rank_within_filtered) {
+            let ref_row = &reference.members[day * securities..(day + 1) * securities];
+            preprocess_section(section, config.preprocess, Some(&|col| ref_row[col]));
+        } else {
+            preprocess_section(section, config.preprocess, None);
+        }
+        for &(col, value) in section.iter() {
+            let value = value as f32;
+            if value.is_finite() {
+                out_row[col * features + feature] = value;
+            }
+        }
+    }
+}
+
 fn positive_ratio(a: f64, b: f64) -> f64 {
     if a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite() {
         a / b
@@ -340,19 +618,18 @@ fn builtin_features(
     col: usize,
     set: BuiltinFeatureSet,
 ) {
-    let width = panel.securities.len();
-    let cell = day * width + col;
     let closes = &panel.loaded.numeric[&AdjClose];
-    let close = closes[cell];
-    let high = panel.loaded.numeric[&AdjHigh][cell];
-    let low = panel.loaded.numeric[&AdjLow][cell];
+    let close_row = closes.row(day);
+    let close = close_row[col];
+    let high = panel.loaded.numeric[&AdjHigh].row(day)[col];
+    let low = panel.loaded.numeric[&AdjLow].row(day)[col];
     let previous_close = |lag| {
         day.checked_sub(lag)
-            .map_or(f64::NAN, |row| closes[row * width + col])
+            .map_or(f64::NAN, |row| closes.row(row)[col])
     };
     let prev = previous_close(1);
     out[0] = positive_ratio(close, prev).ln();
-    out[1] = positive_ratio(close, panel.loaded.numeric[&AdjOpen][cell]) - 1.0;
+    out[1] = positive_ratio(close, panel.loaded.numeric[&AdjOpen].row(day)[col]) - 1.0;
     out[2] = positive_ratio(high, close) - 1.0;
     out[3] = positive_ratio(low, close) - 1.0;
     out[4] = if prev > 0.0 && high > 0.0 && low > 0.0 {
@@ -360,16 +637,12 @@ fn builtin_features(
     } else {
         f64::NAN
     };
-    out[5] = positive_ratio(panel.loaded.numeric[&AdjVwap][cell], close) - 1.0;
+    out[5] = positive_ratio(panel.loaded.numeric[&AdjVwap].row(day)[col], close) - 1.0;
     if day > 0 {
-        out[6] = log_change(
-            panel.loaded.numeric[&AdjVolume][cell],
-            panel.loaded.numeric[&AdjVolume][cell - width],
-        );
-        out[7] = log_change(
-            panel.loaded.numeric[&Amount][cell],
-            panel.loaded.numeric[&Amount][cell - width],
-        );
+        let vol = &panel.loaded.numeric[&AdjVolume];
+        let amt = &panel.loaded.numeric[&Amount];
+        out[6] = log_change(vol.row(day)[col], vol.row(day - 1)[col]);
+        out[7] = log_change(amt.row(day)[col], amt.row(day - 1)[col]);
     }
     if set == BuiltinFeatureSet::PriceVolumeStd {
         for (offset, period) in [5, 20].into_iter().enumerate() {
@@ -382,9 +655,9 @@ fn builtin_features(
             out[12 + offset] =
                 (returns.map(|ret| (ret - mean).powi(2)).sum::<f64>() / period as f64).sqrt();
         }
-        let cap = panel.loaded.numeric[&CircCap][cell];
+        let cap = panel.loaded.numeric[&CircCap].row(day)[col];
         if cap > 0.0 && cap.is_finite() {
-            out[14] = panel.loaded.numeric[&Amount][cell] / cap;
+            out[14] = panel.loaded.numeric[&Amount].row(day)[col] / cap;
             out[15] = cap.ln();
         }
     }

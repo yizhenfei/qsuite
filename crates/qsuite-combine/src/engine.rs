@@ -693,7 +693,8 @@ pub fn predict_combo_signals(
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
 ) -> Result<Signals, CombineError> {
-    predict_combo_signals_cancellable(
+    let stop = AtomicBool::new(false);
+    predict_combo_signals_impl(
         store,
         start,
         end,
@@ -704,7 +705,8 @@ pub fn predict_combo_signals(
         factor_specs,
         fold_models,
         library_path,
-        &AtomicBool::new(false),
+        None,
+        &stop,
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -721,44 +723,19 @@ pub fn predict_combo_signals_cancellable(
     library_path: Option<&Path>,
     stop: &AtomicBool,
 ) -> Result<Signals, CombineError> {
-    check_cancelled(stop)?;
-    if factor_specs.len() < 2 {
-        return Err(CombineError::InvalidConfig(
-            "at least two input factors are required".into(),
-        ));
-    }
-    if fold_models.is_empty() {
-        return Err(CombineError::InvalidConfig(
-            "at least one fold model is required".into(),
-        ));
-    }
-    let checked = factor_specs
-        .iter()
-        .map(check_factor)
-        .collect::<Result<Vec<_>, _>>()?;
-    let warmup = checked
-        .iter()
-        .map(|factor| factor.warmup_days)
-        .max()
-        .unwrap_or(0);
-    let view = store.prepare(&DataRequest {
-        eval_start: start,
-        eval_end: Some(end),
-        warmup_days: warmup,
-        universe: universe.clone(),
+    predict_combo_signals_impl(
+        store,
+        start,
+        end,
+        universe,
         benchmark,
         min_list_days,
-        fields: FieldSet::from_batch(&checked),
-        sim_context: None,
-    })?;
-    predict_on_view_with_runtime(
-        view,
         preprocess,
-        &checked,
+        factor_specs,
         fold_models,
         library_path,
         None,
-        || stop.load(Ordering::Acquire),
+        stop,
     )
 }
 #[expect(clippy::too_many_arguments)]
@@ -776,10 +753,48 @@ pub fn predict_combo_signals_with_threads(
     compute_threads: Option<usize>,
     stop: &AtomicBool,
 ) -> Result<Signals, CombineError> {
-    if stop.load(Ordering::Acquire) {
-        return Err(CombineError::Cancelled);
+    predict_combo_signals_impl(
+        store,
+        start,
+        end,
+        universe,
+        benchmark,
+        min_list_days,
+        preprocess,
+        input_specs,
+        fold_models,
+        library_path,
+        compute_threads,
+        stop,
+    )
+}
+#[expect(clippy::too_many_arguments)]
+fn predict_combo_signals_impl(
+    store: &mut DataEngine,
+    start: TradeDate,
+    end: TradeDate,
+    universe: &UniverseSpec,
+    benchmark: Option<SecurityId>,
+    min_list_days: i32,
+    preprocess: impl Into<crate::Projection>,
+    factor_specs: &[FactorSpec],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stop: &AtomicBool,
+) -> Result<Signals, CombineError> {
+    check_cancelled(stop)?;
+    if factor_specs.len() < 2 {
+        return Err(CombineError::InvalidConfig(
+            "at least two input factors are required".into(),
+        ));
     }
-    let checked = input_specs
+    if fold_models.is_empty() {
+        return Err(CombineError::InvalidConfig(
+            "at least one fold model is required".into(),
+        ));
+    }
+    let checked = factor_specs
         .iter()
         .map(check_factor)
         .collect::<Result<Vec<_>, _>>()?;
@@ -1453,4 +1468,80 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn predict_combo_signals_with_threads_validates_before_prepare() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = DataEngine::new(qsuite_store::DataStore::new(dir.path()));
+    let start: TradeDate = "2024-01-02".parse().unwrap();
+    let end: TradeDate = "2024-01-10".parse().unwrap();
+    let one_spec = vec![FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap()];
+    let two_specs = vec![
+        FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap(),
+        FactorSpec::parse_toml("[steps]\noutput = 'open'").unwrap(),
+    ];
+    let dummy_fold = vec![FoldModelSnapshot {
+        fold_index: 0,
+        pred_start: start,
+        pred_end: end,
+        best_iteration: 1,
+        model_str: String::new(),
+    }];
+
+    // Pre-cancelled stops before DataEngine::prepare (which would return Store/ManifestNotFound).
+    let cancelled = AtomicBool::new(true);
+    let err = predict_combo_signals_with_threads(
+        &mut engine,
+        start,
+        end,
+        &UniverseSpec::AllStock,
+        None,
+        0,
+        FeaturePreprocess::CsRank,
+        &two_specs,
+        &dummy_fold,
+        None,
+        None,
+        &cancelled,
+    )
+    .unwrap_err();
+    assert!(matches!(err, CombineError::Cancelled), "got {err:?}");
+
+    // Fewer than two specs rejected before prepare.
+    let active = AtomicBool::new(false);
+    let err = predict_combo_signals_with_threads(
+        &mut engine,
+        start,
+        end,
+        &UniverseSpec::AllStock,
+        None,
+        0,
+        FeaturePreprocess::CsRank,
+        &one_spec,
+        &dummy_fold,
+        None,
+        None,
+        &active,
+    )
+    .unwrap_err();
+    assert!(matches!(err, CombineError::InvalidConfig(_)), "got {err:?}");
+
+    // Empty fold_models rejected before prepare.
+    let err = predict_combo_signals_with_threads(
+        &mut engine,
+        start,
+        end,
+        &UniverseSpec::AllStock,
+        None,
+        0,
+        FeaturePreprocess::CsRank,
+        &two_specs,
+        &[],
+        None,
+        None,
+        &active,
+    )
+    .unwrap_err();
+    assert!(matches!(err, CombineError::InvalidConfig(_)), "got {err:?}");
 }

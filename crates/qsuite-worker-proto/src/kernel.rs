@@ -984,20 +984,16 @@ impl KernelSession<'_> {
                 check_stop(stop)?;
                 let ctx = EvalContext(&view);
                 if refresh {
-                    let panel = ctx.extract_neutralized_panel(&s, &eval)?;
+                    let checked = check_factor(&s)?;
+                    let signal =
+                        qsuite_factor::evaluate_on_panel(&checked, ctx.panel_view(), ctx.mask())?
+                            .values;
                     check_stop(stop)?;
-                    let fingerprint = ctx.fingerprint_from_panel(&panel, &eval, &fp);
+                    let (panel, fingerprint) =
+                        ctx.dedup_panel_and_fingerprint(&signal, checked.warmup_days, &eval, &fp)?;
                     check_stop(stop)?;
                     let source = RecomputedPanelSource::new(view.manifest_id(), &view, &raw_toml);
-                    Ok((
-                        id,
-                        fingerprint,
-                        Some((
-                            check_factor(&s)?.expr_hash,
-                            DedupRankPanel::new(Arc::new(panel)),
-                            source,
-                        )),
-                    ))
+                    Ok((id, fingerprint, Some((checked.expr_hash, panel, source))))
                 } else {
                     let fingerprint = ctx.extract_fingerprint(&s, &eval, &fp)?;
                     check_stop(stop)?;
@@ -2110,7 +2106,8 @@ mod broker_tests {
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 0,
             input_exprs: (0..inputs).map(|i| format!("close + {i}")).collect(),
-            fold_models: vec![],
+            model_sha256: "0".repeat(64),
+            model_blob: BlobRef { offset: 0, len: 0 },
         };
         let with_lgbm = |inputs: usize| {
             make_req(vec![WireBacktestFactor {

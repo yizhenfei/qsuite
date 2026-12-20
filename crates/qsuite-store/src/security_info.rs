@@ -201,6 +201,10 @@ pub fn read_security_info_parquet(path: &Path) -> Result<Vec<SecurityInfo>, Stor
     read_rows(path, schema(), decode, validate_security_info_table)
 }
 
+pub(crate) fn read_security_info_file(file: File) -> Result<Vec<SecurityInfo>, StoreError> {
+    read_rows_with_schemas_file(file, &[schema()], decode, validate_security_info_table)
+}
+
 pub(crate) fn read_rows<T>(
     path: &Path,
     schema: Schema,
@@ -222,12 +226,32 @@ pub(crate) fn read_rows_with_schemas<T>(
     Ok(rows)
 }
 
+pub(crate) fn read_rows_with_schemas_file<T>(
+    file: File,
+    schemas: &[Schema],
+    decode: impl Fn(&RecordBatch, &mut Vec<T>) -> Result<(), StoreError>,
+    validate: impl Fn(&[T]) -> Result<(), StoreError>,
+) -> Result<Vec<T>, StoreError> {
+    let mut rows = Vec::new();
+    scan_parquet_batches_file(file, schemas, |batch| decode(batch, &mut rows))?;
+    validate(&rows)?;
+    Ok(rows)
+}
+
 pub(crate) fn scan_parquet_batches(
     path: &Path,
     schemas: &[Schema],
+    on_batch: impl FnMut(&RecordBatch) -> Result<(), StoreError>,
+) -> Result<u64, StoreError> {
+    scan_parquet_batches_file(File::open(path)?, schemas, on_batch)
+}
+
+pub(crate) fn scan_parquet_batches_file(
+    file: File,
+    schemas: &[Schema],
     mut on_batch: impl FnMut(&RecordBatch) -> Result<(), StoreError>,
 ) -> Result<u64, StoreError> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     if !schemas
         .iter()
         .any(|schema| builder.schema().fields() == schema.fields())

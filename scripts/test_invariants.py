@@ -113,9 +113,7 @@ struct Payload {
         scan = guards["unskipped_blobs"]
         self.assertEqual(scan(sample, False), {"Payload.leak", "Payload.more"})
         self.assertEqual(scan("struct Wire { bytes: Vec<u8> }", True), {"Wire.bytes"})
-        self.assertTrue(
-            any("#89" in err for err in guards["check_binary_attachments"]())
-        )
+        self.assertEqual(guards["check_binary_attachments"](), [])
 
     def test_protocol_rejects_untagged_payloads_and_preserves_only_registered_exception(
         self,
@@ -124,7 +122,9 @@ struct Payload {
         gru = "crates/qsuite-factor-types/src/gru.rs"
         prefix = "#[derive(Serialize, Deserialize)]\n"
         self.write(
-            gru, prefix + "struct GruModelEntry { pub safetensors_bytes: Vec<u8> }"
+            gru,
+            prefix
+            + "struct GruModelEntry { #[serde(skip)] pub safetensors_bytes: Vec<u8> }",
         )
         scan = guards["check_binary_attachments"]
         for declaration, names in (
@@ -148,11 +148,10 @@ struct Payload {
         self.write(path, prefix + "struct Data(#[serde(skip)] pub Vec<u8>);")
         self.write(
             gru,
-            prefix
-            + "struct GruModelEntry { #[serde(skip)] pub safetensors_bytes: Vec<u8> }",
+            prefix + "struct GruModelEntry { pub safetensors_bytes: Vec<u8> }",
         )
         self.assertEqual(len(scan()), 1)
-        self.assertIn("#89", scan()[0])
+        self.assertIn("GruModelEntry.safetensors_bytes", scan()[0])
 
     def test_skip_applies_to_only_the_annotated_field_or_variant(self):
         sample = """

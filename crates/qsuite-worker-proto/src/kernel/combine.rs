@@ -86,10 +86,30 @@ impl KernelSession<'_> {
             }),
         )?;
         check_stop(stop)?;
+        let fold_models = std::mem::take(&mut report.fold_models);
+        let fold_summaries = fold_models
+            .iter()
+            .map(|m| qsuite_factor_types::combine::LgbmFoldMeta {
+                fold_index: m.fold_index,
+                pred_start: m.pred_start,
+                pred_end: m.pred_end,
+                best_iteration: m.best_iteration,
+            })
+            .collect();
+        let blobs = qsuite_factor_types::combine::encode_fold_models_blob(&fold_models)
+            .map_err(|e| ProtoError::Parse(e.to_string()))?;
+        let model_sha256 = sha256_hex(&blobs);
+        let model_blob = BlobRef {
+            offset: 0,
+            len: u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?,
+        };
         Ok(RunCombineOutput {
             panel_scope,
-            fold_models: std::mem::take(&mut report.fold_models),
             report,
+            fold_summaries,
+            model_sha256,
+            model_blob,
+            blobs,
         })
     }
     pub(super) fn eval_lgbm(
@@ -97,6 +117,23 @@ impl KernelSession<'_> {
         req: EvalLgbmRequest,
         stop: &AtomicBool,
     ) -> Result<EvalLgbmOutput, ProtoError> {
+        let model_bytes = req.model_blob.bytes(&req.blobs)?;
+        verify_blob_sha256(model_bytes, &req.model_sha256)?;
+        let fold_models = qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
+            .map_err(|e| {
+                ProtoError::Invalid(if e.to_string().contains("empty") {
+                    "empty fold models"
+                } else {
+                    "invalid fold models blob"
+                })
+            })?;
+        if fold_models.is_empty()
+            || req
+                .fold_count
+                .is_some_and(|expected| fold_models.len() != expected)
+        {
+            return Err(ProtoError::Invalid("fold model count mismatch"));
+        }
         let eval = segment_config(
             self.data,
             req.segment_start,
@@ -126,7 +163,7 @@ impl KernelSession<'_> {
                 sampling: req.sampling,
             },
             &checked,
-            &req.fold_models,
+            &fold_models,
             self.lgbm_library_path,
             Some(threads),
             || stop.load(Ordering::Acquire),

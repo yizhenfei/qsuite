@@ -1,6 +1,6 @@
 use super::*;
 use qsuite_core::{IndexConstituent, SecurityInfo, SecurityType, TradeStatus};
-use qsuite_factor::ColumnBuffer;
+use qsuite_factor::{BoolVal, ColumnBuffer};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn base_member(
@@ -237,6 +237,9 @@ impl Layout {
             projection,
         }
     }
+    pub fn has_projection(&self) -> bool {
+        self.projection.is_some()
+    }
     fn column<T: Copy>(
         &self,
         is_series: bool,
@@ -287,6 +290,42 @@ impl Layout {
             subindustry_group: self.column(false, |k| bases[k].subindustry_group.clone()),
         }
     }
+    pub fn field_column(
+        &self,
+        blocks: &HashMap<BlockKey, Arc<FieldBlock>>,
+        field: qsuite_factor::BuiltinField,
+        benchmark: SecurityId,
+    ) -> ColumnBuffer<f64> {
+        self.column(series(field), |k| {
+            let (FieldBlock::Numeric(v) | FieldBlock::Series(v)) =
+                blocks[&BlockKey::new(k, field, benchmark)].as_ref()
+            else {
+                unreachable!()
+            };
+            v.clone()
+        })
+    }
+    pub fn bool_column(
+        &self,
+        blocks: &HashMap<BlockKey, Arc<FieldBlock>>,
+        field: qsuite_factor::BuiltinField,
+        benchmark: SecurityId,
+    ) -> ColumnBuffer<BoolVal> {
+        self.column(false, |k| {
+            let FieldBlock::Boolean(v) = blocks[&BlockKey::new(k, field, benchmark)].as_ref()
+            else {
+                unreachable!()
+            };
+            v.clone()
+        })
+    }
+    pub fn raw_sim_column(
+        &self,
+        blocks: &HashMap<RawSimKey, Arc<[f64]>>,
+        col: RawSimCol,
+    ) -> ColumnBuffer<f64> {
+        self.column(false, |k| blocks[&RawSimKey::new(k, col)].clone())
+    }
     pub fn attach(
         &self,
         panel: &mut MarketPanel,
@@ -297,26 +336,16 @@ impl Layout {
         let block = |key: &BaseKey| blocks[&BlockKey::new(key, field, benchmark)].as_ref();
         match block(&self.keys[0][0]) {
             FieldBlock::Boolean(_) => {
-                panel.loaded.boolean.insert(
-                    field,
-                    self.column(false, |k| {
-                        let FieldBlock::Boolean(v) = block(k) else {
-                            unreachable!()
-                        };
-                        v.clone()
-                    }),
-                );
+                panel
+                    .loaded
+                    .boolean
+                    .insert(field, self.bool_column(blocks, field, benchmark));
             }
             _ => {
-                panel.loaded.numeric.insert(
-                    field,
-                    self.column(series(field), |k| {
-                        let (FieldBlock::Numeric(v) | FieldBlock::Series(v)) = block(k) else {
-                            unreachable!()
-                        };
-                        v.clone()
-                    }),
-                );
+                panel
+                    .loaded
+                    .numeric
+                    .insert(field, self.field_column(blocks, field, benchmark));
             }
         }
     }

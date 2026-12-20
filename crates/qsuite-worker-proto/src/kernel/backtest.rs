@@ -347,8 +347,11 @@ impl KernelSession<'_> {
                         train_benchmark,
                         train_min_list_days,
                         input_exprs,
-                        fold_models,
+                        model_sha256,
+                        model_blob,
                     } => {
+                        let model_bytes = model_blob.bytes(&attachments)?;
+                        verify_blob_sha256(model_bytes, &model_sha256)?;
                         let specs = input_exprs
                             .iter()
                             .map(|s| FactorSpec::parse_toml(s))
@@ -368,7 +371,7 @@ impl KernelSession<'_> {
                             train_min_list_days,
                             &checked,
                             &input_exprs,
-                            &fold_models,
+                            &model_sha256,
                         );
                         let mut last_hb: Option<Instant> = None;
                         let mut fold_cb = |k: usize, n: usize| {
@@ -390,6 +393,11 @@ impl KernelSession<'_> {
                                     .filter(|_| reserve_bytes > 0)
                                     .map(|a| a.reserve_private(reserve_bytes))
                                     .transpose()?;
+                                let fold_models =
+                                    qsuite_factor_types::combine::decode_fold_models_blob(
+                                        model_bytes,
+                                    )
+                                    .map_err(|e| ProtoError::Parse(e.to_string()))?;
                                 let warmup =
                                     checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
                                 let mut data = sessions.open();
@@ -435,9 +443,11 @@ impl KernelSession<'_> {
                         train_min_list_days,
                         gru_config,
                         extra_factors,
+                        model_sha256,
                         model_blob,
                     } => {
                         let model_bytes = model_blob.bytes(&attachments)?;
+                        verify_blob_sha256(model_bytes, &model_sha256)?;
                         let key = BacktestSignalKey::for_gru(
                             manifest_id.clone(),
                             start,
@@ -449,7 +459,7 @@ impl KernelSession<'_> {
                             gru_backend,
                             &gru_config,
                             &extra_factors,
-                            model_bytes,
+                            &model_sha256,
                         );
                         let mut last_hb: Option<Instant> = None;
                         let mut fold_cb = |k: usize, n: usize| {

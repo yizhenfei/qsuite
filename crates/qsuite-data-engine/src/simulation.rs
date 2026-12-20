@@ -1,18 +1,18 @@
 use super::{
-    ContextLoadTiming, DataEngineError, DataView, NeutralizeMode, Restrictions, SimContextRequest,
-    dur_us, quotes,
+    BlockKey, ContextLoadTiming, DataEngineError, DataView, ExecPriceMode, FieldBlock, Layout,
+    NeutralizeMode, RawSimCol, RawSimKey, Restrictions, SimContextRequest, dur_us, quotes,
 };
-use crate::{
-    ExecPriceMode,
-    panel::{Bars, visit},
-};
-use qsuite_core::TradeStatus;
-use qsuite_factor::{BuiltinField::*, MISSING_GROUP};
-use std::time::Instant;
+use qsuite_core::{SecurityId, TradeStatus};
+use qsuite_factor::{BoolVal, BuiltinField::*, MISSING_GROUP};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_sim(
     view: &mut DataView,
-    store: &qsuite_store::DataStore,
+    layout: &Layout,
+    blocks: &HashMap<BlockKey, Arc<FieldBlock>>,
+    raw_sim: &HashMap<RawSimKey, Arc<[f64]>>,
+    benchmark: SecurityId,
     sim: SimContextRequest,
     projection: bool,
     timing: &mut ContextLoadTiming,
@@ -78,65 +78,70 @@ pub(super) fn build_sim(
             }
         }
     };
-    let mut names = vec![
-        "close",
-        "volume",
-        "has_price_limit",
-        "limit_up",
-        "limit_down",
-    ];
-    match sim.exec_price {
-        ExecPriceMode::Open => names.push("open"),
-        ExecPriceMode::Vwap => names.extend(["amount", "low", "high"]),
-    }
-    visit(
-        store,
-        &panel.dates,
-        &panel.securities,
-        &names,
-        |batch, rows| {
-            let bars = Bars::new(batch)?;
-            for &(i, k) in rows {
-                let (row, col) = (k / n, k % n);
-                if panel.trade_status.row(row)[col] != Some(TradeStatus::Trading)
-                    || bars.volume(i) <= 0
-                {
-                    continue;
-                }
-                if row < exec_start {
-                    prior[col] = Some(row);
-                } else {
-                    first_trade[col] = first_trade[col].min(row);
-                }
-                for gap in cursor[col]..row {
-                    write(gap, col, last[col], None);
-                }
-                let factor = panel.adj_factor.row(row)[col];
-                last[col] = bars.value(AdjClose, i, factor);
-                if row < quote_start {
-                    continue;
-                }
-                let (price, low, high) = match sim.exec_price {
-                    ExecPriceMode::Open => {
-                        let open = bars.value(AdjOpen, i, 1.0);
-                        (bars.value(AdjOpen, i, factor), open, open)
-                    }
-                    ExecPriceMode::Vwap => (
-                        bars.value(AdjVwap, i, factor),
-                        bars.value(AdjLow, i, 1.0),
-                        bars.value(AdjHigh, i, 1.0),
-                    ),
-                };
-                let flags = (
-                    bars.limited(i) && quotes::at_upper(low, bars.value(LimitUp, i, 1.0)),
-                    bars.limited(i) && quotes::at_lower(high, bars.value(LimitDown, i, 1.0)),
-                );
-                write(row, col, price, Some(flags));
-                cursor[col] = row + 1;
+    let adj_close = layout.field_column(blocks, AdjClose, benchmark);
+    let adj_volume = layout.field_column(blocks, AdjVolume, benchmark);
+    let has_limit = layout.bool_column(blocks, HasPriceLimit, benchmark);
+    let limit_up = layout.field_column(blocks, LimitUp, benchmark);
+    let limit_down = layout.field_column(blocks, LimitDown, benchmark);
+    let (exec_col, raw_low, raw_high) = match sim.exec_price {
+        ExecPriceMode::Open => {
+            let open = layout.raw_sim_column(raw_sim, RawSimCol::Open);
+            (
+                layout.field_column(blocks, AdjOpen, benchmark),
+                open.clone(),
+                open,
+            )
+        }
+        ExecPriceMode::Vwap => (
+            layout.field_column(blocks, AdjVwap, benchmark),
+            layout.raw_sim_column(raw_sim, RawSimCol::Low),
+            layout.raw_sim_column(raw_sim, RawSimCol::High),
+        ),
+    };
+    for row in 0..end {
+        let date = panel.dates[row];
+        let trade_row = panel.trade_status.row(row);
+        let close_row = adj_close.row(row);
+        let vol_row = adj_volume.row(row);
+        let has_limit_row = has_limit.row(row);
+        let limit_up_row = limit_up.row(row);
+        let limit_down_row = limit_down.row(row);
+        let exec_row = exec_col.row(row);
+        let low_row = raw_low.row(row);
+        let high_row = raw_high.row(row);
+        for col in 0..n {
+            let s = &panel.securities[col];
+            if date < s.list_date
+                || s.delist_date.is_some_and(|d| date >= d)
+                || trade_row[col] != Some(TradeStatus::Trading)
+            {
+                continue;
             }
-            Ok(())
-        },
-    )?;
+            let vol = vol_row[col];
+            if !vol.is_finite() || vol <= 0.0 {
+                continue;
+            }
+            if row < exec_start {
+                prior[col] = Some(row);
+            } else {
+                first_trade[col] = first_trade[col].min(row);
+            }
+            for gap in cursor[col]..row {
+                write(gap, col, last[col], None);
+            }
+            last[col] = close_row[col];
+            if row < quote_start {
+                continue;
+            }
+            let limited = has_limit_row[col] == BoolVal::True;
+            let flags = (
+                limited && quotes::at_upper(low_row[col], limit_up_row[col]),
+                limited && quotes::at_lower(high_row[col], limit_down_row[col]),
+            );
+            write(row, col, exec_row[col], Some(flags));
+            cursor[col] = row + 1;
+        }
+    }
     for col in 0..n {
         for gap in cursor[col]..end {
             write(gap, col, last[col], None);

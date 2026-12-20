@@ -93,9 +93,11 @@ impl<'a> ProgressEmitter<'a> {
 }
 
 use crate::{
-    FeatureGrid, GruError, GruFoldSummary, GruHyperParams, GruLoss, GruModel, GruModelEntry,
-    GruSeedSummary, GruTrainConfig, LabelMode, SequenceBatch, features::feature_fields,
-    model::clip_gradients, required_warmup_days, resolve_device,
+    GruError, GruFoldSummary, GruHyperParams, GruLoss, GruModel, GruModelEntry, GruSeedSummary,
+    GruTrainConfig, LabelMode, SequenceBatch,
+    features::{RollingFeatureWindow, feature_fields},
+    model::clip_gradients,
+    required_warmup_days, resolve_device,
 };
 
 #[derive(Debug)]
@@ -279,8 +281,8 @@ fn train_checked(
     )?;
     let device = resolve_device(config.gru.device)?;
     let pool = ctx.sample_pool(config.walk_forward().sampling(), true)?;
-    let grid =
-        FeatureGrid::build_with_pool(panel, ctx.mask(), extras, config, 0, Some(1), pool.as_ref())?;
+    let mut train_window =
+        RollingFeatureWindow::new(panel, ctx.mask(), extras, config, 0, pool.as_ref())?;
     let inference_warmup = gru_inference_warmup(config, extras.iter().map(|e| e.warmup_days));
     let first_obs_idx = ctx
         .obs_dates()
@@ -290,21 +292,22 @@ fn train_checked(
     let oos_feature_start = first_obs_idx
         .min(oos_start)
         .saturating_sub(config.seq_len.saturating_sub(1));
-    let oos_grid = (oos_feature_start > 0 && extras.iter().any(crate::features::factor_uses_sma))
+    let needs_oos_window = oos_feature_start > 0 && train_window.any_depends_on_start();
+    let mut oos_window = needs_oos_window
         .then(|| {
-            FeatureGrid::build_with_pool(
+            RollingFeatureWindow::new(
                 panel,
                 ctx.mask(),
                 extras,
                 config,
                 oos_feature_start,
-                Some(1),
                 pool.as_ref(),
             )
         })
         .transpose()?;
 
     let filtered = pool.is_some();
+    let label_rows = panel.dates.len() - feature_start;
     let members: Vec<_> = (feature_start..panel.dates.len())
         .flat_map(|day| {
             ctx.mask()
@@ -313,44 +316,20 @@ fn train_checked(
                 .enumerate()
                 .map(move |(col, &member)| {
                     member
-                        && (filtered
-                            || panel.risk_status[day * n + col] == Some(RiskStatus::Normal))
+                        && (filtered || panel.risk_status.row(day)[col] == Some(RiskStatus::Normal))
                 })
         })
         .collect();
-    let eligible = pool.as_ref().map(|pool| {
-        let mut allowed = vec![false; members.len()];
-        for day in feature_start..panel.dates.len() {
-            for col in grid.sequence_members(day) {
-                allowed[(day - feature_start) * n + col] = pool.label(day * n + col);
-            }
-        }
-        allowed
-    });
-    let labels = forward_labels(
-        &members,
-        n,
-        &ctx.price_history,
-        config.label_horizon,
-        config.label_mode,
-        eligible.as_deref(),
-        config.rank_within_filtered.unwrap_or(true),
-    );
-    let usable: Vec<_> = if filtered {
-        labels
-            .chunks_exact(n)
-            .map(|row| row.iter().filter(|v| v.is_finite()).count())
-            .collect()
+    let mut labels = vec![f32::NAN; members.len()];
+    let mut usable = if filtered {
+        vec![0usize; label_rows]
     } else {
         Vec::new()
     };
-    drop(eligible);
-    let labeled = LabeledGrid {
-        grid: &grid,
-        labels: &labels,
-        feature_start,
-        securities: n,
-    };
+    let mut labels_built_until = 0usize;
+    let mut label_section = Vec::with_capacity(n);
+    let max_label_row = (ctx.price_history.len() / n).saturating_sub(1 + config.label_horizon);
+    let mut eligible_buf = if filtered { vec![false; n] } else { Vec::new() };
     let mut oos_signals = vec![f64::NAN; ctx.obs_dates().len() * n];
     let mut oos_predicted_cells = 0;
     let mut folds = Vec::new();
@@ -363,7 +342,59 @@ fn train_checked(
     let total_fold_seeds = folds_total.saturating_mul(seeds_total);
     let mut completed_fold_seeds = 0usize;
     let denom = total_fold_seeds.max(1) as f64;
-    for (fold_index, fold) in schedule.into_iter().enumerate() {
+    let seq_lookback = config.seq_len.saturating_sub(1);
+    let feature_count = train_window.feature_count();
+    for (fold_index, fold) in schedule.iter().enumerate() {
+        let train_end_rel = fold.valid.as_ref().map_or(fold.train.end, |v| v.end);
+        let train_req_end = feature_start + train_end_rel;
+        let pred_req_end = feature_start + fold.pred.end;
+        let window_end = if needs_oos_window {
+            train_req_end
+        } else {
+            train_req_end.max(pred_req_end)
+        };
+        train_window.advance_to(window_end, 1, stop)?;
+        if train_end_rel > labels_built_until {
+            let new_until = train_end_rel.min(label_rows);
+            for row in labels_built_until..new_until {
+                if row >= max_label_row {
+                    break;
+                }
+                let day = feature_start + row;
+                let eligible = pool.as_ref().map(|pool| {
+                    eligible_buf.fill(false);
+                    for col in train_window.sequence_members(day) {
+                        eligible_buf[col] = pool.label(day * n + col);
+                    }
+                    eligible_buf.as_slice()
+                });
+                fill_forward_label_row(
+                    &members[row * n..(row + 1) * n],
+                    n,
+                    &ctx.price_history,
+                    row,
+                    config.label_horizon,
+                    config.label_mode,
+                    eligible,
+                    config.rank_within_filtered.unwrap_or(true),
+                    &mut label_section,
+                    &mut labels[row * n..(row + 1) * n],
+                );
+                if filtered {
+                    usable[row] = labels[row * n..(row + 1) * n]
+                        .iter()
+                        .filter(|v| v.is_finite())
+                        .count();
+                }
+            }
+            labels_built_until = new_until;
+        }
+        let labeled = LabeledGrid {
+            grid: &train_window,
+            labels: &labels,
+            feature_start,
+            securities: n,
+        };
         let (train_days, train_samples) = labeled.usable_days(fold.train.clone(), config.gru.loss);
         let (valid_days, valid_samples) = fold.valid.clone().map_or((Vec::new(), 0), |days| {
             labeled.usable_days(days, config.gru.loss)
@@ -395,7 +426,7 @@ fn train_checked(
                 },
                 true,
             );
-            let model = GruModel::new(grid.feature_count(), &config.gru, seed, &device)?;
+            let model = GruModel::new(feature_count, &config.gru, seed, &device)?;
             let summary = fit_seed(
                 &model,
                 &labeled,
@@ -459,8 +490,13 @@ fn train_checked(
             true,
         );
         let mut pred_samples = 0;
-        let pred_grid = oos_grid.as_ref().unwrap_or(&grid);
-        for day in fold.pred {
+        let pred_grid = if let Some(oos) = oos_window.as_mut() {
+            oos.advance_to(pred_req_end, 1, stop)?;
+            &*oos
+        } else {
+            &train_window
+        };
+        for day in fold.pred.clone() {
             check_stop(stop)?;
             let target = (day - history) * n;
             pred_samples += predict_section(
@@ -491,6 +527,18 @@ fn train_checked(
             pred_samples,
             seeds,
         });
+        if let Some(next_fold) = schedule.get(fold_index + 1) {
+            let next_train_keep =
+                (feature_start + next_fold.train.start).saturating_sub(seq_lookback);
+            let next_pred_keep =
+                (feature_start + next_fold.pred.start).saturating_sub(seq_lookback);
+            if let Some(oos) = oos_window.as_mut() {
+                oos.release_before(next_pred_keep);
+                train_window.release_before(next_train_keep);
+            } else {
+                train_window.release_before(next_train_keep.min(next_pred_keep));
+            }
+        }
     }
     emitter.emit(
         GruTrainProgress {
@@ -524,7 +572,7 @@ fn train_checked(
 }
 
 struct LabeledGrid<'a> {
-    grid: &'a FeatureGrid,
+    grid: &'a RollingFeatureWindow<'a>,
     labels: &'a [f32],
     feature_start: usize,
     securities: usize,
@@ -943,13 +991,12 @@ pub fn predict_gru_signals_on_view_with_threads(
         .min(panel.eval_start_idx)
         .saturating_sub(config.seq_len.saturating_sub(1));
     let pool = view.sample_pool(config.walk_forward().sampling(), false)?;
-    let grid = FeatureGrid::build_with_pool(
+    let mut window = RollingFeatureWindow::new(
         panel,
         mask,
         extras,
         config,
         oos_feature_start,
-        Some(threads),
         pool.as_ref(),
     )?;
     let device = resolve_device(config.gru.device)?;
@@ -975,171 +1022,140 @@ pub fn predict_gru_signals_on_view_with_threads(
     }
     let active: Vec<(usize, Vec<(usize, usize)>)> = grouped.into_iter().collect();
     let total_active = active.len();
-    if matches!(device, Device::Cpu) && threads > 1 && total_active > 1 {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let next_ref = &next;
-        let active_ref = &active;
-        let folds_ref = &folds;
-        let grid_ref = &grid;
-        let workers = threads.min(total_active);
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        type FoldRows = Vec<(usize, Vec<f64>)>;
-        let results: Vec<Result<FoldRows, GruError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let tx = tx.clone();
-                    scope.spawn(move || {
-                        let mut out = Vec::new();
-                        loop {
-                            if stop.load(Ordering::Acquire) {
-                                return Err(GruError::Cancelled);
-                            }
-                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some((fold_idx, day_entries)) = active_ref.get(idx) else {
-                                break;
-                            };
-                            let models = folds_ref[*fold_idx]
-                                .1
-                                .iter()
-                                .map(|model| {
-                                    GruModel::from_bytes(
-                                        grid_ref.feature_count(),
-                                        &config.gru,
-                                        &model.safetensors_bytes,
-                                        &Device::Cpu,
-                                    )
-                                })
-                                .collect::<Result<Vec<_>, _>>()?;
-                            for &(offset, day) in day_entries {
+    let seq_lookback = config.seq_len.saturating_sub(1);
+    let feature_count = window.feature_count();
+    for (done, (fold_idx, day_entries)) in active.iter().enumerate() {
+        check_stop(stop)?;
+        let max_day = day_entries.iter().map(|&(_, d)| d).max().unwrap_or(0);
+        window.advance_to(max_day + 1, threads, stop)?;
+        let models = folds[*fold_idx]
+            .1
+            .iter()
+            .map(|model| {
+                GruModel::from_bytes(
+                    feature_count,
+                    &config.gru,
+                    &model.safetensors_bytes,
+                    &device,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if matches!(device, Device::Cpu) && threads > 1 && day_entries.len() > 1 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let next_ref = &next;
+            let entries_ref = day_entries.as_slice();
+            let models_ref = &models;
+            let window_ref = &window;
+            let workers = threads.min(day_entries.len());
+            type DayPreds = Vec<(usize, Vec<f64>)>;
+            let results: Vec<Result<DayPreds, GruError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            let mut out = Vec::new();
+                            loop {
                                 check_stop(stop)?;
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(offset, day)) = entries_ref.get(idx) else {
+                                    break;
+                                };
                                 let mut row = vec![f64::NAN; n];
-                                predict_section(&models, &grid_ref.sequence_window(day), &mut row)?;
+                                predict_section(
+                                    models_ref,
+                                    &window_ref.sequence_window(day),
+                                    &mut row,
+                                )?;
                                 out.push((offset, row));
                             }
-                            let _ = tx.send(());
-                        }
-                        Ok(out)
+                            Ok(out)
+                        })
                     })
-                })
-                .collect();
-            drop(tx);
-            let mut done = 0usize;
-            while rx.recv().is_ok() {
-                done += 1;
-                if let Some(cb) = &mut on_progress {
-                    cb(done, total_active);
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("GRU inference worker"))
+                    .collect()
+            });
+            for res in results {
+                for (offset, row) in res? {
+                    signals[offset * n..(offset + 1) * n].copy_from_slice(&row);
                 }
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("GRU fold inference worker"))
-                .collect()
-        });
-        for res in results {
-            match res {
-                Ok(rows) => {
-                    for (offset, row) in rows {
-                        signals[offset * n..(offset + 1) * n].copy_from_slice(&row);
-                    }
-                }
-                Err(err) => {
-                    return if stop.load(Ordering::Acquire) {
-                        Err(GruError::Cancelled)
-                    } else {
-                        Err(err)
-                    };
-                }
-            }
-        }
-    } else {
-        for (done, (fold_idx, day_entries)) in active.into_iter().enumerate() {
-            check_stop(stop)?;
-            let models = folds[fold_idx]
-                .1
-                .iter()
-                .map(|model| {
-                    GruModel::from_bytes(
-                        grid.feature_count(),
-                        &config.gru,
-                        &model.safetensors_bytes,
-                        &device,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            for (offset, day) in day_entries {
+        } else {
+            for &(offset, day) in day_entries {
                 check_stop(stop)?;
                 predict_section(
                     &models,
-                    &grid.sequence_window(day),
+                    &window.sequence_window(day),
                     &mut signals[offset * n..(offset + 1) * n],
                 )?;
             }
-            if let Some(cb) = &mut on_progress {
-                cb(done + 1, total_active);
-            }
+        }
+        if let Some(cb) = &mut on_progress {
+            cb(done + 1, total_active);
+        }
+        if let Some((_, next_entries)) = active.get(done + 1)
+            && let Some(min_next_day) = next_entries.iter().map(|&(_, d)| d).min()
+        {
+            window.release_before(min_next_day.saturating_sub(seq_lookback));
         }
     }
     Ok(signals)
 }
-fn forward_labels(
-    members: &[bool],
+#[expect(clippy::too_many_arguments)]
+fn fill_forward_label_row(
+    members_row: &[bool],
     n: usize,
     prices: &[f64],
+    row: usize,
     horizon: usize,
     mode: LabelMode,
-    eligible: Option<&[bool]>,
+    eligible_row: Option<&[bool]>,
     within: bool,
-) -> Vec<f32> {
-    let mut labels = vec![f32::NAN; members.len()];
-    if n == 0 {
-        return labels;
-    }
-    let mut section = Vec::with_capacity(n);
-    for row in 0..(prices.len() / n).saturating_sub(1 + horizon) {
-        section.clear();
-        for col in 0..n {
-            let cell = row * n + col;
-            if members[cell] {
-                let start = prices[(row + 1) * n + col];
-                let end = prices[(row + 1 + horizon) * n + col];
-                if start.is_finite() && start > 0.0 && end.is_finite() && end > 0.0 {
-                    let ret = end / start - 1.0;
-                    if ret.is_finite() {
-                        section.push((cell, ret));
-                    }
+    section: &mut Vec<(usize, f64)>,
+    out_row: &mut [f32],
+) {
+    section.clear();
+    for col in 0..n {
+        if members_row[col] {
+            let start = prices[(row + 1) * n + col];
+            let end = prices[(row + 1 + horizon) * n + col];
+            if start.is_finite() && start > 0.0 && end.is_finite() && end > 0.0 {
+                let ret = end / start - 1.0;
+                if ret.is_finite() {
+                    section.push((col, ret));
                 }
             }
         }
-        if let Some(eligible) = eligible {
-            if within {
-                section.retain(|&(k, _)| eligible[k]);
-            }
-            if section
-                .iter()
-                .filter(|&&(k, _)| eligible[k])
-                .take(50)
-                .count()
-                < 50
-            {
-                continue;
-            }
+    }
+    if let Some(eligible) = eligible_row {
+        if within {
+            section.retain(|&(col, _)| eligible[col]);
         }
-        match mode {
-            LabelMode::ExcessReturn if !section.is_empty() => {
-                let n = section.len() as f64;
-                let mean = section.iter().map(|&(_, ret)| ret / n).sum::<f64>();
-                for (_, ret) in &mut section {
-                    *ret -= mean;
-                }
-            }
-            LabelMode::CsRank if section.len() >= 2 => qsuite_combine::rank(&mut section),
-            _ => continue,
-        }
-        for &(cell, value) in &section {
-            if eligible.is_none_or(|e| e[cell]) {
-                labels[cell] = value as f32;
-            }
+        if section
+            .iter()
+            .filter(|&&(col, _)| eligible[col])
+            .take(50)
+            .count()
+            < 50
+        {
+            return;
         }
     }
-    labels
+    match mode {
+        LabelMode::ExcessReturn if !section.is_empty() => {
+            let count = section.len() as f64;
+            let mean = section.iter().map(|&(_, ret)| ret / count).sum::<f64>();
+            for (_, ret) in section.iter_mut() {
+                *ret -= mean;
+            }
+        }
+        LabelMode::CsRank if section.len() >= 2 => qsuite_combine::rank(section),
+        _ => return,
+    }
+    for &(col, value) in section.iter() {
+        if eligible_row.is_none_or(|e| e[col]) {
+            out_row[col] = value as f32;
+        }
+    }
 }

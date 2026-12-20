@@ -21,7 +21,7 @@ pub enum AssetAxis {
     Stock,
     Etf,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ManifestId(String);
 impl ManifestId {
     pub fn digest(bytes: &[u8]) -> Self {
@@ -71,8 +71,60 @@ impl FieldBlock {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RawSimCol {
+    Open,
+    Low,
+    High,
+}
+
+impl RawSimCol {
+    pub(super) fn column_name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Low => "low",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RawSimKey {
+    pub manifest_id: ManifestId,
+    pub asset_axis: AssetAxis,
+    pub partition: TimePartition,
+    pub col: RawSimCol,
+}
+
+impl RawSimKey {
+    pub(super) fn new(base: &BaseKey, col: RawSimCol) -> Self {
+        Self {
+            manifest_id: base.0.clone(),
+            asset_axis: base.1,
+            partition: base.2,
+            col,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum CacheEntryKey {
+    Field(BlockKey),
+    RawSim(RawSimKey),
+}
+
+pub(super) fn raw_sim_heap_bytes(len: usize) -> usize {
+    size_of::<Arc<[f64]>>() + len * size_of::<f64>()
+}
+
 struct CachedFieldBlock {
     block: Arc<FieldBlock>,
+    tick: u64,
+    last_used: std::time::Instant,
+}
+
+struct CachedRawSimBlock {
+    block: Arc<[f64]>,
     tick: u64,
     last_used: std::time::Instant,
 }
@@ -82,10 +134,11 @@ const MAX_RESIDENT_MANIFESTS: usize = 2;
 #[derive(Default)]
 struct FieldCacheState {
     blocks: HashMap<BlockKey, CachedFieldBlock>,
+    raw_sim: HashMap<RawSimKey, CachedRawSimBlock>,
     bases: HashMap<BaseKey, Arc<PartitionBase>>,
     base_bytes: usize,
     bases_last_used: Option<std::time::Instant>,
-    order: BTreeMap<u64, BlockKey>,
+    order: BTreeMap<u64, CacheEntryKey>,
     tick: u64,
     used_bytes: usize,
     target: Option<usize>,
@@ -100,7 +153,12 @@ impl FieldCacheState {
         self.bases_last_used = None;
         self.bases.drain().map(|(_, base)| base).collect()
     }
-    fn trim(&mut self, limit: usize, evicted: &mut Vec<Arc<FieldBlock>>) {
+    fn trim(
+        &mut self,
+        limit: usize,
+        evicted: &mut Vec<Arc<FieldBlock>>,
+        evicted_raw: &mut Vec<Arc<[f64]>>,
+    ) {
         if self.base_bytes > limit / 4 {
             let _ = self.clear_bases();
         }
@@ -108,9 +166,21 @@ impl FieldCacheState {
             let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
-            if let Some(old) = self.blocks.remove(&oldest) {
-                self.used_bytes = self.used_bytes.saturating_sub(old.block.heap_bytes());
-                evicted.push(old.block);
+            match oldest {
+                CacheEntryKey::Field(key) => {
+                    if let Some(old) = self.blocks.remove(&key) {
+                        self.used_bytes = self.used_bytes.saturating_sub(old.block.heap_bytes());
+                        evicted.push(old.block);
+                    }
+                }
+                CacheEntryKey::RawSim(key) => {
+                    if let Some(old) = self.raw_sim.remove(&key) {
+                        self.used_bytes = self
+                            .used_bytes
+                            .saturating_sub(raw_sim_heap_bytes(old.block.len()));
+                        evicted_raw.push(old.block);
+                    }
+                }
             }
         }
     }
@@ -119,6 +189,7 @@ impl FieldCacheState {
         &mut self,
         id: &ManifestId,
         evicted_blocks: &mut Vec<Arc<FieldBlock>>,
+        evicted_raw: &mut Vec<Arc<[f64]>>,
         evicted_bases: &mut Vec<Arc<PartitionBase>>,
     ) {
         let base_keys: Vec<BaseKey> = self.bases.keys().filter(|k| &k.0 == id).cloned().collect();
@@ -146,12 +217,28 @@ impl FieldCacheState {
                 evicted_blocks.push(entry.block);
             }
         }
+        let raw_keys: Vec<(u64, RawSimKey)> = self
+            .raw_sim
+            .iter()
+            .filter(|(k, _)| &k.manifest_id == id)
+            .map(|(k, entry)| (entry.tick, k.clone()))
+            .collect();
+        for (tick, key) in raw_keys {
+            self.order.remove(&tick);
+            if let Some(entry) = self.raw_sim.remove(&key) {
+                self.used_bytes = self
+                    .used_bytes
+                    .saturating_sub(raw_sim_heap_bytes(entry.block.len()));
+                evicted_raw.push(entry.block);
+            }
+        }
     }
 
     fn retain_manifest(
         &mut self,
         id: &ManifestId,
         evicted_blocks: &mut Vec<Arc<FieldBlock>>,
+        evicted_raw: &mut Vec<Arc<[f64]>>,
         evicted_bases: &mut Vec<Arc<PartitionBase>>,
     ) {
         if let Some(pos) = self.retained_manifests.iter().position(|m| m == id) {
@@ -164,7 +251,7 @@ impl FieldCacheState {
         self.retained_manifests.push(id.clone());
         while self.retained_manifests.len() > MAX_RESIDENT_MANIFESTS {
             let oldest = self.retained_manifests.remove(0);
-            self.evict_manifest(&oldest, evicted_blocks, evicted_bases);
+            self.evict_manifest(&oldest, evicted_blocks, evicted_raw, evicted_bases);
         }
     }
 }
@@ -311,8 +398,10 @@ pub struct SharedDataEngine {
     snapshots: RwLock<SnapshotLru>,
     snapshot_flights: Mutex<HashMap<ManifestId, Weak<Mutex<()>>>>,
     pub(super) blocks: RwLock<HashMap<BlockKey, Weak<FieldBlock>>>,
+    pub(super) raw_sim_blocks: RwLock<HashMap<RawSimKey, Weak<[f64]>>>,
     pub(super) bases: RwLock<HashMap<BaseKey, Weak<PartitionBase>>>,
     flights: Mutex<HashMap<FlightKey, Weak<Flight>>>,
+    raw_sim_flights: Mutex<HashMap<BaseKey, Weak<Mutex<()>>>>,
 }
 
 impl SharedDataEngine {
@@ -342,8 +431,10 @@ impl SharedDataEngine {
             snapshots: Default::default(),
             snapshot_flights: Default::default(),
             blocks: Default::default(),
+            raw_sim_blocks: Default::default(),
             bases: Default::default(),
             flights: Default::default(),
+            raw_sim_flights: Default::default(),
         }
     }
     fn cache_state(&self) -> std::sync::MutexGuard<'_, FieldCacheState> {
@@ -355,35 +446,57 @@ impl SharedDataEngine {
     pub fn set_field_cache_target(&self, bytes: usize) {
         let target = bytes.min(self.max_field_cache_bytes);
         let mut evicted = Vec::new();
+        let mut evicted_raw = Vec::new();
         let mut state = self.cache_state();
         state.target = Some(target);
-        state.trim(target, &mut evicted);
+        state.trim(target, &mut evicted, &mut evicted_raw);
         drop(state);
     }
     pub fn evict_idle_fields(&self) {
         let mut evicted_blocks = Vec::new();
+        let mut evicted_raw = Vec::new();
         let mut state = self.cache_state();
         let evicted_bases = state.clear_bases();
         let idle: Vec<_> = state
             .order
             .iter()
-            .filter(|(_, key)| Arc::strong_count(&state.blocks[*key].block) == 1)
+            .filter(|(_, key)| match key {
+                CacheEntryKey::Field(k) => Arc::strong_count(&state.blocks[k].block) == 1,
+                CacheEntryKey::RawSim(k) => Arc::strong_count(&state.raw_sim[k].block) == 1,
+            })
             .map(|(&tick, _)| tick)
             .collect();
         for tick in idle {
-            let key = state.order.remove(&tick).unwrap();
-            let old = state.blocks.remove(&key).unwrap();
-            state.used_bytes -= old.block.heap_bytes();
-            evicted_blocks.push(old.block);
+            match state.order.remove(&tick).unwrap() {
+                CacheEntryKey::Field(key) => {
+                    let old = state.blocks.remove(&key).unwrap();
+                    state.used_bytes = state.used_bytes.saturating_sub(old.block.heap_bytes());
+                    evicted_blocks.push(old.block);
+                }
+                CacheEntryKey::RawSim(key) => {
+                    let old = state.raw_sim.remove(&key).unwrap();
+                    state.used_bytes = state
+                        .used_bytes
+                        .saturating_sub(raw_sim_heap_bytes(old.block.len()));
+                    evicted_raw.push(old.block);
+                }
+            }
         }
         drop(state);
         drop(evicted_bases);
+        drop(evicted_raw);
         drop(evicted_blocks);
     }
     pub fn oldest_idle_instant(&self) -> Option<std::time::Instant> {
         let state = self.cache_state();
         let block_oldest = state
             .blocks
+            .values()
+            .filter(|entry| Arc::strong_count(&entry.block) == 1)
+            .map(|entry| entry.last_used)
+            .min();
+        let raw_oldest = state
+            .raw_sim
             .values()
             .filter(|entry| Arc::strong_count(&entry.block) == 1)
             .map(|entry| entry.last_used)
@@ -395,16 +508,22 @@ impl SharedDataEngine {
                 .all(|base| Arc::strong_count(base) == 1))
         .then_some(state.bases_last_used)
         .flatten();
-        match (block_oldest, base_oldest) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [block_oldest, raw_oldest, base_oldest]
+            .into_iter()
+            .flatten()
+            .min()
     }
     pub fn evict_one_oldest_idle(&self) -> usize {
         let mut state = self.cache_state();
-        let block_oldest = state.order.iter().find_map(|(&tick, key)| {
-            let entry = state.blocks.get(key)?;
-            (Arc::strong_count(&entry.block) == 1).then_some((tick, entry.last_used))
+        let entry_oldest = state.order.iter().find_map(|(&tick, key)| match key {
+            CacheEntryKey::Field(k) => {
+                let entry = state.blocks.get(k)?;
+                (Arc::strong_count(&entry.block) == 1).then_some((tick, entry.last_used))
+            }
+            CacheEntryKey::RawSim(k) => {
+                let entry = state.raw_sim.get(k)?;
+                (Arc::strong_count(&entry.block) == 1).then_some((tick, entry.last_used))
+            }
         });
         let base_oldest = (!state.bases.is_empty()
             && state
@@ -413,7 +532,7 @@ impl SharedDataEngine {
                 .all(|base| Arc::strong_count(base) == 1))
         .then_some(state.bases_last_used)
         .flatten();
-        let evict_bases = match (block_oldest, base_oldest) {
+        let evict_bases = match (entry_oldest, base_oldest) {
             (Some((_, bt)), Some(base_t)) => base_t < bt,
             (None, Some(_)) => true,
             _ => false,
@@ -425,14 +544,25 @@ impl SharedDataEngine {
             drop(bases);
             return freed;
         }
-        if let Some((tick, _)) = block_oldest {
-            let key = state.order.remove(&tick).unwrap();
-            let old = state.blocks.remove(&key).unwrap();
-            let freed = old.block.heap_bytes();
-            state.used_bytes -= freed;
-            drop(state);
-            drop(old);
-            return freed;
+        if let Some((tick, _)) = entry_oldest {
+            match state.order.remove(&tick).unwrap() {
+                CacheEntryKey::Field(key) => {
+                    let old = state.blocks.remove(&key).unwrap();
+                    let freed = old.block.heap_bytes();
+                    state.used_bytes = state.used_bytes.saturating_sub(freed);
+                    drop(state);
+                    drop(old);
+                    return freed;
+                }
+                CacheEntryKey::RawSim(key) => {
+                    let old = state.raw_sim.remove(&key).unwrap();
+                    let freed = raw_sim_heap_bytes(old.block.len());
+                    state.used_bytes = state.used_bytes.saturating_sub(freed);
+                    drop(state);
+                    drop(old);
+                    return freed;
+                }
+            }
         }
         0
     }
@@ -441,7 +571,7 @@ impl SharedDataEngine {
     }
     pub fn field_cache_len(&self) -> usize {
         let state = self.cache_state();
-        state.blocks.len() + state.bases.len()
+        state.blocks.len() + state.raw_sim.len() + state.bases.len()
     }
     pub(super) fn cache_projection_bases(
         &self,
@@ -453,6 +583,7 @@ impl SharedDataEngine {
         }
         let incoming_bytes: usize = bases.values().map(|base| base.heap_bytes()).sum();
         let mut evicted_blocks = Vec::new();
+        let mut evicted_raw = Vec::new();
         let mut evicted_bases = Vec::new();
         let mut state = self.cache_state();
         let target = state.target.unwrap_or(self.max_field_cache_bytes);
@@ -471,18 +602,25 @@ impl SharedDataEngine {
             state.used_bytes += b;
         }
         state.bases_last_used = Some(std::time::Instant::now());
-        state.trim(target, &mut evicted_blocks);
+        state.trim(target, &mut evicted_blocks, &mut evicted_raw);
         drop(state);
         drop(evicted_bases);
+        drop(evicted_raw);
         drop(evicted_blocks);
     }
     fn retain_manifest(&self, id: &ManifestId) {
         if self.max_field_cache_bytes != 0 {
             let mut evicted_blocks = Vec::new();
+            let mut evicted_raw = Vec::new();
             let mut evicted_bases = Vec::new();
-            self.cache_state()
-                .retain_manifest(id, &mut evicted_blocks, &mut evicted_bases);
+            self.cache_state().retain_manifest(
+                id,
+                &mut evicted_blocks,
+                &mut evicted_raw,
+                &mut evicted_bases,
+            );
             drop(evicted_bases);
+            drop(evicted_raw);
             drop(evicted_blocks);
         }
     }
@@ -492,9 +630,15 @@ impl SharedDataEngine {
         }
         let bytes = block.heap_bytes();
         let mut evicted_blocks = Vec::new();
+        let mut evicted_raw = Vec::new();
         let mut evicted_bases = Vec::new();
         let mut state = self.cache_state();
-        state.retain_manifest(&key.manifest_id, &mut evicted_blocks, &mut evicted_bases);
+        state.retain_manifest(
+            &key.manifest_id,
+            &mut evicted_blocks,
+            &mut evicted_raw,
+            &mut evicted_bases,
+        );
         state.tick += 1;
         let tick = state.tick;
         let now = std::time::Instant::now();
@@ -503,10 +647,11 @@ impl SharedDataEngine {
         {
             let previous = std::mem::replace(&mut entry.tick, tick);
             entry.last_used = now;
-            let key = state.order.remove(&previous).unwrap();
-            state.order.insert(tick, key);
+            let entry_key = state.order.remove(&previous).unwrap();
+            state.order.insert(tick, entry_key);
             drop(state);
             drop(evicted_bases);
+            drop(evicted_raw);
             drop(evicted_blocks);
             return;
         }
@@ -519,10 +664,11 @@ impl SharedDataEngine {
         if bytes > target {
             drop(state);
             drop(evicted_bases);
+            drop(evicted_raw);
             drop(evicted_blocks);
             return;
         }
-        state.order.insert(tick, key.clone());
+        state.order.insert(tick, CacheEntryKey::Field(key.clone()));
         state.blocks.insert(
             key.clone(),
             CachedFieldBlock {
@@ -532,9 +678,72 @@ impl SharedDataEngine {
             },
         );
         state.used_bytes += bytes;
-        state.trim(target, &mut evicted_blocks);
+        state.trim(target, &mut evicted_blocks, &mut evicted_raw);
         drop(state);
         drop(evicted_bases);
+        drop(evicted_raw);
+        drop(evicted_blocks);
+    }
+    pub(super) fn touch_raw_sim(&self, key: &RawSimKey, block: &Arc<[f64]>) {
+        if self.max_field_cache_bytes == 0 {
+            return;
+        }
+        let bytes = raw_sim_heap_bytes(block.len());
+        let mut evicted_blocks = Vec::new();
+        let mut evicted_raw = Vec::new();
+        let mut evicted_bases = Vec::new();
+        let mut state = self.cache_state();
+        state.retain_manifest(
+            &key.manifest_id,
+            &mut evicted_blocks,
+            &mut evicted_raw,
+            &mut evicted_bases,
+        );
+        state.tick += 1;
+        let tick = state.tick;
+        let now = std::time::Instant::now();
+        if let Some(entry) = state.raw_sim.get_mut(key)
+            && Arc::ptr_eq(&entry.block, block)
+        {
+            let previous = std::mem::replace(&mut entry.tick, tick);
+            entry.last_used = now;
+            let entry_key = state.order.remove(&previous).unwrap();
+            state.order.insert(tick, entry_key);
+            drop(state);
+            drop(evicted_bases);
+            drop(evicted_raw);
+            drop(evicted_blocks);
+            return;
+        }
+        if let Some(old) = state.raw_sim.remove(key) {
+            state.order.remove(&old.tick);
+            state.used_bytes = state
+                .used_bytes
+                .saturating_sub(raw_sim_heap_bytes(old.block.len()));
+            evicted_raw.push(old.block);
+        }
+        let target = state.target.unwrap_or(self.max_field_cache_bytes);
+        if bytes > target {
+            drop(state);
+            drop(evicted_bases);
+            drop(evicted_raw);
+            drop(evicted_blocks);
+            return;
+        }
+        state.order.insert(tick, CacheEntryKey::RawSim(key.clone()));
+        state.raw_sim.insert(
+            key.clone(),
+            CachedRawSimBlock {
+                block: Arc::clone(block),
+                tick,
+                last_used: now,
+            },
+        );
+        state.used_bytes += bytes;
+        state.trim(target, &mut evicted_blocks, &mut evicted_raw);
+        drop(state);
+        drop(evicted_bases);
+        drop(evicted_raw);
         drop(evicted_blocks);
     }
     pub fn new_session(self: &Arc<Self>) -> JobDataSession {
@@ -542,6 +751,7 @@ impl SharedDataEngine {
             shared: self.clone(),
             admission: None,
             active_blocks: Default::default(),
+            active_raw_sim: Default::default(),
             active_bases: Default::default(),
             resident: None,
         }
@@ -673,14 +883,21 @@ impl SharedDataEngine {
         let evicted = self.snapshots.write().unwrap().insert(snapshot.clone());
         if !evicted.is_empty() && self.max_field_cache_bytes != 0 {
             let mut evicted_blocks = Vec::new();
+            let mut evicted_raw = Vec::new();
             let mut evicted_bases = Vec::new();
             let mut state = self.cache_state();
             for old in &evicted {
                 state.retained_manifests.retain(|m| m != old);
-                state.evict_manifest(old, &mut evicted_blocks, &mut evicted_bases);
+                state.evict_manifest(
+                    old,
+                    &mut evicted_blocks,
+                    &mut evicted_raw,
+                    &mut evicted_bases,
+                );
             }
             drop(state);
             drop(evicted_bases);
+            drop(evicted_raw);
             drop(evicted_blocks);
         }
         self.retain_manifest(&snapshot.id);
@@ -699,12 +916,30 @@ impl SharedDataEngine {
         *slot = Arc::downgrade(&f);
         f
     }
+    pub(super) fn raw_sim_flight(&self, key: &BaseKey) -> Arc<Mutex<()>> {
+        let mut flights = self.raw_sim_flights.lock().unwrap();
+        let slot = flights.entry(key.clone()).or_default();
+        if let Some(f) = slot.upgrade() {
+            return f;
+        }
+        let f = Arc::new(Mutex::new(()));
+        *slot = Arc::downgrade(&f);
+        f
+    }
     pub(super) fn prune(&self) {
         self.flights
             .lock()
             .unwrap()
             .retain(|_, v| v.strong_count() != 0);
+        self.raw_sim_flights
+            .lock()
+            .unwrap()
+            .retain(|_, v| v.strong_count() != 0);
         self.blocks
+            .write()
+            .unwrap()
+            .retain(|_, v| v.strong_count() != 0);
+        self.raw_sim_blocks
             .write()
             .unwrap()
             .retain(|_, v| v.strong_count() != 0);

@@ -226,4 +226,79 @@ impl JobDataSession {
         }
         Ok(loaded)
     }
+
+    pub(super) fn load_raw_sim(
+        &mut self,
+        snap: &ManifestSnapshot,
+        required: &HashSet<RawSimKey>,
+        timing: &mut PanelLoadTimingSummary,
+    ) -> Result<(), DataEngineError> {
+        let mut by_base: BTreeMap<BaseKey, Vec<RawSimCol>> = BTreeMap::new();
+        for key in required {
+            if self.active_raw_sim.contains_key(key) {
+                continue;
+            }
+            let hit = self
+                .shared
+                .raw_sim_blocks
+                .read()
+                .unwrap()
+                .get(key)
+                .and_then(|w| w.upgrade());
+            if let Some(block) = hit {
+                self.shared.touch_raw_sim(key, &block);
+                self.active_raw_sim.insert(key.clone(), block);
+                continue;
+            }
+            let base = (key.manifest_id.clone(), key.asset_axis, key.partition);
+            by_base.entry(base).or_default().push(key.col);
+        }
+        for (base, cols) in by_base {
+            let flight = self.shared.raw_sim_flight(&base);
+            let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut missing = Vec::new();
+            for col in cols {
+                let key = RawSimKey::new(&base, col);
+                let hit = self
+                    .shared
+                    .raw_sim_blocks
+                    .read()
+                    .unwrap()
+                    .get(&key)
+                    .and_then(|w| w.upgrade());
+                if let Some(block) = hit {
+                    self.shared.touch_raw_sim(&key, &block);
+                    self.active_raw_sim.insert(key, block);
+                } else {
+                    missing.push(col);
+                }
+            }
+            if missing.is_empty() {
+                continue;
+            }
+            let dates = snap.dates(base.2);
+            let securities = snap.securities(base.1);
+            let part_base = &self.active_bases[&base];
+            let loaded = panel::load_raw_sim_columns(
+                &snap.store,
+                dates,
+                securities,
+                &part_base.trade_status,
+                &missing,
+                timing,
+            )?;
+            for col in missing {
+                let block: Arc<[f64]> = Arc::from(loaded[&col].as_slice());
+                let key = RawSimKey::new(&base, col);
+                self.shared
+                    .raw_sim_blocks
+                    .write()
+                    .unwrap()
+                    .insert(key.clone(), Arc::downgrade(&block));
+                self.shared.touch_raw_sim(&key, &block);
+                self.active_raw_sim.insert(key, block);
+            }
+        }
+        Ok(())
+    }
 }

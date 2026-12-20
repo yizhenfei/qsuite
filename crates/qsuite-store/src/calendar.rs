@@ -55,7 +55,10 @@ pub fn write_trading_calendar_parquet(
 
 /// Reads and validates a `TradingCalendar` from `path`.
 pub fn read_trading_calendar_parquet(path: &Path) -> Result<TradingCalendar, StoreError> {
-    let file = File::open(path)?;
+    read_trading_calendar_file(File::open(path)?)
+}
+
+pub(crate) fn read_trading_calendar_file(file: File) -> Result<TradingCalendar, StoreError> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let schema = builder.schema();
     if schema.fields().len() != 1

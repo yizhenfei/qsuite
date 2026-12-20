@@ -2739,3 +2739,98 @@ fn concurrent_dual_snapshot_barrier_and_tampered_pin_failure() {
         .with_admission(Arc::new(PinAdmission(v1_id)));
     assert!(s_tampered.prepare(&req).is_err());
 }
+
+#[test]
+fn build_sim_uses_shared_cache_accounts_raw_sim_admission_and_hides_sim_fields() {
+    use super::{
+        ExecPriceMode, LoadAdmission, LoadKey, LoadPlan, ManifestId, NeutralizeMode,
+        SimContextRequest,
+    };
+    use BuiltinField::{AdjClose, AdjOpen, AdjVwap};
+    use std::sync::Mutex;
+
+    struct RecordingAdmission(Arc<Mutex<Vec<LoadPlan>>>);
+    impl LoadAdmission for RecordingAdmission {
+        fn reserve(
+            &self,
+            plan: &mut dyn FnMut() -> LoadPlan,
+        ) -> Result<Box<dyn Send>, super::DataEngineError> {
+            let p = plan();
+            self.0.lock().unwrap().push(p);
+            Ok(Box::new(()))
+        }
+        fn prepared(&self, _elapsed: std::time::Duration) {}
+        fn check_manifest(&self, _id: &ManifestId) -> Result<(), super::DataEngineError> {
+            Ok(())
+        }
+    }
+
+    for exec_price in [ExecPriceMode::Open, ExecPriceMode::Vwap] {
+        let f = market_fixture();
+        let plans = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(SharedDataEngine::with_field_cache_bytes(
+            f.store.clone(),
+            16 * 1024 * 1024,
+        ));
+        let mut req = request(&f, [AdjClose]);
+        req.sim_context = Some(SimContextRequest {
+            neutralize: NeutralizeMode::Market,
+            exec_price,
+            decay: 0,
+            history_days: Some(0),
+        });
+
+        let mut cold = shared
+            .new_session()
+            .with_admission(Arc::new(RecordingAdmission(Arc::clone(&plans))));
+        let view1 = cold.prepare(&req).unwrap();
+        let prices1: Vec<Vec<u64>> = view1
+            .prices
+            .iter()
+            .map(|r| r.iter().map(|v| v.to_bits()).collect())
+            .collect();
+        let limits1 = view1.limits.clone();
+        let hist1: Vec<u64> = view1.price_history.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(view1.prepare_stats.fields_loaded, ["close"]);
+        assert!(view1.panel.loaded.numeric.contains_key(&AdjClose));
+        assert!(!view1.panel.loaded.numeric.contains_key(&AdjOpen));
+        assert!(!view1.panel.loaded.numeric.contains_key(&AdjVwap));
+        assert_eq!(plans.lock().unwrap().len(), 1);
+        assert!(
+            plans.lock().unwrap()[0]
+                .missing
+                .iter()
+                .any(|k| matches!(k, LoadKey::RawSim(_))),
+            "cold sim build must reserve RawSimKey in LoadAdmission"
+        );
+        assert!(plans.lock().unwrap()[0].peak_bytes > 0);
+        // Keep `cold` alive so the shared PartitionBase remains resident while verifying
+        // FieldBlock + RawSimBlock are served purely from FieldCacheState after Parquet removal.
+        let manifest = f.store.read_manifest().unwrap();
+        for part in manifest.tables.daily_bar.unwrap().partitions {
+            std::fs::remove_file(f.store.root().join(part.path)).unwrap();
+        }
+        let mut warm = shared
+            .new_session()
+            .with_admission(Arc::new(RecordingAdmission(Arc::clone(&plans))));
+        let view2 = warm.prepare(&req).unwrap();
+        drop(cold);
+        let prices2: Vec<Vec<u64>> = view2
+            .prices
+            .iter()
+            .map(|r| r.iter().map(|v| v.to_bits()).collect())
+            .collect();
+        let hist2: Vec<u64> = view2.price_history.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(prices1, prices2);
+        assert_eq!(limits1, view2.limits);
+        assert_eq!(hist1, hist2);
+        assert!(view2.prepare_stats.fields_loaded.is_empty());
+        assert_eq!(view2.prepare_stats.fields_reused, 1);
+        let warm_plan = &plans.lock().unwrap()[1];
+        assert!(
+            warm_plan.missing.is_empty(),
+            "warm sim build should have zero missing keys, got {:?}",
+            warm_plan.missing
+        );
+    }
+}

@@ -26,7 +26,7 @@ pub use market_gc::{
 pub use qsuite_storage::fs::{sync_dir_for_path, sync_file_for_path};
 pub use store::{
     DAILY_BAR_DIR, DATA_DIR, DataStore, LOCK_FILE, LOGS_DIR, LegacyGcReport, MANIFEST_FILE,
-    MarketFileResolver, PublishSession, RAW_DIR, STAGING_DIR, SnapshotTables,
+    MarketFileResolver, PublishSession, RAW_DIR, ResolvedMarketFile, STAGING_DIR, SnapshotTables,
 };
 
 mod security_info;
