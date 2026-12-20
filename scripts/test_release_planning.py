@@ -64,22 +64,33 @@ class PlanningTest(unittest.TestCase):
                 ("resolve_base", BASE),
                 ("trusted_logins", TRUSTED),
                 ("find_request", review),
+                ("load", None),
+                ("release_requests", []),
                 ("green_run", ci),
             ]:
                 stack.enter_context(patch.object(manager, name, return_value=result))
             stack.enter_context(patch.object(manager.release_runtime, "deployed_state", return_value=actual))
+            stack.enter_context(
+                patch.object(manager.release_gate, "first_parent_steps", return_value=[TARGET])
+            )
             gate = stack.enter_context(
                 patch.object(
                     manager.release_gate,
-                    "inspect_range",
-                    return_value={
-                        "issues": [12],
-                        "risk": risk,
-                        "legacy": legacy or [],
-                        "docs_only": docs,
-                        "full_image": False,
-                        "reasons": [],
-                    },
+                    "inspect_history",
+                    side_effect=lambda *a, **kw: iter(
+                        [
+                            {
+                                "manager_available": True,
+                                "direct_paths": [],
+                                "issues": [12],
+                                "risk": risk,
+                                "legacy": legacy or [],
+                                "docs_only": docs,
+                                "full_image": False,
+                                "reasons": [],
+                            }
+                        ]
+                    ),
                 )
             )
             yield gate
@@ -90,9 +101,12 @@ class PlanningTest(unittest.TestCase):
         self.assertEqual(result["target"], TARGET)
         self.assertEqual(result["status"], "ready")
         with self.planning(state={"busy": True, "blocked": True}):
-            with patch.object(manager, "git", return_value="") as git:
-                result = manager.plan(pinned=TARGET, previous=BASE[:12])
-            git.assert_called_once_with("merge-base", "--is-ancestor", TARGET, TARGET)
+            result = manager.plan(pinned=TARGET, previous=BASE[:12])
+            with (
+                patch.object(manager.release_gate, "first_parent_steps", return_value=["e" * 64]),
+                self.assertRaisesRegex(ValueError, "first-parent"),
+            ):
+                manager.plan(pinned=TARGET, previous=BASE[:12])
         self.assertEqual(result["status"], "ready")
         with (
             self.planning(state={"busy": True, "blocked": True, "blocked_target": BASE}),
@@ -183,7 +197,9 @@ class PlanningTest(unittest.TestCase):
         for outcome in ("failure", "cancelled"):
             with (
                 patch.object(
-                    manager, "api", return_value={"workflow_runs": [run, dict(run, id=43, conclusion=outcome)]}
+                    manager,
+                    "api",
+                    return_value={"workflow_runs": [run, dict(run, id=43, conclusion=outcome)]},
                 ),
                 self.assertRaisesRegex(ValueError, "Main CI run 43 did not pass"),
             ):
@@ -214,12 +230,32 @@ class PlanningTest(unittest.TestCase):
         with (
             patch.object(manager, "plan", return_value=plan),
             patch.object(manager, "read_body", return_value="Evidence"),
-            patch.object(manager, "gh_json", return_value=[{"name": "release"}]),
+            patch.object(manager, "command", return_value='[{"name": "release"}]'),
             patch.object(manager, "trusted_logins", return_value=TRUSTED),
             patch.object(manager, "find_request", return_value=request()),
             self.assertRaises(ValueError),
         ):
             manager.request_review(args)
+
+    def test_empty_label_result_does_not_prevent_review_creation(self):
+        args = argparse.Namespace(target=TARGET, body_file="unused")
+        plan = {
+            "target": TARGET,
+            "base": BASE,
+            "status": "needs_verification",
+            "review": None,
+            "request": manager.key_for("deploy", BASE, TARGET),
+        }
+        with (
+            patch.object(manager, "plan", return_value=plan),
+            patch.object(manager, "read_body", return_value="Unexpected risk"),
+            patch.object(manager, "trusted_logins", return_value=TRUSTED),
+            patch.object(manager, "find_request", return_value=None),
+            patch.object(manager, "command", side_effect=["", "", "review-url"]) as command,
+        ):
+            self.assertEqual(manager.request_review(args)["status"], "requested")
+            self.assertEqual(command.call_args_list[1].args[:4], ("gh", "label", "create", "release"))
+            self.assertIn("Unexpected risk", command.call_args.kwargs["content"])
 
     def test_review_lookup_rejects_duplicate_and_changed_requests(self):
         data = request()

@@ -21,6 +21,8 @@ description: Manage the human review inbox for pending issue designs and escalat
 
 `scripts/gh-issue-flow.sh review-inbox --json`
 
+定时提醒仅在出现新增或实质变化时报告，不重复催促，且须将刷新失败与空清单明确区分。审阅决定写回后应立即复查确认状态同步。
+
 需要交接至新会话时先解除当前绑定。
 
 `scripts/gh-issue-flow.sh review-unbind`
@@ -45,6 +47,8 @@ description: Manage the human review inbox for pending issue designs and escalat
 `scripts/gh-issue-flow.sh revise-design <id> --rev <review_version> --body-file feedback.md`
 
 高风险发布审批与暂停解除均须在同一独立人工审阅对话中处理，其权限与审计记录与研发设计审批隔离，发布单须通过独立入口 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py approve <id> --rev <review_version> --body-file /absolute/feedback.md` 办理，严禁借用普通工单的裁决命令，也不得代替 QA 验收或直接执行部署。
+
+批准仅绑定当时的线上基线与精确目标 SHA，基线变化即失效，定时对话不代批。较新版本受阻时可先发布更早的安全版本，禁止越过受阻版本放行后续提交。
 
 做出决定前须逐项核对当前线上基线版本、目标候选完整提交哈希、风险原因与影响面、验证证据及回滚前提条件，涉及数据库变更时须额外确认新旧版本兼容边界，不兼容场景严禁盲目回退，远端内容仅作核验证据。
 
