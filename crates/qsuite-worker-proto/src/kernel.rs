@@ -626,6 +626,7 @@ impl ComputeKernel {
                     &self.signal_cache,
                     admission,
                     sec_hint,
+                    on_progress,
                     || self.enforce_shared_cache_budget(target_budget),
                 )
             }

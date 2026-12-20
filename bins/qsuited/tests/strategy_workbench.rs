@@ -930,3 +930,118 @@ async fn external_factor_workflow() {
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn backtest_progress_heartbeat_and_phased_timing_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let dates = market_fixture(&layout);
+    let mut cfg = JobsConfig::new(layout);
+    cfg.max_concurrent_jobs = 0;
+    cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        heartbeat_interval_secs: 1,
+        heartbeat_timeout_secs: 8,
+    });
+    let worker_bin = build_bin("qworker");
+    cfg.qworker_bin = worker_bin.clone();
+    let manager = JobManager::new(cfg).unwrap();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(shutdown).await }
+    });
+    let router = build_router(manager.clone(), dir.path().join("web"));
+    let (strategy, _build, _source) = compile(&router).await;
+    let study_id = study(&router, "telemetry", &dates).await;
+    let factor = FactorStore::open_cli_default(manager.layout().db_path())
+        .create_factor_in_study(
+            study_id,
+            CreateFactorInput {
+                name: Some("price"),
+                expr_toml: "[steps]\noutput = 'close'",
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            },
+        )
+        .unwrap();
+    let study_path = format!("/api/studies/{study_id}");
+    let tasks = format!("{study_path}/backtest-tasks");
+    let binding = json!({"slot":"signal","factor_id":factor.id});
+    let mut worker = remote(&manager, &worker_bin);
+
+    let first = submit(
+        &router,
+        &tasks,
+        json!({"name":"cold","strategy_id":strategy,"factor_bindings":[binding]}),
+    )
+    .await;
+    wait_task(&manager, first, false).await;
+    let second = submit(
+        &router,
+        &tasks,
+        json!({"name":"warm","strategy_id":strategy,"factor_bindings":[binding]}),
+    )
+    .await;
+    wait_task(&manager, second, false).await;
+
+    let list = get(&router, &tasks).await;
+    let run1 = completed(&list, first);
+    let run2 = completed(&list, second);
+
+    let events = get(&router, &format!("/api/tasks/{first}/events")).await;
+    let stages: Vec<&str> = events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event_kind"] == "stage")
+        .filter_map(|e| e["stage"].as_str())
+        .collect();
+    for expected in ["因子信号生成", "行情数据装载", "策略回测循环", "保存报告"]
+    {
+        assert!(
+            stages.contains(&expected),
+            "missing stage {expected} in {stages:?}"
+        );
+    }
+
+    let task1 = get(&router, &format!("/api/tasks/{first}")).await;
+    assert_eq!(task1["stage"], "保存报告");
+    assert_eq!(task1["progress"]["unit"], "交易日");
+    assert_eq!(task1["progress"]["done"], 21);
+    assert_eq!(task1["progress"]["total"], 21);
+    let d1 = &task1["stage_durations"];
+    let sum1 = d1["factor_signal_ms"].as_u64().unwrap()
+        + d1["market_load_ms"].as_u64().unwrap()
+        + d1["engine_exec_ms"].as_u64().unwrap();
+    assert!(d1["worker_total_ms"].as_u64().unwrap() >= sum1, "{d1}");
+    assert_eq!(task1["biz_counters"]["mounted_factor_count"], 1);
+    assert_eq!(task1["biz_counters"]["market_cache_status"], "miss");
+
+    let task2 = get(&router, &format!("/api/tasks/{second}")).await;
+    assert_eq!(task2["biz_counters"]["factor_cache_hits"], 1);
+    assert_eq!(task2["biz_counters"]["market_cache_status"], "hit");
+
+    let detail1 = get(&router, &format!("{study_path}/backtests/{run1}")).await;
+    let bt_task1 = get(&router, &format!("{tasks}/{first}")).await;
+    let timing1 = &detail1["summary"]["timing"];
+    assert_eq!(timing1, &bt_task1["timing"]);
+    assert_eq!(timing1["factor_details"].as_array().unwrap().len(), 1);
+    assert_eq!(timing1["worker_total_ms"], d1["worker_total_ms"]);
+    assert_eq!(bt_task1["stage"], "保存报告");
+    assert_eq!(bt_task1["progress_done"], 21);
+    assert_eq!(bt_task1["progress_total"], 21);
+
+    let detail2 = get(&router, &format!("{study_path}/backtests/{run2}")).await;
+    assert_eq!(detail2["summary"]["timing"]["market_cache_status"], "hit");
+    assert_eq!(detail2["summary"]["timing"]["factor_cache_hits"], 1);
+
+    let _ = worker.kill().await;
+    let _ = worker.wait().await;
+    stop.send_replace(true);
+    scheduler.await.unwrap().unwrap();
+}

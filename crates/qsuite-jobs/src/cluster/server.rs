@@ -425,6 +425,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         }
                         WorkerToMaster::Progress {
                             req_id,
+                            stage,
                             done,
                             total,
                             line,
@@ -434,7 +435,12 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                                 .get(&req_id)
                                 .and_then(|p| p.progress_tx.as_ref())
                             {
-                                let _ = tx.send(KernelProgress { done, total, line });
+                                let _ = tx.send(KernelProgress {
+                                    stage,
+                                    done,
+                                    total,
+                                    line,
+                                });
                             }
                         }
                         WorkerToMaster::Log { .. } => {}

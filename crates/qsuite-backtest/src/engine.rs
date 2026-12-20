@@ -94,6 +94,20 @@ impl BacktestEngine {
         log_writer: Option<&mut W>,
         stop: Option<&AtomicBool>,
     ) -> Result<BacktestResult, BacktestError> {
+        Self::run_with_market_view_progress(
+            market, config, strategy, params, log_writer, stop, None,
+        )
+    }
+
+    pub fn run_with_market_view_progress<S: Strategy, W: Write>(
+        market: MarketView,
+        config: BacktestConfig,
+        strategy: &mut S,
+        params: &BTreeMap<String, String>,
+        log_writer: Option<&mut W>,
+        stop: Option<&AtomicBool>,
+        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    ) -> Result<BacktestResult, BacktestError> {
         let check_stop = || {
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
                 Err(BacktestError::Cancelled)
@@ -209,6 +223,9 @@ impl BacktestEngine {
             ctx.phase(TradingPhase::AfterTrading)?;
             let after = strategy.on_after_trading(&mut ctx);
             ctx.callback_result("on_after_trading", after)?;
+            if let Some(cb) = &mut on_progress {
+                cb(index + 1, trading_days.len());
+            }
         }
 
         ctx.phase(TradingPhase::Finish)?;

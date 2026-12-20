@@ -314,9 +314,51 @@ impl JobManager {
                     )?;
                     Ok::<_, rusqlite::Error>(())
                 });
-                match backend
-                    .execute_request(ComputeRequest::RunBacktest(Box::new(req)), &stop)
-                {
+                let bt_changes = self.inner.bt_changes.clone();
+                let mut last_stage: Option<String> = Some("执行".into());
+                let mut last_write: Option<std::time::Instant> = None;
+                let mut on_progress = |p: qsuite_worker_proto::KernelProgress| {
+                    let stage_changed = p
+                        .stage
+                        .as_deref()
+                        .is_some_and(|s| last_stage.as_deref() != Some(s));
+                    let done_complete = p.total > 0 && p.done >= p.total;
+                    let throttle_due =
+                        last_write.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
+                    if !stage_changed && !done_complete && !throttle_due {
+                        return;
+                    }
+                    let next_stage = p
+                        .stage
+                        .clone()
+                        .or_else(|| last_stage.clone())
+                        .unwrap_or_else(|| "执行".into());
+                    let done = p.done as i64;
+                    let total = (p.total > 0).then_some(p.total as i64);
+                    let _ = db_pool.write_tx(|tx| {
+                        tx.execute(
+                            "UPDATE tasks
+                             SET stage=?1, progress_done=?2, progress_total=?3, progress_unit='交易日', updated_at=?4
+                             WHERE task_id=?5 AND status='running'",
+                            rusqlite::params![
+                                next_stage,
+                                done,
+                                total,
+                                super::timestamp(chrono::Utc::now()),
+                                task_id
+                            ],
+                        )?;
+                        Ok::<_, rusqlite::Error>(())
+                    });
+                    last_stage = Some(next_stage);
+                    last_write = Some(std::time::Instant::now());
+                    bt_changes.send_replace(());
+                };
+                match backend.execute_request_with_progress(
+                    ComputeRequest::RunBacktest(Box::new(req)),
+                    &stop,
+                    Some(&mut on_progress),
+                ) {
                     Ok(ComputeResponse::BacktestCompleted(out)) => Ok(Some((hash, out))),
                     Ok(_) => Err(JobsError::External("unexpected backtest response".into())),
                     Err(ProtoError::Cancelled) => Ok(None),

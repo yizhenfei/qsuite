@@ -124,6 +124,7 @@ fn result() -> BacktestRunInput {
             transfer_fee: decimal("0.0100"),
             slippage_cost: Decimal::ZERO,
         }],
+        timing: None,
     }
 }
 
@@ -440,15 +441,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 5 WHERE namespace = 'backtest' AND version = 4",
+        "UPDATE schema_migrations SET version = 6 WHERE namespace = 'backtest' AND version = 5",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
 }
@@ -517,4 +518,137 @@ fn backtest_input_round_trips_exactly() {
     let decoded: BacktestRunInput = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(decoded, input);
     assert_eq!(decoded.trades[0].price.scale(), 4);
+}
+
+#[test]
+fn migration_v5_preserves_legacy_runs_and_persists_timing() {
+    use qsuite_factor_types::backtest::{BacktestTiming, CacheLookupStatus, FactorSignalTiming};
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_v4.sqlite");
+    // Construct a genuine v4 schema without backtest_runs.timing_json.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        sqlite::migrate(&mut conn, "backtest", &BACKTEST_MIGRATIONS[..4]).unwrap();
+        qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+        let legacy = result();
+        conn.execute(
+            "INSERT INTO backtest_runs (
+                name, strategy_name, strategy_version, strategy_description, plugin_sha256,
+                start_date, end_date, data_latest_date, benchmark, initial_cash, final_equity,
+                config_json, params_json, metrics_json, created_at, study_id, segment_seq,
+                strategy_id, strategy_build_id, factor_bindings_json
+             ) VALUES (
+                'legacy-run', ?1, ?2, ?3, 'sha-legacy', ?4, ?5, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, '2024-01-04T00:00:00Z', NULL, NULL, NULL, NULL, '[]'
+             )",
+            rusqlite::params![
+                legacy.strategy_name,
+                legacy.strategy_version,
+                legacy.strategy_description,
+                legacy.start_date.to_string(),
+                legacy.end_date.to_string(),
+                legacy.data_latest_date.to_string(),
+                legacy.benchmark,
+                legacy.initial_cash.to_string(),
+                legacy.metrics.final_equity.to_string(),
+                serde_json::to_string(&legacy.config_json).unwrap(),
+                serde_json::to_string(&legacy.params).unwrap(),
+                serde_json::to_string(&legacy.metrics).unwrap(),
+            ],
+        )
+        .unwrap();
+    }
+
+    let store = BacktestStore::open_cli(&db_path).unwrap();
+    let legacy = store.get_run("legacy-run").unwrap();
+    assert_eq!(legacy.summary.timing, None);
+    let export_dir = dir.path().join("export-legacy");
+    let exported = store.export_run("legacy-run", &export_dir).unwrap();
+    assert_eq!(exported.timing, None);
+
+    // Create a strategy/build + running backtest_task and persist timing in a single tx.
+    let strat = store
+        .create_strategy(&CreateStrategyInput {
+            name: "s".into(),
+            description: "d".into(),
+            factor_slots: vec![],
+            param_specs: vec![],
+            source_code: "code".into(),
+        })
+        .unwrap();
+    let build = store
+        .record_strategy_build_success(
+            strat.strategy.id,
+            &RecordBuildSuccessInput {
+                source_sha256: "src-sha".into(),
+                meta_name: "strategy".into(),
+                meta_version: "1".into(),
+                meta_description: String::new(),
+                factor_slots: vec![],
+                param_specs: vec![],
+                compile_duration_ms: 10,
+                source_code: "code".into(),
+                compiler_output: String::new(),
+                diagnostics: vec![],
+            },
+        )
+        .unwrap();
+    let created = store
+        .create_backtest_task(
+            1,
+            1,
+            Some("timed-run"),
+            strat.strategy.id,
+            build.id,
+            &Default::default(),
+        )
+        .unwrap();
+    let _running = store.claim_next_queued_backtest_task().unwrap().unwrap();
+    let timing = BacktestTiming {
+        worker_total_ms: 120,
+        factor_signal_ms: 40,
+        market_load_ms: 25,
+        engine_exec_ms: 50,
+        mounted_factor_count: 1,
+        factor_cache_hits: 0,
+        factor_single_flight_waits: 1,
+        market_cache_status: CacheLookupStatus::Hit,
+        factor_details: vec![FactorSignalTiming {
+            slots: vec!["alpha".into()],
+            kind: "lgbm".into(),
+            duration_ms: 40,
+            cache_status: CacheLookupStatus::SingleFlightShared,
+        }],
+    };
+    let mut input = result();
+    input.timing = Some(timing.clone());
+    let done = store
+        .save_and_complete_backtest_task(created.id, "plugin-sha", input)
+        .unwrap();
+    let run_id = done.run_id.unwrap();
+    assert_eq!(done.stage.as_deref(), Some("保存报告"));
+    assert_eq!(done.progress_done, Some(2));
+    assert_eq!(done.progress_total, Some(2));
+    assert_eq!(done.timing.as_ref(), Some(&timing));
+
+    let fetched = store.get_run(&run_id.to_string()).unwrap();
+    assert_eq!(fetched.summary.timing.as_ref(), Some(&timing));
+
+    let conn = Connection::open(&db_path).unwrap();
+    let (stage_raw, biz_raw): (String, String) = conn
+        .query_row(
+            "SELECT stage_durations_json, biz_counters_json FROM task_stats WHERE task_id=?1",
+            [created.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let stage_json: Value = serde_json::from_str(&stage_raw).unwrap();
+    let biz_json: Value = serde_json::from_str(&biz_raw).unwrap();
+    assert_eq!(stage_json["factor_signal_ms"], 40);
+    assert_eq!(stage_json["market_load_ms"], 25);
+    assert_eq!(stage_json["engine_exec_ms"], 50);
+    assert_eq!(stage_json["worker_total_ms"], 120);
+    assert_eq!(biz_json["mounted_factor_count"], 1);
+    assert_eq!(biz_json["factor_single_flight_waits"], 1);
+    assert_eq!(biz_json["market_cache_status"], "hit");
 }

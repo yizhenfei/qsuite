@@ -297,6 +297,7 @@ impl From<&BacktestResult> for BacktestRunInput {
                     slippage_cost: trade.slippage_cost,
                 })
                 .collect(),
+            timing: None,
         }
     }
 }

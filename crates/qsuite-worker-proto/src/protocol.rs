@@ -401,6 +401,8 @@ pub enum WorkerToMaster {
     },
     Progress {
         req_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
         done: usize,
         total: usize,
         line: String,
@@ -409,6 +411,8 @@ pub enum WorkerToMaster {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
     pub done: usize,
     pub total: usize,
     pub line: String,

@@ -51,8 +51,23 @@ fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<V
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
-const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost _job_total_cost,j.currency _job_currency,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) _bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) _fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id)";
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') _stage_durations_json,coalesce(s.biz_counters_json,'{}') _biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost _job_total_cost,j.currency _job_currency,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) _bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) _fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id)";
 fn decorate(t: &mut Value, usd_to_cny: rust_decimal::Decimal) {
+    let parse_obj = |raw: Option<String>| -> Value {
+        raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    };
+    let stage_durations = t
+        .as_object_mut()
+        .and_then(|o| o.remove("_stage_durations_json"))
+        .and_then(|v| v.as_str().map(String::from));
+    let biz_counters = t
+        .as_object_mut()
+        .and_then(|o| o.remove("_biz_counters_json"))
+        .and_then(|v| v.as_str().map(String::from));
+    t["stage_durations"] = parse_obj(stage_durations);
+    t["biz_counters"] = parse_obj(biz_counters);
     let fs_set_id = t
         .as_object_mut()
         .and_then(|o| o.remove("_fs_set_id"))

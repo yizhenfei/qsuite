@@ -1605,6 +1605,7 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     spot.send(WsMessage::Binary(
         WorkerToMaster::Progress {
             req_id,
+            stage: None,
             done: 1,
             total: 99,
             line: "interrupted fold\n".into(),

@@ -66,6 +66,7 @@ impl KernelSession<'_> {
             Some(&mut |event| {
                 if let Some(callback) = &mut progress {
                     callback(KernelProgress {
+                        stage: None,
                         done: event.done_folds,
                         total: event.total_folds,
                         line: event.line,

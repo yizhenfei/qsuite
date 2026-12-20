@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, error::Error, str::FromStr};
 
 use qsuite_core::TradeDate;
-use qsuite_factor_types::backtest::{BacktestMetrics, DailyEquityRow};
+use qsuite_factor_types::backtest::{BacktestMetrics, BacktestTiming, DailyEquityRow};
 use rusqlite::{Row, types::Type};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,8 @@ pub struct BacktestRunSummary {
     pub config: Value,
     pub params: BTreeMap<String, String>,
     pub metrics: BacktestMetrics,
+    #[serde(default)]
+    pub timing: Option<BacktestTiming>,
     pub created_at: String,
 }
 
@@ -55,6 +57,7 @@ impl BacktestRunSummary {
             config: json_column(row, "config_json")?,
             params: json_column(row, "params_json")?,
             metrics: json_column(row, "metrics_json")?,
+            timing: optional_json_column(row, "timing_json")?,
             created_at: row.get("created_at")?,
         })
     }
@@ -140,6 +143,16 @@ pub(crate) fn json_column<T: serde::de::DeserializeOwned>(
     column: &str,
 ) -> rusqlite::Result<T> {
     text_column(row, column, |value| serde_json::from_str::<T>(value))
+}
+
+pub(crate) fn optional_json_column<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    column: &str,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<String>>(column)?
+        .map(|value| serde_json::from_str::<T>(&value))
+        .transpose()
+        .map_err(|error| conversion_error(row, column, error))
 }
 
 pub(crate) fn text_column<T, E: Error + Send + Sync + 'static>(

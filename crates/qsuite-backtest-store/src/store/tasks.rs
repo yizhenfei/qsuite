@@ -1,17 +1,21 @@
 use super::{BacktestStore, Result, now};
 use crate::{
     BacktestStoreError as Error,
-    types::{json_column, text_column},
+    types::{json_column, optional_json_column, text_column},
     workbench::*,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 
 const SELECT: &str =
-    "SELECT t.*, s.name AS strategy_name, b.build_seq, b.source_sha256 AS build_source_sha256
+    "SELECT t.*, s.name AS strategy_name, b.build_seq, b.source_sha256 AS build_source_sha256,
+            tk.stage AS task_stage, tk.progress_done AS task_progress_done,
+            tk.progress_total AS task_progress_total, br.timing_json AS run_timing_json
              FROM backtest_tasks t
              JOIN strategies s ON s.id=t.strategy_id
-             JOIN strategy_builds b ON b.id=t.strategy_build_id";
+             JOIN strategy_builds b ON b.id=t.strategy_build_id
+             LEFT JOIN tasks tk ON tk.task_id=t.task_id
+             LEFT JOIN backtest_runs br ON br.id=t.run_id";
 
 fn row(r: &Row<'_>) -> rusqlite::Result<BacktestTaskRecord> {
     Ok(BacktestTaskRecord {
@@ -32,6 +36,10 @@ fn row(r: &Row<'_>) -> rusqlite::Result<BacktestTaskRecord> {
         request: json_column(r, "request_json")?,
         run_id: r.get("run_id")?,
         error_message: r.get("error_message")?,
+        stage: r.get("task_stage")?,
+        progress_done: r.get("task_progress_done")?,
+        progress_total: r.get("task_progress_total")?,
+        timing: optional_json_column(r, "run_timing_json")?,
         created_at: r.get("created_at")?,
         started_at: r.get("started_at")?,
         finished_at: r.get("finished_at")?,
@@ -259,6 +267,7 @@ impl BacktestStore {
                 }
             }
             let trading_days = run.metrics.trading_days as i64;
+            let timing_for_stats = run.timing.clone();
             let saved = Self::save_run_with_lineage_in(
                 tx,
                 Some(t.study_id),
@@ -270,6 +279,7 @@ impl BacktestStore {
                 &t.request.factor_bindings,
                 run,
             )?;
+            let ts = now();
             if tx
                 .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tasks'")?
                 .exists([])?
@@ -278,7 +288,38 @@ impl BacktestStore {
                     "UPDATE tasks
                      SET stage='保存报告', progress_done=?1, progress_total=?1, progress_unit='交易日', updated_at=?2
                      WHERE task_id=?3",
-                    params![trading_days, now(), id],
+                    params![trading_days, ts, id],
+                )?;
+            }
+            if let Some(timing) = timing_for_stats
+                && tx
+                    .prepare_cached(
+                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_stats'",
+                    )?
+                    .exists([])?
+            {
+                let stage_durations = serde_json::json!({
+                    "factor_signal_ms": timing.factor_signal_ms,
+                    "market_load_ms": timing.market_load_ms,
+                    "engine_exec_ms": timing.engine_exec_ms,
+                    "worker_total_ms": timing.worker_total_ms,
+                })
+                .to_string();
+                let biz_counters = serde_json::json!({
+                    "mounted_factor_count": timing.mounted_factor_count,
+                    "factor_cache_hits": timing.factor_cache_hits,
+                    "factor_single_flight_waits": timing.factor_single_flight_waits,
+                    "market_cache_status": timing.market_cache_status,
+                })
+                .to_string();
+                tx.execute(
+                    "INSERT INTO task_stats(task_id, stage_durations_json, biz_counters_json, updated_at)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(task_id) DO UPDATE SET
+                         stage_durations_json = excluded.stage_durations_json,
+                         biz_counters_json = excluded.biz_counters_json,
+                         updated_at = excluded.updated_at",
+                    params![id, stage_durations, biz_counters, ts],
                 )?;
             }
             Self::finish_task_in(tx, id, Some(saved.id), None)

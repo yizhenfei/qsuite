@@ -11,6 +11,9 @@ use qsuite_combine::{
     CombineError, compute_factor_signals_cancellable, predict_on_view_with_progress,
 };
 use qsuite_data_engine::DataRequest;
+use qsuite_factor_types::backtest::{
+    BacktestRunInput, BacktestTiming, CacheLookupStatus, FactorSignalTiming,
+};
 use qsuite_gru::{GruError, gru_inference_warmup};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, io::Write, path::Path};
@@ -23,6 +26,31 @@ fn map_combine_error(error: CombineError) -> ProtoError {
     match error {
         CombineError::Cancelled => ProtoError::Cancelled,
         other => config_error(other),
+    }
+}
+
+fn cache_status(origin: CacheOrigin) -> CacheLookupStatus {
+    match origin {
+        CacheOrigin::Hit => CacheLookupStatus::Hit,
+        CacheOrigin::SingleFlightShared => CacheLookupStatus::SingleFlightShared,
+        CacheOrigin::Miss => CacheLookupStatus::Miss,
+    }
+}
+
+fn emit_progress(
+    on_progress: &mut Option<&mut dyn FnMut(KernelProgress)>,
+    stage: &str,
+    done: usize,
+    total: usize,
+    line: String,
+) {
+    if let Some(cb) = on_progress.as_deref_mut() {
+        cb(KernelProgress {
+            stage: Some(stage.to_owned()),
+            done,
+            total,
+            line,
+        });
     }
 }
 
@@ -61,9 +89,11 @@ impl KernelSession<'_> {
         signal_cache: &Arc<BacktestSignalCache>,
         admission: Option<Arc<ChunkAdmission>>,
         security_count_hint: usize,
+        mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
         enforce_budget: impl Fn(),
     ) -> Result<ComputeResponse, ProtoError> {
         check_stop(stop)?;
+        let worker_started = Instant::now();
         let current_abi = WorkerTargetAbi::current();
         if req.plugin_target_abi != current_abi {
             return Err(ProtoError::AbiMismatch(format!(
@@ -117,297 +147,391 @@ impl KernelSession<'_> {
         let window = MarketSnapshotBase::resolve_window(store, start, end, config.lookback_days)
             .map_err(config_error)?;
         let manifest_id = window.manifest_id;
-        let eval_days = window.eval_trading_days.max(1) as u64;
+        let total_days = window.eval_trading_days;
+        let eval_days = total_days.max(1) as u64;
         let sec_hint = security_count_hint as u64;
         let gru_backend = qsuite_gru::probe_gru_backend();
         let sessions = self.data.session_factory();
         let library = library.map(Path::to_owned);
 
-        let mut pending_exprs = Vec::new();
-        let mut model_items = Vec::new();
-        for item in req.mounted_factors {
-            let reserve_bytes = estimate_factor_signal_bytes(&item.source, eval_days, sec_hint);
-            match item.source {
-                WireBacktestFactorSource::Expr { expr_toml } => {
-                    let spec = FactorSpec::parse_toml(&expr_toml)?;
-                    let checked = check_factor(&spec)?;
-                    let key = BacktestSignalKey::for_expr(
-                        manifest_id.clone(),
-                        start,
-                        end,
-                        &checked,
-                        &expr_toml,
-                        &req.study_universe,
-                        req.study_benchmark,
-                        req.study_min_list_days,
-                    );
-                    pending_exprs.push(PreparedExprItem {
-                        slots: item.slots,
-                        key,
-                        expr_toml,
-                        reserve_bytes,
-                    });
-                }
-                other => model_items.push((item.slots, other, reserve_bytes)),
-            }
-        }
+        let mounted_factor_count = req.mounted_factors.len();
+        let mut factor_cache_hits = 0usize;
+        let mut factor_single_flight_waits = 0usize;
+        let mut factor_details = Vec::with_capacity(mounted_factor_count);
+        let factor_signal_ms = if mounted_factor_count > 0 {
+            emit_progress(
+                &mut on_progress,
+                "因子信号生成",
+                0,
+                total_days,
+                String::new(),
+            );
+            let factor_started = Instant::now();
 
-        // Phase 1a: Resolve Expr mounted factors via deadlock-free claim_or_probe.
-        // Only claimed Single-Flight Leaders enter ComputePool; Followers wait outside the pool.
-        while !pending_exprs.is_empty() {
-            check_stop(stop)?;
-            let mut leaders: Vec<(PreparedExprItem, SignalLeaderGuard)> = Vec::new();
-            let mut waiting = Vec::new();
-            for item in std::mem::take(&mut pending_exprs) {
-                match signal_cache.claim_or_probe(item.key.clone()) {
-                    SignalClaim::Hit(table) => {
-                        bind_slots(&mut config.factors, item.slots, table)?;
-                    }
-                    SignalClaim::Follower(flight) => {
-                        waiting.push((item, flight));
-                    }
-                    SignalClaim::Leader(guard) => {
-                        leaders.push((item, guard));
-                    }
-                }
-            }
-            if !leaders.is_empty() {
-                let study_universe = req.study_universe.clone();
-                let study_benchmark = req.study_benchmark;
-                let study_min_list_days = req.study_min_list_days;
-                let pool_sessions = sessions.clone();
-                let pool_admission = admission.clone();
-                let (outputs, _) = self.pool.evaluate_cancellable(
-                    leaders,
-                    stop,
-                    move |(item, guard), stop| -> Result<_, ProtoError> {
-                        check_stop(stop)?;
-                        let _held = pool_admission
-                            .as_deref()
-                            .filter(|_| item.reserve_bytes > 0)
-                            .map(|a| a.reserve_private(item.reserve_bytes))
-                            .transpose()?;
-                        let mut data = pool_sessions.open();
-                        let spec = FactorSpec::parse_toml(&item.expr_toml)?;
-                        let rows = match compute_factor_signals_cancellable(
-                            &mut data,
+            let mut pending_exprs = Vec::new();
+            let mut model_items = Vec::new();
+            for item in req.mounted_factors {
+                let reserve_bytes = estimate_factor_signal_bytes(&item.source, eval_days, sec_hint);
+                match item.source {
+                    WireBacktestFactorSource::Expr { expr_toml } => {
+                        let spec = FactorSpec::parse_toml(&expr_toml)?;
+                        let checked = check_factor(&spec)?;
+                        let key = BacktestSignalKey::for_expr(
+                            manifest_id.clone(),
                             start,
                             end,
-                            &study_universe,
-                            study_benchmark,
-                            study_min_list_days,
-                            &spec,
-                            stop,
-                        )
-                        .map_err(map_combine_error)
-                        {
-                            Ok(rows) => rows,
-                            Err(ProtoError::Cancelled) => {
-                                drop(guard);
-                                return Err(ProtoError::Cancelled);
-                            }
-                            Err(err) => {
-                                guard.fail(&err);
-                                return Err(err);
-                            }
-                        };
-                        let table = Arc::new(DailyFactorTable::from_daily_rows(rows));
-                        drop(_held);
-                        guard.publish(Arc::clone(&table));
-                        Ok((item.slots, table))
-                    },
-                );
-                let mut produced = false;
-                for output in outputs {
-                    let (slots, table) = output?;
-                    bind_slots(&mut config.factors, slots, table)?;
-                    produced = true;
-                }
-                if produced {
-                    enforce_budget();
-                }
-            }
-            for (item, flight) in waiting {
-                if let Some(table) = flight.wait(stop, admission.as_deref())? {
-                    bind_slots(&mut config.factors, item.slots, table)?;
-                } else {
-                    pending_exprs.push(item);
-                }
-            }
-        }
-
-        // Phase 1b: Resolve LGBM / GRU factors outside ComputePool with dynamic multi-core burst
-        // leasing (0 leased threads during DataEngine::prepare; lease dropped before strategy loop).
-        for (slots, source, reserve_bytes) in model_items {
-            check_stop(stop)?;
-            let (table, origin) = match source {
-                WireBacktestFactorSource::Lgbm {
-                    preprocess,
-                    train_universe,
-                    train_benchmark,
-                    train_min_list_days,
-                    input_exprs,
-                    fold_models,
-                } => {
-                    let specs = input_exprs
-                        .iter()
-                        .map(|s| FactorSpec::parse_toml(s))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let checked = specs
-                        .iter()
-                        .map(check_factor)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let key = BacktestSignalKey::for_lgbm(
-                        manifest_id.clone(),
-                        start,
-                        end,
-                        preprocess,
-                        &train_universe,
-                        train_benchmark,
-                        train_min_list_days,
-                        &checked,
-                        &input_exprs,
-                        &fold_models,
-                    );
-                    signal_cache.get_or_load(key, admission.as_deref(), stop, || {
-                        let _held = admission
-                            .as_deref()
-                            .filter(|_| reserve_bytes > 0)
-                            .map(|a| a.reserve_private(reserve_bytes))
-                            .transpose()?;
-                        let warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
-                        let mut data = sessions.open();
-                        let view = data.prepare(&DataRequest {
-                            eval_start: start,
-                            eval_end: Some(end),
-                            warmup_days: warmup,
-                            universe: train_universe,
-                            benchmark: Some(train_benchmark),
-                            min_list_days: train_min_list_days,
-                            fields: FieldSet::from_batch(&checked),
-                            sim_context: None,
-                        })?;
-                        check_stop(stop)?;
-                        let lease = self.lease_external(self.pool.num_threads(), stop)?;
-                        let threads = lease
-                            .as_ref()
-                            .map_or_else(|| self.pool.num_threads(), ExternalThreadLease::threads);
-                        let rows = predict_on_view_with_progress(
-                            view,
-                            preprocess,
                             &checked,
-                            &fold_models,
-                            library.as_deref(),
-                            Some(threads),
-                            || stop.load(Ordering::Acquire),
-                            None,
-                        )
-                        .map_err(map_combine_error)?;
-                        drop(lease);
-                        Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
-                    })?
+                            &expr_toml,
+                            &req.study_universe,
+                            req.study_benchmark,
+                            req.study_min_list_days,
+                        );
+                        pending_exprs.push(PreparedExprItem {
+                            slots: item.slots,
+                            key,
+                            expr_toml,
+                            reserve_bytes,
+                        });
+                    }
+                    other => model_items.push((item.slots, other, reserve_bytes)),
                 }
-                WireBacktestFactorSource::Gru {
-                    spec_hash,
-                    train_universe,
-                    train_benchmark,
-                    train_min_list_days,
-                    gru_config,
-                    extra_factors,
-                    model_blob,
-                } => {
-                    let model_bytes = model_blob.bytes(&attachments)?;
-                    let key = BacktestSignalKey::for_gru(
-                        manifest_id.clone(),
-                        start,
-                        end,
-                        &spec_hash,
-                        &train_universe,
+            }
+
+            // Phase 1a: Resolve Expr mounted factors via deadlock-free claim_or_probe.
+            // Only claimed Single-Flight Leaders enter ComputePool; Followers wait outside the pool.
+            while !pending_exprs.is_empty() {
+                check_stop(stop)?;
+                let mut leaders: Vec<(PreparedExprItem, SignalLeaderGuard)> = Vec::new();
+                let mut waiting = Vec::new();
+                for item in std::mem::take(&mut pending_exprs) {
+                    let probe_started = Instant::now();
+                    match signal_cache.claim_or_probe(item.key.clone()) {
+                        SignalClaim::Hit(table) => {
+                            let slots = item.slots.clone();
+                            bind_slots(&mut config.factors, item.slots, table)?;
+                            factor_cache_hits += 1;
+                            factor_details.push(FactorSignalTiming {
+                                slots,
+                                kind: "expr".into(),
+                                duration_ms: probe_started.elapsed().as_millis() as u64,
+                                cache_status: CacheLookupStatus::Hit,
+                            });
+                        }
+                        SignalClaim::Follower(flight) => {
+                            waiting.push((item, flight, probe_started));
+                        }
+                        SignalClaim::Leader(guard) => {
+                            leaders.push((item, guard));
+                        }
+                    }
+                }
+                if !leaders.is_empty() {
+                    let study_universe = req.study_universe.clone();
+                    let study_benchmark = req.study_benchmark;
+                    let study_min_list_days = req.study_min_list_days;
+                    let pool_sessions = sessions.clone();
+                    let pool_admission = admission.clone();
+                    let (outputs, _) = self.pool.evaluate_cancellable(
+                        leaders,
+                        stop,
+                        move |(item, guard), stop| -> Result<_, ProtoError> {
+                            let item_started = Instant::now();
+                            check_stop(stop)?;
+                            let _held = pool_admission
+                                .as_deref()
+                                .filter(|_| item.reserve_bytes > 0)
+                                .map(|a| a.reserve_private(item.reserve_bytes))
+                                .transpose()?;
+                            let mut data = pool_sessions.open();
+                            let spec = FactorSpec::parse_toml(&item.expr_toml)?;
+                            let rows = match compute_factor_signals_cancellable(
+                                &mut data,
+                                start,
+                                end,
+                                &study_universe,
+                                study_benchmark,
+                                study_min_list_days,
+                                &spec,
+                                stop,
+                            )
+                            .map_err(map_combine_error)
+                            {
+                                Ok(rows) => rows,
+                                Err(ProtoError::Cancelled) => {
+                                    drop(guard);
+                                    return Err(ProtoError::Cancelled);
+                                }
+                                Err(err) => {
+                                    guard.fail(&err);
+                                    return Err(err);
+                                }
+                            };
+                            let table = Arc::new(DailyFactorTable::from_daily_rows(rows));
+                            drop(_held);
+                            guard.publish(Arc::clone(&table));
+                            let duration_ms = item_started.elapsed().as_millis() as u64;
+                            Ok((item.slots, table, duration_ms))
+                        },
+                    );
+                    let mut produced = false;
+                    for output in outputs {
+                        let (slots, table, duration_ms) = output?;
+                        let detail_slots = slots.clone();
+                        bind_slots(&mut config.factors, slots, table)?;
+                        factor_details.push(FactorSignalTiming {
+                            slots: detail_slots,
+                            kind: "expr".into(),
+                            duration_ms,
+                            cache_status: CacheLookupStatus::Miss,
+                        });
+                        produced = true;
+                    }
+                    if produced {
+                        enforce_budget();
+                    }
+                }
+                for (item, flight, wait_started) in waiting {
+                    if let Some(table) = flight.wait(stop, admission.as_deref())? {
+                        let slots = item.slots.clone();
+                        bind_slots(&mut config.factors, item.slots, table)?;
+                        factor_single_flight_waits += 1;
+                        factor_details.push(FactorSignalTiming {
+                            slots,
+                            kind: "expr".into(),
+                            duration_ms: wait_started.elapsed().as_millis() as u64,
+                            cache_status: CacheLookupStatus::SingleFlightShared,
+                        });
+                    } else {
+                        pending_exprs.push(item);
+                    }
+                }
+            }
+
+            // Phase 1b: Resolve LGBM / GRU factors outside ComputePool with dynamic multi-core
+            // burst leasing (0 leased threads during DataEngine::prepare; lease dropped before
+            // strategy loop).
+            for (slots, source, reserve_bytes) in model_items {
+                check_stop(stop)?;
+                let item_started = Instant::now();
+                let slots_copy = slots.clone();
+                let (kind, table, origin) = match source {
+                    WireBacktestFactorSource::Lgbm {
+                        preprocess,
+                        train_universe,
                         train_benchmark,
                         train_min_list_days,
-                        gru_backend,
-                        &gru_config,
-                        &extra_factors,
-                        model_bytes,
-                    );
-                    signal_cache.get_or_load(key, admission.as_deref(), stop, || {
-                        let _held = admission
-                            .as_deref()
-                            .filter(|_| reserve_bytes > 0)
-                            .map(|a| a.reserve_private(reserve_bytes))
-                            .transpose()?;
-                        let models = qsuite_gru::decode_gru_models_blob(model_bytes)
-                            .map_err(GruError::from)?;
-                        let extra_specs = extra_factors
+                        input_exprs,
+                        fold_models,
+                    } => {
+                        let specs = input_exprs
                             .iter()
-                            .map(|f| FactorSpec::parse_toml(&f.expr_toml))
+                            .map(|s| FactorSpec::parse_toml(s))
                             .collect::<Result<Vec<_>, _>>()?;
-                        let extras = qsuite_gru::check_gru_extras(&extra_specs)?;
-                        gru_config.validate(extras.len()).map_err(GruError::from)?;
-                        let warmup =
-                            gru_inference_warmup(&gru_config, extras.iter().map(|e| e.warmup_days));
-                        let mut data = sessions.open();
-                        let view = data.prepare(&DataRequest {
-                            eval_start: start,
-                            eval_end: Some(end),
-                            universe: train_universe,
-                            benchmark: Some(train_benchmark),
-                            min_list_days: train_min_list_days,
-                            warmup_days: warmup,
-                            fields: qsuite_gru::feature_fields(gru_config.feature_set, &extras),
-                            sim_context: None,
-                        })?;
-                        check_stop(stop)?;
-                        let desired = if gru_backend == GruBackendCapability::Cpu {
-                            let folds = models
-                                .iter()
-                                .map(|m| m.fold_index)
-                                .collect::<BTreeSet<_>>()
-                                .len()
-                                .max(1);
-                            folds.min(self.pool.num_threads()).max(1)
-                        } else {
-                            1
+                        let checked = specs
+                            .iter()
+                            .map(check_factor)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let key = BacktestSignalKey::for_lgbm(
+                            manifest_id.clone(),
+                            start,
+                            end,
+                            preprocess,
+                            &train_universe,
+                            train_benchmark,
+                            train_min_list_days,
+                            &checked,
+                            &input_exprs,
+                            &fold_models,
+                        );
+                        let mut last_hb: Option<Instant> = None;
+                        let mut fold_cb = |k: usize, n: usize| {
+                            if last_hb.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                                emit_progress(
+                                    &mut on_progress,
+                                    "因子信号生成",
+                                    0,
+                                    total_days,
+                                    format!("因子信号生成（{k}/{n} 折）"),
+                                );
+                                last_hb = Some(Instant::now());
+                            }
                         };
-                        let lease = self.lease_external(desired, stop)?;
-                        let threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
-                        let rows = qsuite_gru::predict_gru_signals_on_view_for_backtest(
-                            view,
-                            &extras,
+                        let (table, origin) =
+                            signal_cache.get_or_load(key, admission.as_deref(), stop, || {
+                                let _held = admission
+                                    .as_deref()
+                                    .filter(|_| reserve_bytes > 0)
+                                    .map(|a| a.reserve_private(reserve_bytes))
+                                    .transpose()?;
+                                let warmup =
+                                    checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
+                                let mut data = sessions.open();
+                                let view = data.prepare(&DataRequest {
+                                    eval_start: start,
+                                    eval_end: Some(end),
+                                    warmup_days: warmup,
+                                    universe: train_universe,
+                                    benchmark: Some(train_benchmark),
+                                    min_list_days: train_min_list_days,
+                                    fields: FieldSet::from_batch(&checked),
+                                    sim_context: None,
+                                })?;
+                                check_stop(stop)?;
+                                let lease = self.lease_external(self.pool.num_threads(), stop)?;
+                                let threads = lease.as_ref().map_or_else(
+                                    || self.pool.num_threads(),
+                                    ExternalThreadLease::threads,
+                                );
+                                let rows = predict_on_view_with_progress(
+                                    view,
+                                    preprocess,
+                                    &checked,
+                                    &fold_models,
+                                    library.as_deref(),
+                                    Some(threads),
+                                    || stop.load(Ordering::Acquire),
+                                    Some(&mut fold_cb),
+                                )
+                                .map_err(map_combine_error)?;
+                                drop(lease);
+                                Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
+                            })?;
+                        ("lgbm", table, origin)
+                    }
+                    WireBacktestFactorSource::Gru {
+                        spec_hash,
+                        train_universe,
+                        train_benchmark,
+                        train_min_list_days,
+                        gru_config,
+                        extra_factors,
+                        model_blob,
+                    } => {
+                        let model_bytes = model_blob.bytes(&attachments)?;
+                        let key = BacktestSignalKey::for_gru(
+                            manifest_id.clone(),
+                            start,
+                            end,
+                            &spec_hash,
+                            &train_universe,
+                            train_benchmark,
+                            train_min_list_days,
+                            gru_backend,
                             &gru_config,
-                            &models,
-                            Some(threads),
-                            stop,
-                            None,
-                        )?;
-                        drop(lease);
-                        Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
-                    })?
+                            &extra_factors,
+                            model_bytes,
+                        );
+                        let mut last_hb: Option<Instant> = None;
+                        let mut fold_cb = |k: usize, n: usize| {
+                            if last_hb.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                                emit_progress(
+                                    &mut on_progress,
+                                    "因子信号生成",
+                                    0,
+                                    total_days,
+                                    format!("因子信号生成（{k}/{n} 折）"),
+                                );
+                                last_hb = Some(Instant::now());
+                            }
+                        };
+                        let (table, origin) =
+                            signal_cache.get_or_load(key, admission.as_deref(), stop, || {
+                                let _held = admission
+                                    .as_deref()
+                                    .filter(|_| reserve_bytes > 0)
+                                    .map(|a| a.reserve_private(reserve_bytes))
+                                    .transpose()?;
+                                let models = qsuite_gru::decode_gru_models_blob(model_bytes)
+                                    .map_err(GruError::from)?;
+                                let extra_specs = extra_factors
+                                    .iter()
+                                    .map(|f| FactorSpec::parse_toml(&f.expr_toml))
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                let extras = qsuite_gru::check_gru_extras(&extra_specs)?;
+                                gru_config.validate(extras.len()).map_err(GruError::from)?;
+                                let warmup = gru_inference_warmup(
+                                    &gru_config,
+                                    extras.iter().map(|e| e.warmup_days),
+                                );
+                                let mut data = sessions.open();
+                                let view = data.prepare(&DataRequest {
+                                    eval_start: start,
+                                    eval_end: Some(end),
+                                    universe: train_universe,
+                                    benchmark: Some(train_benchmark),
+                                    min_list_days: train_min_list_days,
+                                    warmup_days: warmup,
+                                    fields: qsuite_gru::feature_fields(
+                                        gru_config.feature_set,
+                                        &extras,
+                                    ),
+                                    sim_context: None,
+                                })?;
+                                check_stop(stop)?;
+                                let desired = if gru_backend == GruBackendCapability::Cpu {
+                                    let folds = models
+                                        .iter()
+                                        .map(|m| m.fold_index)
+                                        .collect::<BTreeSet<_>>()
+                                        .len()
+                                        .max(1);
+                                    folds.min(self.pool.num_threads()).max(1)
+                                } else {
+                                    1
+                                };
+                                let lease = self.lease_external(desired, stop)?;
+                                let threads =
+                                    lease.as_ref().map_or(desired, ExternalThreadLease::threads);
+                                let rows = qsuite_gru::predict_gru_signals_on_view_for_backtest(
+                                    view,
+                                    &extras,
+                                    &gru_config,
+                                    &models,
+                                    Some(threads),
+                                    stop,
+                                    Some(&mut fold_cb),
+                                )?;
+                                drop(lease);
+                                Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
+                            })?;
+                        ("gru", table, origin)
+                    }
+                    WireBacktestFactorSource::Expr { .. } => {
+                        unreachable!("expr handled in phase 1a")
+                    }
+                };
+                match origin {
+                    CacheOrigin::Hit => factor_cache_hits += 1,
+                    CacheOrigin::SingleFlightShared => factor_single_flight_waits += 1,
+                    CacheOrigin::Miss => enforce_budget(),
                 }
-                WireBacktestFactorSource::Expr { .. } => unreachable!("expr handled in phase 1a"),
-            };
-            if origin == CacheOrigin::Miss {
-                enforce_budget();
+                bind_slots(&mut config.factors, slots, table)?;
+                factor_details.push(FactorSignalTiming {
+                    slots: slots_copy,
+                    kind: kind.into(),
+                    duration_ms: item_started.elapsed().as_millis() as u64,
+                    cache_status: cache_status(origin),
+                });
             }
-            bind_slots(&mut config.factors, slots, table)?;
-        }
+            factor_started.elapsed().as_millis() as u64
+        } else {
+            0
+        };
 
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join(format!(
-            "{}.{}",
-            req.plugin_sha256,
-            std::env::consts::DLL_EXTENSION
-        ));
-        let mut file = tempfile::NamedTempFile::new_in(dir.path())?;
-        file.write_all(bytes)?;
-        drop(file.persist(&path).map_err(|e| e.error)?);
-        check_stop(stop)?;
+        emit_progress(
+            &mut on_progress,
+            "行情数据装载",
+            0,
+            total_days,
+            String::new(),
+        );
+        let market_started = Instant::now();
         let market_key = MarketSnapshotKey {
             manifest_id,
             first_date: window.first_date,
             last_date: window.last_date,
         };
-        let (base, origin) =
+        let (base, market_origin) =
             market_cache.get_or_load(market_key, admission.as_deref(), stop, || {
                 // Compact SoA base uses 97 B/cell; reserve 112 B/cell for transient load buffers
                 // using the exact trading-day count from the calendar.
@@ -422,7 +546,7 @@ impl KernelSession<'_> {
                 MarketSnapshotBase::load_range(store, window.first_date, window.last_date)
                     .map_err(config_error)
             })?;
-        if origin == CacheOrigin::Miss {
+        if market_origin == CacheOrigin::Miss {
             enforce_budget();
         }
         let market = MarketView::from_base(
@@ -434,8 +558,29 @@ impl KernelSession<'_> {
             config.benchmark,
         )
         .map_err(config_error)?;
+        let market_load_ms = market_started.elapsed().as_millis() as u64;
+        let market_cache_status = cache_status(market_origin);
+        check_stop(stop)?;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!(
+            "{}.{}",
+            req.plugin_sha256,
+            std::env::consts::DLL_EXTENSION
+        ));
+        let mut file = tempfile::NamedTempFile::new_in(dir.path())?;
+        file.write_all(bytes)?;
+        drop(file.persist(&path).map_err(|e| e.error)?);
         check_stop(stop)?;
         let _lease = self.lease_external(1, stop)?;
+        emit_progress(
+            &mut on_progress,
+            "策略回测循环",
+            0,
+            total_days,
+            String::new(),
+        );
+        let engine_started = Instant::now();
         let mut strategy = qsuite_plugin_loader::DynamicStrategy::load(&path).map_err(|err| {
             use qsuite_plugin_loader::PluginLoadError::*;
             match err {
@@ -446,22 +591,54 @@ impl KernelSession<'_> {
             }
         })?;
         let mut logs = Vec::new();
-        let result = BacktestEngine::run_with_market_view(
+        let mut last_sent_done = 0usize;
+        let mut last_sent_at = Instant::now();
+        let mut day_cb = |done: usize, total: usize| {
+            let should_send = done == 1
+                || done == total
+                || (done.saturating_sub(last_sent_done) >= 50
+                    && last_sent_at.elapsed() >= Duration::from_millis(500))
+                || last_sent_at.elapsed() >= Duration::from_secs(2);
+            if should_send {
+                emit_progress(&mut on_progress, "策略回测循环", done, total, String::new());
+                last_sent_done = done;
+                last_sent_at = Instant::now();
+            }
+        };
+        let result = BacktestEngine::run_with_market_view_progress(
             market,
             config,
             &mut strategy,
             &req.params,
             Some(&mut logs),
             Some(stop),
+            Some(&mut day_cb),
         )
         .map_err(|e| match e {
             BacktestError::Cancelled => ProtoError::Cancelled,
             e => config_error(e),
         })?;
+        let engine_exec_ms = engine_started.elapsed().as_millis() as u64;
+        let sum_ms = factor_signal_ms
+            .saturating_add(market_load_ms)
+            .saturating_add(engine_exec_ms);
+        let worker_total_ms = (worker_started.elapsed().as_millis() as u64).max(sum_ms);
+        let mut run: BacktestRunInput = (&result).into();
+        run.timing = Some(BacktestTiming {
+            worker_total_ms,
+            factor_signal_ms,
+            market_load_ms,
+            engine_exec_ms,
+            mounted_factor_count,
+            factor_cache_hits,
+            factor_single_flight_waits,
+            market_cache_status,
+            factor_details,
+        });
         Ok(ComputeResponse::BacktestCompleted(Box::new(
             RunBacktestOutput {
                 panel_scope,
-                run: (&result).into(),
+                run,
                 logs: String::from_utf8_lossy(&logs).into_owned(),
             },
         )))

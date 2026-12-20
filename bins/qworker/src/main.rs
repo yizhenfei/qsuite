@@ -257,9 +257,15 @@ impl Worker {
                     manifest,
                     guard: self.guard.clone(),
                 },
-                Some(&mut |KernelProgress { done, total, line }| {
+                Some(&mut |KernelProgress {
+                               stage,
+                               done,
+                               total,
+                               line,
+                           }| {
                     let frame = WorkerToMaster::Progress {
                         req_id,
+                        stage,
                         done,
                         total,
                         line,

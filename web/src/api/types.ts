@@ -1250,6 +1250,27 @@ export interface BacktestTaskRequest {
   params: Record<string, string>;
 }
 
+export type CacheLookupStatus = 'miss' | 'hit' | 'single_flight_shared';
+
+export interface FactorSignalTiming {
+  slots: string[];
+  kind: string;
+  duration_ms: number;
+  cache_status: CacheLookupStatus;
+}
+
+export interface BacktestTiming {
+  worker_total_ms: number;
+  factor_signal_ms: number;
+  market_load_ms: number;
+  engine_exec_ms: number;
+  mounted_factor_count: number;
+  factor_cache_hits: number;
+  factor_single_flight_waits: number;
+  market_cache_status: CacheLookupStatus;
+  factor_details?: FactorSignalTiming[];
+}
+
 export interface BacktestTaskRecord {
   id: number;
   study_id: number;
@@ -1264,6 +1285,10 @@ export interface BacktestTaskRecord {
   request: BacktestTaskRequest;
   run_id: number | null;
   error_message: string | null;
+  stage?: string | null;
+  progress_done?: number | null;
+  progress_total?: number | null;
+  timing?: BacktestTiming | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -1389,6 +1414,7 @@ export interface BacktestRunSummary {
   params: Record<string, string>;
   config: Record<string, unknown>;
   metrics: BacktestMetrics;
+  timing?: BacktestTiming | null;
   created_at: string;
 }
 

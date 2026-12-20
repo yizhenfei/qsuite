@@ -1,5 +1,5 @@
 use crate::{BacktestRunSummary, StoredBacktestTrade};
-use qsuite_factor_types::backtest::DailyEquityRow;
+use qsuite_factor_types::backtest::{BacktestTiming, DailyEquityRow};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
@@ -232,6 +232,14 @@ pub struct BacktestTaskRecord {
     pub request: BacktestTaskRequest,
     pub run_id: Option<i64>,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub progress_done: Option<i64>,
+    #[serde(default)]
+    pub progress_total: Option<i64>,
+    #[serde(default)]
+    pub timing: Option<BacktestTiming>,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,

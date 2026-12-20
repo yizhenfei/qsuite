@@ -53,6 +53,13 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
               ALTER TABLE strategy_builds DROP COLUMN plugin_sha256;
               ALTER TABLE strategy_builds DROP COLUMN abi_version;",
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 5,
+        name: "backtest_run_timing",
+        sql: "ALTER TABLE backtest_runs ADD COLUMN timing_json TEXT;",
+    },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 
@@ -167,6 +174,11 @@ impl BacktestStore {
         let config_json = serde_json::to_string(&result.config_json)?;
         let params_json = serde_json::to_string(&result.params)?;
         let metrics_json = serde_json::to_string(&result.metrics)?;
+        let timing_json = result
+            .timing
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
 
         let strategy_id = if let Some(build) = strategy_build_id {
@@ -192,8 +204,8 @@ impl BacktestStore {
                 name, strategy_name, strategy_version, strategy_description, plugin_sha256,
                 start_date, end_date, data_latest_date, benchmark, initial_cash, final_equity,
                 config_json, params_json, metrics_json, created_at, study_id, segment_seq,
-                strategy_id, strategy_build_id, factor_bindings_json
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+                strategy_id, strategy_build_id, factor_bindings_json, timing_json
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
              ON CONFLICT(name) DO NOTHING",
             params![
                 name,
@@ -216,6 +228,7 @@ impl BacktestStore {
                 strategy_id,
                 strategy_build_id,
                 serde_json::to_string(factor_bindings)?,
+                timing_json,
             ],
         )?;
         if changed == 0 {

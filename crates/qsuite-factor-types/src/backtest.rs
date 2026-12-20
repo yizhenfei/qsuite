@@ -24,6 +24,37 @@ pub struct StoredTradeInput {
     pub slippage_cost: Decimal,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheLookupStatus {
+    #[default]
+    Miss,
+    Hit,
+    SingleFlightShared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactorSignalTiming {
+    pub slots: Vec<String>,
+    pub kind: String,
+    pub duration_ms: u64,
+    pub cache_status: CacheLookupStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacktestTiming {
+    pub worker_total_ms: u64,
+    pub factor_signal_ms: u64,
+    pub market_load_ms: u64,
+    pub engine_exec_ms: u64,
+    pub mounted_factor_count: usize,
+    pub factor_cache_hits: usize,
+    pub factor_single_flight_waits: usize,
+    pub market_cache_status: CacheLookupStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub factor_details: Vec<FactorSignalTiming>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRunInput {
     pub strategy_name: String,
@@ -42,6 +73,8 @@ pub struct BacktestRunInput {
     pub metrics: BacktestMetrics,
     pub equity_curve: Vec<DailyEquityRow>,
     pub trades: Vec<StoredTradeInput>,
+    #[serde(default)]
+    pub timing: Option<BacktestTiming>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DailyEquityRow {
