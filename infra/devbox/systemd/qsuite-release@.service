@@ -1,0 +1,35 @@
+[Unit]
+Description=QSuite gated release operation
+
+[Service]
+User=@RELEASE_USER@
+Group=@RELEASE_USER@
+WorkingDirectory=@RELEASE_HOME@/repo
+Environment=HOME=@RELEASE_HOME@
+Environment=PATH=/usr/local/libexec/qsuite-devbox/release/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+Environment=HTTPS_PROXY=@PROXY@ HTTP_PROXY=@PROXY@ NO_PROXY=localhost,127.0.0.1,@PRODUCTION_HOST@
+Environment=GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 GH_CONFIG_DIR=%d
+Environment=GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+LoadCredential=config.yml:/usr/local/libexec/qsuite-devbox/release/gh-format.yml
+LoadCredential=hosts.yml:@HOME@/.config/gh/hosts.yml
+LoadCredential=release.json:@HOME@/.local/state/heartbeat/jobs/release.json
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/qsuite-devbox/release/service.py
+UMask=0077
+NoNewPrivileges=yes
+SupplementaryGroups=docker
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=@RELEASE_HOME@
+InaccessiblePaths=@HOME@ @PROJECT@
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RuntimeMaxSec=5h
+Nice=8

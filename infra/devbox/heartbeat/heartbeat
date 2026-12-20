@@ -1,0 +1,12 @@
+#!/bin/bash
+set -eo pipefail
+umask 077
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+if [[ -f "$HOME/.config/devbox-env.sh" ]]; then
+    # shellcheck source=/dev/null
+    . "$HOME/.config/devbox-env.sh"
+fi
+unset HEARTBEAT_CONFIG
+set -u
+base="$HOME/.local/share/heartbeat"
+exec "$base/.venv/bin/python" -I -B "$base/heartbeat.py" "$@"

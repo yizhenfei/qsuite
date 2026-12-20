@@ -1,0 +1,222 @@
+"""Offline role boundary and evidence fixtures, without credentials or host commands."""
+
+import importlib
+import json
+import multiprocessing as mp
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+LIB = Path(__file__).resolve().parents[2] / "permissions"
+sys.path.insert(0, str(LIB))
+THREADS = {
+    role: f"00000000-0000-4000-8000-{index:012d}"
+    for index, role in enumerate(("rd", "rd2", "qa", "sre", "release", "alerts"), 1)
+}
+CONFIG = {
+    "home": "/fixture/home",
+    "project": "/fixture/project",
+    "repo": "fixture/project",
+    "gh": "/usr/bin/gh",
+    "reconcile_env": "/fixture/env",
+    "proxy": "",
+    "user": "fixture",
+    "uid": 1000,
+    "threads": THREADS,
+}
+fixture = types.ModuleType("settings")
+fixture.CONFIG = CONFIG
+fixture.SCRIPT_ROOT = Path("/fixture/scripts")
+fixture.PINS = {}
+fixture.BUILD_PINS = {}
+with patch.dict(sys.modules, settings=fixture):
+    ops = importlib.import_module("ops")
+    rd = importlib.import_module("rd")
+    issues = importlib.import_module("issues")
+    builds = importlib.import_module("build_ops")
+    scope = importlib.import_module("qa_scope")
+
+
+def claim_worker(state, tid, gate, entered, release):
+    work = state / tid
+    work.mkdir()
+
+    def held(_):
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("claim fixture timed out")
+        return 0
+
+    with (
+        patch.multiple(rd, STATE=state, RD=tid, WORK=work, ACTIVE=work / "owned.json"),
+        patch.object(rd, "peer_issues", return_value=set()),
+        patch.object(rd, "claim_under_lock", side_effect=held),
+    ):
+        gate.wait(10)
+        raise SystemExit(rd.claim("1"))
+
+
+class Boundaries(unittest.TestCase):
+    def test_qa_queue_and_baseline_review_are_separate(self):
+        with (
+            patch.object(issues, "pinned"),
+            patch.object(issues, "git_config"),
+            patch.object(issues, "run") as runner,
+        ):
+            for tail, role in (([], "qa"), (["review"], "review")):
+                issues.handle("qa", "queue", tail)
+                runner.assert_called_with(
+                    [*issues.FLOW, "queue", "--role", role, "--json"]
+                )
+            with self.assertRaises(ops.Denied):
+                issues.handle("qa", "queue", ["rd"])
+
+    def test_bindings(self):
+        for role in ("rd", "rd2", "qa", "sre"):
+            self.assertEqual(ops.role_for(THREADS[role]), role)
+        for tid in ("", "garbage", THREADS["release"], THREADS["alerts"]):
+            with self.assertRaises((ValueError, ops.Denied)):
+                ops.role_for(tid)
+
+    def test_scope(self):
+        for role, forbidden in {
+            "rd": ["verify-pass", "deploy", "sre-create", "qa-claim"],
+            "rd2": ["verify-pass", "approve-design"],
+            "qa": ["rd-commit", "deploy", "sre-create"],
+            "sre": ["test", "verify-pass", "rd-claim"],
+        }.items():
+            for op in forbidden:
+                self.assertNotIn(op, ops.PERM[role])
+        self.assertEqual(ops.PERM["rd"], ops.PERM["rd2"])
+
+    def test_claims_and_cache_separated(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(builds, "ROOT", Path(tmp).resolve()),
+        ):
+            paths = [builds.tree_path(tid, "task") for tid in THREADS.values()]
+            self.assertEqual(len(set(paths)), len(paths))
+            self.assertIn(
+                'private(STATE / "rd-claim-locks")', (LIB / "rd.py").read_text()
+            )
+
+    def test_heartbeat_requires_exact_role(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(ops, "HOME", Path(tmp).resolve()),
+        ):
+            job = Path(tmp).resolve() / ".local/state/heartbeat/jobs/rd2.json"
+            job.parent.mkdir(parents=True)
+            data = {
+                "thread": THREADS["rd2"],
+                "project": str(ops.ROOT),
+                "enabled": True,
+                "pending": {"marker": "[heartbeat rd2 fixture]"},
+            }
+            job.write_text(json.dumps(data))
+            ops.running("rd2", THREADS["rd2"])
+            for change in (
+                {"enabled": False},
+                {"thread": THREADS["rd"]},
+                {"pending": {"marker": "[heartbeat rd fixture]"}},
+            ):
+                job.write_text(json.dumps(data | change))
+                with self.assertRaises(ops.Denied):
+                    ops.running("rd2", THREADS["rd2"])
+
+    def test_forked_claim_collision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = mp.get_context("fork")
+            gate, entered, release = ctx.Barrier(2), ctx.Event(), ctx.Event()
+            children = [
+                ctx.Process(
+                    target=claim_worker,
+                    args=(Path(tmp).resolve(), THREADS[role], gate, entered, release),
+                )
+                for role in ("rd", "rd2")
+            ]
+            for child in children:
+                child.start()
+            try:
+                self.assertTrue(entered.wait(10))
+                # One process must return busy while the winner still holds the lock.
+                for child in children:
+                    child.join(0.3)
+                self.assertIn(3, [child.exitcode for child in children])
+            finally:
+                release.set()
+                for child in children:
+                    child.join(10)
+                    if child.is_alive():
+                        child.terminate()
+                        child.join()
+            self.assertEqual(sorted(child.exitcode for child in children), [0, 3])
+
+    def test_report_traversal(self):
+        for name in ("../secret.md", "/secret.md", "-x.md"):
+            with self.assertRaises(ops.Denied):
+                issues.report(name)
+
+    def test_pin_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "scripts").mkdir()
+            (root / "scripts/x.py").write_text("drift")
+            with (
+                patch.multiple(
+                    ops, ROOT=root, SCRIPT_ROOT=root / "scripts", PIN={"x.py": "0" * 64}
+                ),
+                self.assertRaises(ops.Denied),
+            ):
+                ops.pinned(["x.py"])
+
+    def test_secure_read_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp).resolve() / "file"
+            file.write_text("fixture")
+            link = Path(tmp).resolve() / "link"
+            link.symlink_to(file)
+            with self.assertRaises(ops.Denied):
+                ops.secure_read(link)
+
+    def test_qa_receipt_requires_test_after_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp).resolve()
+            lease = tree / "lease"
+            lease.write_text("fixture")
+            proof = json.dumps(
+                {
+                    "sha": "a" * 64,
+                    "tree": tree.stat().st_ino,
+                    "started": lease.stat().st_mtime_ns - 1,
+                }
+            ).encode()
+            with (
+                patch.object(scope, "isolated", return_value=tree),
+                patch.object(scope, "head", return_value="a" * 64),
+                patch.object(scope, "receipt", return_value=tree / "receipt"),
+                patch.object(scope, "secure_read", return_value=proof),
+            ):
+                with self.assertRaises(ops.Denied):
+                    scope.verified("qa", "a" * 64, lease)
+                self.assertEqual(scope.verified("qa", "a" * 64), tree)
+
+    def test_failed_tests_remove_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp).resolve()
+            receipt = tree / "proof"
+            receipt.write_text("stale")
+            with (
+                patch.object(scope, "isolated", return_value=tree),
+                patch.object(scope, "head", return_value="a" * 64),
+                patch.object(scope, "receipt", return_value=receipt),
+            ):
+                self.assertEqual(scope.run_verified_test("qa", lambda: 1), 1)
+                self.assertFalse(receipt.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
