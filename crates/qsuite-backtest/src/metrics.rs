@@ -5,12 +5,44 @@ use std::collections::BTreeMap;
 use crate::RiskFreeDailyMethod;
 use crate::order::RejectCounters;
 use qsuite_core::TradeDate;
+use qsuite_factor_types::backtest::IndexExposure;
 pub use qsuite_factor_types::backtest::{BacktestMetrics, YearlyMetrics};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use crate::{DailyEquityRow, FillRecord, RejectStats, SettlementEvent, broker::Broker};
 
 const DAYS_PER_YEAR: f64 = 252.0;
+
+#[derive(Default)]
+pub(crate) struct Regression {
+    pairs: usize,
+    x: f64,
+    y: f64,
+    xx: f64,
+    yy: f64,
+    xy: f64,
+}
+
+impl Regression {
+    pub(crate) fn add(&mut self, x: f64, y: f64) {
+        self.pairs += 1;
+        let (dx, dy) = (x - self.x, y - self.y);
+        self.x += dx / self.pairs as f64;
+        self.y += dy / self.pairs as f64;
+        self.xx += dx * (x - self.x);
+        self.yy += dy * (y - self.y);
+        self.xy += dx * (y - self.y);
+    }
+    pub(crate) fn finish(self) -> IndexExposure {
+        let valid = self.pairs >= 2 && self.xx > 0.;
+        IndexExposure {
+            pairs: self.pairs,
+            beta: valid.then(|| self.xy / self.xx),
+            correlation: (valid && self.yy > 0.)
+                .then(|| (self.xy / (self.xx * self.yy).sqrt()).clamp(-1., 1.)),
+        }
+    }
+}
 
 pub(crate) fn calculate(
     rows: &mut [DailyEquityRow],

@@ -1,5 +1,6 @@
 """Offline role boundary and evidence fixtures, without credentials or host commands."""
 
+import ast
 import importlib
 import json
 import multiprocessing as mp
@@ -216,6 +217,155 @@ class Boundaries(unittest.TestCase):
             ):
                 self.assertEqual(scope.run_verified_test("qa", lambda: 1), 1)
                 self.assertFalse(receipt.exists())
+
+    def test_release_ops_permissions_rules_and_actions(self):
+        release_ops = ("build-release", "reconcile-release")
+        rules = (LIB / "common.rules").read_text()
+        watch_tree = ast.parse(
+            (LIB.parent / "heartbeat/approval_watch.py").read_text()
+        )
+        actions = None
+        for node in watch_tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "ACTIONS"
+            ):
+                actions = set(ast.literal_eval(node.value.args[0]))
+                break
+        self.assertIsNotNone(actions)
+        for op in release_ops:
+            for role in ("rd", "rd2", "qa"):
+                self.assertIn(op, ops.PERM[role])
+            self.assertNotIn(op, ops.PERM["sre"])
+            self.assertIn(f'"{op}"', rules)
+            self.assertIn(op, actions)
+
+    def test_develop_dispatches_build_release_and_reconcile_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            home = base / "home"
+            state = base / "state"
+            tree = base / "tree"
+            (home / ".cargo/registry").mkdir(parents=True)
+            state.mkdir()
+            tree.mkdir()
+            expected_build = [
+                "cargo",
+                "build",
+                "--release",
+                "--offline",
+                "--locked",
+                "--workspace",
+                "--bins",
+            ]
+            expected_reconcile = [
+                str(Path(builds.RECONCILE_ENV) / ".venv/bin/python"),
+                "-B",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "tools/jq_reconcile",
+                "-p",
+                "test_*.py",
+            ]
+            with (
+                patch.multiple(builds, HOME=home, STATE=state),
+                patch.object(builds, "get_tree", return_value=tree),
+            ):
+                with patch.object(builds, "box", return_value=0) as mocked:
+                    self.assertEqual(
+                        builds.develop(THREADS["qa"], "build-release", ["qa87"]), 0
+                    )
+                    self.assertEqual(mocked.call_count, 1)
+                    self.assertEqual(mocked.call_args.args[2], expected_build)
+                    self.assertIsNone(mocked.call_args.kwargs.get("target_profile"))
+
+                with patch.object(builds, "box", return_value=0) as mocked:
+                    self.assertEqual(
+                        builds.develop(THREADS["qa"], "reconcile-release", ["qa87"]), 0
+                    )
+                    self.assertEqual(mocked.call_count, 2)
+                    first, second = mocked.call_args_list
+                    self.assertEqual(first.args[2], expected_build)
+                    self.assertIsNone(first.kwargs.get("target_profile"))
+                    self.assertEqual(second.args[2], expected_reconcile)
+                    self.assertEqual(
+                        second.kwargs.get("target_profile"), "release"
+                    )
+
+                with patch.object(builds, "box", return_value=101) as mocked:
+                    self.assertEqual(
+                        builds.develop(THREADS["qa"], "reconcile-release", ["qa87"]),
+                        101,
+                    )
+                    self.assertEqual(mocked.call_count, 1)
+
+    def test_box_release_profile_fail_closed_and_release_only_bind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "tree"
+            cache = base / "cache"
+            root.mkdir()
+            cache.mkdir()
+            fake_rc = types.SimpleNamespace(returncode=0)
+            with patch.object(builds, "run", return_value=fake_rc) as runner:
+                with self.assertRaises(ops.Denied):
+                    builds.box(root, cache, ["true"], target_profile="release")
+
+                release_dir = cache / "target" / "release"
+                release_dir.mkdir(parents=True)
+                for name in ("qsuite", "qsuited"):
+                    (release_dir / name).write_bytes(b"bin")
+                with self.assertRaises(ops.Denied):
+                    builds.box(root, cache, ["true"], target_profile="release")
+
+                qworker = release_dir / "qworker"
+                real_qworker = base / "real-qworker"
+                real_qworker.write_bytes(b"bin")
+                qworker.symlink_to(real_qworker)
+                with self.assertRaises(ops.Denied):
+                    builds.box(root, cache, ["true"], target_profile="release")
+
+                qworker.unlink()
+                qworker.write_bytes(b"bin")
+                debug_dir = cache / "target" / "debug"
+                debug_dir.mkdir(parents=True)
+                (debug_dir / "qsuite").write_bytes(b"debug-bin")
+
+                self.assertEqual(
+                    builds.box(root, cache, ["true"], target_profile="release"), 0
+                )
+                argv = runner.call_args.args[0]
+                expected_slice = [
+                    "--tmpfs",
+                    "/build",
+                    "--dir",
+                    "/build/release",
+                    "--ro-bind",
+                    str(release_dir),
+                    "/build/release",
+                ]
+                idx = argv.index("--tmpfs")
+                # Locate the exact release-only /build mount sequence.
+                self.assertTrue(
+                    any(
+                        argv[i : i + len(expected_slice)] == expected_slice
+                        for i in range(len(argv) - len(expected_slice) + 1)
+                    ),
+                    argv,
+                )
+                target_bind = ["--bind", str(cache / "target"), "/build"]
+                self.assertFalse(
+                    any(
+                        argv[i : i + len(target_bind)] == target_bind
+                        for i in range(len(argv) - len(target_bind) + 1)
+                    ),
+                    argv,
+                )
+                del idx
 
 
 if __name__ == "__main__":

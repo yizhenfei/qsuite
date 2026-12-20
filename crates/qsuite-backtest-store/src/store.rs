@@ -173,7 +173,10 @@ impl BacktestStore {
         }
         let config_json = serde_json::to_string(&result.config_json)?;
         let params_json = serde_json::to_string(&result.params)?;
-        let metrics_json = serde_json::to_string(&result.metrics)?;
+        let metrics_json = serde_json::to_string(&crate::types::StoredMetrics {
+            metrics: &result.metrics,
+            holdings_attribution: result.holdings_attribution.as_ref(),
+        })?;
         let timing_json = result
             .timing
             .as_ref()
