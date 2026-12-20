@@ -164,6 +164,21 @@ fn check_duplicates(
 }
 
 impl FactorStore {
+    pub fn prepare_combine_retry_in(tx: &Transaction<'_>, task_id: i64) -> Result<Option<String>> {
+        let (study_id, name, inputs, config): (i64, Option<String>, String, String) = tx
+            .query_row(
+                "SELECT study_id,target_name,input_factor_ids_json,combine_config_json
+                 FROM study_combine_runs WHERE task_id=?",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+        let mut ids: Vec<i64> = serde_json::from_str(&inputs)?;
+        ids.sort_unstable();
+        // Retry names can change, but input and configuration reservations still apply.
+        check_duplicates(tx, study_id, None, &ids, &serde_json::from_str(&config)?)?;
+        Ok(name)
+    }
+
     pub fn create_study_combine_run(
         &self,
         study_target: Option<&str>,

@@ -1,0 +1,112 @@
+#!/usr/bin/python3 -I
+"""Role-bound release transport; report bodies come from the project report directory."""
+
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config import CONFIG
+from policy import PROJECT, RELEASE, SRE, active, body_ok, need, validate
+
+
+def secure_read(path, limit=150000):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        need(
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == CONFIG["uid"]
+            and info.st_nlink == 1
+            and info.st_size <= limit
+        )
+        return stream.read(limit + 1)
+
+
+def send(args, body, marker):
+    validate(args)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.settimeout(18000)
+        channel.connect("/run/qsuite-release.sock")
+        channel.sendall(
+            json.dumps({"args": args, "body": body, "marker": marker}).encode() + b"\n"
+        )
+        channel.shutdown(socket.SHUT_WR)
+        data = channel.makefile("rb").read(1000000)
+    need(data)
+    sys.stdout.buffer.write(data)
+    return int(
+        json.loads(data)["status"]
+        in {
+            "denied",
+            "blocked",
+            "version_mismatch",
+            "verification_failed",
+            "ci_failed",
+            "error",
+        }
+    )
+
+
+def main(args):
+    need(Path.cwd() == Path(PROJECT) and os.getuid() == CONFIG["uid"] and args)
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if thread == SRE and args == ["observe"]:
+        return send(args, "", "")
+    need(thread == RELEASE)
+    if args == ["who"]:
+        print("qsuite-release release")
+        return 0
+    job = json.loads(
+        secure_read(Path(CONFIG["home"]) / ".local/state/heartbeat/jobs/release.json")
+    )
+    marker = (job.get("pending") or {}).get("marker")
+    active(job, marker)
+
+    def report(name):
+        import re
+
+        need(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,88}\.md", name))
+        directory = Path(PROJECT) / ".dev-home/reports/release"
+        need(directory.resolve() == directory)
+        text = secure_read(directory / name, 50000).decode()
+        body_ok(text)
+        return text
+
+    if args[0] in {
+        "issues",
+        "issue",
+        "search",
+        "fingerprints",
+        "fetch",
+        "bug",
+        "comment",
+    }:
+        import issues
+
+        return issues.run(args[0], args[1:], report)
+    body = ""
+    if "--body-file" in args:
+        index = args.index("--body-file") + 1
+        need(index < len(args))
+        body = report(args[index])
+        args[index] = "-"
+    return send(args, body, marker)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (
+        KeyError,
+        IndexError,
+        TypeError,
+        ValueError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as error:
+        sys.exit("qsuite-release unavailable or denied: " + type(error).__name__)

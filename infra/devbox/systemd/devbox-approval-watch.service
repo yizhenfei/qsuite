@@ -1,0 +1,12 @@
+[Unit]
+Description=Observe Codex approval waits for DevBox roles
+After=devbox-codex.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/heartbeat
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+TimeoutStartSec=95
+NoNewPrivileges=yes
+ExecStart=%h/.local/share/heartbeat/.venv/bin/python -I -B %h/.local/share/heartbeat/approval_watch.py

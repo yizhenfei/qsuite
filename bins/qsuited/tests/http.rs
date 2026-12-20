@@ -289,6 +289,31 @@ Ok(tx.last_insert_rowid())
     let retried_combo_id = retried_combo["task_id"].as_i64().unwrap();
     assert_eq!(retried_combo["title"], "web_combo_retry_2");
     assert_eq!(
+        api(
+            &r,
+            Method::POST,
+            &format!("/api/tasks/{named_combo_task_id}/retry"),
+            Some(json!({"expected_state_version": combo_ver, "op_id": "retry-combo-1"})),
+            StatusCode::OK,
+        )
+        .await["task_id"],
+        retried_combo_id
+    );
+    let reserved = api(
+        &r,
+        Method::POST,
+        &format!("/api/tasks/{named_combo_task_id}/retry"),
+        Some(json!({"expected_state_version": combo_ver, "op_id": "retry-combo-2"})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert!(
+        reserved["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("combine run #{retried_combo_id}"))
+    );
+    assert_eq!(
         get(
             &r,
             &format!("/api/studies/{study_id}/combine-runs/{retried_combo_id}")
@@ -872,6 +897,7 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
         body["factor_set_id"] = set["id"].clone();
         if window == 5 {
             body["base_factor_id"] = json!(models[0]);
+            body["target_name"] = json!("nine");
         }
         let run = timeout(
             Duration::from_secs(20),
@@ -890,6 +916,34 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
         assert!(detail["log_text"].as_str().unwrap().contains("Fold 1/"));
         assert_eq!(detail["done_folds"], detail["total_folds"]);
         let model = run["result_factor_id"].as_i64().unwrap();
+        let task = format!("/api/tasks/{}", run["id"]);
+        let version = get(&router, &task).await["state_version"].clone();
+        let duplicate = api(
+            &router,
+            Method::POST,
+            &format!("{task}/retry"),
+            Some(json!({"expected_state_version": version, "op_id": "retry-archived"})),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert_eq!(duplicate["task"]["task_id"], run["id"]);
+        assert_eq!(duplicate["task"]["status"], "completed");
+        assert!(
+            duplicate["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("model #{model}"))
+        );
+        assert_eq!(get(&router, &format!("{runs}/{}", run["id"])).await, detail);
+        assert!(
+            !manager
+                .db_pool()
+                .read()
+                .prepare("SELECT 1 FROM tasks WHERE source_task_id=?")
+                .unwrap()
+                .exists([run["id"].as_i64().unwrap()])
+                .unwrap()
+        );
         let model_url = format!("/api/factors/{model}?study_id={study}");
         let spec = get(&router, &model_url).await["lgbm_spec"].clone();
         for value in [&run, &spec] {
@@ -2362,6 +2416,65 @@ async fn status_reports_manual_backups_and_pending_storage_alerts() {
     let status = get(&router, "/api/status").await;
     assert_eq!(status["pending_maintenance_events"], 0);
     assert_eq!(status["storage"]["active_alerts"], json!([]));
+}
+
+#[tokio::test]
+async fn storage_alert_confirmation_closes_only_the_current_occurrence() {
+    let (_dir, manager, router) = fixture(None);
+    let events = "/api/maintenance/events";
+    for kind in [
+        "disk_low_space",
+        "backup_failed",
+        "db_integrity_error",
+        "storage_alert",
+    ] {
+        let report = || {
+            manager
+                .store()
+                .upsert_storage_alert(kind, "Alert", "First\nSecond", "{}")
+                .unwrap();
+        };
+        report();
+        let pending = get(&router, &format!("{events}?status=pending")).await;
+        assert_eq!(pending[0]["summary"], "First\nSecond");
+        let id = pending[0]["id"].as_i64().unwrap();
+        api(
+            &router,
+            Method::POST,
+            &format!("{events}/{id}/reject"),
+            None,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        let approve = format!("{events}/{id}/approve");
+        let closed = api(&router, Method::POST, &approve, None, StatusCode::OK).await;
+        assert_eq!(closed["status"], "resolved");
+        assert!(closed["resolved_at"].is_string());
+        assert_eq!(closed["resolution_note"], "Manually acknowledged");
+        let status = get(&router, "/api/status").await;
+        assert_eq!(status["pending_maintenance_events"], 0);
+        assert_eq!(status["storage"]["active_alerts"], json!([]));
+        assert_eq!(
+            get(&router, &format!("{events}?status=pending")).await,
+            json!([])
+        );
+
+        report();
+        report();
+        api(&router, Method::POST, &approve, None, StatusCode::CONFLICT).await;
+        let status = get(&router, "/api/status").await;
+        assert_eq!(status["pending_maintenance_events"], 1);
+        let active = status["storage"]["active_alerts"].as_array().unwrap();
+        assert_eq!(active.len(), 1);
+        assert!(active[0]["id"].as_i64().unwrap() > id);
+        manager
+            .store()
+            .resolve_storage_alert(kind, "Recovered")
+            .unwrap();
+        let history = get(&router, &format!("{events}?status=resolved")).await;
+        assert_eq!(history[0]["resolution_note"], "Recovered");
+        assert_eq!(history[1], closed);
+    }
 }
 
 #[tokio::test]

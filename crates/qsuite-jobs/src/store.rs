@@ -1600,9 +1600,9 @@ impl Store {
         find_job(&self.pool.read(), id)
     }
 
-    pub(crate) fn terminal_task_logs(&self) -> Result<Vec<TerminalTaskLog>> {
+    pub(crate) fn terminal_task_logs_in(db: &Connection) -> Result<Vec<TerminalTaskLog>> {
         many(
-            &self.pool.read(),
+            db,
             "SELECT task_id, finished_at FROM tasks
              WHERE status IN ('completed', 'failed', 'cancelled') ORDER BY task_id",
             [],
@@ -2194,21 +2194,26 @@ impl Store {
                     "maintenance event is already resolved".into(),
                 ));
             }
-            if event.payload.storage.is_some() {
-                return Err(JobsError::Conflict(
-                    "storage alerts resolve automatically".into(),
-                ));
-            }
-            if approve {
+            let (status, note) = if event.payload.storage.is_some() {
+                if !approve {
+                    return Err(JobsError::Conflict(
+                        "storage alerts cannot be rejected".into(),
+                    ));
+                }
+                ("resolved", Some("Manually acknowledged"))
+            } else if approve {
                 apply_event(tx, &event)?;
-            }
+                ("approved", None)
+            } else {
+                ("rejected", None)
+            };
             tx.execute(
-                "UPDATE maintenance_events SET status = ?2, resolved_at = ?3, updated_at = ?3
+                "UPDATE maintenance_events SET status = ?2, resolved_at = ?3, updated_at = ?3,
+                    resolution_note = coalesce(?4, resolution_note)
                  WHERE id = ?1",
-                params![id, if approve { "approved" } else { "rejected" }, now()],
+                params![id, status, now(), note],
             )?;
-            let event = find_event(tx, id)?;
-            Ok(event)
+            find_event(tx, id)
         })
     }
 }

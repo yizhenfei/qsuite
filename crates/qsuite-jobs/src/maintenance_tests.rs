@@ -92,6 +92,62 @@ fn disk_alert_is_refreshed_and_resolved_only_after_both_probes_recover() {
 }
 
 #[test]
+fn disabled_checks_close_stale_alerts_before_the_daily_window() {
+    let (_root, worker) = fixture(StorageSettings {
+        backup_enabled: false,
+        quick_check_interval_days: 0,
+        disk_warn_free_bytes: 0,
+        disk_warn_free_percent: 0,
+        ..StorageSettings::default()
+    });
+    let store = worker.manager.store();
+    for alert in [
+        BACKUP_FAILED,
+        DB_INTEGRITY_ERROR,
+        DISK_LOW_SPACE,
+        STORAGE_ALERT,
+    ] {
+        store.report(&alert, &["Failure".into()]).unwrap();
+    }
+    worker.run_at(at(7, 1));
+    worker.run_at(at(7, 2));
+    assert_eq!(store.pending_count().unwrap(), 1);
+    assert!(alert(&worker, STORAGE_ALERT.kind).is_some());
+    let history = store.list_events(Some("resolved"), 10, 0).unwrap();
+    assert_eq!(history.len(), 3);
+    for event in history {
+        assert!(event.resolution_note.unwrap().contains("disabled"));
+        assert!(event.resolved_at.is_some());
+    }
+}
+
+#[test]
+fn weekly_only_backups_and_checks_not_yet_due_keep_their_alerts() {
+    let (_root, mut worker) = fixture(StorageSettings {
+        backup_keep_daily: 0,
+        backup_keep_weekly: 1,
+        disk_warn_free_bytes: 0,
+        disk_warn_free_percent: 0,
+        ..StorageSettings::default()
+    });
+    for item in [BACKUP_FAILED, DB_INTEGRITY_ERROR] {
+        worker
+            .manager
+            .store()
+            .report(&item, &["Failure".into()])
+            .unwrap();
+    }
+    worker.run_at(at(7, 19));
+    assert!(alert(&worker, BACKUP_FAILED.kind).is_some());
+    assert!(alert(&worker, DB_INTEGRITY_ERROR.kind).is_some());
+
+    worker.settings.backup_keep_weekly = 0;
+    worker.run_at(at(7, 20));
+    assert!(alert(&worker, BACKUP_FAILED.kind).is_none());
+    assert!(alert(&worker, DB_INTEGRITY_ERROR.kind).is_some());
+}
+
+#[test]
 fn worker_reports_and_resolves_alerts_through_an_injected_sink() {
     #[derive(Default)]
     struct RecordingSink {
@@ -683,6 +739,45 @@ fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
         store.maintenance_timestamps().unwrap().last_backup_at,
         Some(at(13, 19))
     );
+}
+
+#[test]
+fn online_backup_takes_a_committed_snapshot_while_writer_is_busy() {
+    let (root, worker) = fixture(StorageSettings::default());
+    let dest = root.path().join("online.db");
+    let store = worker.manager.store();
+    let layout = worker.manager.layout();
+    let pool = store.pool();
+    pool.write_tx(|tx| tx.execute_batch("CREATE TABLE probe(n); INSERT INTO probe VALUES(1)"))
+        .unwrap();
+    let (done, ready) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let completed = pool
+            .write_tx(|tx| {
+                tx.execute("INSERT INTO probe VALUES(2)", [])?;
+                scope.spawn(|| {
+                    let result = backup_now_with_store(
+                        store,
+                        layout,
+                        &worker.settings,
+                        at(6, 19),
+                        Some(&dest),
+                    );
+                    done.send(result).unwrap();
+                });
+                Ok::<_, JobsError>(ready.recv_timeout(std::time::Duration::from_secs(5)))
+            })
+            .unwrap();
+        completed
+            .expect("backup waited for the pool writer")
+            .unwrap();
+    });
+    let count = |db: &Connection| {
+        db.query_row("SELECT count(*) FROM probe", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(&Connection::open(dest).unwrap()), 1);
+    assert_eq!(count(&pool.read()), 2);
 }
 
 #[test]

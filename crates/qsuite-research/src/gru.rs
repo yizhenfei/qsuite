@@ -583,17 +583,10 @@ impl Run<'_> {
             put_blob(self.blobs_dir, bytes)?;
             let prepared_fp_sha = self.store.prepare_fingerprint_blob(&fingerprint)?;
             let result = self.store.write_tx(|tx| {
-                if self.cfg.mine.is_some() {
-                    let mut stmt = tx.prepare(ACCEPTED_IDS)?;
-                    let mut rows = stmt.query([self.study_id])?;
-                    for &expected in &history {
-                        if rows.next()?.map(|r| r.get::<_, i64>(0)).transpose()? != Some(expected) {
-                            return Ok(None);
-                        }
-                    }
-                    if rows.next()?.is_some() {
-                        return Ok(None);
-                    }
+                if self.cfg.mine.is_some()
+                    && !FactorStore::accepted_factor_ids_match_in(tx, self.study_id, &history)?
+                {
+                    return Ok(None);
                 }
                 let generated = self.cfg.mine.as_ref().map(|_| {
                     format!(
@@ -685,11 +678,7 @@ impl Run<'_> {
     }
 
     fn accepted_ids(&self) -> Result<Vec<i64>> {
-        self.store.write_tx(|tx| {
-            let mut stmt = tx.prepare(ACCEPTED_IDS)?;
-            let rows = stmt.query_map([self.study_id], |r| r.get(0))?;
-            Ok(rows.collect::<std::result::Result<_, _>>()?)
-        })
+        self.store.accepted_factor_ids_in_study(self.study_id)
     }
 
     fn source(&self, id: i64, blobs: &mut Vec<u8>) -> Result<WireBacktestFactorSource> {
@@ -856,9 +845,6 @@ impl Run<'_> {
         Ok(None)
     }
 }
-
-const ACCEPTED_IDS: &str =
-    "SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted' ORDER BY factor_id";
 
 pub fn archived_source(
     spec: FactorGruSpec,

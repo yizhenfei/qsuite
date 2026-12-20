@@ -8,8 +8,9 @@ import {
 import type { Notify } from './ui';
 
 const filters = {
-  pending: '待确认', verified: '自动核验', approved: '已生效', rejected: '已驳回', superseded: '已取代', resolved: '已解决', all: '全部',
+  pending: '待确认', verified: '自动核验', approved: '已生效', rejected: '已驳回', superseded: '已取代', resolved: '已关闭', all: '全部',
 };
+const storageAlerts = new Set(['disk_low_space', 'backup_failed', 'db_integrity_error', 'storage_alert']);
 type Filter = keyof typeof filters;
 const pageSize = 30;
 const rateKeys = Object.keys(rateFields) as (keyof PriceRates)[];
@@ -221,6 +222,7 @@ export default function MaintenanceView({ tab, onTabChange, refreshStatus, notif
       </Empty></div>}
       {items.map((event) => {
         const isPricingChange = event.event_type === 'pricing_change';
+        const pendingAlert = event.status === 'pending' && storageAlerts.has(event.event_type);
         const pricingPayload = isPricingChange && isPricingPayload(event.payload) ? event.payload : undefined;
         const resolutionNote = !isPricingChange && event.event_type !== 'pricing_check' && event.resolution_note;
         return (
@@ -230,7 +232,10 @@ export default function MaintenanceView({ tab, onTabChange, refreshStatus, notif
                 <span className="mono muted">#{event.id}</span><h2>{event.title}</h2>
                 <time className="mono muted" title={event.created_at} dateTime={event.created_at}>{dateLabel(event.created_at)}</time>
               </div>
-              {isPricingChange && event.status === 'pending' ? (
+              {pendingAlert ? (
+                <button type="button" className="button" disabled={resolving !== undefined}
+                  onClick={() => void resolve(event.id, 'approve')}>确认关闭</button>
+              ) : isPricingChange && event.status === 'pending' ? (
                 <div className="row-buttons">
                   <button type="button" className="button muted" disabled={resolving !== undefined} onClick={() => void resolve(event.id, 'reject')}>驳回</button>
                   <button type="button" className="button success" disabled={resolving !== undefined} onClick={() => void resolve(event.id, 'approve')}>确认生效</button>
@@ -239,7 +244,8 @@ export default function MaintenanceView({ tab, onTabChange, refreshStatus, notif
             </header>
             {pricingPayload?.diffs.length ? <DiffTable payload={pricingPayload} /> : (
               <div className="event-summary muted">
-                {event.summary}
+                <div className="event-diagnostics">{event.summary}</div>
+                {pendingAlert && <div>确认仅关闭本次告警。下次巡检若仍有异常，将再次告警。</div>}
                 {resolutionNote && <div>{resolutionNote}</div>}
               </div>
             )}
