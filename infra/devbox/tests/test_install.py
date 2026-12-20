@@ -110,6 +110,19 @@ class StageTests(unittest.TestCase):
         for name in bundle.UNITS:
             text = (self.stage / "system/etc/systemd/system" / name).read_text()
             self.assertNotRegex(text, r"@[A-Z_]+@")
+        release_unit = (
+            self.stage / "system/etc/systemd/system/qsuite-release@.service"
+        ).read_text()
+        for directive in (
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectControlGroups=true",
+            "RestrictRealtime=true",
+        ):
+            self.assertIn(directive, release_unit)
+        self.assertNotRegex(
+            release_unit, r"(?m)^\s*(RestrictSUIDSGID|ProtectKernelTunables)\s*="
+        )
         for name in bundle.COMMANDS:
             self.assertTrue(
                 os.access(self.stage / "system/usr/local/bin" / name, os.X_OK)

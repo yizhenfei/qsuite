@@ -27,8 +27,9 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=@RELEASE_HOME@
 InaccessiblePaths=@HOME@ @PROJECT@
-RestrictSUIDSGID=true
-ProtectKernelTunables=true
+# Leave RestrictSUIDSGID and ProtectKernelTunables unset: isolated.py invokes
+# bwrap --unshare-all --proc /proc, where RestrictSUIDSGID breaks openat2()
+# with ENOSYS and ProtectKernelTunables overmounts /proc/* causing EPERM.
 ProtectControlGroups=true
 RestrictRealtime=true
 RuntimeMaxSec=5h

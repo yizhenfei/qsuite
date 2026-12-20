@@ -84,13 +84,17 @@ impl Shared {
     fn next(&self, index: usize) -> Option<Work> {
         let mut queue = self.queue.lock().unwrap();
         loop {
-            if (queue.closing || queue.worker_limit.is_none_or(|limit| index < limit))
+            if (queue.closing
+                || queue
+                    .worker_limit
+                    .is_none_or(|limit| index < limit && self.busy.load(Ordering::Relaxed) < limit))
                 && let Some(mut batch) = queue.batches.pop_front()
             {
                 let item = batch.pop_front();
                 if !batch.is_empty() {
                     queue.batches.push_back(batch);
                 }
+                self.busy.fetch_add(1, Ordering::Relaxed);
                 return item;
             }
             if queue.closing {
@@ -130,9 +134,10 @@ impl ComputePool {
             let shared = pool.shared.clone();
             pool.workers.push(thread::spawn(move || {
                 while let Some(item) = shared.next(index) {
-                    shared.busy.fetch_add(1, Ordering::Relaxed);
                     let _ = catch_unwind(AssertUnwindSafe(item));
+                    let _queue = shared.queue.lock().unwrap();
                     shared.busy.fetch_sub(1, Ordering::Relaxed);
+                    shared.ready.notify_all();
                 }
             }));
         }
@@ -153,8 +158,18 @@ impl ComputePool {
         METER.with(std::cell::Cell::take)
     }
     pub fn set_worker_limit(&self, limit: usize) {
-        self.shared.queue.lock().unwrap().worker_limit = Some(limit.clamp(1, self.num_threads()));
+        self.set_execution_budget(limit.max(1), 0);
+    }
+
+    /// Update the shared budget and reserve idle slots for an external engine
+    /// atomically with dequeuing pool work. A full lease pauses new jobs.
+    pub fn set_execution_budget(&self, available: usize, desired_external: usize) -> usize {
+        let mut queue = self.shared.queue.lock().unwrap();
+        let total = available.min(self.num_threads());
+        let grant = desired_external.min(total.saturating_sub(self.busy_threads()));
+        queue.worker_limit = Some(total - grant);
         self.shared.ready.notify_all();
+        grant
     }
     pub fn num_threads(&self) -> usize {
         self.workers.len()

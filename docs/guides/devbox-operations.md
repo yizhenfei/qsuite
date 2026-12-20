@@ -51,7 +51,7 @@
 1. 等待当前工单和发布交接完成，暂停五个角色，检查 `pending`、租约、发布锁及试用授权。先撤销试用并确认恢复，再停止两个用户定时器。停止发布 socket 前须确认没有运行中的发布服务实例。
 2. 备份受管文件和私有状态。将干净主工作区快进到受审版本，运行 `infra/devbox/test.sh` 和 `infra/devbox/install.sh --config "$cfg" --stage "$new_bundle"`。对照旧产物审阅指令、权限、锁文件、命令和脚本摘要。仅需替换单条指令时，在核对新授权范围后使用 `heartbeat set rd --prompt-file "$new_bundle/user/.config/heartbeat/rd.txt"`，同步维护文件。
 3. 更新整个环境时，先由管理员运行 `sudo infra/devbox/install.sh --config "$cfg" --system --upgrade`，再由开发用户运行 `infra/devbox/install.sh --config "$cfg" --user --upgrade`。每个安装步骤独立执行，失败回退本次替换的受管文件。隔离环境、用户状态和跨机器更新需要分别核对。安装器拒绝重绑旧任务或覆盖待确认轮次。旧版手工安装的规则文件须单独盘点，避免残留重复授权。
-4. 如部署协议、生产采集器或编排文件改变，由管理员同步核对生产端固定命令。保持暂停直至两端一致。执行 `infra/devbox/install.sh --config "$cfg" --verify`，按搭建指南重载 systemd、检查角色和告警，再恢复原有启用范围。若需恢复旧工具，使用原受审版本和原私有配置重新安装，保留交接证据。生产数据恢复须独立审阅。
+4. 如部署协议、生产采集器或编排文件改变，由管理员同步核对生产端固定命令。保持暂停直至两端一致。执行 `infra/devbox/install.sh --config "$cfg" --verify`，按搭建指南重载 systemd、检查角色和告警，再恢复原有启用范围。只要新增或修改了 `~/.codex/rules/*.rules`，仅运行 `systemctl --user daemon-reload` 或重载 `devbox-codex.service`（其 `ExecReload=heartbeat doctor` 仅探活）都**不会**重启已存活的 `codex app-server`，也不会向已常驻内存的对话热重载规则；须执行 `~/.local/bin/codex app-server daemon stop || true && systemctl --user restart devbox-codex.service`（常规应在全部角色暂停且无在办轮次时执行；若排障时强制重启，重启后须用 `heartbeat list` 核对无卡住的 `pending` 轮次），以 `heartbeat doctor` 复核后再恢复角色。若需恢复旧工具，使用原受审版本和原私有配置重新安装，保留交接证据。生产数据恢复须独立审阅。
 
 ### 故障排查
 
@@ -63,6 +63,7 @@
 | 脚本或依赖指纹变化 | 从受审源码重新生成，定位变更并验证后更新，禁止手改摘要跳过检查 |
 | 审批超时或告警失败 | 查原对话及 `journalctl --user -u devbox-approval-watch.service -n 40`，核对告警收件箱绑定 |
 | 发布被阻塞 | 检查精确候选、CI、审阅版本与附加条件。出现暂停只按独立人工决定恢复，不删除生产锁或修改证据 |
+| 新增/修改 `~/.codex/rules/*.rules` 未生效，或 `qsuite-ops` 返回 `qsuite-ops denied: OSError`（退出码 64） | Codex 仅在线程首次加载（`thread_spawn`）时读取 `~/.codex/rules/*.rules`，已常驻内存的对话不会热重载；未命中 `Allow` 规则的 `qsuite-ops` 子命令（如 `qa-prepare`、`rd-*`）会落入 `workspace-write` 沙箱，写 `~/.local/state/qsuite-ops/` 触发 `PermissionError` 并被脱敏为 `OSError`（64），禁止扩权的角色会被自动审核拒绝。核对 `~/.codex/logs_2.sqlite` 的 `codex_core::exec_policy` 与 `thread/loaded/list` 后，执行 `~/.local/bin/codex app-server daemon stop && systemctl --user restart devbox-codex.service`，再以 `heartbeat doctor` 及下一轮日志复核 |
 
 ### 私有状态清单
 
