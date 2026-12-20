@@ -257,3 +257,9 @@ impl Default for ListStrategiesQuery {
         }
     }
 }
+
+#[derive(Debug)]
+pub struct BacktestArchive {
+    pub positions: Vec<String>,
+    pub logs: Vec<String>,
+}
