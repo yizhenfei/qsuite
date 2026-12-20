@@ -96,6 +96,7 @@ fn combine_errors_keep_cancellation_and_storage_retryability() {
     assert_eq!(load.kind, ErrorKind::CapabilityUnavailable);
     assert!(load.message.contains("missing library"));
     for e in [
+        CombineError::Data("feature grid temporary file: operation=write kind=ENOSPC os_error=28 planned_bytes=16 written_bytes=0 page_range=0..0 high_water_bytes=0 available_bytes=unknown".into()),
         CombineError::InvalidConfig("invalid horizon".into()),
         CombineError::InsufficientHistory {
             required: 10,

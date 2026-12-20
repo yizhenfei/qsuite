@@ -1919,13 +1919,8 @@ async fn wait_combine(
     .unwrap();
 }
 
-#[tokio::test]
-async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
+fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
     use qsuite_factor_store::*;
-    let (_dir, mut cfg) = fixture(|_| panic!("unexpected wave"));
-    cfg.qworker_bin = worker::binary();
-    market::fixture(&cfg.layout.market_dir(), 40);
-    let store = FactorStore::open_cli_default(cfg.layout.db_path());
     let study = store
         .create_study(CreateStudyInput {
             name: "fifo",
@@ -1972,6 +1967,76 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
             [study.id],
         )
         .unwrap();
+    study
+}
+
+#[tokio::test]
+async fn combine_spill_failure_before_first_fold_reaches_only_the_owning_study() {
+    use qsuite_factor_store::StudyCombineRunStatus;
+    let (_dir, cfg) = remote_fixture();
+    let store = FactorStore::open_cli_default(cfg.layout.db_path());
+    combine_study(&store);
+    let run = store
+        .create_study_combine_run(Some("fifo"), &Default::default())
+        .unwrap();
+    seed_study(&store, "other");
+    let manager = JobManager::new(cfg).unwrap();
+    let (stop, task) = scheduler(&manager);
+    let mut ws = seed_worker(&manager).await;
+    let MasterToWorker::Request {
+        req_id,
+        payload: ComputeRequest::RunCombine(_),
+        ..
+    } = seed_message(&mut ws).await
+    else {
+        panic!("expected a combination request");
+    };
+    // The worker can fail before the first progress event is delivered.
+    let message = "combination data error: feature grid temporary file: operation=write kind=ENOSPC os_error=28 planned_bytes=16 written_bytes=0 page_range=0..0 high_water_bytes=0 available_bytes=unknown";
+    let reply = WorkerToMaster::Response {
+        req_id,
+        result: Err(ComputeErrorWire::from(ProtoError::Parse(message.into()))),
+        stats: Default::default(),
+        telemetry: Default::default(),
+    };
+    ws.send(WsMessage::Binary(reply.encode().unwrap()))
+        .await
+        .unwrap();
+    wait_combine(&store, run.id, |r| {
+        r.status == StudyCombineRunStatus::Failed
+    })
+    .await;
+    let detail = manager
+        .get_study_combine_run("fifo".into(), run.id)
+        .await
+        .unwrap();
+    assert_eq!(detail.run.done_folds, 0);
+    assert_eq!(detail.run.result_factor_id, None);
+    assert!(detail.run.error_message.unwrap().contains(message));
+    assert!(detail.log_text.contains(message));
+    assert!(
+        manager
+            .task(run.id)
+            .unwrap()
+            .error_message
+            .unwrap()
+            .contains(message)
+    );
+    assert!(matches!(
+        manager.get_study_combine_run("other".into(), run.id).await,
+        Err(JobsError::NotFound("study combine run"))
+    ));
+    stop_scheduler(stop, task).await;
+}
+
+#[tokio::test]
+async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
+    use qsuite_factor_store::*;
+    let (_dir, mut cfg) = fixture(|_| panic!("unexpected wave"));
+    cfg.qworker_bin = worker::binary();
+    market::fixture(&cfg.layout.market_dir(), 40);
+    let store = FactorStore::open_cli_default(cfg.layout.db_path());
+    let study = combine_study(&store);
     for id in 1..=3 {
         let mut input = CreateStudyCombineRunInput::default();
         input.combine_config.label_horizon = id;
@@ -2182,7 +2247,7 @@ use qsuite_worker_proto::{
 };
 use tokio::net::TcpStream;
 
-fn seed_fixture() -> (TempDir, JobManager, FactorStore, i64) {
+fn remote_fixture() -> (TempDir, JobsConfig) {
     let (dir, mut cfg) = fixture(|_| panic!("unexpected mining wave"));
     cfg.max_concurrent_jobs = 0;
     cfg.worker_server = Some(config::WorkerServerConfig {
@@ -2191,6 +2256,11 @@ fn seed_fixture() -> (TempDir, JobManager, FactorStore, i64) {
         heartbeat_interval_secs: 1,
         heartbeat_timeout_secs: 8,
     });
+    (dir, cfg)
+}
+
+fn seed_fixture() -> (TempDir, JobManager, FactorStore, i64) {
+    let (dir, cfg) = remote_fixture();
     let store = FactorStore::open_cli_default(cfg.layout.db_path());
     seed_study(&store, "seed");
     let run = store
