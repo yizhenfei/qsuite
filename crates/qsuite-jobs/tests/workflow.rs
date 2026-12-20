@@ -644,6 +644,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     5,
                     qsuite_backtest_store::BACKTEST_MIGRATIONS[4].name
                 ),
+                ("backtest", 6, "backtest_archive_chunks"),
                 ("factor", 1, "init_factors"),
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),

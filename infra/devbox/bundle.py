@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from configuration import HERE, ROLES, ROOT, prompts
+from configuration import HERE, ROOT, is_rd_role, prompts, roles_of
 
 LIB = Path("usr/local/libexec/qsuite-devbox")
 RUNTIME = Path(".local/share/heartbeat")
@@ -106,9 +106,13 @@ def user_files(home, cfg):
     for rule in (HERE / "permissions").glob("*.rules"):
         copy(rule, home / ".codex/rules" / ("qsuite-devbox-" + rule.name), 0o600)
     common = (HERE / "env/common.md").read_text().strip()
-    for role, prompt in prompts().items():
-        mapping = (HERE / "env" / (role.rstrip("2") + ".md")).read_text()
-        reports = ".dev-home/reports/" + ("rd2/" if role == "rd2" else "")
+    roles = roles_of(cfg["threads"])
+    for role, prompt in prompts(roles=roles).items():
+        env_name = "rd.md" if is_rd_role(role) else role + ".md"
+        mapping = (HERE / "env" / env_name).read_text()
+        reports = ".dev-home/reports/" + (
+            role + "/" if is_rd_role(role) and role != "rd" else ""
+        )
         mapping = mapping.replace("@ROLE@", role).replace("@REPORTS@", reports)
         put(runtime / "env" / (role + ".md"), common + "\n" + mapping)
         put(home / ".config/heartbeat" / (role + ".txt"), prompt + "\n")
@@ -189,7 +193,7 @@ def render(out, cfg):
             or f.name in ("qsuite-ops", "client", "guard-python", "scp")
         ):
             compile(f.read_bytes(), str(f), "exec")
-    for role in ROLES:
+    for role in roles_of(cfg["threads"]):
         job = json.loads((out / "user" / STATE / "jobs" / (role + ".json")).read_text())
         if job["enabled"] or not job["prompt"].strip():
             raise ValueError("invalid initial task")

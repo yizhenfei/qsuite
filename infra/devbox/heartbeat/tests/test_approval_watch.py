@@ -253,6 +253,16 @@ class TestAlerts(unittest.TestCase):
         self.assertIn(
             "RD 2", a.notice(next(e for e in self.d["outbox"] if e["role"] == "rd2"))
         )
+        for role, label in (("rd3", "RD 3 · 开发与提测"), ("rd4", "RD 4 · 开发与提测")):
+            event = {
+                "role": role,
+                "id": "0123456789abcdef",
+                "kind": "waiting",
+                "at": self.now + 600,
+                "since": self.now,
+                "category": "命令执行",
+            }
+            self.assertIn(label, a.notice(event))
 
     def test_bad_target(self):
         self.at(0)

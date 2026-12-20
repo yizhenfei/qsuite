@@ -251,11 +251,27 @@ def load_config(path):
         or not Path(config["project"]).is_absolute()
     ):
         raise ValueError("project must be an absolute path")
-    roles = {
-        role: str(uuid.UUID(config["threads"][role]))
-        for role in ("rd", "rd2", "qa", "sre", "release", "alerts")
-    }
-    if len(set(roles.values())) != 6:
+    threads = config.get("threads")
+    required = {"rd", "qa", "sre", "release", "alerts"}
+    if not isinstance(threads, dict):
+        raise ValueError("threads must be a mapping")
+    keys = set(threads)
+    extras = keys - required
+    if not required <= keys or not all(re.fullmatch(r"rd[2-8]", k) for k in extras):
+        raise ValueError("invalid role bindings")
+    nums = sorted(int(k[2:]) for k in extras)
+    if nums != list(range(2, 2 + len(nums))):
+        raise ValueError("numbered RD roles must be contiguous starting at rd2")
+    ordered = (
+        "rd",
+        *(f"rd{i}" for i in range(2, 2 + len(nums))),
+        "qa",
+        "sre",
+        "release",
+        "alerts",
+    )
+    roles = {role: str(uuid.UUID(threads[role])) for role in ordered}
+    if len(set(roles.values())) != len(roles):
         raise ValueError("threads must be distinct")
     for key in ("interval_seconds", "approval_timeout_seconds"):
         if type(config[key]) is not int or config[key] < 30:

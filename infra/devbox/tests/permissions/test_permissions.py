@@ -1,5 +1,6 @@
 """Offline role boundary and evidence fixtures, without credentials or host commands."""
 
+import ast
 import importlib
 import json
 import multiprocessing as mp
@@ -14,7 +15,9 @@ LIB = Path(__file__).resolve().parents[2] / "permissions"
 sys.path.insert(0, str(LIB))
 THREADS = {
     role: f"00000000-0000-4000-8000-{index:012d}"
-    for index, role in enumerate(("rd", "rd2", "qa", "sre", "release", "alerts"), 1)
+    for index, role in enumerate(
+        ("rd", "rd2", "rd3", "rd4", "qa", "sre", "release", "alerts"), 1
+    )
 }
 CONFIG = {
     "home": "/fixture/home",
@@ -32,6 +35,11 @@ fixture.CONFIG = CONFIG
 fixture.SCRIPT_ROOT = Path("/fixture/scripts")
 fixture.PINS = {}
 fixture.BUILD_PINS = {}
+real_settings_src = (LIB / "settings.py").read_text().split("CONFIG = ")[0]
+settings_helpers = {"__file__": str(LIB / "settings.py")}
+exec(compile(real_settings_src, str(LIB / "settings.py"), "exec"), settings_helpers)
+fixture.rd_roles = settings_helpers["rd_roles"]
+fixture.validate_threads = settings_helpers["validate_threads"]
 with patch.dict(sys.modules, settings=fixture):
     ops = importlib.import_module("ops")
     rd = importlib.import_module("rd")
@@ -75,11 +83,44 @@ class Boundaries(unittest.TestCase):
                 issues.handle("qa", "queue", ["rd"])
 
     def test_bindings(self):
-        for role in ("rd", "rd2", "qa", "sre"):
+        for role in ("rd", "rd2", "rd3", "rd4", "qa", "sre"):
             self.assertEqual(ops.role_for(THREADS[role]), role)
         for tid in ("", "garbage", THREADS["release"], THREADS["alerts"]):
             with self.assertRaises((ValueError, ops.Denied)):
                 ops.role_for(tid)
+
+    def test_settings_validate_dynamic_rd(self):
+        valid_4 = dict(THREADS)
+        fixture.validate_threads(valid_4)
+        self.assertEqual(fixture.rd_roles(valid_4), ("rd", "rd2", "rd3", "rd4"))
+        non_contig = {k: v for k, v in THREADS.items() if k != "rd2"}
+        with self.assertRaises(ValueError):
+            fixture.validate_threads(non_contig)
+        out_of_range = THREADS | {"rd9": "00000000-0000-4000-8000-000000000099"}
+        with self.assertRaises(ValueError):
+            fixture.validate_threads(out_of_range)
+
+    def test_rd_reports_and_peer_exclusion_scale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for role in ("rd3", "rd4"):
+                report_dir = root / ".dev-home/reports" / role
+                report_dir.mkdir(parents=True)
+                (report_dir / "note.md").write_text(f"from {role}")
+                with patch.multiple(issues, ROOT=root, RD=THREADS[role]):
+                    self.assertEqual(issues.report("note.md"), f"from {role}")
+            state = root / "state"
+            (state / THREADS["rd3"]).mkdir(parents=True)
+            (state / THREADS["rd3"] / "owned.json").write_text(
+                json.dumps({"number": "42", "claimed": True})
+            )
+            (state / THREADS["rd4"]).mkdir(parents=True)
+            (state / THREADS["rd4"] / "tree-rd77").write_bytes(b"gitdir: x")
+            tree77 = root / ".dev-home/ops-trees" / THREADS["rd4"] / "rd77"
+            tree77.mkdir(parents=True)
+            (tree77 / ".git").write_bytes(b"gitdir: x")
+            with patch.multiple(rd, ROOT=root, STATE=state, RD=THREADS["rd"]):
+                self.assertEqual(rd.peer_issues(), {"42", "77"})
 
     def test_scope(self):
         for role, forbidden in {
@@ -91,6 +132,8 @@ class Boundaries(unittest.TestCase):
             for op in forbidden:
                 self.assertNotIn(op, ops.PERM[role])
         self.assertEqual(ops.PERM["rd"], ops.PERM["rd2"])
+        self.assertEqual(ops.PERM["rd"], ops.PERM["rd3"])
+        self.assertEqual(ops.PERM["rd"], ops.PERM["rd4"])
 
     def test_claims_and_cache_separated(self):
         with (
@@ -216,6 +259,155 @@ class Boundaries(unittest.TestCase):
             ):
                 self.assertEqual(scope.run_verified_test("qa", lambda: 1), 1)
                 self.assertFalse(receipt.exists())
+
+    def test_release_ops_permissions_rules_and_actions(self):
+        release_ops = ("build-release", "reconcile-release")
+        rules = (LIB / "common.rules").read_text()
+        watch_tree = ast.parse(
+            (LIB.parent / "heartbeat/approval_watch.py").read_text()
+        )
+        actions = None
+        for node in watch_tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "ACTIONS"
+            ):
+                actions = set(ast.literal_eval(node.value.args[0]))
+                break
+        self.assertIsNotNone(actions)
+        for op in release_ops:
+            for role in ("rd", "rd2", "rd3", "rd4", "qa"):
+                self.assertIn(op, ops.PERM[role])
+            self.assertNotIn(op, ops.PERM["sre"])
+            self.assertIn(f'"{op}"', rules)
+            self.assertIn(op, actions)
+
+    def test_develop_dispatches_build_release_and_reconcile_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            home = base / "home"
+            state = base / "state"
+            tree = base / "tree"
+            (home / ".cargo/registry").mkdir(parents=True)
+            state.mkdir()
+            tree.mkdir()
+            expected_build = [
+                "cargo",
+                "build",
+                "--release",
+                "--offline",
+                "--locked",
+                "--workspace",
+                "--bins",
+            ]
+            expected_reconcile = [
+                str(Path(builds.RECONCILE_ENV) / ".venv/bin/python"),
+                "-B",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "tools/jq_reconcile",
+                "-p",
+                "test_*.py",
+            ]
+            with (
+                patch.multiple(builds, HOME=home, STATE=state),
+                patch.object(builds, "get_tree", return_value=tree),
+            ):
+                with patch.object(builds, "box", return_value=0) as mocked:
+                    self.assertEqual(
+                        builds.develop(THREADS["qa"], "build-release", ["qa87"]), 0
+                    )
+                    self.assertEqual(mocked.call_count, 1)
+                    self.assertEqual(mocked.call_args.args[2], expected_build)
+                    self.assertIsNone(mocked.call_args.kwargs.get("target_profile"))
+
+                with patch.object(builds, "box", return_value=0) as mocked:
+                    self.assertEqual(
+                        builds.develop(THREADS["qa"], "reconcile-release", ["qa87"]), 0
+                    )
+                    self.assertEqual(mocked.call_count, 2)
+                    first, second = mocked.call_args_list
+                    self.assertEqual(first.args[2], expected_build)
+                    self.assertIsNone(first.kwargs.get("target_profile"))
+                    self.assertEqual(second.args[2], expected_reconcile)
+                    self.assertEqual(
+                        second.kwargs.get("target_profile"), "release"
+                    )
+
+                with patch.object(builds, "box", return_value=101) as mocked:
+                    self.assertEqual(
+                        builds.develop(THREADS["qa"], "reconcile-release", ["qa87"]),
+                        101,
+                    )
+                    self.assertEqual(mocked.call_count, 1)
+
+    def test_box_release_profile_fail_closed_and_release_only_bind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "tree"
+            cache = base / "cache"
+            root.mkdir()
+            cache.mkdir()
+            fake_rc = types.SimpleNamespace(returncode=0)
+            with patch.object(builds, "run", return_value=fake_rc) as runner:
+                with self.assertRaises(ops.Denied):
+                    builds.box(root, cache, ["true"], target_profile="release")
+
+                release_dir = cache / "target" / "release"
+                release_dir.mkdir(parents=True)
+                for name in ("qsuite", "qsuited"):
+                    (release_dir / name).write_bytes(b"bin")
+                with self.assertRaises(ops.Denied):
+                    builds.box(root, cache, ["true"], target_profile="release")
+
+                qworker = release_dir / "qworker"
+                real_qworker = base / "real-qworker"
+                real_qworker.write_bytes(b"bin")
+                qworker.symlink_to(real_qworker)
+                with self.assertRaises(ops.Denied):
+                    builds.box(root, cache, ["true"], target_profile="release")
+
+                qworker.unlink()
+                qworker.write_bytes(b"bin")
+                debug_dir = cache / "target" / "debug"
+                debug_dir.mkdir(parents=True)
+                (debug_dir / "qsuite").write_bytes(b"debug-bin")
+
+                self.assertEqual(
+                    builds.box(root, cache, ["true"], target_profile="release"), 0
+                )
+                argv = runner.call_args.args[0]
+                expected_slice = [
+                    "--tmpfs",
+                    "/build",
+                    "--dir",
+                    "/build/release",
+                    "--ro-bind",
+                    str(release_dir),
+                    "/build/release",
+                ]
+                idx = argv.index("--tmpfs")
+                # Locate the exact release-only /build mount sequence.
+                self.assertTrue(
+                    any(
+                        argv[i : i + len(expected_slice)] == expected_slice
+                        for i in range(len(argv) - len(expected_slice) + 1)
+                    ),
+                    argv,
+                )
+                target_bind = ["--bind", str(cache / "target"), "/build"]
+                self.assertFalse(
+                    any(
+                        argv[i : i + len(target_bind)] == target_bind
+                        for i in range(len(argv) - len(target_bind) + 1)
+                    ),
+                    argv,
+                )
+                del idx
 
 
 if __name__ == "__main__":

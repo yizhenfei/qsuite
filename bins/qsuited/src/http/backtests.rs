@@ -34,6 +34,10 @@ pub(super) fn routes() -> Router<JobManager> {
         )
         .route("/studies/{target}/backtests/{run_id}/trades", get(trades))
         .route("/studies/{target}/backtests/{run_id}/export", get(export))
+        .route(
+            "/studies/{target}/backtests/{run_id}/export/{kind}/{part}",
+            get(archive_part),
+        )
 }
 
 async fn in_study<T: Send + 'static>(
@@ -267,6 +271,21 @@ async fn export(
             )?
             .items;
         Ok(RunExport { detail, trades })
+    })
+    .await
+}
+
+async fn archive_part(
+    State(manager): State<JobManager>,
+    ApiPath((target, id, kind, part)): ApiPath<(String, i64, String, usize)>,
+) -> Result<Json<Value>, ApiError> {
+    blocking(move || {
+        let result = manager.read_archive_part(&target, id, &kind, part)?;
+        let value = match result {
+            Some((text, count)) => json!({"part":part,"count":count,"text":text}),
+            None => json!({"unavailable":true}),
+        };
+        Ok::<_, JobsError>(Json(value))
     })
     .await
 }

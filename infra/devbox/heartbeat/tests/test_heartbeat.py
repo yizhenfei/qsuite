@@ -251,6 +251,38 @@ class Check(unittest.TestCase):
             self.go()
         self.codex.assert_not_called()
 
+    def test_load_config_dynamic_rd(self):
+        base_threads = {
+            "rd": "00000000-0000-4000-8000-000000000001",
+            "rd2": "00000000-0000-4000-8000-000000000002",
+            "rd3": "00000000-0000-4000-8000-000000000007",
+            "rd4": "00000000-0000-4000-8000-000000000008",
+            "qa": "00000000-0000-4000-8000-000000000003",
+            "sre": "00000000-0000-4000-8000-000000000004",
+            "release": "00000000-0000-4000-8000-000000000005",
+            "alerts": "00000000-0000-4000-8000-000000000006",
+        }
+        cfg = {
+            "project": str(self.root),
+            "threads": base_threads,
+            "interval_seconds": 300,
+            "approval_timeout_seconds": 600,
+        }
+        cfg_file = self.root / "devbox.json"
+        cfg_file.write_text(json.dumps(cfg))
+        loaded = h.load_config(cfg_file)
+        self.assertEqual(
+            list(loaded["threads"]),
+            ["rd", "rd2", "rd3", "rd4", "qa", "sre", "release", "alerts"],
+        )
+        for bad in (
+            {k: v for k, v in base_threads.items() if k != "rd2"},
+            base_threads | {"rd9": "00000000-0000-4000-8000-000000000009"},
+        ):
+            cfg_file.write_text(json.dumps(cfg | {"threads": bad}))
+            with self.assertRaises(ValueError):
+                h.load_config(cfg_file)
+
     def test_wrong_role(self):
         self.role()
         self.job["thread"] = h.QSUITE_ROLES["sre"]

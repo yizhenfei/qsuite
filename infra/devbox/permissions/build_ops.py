@@ -150,11 +150,35 @@ os.execv('/bin/bash',['bash','scripts/qa-check.sh','guards'])
 """
 
 
-def box(root, cache, args, *, network=False, web=False):
+def box(root, cache, args, *, network=False, web=False, target_profile=None):
     # Only expose source, toolchains and separate disposable build outputs.
+    require(target_profile in (None, "release"))
     private(cache / "target")
     private(cache / "node_modules")
     private(cache / "registry")
+    if target_profile == "release":
+        release_dir = cache / "target" / "release"
+        require(
+            release_dir.is_dir() and release_dir.resolve() == release_dir,
+            "missing release target; run build-release first",
+        )
+        for binary in ("qsuite", "qsuited", "qworker"):
+            path = release_dir / binary
+            require(
+                path.is_file() and path.resolve() == path,
+                f"missing release binary ({binary}); run build-release first",
+            )
+        build_binds = [
+            "--tmpfs",
+            "/build",
+            "--dir",
+            "/build/release",
+            "--ro-bind",
+            str(release_dir),
+            "/build/release",
+        ]
+    else:
+        build_binds = ["--bind", str(cache / "target"), "/build"]
     binds = [
         "/usr/bin/bwrap",
         "--die-with-parent",
@@ -224,9 +248,7 @@ def box(root, cache, args, *, network=False, web=False):
             if network
             else ["--overlay-src", str(root), "--tmp-overlay", "/project"]
         ),
-        "--bind",
-        str(cache / "target"),
-        "/build",
+        *build_binds,
         "--bind" if network else "--ro-bind",
         str(cache / "registry"),
         "/home/dev/.cargo/registry",
@@ -404,8 +426,32 @@ def develop(tid, op, tail):
                     "test_*.py",
                 ],
             )
-        require(op in ("quick", "build", "test"))
+        require(op in ("quick", "build", "build-release", "reconcile-release", "test"))
         flags = ["--offline", "--locked"]
+        if op in ("build-release", "reconcile-release"):
+            rc = box(
+                root,
+                cache,
+                ["cargo", "build", "--release", *flags, "--workspace", "--bins"],
+            )
+            if rc or op == "build-release":
+                return rc
+            return box(
+                root,
+                cache,
+                [
+                    str(Path(RECONCILE_ENV) / ".venv/bin/python"),
+                    "-B",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    "tools/jq_reconcile",
+                    "-p",
+                    "test_*.py",
+                ],
+                target_profile="release",
+            )
         rc = box(
             root,
             cache,

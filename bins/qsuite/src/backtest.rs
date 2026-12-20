@@ -2,6 +2,7 @@ use crate::*;
 mod compare;
 mod phase;
 pub use compare::table;
+mod export;
 
 // Decimal on the server stores a signed 96-bit magnitude and at most 28 places.
 fn decimal_parts(raw: &str) -> Option<(i128, u32)> {
@@ -125,6 +126,12 @@ pub enum Backtest {
         run_id: i64,
         #[arg(long)]
         out: PathBuf,
+        /// Write end-of-session ledger rows to positions.csv
+        #[arg(long)]
+        include_positions: bool,
+        /// Write archived strategy output to logs.txt
+        #[arg(long)]
+        include_logs: bool,
     },
 }
 impl Backtest {
@@ -232,13 +239,18 @@ impl Backtest {
             )),
             Self::Logs { task_id } => c.get(&format!("{tasks}/{task_id}/logs")),
             Self::Cancel { task_id } => c.post(&format!("{tasks}/{task_id}/cancel"), json!({})),
-            Self::Export { run_id, out } => {
-                let v = c.get(&format!("{runs}/{run_id}/export"))?;
-                fs::create_dir_all(&out)?;
-                let path = out.join("export.json");
-                fs::write(&path, serde_json::to_vec_pretty(&v)?)?;
-                Ok(json!({"path":path}))
-            }
+            Self::Export {
+                run_id,
+                out,
+                include_positions,
+                include_logs,
+            } => export::save(
+                c,
+                &format!("{runs}/{run_id}/export"),
+                &out,
+                include_positions,
+                include_logs,
+            ),
         }
     }
 }
