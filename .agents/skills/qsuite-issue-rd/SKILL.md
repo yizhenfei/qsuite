@@ -30,8 +30,8 @@ description: >-
 3. **沙盒与架构红线**：
    - 本地复现与联调必须通过 [init-dev-home.sh](../../../scripts/init-dev-home.sh) 或独立临时目录隔离，严禁触碰 `~/.config/qsuite/prod.toml` 与生产数据库。
    - 严格遵守 [AGENTS.md](../../../AGENTS.md) 架构约束：价格/资金/复权因子零二进制浮点（`f32`/`f64`）、`qworker` 纯无状态零 SQLite/外网凭证依赖、`qsuited` 单 `SqlitePool` 跨表原子 `write_tx`、生产 Schema 无损迁移。
-4. **文档撰写与协作分工**：
-   - 架构设计、根因审阅、边界推演以及仓库内面向人阅读的文档（`docs/design/*.md`、`docs/guides/*.md`、`README.md` 与写回 GitHub Issue 的说明），**必须由 Gemini 亲自撰写**（遵循 [AGENTS.md](../../../AGENTS.md) 及当前全局协作规则）。
+4. **协作分工**：
+   - 架构设计、根因审阅与边界推演由 Gemini 负责把关。
 
 ---
 
@@ -144,7 +144,7 @@ cargo nextest run
    - 边界清晰、改动收敛的常规修复或小型增强：确认与最新 `origin/main` 无冲突且门禁全绿后，提交并推送至 `origin/main`（Commit 标题格式：`fix(<scope>): <summary> (#<id>)` 或 `feat(<scope>): <summary> (#<id>)`）。
    - 跨度大或涉及重大 Schema/协议演进的需求：推送独立主题分支并创建 PR（PR 正文同样使用 `Refs #<id>` 而非 `Closes #<id>`），在提测评论中附上分支与 PR 链接。
 2. **原子切换至 `status:ready-for-qa`**：
-   由 Gemini 撰写简洁直白的摘要，调用脚本写入带提交指纹的评论并更新标签（脚本对 `enhancement` 会自动校验 `design-approved` 标记）：
+   撰写简洁直白的摘要，调用脚本写入带提交指纹的评论并更新标签（脚本对 `enhancement` 会自动校验 `design-approved` 标记）：
    ```bash
    scripts/gh-issue-flow.sh ready-for-qa <id> --commit "$(git rev-parse --short HEAD)" --body-file - <<'EOF'
    已完成并合入 `main`（提交 `<short_sha>`）。
