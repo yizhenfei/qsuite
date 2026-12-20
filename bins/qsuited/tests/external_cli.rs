@@ -141,6 +141,10 @@ async fn external_cli() {
     assert_eq!(first["build"]["id"], second["build"]["id"]);
     let run = cli("backtest run --strategy demo --wait");
     let id = run["summary"]["id"].as_i64().unwrap();
+    assert_eq!(run["id"], id);
+    let shown = cli(&format!("backtest show {id}"));
+    assert_eq!(shown["id"], id);
+    assert_eq!(shown["summary"], run["summary"]);
     cli(&format!("backtest export {id} --out exported"));
     let export: Value =
         serde_json::from_slice(&fs::read(repo.join("exported/export.json")).unwrap()).unwrap();
