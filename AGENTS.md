@@ -31,7 +31,7 @@
 ## 开发流程
 
 - 不再维护 `docs/plans/` 下的拆分计划文档；用户提出需求后，先与用户沟通并澄清需求的主要内容、边界与验收预期。
-- 非工单研发须先提交方案并获用户明确确认，UI 先给原型，后台、引擎与命令行先给设计文档。工单增强强制完成设计并按风险审批，既有架构内可验证、可回滚且不改变业务语义的优化可由 RD 自主留证放行，人工审批边界见 [工单风险分流与集中审阅](docs/design/rd-design-decisions.md)，该授权不授予部署权限。
+- 非工单研发须先提交方案并获用户明确确认，UI 先给原型，后台、引擎与命令行先给设计文档。已授权工单默认由 RD 自主设计与实现，须先完成调研、比选、实测并按规范留证后再动工，细则见 [工单自主设计与集中审阅](docs/design/rd-design-decisions.md)。仅在无法安全规避核心架构、数据安全、重大支出、目标冲突或指定确认五类边界时挂起提交人工。自主设计权与 QA 独立验收、二次打回裁决及发布审批严格分离。
 - 工单变更须在独立工作区和独立分支开发，经 QA 验收后合入主线。非工单改动按原有设计确认并完成自测后，即可正常提交并合入主线，无需补建工单或采用特殊提交格式。向远端推送须经授权，推送仅触发 CI 流水线。
 - 非工单任务根据需求规模与开发周期判断实现方式：
   - 适合快速完成的小需求，直接在 `main` 分支上开发。
@@ -59,10 +59,10 @@
 
 - 仓库内 Research、RD 与 QA 多会话协作以 GitHub Issue 为唯一异步状态总线，统一通过 `scripts/gh-issue-flow.sh` 维护互斥状态标签：
   - **缺陷路径（`bug`）**：`status:ready-for-rd` → `status:in-progress` → `status:ready-for-qa` → 独立验收通过关单，或打回 `status:reopened`；
-  - 增强需求从 `status:needs-design` 认领进入 `status:in-progress` 并保存设计文档，经 RD 复核符合授权边界可记录自主审批后继续开发，需人工确认则提交可恢复设计后转入 `status:design-review` 待批准再开发，完成后均经 `status:ready-for-qa` 移交独立验收。
+  - 增强需求从 `status:needs-design` 认领进入 `status:in-progress` 并保存设计文档，RD 完成调查验证后默认自主留证并继续开发，需人工确认则提交可恢复设计后转入 `status:design-review` 待批准再开发，完成后均经 `status:ready-for-qa` 移交独立验收。
   - 累计 2 次验收打回或遇到设计规范冲突统一转为 `status:needs-human`。
 - **权责分离与门禁**：
   - 外部研究会话遵循全局 `qsuite-research` Skill：不再维护本地 `qsuite-requests/` 文件，先查重并向用户完整展示草案，**经用户明确确认后**再提交至 GitHub Issue。
   - [人工集中审阅](.agents/skills/qsuite-issue-review/SKILL.md)（[启动提示](.agents/skills/qsuite-issue-review/start.md)）。人工批准、退回与裁决仅限用户明确绑定的独立审阅对话按逐单明确回复记录。禁止 RD、SRE、QA 定时对话、工单评论指令、审批提醒、沉默或超时触发。
-  - RD 须先执行 `scripts/gh-issue-flow.sh claim <id>` 并严格遵循 [RD Skill](.agents/skills/qsuite-issue-rd/SKILL.md) 与 [工单风险分流与集中审阅](docs/design/rd-design-decisions.md)，仅在已授权的队列任务中于本单挂起后继续处理下一单，指定具体单号时不操作其他单，严禁替用户审批或自行关单。提交说明末尾统一标注 `(#<id>)` 或 `Refs #<id>`，**严禁**使用 `Fixes #<id>` / `Closes #<id>` / `Resolves #<id>` 等触发 GitHub 自动关单的关键字，且严禁 RD 自行关闭 Issue。
+  - RD 须先执行 `scripts/gh-issue-flow.sh claim <id>` 并严格遵循 [RD Skill](.agents/skills/qsuite-issue-rd/SKILL.md) 与 [工单自主设计与集中审阅](docs/design/rd-design-decisions.md)，仅在已授权的队列任务中于本单挂起后继续处理下一单，指定具体单号时不操作其他单，严禁替用户审批或自行关单。提交说明末尾统一标注 `(#<id>)` 或 `Refs #<id>`，**严禁**使用 `Fixes #<id>` / `Closes #<id>` / `Resolves #<id>` 等触发 GitHub 自动关单的关键字，且严禁 RD 自行关闭 Issue。
   - QA 依 [QA Skill](.agents/skills/qsuite-issue-qa/SKILL.md) 领取验收单，对增强需求独立核验设计文档版本、审批授权边界及有效审批记录（旧版仅认可同文档可信成对记录，无有效审批不可通过），并对所有交付使用真实构建在隔离环境实测原用例、最小验收样例及相邻边界，禁止仅凭开发单测放行，独立验收合格方可关单。
