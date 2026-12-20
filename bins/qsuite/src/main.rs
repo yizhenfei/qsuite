@@ -107,7 +107,7 @@ fn run() -> Result<()> {
         Command::FactorSet(x) => x.run(&c),
         Command::Combine(x) => x.run(&c),
         Command::Strategy(x) => x.run(&c),
-        Command::Backtest(x) => x.run(&c),
+        Command::Backtest(x) => x.run(&c, cli.json),
     }?;
     if cli.json {
         println!("{v}")
