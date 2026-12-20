@@ -108,11 +108,15 @@ class GateTest(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 self.check(tested, data)
 
-    def test_unverified_code_and_non_first_parent_baseline_rejected(self):
+    def test_direct_code_is_classified_and_non_first_parent_baseline_rejected(self):
         self.write("crates/engine.rs", "unreviewed")
         target = self.commit("Direct main commit")
-        with self.assertRaises(ValueError):
-            self.check(target, {})
+        direct = self.check(target, {})
+        self.assertEqual(direct["direct"], [target])
+        self.assertEqual(direct["direct_paths"], ["crates/engine.rs"])
+        self.assertEqual(direct["risk"], "normal")
+        self.assertFalse(direct["legacy"])
+        self.assertFalse(direct["issues"])
         self.git("checkout", "--detach", self.base)
         self.write("other.rs", "other")
         side = self.commit("Separate history")
@@ -151,8 +155,9 @@ class GateTest(unittest.TestCase):
         self.assertEqual(result["risk"], "review")
         self.write("later.rs", "new")
         target = self.commit("Unreviewed later commit")
-        with self.assertRaises(ValueError):
-            inspect_range(self.root, base, target, lambda _: {}, {"owner"})
+        mixed = inspect_range(self.root, base, target, lambda _: {}, {"owner"})
+        self.assertEqual(mixed["legacy"], [first])
+        self.assertEqual(mixed["direct"], [target])
         with self.assertRaises(ValueError):
             inspect_range(self.root, base, first + "0", lambda _: {}, {"owner"})
 

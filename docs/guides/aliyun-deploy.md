@@ -193,7 +193,7 @@ docker exec -it qsuited codex login status
 
 ## 3. 持续部署与发布运维
 
-生产发布遵循 [持续部署与长任务恢复](../design/continuous-release.md)，推送主线或远端分支均不触发部署，全面禁用 Git 钩子自动上线。日常发版由独立 Release Manager 定时运行 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py check` 核验首父历史 QA 来源、主线成功持续集成与互斥状态，仅在常规风险且门禁齐备后调用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py run --deploy --target <full_sha>` 执行单版本升级，严禁跳过脚本或触碰本机日常开发工作区。
+运维发布参照 [持续部署与长任务恢复](../design/continuous-release.md)。先用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py check` 确定发布目标，目标允许早于远端 `main`。直接提交与普通合并须经 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py verify --base <base_sha> --target <full_sha> --body-file /absolute/assessment.md` 完成隔离验证。高风险版本须获人工审阅，证据失效不得部署。仅在已获授权且返回 `ready` 时使用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py run --deploy --target <full_sha>`，严禁使用钩子。
 
 构建过程在独立发布主机的干净隔离工作区内基于固定提交本地构建，并在构建前后核对目标版本，按环境要求产出或拉取对应远端镜像。变更基础镜像或引入不可逆迁移、协议破坏、数据安全隐患、显著成本及影响不明的提交均属高风险，必须转交唯一人工审阅窗口绑定基线与目标版本后人工裁决，定时会话不得代批。
 

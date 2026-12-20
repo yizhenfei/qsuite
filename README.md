@@ -41,6 +41,7 @@ QSuite 是使用 Rust 开发的量化研究与交易软件，覆盖沪深市场�
 
 ## 使用指南
 
+- [QSuite 角色协作指南](docs/guides/agent-workflow.md)
 - [LightGBM 因子组合使用手册](docs/guides/factor-combine.md)
 - [GRU 时序因子训练与挖掘使用手册](docs/guides/gru-mining.md)
 - [阿里云 ECS 部署与 Mac 协同开发指南](docs/guides/aliyun-deploy.md)

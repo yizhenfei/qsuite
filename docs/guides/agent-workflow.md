@@ -1,0 +1,28 @@
+# QSuite 角色协作指南
+
+## 启动角色
+
+请在项目内为每个角色开启独立对话。粘贴完整提示前先核对权限边界，仓库文件本身不授予任何权限。
+
+| 角色 | 启动提示 | 频率 | 权限范围 | 执行规则 |
+| --- | --- | --- | --- | --- |
+| RD | [启动 RD](../../.agents/skills/qsuite-issue-rd/heartbeat.md) | 每 10 分钟 | 串行处理工单，独立分支提测 | [$qsuite-issue-rd](../../.agents/skills/qsuite-issue-rd/SKILL.md) |
+| QA | [启动 QA](../../.agents/skills/qsuite-issue-qa/heartbeat.md) | 每 10 分钟 | 独立验收，通过后合入主线并关单 | [$qsuite-issue-qa](../../.agents/skills/qsuite-issue-qa/SKILL.md) |
+| SRE | [启动 SRE](../../.agents/skills/qsuite-issue-sre/heartbeat.md) | 每 10 分钟 | 只读巡检生产，查重提单和补充证据 | [$qsuite-issue-sre](../../.agents/skills/qsuite-issue-sre/SKILL.md) |
+| Review | [启动 Review](../../.agents/skills/qsuite-issue-review/start.md) | 按需 | 唯一审阅窗口，按明确决定落账 | [$qsuite-issue-review](../../.agents/skills/qsuite-issue-review/SKILL.md) |
+| Release Manager | [启动 Release Manager](../../.agents/skills/qsuite-release-manager/heartbeat.md) | 每 5 分钟 | 常规自动发版，高风险须人工审批 | [$qsuite-release-manager](../../.agents/skills/qsuite-release-manager/SKILL.md) |
+
+定时模板第一段只用于设置调度，第二段作为每轮执行指令。Review 默认按需使用，在已绑定的审阅对话里可另启 [Review 只读提醒（每 5 分钟）](../../.agents/skills/qsuite-issue-review/heartbeat.md)，提醒本身不具备审批权。
+
+## 工作如何交接
+
+- 工单流转以 GitHub Issue 为状态来源，SRE 查重后提单，RD 在主题分支开发完成后交由 QA 验收，验收通过才合入 `main` 并关单，失败则退回修改。
+- 需要人工决策的事项转入独立审阅窗口，其余工单继续推进。明确反馈可写成“批准 #901 的审阅版本 `a1b2c3d4e5f6` 发布”。
+- 用户直接开发的改动无需补单，发布经理核验主线 CI 与实际差异，独立验证非工单改动，按授权执行常规自动发版，高风险发布和解除暂停须获人工批准。
+
+## 如何迭代
+
+- [AGENTS.md](../../AGENTS.md) 管理全局规范，各角色的 `SKILL.md` 规定流程、脚本及判断标准，启动提示定义执行频率与授权范围。
+- 更新规则时先同步任务所在工作区，每轮按最新文件执行。
+- 已保存任务不会自动替换提示，调整时请直接更新原任务并避免重复创建，移除旧指令中与 Skill 冲突的步骤，核对启停状态与频率。扩大权限须重新明确授权。
+- 提示内容中请避免保存凭据、本机路径或会话标识。

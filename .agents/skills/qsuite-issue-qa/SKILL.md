@@ -26,6 +26,8 @@ description: >-
 
 当用户要求“验收待测工单”、“跑 QA 队列”或指定验收某个 `#<id>` 时执行。队列模式每次串行验收一单，完成后重新查询，直至没有可认领工单。指定单号时仅处理该单。定时唤醒由用户配置的调度负责，本 Skill 不自行创建定时任务。
 
+独立 QA 负责在隔离工作区对最新主线与提测分支的精确无冲突合并提交实测，通过才快进 main 并关单，失败不入主线且风险可升不可降，严禁冒用非工单路径放行工单。用户直接委托的非工单变更由 Release Manager 独立验证，无需补建工单。
+
 ### 步骤 1：获取待验队列并认领
 ```bash
 scripts/gh-issue-flow.sh queue --role qa --json
@@ -95,7 +97,7 @@ scripts/gh-issue-flow.sh qa-renew <id> --claim "$(cat /absolute/qa-session/claim
 
 ## 首次切换与历史待验单
 
-原有已入主线的历史提测单仅核验原提交与主线归属，不推送主线，不产生新发布资格。每轮额外只读查询 `scripts/gh-issue-flow.sh queue --role review --json` 中的未决发布工单（`kind=release`、`review_version`）。若需首次补验，仅由 QA 在全新隔离工作区检出目标精确完整 SHA，确认变更范围并完成真实运行与全量测试后调用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py attest-baseline <id> --rev <review_version> --body-file /absolute/qa.md` 留证，未通过须写明具体证据。该补验不能代替用户批准或执行发版，也不得干扰普通 QA 队列。
+原有已入主线的历史提测单仅核验原提交与主线归属，不推送主线，不产生新发布资格。每轮额外只读查询 `scripts/gh-issue-flow.sh queue --role review --json` 中的未决发布工单（`kind=release`、`review_version`）。仅首次采用发布工具的提交及此前未验收历史需要补验。若需首次补验，仅由 QA 在全新隔离工作区检出目标精确完整 SHA，确认变更范围并完成真实运行与全量测试后调用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py attest-baseline <id> --rev <review_version> --body-file /absolute/qa.md` 留证，未通过须写明具体证据。该补验不能代替用户批准或执行发版，也不得干扰普通 QA 队列。
 
 ---
 

@@ -9,7 +9,7 @@ description: >-
 
 # QSuite Production Deployment & Diagnostics Runbook
 
-生产变更须严格遵循 `$qsuite-release-manager` 约定的受控发布流程，严禁配置 Git 钩子自动发版，也不得绕过发布流程直接运行部署脚本。日常运维可按需开展只读诊断并通过 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py check` 核验当前发布状态，本地构建与镜像验证可使用 `scripts/deploy-prod.sh --build-only`。仅在具备明确生产发布授权且全部门禁条件均已满足时，方可通过受控生产入口执行上线操作。
+生产变更须严格遵循 `$qsuite-release-manager` 约定的受控发布流程，严禁配置 Git 钩子自动发版，也不得绕过发布流程直接运行部署脚本。日常运维可按需开展只读诊断并通过 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py check` 核验当前发布状态，目标允许早于远端 `main`，非工单变更由发布经理独立执行隔离验证。本地构建与镜像验证可使用 `scripts/deploy-prod.sh --build-only`。仅在具备明确生产发布授权且全部门禁条件均已满足时，方可通过受控生产入口执行上线操作。
 
 ## 1. Production Topology & Safe Read-Only Inspection
 
