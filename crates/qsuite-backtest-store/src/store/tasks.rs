@@ -248,6 +248,16 @@ impl BacktestStore {
         plugin_sha256: &str,
         run: qsuite_factor_types::backtest::BacktestRunInput,
     ) -> Result<BacktestTaskRecord> {
+        self.complete_with_archive(id, plugin_sha256, run, None)
+    }
+
+    pub fn complete_with_archive(
+        &self,
+        id: i64,
+        plugin_sha256: &str,
+        run: qsuite_factor_types::backtest::BacktestRunInput,
+        archive: Option<&BacktestArchive>,
+    ) -> Result<BacktestTaskRecord> {
         self.pool.write_tx(|tx| {
             let t = task(tx, id)?;
             if t.status != BacktestTaskStatus::Running {
@@ -285,6 +295,7 @@ impl BacktestStore {
                 &t.request.factor_bindings,
                 run,
             )?;
+            if let Some(archive)=archive {archive.save_in(tx,saved.id)?;}
             let ts = now();
             if tx
                 .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tasks'")?

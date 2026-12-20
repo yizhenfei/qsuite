@@ -13,6 +13,7 @@ use crate::{
     types::equity_from_row,
 };
 
+mod archive;
 mod runs;
 mod strategies;
 mod tasks;
@@ -59,6 +60,23 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "backtest_run_timing",
         sql: "ALTER TABLE backtest_runs ADD COLUMN timing_json TEXT;",
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 6,
+        name: "backtest_archive_chunks",
+        sql: "CREATE TABLE backtest_archives(
+             run_id INTEGER PRIMARY KEY REFERENCES backtest_runs(id) ON DELETE CASCADE,
+             position_parts INTEGER NOT NULL CHECK(position_parts>0),
+             log_parts INTEGER NOT NULL CHECK(log_parts>0)
+             );
+             CREATE TABLE backtest_archive_chunks(
+             run_id INTEGER NOT NULL REFERENCES backtest_archives(run_id) ON DELETE CASCADE,
+             part INTEGER NOT NULL CHECK(part>=0),
+             blob_sha256 TEXT NOT NULL CHECK(length(blob_sha256)=64),
+             PRIMARY KEY(run_id,part)
+             ) WITHOUT ROWID;",
     },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;

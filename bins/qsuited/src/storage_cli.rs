@@ -61,12 +61,14 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             let db = layout.db_path().canonicalize()?;
             let db_bytes = fs::metadata(&db)?.len();
             let wal_bytes = wal_size(&db)?;
-            let (model_blobs, fp_blobs) = check_live_or_closed_database(&db, &(&settings).into())?;
-            for sha in model_blobs.union(&fp_blobs) {
+            let (model_blobs, fp_blobs, archives) =
+                check_live_or_closed_database(&db, &(&settings).into())?;
+            for sha in model_blobs.union(&fp_blobs).chain(&archives) {
                 qsuite_storage::blobs::verify_blob(&layout.blobs_dir(), sha)?;
             }
             println!("Model blobs: ok ({} verified)", model_blobs.len());
             println!("Fingerprint blobs: ok ({} verified)", fp_blobs.len());
+            println!("Backtest archive blobs: ok ({} verified)", archives.len());
             let home_disk = disk_usage(&layout.home_dir)?;
             let backup_disk = disk_usage(&nearest_existing_dir(&layout.backup_dir)?)?;
 
@@ -154,7 +156,7 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             let prefix = if dry_run { "Dry run, " } else { "" };
             let active_blobs = {
                 let tx = db.transaction()?;
-                qsuite_factor_store::active_blob_hashes_in(&tx)?
+                qsuite_jobs::maintenance::active_blob_hashes_in(&tx)?
             };
             let blobs_report = qsuite_storage::blobs::gc_unreferenced_blobs(
                 &layout.blobs_dir(),
@@ -236,6 +238,7 @@ fn check_database(db: &Connection) -> Result<()> {
 type BlobHashes = (
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
 );
 
 fn check_live_or_closed_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<BlobHashes> {
@@ -274,6 +277,7 @@ fn check_database_connection(db: &Connection) -> Result<BlobHashes> {
     let hashes = (
         qsuite_factor_store::active_model_blob_hashes_in(&tx)?,
         qsuite_factor_store::active_fingerprint_blob_hashes_in(&tx)?,
+        qsuite_backtest_store::BacktestStore::active_archive_hashes_in(&tx)?,
     );
     tx.commit()?;
     Ok(hashes)
