@@ -38,9 +38,11 @@ const FETCH_TIMEOUT_SECS: u64 = 30;
 
 mod combine_runs;
 mod factor_evals;
+mod factor_score_exports;
 mod gru;
 pub use combine_runs::CombineRunListFilter;
 pub use factor_evals::*;
+pub use factor_score_exports::*;
 pub use gru::{GruLiveProgress, StartGruRun};
 mod background;
 mod backtests;

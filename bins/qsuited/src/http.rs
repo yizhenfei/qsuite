@@ -154,6 +154,22 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
             "/studies/{target}/factor-evals/{eval_id}/cancel",
             post(research::cancel_evaluation),
         )
+        .route(
+            "/studies/{target}/factor-score-exports",
+            post(research::submit_score_export),
+        )
+        .route(
+            "/studies/{target}/factor-score-exports/{export_id}",
+            get(research::get_score_export),
+        )
+        .route(
+            "/studies/{target}/factor-score-exports/{export_id}/cancel",
+            post(research::cancel_score_export),
+        )
+        .route(
+            "/studies/{target}/factor-score-exports/{export_id}/chunks/{part}",
+            get(research::score_export_chunk),
+        )
         .route("/factors/{target}", get(get_factor).put(update_factor))
         .route("/mining/universes", get(universes::list))
         .route("/mining/benchmarks", get(universes::benchmarks))

@@ -7,6 +7,8 @@ mod curation;
 mod gru;
 #[cfg(feature = "backtest")]
 pub mod plugin_cache;
+#[cfg(feature = "backtest")]
+mod score_export;
 use crate::*;
 pub use curation::*;
 use qsuite_data_engine::{DataEngine, DataView, SharedDataEngine};
@@ -725,6 +727,10 @@ impl ComputeKernel {
                 const PER_TASK_SCRATCH: u64 = 64 * 1024 * 1024;
                 (r.blobs.len() as u64).saturating_add(PER_TASK_SCRATCH)
             }
+            ComputeRequest::ExportFactorScores(r) => {
+                const PER_TASK_SCRATCH: u64 = 64 * 1024 * 1024;
+                (r.blobs.len() as u64).saturating_add(PER_TASK_SCRATCH)
+            }
             _ => 0,
         })
     }
@@ -849,6 +855,19 @@ impl ComputeKernel {
                     || self.enforce_shared_cache_budget(self.backtest_budget(admission.as_deref())),
                 )
             }
+            #[cfg(feature = "backtest")]
+            ComputeRequest::ExportFactorScores(req) => {
+                let sec_hint = self.engine.security_count_hint();
+                session.export_factor_scores(
+                    *req,
+                    stop,
+                    self.lgbm_library_path.as_deref(),
+                    &self.signal_cache,
+                    admission.clone(),
+                    sec_hint,
+                    || self.enforce_shared_cache_budget(self.backtest_budget(admission.as_deref())),
+                )
+            }
             other => session.execute_with_progress(other, stop, on_progress),
         };
         if release || is_curate_inspect {
@@ -943,6 +962,7 @@ fn should_release_idle_data(request: &ComputeRequest) -> bool {
             | ComputeRequest::RunGruTrain(_)
             | ComputeRequest::EvalGru(_)
             | ComputeRequest::RunBacktest(_)
+            | ComputeRequest::ExportFactorScores(_)
     )
 }
 
@@ -1132,6 +1152,9 @@ impl KernelSession<'_> {
             ComputeRequest::EvalLgbm(req) => LgbmEvaluated(Box::new(self.eval_lgbm(req, stop)?)),
             ComputeRequest::RunBacktest(_) => {
                 return Err(ProtoError::Invalid("backtest requires qworker"));
+            }
+            ComputeRequest::ExportFactorScores(_) => {
+                return Err(ProtoError::Invalid("factor score export requires qworker"));
             }
             ComputeRequest::CompileStrategy(_) => {
                 return Err(ProtoError::CapabilityUnavailable(

@@ -1456,6 +1456,9 @@ impl ClusterComputeBackend {
             ComputeRequest::RunBacktest(bt) => {
                 self.dispatch.scope = bt.affinity_scope();
             }
+            ComputeRequest::ExportFactorScores(ex) => {
+                self.dispatch.scope = ex.affinity_scope();
+            }
             _ => {}
         }
         let input = Arc::new(Input::new(req, self.dispatch.manifest.clone())?);
@@ -1480,6 +1483,9 @@ impl ClusterComputeBackend {
             ComputeResponse::CombineCompleted(v) => self.dispatch.scope.clone_from(&v.panel_scope),
             ComputeResponse::LgbmEvaluated(v) => self.dispatch.scope.clone_from(&v.panel_scope),
             ComputeResponse::BacktestCompleted(v) => self.dispatch.scope.clone_from(&v.panel_scope),
+            ComputeResponse::FactorScoresExported(v) => {
+                self.dispatch.scope.clone_from(&v.panel_scope)
+            }
             ComputeResponse::CurationPrepared(v) => {
                 self.dispatch.scope.clone_from(&v.stock_panel_scope)
             }

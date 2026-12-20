@@ -2,7 +2,10 @@ use super::*;
 use axum::Extension;
 use qsuite_factor::{FactorSpec, check_factor};
 use qsuite_factor_store::CreateFactorInput;
-use qsuite_jobs::{FactorEvalJobRecord, SubmitFactorEval};
+use qsuite_jobs::{
+    FactorEvalJobRecord, FactorScoreExportRecord, ScoreExportChunkRead, SubmitFactorEval,
+    SubmitFactorScoreExport,
+};
 use qsuite_research::capabilities::{build_data_store_capabilities, build_factor_dsl_capabilities};
 use qsuite_strategy_compiler::{builtin_strategy_templates, embedded_sdk_files, sdk_fingerprint};
 use qsuite_strategy_sdk::ABI_VERSION;
@@ -150,4 +153,53 @@ pub(super) async fn cancel_evaluation(
     ApiPath((target, id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorEvalJobRecord>, ApiError> {
     Ok(Json(manager.cancel_factor_eval(target, id).await?))
+}
+
+pub(super) async fn submit_score_export(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(input): ApiJson<SubmitFactorScoreExport>,
+) -> Result<(StatusCode, Json<FactorScoreExportRecord>), ApiError> {
+    let job = blocking(move || manager.submit_factor_score_export(&target, input)).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+pub(super) async fn get_score_export(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, String)>,
+) -> Result<Json<FactorScoreExportRecord>, ApiError> {
+    blocking(move || manager.get_factor_score_export(&target, &id).map(Json)).await
+}
+
+pub(super) async fn cancel_score_export(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, String)>,
+) -> Result<Json<FactorScoreExportRecord>, ApiError> {
+    Ok(Json(manager.cancel_factor_score_export(target, id).await?))
+}
+
+pub(super) async fn score_export_chunk(
+    State(manager): State<JobManager>,
+    ApiPath((target, id, part)): ApiPath<(String, String, usize)>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let res = blocking(move || manager.read_factor_score_export_chunk(&target, &id, part)).await?;
+    match res {
+        ScoreExportChunkRead::Ok { bytes, sha256 } => Ok((
+            StatusCode::OK,
+            [
+                (
+                    axum::http::header::CONTENT_TYPE,
+                    "application/octet-stream".to_owned(),
+                ),
+                (
+                    axum::http::HeaderName::from_static("x-chunk-sha256"),
+                    sha256,
+                ),
+            ],
+            bytes,
+        )
+            .into_response()),
+        ScoreExportChunkRead::Expired(msg) => Err(ApiError(StatusCode::GONE, "expired", msg)),
+    }
 }

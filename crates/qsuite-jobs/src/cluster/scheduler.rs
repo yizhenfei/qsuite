@@ -654,6 +654,15 @@ fn demand_for_batch(
                 exact: false,
             }
         }
+        ComputeRequest::ExportFactorScores(r) => {
+            let mem_bytes = (r.blobs.len() as u64).saturating_add(64 * MIB);
+            ResourceDemand {
+                memory_mb: mem_bytes.div_ceil(MIB),
+                scratch_bytes: min_scratch,
+                combine_slots: 0,
+                exact: false,
+            }
+        }
         ComputeRequest::RunGruTrain(r) => {
             let builtin = match r.gru_config.feature_set {
                 qsuite_factor_types::gru::BuiltinFeatureSet::None => 0u64,
@@ -1340,6 +1349,7 @@ impl ComputeScheduler {
             matches!(
                 item_kind,
                 ComputeKind::RunBacktest
+                    | ComputeKind::ExportFactorScores
                     | ComputeKind::RunGruTrain
                     | ComputeKind::EvalSingleFactor
                     | ComputeKind::CompileStrategy
@@ -1348,6 +1358,7 @@ impl ComputeScheduler {
             matches!(
                 b.input.payload,
                 ComputeRequest::RunBacktest(_)
+                    | ComputeRequest::ExportFactorScores(_)
                     | ComputeRequest::RunGruTrain(_)
                     | ComputeRequest::EvalSingleFactor(_)
                     | ComputeRequest::CompileStrategy(_)
@@ -1365,7 +1376,9 @@ impl ComputeScheduler {
         };
         let min_deadline = match item_kind {
             ComputeKind::RunGruTrain => 7200.,
-            ComputeKind::RunCombine | ComputeKind::RunBacktest => 3600.,
+            ComputeKind::RunCombine
+            | ComputeKind::RunBacktest
+            | ComputeKind::ExportFactorScores => 3600.,
             _ => 300.,
         };
         let deadline = now

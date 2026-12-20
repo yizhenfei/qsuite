@@ -2631,8 +2631,11 @@ version = "0.1.0"
 name = "qsuite-worker-proto"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "base64",
  "flate2",
+ "parquet",
  "qsuite-backtest",
  "qsuite-combine",
  "qsuite-core",

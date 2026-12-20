@@ -227,11 +227,28 @@ pub(crate) fn authorize(
     path: &str,
 ) -> Result<(), &'static str> {
     use axum::http::Method;
-    if role == ApiTokenRole::Admin || matches!(*method, Method::GET | Method::HEAD) {
+    if role == ApiTokenRole::Admin {
         return Ok(());
     }
+    let normalized = path
+        .strip_prefix("/api/")
+        .or_else(|| path.strip_prefix('/'))
+        .unwrap_or(path);
+    let norm_segments: Vec<_> = normalized.trim_end_matches('/').split('/').collect();
     if role == ApiTokenRole::ReadOnly {
+        if matches!(
+            norm_segments.as_slice(),
+            ["studies", _, "factor-score-exports", ..]
+        ) {
+            return Err("readonly token cannot access factor score exports");
+        }
+        if matches!(*method, Method::GET | Method::HEAD) {
+            return Ok(());
+        }
         return Err("readonly token cannot perform write operations");
+    }
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return Ok(());
     }
     let denied = Err("role 'research' is not permitted for this operation");
     let Some(path) = path
@@ -256,7 +273,12 @@ pub(crate) fn authorize(
             | [
                 "studies",
                 _,
-                "seed" | "factor-evals" | "factor-sets" | "combine-runs" | "gru-runs"
+                "seed"
+                | "factor-evals"
+                | "factor-score-exports"
+                | "factor-sets"
+                | "combine-runs"
+                | "gru-runs"
                 | "backtest-tasks",
             ]
             | ["studies", _, "seed-runs", _, "cancel" | "retry"]
@@ -271,7 +293,11 @@ pub(crate) fn authorize(
             | [
                 "studies",
                 _,
-                "combine-runs" | "gru-runs" | "backtest-tasks" | "factor-evals",
+                "combine-runs"
+                | "gru-runs"
+                | "backtest-tasks"
+                | "factor-evals"
+                | "factor-score-exports",
                 _,
                 "cancel",
             ]
@@ -656,6 +682,27 @@ mod tests {
             assert_eq!(
                 authorize(ReadOnly, &method, path),
                 Err("readonly token cannot perform write operations")
+            );
+            assert_eq!(authorize(Research, &method, path), Ok(()), "{path}");
+            assert_eq!(
+                authorize(Research, &method, &format!("/api{path}/")),
+                Ok(())
+            );
+            assert_eq!(authorize(Admin, &method, path), Ok(()));
+            assert!(authorize(Research, &Method::DELETE, path).is_err());
+        }
+        for (method, path) in [
+            (Method::POST, "/studies/t/factor-score-exports"),
+            (Method::POST, "/studies/t/factor-score-exports/fse_1/cancel"),
+            (Method::GET, "/studies/t/factor-score-exports/fse_1"),
+            (
+                Method::GET,
+                "/studies/t/factor-score-exports/fse_1/chunks/0",
+            ),
+        ] {
+            assert_eq!(
+                authorize(ReadOnly, &method, path),
+                Err("readonly token cannot access factor score exports")
             );
             assert_eq!(authorize(Research, &method, path), Ok(()), "{path}");
             assert_eq!(

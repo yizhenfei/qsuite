@@ -437,6 +437,7 @@ impl Worker {
                 Ok(ComputeResponse::CurationInspected(out)) => Some(&out.meta.panel_scope),
                 Ok(ComputeResponse::SeedEvalPrepared(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::BacktestCompleted(out)) => Some(&out.panel_scope),
+                Ok(ComputeResponse::FactorScoresExported(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::SeedsEvaluated(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::CandidatesEvaluated(out)) => Some(&out.meta.panel_scope),
                 Ok(
@@ -606,6 +607,7 @@ async fn session(
                             let parallelism = match &payload {
                                 ComputeRequest::RunGruTrain(_)
                                 | ComputeRequest::RunBacktest(_)
+                                | ComputeRequest::ExportFactorScores(_)
                                 | ComputeRequest::EvalSingleFactor(_)
                                 | ComputeRequest::PrepareCuration(_)
                                 | ComputeRequest::PrepareSeedEval(_) => 1,

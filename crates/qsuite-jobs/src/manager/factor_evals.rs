@@ -109,7 +109,8 @@ fn load_factor_eval_row(
                     e.result_summary_json, t.status, t.created_at, t.finished_at, t.error_message
              FROM study_factor_eval_tasks e
              JOIN tasks t USING(task_id)
-             WHERE e.task_id = ?1 AND e.study_id = ?2 AND e.segment_seq <= ?3",
+             WHERE e.task_id = ?1 AND e.study_id = ?2 AND e.segment_seq <= ?3
+               AND COALESCE(json_extract(e.request_json, '$.kind'), '') != 'score_export'",
             params![task_id, study_id, max_segment_seq],
             |r| {
                 Ok((
@@ -368,7 +369,7 @@ impl JobManager {
         ctx: &TaskContext,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let (study_id, segment_seq, factor_id, spec) = self
+        let (study_id, segment_seq, factor_id, request_json) = self
             .blocking(move |m| {
                 let conn = m.db_pool().read();
                 let (study_id, segment_seq, factor_id, request_json): (i64, i32, i64, String) =
@@ -380,10 +381,28 @@ impl JobManager {
                     )
                     .optional()?
                     .ok_or(JobsError::NotFound("factor evaluation"))?;
-                let spec: FactorEvalTaskSpec = serde_json::from_str(&request_json)?;
-                Ok((study_id, segment_seq, factor_id, spec))
+                Ok((study_id, segment_seq, factor_id, request_json))
             })
             .await?;
+        let is_score_export = serde_json::from_str::<serde_json::Value>(&request_json)
+            .ok()
+            .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
+            .as_deref()
+            == Some("score_export");
+        if is_score_export {
+            return self
+                .run_factor_score_export(
+                    task_id,
+                    study_id,
+                    segment_seq,
+                    factor_id,
+                    request_json,
+                    ctx,
+                    shutdown,
+                )
+                .await;
+        }
+        let spec: FactorEvalTaskSpec = serde_json::from_str(&request_json)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let drain = Arc::new(AtomicBool::new(false));

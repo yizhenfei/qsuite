@@ -283,6 +283,7 @@ pub enum ComputeKind {
     RunCombine,
     EvalLgbm,
     RunBacktest,
+    ExportFactorScores,
     PrepareCuration,
     CurateInspect,
     CurateScreen,
@@ -340,6 +341,7 @@ impl WorkerCapabilities {
         ];
         if cfg!(feature = "backtest") {
             compute_kinds.push(RunBacktest);
+            compute_kinds.push(ExportFactorScores);
         }
         if lightgbm_available {
             compute_kinds.extend([RunCombine, EvalLgbm]);
@@ -406,6 +408,7 @@ impl ComputeRequest {
             Self::EvalLgbm(_) => ComputeKind::EvalLgbm,
             Self::EvalSingleFactor(_) => ComputeKind::EvalSingleFactor,
             Self::RunBacktest(_) => ComputeKind::RunBacktest,
+            Self::ExportFactorScores(_) => ComputeKind::ExportFactorScores,
             Self::PrepareCuration(_) => ComputeKind::PrepareCuration,
             Self::CurateInspect(_) => ComputeKind::CurateInspect,
             Self::CurateScreen(_) => ComputeKind::CurateScreen,
@@ -435,6 +438,9 @@ impl ComputeRequest {
                 .mounted_factors
                 .iter()
                 .any(|f| matches!(f.source, WireBacktestFactorSource::Lgbm { .. })),
+            Self::ExportFactorScores(r) => {
+                matches!(r.source, WireBacktestFactorSource::Lgbm { .. })
+            }
             _ => false,
         }
     }
@@ -731,6 +737,7 @@ pub enum ComputeRequest {
     RunCombine(RunCombineRequest),
     EvalLgbm(EvalLgbmRequest),
     RunBacktest(Box<RunBacktestRequest>),
+    ExportFactorScores(Box<ExportFactorScoresRequest>),
     PrepareCuration(PrepareCurationRequest),
     CurateInspect(CurateInspectBatch),
     CurateScreen(CurateScreenBatch),
@@ -751,6 +758,7 @@ pub enum ComputeResponse {
     CombineCompleted(Box<RunCombineOutput>),
     LgbmEvaluated(Box<EvalLgbmOutput>),
     BacktestCompleted(Box<RunBacktestOutput>),
+    FactorScoresExported(Box<ExportFactorScoresOutput>),
     CurationPrepared(PrepareCurationOutput),
     CurationInspected(CurateInspectOutput),
     CurationScreened(CurateScreenOutput),
@@ -929,6 +937,10 @@ impl MasterToWorker {
                 ..
             } => Some(&mut req.blobs),
             Self::Request {
+                payload: ComputeRequest::ExportFactorScores(req),
+                ..
+            } => Some(&mut req.blobs),
+            Self::Request {
                 payload: ComputeRequest::CurateScreen(batch),
                 ..
             } => Some(&mut batch.blobs),
@@ -963,6 +975,7 @@ impl WorkerToMaster {
                 ComputeResponse::RunGruTrain(o) => Some(&mut o.blobs),
                 ComputeResponse::CombineCompleted(o) => Some(&mut o.blobs),
                 ComputeResponse::BacktestCompleted(out) => Some(&mut out.archive),
+                ComputeResponse::FactorScoresExported(out) => Some(&mut out.payload),
                 ComputeResponse::FingerprintsComputed(o)
                 | ComputeResponse::FingerprintsRefreshed(o) => Some(&mut o.blobs),
                 ComputeResponse::SeedsEvaluated(o) => Some(&mut o.blobs),
@@ -1241,6 +1254,186 @@ pub struct RunBacktestRequest {
     pub params: BTreeMap<String, String>,
 }
 pub const BACKTEST_CHUNK_SIZE: usize = 256 * 1024;
+pub const EXPORT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+pub const MAX_SCORE_EXPORT_BYTES: u64 = 96 * 1024 * 1024;
+pub const MAX_SCORE_EXPORT_CELLS: u64 = 1_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportScoreFormat {
+    Parquet,
+    Csv,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportFactorScoresRequest {
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+    pub market_manifest: String,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub window_start: TradeDate,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub window_end: TradeDate,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub export_start: TradeDate,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub export_end: TradeDate,
+    pub study_universe: UniverseSpec,
+    #[serde(default, with = "qsuite_eval::optional_display")]
+    pub study_benchmark: Option<SecurityId>,
+    pub study_min_list_days: i32,
+    pub source: WireBacktestFactorSource,
+    pub top_k: u32,
+    pub bottom_k: u32,
+    pub format: ExportScoreFormat,
+}
+
+impl ExportFactorScoresRequest {
+    pub fn affinity_scope(&self) -> String {
+        signal_affinity_scope(
+            self.window_start,
+            Some(self.window_end),
+            &self.study_universe,
+            self.study_benchmark,
+            self.study_min_list_days,
+            &self.source,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportFactorScoresOutput {
+    pub panel_scope: String,
+    pub format: ExportScoreFormat,
+    pub row_count: u64,
+    pub day_count: u32,
+    pub total_bytes: u64,
+    pub file_sha256: String,
+    pub chunk_sizes: Vec<u32>,
+    #[serde(skip)]
+    pub payload: Vec<u8>,
+}
+
+fn signal_affinity_scope(
+    start_date: TradeDate,
+    end_date: Option<TradeDate>,
+    study_universe: &UniverseSpec,
+    study_benchmark: Option<SecurityId>,
+    study_min_list_days: i32,
+    source: &WireBacktestFactorSource,
+) -> String {
+    let end = end_date.map_or_else(|| "latest".to_owned(), |d| d.to_string());
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let feed = |h: &mut Sha256, bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    match source {
+        WireBacktestFactorSource::Expr { expr_toml } => {
+            feed(&mut h, b"expr");
+            feed(&mut h, expr_toml.as_bytes());
+            feed(
+                &mut h,
+                serde_json::to_string(study_universe)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            feed(
+                &mut h,
+                study_benchmark
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            feed(&mut h, &study_min_list_days.to_le_bytes());
+        }
+        WireBacktestFactorSource::Lgbm {
+            preprocess,
+            sampling,
+            signal_ema_halflife,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            input_exprs,
+            model_sha256,
+            ..
+        } => {
+            feed(&mut h, b"lgbm");
+            feed(
+                &mut h,
+                serde_json::to_string(preprocess)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            feed(
+                &mut h,
+                serde_json::to_string(sampling)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            feed(
+                &mut h,
+                &signal_ema_halflife
+                    .map(f64::to_bits)
+                    .unwrap_or(u64::MAX)
+                    .to_le_bytes(),
+            );
+            feed(
+                &mut h,
+                serde_json::to_string(train_universe)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            feed(&mut h, train_benchmark.to_string().as_bytes());
+            feed(&mut h, &train_min_list_days.to_le_bytes());
+            for e in input_exprs {
+                feed(&mut h, e.as_bytes());
+            }
+            feed(&mut h, model_sha256.as_bytes());
+        }
+        WireBacktestFactorSource::Gru {
+            spec_hash,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            gru_config,
+            extra_factors,
+            model_sha256,
+            ..
+        } => {
+            feed(&mut h, b"gru");
+            feed(&mut h, spec_hash.as_bytes());
+            feed(
+                &mut h,
+                serde_json::to_string(train_universe)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            feed(&mut h, train_benchmark.to_string().as_bytes());
+            feed(&mut h, &train_min_list_days.to_le_bytes());
+            feed(
+                &mut h,
+                serde_json::to_string(gru_config)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            for f in extra_factors {
+                feed(&mut h, &f.id.unwrap_or(-1).to_le_bytes());
+                feed(&mut h, f.expr_toml.as_bytes());
+            }
+            feed(&mut h, model_sha256.as_bytes());
+        }
+    }
+    let hex: String = h
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("bt:{start_date}:{end}:{hex}")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunBacktestOutput {
     pub panel_scope: String,

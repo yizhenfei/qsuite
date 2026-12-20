@@ -64,6 +64,7 @@ impl OrderedStreamInput {
         Ok(size(req)?
             + match req {
                 ComputeRequest::RunBacktest(b) => b.blobs.len(),
+                ComputeRequest::ExportFactorScores(b) => b.blobs.len(),
                 ComputeRequest::EvalGru(b) => b.blobs.len(),
                 ComputeRequest::EvalLgbm(b) => b.blobs.len(),
                 ComputeRequest::CurateScreen(b) => b.blobs.len(),
@@ -187,6 +188,16 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
+            ExportFactorScores(b) => {
+                work_units = (((b.export_end.as_naive_date() - b.export_start.as_naive_date())
+                    .num_days()
+                    + 1)
+                    * 5
+                    / 7)
+                .max(1) as usize;
+                max_parallelism = 1;
+                Vec::new()
+            }
             PrepareCuration(_) | PrepareSeedEval(_) => {
                 max_parallelism = 1;
                 Vec::new()
@@ -236,6 +247,7 @@ impl Input {
         let bytes = size(&payload)?
             + match &payload {
                 RunBacktest(b) => b.blobs.len(),
+                ExportFactorScores(b) => b.blobs.len(),
                 EvalGru(b) => b.blobs.len(),
                 EvalLgbm(b) => b.blobs.len(),
                 CurateScreen(b) => b.blobs.len(),
@@ -523,6 +535,9 @@ fn validate_pair(
                 && out.target_abi == req.target_abi
                 && out.sdk_fingerprint == req.sdk_fingerprint
                 && out.source_sha256.eq_ignore_ascii_case(&req.source_sha256)
+        }
+        (ExportFactorScores(req), FactorScoresExported(out)) => {
+            out.format == req.format && out.payload.len() as u64 == out.total_bytes
         }
         _ => false,
     };

@@ -1413,3 +1413,372 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn factor_score_export_isolation_bit_exact_and_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let dates = market_fixture(&layout, 10, false);
+    let mut cfg = JobsConfig::new(layout.clone());
+    cfg.max_concurrent_jobs = 0;
+    cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        heartbeat_interval_secs: 1,
+        heartbeat_timeout_secs: 8,
+        ..Default::default()
+    });
+    let worker_bin = build_bin("qworker");
+    let qsuite_bin = build_bin("qsuite");
+    cfg.qworker_bin = worker_bin.clone();
+    let manager = JobManager::new(cfg).unwrap();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(shutdown).await }
+    });
+    let router = build_router(manager.clone(), dir.path().join("web"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while manager.cluster_status().worker_server_addr.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker server failed to bind"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut worker = remote(&manager, &worker_bin);
+
+    let seg1_end = dates[92].to_string();
+    let seg2_start = dates[93].to_string();
+    let seg2_end = dates[115].to_string();
+    let study_id = study(&router, "export-study", &dates).await;
+    let other_study_id = study(&router, "other-export-study", &dates).await;
+    let fs = FactorStore::open_cli_default(manager.layout().db_path());
+    let factor = fs
+        .create_factor_in_study(
+            study_id,
+            CreateFactorInput {
+                name: Some("close_score"),
+                expr_toml: "[steps]\noutput = 'close'",
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            },
+        )
+        .unwrap();
+    let other_factor = fs
+        .create_factor_in_study(
+            other_study_id,
+            CreateFactorInput {
+                name: Some("other_score"),
+                expr_toml: "[steps]\noutput = 'open'",
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            },
+        )
+        .unwrap();
+
+    // Cross-study factor rejected with 404
+    let _ = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-score-exports"),
+        Some(json!({
+            "factor": other_factor.id.to_string(),
+            "top_k": 5,
+            "format": "parquet"
+        })),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let router = router.clone();
+        async move { axum::serve(listener, router).await.unwrap() }
+    });
+    let url = format!("http://{addr}");
+    let out_dir = dir.path().join("exports");
+
+    // 1. Out-of-segment date range and unlocked segment rejected with NO output file
+    let bad_path = out_dir.join("should_not_exist.parquet");
+    let bad_out = tokio::task::spawn_blocking({
+        let bin = qsuite_bin.clone();
+        let url = url.clone();
+        let fid = factor.id.to_string();
+        let p = bad_path.clone();
+        let s2a = seg2_start.clone();
+        let s2b = seg2_end.clone();
+        move || {
+            std::process::Command::new(bin)
+                .args([
+                    "--url",
+                    &url,
+                    "--study",
+                    &study_id.to_string(),
+                    "factor",
+                    "export-scores",
+                    &fid,
+                    "--start",
+                    &s2a,
+                    "--end",
+                    &s2b,
+                    "--top-k",
+                    "5",
+                    "--out",
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!bad_out.status.success());
+    assert!(!bad_path.exists());
+
+    let locked_out = tokio::task::spawn_blocking({
+        let bin = qsuite_bin.clone();
+        let url = url.clone();
+        let fid = factor.id.to_string();
+        let p = bad_path.clone();
+        move || {
+            std::process::Command::new(bin)
+                .args([
+                    "--url",
+                    &url,
+                    "--study",
+                    &study_id.to_string(),
+                    "factor",
+                    "export-scores",
+                    &fid,
+                    "--segment",
+                    "2",
+                    "--top-k",
+                    "5",
+                    "--out",
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!locked_out.status.success());
+    assert!(!bad_path.exists());
+
+    // 2. Valid Parquet export via live CLI
+    let pq_path = out_dir.join("scores.parquet");
+    let pq_out = tokio::task::spawn_blocking({
+        let bin = qsuite_bin.clone();
+        let url = url.clone();
+        let fid = factor.id.to_string();
+        let p = pq_path.clone();
+        move || {
+            std::process::Command::new(bin)
+                .args([
+                    "--url",
+                    &url,
+                    "--study",
+                    &study_id.to_string(),
+                    "--poll-ms",
+                    "100",
+                    "--json",
+                    "factor",
+                    "export-scores",
+                    &fid,
+                    "--top-k",
+                    "5",
+                    "--bottom-k",
+                    "2",
+                    "--format",
+                    "parquet",
+                    "--out",
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        pq_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&pq_out.stdout),
+        String::from_utf8_lossy(&pq_out.stderr)
+    );
+    let pq_json: Value = serde_json::from_slice(&pq_out.stdout).unwrap();
+    let export_id = pq_json["export_id"].as_str().unwrap().to_owned();
+    let task_id = pq_json["task_id"].as_i64().unwrap();
+    let pq_bytes = std::fs::read(&pq_path).unwrap();
+    assert!(pq_bytes.starts_with(b"PAR1") && pq_bytes.ends_with(b"PAR1"));
+    assert_eq!(
+        pq_bytes.len() as u64,
+        pq_json["total_bytes"].as_u64().unwrap()
+    );
+
+    // Score export must NOT leak into /factor-evals/{eval_id}
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{study_id}/factor-evals/fe_{task_id}"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    // 3. Re-running to existing --out refuses overwrite
+    let dup_out = tokio::task::spawn_blocking({
+        let bin = qsuite_bin.clone();
+        let url = url.clone();
+        let fid = factor.id.to_string();
+        let p = pq_path.clone();
+        move || {
+            std::process::Command::new(bin)
+                .args([
+                    "--url",
+                    &url,
+                    "--study",
+                    &study_id.to_string(),
+                    "factor",
+                    "export-scores",
+                    &fid,
+                    "--top-k",
+                    "5",
+                    "--out",
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!dup_out.status.success());
+    assert_eq!(std::fs::read(&pq_path).unwrap(), pq_bytes);
+
+    // 4. Valid CSV sub-range export
+    let _ = &seg1_end;
+    let sub_start = dates[75].to_string();
+    let sub_end = dates[80].to_string();
+    let csv_path = out_dir.join("sub.csv");
+    let csv_out = tokio::task::spawn_blocking({
+        let bin = qsuite_bin.clone();
+        let url = url.clone();
+        let fid = factor.id.to_string();
+        let p = csv_path.clone();
+        let a = sub_start.clone();
+        let b = sub_end.clone();
+        move || {
+            std::process::Command::new(bin)
+                .args([
+                    "--url",
+                    &url,
+                    "--study",
+                    &study_id.to_string(),
+                    "--poll-ms",
+                    "100",
+                    "--json",
+                    "factor",
+                    "export-scores",
+                    &fid,
+                    "--start",
+                    &a,
+                    "--end",
+                    &b,
+                    "--top-k",
+                    "4",
+                    "--bottom-k",
+                    "2",
+                    "--out",
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        csv_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&csv_out.stdout),
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+    let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+    let mut lines = csv_text.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "trade_date,security_id,score,rank,valid_count"
+    );
+    let mut seen_rows = 0usize;
+    for line in lines {
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols.len(), 5);
+        assert!(cols[0] >= sub_start.as_str() && cols[0] <= sub_end.as_str());
+        assert!(cols[2].parse::<f64>().unwrap().is_finite());
+        let rank: u32 = cols[3].parse().unwrap();
+        let valid: u32 = cols[4].parse().unwrap();
+        assert!(rank >= 1 && rank <= valid);
+        seen_rows += 1;
+    }
+    assert!(seen_rows > 0);
+
+    // 5. Unexpired chunk hash is protected by active_blob_hashes_in; expired returns 410 and drops from GC pins
+    let chunk_sha = {
+        let conn = rusqlite::Connection::open(manager.layout().db_path()).unwrap();
+        let live = qsuite_jobs::maintenance::active_blob_hashes_in(&conn).unwrap();
+        let res_json: String = conn
+            .query_row(
+                "SELECT result_summary_json FROM study_factor_eval_tasks WHERE task_id = ?1",
+                [task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(&res_json).unwrap();
+        let sha = res["chunks"][0]["sha256"].as_str().unwrap().to_owned();
+        assert!(live.contains(&sha), "unexpired export chunk must be pinned");
+        let expired = json!({
+            "format": res["format"],
+            "row_count": res["row_count"],
+            "day_count": res["day_count"],
+            "total_bytes": res["total_bytes"],
+            "file_sha256": res["file_sha256"],
+            "chunks": res["chunks"],
+            "expires_at": "2020-01-01T00:00:00Z"
+        });
+        conn.execute(
+            "UPDATE study_factor_eval_tasks SET result_summary_json = ?1 WHERE task_id = ?2",
+            rusqlite::params![expired.to_string(), task_id],
+        )
+        .unwrap();
+        let after = qsuite_jobs::maintenance::active_blob_hashes_in(&conn).unwrap();
+        assert!(
+            !after.contains(&sha),
+            "expired export chunk must be GC-eligible"
+        );
+        sha
+    };
+    let _ = chunk_sha;
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{study_id}/factor-score-exports/{export_id}/chunks/0"),
+        None,
+        StatusCode::GONE,
+    )
+    .await;
+
+    server.abort();
+    let _ = worker.kill().await;
+    let _ = worker.wait().await;
+    stop.send_replace(true);
+    scheduler.await.unwrap().unwrap();
+}

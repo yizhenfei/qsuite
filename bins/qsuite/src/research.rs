@@ -93,6 +93,23 @@ pub enum Factor {
         #[arg(long)]
         desc: Option<String>,
     },
+    ExportScores {
+        factor: String,
+        #[arg(long)]
+        segment: Option<i32>,
+        #[arg(long)]
+        start: Option<String>,
+        #[arg(long)]
+        end: Option<String>,
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u16).range(1..=500))]
+        top_k: u16,
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=500))]
+        bottom_k: u16,
+        #[arg(long, value_parser = ["parquet", "csv"])]
+        format: Option<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 fn input(file: PathBuf) -> Result<String> {
     Ok(if file == Path::new("-") {
@@ -247,6 +264,26 @@ impl Factor {
                 }),
             )),
             Self::Show { target } => c.get(&query(&format!("factors/{}", encode(&target)),json!({"study_id":study_id(c)?}))),
+            Self::ExportScores {
+                factor,
+                segment,
+                start,
+                end,
+                top_k,
+                bottom_k,
+                format,
+                out,
+            } => export_scores(
+                c,
+                factor,
+                segment,
+                start,
+                end,
+                top_k,
+                bottom_k,
+                format.as_deref(),
+                &out,
+            ),
             Self::Status {
                 target,
                 status,
@@ -572,4 +609,244 @@ impl Combine {
 
 fn parse_json(s: &str) -> serde_json::Result<Value> {
     serde_json::from_str(s)
+}
+
+fn resolve_export_format(out: &Path, explicit: Option<&str>) -> Result<&'static str> {
+    let inferred = match out
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None => Some("parquet"),
+        Some("parquet") => Some("parquet"),
+        Some("csv") => Some("csv"),
+        Some(other) => {
+            if explicit.is_none() {
+                return Err(format!(
+                    "cannot infer export format from extension .{other}; pass --format parquet|csv"
+                )
+                .into());
+            }
+            None
+        }
+    };
+    match (explicit, inferred) {
+        (Some(exp), Some(inf)) if out.extension().is_some() && exp != inf => {
+            Err(format!("--format {exp} conflicts with output file extension (.{inf})").into())
+        }
+        (Some("parquet"), _) => Ok("parquet"),
+        (Some("csv"), _) => Ok("csv"),
+        (Some(other), _) => Err(format!("unsupported export format: {other}").into()),
+        (None, Some(inf)) => Ok(inf),
+        (None, None) => Err("missing export format".into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_scores(
+    c: &Client,
+    factor: String,
+    segment: Option<i32>,
+    start: Option<String>,
+    end: Option<String>,
+    top_k: u16,
+    bottom_k: u16,
+    explicit_format: Option<&str>,
+    out: &Path,
+) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let fmt = resolve_export_format(out, explicit_format)?;
+    if out.symlink_metadata().is_ok() {
+        return Err(format!("output file already exists: {}", out.display()).into());
+    }
+    let root = c.cfg.study_path(None)?;
+    let exports_path = format!("{root}/factor-score-exports");
+    let body = compact(json!({
+        "factor": factor,
+        "segment_seq": segment,
+        "start_date": start,
+        "end_date": end,
+        "top_k": top_k,
+        "bottom_k": bottom_k,
+        "format": fmt,
+    }));
+    let submitted = c.post(&exports_path, body)?;
+    let export_id = id(&submitted, "export_id")?;
+    let done = c.poll(&format!("{exports_path}/{export_id}"), submitted)?;
+    let chunk_count = done["chunk_count"]
+        .as_u64()
+        .ok_or("export response missing chunk_count")? as usize;
+    let expected_bytes = done["total_bytes"]
+        .as_u64()
+        .ok_or("export response missing total_bytes")?;
+    let expected_sha = done["file_sha256"]
+        .as_str()
+        .ok_or("export response missing file_sha256")?;
+
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_path = parent.join(format!(".qsuite-export-{}-{stamp}.tmp", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut hasher = Sha256::new();
+        let mut written: u64 = 0;
+        for part in 0..chunk_count {
+            let (bytes, header_sha) =
+                c.get_bytes(&format!("{exports_path}/{export_id}/chunks/{part}"))?;
+            let actual_chunk_sha = format!("{:x}", Sha256::digest(&bytes));
+            if let Some(exp_chunk_sha) = header_sha
+                && !exp_chunk_sha.eq_ignore_ascii_case(&actual_chunk_sha)
+            {
+                return Err(format!(
+                    "chunk {part} SHA-256 mismatch: expected {exp_chunk_sha}, got {actual_chunk_sha}"
+                )
+                .into());
+            }
+            hasher.update(&bytes);
+            written = written.saturating_add(bytes.len() as u64);
+            file.write_all(&bytes)?;
+        }
+        if written != expected_bytes {
+            return Err(format!(
+                "export file size mismatch: expected {expected_bytes}, got {written}"
+            )
+            .into());
+        }
+        let actual_sha = format!("{:x}", hasher.finalize());
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            return Err(format!(
+                "export file SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+            )
+            .into());
+        }
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::hard_link(&tmp_path, out)?;
+        let _ = fs::remove_file(&tmp_path);
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(json!({
+        "export_id": done["export_id"],
+        "task_id": done["task_id"],
+        "study_id": done["study_id"],
+        "factor_id": done["factor_id"],
+        "factor_name": done["factor_name"],
+        "factor_kind": done["factor_kind"],
+        "segment_seq": done["segment_seq"],
+        "start_date": done["start_date"],
+        "end_date": done["end_date"],
+        "top_k": done["top_k"],
+        "bottom_k": done["bottom_k"],
+        "format": done["format"],
+        "row_count": done["row_count"],
+        "day_count": done["day_count"],
+        "total_bytes": done["total_bytes"],
+        "file_sha256": done["file_sha256"],
+        "out_path": out.display().to_string(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn export_scores_format_inference_and_cli_bounds() {
+        assert_eq!(
+            resolve_export_format(Path::new("a/b.parquet"), None).unwrap(),
+            "parquet"
+        );
+        assert_eq!(
+            resolve_export_format(Path::new("a/b.csv"), None).unwrap(),
+            "csv"
+        );
+        assert_eq!(
+            resolve_export_format(Path::new("a/b"), None).unwrap(),
+            "parquet"
+        );
+        assert_eq!(
+            resolve_export_format(Path::new("a/b"), Some("csv")).unwrap(),
+            "csv"
+        );
+        assert_eq!(
+            resolve_export_format(Path::new("a/b.dat"), Some("csv")).unwrap(),
+            "csv"
+        );
+        assert!(resolve_export_format(Path::new("a/b.parquet"), Some("csv")).is_err());
+        assert!(resolve_export_format(Path::new("a/b.csv"), Some("parquet")).is_err());
+        assert!(resolve_export_format(Path::new("a/b.dat"), None).is_err());
+
+        assert!(
+            Cli::try_parse_from([
+                "qsuite",
+                "factor",
+                "export-scores",
+                "1",
+                "--top-k",
+                "0",
+                "--out",
+                "x.parquet"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "qsuite",
+                "factor",
+                "export-scores",
+                "1",
+                "--top-k",
+                "501",
+                "--out",
+                "x.parquet"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "qsuite",
+                "factor",
+                "export-scores",
+                "1",
+                "--bottom-k",
+                "501",
+                "--out",
+                "x.parquet"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "qsuite",
+                "factor",
+                "export-scores",
+                "1",
+                "--top-k",
+                "200",
+                "--bottom-k",
+                "50",
+                "--out",
+                "x.csv"
+            ])
+            .is_ok()
+        );
+    }
 }

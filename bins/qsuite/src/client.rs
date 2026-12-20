@@ -85,6 +85,46 @@ impl Client {
     pub fn get_with_limit(&self, path: &str, remaining: Option<Duration>) -> Result<Value> {
         self.request("GET", path, None, remaining)
     }
+    pub fn get_bytes(&self, path: &str) -> Result<(Vec<u8>, Option<String>)> {
+        if self.cfg.url.is_empty() {
+            return Err("configure a client profile or specify --url".into());
+        }
+        let url = format!("{}/api/{path}", self.cfg.url.trim_end_matches('/'));
+        let mut req = ureq::http::Request::builder()
+            .method("GET")
+            .uri(url)
+            .header("Accept", "application/octet-stream");
+        if !self.cfg.token.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", self.cfg.token));
+        }
+        let req = req.body(())?;
+        let mut response = self.agent.run(req)?;
+        let status = response.status();
+        let chunk_sha = response
+            .headers()
+            .get("x-chunk-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(128 * 1024 * 1024)
+            .read_to_vec()?;
+        if !status.is_success() {
+            let e: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let e = e.get("error").filter(|v| v.is_object()).unwrap_or(&e);
+            return Err(HttpError {
+                status: status.as_u16(),
+                code: e["code"].as_str().unwrap_or_default().into(),
+                message: e["message"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
+            }
+            .into());
+        }
+        Ok((bytes, chunk_sha))
+    }
     pub fn post(&self, path: &str, body: Value) -> Result<Value> {
         self.request("POST", path, Some(body), None)
     }
