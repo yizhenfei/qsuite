@@ -1,5 +1,6 @@
 """Host-scoped QSuite actions. The command never dispatches a free-form shell."""
 
+import errno
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from settings import CONFIG, PINS, SCRIPT_ROOT
+from settings import CONFIG, PINS, SCRIPT_ROOT, rd_roles
 
 HOME = Path(CONFIG["home"])
 ROOT = Path(CONFIG["project"])
@@ -20,10 +21,10 @@ URL = "https://github.com/" + REPO
 GH = CONFIG["gh"]
 RECONCILE_ENV = CONFIG["reconcile_env"]
 PRIMARY = CONFIG["threads"]["rd"]
-SECONDARY = CONFIG["threads"]["rd2"]
+SECONDARY = CONFIG["threads"].get("rd2")
 QA = CONFIG["threads"]["qa"]
 SRE = CONFIG["threads"]["sre"]
-RD_THREADS = {PRIMARY: "rd", SECONDARY: "rd2"}
+RD_THREADS = {CONFIG["threads"][name]: name for name in rd_roles(CONFIG["threads"])}
 RD = os.environ.get("CODEX_THREAD_ID", "")
 PIN = PINS
 COMMON = {"who"}
@@ -33,11 +34,14 @@ DEV = {
     "tree-remove",
     "deps",
     "build",
+    "build-release",
+    "check-pkg",
+    "test-pkg",
     "test",
     "quick",
     "web",
-    "isolation",
     "reconcile",
+    "reconcile-release",
 }
 READ = {"issues", "issue", "search", "fingerprints"}
 RD_ACTIONS = {
@@ -244,7 +248,7 @@ def dispatch(args):
     git_config()
     if op in RD_ACTIONS | QA_ACTIONS | SRE_ACTIONS or op == "inspect":
         running(role, tid)
-    if role in {"rd", "rd2"}:
+    if role in RD_THREADS.values():
         from rd import handle
 
         return handle(op, tail)
@@ -274,9 +278,18 @@ def main(args):
         IndexError,
         subprocess.SubprocessError,
     ) as e:
+        if isinstance(e, Denied):
+            detail = str(e)
+        elif isinstance(e, OSError) and e.errno is not None:
+            code = errno.errorcode.get(e.errno, str(e.errno))
+            detail = f"{type(e).__name__}({code})"
+            if code in ("EROFS", "EACCES", "EPERM"):
+                detail += " (check .rules and restart codex app-server)"
+        else:
+            detail = type(e).__name__
         print(
             "qsuite-ops denied:",
-            str(e) if isinstance(e, Denied) else type(e).__name__,
+            detail,
             file=sys.stderr,
         )
         raise SystemExit(64)

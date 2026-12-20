@@ -104,6 +104,7 @@ fn result() -> BacktestRunInput {
         },
     ];
     BacktestRunInput {
+        holdings_attribution: None,
         strategy_name: "strategy".into(),
         strategy_version: "1.2.3".into(),
         strategy_description: "demo".into(),
@@ -446,15 +447,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 6 WHERE namespace = 'backtest' AND version = 5",
+        "UPDATE schema_migrations SET version = 7 WHERE namespace = 'backtest' AND version = 6",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 6,
-            supported: 5
+            found: 7,
+            supported: 6
         })
     ));
 }

@@ -285,6 +285,17 @@ impl TaskManager {
     pub fn resume(&self, id: i64, version: i64) -> Result<TaskRecord> {
         self.change(id, Some(version), Queued)
     }
+    pub(super) fn resume_with_snapshot<T, F>(
+        &self,
+        id: i64,
+        version: i64,
+        read: F,
+    ) -> Result<(TaskRecord, T)>
+    where
+        F: FnMut(&rusqlite::Connection, &TaskRecord) -> Result<T>,
+    {
+        self.change_with_snapshot(id, Some(version), Queued, read)
+    }
     pub fn cancel(&self, id: i64, version: i64) -> Result<TaskRecord> {
         self.change(id, Some(version), Cancelling)
     }
@@ -309,7 +320,20 @@ impl TaskManager {
         self.change(id, None, Pausing)
     }
     fn change(&self, id: i64, expected: Option<i64>, action: TaskStatus) -> Result<TaskRecord> {
-        let task = self.db_pool().write_tx(|tx| {
+        self.change_with_snapshot(id, expected, action, |_, _| Ok(()))
+            .map(|(task, _)| task)
+    }
+    pub(super) fn change_with_snapshot<T, F>(
+        &self,
+        id: i64,
+        expected: Option<i64>,
+        action: TaskStatus,
+        mut read: F,
+    ) -> Result<(TaskRecord, T)>
+    where
+        F: FnMut(&rusqlite::Connection, &TaskRecord) -> Result<T>,
+    {
+        let (task, snap) = self.db_pool().write_tx(|tx| {
             let task = current(tx, id)?;
             let version=task.state_version;
             if expected.is_some_and(|v|v!=version) {
@@ -319,7 +343,9 @@ impl TaskManager {
             let next = match (task.status, action) {
 (Queued,Pausing) if caps.supports_pause=>{
                     tx.execute("UPDATE tasks SET status='paused',state_version=state_version+1,updated_at=? WHERE task_id=? AND state_version=? AND status='queued'",params![now(),id,version])?;
-                    return current(tx,id)
+                    let updated = current(tx,id)?;
+                    let snap = read(tx, &updated)?;
+                    return Ok((updated, snap))
                 }
                 (Running, Pausing) if caps.supports_pause => Pausing,
                 (Paused, Queued) if caps.supports_resume => Queued,
@@ -327,7 +353,10 @@ impl TaskManager {
                 (Queued | Paused, Cancelling) => Cancelled,
                 (Cancelled | Cancelling, Cancelling)
                 | (Paused | Pausing, Pausing)
-                | (Queued, Queued) => return Ok(task),
+                | (Queued, Queued) => {
+                    let snap = read(tx, &task)?;
+                    return Ok((task, snap));
+                }
                 _ => return Err(conflict(id)),
             };
             if task.kind == TaskKind::Mining && matches!(next, Cancelled | Cancelling) {
@@ -336,24 +365,28 @@ impl TaskManager {
                     [id],
                 )?;
             }
-            Ok(TaskStore::transition_task_state_in(
+            let updated = TaskStore::transition_task_state_in(
                 tx,
                 id,
                 version,
                 next,
                 &now(),
-            )?)
+            )?;
+            let snap = read(tx, &updated)?;
+            Ok((updated, snap))
         })?;
-        let task = match task.status {
+        let (task, snap) = match task.status {
             Pausing => {
                 self.signal(id, ControlSignal::Pause);
                 if !self.inner.active.lock().unwrap().contains_key(&id)
                     && let Ok(_guard) = self.inner.scheduler.try_lock()
                 {
                     self.finish(&task, TaskOutcome::Interrupted, 0)?;
-                    self.task(id)?
+                    let updated = self.task(id)?;
+                    let snap = read(&self.db_pool().read(), &updated)?;
+                    (updated, snap)
                 } else {
-                    task
+                    (task, snap)
                 }
             }
             Cancelling => {
@@ -362,19 +395,21 @@ impl TaskManager {
                     && let Ok(_guard) = self.inner.scheduler.try_lock()
                 {
                     self.finish(&task, TaskOutcome::Interrupted, 0)?;
-                    self.task(id)?
+                    let updated = self.task(id)?;
+                    let snap = read(&self.db_pool().read(), &updated)?;
+                    (updated, snap)
                 } else {
-                    task
+                    (task, snap)
                 }
             }
             Queued => {
                 self.wake_tasks();
-                task
+                (task, snap)
             }
-            _ => task,
+            _ => (task, snap),
         };
         self.inner.wake.notify_one();
-        Ok(task)
+        Ok((task, snap))
     }
     pub fn set_priority(
         &self,
@@ -698,7 +733,39 @@ impl TaskManager {
         expected_state_version: Option<i64>,
         action: MiningLlmReconcileAction,
     ) -> Result<TaskRecord> {
-        let task = self.db_pool().write_tx(|tx| {
+        self.reconcile_mining_llm_request_with_snapshot(
+            task_id,
+            expected_state_version,
+            action,
+            |_, _| Ok(()),
+        )
+        .map(|(task, _)| task)
+    }
+    pub fn reconcile_mining_llm_request_view(
+        &self,
+        task_id: i64,
+        expected_state_version: Option<i64>,
+        action: MiningLlmReconcileAction,
+    ) -> Result<serde_json::Value> {
+        self.reconcile_mining_llm_request_with_snapshot(
+            task_id,
+            expected_state_version,
+            action,
+            |tx, t| self.task_view_in(tx, t.task_id),
+        )
+        .map(|(_, view)| view)
+    }
+    fn reconcile_mining_llm_request_with_snapshot<T, F>(
+        &self,
+        task_id: i64,
+        expected_state_version: Option<i64>,
+        action: MiningLlmReconcileAction,
+        read: F,
+    ) -> Result<(TaskRecord, T)>
+    where
+        F: FnOnce(&rusqlite::Connection, &TaskRecord) -> Result<T>,
+    {
+        let (task, snap) = self.db_pool().write_tx(|tx| {
             let task = current(tx, task_id)?;
             if task.kind != TaskKind::Mining {
                 return Err(JobsError::NotFound("job"));
@@ -786,12 +853,14 @@ impl TaskManager {
                     )?;
                 }
             }
-            current(tx, task_id)
+            let updated = current(tx, task_id)?;
+            let snap = read(tx, &updated)?;
+            Ok((updated, snap))
         })?;
         if action == MiningLlmReconcileAction::DiscardAndResume {
             self.wake_tasks();
         }
-        Ok(task)
+        Ok((task, snap))
     }
 
     pub fn retry(&self, id: i64, op_id: &str) -> Result<TaskRecord> {
@@ -803,12 +872,27 @@ impl TaskManager {
         op_id: &str,
         version: Option<i64>,
     ) -> Result<TaskRecord> {
+        self.retry_checked_with_snapshot(id, op_id, version, |_, _| Ok(()))
+            .map(|(task, _)| task)
+    }
+    pub(super) fn retry_checked_with_snapshot<T, F>(
+        &self,
+        id: i64,
+        op_id: &str,
+        version: Option<i64>,
+        read: F,
+    ) -> Result<(TaskRecord, T)>
+    where
+        F: FnOnce(&rusqlite::Connection, &TaskRecord) -> Result<T>,
+    {
         if op_id.trim().is_empty() {
             return Err(JobsError::Invalid("op_id required".into()));
         }
-        let record=self.db_pool().write_tx(|tx|{
+        let (record, snap) = self.db_pool().write_tx(|tx|{
             if let Some(existing)=tx.query_row("SELECT task_id FROM task_retries WHERE source_task_id=? AND op_id=?",params![id,op_id],|r|r.get(0)).optional()?{
-                return current(tx,existing)
+                let record = current(tx,existing)?;
+                let snap = read(tx, &record)?;
+                return Ok((record, snap));
             }
             let old=current(tx,id)?;
 if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
@@ -903,11 +987,13 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
             if let Some(sql)=sql && tx.execute(sql,params![new,stamp,id])?!=1{return Err(conflict(id))}
             if old.kind==TaskKind::Mining && !tx.prepare("SELECT 1 FROM jobs WHERE task_id=?")?.exists([new])?{return Err(conflict(id))}
             tx.execute("INSERT INTO task_retries(source_task_id,op_id,task_id) VALUES(?,?,?)",params![id,op_id,new])?;
-            current(tx,new)
+            let record = current(tx,new)?;
+            let snap = read(tx, &record)?;
+            Ok((record, snap))
         })?;
         self.inner.wake.notify_one();
         self.inner.autoscaler.wake.notify_one();
-        Ok(record)
+        Ok((record, snap))
     }
 }
 

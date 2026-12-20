@@ -264,7 +264,7 @@ def check(n, rec, tree):
     actions = ["rd-quality", "test"]
     files = git(tree, "diff", "--name-only", "origin/main...HEAD").splitlines()
     if any(f.startswith("web/") for f in files):
-        actions.extend(["deps", "rd-web-check"])
+        actions.append("rd-web-check")
     if any(f.startswith("tools/jq_reconcile/") for f in files):
         actions.append("reconcile")
     for task in actions:
@@ -370,7 +370,9 @@ def handle(op, tail):
     if op in READ:
         return run(read_command(op, tail)).returncode
     if op in DEV:
-        if op != "fetch":
+        if op in ("check-pkg", "test-pkg"):
+            require(len(tail) == 2 and re.fullmatch(r"rd[1-9][0-9]{0,8}", tail[0]))
+        elif op != "fetch":
             require(len(tail) == 1 and re.fullmatch(r"rd[1-9][0-9]{0,8}", tail[0]))
         return develop(RD, op, tail)
     private(WORK)

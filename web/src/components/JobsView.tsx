@@ -4,7 +4,7 @@ import { api } from '../api/client';
 import type { Job, JobSortField, JobSortOrder, ServiceStatus, JobStatus, StudyRecord } from '../api/types';
 import GruRunDrawer from './GruRunDrawer';
 import NewGruRunModal from './NewGruRunModal';
-import { initialGruTab, runStates, runTab } from './gru';
+import { runStates, runTab } from './gru';
 import JobDrawer from './JobDrawer';
 import NewJobModal from './NewJobModal';
 import {
@@ -267,7 +267,7 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
       api.job(taskParam, controller.signal).then(job => {
         if (controller.signal.aborted) return;
         setKind('all');
-        onTabChange(job.status === 'running' ? 'running' : job.status === 'queued' ? 'queued' : 'ended');
+        onTabChange(runTab(job));
         setSelected(job);
       }).catch(() => {
         if (!controller.signal.aborted) openGru(taskParam, '无法加载挖掘任务');
@@ -499,7 +499,7 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
       {canCreate && creatingGru && <NewGruRunModal study={study} onClose={() => setCreatingGru(false)} onCreated={run => {
         setCreatingGru(false);
         setKind('gru');
-        selectFilter(initialGruTab(run, status));
+        selectFilter(runTab(run));
         createdGruRef.current = run.id;
         setGruId(run.id);
         refresh();
@@ -508,8 +508,7 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
       {canCreate && creating && <NewJobModal study={study} usdToCny={usdToCny} onClose={() => setCreating(false)} onCreated={(job) => {
         setCreating(false);
         setKind('llm');
-        const slotsFull = status !== undefined && status.running_jobs >= status.max_concurrent_jobs;
-        selectFilter(slotsFull ? 'queued' : 'running');
+        selectFilter(runTab(job));
         refresh();
         notify(`已提交任务 #${job.id}`);
       }} />}

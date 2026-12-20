@@ -49,11 +49,39 @@ class ConfigTests(unittest.TestCase):
         threads = self.cfg["threads"]
         for bad in (
             {},
+            {k: v for k, v in threads.items() if k != "rd"},
             threads | {"rd2": threads["rd"]},
             threads | {"alerts": threads["release"]},
+            {k: v for k, v in threads.items() if k != "rd2"}
+            | {"rd3": "00000000-0000-4000-8000-000000000007"},
+            threads | {"rd9": "00000000-0000-4000-8000-000000000009"},
+            threads | {"rd1": "00000000-0000-4000-8000-000000000010"},
+            threads
+            | {
+                "rd3": "00000000-0000-4000-8000-000000000007",
+                "rd4": "00000000-0000-4000-8000-000000000007",
+            },
         ):
-            with self.assertRaises(ValueError):
+            with self.subTest(keys=sorted(bad)), self.assertRaises(ValueError):
                 config.validate(self.cfg | {"threads": bad})
+
+    def test_dynamic_rd_counts(self):
+        base = {k: v for k, v in self.cfg["threads"].items() if k != "rd2"}
+        one_rd = config.validate(self.cfg | {"threads": base})
+        self.assertEqual(config.rd_roles(one_rd["threads"]), ("rd",))
+        four_rd_threads = self.cfg["threads"] | {
+            "rd3": "00000000-0000-4000-8000-000000000007",
+            "rd4": "00000000-0000-4000-8000-000000000008",
+        }
+        four_rd = config.validate(self.cfg | {"threads": four_rd_threads})
+        self.assertEqual(config.rd_roles(four_rd["threads"]), ("rd", "rd2", "rd3", "rd4"))
+        self.assertEqual(
+            config.secondary_rd_roles(four_rd["threads"]), ("rd2", "rd3", "rd4")
+        )
+        self.assertEqual(
+            config.roles_of(four_rd["threads"]),
+            ("rd", "rd2", "rd3", "rd4", "qa", "sre", "release"),
+        )
 
 
 class StageTests(unittest.TestCase):
@@ -86,6 +114,13 @@ class StageTests(unittest.TestCase):
         self.assertIn(
             "reports/rd2/", (self.user / bundle.RUNTIME / "env/rd2.md").read_text()
         )
+        for role in ("rd", "rd2", "qa"):
+            env_text = (self.user / bundle.RUNTIME / f"env/{role}.md").read_text()
+            self.assertIn(f"~/.cache/qsuite-agents/{role}/target", env_text)
+        self.assertFalse((self.user / bundle.RUNTIME / "trial.py").exists())
+        self.assertTrue(
+            (self.user / ".codex/rules/qsuite-devbox-release.rules").is_file()
+        )
         self.assertFalse((self.user / bundle.STATE / "tools-trial.json").exists())
 
     def test_access_fragments_use_separate_identities_only(self):
@@ -99,17 +134,27 @@ class StageTests(unittest.TestCase):
         self.assertEqual(len(list((self.stage / "access").iterdir())), 4)
 
     def test_content_pins_and_units(self):
-        for source, sub in (
-            ("script-sha256.json", "scripts"),
-            ("build-input-sha256.json", ""),
-        ):
-            manifest = json.loads((self.lib / source).read_text())
-            for name, value in manifest.items():
-                folder = "deploy" if name == "docker-compose.master.yml" else sub
-                self.assertEqual(value, bundle.digest(config.ROOT / folder / name))
+        self.assertFalse((self.lib / "build-input-sha256.json").exists())
+        manifest = json.loads((self.lib / "script-sha256.json").read_text())
+        for name, value in manifest.items():
+            folder = "deploy" if name == "docker-compose.master.yml" else "scripts"
+            self.assertEqual(value, bundle.digest(config.ROOT / folder / name))
         for name in bundle.UNITS:
             text = (self.stage / "system/etc/systemd/system" / name).read_text()
             self.assertNotRegex(text, r"@[A-Z_]+@")
+        release_unit = (
+            self.stage / "system/etc/systemd/system/qsuite-release@.service"
+        ).read_text()
+        for directive in (
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectControlGroups=true",
+            "RestrictRealtime=true",
+        ):
+            self.assertIn(directive, release_unit)
+        self.assertNotRegex(
+            release_unit, r"(?m)^\s*(RestrictSUIDSGID|ProtectKernelTunables)\s*="
+        )
         for name in bundle.COMMANDS:
             self.assertTrue(
                 os.access(self.stage / "system/usr/local/bin" / name, os.X_OK)
@@ -152,14 +197,6 @@ class StageTests(unittest.TestCase):
         )
         self.assertEqual(len(result.stdout.splitlines()), 5)
         self.assertTrue(all("paused 300s" in row for row in result.stdout.splitlines()))
-        trial = subprocess.run(
-            [*args, "trial", "status"],
-            env={"HOME": str(self.user)},
-            text=True,
-            check=True,
-            capture_output=True,
-        )
-        self.assertFalse(json.loads(trial.stdout)["enabled"])
 
     def test_generated_production_no_shell(self):
         for entry in ("reader.py", "gate.py"):
@@ -202,6 +239,89 @@ class StageTests(unittest.TestCase):
             new = json.loads((fresh / p).read_text())
             self.assertEqual(new["completed"], 42)
             self.assertEqual(new["prompt"], old["prompt"])
+
+    def test_four_rd_stage_and_upgrade_from_two_rd(self):
+        four_cfg = config.validate(
+            self.cfg
+            | {
+                "threads": self.cfg["threads"]
+                | {
+                    "rd3": "00000000-0000-4000-8000-000000000007",
+                    "rd4": "00000000-0000-4000-8000-000000000008",
+                }
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / "stage"
+            bundle.render(stage, four_cfg)
+            user = stage / "user"
+            jobs = user / bundle.STATE / "jobs"
+            expected_roles = ("rd", "rd2", "rd3", "rd4", "qa", "sre", "release")
+            self.assertEqual({p.stem for p in jobs.glob("*.json")}, set(expected_roles))
+            rd_prompts = {
+                role: json.loads((jobs / f"{role}.json").read_text())["prompt"]
+                for role in ("rd", "rd2", "rd3", "rd4")
+            }
+            self.assertEqual(len(set(rd_prompts.values())), 1)
+            self.assertIn(
+                "reports/rd3/", (user / bundle.RUNTIME / "env/rd3.md").read_text()
+            )
+            self.assertIn(
+                "reports/rd4/", (user / bundle.RUNTIME / "env/rd4.md").read_text()
+            )
+            self.assertIn(
+                "本轮身份为 rd3", (user / bundle.RUNTIME / "env/rd3.md").read_text()
+            )
+            self.assertIn(
+                "本轮身份为 rd4", (user / bundle.RUNTIME / "env/rd4.md").read_text()
+            )
+            self.assertIn(
+                "~/.cache/qsuite-agents/rd3/target",
+                (user / bundle.RUNTIME / "env/rd3.md").read_text(),
+            )
+            listed = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(user / bundle.RUNTIME / "heartbeat.py"),
+                    "list",
+                ],
+                env={"HOME": str(user)},
+                text=True,
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(len(listed.stdout.splitlines()), 7)
+            self.assertTrue(
+                all("paused 300s" in row for row in listed.stdout.splitlines())
+            )
+            # Upgrade from existing 2-RD jobs keeps rd counters while adding rd3/rd4 paused.
+            home = Path(tmp).resolve() / "home"
+            (home / bundle.STATE / "jobs").mkdir(parents=True)
+            old_rd = json.loads((self.user / bundle.STATE / "jobs/rd.json").read_text())
+            (home / bundle.STATE / "jobs/rd.json").write_text(
+                json.dumps(old_rd | {"completed": 17})
+            )
+            fresh = Path(tmp).resolve() / "fresh"
+            shutil.copytree(user, fresh)
+            install.existing_jobs(home, four_cfg, fresh)
+            self.assertEqual(
+                json.loads((fresh / bundle.STATE / "jobs/rd.json").read_text())[
+                    "completed"
+                ],
+                17,
+            )
+            self.assertFalse(
+                json.loads((fresh / bundle.STATE / "jobs/rd3.json").read_text())[
+                    "enabled"
+                ]
+            )
+            self.assertFalse(
+                json.loads((fresh / bundle.STATE / "jobs/rd4.json").read_text())[
+                    "enabled"
+                ]
+            )
 
     def test_transaction_and_repeat_install(self):
         with tempfile.TemporaryDirectory() as tmp:

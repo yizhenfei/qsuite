@@ -14,8 +14,11 @@ class Check(unittest.TestCase):
     def setUp(self):
         box = tempfile.TemporaryDirectory()
         self.addCleanup(box.cleanup)
-        self.root = Path(box.name)
+        self.root = Path(box.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir(exist_ok=True)
         for key, path in [
+            ("HOME", self.home),
             ("DATA", self.root),
             ("JOBS", self.root / "jobs"),
             ("LOGS", self.root / "events"),
@@ -132,8 +135,15 @@ class Check(unittest.TestCase):
             with self.assertRaises(ValueError):
                 h.interval(value)
 
-    def role(self):
-        self.job.update(name="qa", thread=h.QSUITE_ROLES["qa"], project=h.PROJECT)
+    def role(self, name="qa"):
+        self.job.update(name=name, thread=h.QSUITE_ROLES[name], project=h.PROJECT)
+        dev = h.is_dev_role(name)
+        roots = [h.PROJECT]
+        if dev:
+            for rel in h.DEV_CACHE_DIRS:
+                d = self.home / rel
+                d.mkdir(parents=True, exist_ok=True)
+                roots.append(str(d.resolve()))
         return {
             "thread": {
                 "id": self.job["thread"],
@@ -142,8 +152,8 @@ class Check(unittest.TestCase):
             },
             "sandbox": {
                 "type": "workspaceWrite",
-                "networkAccess": False,
-                "writableRoots": [h.PROJECT],
+                "networkAccess": dev,
+                "writableRoots": roots,
             },
             "approvalPolicy": "on-request",
             "approvalsReviewer": "auto_review",
@@ -159,29 +169,40 @@ class Check(unittest.TestCase):
             self.assertEqual(self.job["prompt"], "ping")
             self.assertIn("qsuite-", h.envelope(self.job))
 
-    def test_trial_window(self):
-        h.atomic(self.root / "tools-trial.json", {"begin": 100, "end": 100 + 72 * 3600})
-        for at, on in [
-            (99, False),
-            (100, True),
-            (100 + 72 * 3600 - 1, True),
-            (100 + 72 * 3600, False),
-        ]:
-            with patch.object(h.trial.time, "time", return_value=at):
-                self.assertIs(h.trial.enabled(self.root), on)
-        h.atomic(self.root / "tools-trial.json", {"begin": 100, "end": 101 + 72 * 3600})
-        self.assertFalse(h.trial.enabled(self.root))
+    def test_dev_and_restricted_role_policies(self):
+        for role in ("rd", "rd2", "qa"):
+            with self.subTest(role=role):
+                result = self.role(role)
+                with patch.object(self, "call", create=True, return_value=result) as call:
+                    h.apply_sandbox(self, self.job)
+                policy = call.call_args_list[0].kwargs["sandboxPolicy"]
+                self.assertTrue(policy["networkAccess"])
+                self.assertEqual(policy["writableRoots"][0], self.job["project"])
+                for rel in h.DEV_CACHE_DIRS:
+                    self.assertIn(str((self.home / rel).resolve()), policy["writableRoots"])
+                self.assertTrue((h.role_cache(role) / "target").is_dir())
+        for role in ("rd3", "rd8"):
+            self.assertTrue(h.is_dev_role(role))
+        for role in ("sre", "release"):
+            with self.subTest(role=role):
+                self.assertFalse(h.is_dev_role(role))
+                result = self.role(role)
+                with patch.object(self, "call", create=True, return_value=result) as call:
+                    h.apply_sandbox(self, self.job)
+                policy = call.call_args_list[0].kwargs["sandboxPolicy"]
+                self.assertFalse(policy["networkAccess"])
+                self.assertEqual(policy["writableRoots"], [self.job["project"]])
 
-    def test_revoke_trial(self):
-        result = self.role()
-        with patch.object(self, "call", create=True, return_value=result) as call:
-            h.trial.apply(self, self.job, False)
-            policy = call.call_args_list[0].kwargs["sandboxPolicy"]
-            self.assertFalse(policy["networkAccess"])
-            self.assertEqual(policy["writableRoots"], [self.job["project"]])
-            result["sandbox"]["networkAccess"] = True
-            with self.assertRaises(RuntimeError):
-                h.trial.apply(self, self.job, False)
+    def test_readback_roots(self):
+        root = str(self.root / "project")
+        cache = str((self.home / ".cache").resolve())
+        viz = str(
+            self.home
+            / ".codex/visualizations/2000/01/01/00000000-0000-4000-8000-000000000001"
+        )
+        self.assertTrue(h.roots_match([cache, viz], [root, cache], root))
+        self.assertFalse(h.roots_match([cache, "/tmp/extra"], [root, cache], root))
+        self.assertFalse(h.roots_match([], [root, cache], root))
 
     def test_role_pass(self):
         r = self.role()
@@ -190,30 +211,65 @@ class Check(unittest.TestCase):
         self.codex.assert_called_once()
 
     def test_policy_fail_closed(self):
-        for field, value in [
-            ("approvalPolicy", "never"),
-            ("sandbox", {"type": "dangerFullAccess"}),
-            ("sandbox", {"type": "workspaceWrite", "networkAccess": True}),
-            ("approvalsReviewer", "user"),
-            ("approvalsReviewer", None),
-        ]:
-            r = self.role()
-            self.job["next"] = 200
-            r[field] = value
-            with (
-                patch.object(self, "call", create=True, return_value=r),
-                self.assertRaises(RuntimeError),
-            ):
-                self.go()
-            self.codex.assert_not_called()
-            self.assertIsNone(self.job["pending"])
+        cases = [
+            ("qa", "approvalPolicy", "never"),
+            ("qa", "sandbox", {"type": "dangerFullAccess"}),
+            (
+                "qa",
+                "sandbox",
+                {
+                    "type": "workspaceWrite",
+                    "networkAccess": False,
+                    "writableRoots": [h.PROJECT],
+                },
+            ),
+            (
+                "qa",
+                "sandbox",
+                {
+                    "type": "workspaceWrite",
+                    "networkAccess": True,
+                    "writableRoots": [h.PROJECT],
+                },
+            ),
+            (
+                "qa",
+                "sandbox",
+                {
+                    "type": "workspaceWrite",
+                    "networkAccess": True,
+                    "writableRoots": [h.PROJECT, "/tmp/unexpected"],
+                },
+            ),
+            (
+                "sre",
+                "sandbox",
+                {
+                    "type": "workspaceWrite",
+                    "networkAccess": True,
+                    "writableRoots": [h.PROJECT],
+                },
+            ),
+            ("qa", "approvalsReviewer", "user"),
+            ("qa", "approvalsReviewer", None),
+        ]
+        for name, field, value in cases:
+            with self.subTest(role=name, field=field, value=value):
+                r = self.role(name)
+                self.job["next"] = 200
+                r[field] = value
+                with (
+                    patch.object(self, "call", create=True, return_value=r),
+                    self.assertRaises(RuntimeError),
+                ):
+                    self.go()
+                self.codex.assert_not_called()
+                self.assertIsNone(self.job["pending"])
 
     def test_both_roles_request_auto_review_with_sandbox(self):
         for role, thread in h.QSUITE_ROLES.items():
             with self.subTest(role=role):
-                response = self.role()
-                self.job.update(name=role, thread=thread)
-                response["thread"]["id"] = thread
+                response = self.role(role)
                 with patch.object(
                     self, "call", create=True, return_value=response
                 ) as rpc:
@@ -250,6 +306,38 @@ class Check(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.go()
         self.codex.assert_not_called()
+
+    def test_load_config_dynamic_rd(self):
+        base_threads = {
+            "rd": "00000000-0000-4000-8000-000000000001",
+            "rd2": "00000000-0000-4000-8000-000000000002",
+            "rd3": "00000000-0000-4000-8000-000000000007",
+            "rd4": "00000000-0000-4000-8000-000000000008",
+            "qa": "00000000-0000-4000-8000-000000000003",
+            "sre": "00000000-0000-4000-8000-000000000004",
+            "release": "00000000-0000-4000-8000-000000000005",
+            "alerts": "00000000-0000-4000-8000-000000000006",
+        }
+        cfg = {
+            "project": str(self.root),
+            "threads": base_threads,
+            "interval_seconds": 300,
+            "approval_timeout_seconds": 600,
+        }
+        cfg_file = self.root / "devbox.json"
+        cfg_file.write_text(json.dumps(cfg))
+        loaded = h.load_config(cfg_file)
+        self.assertEqual(
+            list(loaded["threads"]),
+            ["rd", "rd2", "rd3", "rd4", "qa", "sre", "release", "alerts"],
+        )
+        for bad in (
+            {k: v for k, v in base_threads.items() if k != "rd2"},
+            base_threads | {"rd9": "00000000-0000-4000-8000-000000000009"},
+        ):
+            cfg_file.write_text(json.dumps(cfg | {"threads": bad}))
+            with self.assertRaises(ValueError):
+                h.load_config(cfg_file)
 
     def test_wrong_role(self):
         self.role()

@@ -33,6 +33,7 @@ description: Assess QSuite main releases with or without a GitHub issue, run iso
 ## 审批门禁与暂停恢复
 
 - 遇 `needs_review`、不可逆迁移、架构冲突、重大成本、数据风险、协议破坏或风险未明时，使用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py request-review --target <full_sha> --body-file /absolute/summary.md` 提交审批，批准仅绑定当时的线上基线与精确目标 SHA，基线变化即失效。
+- 涉及数据库迁移或批准单要求确认生产备份可恢复时，调用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py verify-backup` 执行只读校验（核对最新日备 SHA-256、`PRAGMA integrity_check`、迁移版本与核心表行数，零宿主机路径/业务内容泄露）。
 - 状态为 `baseline_qa_required` 仅适用于首次切换，须先提审，由独立 QA 补验后再经人工批准，严禁自证。
 - 状态为 `paused` 时仅报告并提审。仅当状态为 `resume_ready` 且核对事故编号与人工批准后，才可调用 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py resume --target <full_sha> --block-id <block_id>`。
 

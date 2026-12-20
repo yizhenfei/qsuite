@@ -1,6 +1,8 @@
 use crate::*;
 mod compare;
+mod phase;
 pub use compare::table;
+mod export;
 
 // Decimal on the server stores a signed 96-bit magnitude and at most 28 places.
 fn decimal_parts(raw: &str) -> Option<(i128, u32)> {
@@ -78,6 +80,12 @@ pub enum Backtest {
         /// Annual risk-free rate, e.g. 0.02 for 2%, divided by 252 (default 0)
         #[arg(long, allow_hyphen_values = true, value_parser = annual_rate)]
         risk_free_rate: Option<String>,
+        /// Shift the start by 0..N-1 sessions, keeping equal lengths inside the unlocked segment
+        #[arg(long, value_parser = clap::value_parser!(u8).range(2..=20))]
+        phase_sweep: Option<u8>,
+        /// Include end-of-day style, liquidity, capacity and index exposures (automatic for sweeps)
+        #[arg(long)]
+        holdings_attribution: bool,
         #[arg(long)]
         wait: bool,
     },
@@ -118,6 +126,12 @@ pub enum Backtest {
         run_id: i64,
         #[arg(long)]
         out: PathBuf,
+        /// Write end-of-session ledger rows to positions.csv
+        #[arg(long)]
+        include_positions: bool,
+        /// Write archived strategy output to logs.txt
+        #[arg(long)]
+        include_logs: bool,
     },
 }
 impl Backtest {
@@ -154,6 +168,8 @@ impl Backtest {
                 slippage_bps,
                 slippage_ticks,
                 risk_free_rate,
+                phase_sweep,
+                holdings_attribution,
                 wait,
             } => {
                 let bindings = pairs(factor)?;
@@ -174,17 +190,20 @@ impl Backtest {
                     "initial_cash": cash,
                     "slippage_bps": slippage_bps,
                     "slippage_ticks": slippage_ticks,
+                    "holdings_attribution": holdings_attribution || phase_sweep.is_some(),
                     "risk_free_rate": risk_free_rate
                 }));
-                let task = c.post(
-                    &tasks,
-                    compact(json!({
-                        "strategy":strategy,
-                        "strategy_build_id":build_id,
-                        "name":name,
-                        "request":request
-                    })),
-                )?;
+                let body = compact(json!({
+                    "strategy":strategy,
+                    "strategy_build_id":build_id,
+                    "name":name,
+                    "request":request
+                }));
+                if let Some(count) = phase_sweep {
+                    let records = c.post(&tasks, json!({"phase_sweep":count,"experiment":body}))?;
+                    return phase::collect(c, &tasks, &runs, records, count, wait);
+                }
+                let task = c.post(&tasks, body)?;
                 if !wait {
                     return Ok(task);
                 }
@@ -220,13 +239,18 @@ impl Backtest {
             )),
             Self::Logs { task_id } => c.get(&format!("{tasks}/{task_id}/logs")),
             Self::Cancel { task_id } => c.post(&format!("{tasks}/{task_id}/cancel"), json!({})),
-            Self::Export { run_id, out } => {
-                let v = c.get(&format!("{runs}/{run_id}/export"))?;
-                fs::create_dir_all(&out)?;
-                let path = out.join("export.json");
-                fs::write(&path, serde_json::to_vec_pretty(&v)?)?;
-                Ok(json!({"path":path}))
-            }
+            Self::Export {
+                run_id,
+                out,
+                include_positions,
+                include_logs,
+            } => export::save(
+                c,
+                &format!("{runs}/{run_id}/export"),
+                &out,
+                include_positions,
+                include_logs,
+            ),
         }
     }
 }

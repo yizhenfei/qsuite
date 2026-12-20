@@ -84,6 +84,26 @@ async fn external_cli() {
         repo.join(".qsuite/sdk/qsuite-strategy-sdk/Cargo.toml")
             .is_file()
     );
+    let synced = cli("sdk sync");
+    let sdk = repo.join(".qsuite/sdk/qsuite-strategy-sdk");
+    assert_eq!(
+        synced["sdk_fingerprint"],
+        qsuite_strategy_compiler::sdk_fingerprint()
+    );
+    assert!(sdk.join("src/stats.rs").is_file());
+    let tested = Command::new(env!("CARGO"))
+        .current_dir(&sdk)
+        .args(["test", "--offline"])
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        tested.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tested.stderr)
+    );
+    assert!(String::from_utf8_lossy(&tested.stdout).contains("stats::tests::"));
     let me = cli("auth whoami");
     assert_eq!(me["role"], "research");
     assert_eq!(me["via_token"], true);
@@ -200,12 +220,89 @@ async fn external_cli() {
             .unwrap()
             .success()
     );
+    let src = repo.join("strategies/demo/strategy.rs");
+    let original = fs::read_to_string(&src).unwrap();
+    let source = original.replace(
+        "ctx.log(LogLevel::Debug, \"调仓日\");",
+        r#"
+        let stock = ctx.history(Symbol::from_str("600000.SH"), 61, AdjustMode::Raw);
+        let _mean = stats::avg_amount(stock, 15);
+        if let Some((s, b)) = stats::aligned_returns(stock, ctx.index_history(Symbol::from_str("000300.SH"), 61)) {
+            let _beta = stats::rolling_beta(&s, &b, 40);
+            let _vol = stats::realized_vol_annualized(&s);
+        }
+        ctx.log(LogLevel::Info, "策略归档");
+        if ctx.trade_day_index()==0{
+            ctx.order_target_qty(Symbol::from_str("600000.SH"),100,OrderType::Market)?;
+        }
+    "#,
+    );
+    assert_ne!(source, original);
+    fs::write(src, source).unwrap();
+    for action in ["check", "test"] {
+        let out = Command::new(env!("CARGO"))
+            .current_dir(repo.join("strategies/demo"))
+            .args([action, "--offline"])
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let push = "strategy push strategies/demo --compile --wait";
     let first = cli(push);
     assert_eq!(first["reused"], false);
     let second = cli(push);
     assert_eq!(second["reused"], true);
     assert_eq!(first["build"]["id"], second["build"]["id"]);
+    cli("strategy init strategies/rolling --template factor_topk_staggered");
+    assert!(
+        Command::new(env!("CARGO"))
+            .current_dir(repo.join("strategies/rolling"))
+            .args(["check", "--offline"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let compiled = cli("strategy push strategies/rolling --compile --wait");
+    let build = compiled["build"]["id"].as_i64().unwrap();
+    let cmd = format!(
+        "backtest run --strategy rolling --build-id {build} --factor signal={id} --param top_k=1 --param rebalance_days=5 --cash 10000000 --wait"
+    );
+    let scan = cli(&format!("{cmd} --phase-sweep 5 --name shifted"));
+    let phases = scan["phase_sweep_summary"]["phases"].as_array().unwrap();
+    assert_eq!(phases.len(), 5);
+    for (k, p) in phases.iter().enumerate() {
+        assert_eq!(p["offset"], k);
+        assert_eq!(p["start_date"], days[72 + k].to_string());
+        assert_eq!(p["end_date"], days[88 + k].to_string());
+        assert_eq!(p["trading_days"], 17);
+        assert_eq!(p["task_id"], scan["task_ids"][k]);
+        let detail = cli(&format!("backtest show {}", p["run_id"]));
+        assert_eq!(
+            detail["summary"]["holdings_attribution"],
+            p["holdings_attribution"]
+        );
+    }
+    let plain = cli(&cmd);
+    let stats = cli(&format!("{cmd} --holdings-attribution"));
+    assert!(plain["summary"].get("holdings_attribution").is_none());
+    assert_eq!(plain["summary"]["metrics"], stats["summary"]["metrics"]);
+    assert_eq!(plain["equity_curve"], stats["equity_curve"]);
+    let attr = &stats["summary"]["holdings_attribution"];
+    assert!(attr["invested_days"].as_u64().unwrap() > 0, "{attr}");
+    assert!(attr["cap_weights"][0].as_f64().unwrap() > 0.99);
+    assert!(
+        attr["index_exposures"]["000300.SH"]["pairs"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    assert!(attr["index_exposures"]["000852.SH"]["beta"].is_null());
     let run = cli("backtest run --strategy demo --wait");
     let id = run["summary"]["id"].as_i64().unwrap();
     assert_eq!(run["id"], id);
@@ -225,6 +322,43 @@ async fn external_cli() {
         serde_json::from_slice(&fs::read(repo.join("exported/export.json")).unwrap()).unwrap();
     assert_eq!(export["summary"], run["summary"]);
     assert!(export["trades"].is_array());
+    assert_eq!(fs::read_dir(repo.join("exported")).unwrap().count(), 1);
+    for (name, positions, logs) in [
+        ("pos", true, false),
+        ("log", false, true),
+        ("both", true, true),
+    ] {
+        let flags = format!(
+            "{} {}",
+            if positions { "--include-positions" } else { "" },
+            if logs { "--include-logs" } else { "" }
+        );
+        cli(&format!("backtest export {id} --out {name} {flags}"));
+        let dir = repo.join(name);
+        assert_eq!(
+            fs::read(dir.join("export.json")).unwrap(),
+            fs::read(repo.join("exported/export.json")).unwrap()
+        );
+        assert_eq!(dir.join("positions.csv").exists(), positions);
+        assert_eq!(dir.join("logs.txt").exists(), logs);
+    }
+    let positions = fs::read_to_string(repo.join("both/positions.csv")).unwrap();
+    let mut rows = positions.lines();
+    assert_eq!(
+        rows.next(),
+        Some("trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight")
+    );
+    for row in export["equity_curve"].as_array().unwrap().iter().skip(1) {
+        let fields = rows.next().unwrap().split(',').collect::<Vec<_>>();
+        assert_eq!(row["trade_date"], fields[0]);
+        assert_eq!(&fields[1..3], &["600000.SH", "100"]);
+        assert_eq!(row["position_count"], 1);
+        assert_eq!(row["market_value"], fields[6]);
+    }
+    assert_eq!(rows.next(), None);
+    let logs = fs::read_to_string(repo.join("both/logs.txt")).unwrap();
+    assert_eq!(logs.matches("策略归档").count(), 2);
+    assert!(!logs.contains("[qsuited]"));
     let mut response = ureq::post(format!("{url}/api/studies/signals/advance"))
         .header("Authorization", "Bearer research-key")
         .config()

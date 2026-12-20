@@ -23,6 +23,10 @@ pub(super) fn routes() -> Router<JobManager> {
         )
         .route("/studies/{target}/backtest-tasks/{task_id}/logs", get(logs))
         .route("/studies/{target}/backtests", get(runs))
+        .route(
+            "/studies/{target}/backtests/{run_id}/summary",
+            get(run_summary),
+        )
         .route("/studies/{target}/backtests/compare", get(compare))
         .route(
             "/studies/{target}/backtests/{run_id}",
@@ -30,6 +34,10 @@ pub(super) fn routes() -> Router<JobManager> {
         )
         .route("/studies/{target}/backtests/{run_id}/trades", get(trades))
         .route("/studies/{target}/backtests/{run_id}/export", get(export))
+        .route(
+            "/studies/{target}/backtests/{run_id}/export/{kind}/{part}",
+            get(archive_part),
+        )
 }
 
 async fn in_study<T: Send + 'static>(
@@ -99,25 +107,52 @@ struct SubmitBody {
     fields: BacktestTaskRequest,
 }
 
+// A separate envelope keeps the same study authorization. Older servers
+// reject the missing top-level strategy instead of silently running one phase.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Submission {
+    Sweep {
+        phase_sweep: u8,
+        experiment: SubmitBody,
+    },
+    Single(SubmitBody),
+}
+
 async fn submit(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
-    ApiJson(body): ApiJson<SubmitBody>,
-) -> Result<(StatusCode, Json<BacktestTaskRecord>), ApiError> {
+    ApiJson(submission): ApiJson<Submission>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (body, count) = match submission {
+        Submission::Single(body) => (body, None),
+        Submission::Sweep {
+            phase_sweep,
+            experiment,
+        } => (experiment, Some(phase_sweep)),
+    };
     let strategy = match body.strategy {
         StrategyTarget::Id(id) => id.to_string(),
         StrategyTarget::Name(name) => name,
     };
     let task = manager
-        .submit_backtest_task(
+        .submit_backtest_tasks(
             target,
             body.name,
             strategy,
             body.strategy_build_id,
             body.request.unwrap_or(body.fields),
+            count,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(task)))
+    Ok((
+        StatusCode::CREATED,
+        Json(if count.is_some() {
+            json!(task)
+        } else {
+            json!(task[0])
+        }),
+    ))
 }
 
 async fn task_detail(
@@ -149,6 +184,16 @@ async fn logs(
             .read_backtest_task_logs(target, id, query.offset, query.limit)
             .await?,
     ))
+}
+
+async fn run_summary(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<qsuite_backtest_store::BacktestRunSummary>, ApiError> {
+    in_study(manager, target, move |store, study| {
+        Ok(store.get_run_summary_in_study(study.id, study.current_segment_seq, id)?)
+    })
+    .await
 }
 
 async fn runs(
@@ -226,6 +271,21 @@ async fn export(
             )?
             .items;
         Ok(RunExport { detail, trades })
+    })
+    .await
+}
+
+async fn archive_part(
+    State(manager): State<JobManager>,
+    ApiPath((target, id, kind, part)): ApiPath<(String, i64, String, usize)>,
+) -> Result<Json<Value>, ApiError> {
+    blocking(move || {
+        let result = manager.read_archive_part(&target, id, &kind, part)?;
+        let value = match result {
+            Some((text, count)) => json!({"part":part,"count":count,"text":text}),
+            None => json!({"unavailable":true}),
+        };
+        Ok::<_, JobsError>(Json(value))
     })
     .await
 }

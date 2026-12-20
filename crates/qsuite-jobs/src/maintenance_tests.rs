@@ -897,3 +897,73 @@ fn backup_blob_pruning_ignores_pre_cas_historical_backups() {
     );
     assert!(!blob_path(&backup, &orphan_sha).unwrap().exists());
 }
+
+#[test]
+fn archive_chunks_follow_live_and_retained_backup_references() {
+    let (_root, worker) = fixture(StorageSettings {
+        backup_keep_daily: 1,
+        backup_keep_weekly: 1,
+        ..Default::default()
+    });
+    let layout = worker.manager.layout();
+    let blob = qsuite_storage::blobs::put_blob(&layout.blobs_dir(), b"archive").unwrap();
+    let copy = qsuite_storage::blobs::blob_path(&layout.backup_blobs_dir(), &blob).unwrap();
+    let db = Connection::open(layout.db_path()).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;
+        INSERT INTO backtest_runs(id,strategy_name,strategy_version,strategy_description,plugin_sha256,
+        start_date,end_date,data_latest_date,initial_cash,final_equity,config_json,params_json,metrics_json,created_at)
+        VALUES(1,'test','1','','test','2026-01-01','2026-01-02','2026-01-02','1','1','{}','{}','{}','test');
+        INSERT INTO backtest_archives(run_id,position_parts,log_parts) VALUES(1,1,1);").unwrap();
+    db.execute(
+        "INSERT INTO backtest_archive_chunks VALUES(1,0,?1),(1,1,?1)",
+        [&blob],
+    )
+    .unwrap();
+    assert!(active_blob_hashes_in(&db).unwrap().contains(&blob));
+    backup_now(layout, &worker.settings, at(6, 19), None).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), b"archive");
+    db.execute("DELETE FROM backtest_runs WHERE id=1", [])
+        .unwrap();
+    assert!(!active_blob_hashes_in(&db).unwrap().contains(&blob));
+    backup_now(layout, &worker.settings, at(7, 19), None).unwrap();
+    assert!(
+        copy.exists(),
+        "weekly snapshot still references the archive"
+    );
+    backup_now(layout, &worker.settings, at(13, 19), None).unwrap();
+    assert!(!copy.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_backups_are_0644_inside_0700_dirs_and_manual_backups_stay_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (root, worker) = fixture(StorageSettings {
+        backup_keep_daily: 1,
+        backup_keep_weekly: 1,
+        ..Default::default()
+    });
+    let layout = worker.manager.layout();
+    let managed = backup_now(layout, &worker.settings, at(6, 19), None).unwrap();
+    assert_eq!(managed.len(), 2);
+    for dir in [layout.backup_daily_dir(), layout.backup_weekly_dir()] {
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    for path in &managed {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+    let manual = root.path().join("manual-backup.db");
+    let created = backup_now(layout, &worker.settings, at(6, 19), Some(&manual)).unwrap();
+    assert_eq!(created, std::slice::from_ref(&manual));
+    assert_eq!(
+        fs::metadata(&manual).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}

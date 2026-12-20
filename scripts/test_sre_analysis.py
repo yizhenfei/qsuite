@@ -14,6 +14,8 @@ class SreAnalysisTest(unittest.TestCase):
         result = {
             "task_id": 1,
             "kind": "backtest",
+            "strategy_build_id": 1,
+            "binding_group": 0,
             "run_epoch": 1,
             "status": "running",
             "stage": "执行",
@@ -132,6 +134,31 @@ class SreAnalysisTest(unittest.TestCase):
         self.assertIn("slow_task", self.codes(report))
         report, _ = analyze(self.snapshot(active=[], completed=completed[:4] + [slow]), {})
         self.assertNotIn("slow_task", self.codes(report))
+
+    def test_legacy_binding_gap_and_separate_slow_groups(self):
+        completed = [
+            self.task(
+                task_id=group * 10 + i,
+                status="completed",
+                binding_group=group,
+                progress_done=100,
+                finished_at=self.now - (6 - i) * 500,
+                total_wall_ms=300000 if i == 6 else 100000,
+            )
+            for group in (1, 2)
+            for i in range(1, 7)
+        ]
+        report, _ = analyze(self.snapshot(active=[], completed=completed), {})
+        self.assertEqual([(f["samples"], f["count"]) for f in report["findings"]], [(5, 1)] * 2)
+        for task in completed:
+            task.pop("binding_group")
+        report, _ = analyze(self.snapshot(active=[], completed=completed), {})
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(report["coverage"]["backtest_binding_unknown"], 12)
+        for task in completed:
+            task["kind"] = "combine"
+        report, _ = analyze(self.snapshot(active=[], completed=completed), {})
+        self.assertEqual(report["findings"][0]["count"], 2)
 
     def low_sample(self, offset=0, **changes):
         snapshot = self.snapshot(offset)

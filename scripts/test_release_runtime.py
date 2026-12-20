@@ -232,6 +232,78 @@ class ReleaseRuntimeTest(unittest.TestCase):
         ):
             release.deploy(self.root)
 
+    def test_backup_verify_checks_valid_corrupt_wal_and_missing(self):
+        import sqlite3
+
+        backups = self.root / "backups"
+        daily = backups / "daily"
+        weekly = backups / "weekly"
+        program = runtime.BACKUP_VERIFY.replace(
+            "Path('/data/qsuite/backups')", f"Path({str(backups)!r})"
+        )
+
+        def run_probe():
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", program],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            return proc.returncode, json.loads(proc.stdout)
+
+        rc, data = run_probe()
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(data["reason"], "daily_backup_dir_missing")
+
+        daily.mkdir(parents=True)
+        weekly.mkdir(parents=True)
+        rc, data = run_probe()
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(data["reason"], "no_daily_backup_found")
+
+        db = daily / "qsuite-2026-12-20.db"
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """
+            CREATE TABLE schema_migrations(namespace TEXT, version INTEGER);
+            INSERT INTO schema_migrations VALUES ('backtest', 5), ('backtest', 4), ('jobs', 15);
+            CREATE TABLE studies(id INTEGER);
+            INSERT INTO studies VALUES (1), (2);
+            CREATE TABLE tasks(task_id INTEGER);
+            INSERT INTO tasks VALUES (1);
+            """
+        )
+        conn.commit()
+        conn.close()
+        (weekly / "qsuite-2026-W51.db").write_bytes(b"weekly-placeholder")
+        before_bytes = db.read_bytes()
+
+        rc, data = run_probe()
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["integrity_check"], "ok")
+        self.assertEqual(data["backup"]["name"], "qsuite-2026-12-20.db")
+        self.assertEqual(data["weekly_latest"]["name"], "qsuite-2026-W51.db")
+        self.assertEqual(
+            data["schema_migrations"],
+            {"backtest": {"max_version": 5, "count": 2}, "jobs": {"max_version": 15, "count": 1}},
+        )
+        self.assertEqual(data["core_table_counts"], {"studies": 2, "tasks": 1})
+        self.assertNotIn(str(self.root), json.dumps(data))
+        self.assertEqual(db.read_bytes(), before_bytes)
+
+        wal = Path(str(db) + "-wal")
+        wal.write_bytes(b"sidecar")
+        rc, data = run_probe()
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(data["reason"], "backup_wal_sidecar_present")
+        wal.unlink()
+
+        db.write_bytes(b"not a sqlite database" * 20)
+        rc, data = run_probe()
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(data["reason"], "integrity_check_failed")
+
 
 if __name__ == "__main__":
     unittest.main()

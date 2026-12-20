@@ -36,6 +36,7 @@ def generate(output):
     output.mkdir(parents=True, exist_ok=False)
     shutil.copyfile(HERE / "gateway.py", output / "gate.py")
     (output / "control.py").write_text(literal("release_runtime.py", "REMOTE"))
+    (output / "backup_verify.py").write_text(literal("release_runtime.py", "BACKUP_VERIFY"))
     probe = (BASE / "scripts/sre_probe.py").read_text()
     collector = (
         probe

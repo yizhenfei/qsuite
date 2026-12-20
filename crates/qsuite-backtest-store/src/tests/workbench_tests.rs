@@ -344,3 +344,68 @@ fn tasks_claim_finish_cancel_and_recover() {
     assert_eq!(db.fail_backtest_task(last, "error").unwrap().status, Failed);
     assert!(db.claim_next_queued_backtest_task().unwrap().is_none());
 }
+
+#[test]
+fn archive_matches_run_visibility_commits_atomically_and_releases_references() {
+    let (tmp, db, b) = seeded();
+    let other = save(&db, &b, 1, 1);
+    assert_eq!(
+        db.archive_chunk_in_study(1, 1, other, "positions", 0)
+            .unwrap(),
+        None
+    );
+    let task = db
+        .create_backtest_task(1, 2, None, b.strategy_id, b.id, &Default::default())
+        .unwrap();
+    db.claim_next_queued_backtest_task().unwrap().unwrap();
+    let mut refs = BacktestArchive {
+        positions: vec!["a".repeat(64), "b".repeat(64)],
+        logs: vec!["bad".into()],
+    };
+    assert!(
+        db.complete_with_archive(task.id, "sha", result(), Some(&refs))
+            .is_err()
+    );
+    assert_eq!(db.list_runs(None).unwrap().len(), 1);
+    let conn = rusqlite::Connection::open(tmp.path().join("workbench.db")).unwrap();
+    assert!(
+        BacktestStore::active_archive_hashes_in(&conn)
+            .unwrap()
+            .is_empty()
+    );
+    refs.logs[0] = "c".repeat(64);
+    let id = db
+        .complete_with_archive(task.id, "sha", result(), Some(&refs))
+        .unwrap()
+        .run_id
+        .unwrap();
+    assert_eq!(
+        BacktestStore::active_archive_hashes_in(&conn)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(db.archive_chunk_in_study(1, 1, id, "positions", 0).is_err());
+    assert!(db.archive_chunk_in_study(2, 2, id, "logs", 0).is_err());
+    assert!(db.archive_chunk_in_study(1, 2, id, "positions", 2).is_err());
+    assert_eq!(
+        db.archive_chunk_in_study(1, 2, id, "logs", 0).unwrap(),
+        Some(("c".repeat(64), 1))
+    );
+    assert_eq!(
+        db.archive_chunk_in_study(1, 2, id, "positions", 1).unwrap(),
+        Some(("b".repeat(64), 2))
+    );
+    conn.execute(
+        "DELETE FROM backtest_archive_chunks WHERE run_id=? AND part=0",
+        [id],
+    )
+    .unwrap();
+    assert!(db.archive_chunk_in_study(1, 2, id, "positions", 0).is_err());
+    db.delete_run_in_study(1, 2, id).unwrap();
+    assert!(
+        BacktestStore::active_archive_hashes_in(&conn)
+            .unwrap()
+            .is_empty()
+    );
+}

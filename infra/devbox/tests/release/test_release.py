@@ -105,6 +105,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("User=release", (bundle / "qsuite-release@.service").read_text())
         self.assertNotIn("@HOME@", (bundle / "qsuite-release@.service").read_text())
         self.assertTrue((bundle / "reader.py").exists())
+        self.assertTrue((bundle / "backup_verify.py").exists())
+        self.assertIn("backup_verify.py", (bundle / "gate.py").read_text())
         self.assertNotIn("readonly-devbox.token", (bundle / "collector.py").read_text())
         self.assertNotEqual(self.generate().returncode, 0)
 
@@ -118,11 +120,12 @@ class ReleaseTests(unittest.TestCase):
         code = """import sys
 sys.path.insert(0, sys.argv[1])
 from policy import validate,active
-for args in [['run','--deploy','--target','a'*64,'--skip-ci'], ['approve'], ['run','--target','a'*64]]:
+for args in [['run','--deploy','--target','a'*64,'--skip-ci'], ['approve'], ['run','--target','a'*64], ['verify-backup','--all']]:
     try: validate(args)
     except ValueError: pass
     else: raise AssertionError(args)
 validate(['run','--deploy','--target','a'*64])
+validate(['verify-backup'])
 try: active(dict(enabled=True,thread='qa-thread',name='release',project='/workspace/project',pending={'marker':'[heartbeat release 0123456789abcdef]'}),'[heartbeat release 0123456789abcdef]')
 except ValueError: pass
 else: raise AssertionError('QA authorized')

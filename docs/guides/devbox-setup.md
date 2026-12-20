@@ -9,7 +9,7 @@
 | 项目 | 要求 |
 | --- | --- |
 | 主机 | Debian Linux x86_64，systemd 用户服务、Python 3.13、uv、Bash、Git SHA-256、OpenSSH、bubblewrap（支持用户命名空间和临时 overlay） |
-| 开发账户 | 非 root，独立的仓库主工作区，HTTPS origin 指向本仓库。配置提交者姓名、邮箱及 GitHub CLI 认证，确认 `gh issue view` 支持 `stateReason` 字段 |
+| 开发账户 | 非 root，独立的仓库主工作区，HTTPS origin 指向本仓库。仓库已在 GitHub 设置为仅协作者可新建 Issue（公开仓库建议同时启用 Interaction limits）。配置提交者姓名、邮箱及 GitHub CLI 认证，确认 `gh issue view` 支持 `stateReason` 字段 |
 | Codex | 已在远程账户登录，`~/.local/bin/codex` 支持 app-server daemon、固定对话队列和读回沙箱设置。Mac 用 SSH 添加该远程项目 |
 | 构建环境 | Rust stable（含 Clippy 和 rustfmt）、cargo-nextest、Node、npm、对账虚拟环境。用项目锁文件预热 Cargo 和 npm 的缓存 |
 | 发布账户 | 独立专用、不可登录、与同名组对应。家目录位于开发账户和项目之外，所有者仅此账户。具备独立的完整仓库和验证工具副本 |
@@ -19,7 +19,7 @@
 
 ## 准备配置
 
-1. 在远程项目创建 RD、RD 2、QA、SRE、Release Manager、审批告警六个独立对话。先发送一条仅初始化的消息，确认都已保存且空闲。记录六个对话 ID。唯一人工审阅窗口保留原绑定，不能填作告警收件箱。
+1. 在远程项目为每个需要启用的角色创建独立对话：必填 `rd`、`qa`、`sre`、`release`、审批告警，并可按需增加连续编号的 `rd2`–`rd8`（最多 8 个并行 RD）。先在每个对话发送一条仅初始化的消息，确认都已保存且空闲，记录各自对话 ID。唯一人工审阅窗口保留原绑定，不能填作告警收件箱。
 2. 将 [config.example.toml](../../infra/devbox/config.example.toml) 复制到仓库外的私有文件，例如 `~/.config/qsuite/devbox.toml`，权限设为 `0600`。用实际账户、路径、内网地址和对话 ID 替换示例。开发账户家目录和 UID 以 `getent passwd` 和 `id -u` 为准。生产端目录与 SSH 别名沿用发布协议的 `/data/qsuite` 和 `aliyun`。
 3. `source_ip` 是生产机实际看到的 DevBox 来源地址。可选 `proxy` 仅支持本机 HTTP 代理。SSH 主机公钥、GitHub 凭据和只读令牌分开配置。配置文件不接受口令、凭据或自定义命令。
 4. 迁移前暂停旧主机的同名任务并等本轮结束。核对未交接的认领、租约、分支和发布观察记录。新机器上的对话 ID 与历史机器可能不同，不能直接套用旧绑定。
@@ -79,10 +79,14 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now qsuite-release.socket
 sudo loginctl enable-linger "$(id -un)"
 systemctl --user daemon-reload
+~/.local/bin/codex app-server daemon stop || true
 systemctl --user enable --now devbox-codex.service devbox-heartbeat.timer devbox-approval-watch.timer
+systemctl --user restart devbox-codex.service
 heartbeat doctor
 heartbeat list
 heartbeat alerts
 ```
 
-五个角色应全部处于暂停状态，试用授权默认关闭。按[日常运维](devbox-operations.md)逐个启用并核对首轮。审批提醒和角色指令不得代替人工决定。
+第 1 步预创建的各角色对话可能已常驻在既有 `codex app-server` 进程中；Codex 仅在线程首次加载（`thread_spawn`）时读取 `~/.codex/rules/*.rules`，不会热重载已常驻会话，且 `devbox-codex.service` 的启动/重载检查不会重启已存活的守护进程。先停旧进程再重启 `devbox-codex.service`，可确保守护进程运行在用户级服务 cgroup 中并让所有预建对话重新加载完整规则。
+
+所有配置角色应全部处于暂停状态。研发与验收角色（`rd`、`rd2`–`rd8`、`qa`）默认具备常驻联网及缓存可写根目录，巡检与发布角色（`sre`、`release`）保持断网及仅项目目录可写。按[日常运维](devbox-operations.md)逐个启用并核对首轮。审批提醒和角色指令不得代替人工决定。

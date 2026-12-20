@@ -57,6 +57,14 @@ impl BacktestStore {
         Ok(BacktestRunPage { items, total })
     }
 
+    pub fn get_run_summary_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        id: i64,
+    ) -> Result<BacktestRunSummary> {
+        visible(&self.pool.read(), study, max, id)
+    }
     pub fn get_run_detail_in_study(
         &self,
         study: i64,
