@@ -58,10 +58,26 @@ pub enum Backtest {
     },
 }
 impl Backtest {
-    pub fn run(self, c: &Client) -> Result<Value> {
+    pub fn run(self, c: &Client, json_output: bool) -> Result<Value> {
         let root = c.cfg.study_path(None)?;
         let runs = format!("{root}/backtests");
         let tasks = format!("{root}/backtest-tasks");
+        let detail = |run_id: i64| -> Result<Value> {
+            let mut run = c.get(&format!("{runs}/{run_id}"))?;
+            if json_output {
+                let summary_id = run["summary"]["id"]
+                    .as_i64()
+                    .ok_or("invalid backtest summary.id")?;
+                if run
+                    .get("id")
+                    .is_some_and(|v| v.as_i64() != Some(summary_id))
+                {
+                    return Err("backtest id conflicts with summary.id".into());
+                }
+                run["id"] = summary_id.into();
+            }
+            Ok(run)
+        };
         match self {
             Self::Run {
                 strategy,
@@ -105,12 +121,12 @@ impl Backtest {
                 }
                 let result = c.poll(&format!("{tasks}/{}", id(&task, "id")?), task)?;
                 let run_id = result["run_id"].as_i64().ok_or("missing backtest run_id")?;
-                c.get(&format!("{runs}/{run_id}"))
+                detail(run_id)
             }
             Self::List { segment, limit } => {
                 c.get(&query(&runs, json!({"segment_seq":segment,"limit":limit})))
             }
-            Self::Show { run_id } => c.get(&format!("{runs}/{run_id}")),
+            Self::Show { run_id } => detail(run_id),
             Self::Compare { run_a, run_b } => c.get(&format!("{runs}/compare?ids={run_a},{run_b}")),
             Self::Trades {
                 run_id,
