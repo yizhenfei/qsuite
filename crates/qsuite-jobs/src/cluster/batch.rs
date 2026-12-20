@@ -126,18 +126,7 @@ impl Input {
                 work_units = days.div_ceil(step).max(1);
                 Vec::new()
             }
-            RunGruTrain(b) => {
-                let end = b
-                    .eval
-                    .end
-                    .map_or_else(|| Utc::now().date_naive(), |d| d.as_naive_date());
-                let days =
-                    ((end - b.eval.start.as_naive_date()).num_days().max(0) * 5 / 7) as usize;
-                let step = b.gru_config.retrain_every.max(1);
-                let folds = days.div_ceil(step).max(1);
-                work_units = folds
-                    .saturating_mul(b.gru_config.gru.seeds.len().max(1))
-                    .max(1);
+            RunGruTrain(_) => {
                 max_parallelism = 1;
                 Vec::new()
             }

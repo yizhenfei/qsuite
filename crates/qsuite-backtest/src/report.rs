@@ -84,6 +84,10 @@ pub fn render_text_report(result: &BacktestResult) -> String {
                 ("Profit/loss ratio", number(m.profit_loss_ratio)),
                 ("Average daily turnover", percent(m.avg_daily_turnover)),
                 ("Annualized turnover", percent(m.annualized_turnover)),
+                ("Average utilization", percent(m.avg_utilization)),
+                ("Minimum utilization", percent(m.min_utilization)),
+                ("Total cost ratio", percent(m.total_cost_ratio)),
+                ("Trades per year", number(m.trades_per_year)),
                 ("Commission", money(m.total_commission)),
                 ("Stamp duty", money(m.total_stamp_duty)),
                 ("Transfer fee", money(m.total_transfer_fee)),
@@ -209,13 +213,17 @@ pub fn export_report_dir(result: &BacktestResult, dir: &Path) -> Result<(), Back
 
 pub fn report_summary(result: &BacktestResult) -> serde_json::Value {
     let meta = &result.strategy_meta;
-    json!({
+    let mut summary = json!({
         "strategy_meta": { "name": meta.name, "version": meta.version, "description": meta.description },
         "data_latest_date": result.data_latest_date.to_string(),
         "config": report_config(&result.config),
         "params": result.params,
         "metrics": result.metrics,
-    })
+    });
+    if let Some(stats) = &result.holdings_attribution {
+        summary["holdings_attribution"] = json!(stats);
+    }
+    summary
 }
 
 pub fn report_config(c: &crate::BacktestConfig) -> serde_json::Value {
@@ -227,6 +235,7 @@ pub fn report_config(c: &crate::BacktestConfig) -> serde_json::Value {
         "start_date": c.start_date.to_string(),
         "end_date": c.end_date.to_string(),
         "lookback_days": c.lookback_days,
+        "holdings_attribution": c.holdings_attribution,
         "initial_cash": c.initial_cash.to_string(),
         "benchmark": c.benchmark.map(|id| id.to_string()),
         "commission_rate": c.commission_rate.to_string(),
@@ -237,10 +246,12 @@ pub fn report_config(c: &crate::BacktestConfig) -> serde_json::Value {
         "transfer_fee_rate": c.transfer_fee_rate.to_string(),
         "slippage_bps": c.slippage_bps.to_string(),
         "slippage_ticks": c.slippage_ticks,
+        "slippage_limit_policy": "clamp",
         "max_volume_ratio": c.max_volume_ratio.to_string(),
         "delist_recovery_ratio": c.delist_recovery_ratio.to_string(),
         "log_level": if c.log_enabled { format!("{:?}", c.log_level) } else { "Off".into() },
         "risk_free_rate": c.risk_free_rate.to_string(),
+        "risk_free_daily_method": c.risk_free_daily_method,
     })
 }
 
@@ -279,6 +290,7 @@ impl From<&BacktestResult> for BacktestRunInput {
             config_json: report_config(config),
             params: result.params.clone(),
             metrics: result.metrics.clone(),
+            holdings_attribution: result.holdings_attribution.clone(),
             equity_curve: result.equity_curve.clone(),
             trades: result
                 .fills

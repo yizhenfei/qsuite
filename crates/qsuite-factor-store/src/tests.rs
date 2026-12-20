@@ -156,6 +156,7 @@ fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport {
         margin_bps: None,
     };
     FactorEvalReport {
+        research: None,
         expr_hash: factor.expr_hash.clone(),
         eval_config_hash: universe.into(),
         param_overrides_json: "{}".into(),
@@ -446,6 +447,84 @@ fn fingerprints_round_trip_update_and_filter() {
 }
 
 #[test]
+fn curation_prepares_blobs_before_writer_and_reuses_them_after_contention() {
+    let f = Fixture::new();
+    let id = create_accepted(&f.store, "first", "close").id;
+    let store = FactorStore::open_cli_lazy(
+        f.store.path(),
+        &qsuite_storage::sqlite::SqliteConfig {
+            busy_timeout_ms: 0,
+            ..Default::default()
+        },
+    );
+    let options = CurateOptions::default();
+    let mut run = store.prepare_curation_run(&options, None).unwrap();
+    let fp = fingerprint("batch");
+    let sha = FactorStore::prepare_fingerprint_blob_in(&f.dir.join("expected"), &fp).unwrap();
+    let path = qsuite_storage::blobs::blob_path(&store.blobs_dir(), &sha).unwrap();
+    let pending = std::collections::BTreeMap::from([(id, fp)]);
+    let mut commit = |session: &mut curation::ResearchSession| {
+        session.commit_curation_batch(
+            &mut run,
+            curation::CurationBatch {
+                records: &[],
+                demoted: &[],
+                redirects: &[],
+                pending: &pending,
+            },
+            &options,
+            None,
+            std::time::Instant::now(),
+        )
+    };
+    assert!(commit(&mut store.research_session(true).unwrap()).is_err());
+    assert!(!path.exists());
+    let mut session = store.research_session(false).unwrap();
+    let blocker = Connection::open(store.path()).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(commit(&mut session).is_err());
+    assert!(path.is_file());
+    assert!(store.active_fingerprint_blob_hashes().unwrap().is_empty());
+    blocker.execute_batch("ROLLBACK").unwrap();
+    commit(&mut session).unwrap();
+    assert_eq!(
+        store.active_fingerprint_blob_hashes().unwrap(),
+        [sha].into()
+    );
+}
+
+#[test]
+fn fingerprint_visit_releases_snapshot_before_callback() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let a = create_accepted(store, "first", "close");
+    let b = create_accepted(store, "second", "open");
+    let fp = fingerprint("config");
+    store
+        .upsert_fingerprints(&[(a.id, &fp), (b.id, &fp)])
+        .unwrap();
+    let writer = Connection::open(store.path()).unwrap();
+    writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let mut visited = Vec::new();
+    store
+        .visit_accepted_fingerprints("config", (3, 2), &[a.id, b.id], |id, actual| {
+            visited.push(id);
+            assert_fingerprint_eq(&actual, &fp);
+            if id == a.id {
+                let mut updated = fp.clone();
+                updated.data[0] = 42;
+                store.upsert_fingerprint(b.id, &updated).unwrap();
+                let busy: i32 = writer
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(busy, 0, "visitor held a WAL snapshot");
+            }
+        })
+        .unwrap();
+    assert_eq!(visited, [a.id, b.id]);
+}
+
+#[test]
 fn incremental_fingerprint_reads_filter_before_decoding_and_span_chunks() {
     let fixture = Fixture::new();
     let s = &fixture.store;
@@ -681,6 +760,107 @@ fn lifecycle_and_idempotent_archival() {
         s.save_factor_eval("beta", &eval),
         Err(FactorStoreError::Storage(_))
     ));
+}
+
+#[test]
+fn research_metrics_filter_before_pagination_and_preview_with_legacy_rows() {
+    let fixture = Fixture::new();
+    let s = &fixture.store;
+    let a = create_accepted(s, "alpha", "open");
+    let b = create_accepted(s, "beta", "high");
+    let c = create_accepted(s, "gamma", "low");
+    let old = create_accepted(s, "legacy", "close");
+    for (f, size, rank) in [(&a, -1., 0.9), (&b, -0.25, 0.035), (&c, 0.2, 0.04)] {
+        let mut r = report(f, "stocks");
+        r.portfolio.margin_bps = Some(15.);
+        r.research = Some(ResearchMetrics {
+            rank_ic_5d: Some(rank),
+            ic_decay_5d: Some(1.4),
+            top5_ann_excess: Some(0.15),
+            top5_one_sided_turnover_5d: Some(0.3),
+            coverage: Some(0.75),
+            tie_ratio: Some(0.3),
+            corr_size: Some(size),
+            ..Default::default()
+        });
+        s.save_factor_eval(&f.id.to_string(), &r).unwrap();
+    }
+    let spec: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+        "priority":"rank_ic_5d", "min_abs_rank_ic_5d":0.035,"min_ic_decay_5d":1.4,
+        "min_margin_bps":15.0,"min_coverage":0.75,"max_tie_ratio":0.3,
+        "min_corr_size":-0.25,"min_top5_ann_excess":0.15,"max_top5_one_sided_turnover_5d":0.3
+    }))
+    .unwrap();
+    let wire = serde_json::to_vec(&spec).unwrap();
+    let decoded: FactorSetFilterSpec = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(decoded, spec);
+    let items = s.preview_study_factor_set(None, &decoded).unwrap().items;
+    let raw = serde_json::to_vec(&items).unwrap();
+    let roundtrip: Vec<FactorSetItemSummary> = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(roundtrip, items);
+    assert_eq!(
+        items.iter().map(|i| i.factor_id).collect::<Vec<_>>(),
+        [c.id, b.id]
+    );
+    let query = ListFactorsQuery {
+        research: spec.research.clone(),
+        sort: "rank_ic_5d".parse().unwrap(),
+        limit: 1,
+        offset: 1,
+        ..Default::default()
+    };
+    let page = s.list_factors_page(&query).unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items[0].factor.id, b.id);
+    assert_eq!(
+        page.items[0].eval.as_ref().unwrap().research,
+        items[1].research
+    );
+    let bad = ResearchFilter {
+        min_corr_size: Some(0.5),
+        max_abs_corr_size: Some(0.1),
+        ..Default::default()
+    };
+    assert!(
+        s.list_factors(&ListFactorsQuery {
+            research: bad,
+            ..Default::default()
+        })
+        .is_err()
+    );
+    let study = s.resolve_study(None).unwrap();
+    let missing = ListFactorsQuery {
+        segment_seq: Some(study.current_segment_seq),
+        missing_research_after: Some(c.id),
+        ..Default::default()
+    };
+    let page = s.list_factors_page(&missing).unwrap();
+    assert_eq!(page.total, 1);
+    let e = page.items[0].eval.as_ref().unwrap();
+    let target = BackfillTarget {
+        eval_id: e.id,
+        evaluated_at: e.evaluated_at.clone(),
+        eval_config_hash: e.eval_config_hash.clone(),
+    };
+    let mut r = report(&old, "stocks");
+    r.research = Some(items[0].research);
+    r.portfolio.ir = Some(99.);
+    let write = |seq, target: &BackfillTarget| {
+        s.write_tx(|tx| FactorStore::backfill_research_in(tx, study.id, seq, old.id, target, &r))
+    };
+    let seq = study.current_segment_seq;
+    assert!(write(seq + 1, &target).is_err());
+    let stale = BackfillTarget {
+        evaluated_at: "stale".into(),
+        ..target.clone()
+    };
+    assert!(write(seq, &stale).is_err());
+    write(seq, &target).unwrap();
+    assert!(write(seq, &target).is_err());
+    assert!(s.list_factors(&missing).unwrap().is_empty());
+    let final_eval = &s.get_factor_detail("legacy").unwrap().evals[0];
+    assert_eq!(final_eval.ir, Some(1.));
+    assert_eq!(final_eval.research, items[0].research);
 }
 
 #[test]
@@ -3586,6 +3766,44 @@ WHERE f.kind='expr' AND f.source_model='model' AND f.canonical_hash='h' AND sf.s
 }
 
 #[test]
+fn accepted_ids_use_a_reader_and_are_rechecked_at_commit() {
+    use qsuite_storage::sqlite::SqlitePool;
+    let f = Fixture::new();
+    let pool = SqlitePool::open_with_init(
+        f.store.path(),
+        &Default::default(),
+        1,
+        migrate_factor_schema,
+    )
+    .unwrap();
+    let store = FactorStore::from_pool(pool.clone());
+    let sid = store.resolve_study(None).unwrap().id;
+    let a = create_accepted(&store, "first", "close");
+    let b = create_accepted(&store, "second", "open");
+    // A missing task fails every fenced write, but must not prevent this read.
+    let reader = FactorStore::from_pool(pool.for_task(i64::MAX, 1));
+    let history = reader.accepted_factor_ids_in_study(sid).unwrap();
+    assert_eq!(history, [a.id, b.id]);
+    pool.write_tx(|tx| -> Result<_, FactorStoreError> {
+        assert!(FactorStore::accepted_factor_ids_match_in(
+            tx, sid, &history
+        )?);
+        tx.execute(
+            "UPDATE study_factors SET status='evaluated' WHERE factor_id=?",
+            [a.id],
+        )?;
+        assert!(!FactorStore::accepted_factor_ids_match_in(
+            tx, sid, &history
+        )?);
+        assert!(!FactorStore::accepted_factor_ids_match_in(tx, sid, &[])?);
+        assert!(FactorStore::accepted_factor_ids_match_in(tx, sid, &[b.id])?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(store.accepted_factor_ids_in_study(sid).unwrap(), [b.id]);
+}
+
+#[test]
 fn gru_mining_archives_atomically_in_shared_pool() {
     use qsuite_storage::sqlite::SqlitePool;
     let f = Fixture::new();
@@ -3622,10 +3840,11 @@ fn gru_mining_archives_atomically_in_shared_pool() {
     update(GruMiningRunStatus::Running);
     let sha = "a".repeat(64);
     let save = |trial_index| {
+        let fp = fingerprint("gru-fp");
+        let prepared = store.prepare_fingerprint_blob(&fp).unwrap();
         pool.write_tx(|tx| -> Result<_, FactorStoreError> {
-            let (factor, _) = FactorStore::create_gru_factor_in(
+            let (factor, _) = FactorStore::create_gru_factor_with_prepared_fp_in(
                 tx,
-                &store.blobs_dir(),
                 CreateGruFactorInput {
                     name: Some("net"),
                     description: None,
@@ -3646,8 +3865,9 @@ fn gru_mining_archives_atomically_in_shared_pool() {
                     folds: &[],
                     oos_predicted_cells: 3,
                     report: &eval,
-                    fingerprint: Some(&fingerprint("gru-fp")),
+                    fingerprint: Some(&fp),
                 },
+                Some(&prepared),
             )?;
             FactorStore::record_gru_mining_attempt_in(
                 tx,

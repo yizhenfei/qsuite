@@ -92,6 +92,62 @@ fn disk_alert_is_refreshed_and_resolved_only_after_both_probes_recover() {
 }
 
 #[test]
+fn disabled_checks_close_stale_alerts_before_the_daily_window() {
+    let (_root, worker) = fixture(StorageSettings {
+        backup_enabled: false,
+        quick_check_interval_days: 0,
+        disk_warn_free_bytes: 0,
+        disk_warn_free_percent: 0,
+        ..StorageSettings::default()
+    });
+    let store = worker.manager.store();
+    for alert in [
+        BACKUP_FAILED,
+        DB_INTEGRITY_ERROR,
+        DISK_LOW_SPACE,
+        STORAGE_ALERT,
+    ] {
+        store.report(&alert, &["Failure".into()]).unwrap();
+    }
+    worker.run_at(at(7, 1));
+    worker.run_at(at(7, 2));
+    assert_eq!(store.pending_count().unwrap(), 1);
+    assert!(alert(&worker, STORAGE_ALERT.kind).is_some());
+    let history = store.list_events(Some("resolved"), 10, 0).unwrap();
+    assert_eq!(history.len(), 3);
+    for event in history {
+        assert!(event.resolution_note.unwrap().contains("disabled"));
+        assert!(event.resolved_at.is_some());
+    }
+}
+
+#[test]
+fn weekly_only_backups_and_checks_not_yet_due_keep_their_alerts() {
+    let (_root, mut worker) = fixture(StorageSettings {
+        backup_keep_daily: 0,
+        backup_keep_weekly: 1,
+        disk_warn_free_bytes: 0,
+        disk_warn_free_percent: 0,
+        ..StorageSettings::default()
+    });
+    for item in [BACKUP_FAILED, DB_INTEGRITY_ERROR] {
+        worker
+            .manager
+            .store()
+            .report(&item, &["Failure".into()])
+            .unwrap();
+    }
+    worker.run_at(at(7, 19));
+    assert!(alert(&worker, BACKUP_FAILED.kind).is_some());
+    assert!(alert(&worker, DB_INTEGRITY_ERROR.kind).is_some());
+
+    worker.settings.backup_keep_weekly = 0;
+    worker.run_at(at(7, 20));
+    assert!(alert(&worker, BACKUP_FAILED.kind).is_none());
+    assert!(alert(&worker, DB_INTEGRITY_ERROR.kind).is_some());
+}
+
+#[test]
 fn worker_reports_and_resolves_alerts_through_an_injected_sink() {
     #[derive(Default)]
     struct RecordingSink {
@@ -686,6 +742,45 @@ fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
 }
 
 #[test]
+fn online_backup_takes_a_committed_snapshot_while_writer_is_busy() {
+    let (root, worker) = fixture(StorageSettings::default());
+    let dest = root.path().join("online.db");
+    let store = worker.manager.store();
+    let layout = worker.manager.layout();
+    let pool = store.pool();
+    pool.write_tx(|tx| tx.execute_batch("CREATE TABLE probe(n); INSERT INTO probe VALUES(1)"))
+        .unwrap();
+    let (done, ready) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let completed = pool
+            .write_tx(|tx| {
+                tx.execute("INSERT INTO probe VALUES(2)", [])?;
+                scope.spawn(|| {
+                    let result = backup_now_with_store(
+                        store,
+                        layout,
+                        &worker.settings,
+                        at(6, 19),
+                        Some(&dest),
+                    );
+                    done.send(result).unwrap();
+                });
+                Ok::<_, JobsError>(ready.recv_timeout(std::time::Duration::from_secs(5)))
+            })
+            .unwrap();
+        completed
+            .expect("backup waited for the pool writer")
+            .unwrap();
+    });
+    let count = |db: &Connection| {
+        db.query_row("SELECT count(*) FROM probe", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(&Connection::open(dest).unwrap()), 1);
+    assert_eq!(count(&pool.read()), 2);
+}
+
+#[test]
 fn fingerprint_gc_and_backup_pruning_follow_independent_references() {
     use qsuite_storage::blobs::{blob_path, put_blob, read_blob};
     let (_root, worker) = fixture(StorageSettings {
@@ -801,4 +896,40 @@ fn backup_blob_pruning_ignores_pre_cas_historical_backups() {
         b"active-fingerprint"
     );
     assert!(!blob_path(&backup, &orphan_sha).unwrap().exists());
+}
+
+#[test]
+fn archive_chunks_follow_live_and_retained_backup_references() {
+    let (_root, worker) = fixture(StorageSettings {
+        backup_keep_daily: 1,
+        backup_keep_weekly: 1,
+        ..Default::default()
+    });
+    let layout = worker.manager.layout();
+    let blob = qsuite_storage::blobs::put_blob(&layout.blobs_dir(), b"archive").unwrap();
+    let copy = qsuite_storage::blobs::blob_path(&layout.backup_blobs_dir(), &blob).unwrap();
+    let db = Connection::open(layout.db_path()).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;
+        INSERT INTO backtest_runs(id,strategy_name,strategy_version,strategy_description,plugin_sha256,
+        start_date,end_date,data_latest_date,initial_cash,final_equity,config_json,params_json,metrics_json,created_at)
+        VALUES(1,'test','1','','test','2026-01-01','2026-01-02','2026-01-02','1','1','{}','{}','{}','test');
+        INSERT INTO backtest_archives(run_id,position_parts,log_parts) VALUES(1,1,1);").unwrap();
+    db.execute(
+        "INSERT INTO backtest_archive_chunks VALUES(1,0,?1),(1,1,?1)",
+        [&blob],
+    )
+    .unwrap();
+    assert!(active_blob_hashes_in(&db).unwrap().contains(&blob));
+    backup_now(layout, &worker.settings, at(6, 19), None).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), b"archive");
+    db.execute("DELETE FROM backtest_runs WHERE id=1", [])
+        .unwrap();
+    assert!(!active_blob_hashes_in(&db).unwrap().contains(&blob));
+    backup_now(layout, &worker.settings, at(7, 19), None).unwrap();
+    assert!(
+        copy.exists(),
+        "weekly snapshot still references the archive"
+    );
+    backup_now(layout, &worker.settings, at(13, 19), None).unwrap();
+    assert!(!copy.exists());
 }

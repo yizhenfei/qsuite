@@ -108,7 +108,7 @@ fn run_by_id(db: &Connection, id: i64) -> Result<CurationRunRecord> {
     read_run(
         stmt.query([id])?
             .next()?
-            .ok_or_else(|| invalid("unknown curation run"))?,
+            .ok_or_else(|| FactorStoreError::NotFound(format!("curation run #{id}")))?,
     )
 }
 fn expression_id(tx: &Connection, target: &str) -> Result<i64> {
@@ -423,28 +423,34 @@ fn require_running(db: &Connection, id: i64) -> Result<()> {
 pub struct ResearchSession {
     backend: SessionBackend,
     blobs_dir: PathBuf,
+    read_only: bool,
 }
 
 enum SessionBackend {
     Local(Connection),
-    Shared { pool: SqlitePool, read_only: bool },
+    Shared(SqlitePool),
 }
 
 impl ResearchSession {
+    fn ensure_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(invalid("read-only research session"));
+        }
+        Ok(())
+    }
+
     fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         match &self.backend {
             SessionBackend::Local(conn) => work(conn),
-            SessionBackend::Shared { pool, .. } => work(&pool.read()),
+            SessionBackend::Shared(pool) => work(&pool.read()),
         }
     }
 
     fn write<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.ensure_writable()?;
         match &self.backend {
             SessionBackend::Local(conn) => work(conn),
-            SessionBackend::Shared {
-                read_only: true, ..
-            } => Err(invalid("read-only research session")),
-            SessionBackend::Shared { pool, .. } => pool.write_tx(|tx| work(tx)),
+            SessionBackend::Shared(pool) => pool.write_tx(|tx| work(tx)),
         }
     }
 
@@ -452,6 +458,7 @@ impl ResearchSession {
         &mut self,
         work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.ensure_writable()?;
         match &mut self.backend {
             SessionBackend::Local(conn) => {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -459,10 +466,7 @@ impl ResearchSession {
                 tx.commit()?;
                 Ok(out)
             }
-            SessionBackend::Shared {
-                read_only: true, ..
-            } => Err(invalid("read-only research session")),
-            SessionBackend::Shared { pool, .. } => pool.write_tx(work),
+            SessionBackend::Shared(pool) => pool.write_tx(work),
         }
     }
 }
@@ -478,10 +482,7 @@ impl FactorStore {
     }
     pub fn research_session(&self, read_only: bool) -> Result<ResearchSession> {
         let backend = match &self.backend {
-            Backend::Shared(pool) => SessionBackend::Shared {
-                pool: pool.clone(),
-                read_only,
-            },
+            Backend::Shared(pool) => SessionBackend::Shared(pool.clone()),
             Backend::Lazy { path, config } => SessionBackend::Local(if read_only {
                 self.open_reader(path, config, false)?
                     .ok_or_else(|| invalid("missing factor database"))?
@@ -492,6 +493,7 @@ impl FactorStore {
         Ok(ResearchSession {
             backend,
             blobs_dir: self.blobs_dir(),
+            read_only,
         })
     }
     pub fn prepare_curation_run(
@@ -577,7 +579,8 @@ impl ResearchSession {
         opts: &CurateOptions,
         mut visit: impl FnMut(FactorCurationRecord, FactorSource, Option<FactorFingerprint>),
     ) -> Result<()> {
-        self.read(|db| {
+        let representatives = self.read(|db| {
+            let mut metadata = Vec::new();
             let mut stmt=db.prepare("SELECT c.*,0 folded_dup_count,f.source FROM factor_curations c JOIN factors f ON f.id=c.factor_id WHERE verdict='keep' AND curation_version>=? ORDER BY c.factor_id")?;
             let mut rows = stmt.query([CURATION_VERSION])?;
             let mut fps =
@@ -588,13 +591,21 @@ impl ResearchSession {
                 let fp = fps
                     .query(params![c.factor_id, c.fp_config_hash])?
                     .next()?
-                    .map(|row| fingerprint::read_fingerprint(row, &self.blobs_dir))
+                    .map(fingerprint::FingerprintMetadata::read)
                     .transpose()?;
-
-                visit(c, parse_stored(row.get("source")?)?, fp);
+                metadata.push((c, parse_stored(row.get("source")?)?, fp));
             }
-            Ok(())
-        })
+            Ok(metadata)
+        })?;
+        for (record, source, metadata) in representatives {
+            check_stop(opts.stop.as_deref())?;
+            let fp = metadata
+                .map(|meta| meta.load(&self.blobs_dir)?.decode())
+                .transpose()?
+                .map(|(_, fp)| fp);
+            visit(record, source, fp);
+        }
+        Ok(())
     }
 
     pub fn visit_representative_metadata(
@@ -672,7 +683,17 @@ impl ResearchSession {
         seed: Option<&SeedExecution<'_>>,
         start: Instant,
     ) -> Result<()> {
-        let blobs_dir = self.blobs_dir.clone();
+        self.ensure_writable()?;
+        let mut prepared = Vec::with_capacity(batch.pending.len());
+        for (&id, fp) in batch.pending {
+            check_stop(opts.stop.as_deref())?;
+            let sha = FactorStore::prepare_fingerprint_blob_in(&self.blobs_dir, fp)?;
+            prepared.push((id, fp, sha));
+        }
+        let refs: Vec<_> = prepared
+            .iter()
+            .map(|(id, fp, sha)| (*id, *fp, sha.as_str()))
+            .collect();
         self.write_tx(|tx| {
             check_stop(opts.stop.as_deref())?;
             if let Some(seed) = seed
@@ -691,14 +712,7 @@ impl ResearchSession {
                     [new, old],
                 )?;
             }
-            FactorStore::write_fingerprints(
-                tx, &blobs_dir,
-                &batch
-                    .pending
-                    .iter()
-                    .map(|(&id, fp)| (id, fp))
-                    .collect::<Vec<_>>(),
-            )?;
+            FactorStore::write_prepared_fingerprints_in(tx, &refs)?;
             run.elapsed_ms = start.elapsed().as_millis() as u64;
             tx.execute("UPDATE factor_curation_runs SET stock_anchor_range=?, etf_anchor_range=?, stock_fp_hash=?, etf_fp_hash=?,
                     scanned_from_id=?, scanned_to_id=?, scanned_count=?, kept_count=?, dup_count=?, low_quality_count=?, elapsed_ms=?, detail_json=? WHERE id=?",
@@ -1006,7 +1020,20 @@ impl SeedExecution<'_> {
         results: Vec<SeedCheckpoint>,
         report: &mut StudySeedReport,
     ) -> Result<bool> {
-        let blobs_dir = db.blobs_dir.clone();
+        db.ensure_writable()?;
+        if self.interrupted(db)? {
+            return Ok(false);
+        }
+        let mut prepared = Vec::with_capacity(results.len());
+        for result in &results {
+            check_stop(self.stop)?;
+            let sha = result
+                .fingerprint
+                .as_ref()
+                .map(|fp| FactorStore::prepare_fingerprint_blob_in(&db.blobs_dir, fp))
+                .transpose()?;
+            prepared.push(sha);
+        }
         db.write_tx(|tx| {
             if self.should_stop(tx)? {
                 return Ok(false);
@@ -1020,15 +1047,10 @@ impl SeedExecution<'_> {
                 eval_report_json, updated_at) VALUES(?, ?, 1, 1, 0, ?, ?, NULL, ?)",
             )?;
             let mut pending_fps = Vec::new();
-            for SeedCheckpoint {
-                expr_hash,
-                factor_id: id,
-                cached_eval_id,
-                report: new_report,
-                fingerprint,
-            } in results
-            {
+            for (result, sha) in results.iter().zip(&prepared) {
                 check_stop(self.stop)?;
+                let id = result.factor_id;
+                let cached_eval_id = result.cached_eval_id;
                 let status: Option<String> = tx
                     .prepare_cached(
                         "SELECT status FROM study_factors WHERE study_id=? AND factor_id=?",
@@ -1064,12 +1086,15 @@ impl SeedExecution<'_> {
                         study,
                         seq,
                         id,
-                        &expr_hash,
-                        &new_report.ok_or_else(|| invalid("missing sync evaluation"))?,
+                        &result.expr_hash,
+                        result
+                            .report
+                            .as_ref()
+                            .ok_or_else(|| invalid("missing sync evaluation"))?,
                     )?;
                 }
-                if let Some(fp) = fingerprint {
-                    pending_fps.push((id, fp));
+                if let Some((fp, sha)) = result.fingerprint.as_ref().zip(sha.as_deref()) {
+                    pending_fps.push((id, fp, sha));
                 }
                 insert.execute(params![
                     self.id,
@@ -1082,11 +1107,7 @@ impl SeedExecution<'_> {
                 report.quality_passed += 1;
             }
             if !pending_fps.is_empty() {
-                let refs = pending_fps
-                    .iter()
-                    .map(|(id, fp)| (*id, fp))
-                    .collect::<Vec<_>>();
-                FactorStore::write_fingerprints(tx, &blobs_dir, &refs)?;
+                FactorStore::write_prepared_fingerprints_in(tx, &pending_fps)?;
             }
             report.accepted_count = report.accepted_factor_ids.len();
             check_stop(self.stop)?;

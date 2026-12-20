@@ -200,9 +200,19 @@ pub struct BacktestTradePage {
     pub items: Vec<StoredBacktestTrade>,
     pub total: usize,
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestPhase {
+    pub group_id: String,
+    pub manifest_id: String,
+    pub offset: u8,
+    pub count: u8,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BacktestTaskRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<BacktestPhase>,
+    pub holdings_attribution: bool,
     pub start_date: Option<String>,
     pub end_date: Option<String>,
     pub initial_cash: Option<String>,
@@ -213,6 +223,8 @@ pub struct BacktestTaskRequest {
     pub dividend_tax: Option<String>,
     pub transfer_fee_rate: Option<String>,
     pub slippage_bps: Option<String>,
+    pub slippage_ticks: Option<u32>,
+    pub risk_free_rate: Option<String>,
     pub max_volume_ratio: Option<String>,
     pub factor_bindings: Vec<BacktestFactorBinding>,
     pub params: BTreeMap<String, String>,
@@ -254,4 +266,10 @@ impl Default for ListStrategiesQuery {
             offset: 0,
         }
     }
+}
+
+#[derive(Debug)]
+pub struct BacktestArchive {
+    pub positions: Vec<String>,
+    pub logs: Vec<String>,
 }

@@ -8,7 +8,7 @@ import type {
   CombineRunListFilter, CreateStudyCombineRunInput, StudyCombineRunRecord, StudyCombineRunDetail, SingleFactorBenchmark,
   StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
   AuthState, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage,
-  CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, EventStatus,
+  CurationOverride, CurationRunMode, CurationTask, CurationStats, EventStatus,
   FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
@@ -170,7 +170,7 @@ export const api = {
   cancelStudySeedRun: (studyId: number, runId: number) => write<StudySeedRunRecord>(`/studies/${studyId}/seed-runs/${runId}/cancel`, 'POST'),
   retryStudySeedRun: (studyId: number, runId: number) => write<StudySeedRunRecord>(`/studies/${studyId}/seed-runs/${runId}/retry`, 'POST'),
   curationStats: (signal?: AbortSignal) => request<CurationStats>('/curation/stats', { signal }),
-  runCuration: (mode: CurationRunMode = 'incremental') => write<CurationRunRecord>('/curation/run', 'POST', { mode }),
+  runCuration: (mode: CurationRunMode = 'incremental') => write<CurationTask>('/curation/run', 'POST', { mode }),
   backgroundTasks: (
     params: { status?: BackgroundTaskFilter; kind?: BackgroundTaskKind; limit?: number; offset?: number },
     signal?: AbortSignal,

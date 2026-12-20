@@ -105,6 +105,59 @@ fn weight(p: TaskPriority) -> f64 {
 const MIN_BACKTEST_EMA_DAYS: u64 = 60;
 const BACKTEST_OUTLIER_FACTOR: f64 = 4.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CostBucket {
+    Kind(ComputeKind),
+    GruPrepare,
+    GruEvaluate,
+    GruScreen,
+    GruExact,
+    LgbmFold,
+}
+
+impl From<ComputeKind> for CostBucket {
+    fn from(kind: ComputeKind) -> Self {
+        match kind {
+            ComputeKind::EvalLgbm => Self::LgbmFold,
+            _ => Self::Kind(kind),
+        }
+    }
+}
+impl From<&ComputeRequest> for CostBucket {
+    fn from(request: &ComputeRequest) -> Self {
+        match request {
+            ComputeRequest::EvalGru(eval) => match &eval.task {
+                GruEvalTask::Prepare => Self::GruPrepare,
+                GruEvalTask::Evaluate(_) => Self::GruEvaluate,
+                GruEvalTask::Screen { .. } => Self::GruScreen,
+                GruEvalTask::Exact { .. } => Self::GruExact,
+            },
+            _ => request.kind().into(),
+        }
+    }
+}
+impl CostBucket {
+    // Separate keys keep legacy segment samples out of per-fold and per-pair EMAs.
+    fn key(self) -> String {
+        match self {
+            Self::Kind(kind) => format!("{kind:?}"),
+            Self::GruPrepare => "EvalGru.Prepare".into(),
+            Self::GruEvaluate => "EvalGru.Evaluate".into(),
+            Self::GruScreen => "EvalGru.Screen".into(),
+            Self::GruExact => "EvalGru.Exact".into(),
+            Self::LgbmFold => "EvalLgbm.Fold".into(),
+        }
+    }
+    fn cold(self) -> (&'static str, f64) {
+        match self {
+            Self::Kind(kind) => cold(kind),
+            Self::GruPrepare | Self::GruEvaluate => cold(ComputeKind::EvalGru),
+            Self::GruScreen | Self::GruExact => cold(ComputeKind::ExactDedup),
+            Self::LgbmFold => ("fold", cold(ComputeKind::EvalLgbm).1),
+        }
+    }
+}
+
 fn cold(kind: ComputeKind) -> (&'static str, f64) {
     use ComputeKind::*;
     match kind {
@@ -227,8 +280,12 @@ impl Load {
         if waiting {
             return (self.estimate, false, true);
         }
-        let share = (n.effective_threads() as f64 / t.request_running_ms.len().max(1) as f64)
-            .min(self.threads as f64);
+        let active = t
+            .request_running_ms
+            .keys()
+            .filter(|id| !t.memory_waiters.contains(id))
+            .count();
+        let share = (n.effective_threads() as f64 / active.max(1) as f64).min(self.threads as f64);
         (
             (self.estimate - ms as f64 * share / 1000.).max(self.estimate.min(0.001)),
             true,
@@ -318,21 +375,25 @@ impl ComputeScheduler {
             ..Default::default()
         })
     }
-    fn unit(&self, kind: ComputeKind) -> f64 {
+    fn unit(&self, kind: impl Into<CostBucket>) -> f64 {
+        let bucket = kind.into();
         self.costs
-            .get(&format!("{kind:?}"))
-            .map_or_else(|| cold(kind).1, |r| r.ema_core_secs_per_unit)
+            .get(&bucket.key())
+            .map_or_else(|| bucket.cold().1, |r| r.ema_core_secs_per_unit)
     }
-    fn sample(&mut self, kind: ComputeKind, stats: ChunkExecStats) -> bool {
+    fn sample(&mut self, kind: impl Into<CostBucket>, stats: ChunkExecStats) -> bool {
+        let bucket = kind.into();
         let actual = stats.compute_core_secs;
         if stats.completed_units == 0 || !actual.is_finite() || actual <= 0. {
             return false;
         }
-        if kind == ComputeKind::RunBacktest && stats.completed_units < MIN_BACKTEST_EMA_DAYS {
+        if bucket == CostBucket::Kind(ComputeKind::RunBacktest)
+            && stats.completed_units < MIN_BACKTEST_EMA_DAYS
+        {
             return false;
         }
-        let key = format!("{kind:?}");
-        let (unit, initial) = cold(kind);
+        let key = bucket.key();
+        let (unit, initial) = bucket.cold();
         let r = self
             .costs
             .entry(key.clone())
@@ -345,7 +406,7 @@ impl ComputeScheduler {
                 updated_at: String::new(),
             });
         let mut observed = actual / stats.completed_units as f64;
-        if kind == ComputeKind::RunBacktest && r.sample_count > 0 {
+        if bucket == CostBucket::Kind(ComputeKind::RunBacktest) && r.sample_count > 0 {
             let lo = r.ema_core_secs_per_unit / BACKTEST_OUTLIER_FACTOR;
             let hi = r.ema_core_secs_per_unit * BACKTEST_OUTLIER_FACTOR;
             observed = observed.clamp(lo, hi);
@@ -376,6 +437,9 @@ impl ComputeScheduler {
             && f.run_epoch == b.run_epoch
         {
             f.units = f.units.saturating_sub(b.input.work_units);
+            if f.kind == ComputeKind::RunGruTrain {
+                f.max_parallelism = f.max_parallelism.saturating_sub(1);
+            }
         }
         self.flows.entry(b.task_id.flow_key()).or_default().weight = weight(priority);
         self.batches.insert(b.batch_id, b);
@@ -491,7 +555,7 @@ impl ComputeScheduler {
                 .filter(|(_, (_, queue))| *queue == 0.)
                 .count();
             let mut best: Option<Choice> = None;
-            let unit = self.unit(b.input.payload.kind());
+            let unit = self.unit(&b.input.payload);
             for (&id, &(gap, queue)) in candidates {
                 let n = &nodes[&id];
                 let threads = n.effective_threads();
@@ -756,8 +820,7 @@ impl ComputeScheduler {
                 parallelism: parallelism.max(1),
             };
             if b.cursor < b.input.len() {
-                let w = b.input.units(b.cursor..b.input.len()) as f64
-                    * self.unit(b.input.payload.kind());
+                let w = b.input.units(b.cursor..b.input.len()) as f64 * self.unit(&b.input.payload);
                 s.unassigned += w;
                 let limit = if b.input.len() > 1 {
                     b.input.len() - b.cursor
@@ -909,7 +972,7 @@ impl WorkerCluster {
     }
     pub(super) fn record(
         &self,
-        kind: ComputeKind,
+        kind: impl Into<CostBucket>,
         samples: &[ChunkExecStats],
         task: Option<(i64, i64)>,
         core_secs: f64,
@@ -918,6 +981,7 @@ impl WorkerCluster {
         if samples.is_empty() && task.is_none() {
             return;
         }
+        let bucket = kind.into();
         let _writer = self.cost_writer.lock().unwrap();
         let row = if samples.is_empty() {
             None
@@ -925,10 +989,10 @@ impl WorkerCluster {
             let mut scheduler = self.scheduler.lock().unwrap();
             let mut updated = false;
             for &stats in samples {
-                updated |= scheduler.sample(kind, stats);
+                updated |= scheduler.sample(bucket, stats);
             }
             updated
-                .then(|| scheduler.costs.get(&format!("{kind:?}")).cloned())
+                .then(|| scheduler.costs.get(&bucket.key()).cloned())
                 .flatten()
         };
         if let Err(e) = self.pool.write_tx(|tx| -> qsuite_storage::Result<()> {

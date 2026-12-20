@@ -150,6 +150,7 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         )
         .route("/curation/stats", get(curation_stats))
         .route("/curation/run", post(run_curation))
+        .route("/curation/tasks/{id}", get(get_curation_task))
         .route("/curation/runs/{id}", get(get_curation_run))
         .route("/factors/{target}/curation", get(get_factor_curation))
         .route(
@@ -659,8 +660,16 @@ struct CreateStudyBody {
 
 async fn create_study(
     State(manager): State<JobManager>,
+    axum::Extension(principal): axum::Extension<AuthPrincipal>,
     ApiJson(body): ApiJson<CreateStudyBody>,
 ) -> Result<(StatusCode, Json<StudyRecord>), ApiError> {
+    if body.set_default && principal.role != qsuite_storage::config::ApiTokenRole::Admin {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "forbidden_role",
+            "setting the default study requires admin role".into(),
+        ));
+    }
     let study = blocking(move || {
         let universe = body.universe.trim();
         let benchmark = body.benchmark.as_deref().unwrap_or_else(|| {
@@ -811,6 +820,8 @@ async fn advance_study(
 
 #[derive(Deserialize)]
 struct ListFactorsParams {
+    filter: Option<String>,
+    missing_research_after: Option<i64>,
     study_id: Option<i64>,
     segment_seq: Option<i32>,
     kind: Option<FactorKind>,
@@ -835,6 +846,14 @@ async fn list_factors(
 ) -> Result<Json<FactorPage>, ApiError> {
     let limit = page_limit(params.limit)?;
     let query = ListFactorsQuery {
+        missing_research_after: params.missing_research_after,
+        research: params
+            .filter
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| JobsError::Invalid(format!("invalid factor filter: {e}")))?
+            .unwrap_or_default(),
         study_id: params.study_id,
         segment_seq: params.segment_seq,
         kind: params.kind,
@@ -945,7 +964,7 @@ async fn curation_stats(
 async fn run_curation(
     State(manager): State<JobManager>,
     DefaultJson(body): DefaultJson<RunCurationBody>,
-) -> Result<(StatusCode, Json<CurationRunRecord>), ApiError> {
+) -> Result<(StatusCode, Json<qsuite_jobs::CurationTask>), ApiError> {
     let run = manager
         .trigger_curation(body.mode.unwrap_or(CurationRunMode::Incremental), body.wait)
         .await?;
@@ -957,24 +976,20 @@ async fn run_curation(
     Ok((status, Json(run)))
 }
 
+async fn get_curation_task(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<qsuite_jobs::CurationTask>, ApiError> {
+    Ok(Json(blocking(move || manager.get_curation_task(id)).await?))
+}
+
 async fn get_curation_run(
     State(manager): State<JobManager>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<CurationRunRecord>, ApiError> {
-    let run = blocking(move || {
-        manager
-            .get_curation_run_or_task(id)
-            .map_err(|err| match err {
-                JobsError::NotFound(_) => ApiError(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    format!("curation run #{id} not found"),
-                ),
-                other => ApiError::from(other),
-            })
-    })
-    .await?;
-    Ok(Json(run))
+    Ok(Json(
+        blocking(move || factor_store(&manager).get_curation_run(id)).await?,
+    ))
 }
 
 async fn get_factor_curation(
@@ -1675,12 +1690,7 @@ async fn reconcile_llm_request(
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
         blocking(move || {
-            let task = manager.reconcile_mining_llm_request(
-                id,
-                body.expected_state_version,
-                body.action,
-            )?;
-            manager.task_view(task.task_id)
+            manager.reconcile_mining_llm_request_view(id, body.expected_state_version, body.action)
         })
         .await?,
     ))
@@ -1799,6 +1809,7 @@ async fn worker_action(
                 .workers
                 .into_iter()
                 .find(|w| w.worker_id == id)
+                .map(WorkerView::from)
         )
     })
 }

@@ -1,5 +1,7 @@
 export type AuthState = {
-  auth_enabled: boolean;
+  enabled: boolean;
+  role: 'admin' | 'research' | 'readonly' | null;
+  via_token: boolean;
   authenticated: boolean;
   username: string | null;
 };
@@ -104,7 +106,7 @@ export interface FactorEvalSummary extends PortfolioMetrics {
   evaluated_at: string;
 }
 
-export interface YearlyMetrics extends PortfolioMetrics {
+export interface FactorYearlyMetrics extends PortfolioMetrics {
   year: number;
   trading_days: number;
 }
@@ -116,7 +118,7 @@ export interface QuantileSummary {
 }
 
 export interface FactorEvalWithDetail extends FactorEvalSummary {
-  detail: { yearly_breakdown: YearlyMetrics[]; quantiles: QuantileSummary | null };
+  detail: { yearly_breakdown: FactorYearlyMetrics[]; quantiles: QuantileSummary | null };
 }
 
 export interface FactorListItem {
@@ -426,6 +428,7 @@ export interface WorkerNode {
   total_memory_mb: number;
   active_batches: number;
   active_jobs: number[];
+  active_task_ids: number[];
   field_cache_used_mb: number;
   field_cache_limit_mb: number;
   dedup_cache_used_mb: number;
@@ -973,6 +976,24 @@ export interface FactorCurationDetail {
   folded_variants: FoldedVariantSummary[];
 }
 
+export interface CurationTask {
+  task_id: number;
+  curation_run_id: number | null;
+  mode: CurationRunMode;
+  status: BackgroundTaskStatus;
+  scanned_count: number;
+  kept_count: number;
+  dup_count: number;
+  low_quality_count: number;
+  detail: Record<string, number>;
+  stock_anchor_range: string | null;
+  etf_anchor_range: string | null;
+  elapsed_ms: number;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 export interface CurationRunRecord {
   id: number;
   mode: CurationRunMode;
@@ -1235,6 +1256,8 @@ export interface BacktestTradePage {
 }
 
 export interface BacktestTaskRequest {
+  holdings_attribution?: boolean;
+  phase?: { group_id: string; manifest_id: string; offset: number; count: number };
   start_date?: string | null;
   end_date?: string | null;
   initial_cash?: string | null;
@@ -1245,6 +1268,8 @@ export interface BacktestTaskRequest {
   dividend_tax?: string | null;
   transfer_fee_rate?: string | null;
   slippage_bps?: string | null;
+  slippage_ticks?: number | null;
+  risk_free_rate?: string | null;
   max_volume_ratio?: string | null;
   factor_bindings: BacktestFactorBinding[];
   params: Record<string, string>;
@@ -1364,6 +1389,11 @@ export interface PeriodMetrics {
   profit_loss_ratio: number | null;
   avg_daily_turnover: number | null;
   annualized_turnover: number | null;
+  avg_utilization: number | null;
+  min_utilization: number | null;
+  utilization_error: string | null;
+  total_cost_ratio: number | null;
+  trades_per_year: number | null;
   total_commission: Decimal;
   total_stamp_duty: Decimal;
   total_dividend_tax: Decimal;
@@ -1372,12 +1402,12 @@ export interface PeriodMetrics {
   reject_stats: RejectStats;
 }
 
-export interface YearlyMetrics extends PeriodMetrics {
+export interface BacktestYearlyMetrics extends PeriodMetrics {
   year: number;
 }
 
 export interface BacktestMetrics extends PeriodMetrics {
-  yearly: YearlyMetrics[];
+  yearly: BacktestYearlyMetrics[];
 }
 
 export interface DailyEquityRow {
@@ -1393,7 +1423,28 @@ export interface DailyEquityRow {
   turnover_amount: Decimal;
 }
 
+export interface HoldingsAttribution {
+  invested_days: number;
+  cap_coverage: number | null;
+  mean_circ_cap_yi: Decimal | null;
+  median_circ_cap_yi: Decimal | null;
+  cap_weights: [number, number, number, number] | null;
+  sector_coverage: number | null;
+  mean_top3_sector_weight: number | null;
+  peak_sector_weight: number | null;
+  mean_sector_count: number | null;
+  amount_coverage: number | null;
+  mean_amount_20d_wan: Decimal | null;
+  p10_amount_20d_wan: Decimal | null;
+  capacity_wan: Decimal | null;
+  capacity_limit_date: string | null;
+  capacity_limit_symbol: string | null;
+  capacity_unavailable: string | null;
+  index_exposures: Record<string, { pairs: number; correlation: number | null; beta: number | null }>;
+}
+
 export interface BacktestRunSummary {
+  holdings_attribution?: HoldingsAttribution;
   id: number;
   study_id: number | null;
   segment_seq: number | null;

@@ -404,7 +404,11 @@ fn signal_matrix_matches_factor_report_and_checks_observation_shape() {
     )
     .unwrap();
     let panel = context.panel();
-    assert_eq!(panel.loaded.numeric.len(), 1);
+    use qsuite_factor::BuiltinField::{AdjClose, Amount, CircCap};
+    assert_eq!(panel.loaded.numeric.len(), 3);
+    for field in [AdjClose, Amount, CircCap] {
+        assert!(panel.loaded.numeric.contains_key(&field));
+    }
     let mask = context.mask();
     let first = panel.eval_start_idx;
     let history = evaluate_on_panel_from(&checked, panel, mask, 0).unwrap();

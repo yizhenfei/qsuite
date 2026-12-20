@@ -1,7 +1,6 @@
 use qsuite_factor::{BuiltinField, Op, SYNTAX_OPERATORS, Shape, ValueType, dsl_typing_rules};
 use qsuite_store::DataStore;
 use serde::Serialize;
-use std::collections::BTreeSet;
 #[derive(Default, Serialize)]
 pub struct DataStoreCapabilities {
     pub available: bool,
@@ -25,6 +24,20 @@ pub struct Tables {
     pub index_info: bool,
     pub index_daily_bar: bool,
     pub index_constituent: bool,
+    pub etf_nav: bool,
+    pub daily_basic: bool,
+    pub margin_trading: bool,
+    pub money_flow: bool,
+    pub fund_share: bool,
+    pub pledge_stat: bool,
+    pub financial_report: bool,
+    pub forecast: bool,
+    pub express: bool,
+    pub index_weight: bool,
+    pub share_float: bool,
+    pub holder_trade: bool,
+    pub repurchase: bool,
+    pub holder_number: bool,
     pub daily_bar_years: Vec<i32>,
 }
 
@@ -39,11 +52,11 @@ impl DataStoreCapabilities {
                 };
             }
         };
-        let tables = manifest.tables;
+        let tables = &manifest.tables;
         let mut daily_bar_years = tables
             .daily_bar
-            .into_iter()
-            .flat_map(|daily_bar| daily_bar.partitions)
+            .iter()
+            .flat_map(|daily_bar| &daily_bar.partitions)
             .map(|partition| partition.year)
             .collect::<Vec<_>>();
         daily_bar_years.sort_unstable();
@@ -52,25 +65,27 @@ impl DataStoreCapabilities {
         let index_daily_bar = tables.index_daily_bar.is_some();
         let mut available_index_universes = Vec::new();
         let mut available_benchmarks = Vec::new();
-        if index_constituent && let Ok(rows) = store.read_index_constituent() {
-            available_index_universes = rows
-                .into_iter()
-                .map(|row| row.index_id.to_string())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
+        let mut error = None;
+        if tables.security_info.is_some() && index_daily_bar {
+            match store.published_index_info(&manifest) {
+                Ok(rows) => {
+                    for row in rows {
+                        if index_constituent && row.universe_start().is_some() {
+                            available_index_universes.push(row.index_id.to_string());
+                        }
+                        if row.daily_start.is_some() && row.daily_end.is_some() {
+                            available_benchmarks.push(row.index_id.to_string());
+                        }
+                    }
+                }
+                Err(e) => error = Some(e.to_string()),
+            }
         }
-        if index_daily_bar && let Ok(rows) = store.read_index_daily_bar() {
-            available_benchmarks = rows
-                .into_iter()
-                .map(|row| row.index_id.to_string())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-        }
+        available_index_universes.sort_unstable();
+        available_benchmarks.sort_unstable();
         Self {
             available: true,
-            error: None,
+            error,
             schema_version: Some(manifest.schema_version),
             calendar_start_date: Some(manifest.calendar_start_date),
             latest_trade_date: Some(manifest.latest_trade_date),
@@ -84,6 +99,20 @@ impl DataStoreCapabilities {
                 index_info: tables.index_info.is_some(),
                 index_daily_bar,
                 index_constituent,
+                etf_nav: tables.etf_nav.is_some(),
+                daily_basic: tables.daily_basic.is_some(),
+                margin_trading: tables.margin_trading.is_some(),
+                money_flow: tables.money_flow.is_some(),
+                fund_share: tables.fund_share.is_some(),
+                pledge_stat: tables.pledge_stat.is_some(),
+                financial_report: tables.financial_report.is_some(),
+                forecast: tables.forecast.is_some(),
+                express: tables.express.is_some(),
+                index_weight: tables.index_weight.is_some(),
+                share_float: tables.share_float.is_some(),
+                holder_trade: tables.holder_trade.is_some(),
+                repurchase: tables.repurchase.is_some(),
+                holder_number: tables.holder_number.is_some(),
                 daily_bar_years,
             }),
             available_index_universes,

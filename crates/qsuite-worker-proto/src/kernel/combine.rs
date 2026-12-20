@@ -1,6 +1,6 @@
 use super::*;
 use qsuite_combine::{
-    CombineInputFactor, predict_on_view_with_runtime, run_combine_with_progress, signal_matrix,
+    CombineInputFactor, predict_on_view_with_runtime, run_combine_with_lease, signal_matrix,
 };
 use qsuite_core::TradeDate;
 
@@ -50,18 +50,24 @@ impl KernelSession<'_> {
                 })
             })
             .collect::<Result<Vec<_>, ProtoError>>()?;
-        let lease = self.lease_external(self.pool.num_threads(), stop)?;
-        let threads = lease.as_ref().map_or_else(
-            || self.pool.effective_threads(),
-            ExternalThreadLease::threads,
-        );
-        let (panel_scope, mut report) = run_combine_with_progress(
+        let (panel_scope, mut report) = run_combine_with_lease(
             self.data,
             &inputs,
             &eval,
             &req.combine_config,
             self.lgbm_library_path,
-            Some(threads),
+            || {
+                let lease = self
+                    .broker
+                    .map(|b| b.lease_external(self.pool.num_threads(), stop))
+                    .transpose()
+                    .map_err(|_| qsuite_combine::CombineError::Cancelled)?;
+                let threads = lease.as_ref().map_or_else(
+                    || self.pool.effective_threads(),
+                    ExternalThreadLease::threads,
+                );
+                Ok((Some(threads), lease))
+            },
             || stop.load(Ordering::Acquire),
             Some(&mut |event| {
                 if let Some(callback) = &mut progress {

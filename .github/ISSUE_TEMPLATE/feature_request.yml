@@ -8,7 +8,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        可信增强需求先入 `status:needs-design`，由研发认领并落盘设计。低风险优化由研发自主实施，其余高风险或待决方案挂起至 `status:design-review`。审批与改稿意见仅在绑定的独立审阅对话提交，工单评论不触发审批。
+        本增强单默认由研发自主调查、验证并决策推进，仅遇超权限边界才经唯一审阅对话提交人工，工单评论不作为审批依据。
 
   - type: textarea
     id: motivation

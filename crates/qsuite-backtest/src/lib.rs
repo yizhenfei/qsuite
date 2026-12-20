@@ -1,4 +1,5 @@
 pub mod account;
+mod attribution;
 pub mod broker;
 pub mod config;
 pub mod corporate_action;
@@ -10,7 +11,9 @@ pub mod order;
 pub mod report;
 
 pub use account::{Account, FillFees, Position, PositionLot};
-pub use config::{BacktestConfig, DailyFactorTable, DividendTaxMode, StampDutyMode};
+pub use config::{
+    BacktestConfig, DailyFactorTable, DividendTaxMode, RiskFreeDailyMethod, StampDutyMode,
+};
 pub use corporate_action::{CorporateActionEvent, DelistEvent, SettlementEvent};
 pub use engine::{BacktestEngine, BacktestResult};
 pub use error::BacktestError;

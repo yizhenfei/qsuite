@@ -19,6 +19,7 @@ description: >-
    - 所有测试必须在独立工作区沙盒中执行：优先使用 [init-dev-home.sh](../../../scripts/init-dev-home.sh)（按场景加 `--empty-db`、`--writable-market` 或 `--empty-market`，并用 `--bind 127.0.0.1:<空闲端口>` 避开默认端口冲突），或在 `mktemp -d` 临时目录下构造最小合成行情与独立 `qsuited.toml`。
    - **绝对禁止**读写 `~/.config/qsuite/prod.toml`、`~/.local/share/qsuite` 或终止本机常驻生产 `qsuited` 进程；测试结束后必须清理自己拉起的临时 `qsuited` / `qworker` 子进程。
 3. **状态流转统一走脚本**：所有标签切换与结单动作一律通过 [gh-issue-flow.sh](../../../scripts/gh-issue-flow.sh) 执行，禁止手写 `gh issue edit` 留下双 `status:*` 脏状态。首次在新仓库启用前可运行 `scripts/gh-issue-flow.sh sync-labels` 幂等同步标签。
+4. **验收平台口径**：依 [README#目标平台](../../../README.md#目标平台)，**Linux x86_64** 是唯一正式运行与验收平台；DevBox 上需要 `release` 二进制或对账联调验证时，执行 `qsuite-ops build-release` / `qsuite-ops reconcile-release`。**macOS** 仅作本地开发平台，不作为 CI 或自动化 QA 验收门禁；除非人工审阅裁决对具体工单明确要求 macOS 实测，否则不得因缺少 macOS 环境而阻塞或挂起工单。
 
 ---
 
@@ -48,6 +49,7 @@ printf 'claim status=%s, session directory=%s\n' "$qa_claim_status" "$qa_claim_d
 - 认领后执行 `gh issue view <id> --comments`，以本次认领的提测轮次与目标提交为验收对象。后续命令中的 `/absolute/qa-session/claim` 均替换为实际凭据文件路径。
 - 保留一份支持本协议的脚本绝对路径。若测试 worktree 需要检出旧提交，继续使用该脚本操作工单，防止旧版脚本绕过凭据检查。
 - 记录原单的复现步骤、预期不变量，以及 RD 在 `ready-for-qa` 评论中标注的修复/交付 `commit=<sha>`。
+- QA 验收自主设计工单时，须同步核查研发留证中的调研实测依据与风险边界判断是否成立，并对用户明确提出的修改意见逐条核验落实证据。验收过程兼容既有可信历史记录，仅因工单引入新功能、新参数或较大改动不得要求补办人工设计审批。
 - 仅针对增强类工单执行设计合规核验，逐项核对交付提交中的最新版设计文档及其 SHA-256 校验值，确认 `approval_source` 取值为 human 或 autonomous，同时核查决策依据与最小验收样例是否完整可复现，追溯历史记录时仅采信指向同一文档且来源与校验一致的可信成对留痕。
 - 若核查发现工单已触及人工风险边界却由研发自主放行、实际交付文档版本与已批准记录不符，或缺少有效审批结论，一律不得放行。若当前已认领该工单，须先释放验收锁，再执行 `scripts/gh-issue-flow.sh needs-human <id> --body-file summary.md` 将工单升级转交人工裁决并附明异常原因。
 - 同一工单触发二次验收打回时，须将问题证据、受影响范围、备选方案、推荐利弊与待决问题的 Markdown 建议书原文写入验收报告，交由独立审阅窗口集中收件，绝不在验收对话中等待审批。

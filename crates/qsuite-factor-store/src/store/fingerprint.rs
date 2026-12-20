@@ -87,21 +87,15 @@ impl FactorStore {
         Ok(())
     }
 
-    pub(super) fn write_fingerprints(
-        tx: &Connection,
-        blobs_dir: &Path,
-        batch: &[(i64, &FactorFingerprint)],
-    ) -> Result<()> {
-        let mut prepared = Vec::with_capacity(batch.len());
-        for &(factor_id, fp) in batch {
-            let sha = Self::prepare_fingerprint_blob_in(blobs_dir, fp)?;
-            prepared.push((factor_id, fp, sha));
-        }
-        let refs: Vec<(i64, &FactorFingerprint, &str)> = prepared
-            .iter()
-            .map(|(id, fp, sha)| (*id, *fp, sha.as_str()))
-            .collect();
-        Self::write_prepared_fingerprints_in(tx, &refs)
+    fn fingerprint_metadata(
+        &self,
+        query: impl FnOnce(&Connection) -> Result<Vec<FingerprintMetadata>>,
+    ) -> Result<Vec<FingerprintMetadata>> {
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let tx = conn.transaction()?;
+        query(&tx)
     }
 
     pub fn list_accepted_fingerprints(
@@ -118,23 +112,23 @@ impl FactorStore {
         study_id: i64,
         fp_config_hash: &str,
     ) -> Result<Vec<(i64, FactorFingerprint)>> {
-        let Some(mut conn) = self.open_ro_if_exists()? else {
-            return Ok(Vec::new());
-        };
-        let tx = conn.transaction()?;
-        let mut stmt = tx.prepare(
-            "SELECT fp.* FROM factor_fingerprints fp
-            JOIN factors f ON f.id = fp.factor_id
-            JOIN study_factors sf ON sf.factor_id=f.id WHERE sf.study_id=?2 AND f.kind='expr' AND sf.status = 'accepted' AND fp.fp_config_hash = ?1
-            ORDER BY f.id ASC",
-        )?;
-        let mut rows = stmt.query(params![fp_config_hash, study_id])?;
+        let metadata = self.fingerprint_metadata(|db| {
+            let mut stmt = db.prepare(
+                "SELECT fp.* FROM factor_fingerprints fp
+                 JOIN factors f ON f.id = fp.factor_id
+                 JOIN study_factors sf ON sf.factor_id=f.id
+                 WHERE sf.study_id=?2 AND f.kind='expr' AND sf.status='accepted'
+                 AND fp.fp_config_hash=?1 ORDER BY f.id",
+            )?;
+            Ok(stmt
+                .query_map(params![fp_config_hash, study_id], FingerprintMetadata::read)?
+                .collect::<rusqlite::Result<_>>()?)
+        })?;
         let blobs_dir = self.blobs_dir();
-        let mut fingerprints = Vec::new();
-        while let Some(row) = rows.next()? {
-            fingerprints.push((row.get("factor_id")?, read_fingerprint(row, &blobs_dir)?));
-        }
-        Ok(fingerprints)
+        metadata
+            .into_iter()
+            .map(|meta| meta.load(&blobs_dir)?.decode())
+            .collect()
     }
 
     pub fn visit_accepted_fingerprints(
@@ -160,35 +154,39 @@ impl FactorStore {
         if ids.is_empty() {
             return Ok(());
         }
-        let Some(mut conn) = self.open_ro_if_exists()? else {
-            return Ok(());
-        };
-        let tx = conn.transaction()?;
-        let blobs_dir = self.blobs_dir();
         let ids: Vec<_> = ids
             .iter()
             .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        for chunk in ids.chunks(900) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            let mut stmt = tx.prepare(&format!(
-                "SELECT fp.* FROM factor_fingerprints fp JOIN factors f ON f.id=fp.factor_id
-                 JOIN study_factors sf ON sf.factor_id=f.id WHERE sf.study_id={study_id} AND f.kind='expr' AND sf.status='accepted' AND fp.fp_config_hash=? AND fp.security_count=?
-                 AND fp.sample_days=? AND fp.factor_id IN ({placeholders})
-                 ORDER BY fp.factor_id"
-            ))?;
-            stmt.raw_bind_parameter(1, fp_config_hash)?;
-            stmt.raw_bind_parameter(2, security_count)?;
-            stmt.raw_bind_parameter(3, sample_days)?;
-            for (index, id) in chunk.iter().enumerate() {
-                stmt.raw_bind_parameter(index + 4, id)?;
+        let metadata = self.fingerprint_metadata(|db| {
+            let mut metadata = Vec::new();
+            for chunk in ids.chunks(900) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let mut stmt = db.prepare(&format!(
+                    "SELECT fp.* FROM factor_fingerprints fp JOIN factors f ON f.id=fp.factor_id
+                     JOIN study_factors sf ON sf.factor_id=f.id WHERE sf.study_id={study_id} AND f.kind='expr' AND sf.status='accepted' AND fp.fp_config_hash=? AND fp.security_count=?
+                     AND fp.sample_days=? AND fp.factor_id IN ({placeholders})
+                     ORDER BY fp.factor_id"
+                ))?;
+                stmt.raw_bind_parameter(1, fp_config_hash)?;
+                stmt.raw_bind_parameter(2, security_count)?;
+                stmt.raw_bind_parameter(3, sample_days)?;
+                for (index, id) in chunk.iter().enumerate() {
+                    stmt.raw_bind_parameter(index + 4, id)?;
+                }
+                let mut rows = stmt.raw_query();
+                while let Some(row) = rows.next()? {
+                    metadata.push(FingerprintMetadata::read(row)?);
+                }
             }
-            let mut rows = stmt.raw_query();
-            while let Some(row) = rows.next()? {
-                visit(row.get("factor_id")?, read_fingerprint(row, &blobs_dir)?);
-            }
+            Ok(metadata)
+        })?;
+        let blobs_dir = self.blobs_dir();
+        for meta in metadata {
+            let (id, fp) = meta.load(&blobs_dir)?.decode()?;
+            visit(id, fp);
         }
         Ok(())
     }
@@ -253,13 +251,6 @@ impl FactorStore {
     }
 }
 
-pub(super) fn read_fingerprint(
-    row: &rusqlite::Row<'_>,
-    blobs_dir: &Path,
-) -> Result<FactorFingerprint> {
-    Ok(RawFingerprintRow::read(row, blobs_dir)?.decode()?.1)
-}
-
 #[derive(Debug)]
 pub struct RawFingerprintRow {
     pub factor_id: i64,
@@ -275,8 +266,24 @@ pub struct RawFingerprintRow {
     pub compressed_blob: Vec<u8>,
 }
 
-impl RawFingerprintRow {
-    fn read(row: &rusqlite::Row<'_>, blobs_dir: &Path) -> Result<Self> {
+// Only these owned fields cross the read-transaction boundary. Load and
+// verify the immutable blob after returning the reader to the pool.
+pub(super) struct FingerprintMetadata {
+    factor_id: i64,
+    fp_config_hash: String,
+    data_latest_date: String,
+    start_date: String,
+    end_date: String,
+    universe: String,
+    neutralize: String,
+    sample_days: usize,
+    security_count: usize,
+    coverage_ratio: f64,
+    blob_sha256: String,
+}
+
+impl FingerprintMetadata {
+    pub(super) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             factor_id: row.get("factor_id")?,
             fp_config_hash: row.get("fp_config_hash")?,
@@ -288,12 +295,28 @@ impl RawFingerprintRow {
             sample_days: row.get("sample_days")?,
             security_count: row.get("security_count")?,
             coverage_ratio: row.get("coverage_ratio")?,
-            compressed_blob: qsuite_storage::blobs::read_blob(
-                blobs_dir,
-                &row.get::<_, String>("blob_sha256")?,
-            )?,
+            blob_sha256: row.get("blob_sha256")?,
         })
     }
+
+    pub(super) fn load(self, blobs_dir: &Path) -> Result<RawFingerprintRow> {
+        Ok(RawFingerprintRow {
+            factor_id: self.factor_id,
+            fp_config_hash: self.fp_config_hash,
+            data_latest_date: self.data_latest_date,
+            start_date: self.start_date,
+            end_date: self.end_date,
+            universe: self.universe,
+            neutralize: self.neutralize,
+            sample_days: self.sample_days,
+            security_count: self.security_count,
+            coverage_ratio: self.coverage_ratio,
+            compressed_blob: qsuite_storage::blobs::read_blob(blobs_dir, &self.blob_sha256)?,
+        })
+    }
+}
+
+impl RawFingerprintRow {
     pub fn decode(self) -> Result<(i64, FactorFingerprint)> {
         let Self {
             factor_id,
@@ -348,30 +371,32 @@ impl FactorStore {
         if factor_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(mut conn) = self.open_ro_if_exists()? else {
-            return Ok(Vec::new());
-        };
-        let tx = conn.transaction()?;
+        let metadata = self.fingerprint_metadata(|db| {
+            let mut output = Vec::new();
+            for ids in factor_ids.chunks(500) {
+                let params = vec!["?"; ids.len()].join(",");
+                let mut stmt = db.prepare_cached(&format!(
+                    "SELECT factor_id, fp_config_hash, data_latest_date, start_date, end_date,
+                            universe, neutralize, sample_days, security_count, coverage_ratio, blob_sha256
+                     FROM factor_fingerprints WHERE fp_config_hash=?1 AND factor_id IN ({params})
+                     ORDER BY factor_id ASC"
+                ))?;
+                stmt.raw_bind_parameter(1, fp_config_hash)?;
+                for (index, id) in ids.iter().enumerate() {
+                    stmt.raw_bind_parameter(index + 2, id)?;
+                }
+                let mut rows = stmt.raw_query();
+                while let Some(row) = rows.next()? {
+                    output.push(FingerprintMetadata::read(row)?);
+                }
+            }
+            Ok(output)
+        })?;
         let blobs_dir = self.blobs_dir();
-        let mut output = Vec::new();
-        for ids in factor_ids.chunks(500) {
-            let params = vec!["?"; ids.len()].join(",");
-            let mut stmt = tx.prepare_cached(&format!(
-                "SELECT factor_id, fp_config_hash, data_latest_date, start_date, end_date,
-                        universe, neutralize, sample_days, security_count, coverage_ratio, blob_sha256
-                 FROM factor_fingerprints WHERE fp_config_hash=?1 AND factor_id IN ({params})
-                 ORDER BY factor_id ASC"
-            ))?;
-            stmt.raw_bind_parameter(1, fp_config_hash)?;
-            for (index, id) in ids.iter().enumerate() {
-                stmt.raw_bind_parameter(index + 2, id)?;
-            }
-            let mut rows = stmt.raw_query();
-            while let Some(row) = rows.next()? {
-                output.push(RawFingerprintRow::read(row, &blobs_dir)?);
-            }
-        }
-        Ok(output)
+        metadata
+            .into_iter()
+            .map(|meta| meta.load(&blobs_dir))
+            .collect()
     }
 }
 

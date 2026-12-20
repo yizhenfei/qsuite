@@ -140,12 +140,15 @@ impl Client {
         let mut initial = true;
         loop {
             match value["status"].as_str() {
-                Some("succeeded" | "completed" | "ready" | "paused") => return Ok(value),
+                Some("succeeded" | "completed" | "ready") => return Ok(value),
                 Some(
                     "running" | "queued" | "pending" | "compiling" | "canceling" | "cancelling"
                     | "pausing" | "submitted",
                 ) => {}
                 None if initial => {}
+                Some(status @ ("paused" | "cancelled" | "canceled")) => {
+                    return Err(format!("{path} {status}").into());
+                }
                 Some("failed") => {
                     for field in ["diagnostics", "compiler_output"] {
                         if let Some(v) = value.get(field) {

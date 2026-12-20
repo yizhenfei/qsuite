@@ -14,6 +14,7 @@ mod fingerprint_tests;
 mod health;
 mod metrics;
 pub use health::SignalHealthSummary;
+mod research;
 mod sim;
 mod timing;
 mod universe;
@@ -439,20 +440,24 @@ fn build_report(
     config: &EvalConfig,
 ) -> FactorEvalReport {
     let summary = summary_config(context, config, &sample.dates, sim.daily.len(), warmup_days);
+    let rank_ic = metrics::ic_summary(
+        sim.ic.iter().map(|r| r.rank_ic).collect(),
+        config.ic_horizon,
+    );
+    let quantiles = config.quantiles.then(|| metrics::quantiles(sim.quantiles));
+    let research = research::summarize(context, sample, config, &rank_ic, quantiles.as_ref());
     FactorEvalReport {
+        research: Some(research),
         expr_hash,
         eval_config_hash: fingerprint(&summary, &params),
         param_overrides_json: serde_json::to_string(&params).expect("serializable parameters"),
         config: summary,
         ic: metrics::ic_summary(sim.ic.iter().map(|r| r.ic).collect(), config.ic_horizon),
-        rank_ic: metrics::ic_summary(
-            sim.ic.iter().map(|r| r.rank_ic).collect(),
-            config.ic_horizon,
-        ),
+        rank_ic,
         portfolio: metrics::portfolio(&sim.daily, config.booksize, true),
         constraints: sim.constraints,
         yearly_breakdown: metrics::yearly(&sim.daily, config.booksize),
-        quantiles: config.quantiles.then(|| metrics::quantiles(sim.quantiles)),
+        quantiles,
         daily: sim.daily,
         ic_series: sim.ic,
     }

@@ -6,7 +6,7 @@ description: Execute the QSuite GitHub issue RD workflow for trusted enhancement
 # QSuite GitHub Issue RD 工作流（双轨：需求设计与落地 + 缺陷修复）
 
 本 Skill 定义 RD Agent 在 `qsuite` 仓库中消费 GitHub Issue 队列的标准闭环，统一覆盖两类工单：
-- 增强需求（enhancement）按设计、风险分流审批、开发测试与 QA 复核推进，低风险可自主留证，越界转人工。
+- 增强需求（enhancement）默认由研发调查验证并自主决策，先留证再开发，越界转人工。
 - **缺陷修复（`bug`）**：先红复现 → 同族排查与彻底修复 → 离线回归测试 → 移交独立 QA 验收。
 
 ## 0. 权责红线与协作分工（强制遵守）
@@ -46,21 +46,15 @@ description: Execute the QSuite GitHub issue RD workflow for trusted enhancement
 
 ## 2. 设计与分流
 
-所有增强单均先认领并将设计保存至 `docs/design/*.md`，不得凭提单角色放行。文档须包含问题证据、受影响范围、选项与推荐利弊、待决问题、验收样例与回滚方案。重要界面或交互须先附可预览原型。
+1. 认领可信增强单后先通读目标、历史上下文与用户约束，全面调研代码、同类实现及可用资料，遵循 [工单自主设计与集中审阅](../../../docs/design/rd-design-decisions.md) 完成多路线比较与必要实测或原型验证，选定可验证、可回退的方案。
+2. 将最终设计落盘至 `docs/design/*.md`，重要界面交互先提供可预览原型。严格按下方结构撰写证据报告，写清实测结果、备选淘汰理由及最小可执行验收，将已验证事实与后续计划分开记录，严禁残留模板占位符或虚构实验数据。
+3. 方案风险可控且未越界时，默认执行 `scripts/gh-issue-flow.sh submit-design <id> --doc docs/design/<topic>.md --autonomous --reason "<风险评估与授权依据>" --body-file summary.md` 完成留证并直接进入实现与自测，同时在记录中保留用户原始约束与可恢复的文档、分支链接。
+4. 仅在穷尽安全替代方案后仍触及核心架构、数据安全、重大支出、目标冲突或指定确认五类边界时，补齐人工审阅四节并执行 `scripts/gh-issue-flow.sh submit-design <id> --doc docs/design/<topic>.md --body-file summary.md` 挂起，需要人工裁决时执行 `scripts/gh-issue-flow.sh needs-human <id> --body-file summary.md`。
+5. 挂起后禁止反复追问或私自推进，立即按队列继续处理下一单。
 
-按风险边界执行三路分流。
-
-- 低风险优化仅限既定架构内语义不变、可验证可回滚的改动。留存理由并保留认领继续开发。待审或要求人工复审的单据严禁转自主。
-
-`scripts/gh-issue-flow.sh submit-design <id> --doc docs/design/<topic>.md --autonomous --reason "<风险评估与授权依据>" --body-file summary.md`
-
-- 涉及架构职责或基础设施变更、新增用户功能、重要界面交互、数据安全风险、精度一致性或业务口径变更、重大成本、重大歧义或明确要求确认时须挂起。将完整 Markdown 建议书原文（含问题证据、受影响范围、选项利弊、待决问题、方案或原型链接、版本及可恢复文档分支提交）写入 `summary.md`，不得只提供本机路径。
-
-`scripts/gh-issue-flow.sh submit-design <id> --doc docs/design/<topic>.md --body-file summary.md`
-
-- 遇规范冲突或越权硬阻塞，同样将完整建议书原文写入 `summary.md` 后挂起裁决。
-
-`scripts/gh-issue-flow.sh needs-human <id> --body-file summary.md`
+- `## 背景与影响`、`## 调查与验证`、`## 推荐方案`、`## 验收与回退`
+- `## 决策边界`、`## 可选方案`、`## 无法自主决定的原因`、`## 请你决定`（仅人工审阅，边界只填上述一类，方案至少两个列表项，最后只提一个带问号的问题）
+- `## 用户意见落实`（有明确反馈时）
 
 ---
 
@@ -68,9 +62,9 @@ description: Execute the QSuite GitHub issue RD workflow for trusted enhancement
 
 - 恢复挂起或退回工单时，先从工单记录的分支或提交还原设计文档与原型。
 - 核对最新主线，检查文档 SHA-256、12 位版本与有效授权记录完全匹配后再动工。
-- 按已批准设计与验收样例完成实现，并补齐边界条件测试。
+- 按有效设计与验收样例完成实现，并补齐边界条件测试。
 - 实施期间若方案变更或超出已批准范围，立即更新文档并重新分流。
-- 退回重做或裁决回流的增强单改稿后必须重新提交人工复审，不得转自主批准。
+- 收到改稿意见或重新评估通知时，先重读工单原文、原设计版本及全部历史反馈，逐条核验明确意见并补充实测证据。新版本须重新走完整留证流程，并附带“用户意见落实”逐项对照。凡此前明确要求复审的单据，修改后仍须提交人工确认。严禁擅自回收已提交审阅的工单。
 - 工单变更须在独立工作区和独立分支开发，经独立 QA 验收后合入主线，严禁伪装为直接变更。非工单改动按原有设计确认并完成自测后，即可正常提交并合入主线，无需补建工单或采用特殊提交格式。向远端推送须经授权，推送仅触发 CI 流水线。
 - 禁止在研发对话中直接执行人工审批或修改审阅状态。
 
@@ -79,7 +73,7 @@ description: Execute the QSuite GitHub issue RD workflow for trusted enhancement
 ## 4. 缺陷复现与修复（`bug`）
 
 1. **原子锁单与基线对齐**：执行 `scripts/gh-issue-flow.sh claim <id>` 并对齐最新 `origin/main`；如为 `status:reopened`，务必先精读底部最新一条 `verify-fail` 实测反馈。
-2. 原契约下的缺陷继续正常开发修复，不要求额外编写增强设计。若修复过程涉及语义取舍、架构边界风险或技术决策冲突，须立即停止本单并执行 `scripts/gh-issue-flow.sh needs-human <id> --body-file summary.md` 挂起转人工裁决，若两次独立验收打回升级本身已转入人工裁决则不要重复调用 `scripts/gh-issue-flow.sh needs-human <id> --body-file summary.md`，待独立审阅对话给出明确决定并解除挂起后再回到修复流程。
+2. 处理一般缺陷时应主动复现并定位根因，准确区分环境缺失、测试脚本故障与真实的产品或架构取舍，不因排障受阻轻易挂起。只有当修复方案确实触及无法安全规避的五类人工边界时，才按规范提交完整裁决材料，同时严格维持独立 QA 验收与二次打回裁决规则不变。
 3. **先红复现（Red）**：先通过新增单元/集成测试或隔离沙盒命令稳定复现原问题并确认根因，禁止凭猜测盲改。
    - 若缺陷由外部研究仓库通过 `qsuite-research` 提报（附远程 `qsuite` CLI 命令与环境快照），须先将其转化为本机隔离沙盒（`scripts/init-dev-home.sh`）或离线测试稳定复现。
 4. **同族排查与彻底修复（Green）**：
@@ -103,6 +97,7 @@ cargo nextest run
 - 若修改涉及文档测试或未覆盖的 doctest，补充运行 `cargo test --doc`；
 - 若修改涉及 `web/` 前端代码或接口契约，同步运行 `scripts/qa-check.sh web`；
 - 若修改涉及 `tools/jq_reconcile/`，同步运行 `scripts/qa-check.sh reconcile`。
+- 涉及 `release` 优化、数值精度或真实服务对账联调的改动，在 DevBox 上可对本单工作区运行 `qsuite-ops build-release` / `qsuite-ops reconcile-release`；依 [README#目标平台](../../../README.md#目标平台)，正式验收与 CI 仅针对 **Linux x86_64**，不要将 macOS 作为阻塞性验收要求。
 
 提测前须确认全量必跑测试与验收样例均已通过。若为增强需求，还须核对实际生效设计文档的最新版本编号与 SHA-256 校验值、有效审批来源与依据留证均已完备，且不存在未经重新分流复审的重大改动或设计变更。普通缺陷按原契约完成修复与验证即可，无需额外补齐增强设计，核验无误后执行下方提测移交。
 

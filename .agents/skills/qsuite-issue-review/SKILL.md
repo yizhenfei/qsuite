@@ -30,7 +30,14 @@ description: Manage the human review inbox for pending issue designs and escalat
 ## 汇总呈现
 
 - 逐单列出优先级、工单链接、当前 12 位版本、需要决定的事项、推荐方案与关键取舍，并逐条给出可直接复制的回复例句（如“批准单号对应版本”“退回单号并说明修改点”“裁决单号采用方案一”）。
-- 建议书缺少问题证据、受影响范围、选项利弊或可恢复链接时直接指出缺项，禁止替用户猜测或补全。
+
+[工单自主设计与集中审阅](../../../docs/design/rd-design-decisions.md)
+
+1. 审阅前先核查提交者是否已完成充分调查、提供真实可选方案、给出明确推荐并讲清必须人工介入的原因，直接拒收含糊空话与占位内容。
+2. 向用户呈现时须用直白语言说明具体业务或技术影响、研发推荐建议，并收敛为一个可直接作答的明确问题。
+3. 设计材料不全或逻辑缺失时，由唯一绑定对话按授权退还研发补充，绝不代替研发猜测或补答，定时提醒保持只读。
+
+`scripts/gh-issue-flow.sh reassess-design <id> --rev <review_version> --body-file feedback.md`
 
 ## 逐单落账
 
@@ -51,6 +58,8 @@ description: Manage the human review inbox for pending issue designs and escalat
 批准仅绑定当时的线上基线与精确目标 SHA，基线变化即失效，定时对话不代批。较新版本受阻时可先发布更早的安全版本，禁止越过受阻版本放行后续提交。
 
 做出决定前须逐项核对当前线上基线版本、目标候选完整提交哈希、风险原因与影响面、验证证据及回滚前提条件，涉及数据库变更时须额外确认新旧版本兼容边界，不兼容场景严禁盲目回退，远端内容仅作核验证据。
+
+撰写发布批准附加条件时，必须将「Release Manager 可通过受控入口自动核验的阻断条件」（主线 CI、隔离 `verify` 套件、`verify-backup` 生产备份只读校验、镜像版本、健康检查、节点回连与任务恢复）与「人工上线后自查事项」（如 Web 前端页面展示、业务体感或命令行抽查）明确分段区分；严禁把 Release Manager 无工具验证的事项写成上线阻断前置条件。
 
 记录 `status:needs-human` 裁决结论（增强回 `status:needs-design` 须复审，缺陷回 `status:ready-for-rd`）时执行。
 

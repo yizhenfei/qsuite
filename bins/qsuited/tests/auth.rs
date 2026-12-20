@@ -422,28 +422,58 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
             .1
     );
 
+    let mut create = json!({
+        "name": "rbac_status_guard",
+        "universe": "000300.SH",
+        "neutralize": "sector",
+        "segments": [
+            {"name": "train", "start_date": "2024-01-02", "end_date": "2024-06-28"},
+            {"name": "holdout", "start_date": "2024-07-01", "end_date": "2024-12-31"}
+        ],
+        "phases": [
+            {"phase_kind": "factor_mining", "segment_seq": 1},
+            {"phase_kind": "holdout_audit", "segment_seq": 2}
+        ]
+    });
+    create["set_default"] = json!(true);
+    let mut admin_input = create.clone();
+    admin_input["name"] = json!("admin_default");
+    let (admin_status, default) =
+        bearer_body(&router, "POST", "/api/studies", &admin, "", admin_input).await;
+    assert_eq!(admin_status, 201);
+    assert_eq!(default["is_default"], true);
+    let (status, denied) = bearer_body(
+        &router,
+        "POST",
+        "/api/studies",
+        &research,
+        "",
+        create.clone(),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(denied["error"]["code"], "forbidden_role");
+    create["set_default"] = json!(false);
     let (status, created) = bearer_body(
         &router,
         "POST",
         "/api/studies",
         &research,
         "",
-        json!({
-            "name": "rbac_status_guard",
-            "universe": "000300.SH",
-            "neutralize": "sector",
-            "segments": [
-                {"name": "train", "start_date": "2024-01-02", "end_date": "2024-06-28"},
-                {"name": "holdout", "start_date": "2024-07-01", "end_date": "2024-12-31"}
-            ],
-            "phases": [
-                {"phase_kind": "factor_mining", "segment_seq": 1},
-                {"phase_kind": "holdout_audit", "segment_seq": 2}
-            ]
-        }),
+        create.clone(),
     )
     .await;
     assert_eq!(status, 201, "{created}");
+    assert_eq!(created["is_default"], false);
+    let (_, unchanged) = bearer(
+        &router,
+        "GET",
+        &format!("/api/studies/{}", default["id"]),
+        &admin,
+        "",
+    )
+    .await;
+    assert_eq!(unchanged["study"]["is_default"], true);
     let study_url = format!("/api/studies/{}", created["id"]);
 
     let (status, updated) = bearer_body(

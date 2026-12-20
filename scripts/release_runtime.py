@@ -98,6 +98,100 @@ except Exception:
 """
 
 
+BACKUP_VERIFY = r"""
+import hashlib,json,os,re,sqlite3,sys,time
+from datetime import datetime,timezone
+from pathlib import Path
+root=Path('/data/qsuite/backups')
+def fail(reason):
+    print(json.dumps(dict(status='error',reason=reason)))
+    sys.exit(1)
+try:
+    daily_dir=root/'daily'
+    if not daily_dir.is_dir() or daily_dir.is_symlink():
+        fail('daily_backup_dir_missing')
+    candidates=sorted(
+        p for p in daily_dir.iterdir()
+        if re.fullmatch(r'qsuite-\d{4}-\d{2}-\d{2}\.db',p.name)
+        and not p.is_symlink() and p.is_file()
+    )
+    if not candidates:
+        fail('no_daily_backup_found')
+    backup=candidates[-1]
+    if Path(str(backup)+'-wal').exists():
+        fail('backup_wal_sidecar_present')
+    weekly_latest=None
+    weekly_dir=root/'weekly'
+    if weekly_dir.is_dir() and not weekly_dir.is_symlink():
+        weeklies=sorted(
+            p for p in weekly_dir.iterdir()
+            if re.fullmatch(r'qsuite-\d{4}-W\d{2}\.db',p.name)
+            and not p.is_symlink() and p.is_file()
+        )
+        if weeklies:
+            w=weeklies[-1]
+            ws=os.stat(w)
+            weekly_latest=dict(
+                name=w.name,
+                size_bytes=ws.st_size,
+                mtime_utc=datetime.fromtimestamp(ws.st_mtime,timezone.utc).isoformat().replace('+00:00','Z'),
+            )
+    st=os.stat(backup)
+    before=(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)
+    h=hashlib.sha256()
+    with backup.open('rb') as stream:
+        while chunk:=stream.read(1048576):
+            h.update(chunk)
+    digest=h.hexdigest()
+    conn=sqlite3.connect(backup.resolve().as_uri()+'?mode=ro&immutable=1',uri=True,timeout=5)
+    try:
+        conn.execute('PRAGMA query_only=ON')
+        try:
+            check=conn.execute('PRAGMA integrity_check').fetchall()
+        except sqlite3.DatabaseError:
+            fail('integrity_check_failed')
+        if check!=[('ok',)]:
+            fail('integrity_check_failed')
+        tables={row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        migrations={}
+        if 'schema_migrations' in tables:
+            for ns,max_ver,cnt in conn.execute(
+                'SELECT namespace,max(version),count(*) FROM schema_migrations GROUP BY namespace ORDER BY namespace'
+            ):
+                migrations[str(ns)]=dict(max_version=int(max_ver),count=int(cnt))
+        core_counts={}
+        for table in ('studies','strategies','factors','jobs','backtest_runs','tasks','maintenance_events'):
+            if table in tables:
+                core_counts[table]=int(conn.execute('SELECT count(*) FROM '+table).fetchone()[0])
+    finally:
+        conn.close()
+    after_st=os.stat(backup)
+    after=(after_st.st_dev,after_st.st_ino,after_st.st_size,after_st.st_mtime_ns)
+    if after!=before:
+        fail('backup_changed_during_verification')
+    now=time.time()
+    print(json.dumps(dict(
+        status='ok',
+        backup=dict(
+            name=backup.name,
+            size_bytes=st.st_size,
+            mtime_utc=datetime.fromtimestamp(st.st_mtime,timezone.utc).isoformat().replace('+00:00','Z'),
+            age_hours=round(max(0.0,now-st.st_mtime)/3600.0,2),
+            sha256=digest,
+        ),
+        weekly_latest=weekly_latest,
+        integrity_check='ok',
+        table_count=len(tables),
+        schema_migrations=migrations,
+        core_table_counts=core_counts,
+    )))
+except SystemExit:
+    raise
+except Exception as err:
+    fail(type(err).__name__)
+"""
+
+
 def _sha(target):
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", target):
         raise ValueError("Expected a full target commit")
@@ -144,6 +238,23 @@ def _single(request):
 
 def deployed_state():
     return _single({"op": "state"})
+
+
+def verify_backup():
+    result = subprocess.run(
+        [*SSH, "python3 -I -B -c " + shlex.quote(BACKUP_VERIFY)],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=300,
+        env=clean_environment(),
+    )
+    if not result.stdout.strip():
+        raise RuntimeError("backup verification produced no output")
+    data = json.loads(result.stdout)
+    if result.returncode != 0 or data.get("status") != "ok":
+        raise RuntimeError(data.get("reason") or "backup verification failed")
+    return data
 
 
 def pause_current(target):

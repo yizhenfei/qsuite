@@ -76,6 +76,12 @@ impl BacktestStore {
         request: &BacktestTaskRequest,
     ) -> Result<BacktestTaskRecord> {
         use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+        if request.phase.is_some() && let Some(label) = name
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM backtest_runs WHERE name=?1)
+                    OR EXISTS(SELECT 1 FROM backtest_tasks WHERE name=?1 AND status IN ('queued','running'))",
+                    [label], |row|row.get::<_,bool>(0))? {
+                return Err(Error::Conflict(format!("相位名称 {label} 已占用")));
+            }
         let task_id = TaskStore::create_task_in(
             tx,
             TaskKind::Backtest,
@@ -242,6 +248,16 @@ impl BacktestStore {
         plugin_sha256: &str,
         run: qsuite_factor_types::backtest::BacktestRunInput,
     ) -> Result<BacktestTaskRecord> {
+        self.complete_with_archive(id, plugin_sha256, run, None)
+    }
+
+    pub fn complete_with_archive(
+        &self,
+        id: i64,
+        plugin_sha256: &str,
+        run: qsuite_factor_types::backtest::BacktestRunInput,
+        archive: Option<&BacktestArchive>,
+    ) -> Result<BacktestTaskRecord> {
         self.pool.write_tx(|tx| {
             let t = task(tx, id)?;
             if t.status != BacktestTaskStatus::Running {
@@ -279,6 +295,7 @@ impl BacktestStore {
                 &t.request.factor_bindings,
                 run,
             )?;
+            if let Some(archive)=archive {archive.save_in(tx,saved.id)?;}
             let ts = now();
             if tx
                 .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tasks'")?
