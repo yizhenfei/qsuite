@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -20,6 +21,11 @@ from parquet_io import InMemorySnapshot, ParquetSnapshot
 ROOT = Path(__file__).resolve().parent
 CUTOVER = '2021-12-13'
 TOLERANCE = 1e-9
+AMOUNT_RTOL = 1e-12
+AMOUNT_PATH = re.compile(
+    r'/(?:constraints/(?:intended_buy_amt|blocked_buy_amt)|portfolio/excess_pnl|'
+    r'yearly_breakdown/[0-9]+/excess_pnl|daily/[0-9]+/(?:raw_pnl|excess_pnl|cum_excess_pnl))'
+)
 
 
 def dump(path, value):
@@ -191,30 +197,66 @@ class LocalMarket:
 def differences(actual, expected, path=''):
     if isinstance(actual, dict) and isinstance(expected, dict):
         for key in sorted(actual.keys() | expected.keys()):
-            yield from differences(actual.get(key), expected.get(key), path + '/' + key)
+            field = path + '/' + key
+            if key not in actual or key not in expected:
+                yield field, None
+            else:
+                yield from differences(actual[key], expected[key], field)
     elif isinstance(actual, list) and isinstance(expected, list) and len(actual) == len(expected):
         for i, (left, right) in enumerate(zip(actual, expected)):
             yield from differences(left, right, path + '/' + str(i))
     elif isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
-        yield path, abs(actual - expected)
+        if actual != expected or not math.isfinite(actual):
+            yield path, (actual, expected)
     elif actual != expected:
         yield path, None
 
 
+def finite_json(value):
+    return value if math.isfinite(value) else str(value)
+
+
+def check_fields(actual, expected):
+    errors, mismatches, violations = {}, [], {}
+    max_strict = 0.
+    for path, pair in differences(actual, expected):
+        if pair is None:
+            mismatches.append(path)
+            continue
+        left, right = pair
+        diff = abs(left - right)
+        scale = max(abs(left), abs(right))
+        amount = AMOUNT_PATH.fullmatch(path) is not None
+        limit = TOLERANCE + AMOUNT_RTOL * scale if amount else TOLERANCE
+        if math.isfinite(diff):
+            errors[path] = diff
+            if not amount:
+                max_strict = max(max_strict, diff)
+            within_limit = diff <= limit if amount else diff < limit
+            if within_limit:
+                continue
+        violations[path] = dict(actual=finite_json(left), expected=finite_json(right),
+                                abs_error=finite_json(diff), limit=finite_json(limit),
+                                relative_error=diff / scale if scale and math.isfinite(diff) else None)
+    largest = sorted(errors.items(), key=lambda item: -item[1])[:5]
+    return dict(max_abs_diff=max(errors.values(), default=0.), max_strict_abs_diff=max_strict,
+                non_numeric_mismatches=mismatches, largest_differences=dict(largest),
+                violations=violations)
+
+
 def verification_for(actual, expected, warmup):
-    groups = (METRICS, ('daily',), ('ic_series',))
     checks = {}
-    for name, keys in zip(('metrics', 'daily', 'ic_series'), groups):
-        diff = dict(differences({k: actual[k] for k in keys}, {k: expected[k] for k in keys}))
-        mismatches = [k for k, v in diff.items() if v is None]
-        largest = sorted(((k, v) for k, v in diff.items() if v), key=lambda item: -item[1])[:5]
-        checks[name] = dict(max_abs_diff=max((v for v in diff.values() if v is not None), default=0),
-                            non_numeric_mismatches=mismatches, largest_differences=dict(largest))
-    maximum = max(v['max_abs_diff'] for v in checks.values())
+    for name, keys in [('metrics', METRICS), ('daily', ('daily',)), ('ic_series', ('ic_series',))]:
+        checks[name] = check_fields({k: actual[k] for k in keys if k in actual},
+                                    {k: expected[k] for k in keys if k in expected})
+        checks[name]['non_numeric_mismatches'].extend(
+            '/' + k for k in keys if k not in actual and k not in expected)
     rust_warmup = expected['config']['warmup_days']
-    return dict(max_abs_diff=maximum, warmup_days=warmup, qsuite_warmup_days=rust_warmup,
-                passed=maximum < TOLERANCE and warmup == rust_warmup
-                and all(not v['non_numeric_mismatches'] for v in checks.values()), checks=checks)
+    passed = warmup == rust_warmup and all(
+        not check['non_numeric_mismatches'] and not check['violations'] for check in checks.values())
+    return dict(max_abs_diff=max(v['max_abs_diff'] for v in checks.values()),
+                max_strict_abs_diff=max(v['max_strict_abs_diff'] for v in checks.values()),
+                warmup_days=warmup, qsuite_warmup_days=rust_warmup, passed=passed, checks=checks)
 
 
 def qsuite_eval(args, config, report_path):
@@ -299,7 +341,8 @@ def plan(args):
         dump(folder / (run_id + '_alpha.json'), report['snapshots'])
         verified[run_id] = verification_for(report, expected, factor.warmup_days)
         del panel, signals, mask, group, report
-    result = dict(threshold_exclusive=TOLERANCE, runs=verified,
+    result = dict(threshold_exclusive=TOLERANCE, amount_atol=TOLERANCE, amount_rtol=AMOUNT_RTOL,
+                  runs=verified, max_strict_abs_diff=max(v['max_strict_abs_diff'] for v in verified.values()),
                   max_abs_diff=max(v['max_abs_diff'] for v in verified.values()),
                   passed=all(v['passed'] for v in verified.values()))
     dump(args.out / 'local_core_verification.json', result)

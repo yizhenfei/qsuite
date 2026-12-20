@@ -1,6 +1,7 @@
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -23,7 +24,7 @@ from factor_core import (
     Factor, MarketPanel, METRICS, MISSING, VARIANTS, cross, evaluate_op, portfolio,
     rolling, settings, simulate,
 )
-from factor_reconcile import LocalMarket, plan
+from factor_reconcile import LocalMarket, plan, verification_for
 from parquet_io import InMemorySnapshot
 
 
@@ -41,6 +42,29 @@ def find_binary(name):
 
 
 class FactorTest(unittest.TestCase):
+    def test_scalar_log_and_signed_power_exact_on_broadcast_panel(self):
+        x = np.linspace(-.9999, 2., 262144).reshape(512, -1)
+        expected = np.fromiter(map(math.log1p, x.flat), float, count=x.size).reshape(x.shape)
+        np.testing.assert_array_equal(evaluate_op('log1p', (x,), None), expected)
+        y = np.linspace(-1.3, 2., x.shape[1])
+        expected = np.fromiter(
+            (math.copysign(math.pow(abs(v), p), v) for v, p in np.broadcast(x, y)),
+            float, count=x.size).reshape(x.shape)
+        np.testing.assert_array_equal(evaluate_op('power', (x, y), None), expected)
+        np.testing.assert_array_equal(evaluate_op('power', (x[::-1], y), None), expected[::-1])
+        empty = np.empty((0, 5))
+        self.assertEqual(evaluate_op('log1p', (empty,), None).shape, empty.shape)
+        self.assertEqual(evaluate_op('power', (empty, 2.), None).shape, empty.shape)
+        with np.errstate(all='ignore'):
+            for base, exponent, expected in [
+                (0., -1., np.nan), (-0., 1., 0.), (0., 0., np.nan), (-2., 2., -4.),
+                (-4., .5, -2.), (np.nan, 0., np.nan), (1., np.nan, np.nan),
+                (1e308, 2., math.inf), (-1e308, 2., -math.inf), (1e-300, 2., 0.),
+            ]:
+                np.testing.assert_equal(evaluate_op('power', (base, exponent), None), expected)
+            np.testing.assert_equal(evaluate_op('log1p', (np.array([-2., -1., np.nan, 0., math.inf]),), None),
+                                    [np.nan, np.nan, np.nan, 0., math.inf])
+
     def test_parser_warmup_and_operators(self):
         spec = """
 # Window and one step with a multiline basic string
@@ -308,6 +332,60 @@ output = """
         self.assertIsNone(other['quantiles'])
 
 
+class VerificationTest(unittest.TestCase):
+    def verify(self, group, left, right, warmup=2):
+        actual = dict.fromkeys((*METRICS, 'daily', 'ic_series'))
+        expected = dict(actual, config={'warmup_days': 2})
+        actual[group], expected[group] = left, right
+        return verification_for(actual, expected, warmup)
+
+    def test_scaled_money_only_accepts_roundoff(self):
+        amt = 122804234.26
+        for group, fields in {
+            'constraints': ['intended_buy_amt', 'blocked_buy_amt'],
+            'portfolio': ['excess_pnl'],
+            'yearly_breakdown': ['excess_pnl'],
+            'daily': ['excess_pnl', 'raw_pnl', 'cum_excess_pnl'],
+        }.items():
+            for field in fields:
+                with self.subTest(group=group, field=field):
+                    def sample(value):
+                        row = {field: value}
+                        return [row] if group in ('daily', 'yearly_breakdown') else row
+                    result = self.verify(group, sample(math.nextafter(amt, math.inf)), sample(amt))
+                    self.assertTrue(result['passed'])
+                    self.assertGreater(result['max_abs_diff'], 1e-9)
+                    self.assertTrue(self.verify(group, sample(-amt), sample(-amt + 2e-6))['passed'])
+                    self.assertFalse(self.verify(group, sample(amt), sample(amt + .01))['passed'])
+                    self.assertFalse(self.verify(group, sample(0.), sample(1e-8))['passed'])
+
+    def test_strict_fields_and_diagnostics(self):
+        for group, key in [('ic','mean'), ('rank_ic','std'), ('portfolio','fitness'),
+                           ('portfolio','one_sided_turnover'), ('quantiles','top_bottom_spread_ann'),
+                           ('constraints','limit_up_blocked_ratio'), ('ic','excess_pnl')]:
+            self.assertFalse(self.verify(group, {key: 0.}, {key: 1e-9})['passed'])
+            self.assertFalse(self.verify(group, {key: 1e8}, {key: 1e8 + 1e-6})['passed'])
+        for group, left, right in [
+            ('daily', [{'one_sided_turnover': 0.}], [{'one_sided_turnover': 1e-9}]),
+            ('ic_series', [{'rank_ic': 1e-9}], [{'rank_ic': 0.}]),
+            ('yearly_breakdown', [{'ir': 0.}], [{'ir': 1e-9}]),
+            ('quantiles', {'buckets': [{'ann_excess_return': 0.}]},
+                          {'buckets': [{'ann_excess_return': 1e-9}]}),
+        ]:
+            self.assertFalse(self.verify(group, left, right)['passed'])
+        self.assertFalse(self.verify('constraints', {}, {'blocked_buy_amt': None})['passed'])
+        result = self.verify('daily', [{'raw_pnl': 100.}], [{'raw_pnl': 99.}])
+        info = result['checks']['daily']['violations']['/daily/0/raw_pnl']
+        self.assertEqual((info['actual'], info['expected'], info['abs_error']), (100., 99., 1.))
+        self.assertAlmostEqual(info['relative_error'], .01)
+        self.assertFalse(self.verify('ic', {}, {}, warmup=3)['passed'])
+        self.assertFalse(self.verify('daily', [], [{}])['passed'])
+        for invalid in [math.nan, math.inf, -math.inf]:
+            report = self.verify('portfolio', {'excess_pnl': invalid}, {'excess_pnl': 1.})
+            self.assertFalse(report['passed'])
+            json.dumps(report, allow_nan=False)
+
+
 class PlanTest(unittest.TestCase):
     def test_qsuite_registers_before_evaluation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -564,6 +642,15 @@ class PlanTest(unittest.TestCase):
                         '--universe', '000300.SH',
                         *(arg for path in inputs for arg in ('--factor', str(path))),
                     ], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
+                except subprocess.CalledProcessError:
+                    path = out / 'local_core_verification.json'
+                    if not path.exists():
+                        raise
+                    runs = json.loads(path.read_text(encoding='utf-8'))['runs']
+                    failed = {key: {group: check.get('violations', check['largest_differences'])
+                                    for group, check in run['checks'].items()}
+                              for key, run in runs.items() if not run['passed']}
+                    self.fail(f'{len(failed)} failed runs: {dict(list(failed.items())[:5])}')
                 finally:
                     server.terminate()
                     try:
@@ -579,7 +666,13 @@ class PlanTest(unittest.TestCase):
                     report = json.loads((out / 'qsuite' / (name + '_report.json')).read_text())
                     self.assertGreater(report['portfolio']['avg_pool_count'], 0)
             self.assertTrue(verification['passed'])
-            self.assertLess(verification['max_abs_diff'], 1e-9)
+            self.assertLess(verification['max_strict_abs_diff'], 1e-9)
+            self.assertEqual(verification['amount_atol'], 1e-9)
+            self.assertEqual(verification['amount_rtol'], 1e-12)
+            for run in verification['runs'].values():
+                for check in run['checks'].values():
+                    self.assertEqual(check['violations'], {})
+                    self.assertEqual(check['non_numeric_mismatches'], [])
             self.assertTrue((out / 'factor_eval_plan.json').is_file())
 
 

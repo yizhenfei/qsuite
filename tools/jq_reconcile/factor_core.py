@@ -379,6 +379,26 @@ class Factor:
             return rescale(values[self.output], self.output)
 
 
+def _flat_values(a):
+    # Iterate native doubles without boxing each element as a NumPy scalar.
+    # Strided and broadcast views stay lazy instead of being copied.
+    if a.size and a.dtype == np.float64 and a.flags.c_contiguous:
+        return memoryview(a).cast('B').cast('d')
+    return a.flat
+
+
+def _signed_power(x, y):
+    if math.isnan(x) or math.isnan(y):
+        return math.nan
+    if x == 0:
+        return 0.0 if y > 0 else math.nan
+    try:
+        result = math.pow(abs(x), y)
+    except OverflowError:
+        result = math.inf
+    return math.copysign(result, x)
+
+
 def evaluate_op(op, args, mask, group=None, first=0, calendar_offset=0):
     op = ALIASES.get(op, op)
     x = args[0]
@@ -394,11 +414,16 @@ def evaluate_op(op, args, mask, group=None, first=0, calendar_offset=0):
     if op == 'clip':
         lo, hi = args[1:]
         return np.where(lo <= hi, np.minimum(np.maximum(x, lo), hi), np.nan)
+    # Match the scalar ln_1p/powf path. Stream directly into float64 storage
+    # so broadcasting does not allocate a full panel of Python objects.
     if op == 'log1p':
-        return np.where(x > -1, np.log1p(x), np.nan)
+        a = np.asarray(x)
+        values = (math.log1p(v) if v > -1 else math.nan for v in _flat_values(a))
+        return np.fromiter(values, dtype=float, count=a.size).reshape(a.shape)
     if op == 'power':
-        value = np.where(x == 0, np.where(y > 0, 0.0, np.nan), np.sign(x) * np.power(np.abs(x), y))
-        return np.where(np.isnan(x) | np.isnan(y), np.nan, value)
+        a, b = np.broadcast_arrays(x, y)
+        values = map(_signed_power, _flat_values(a), _flat_values(b))
+        return np.fromiter(values, dtype=float, count=a.size).reshape(a.shape)
     if op in COMPARISONS:
         return np.where(np.isnan(x) | np.isnan(y), MISSING, COMPARISONS[op](x, y)).astype(np.uint8)
     if op in ('&&', '||', '!'):
