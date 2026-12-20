@@ -1245,6 +1245,8 @@ export interface BacktestTaskRequest {
   dividend_tax?: string | null;
   transfer_fee_rate?: string | null;
   slippage_bps?: string | null;
+  slippage_ticks?: number | null;
+  risk_free_rate?: string | null;
   max_volume_ratio?: string | null;
   factor_bindings: BacktestFactorBinding[];
   params: Record<string, string>;
@@ -1364,6 +1366,11 @@ export interface PeriodMetrics {
   profit_loss_ratio: number | null;
   avg_daily_turnover: number | null;
   annualized_turnover: number | null;
+  avg_utilization: number | null;
+  min_utilization: number | null;
+  utilization_error: string | null;
+  total_cost_ratio: number | null;
+  trades_per_year: number | null;
   total_commission: Decimal;
   total_stamp_duty: Decimal;
   total_dividend_tax: Decimal;
