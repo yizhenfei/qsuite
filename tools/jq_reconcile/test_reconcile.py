@@ -536,6 +536,38 @@ class BacktestCompareTest(unittest.TestCase):
             self.assertEqual(backtest_compare.compare(jq_dir, archived), expected)
             self.assertEqual(backtest_compare.compare(jq_dir, remote), expected)
 
+            # Archived trades.csv using security_id header instead of symbol
+            archived_sec_id = root / "archived_security_id"
+            archived_sec_id.mkdir()
+            (archived_sec_id / "summary.json").write_text(json.dumps(archived_summary), encoding="utf-8")
+            (archived_sec_id / "equity.csv").write_text(equity_csv, encoding="utf-8")
+            (archived_sec_id / "trades.csv").write_text(
+                trades_csv.replace(",symbol,", ",security_id,", 1), encoding="utf-8"
+            )
+            self.assertEqual(backtest_compare.qbt_trades(archived_sec_id), backtest_compare.qbt_trades(archived))
+            self.assertEqual(backtest_compare.compare(jq_dir, archived_sec_id), expected)
+
+            # symbol takes precedence over security_id when both exist
+            both_cols = root / "both_cols"
+            both_cols.mkdir()
+            (both_cols / "trades.csv").write_text(
+                "order_id,trade_date,symbol,security_id,side,qty,price,commission\n"
+                "42,2024-01-03,510300.SH,159915.SZ,Buy,100,10.0000,5.0000\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(backtest_compare.qbt_trades(both_cols)[0].symbol, "510300.SH")
+
+            # Missing both symbol and security_id raises ValueError
+            missing_sym = root / "missing_sym"
+            missing_sym.mkdir()
+            (missing_sym / "trades.csv").write_text(
+                "order_id,trade_date,side,qty,price,commission\n"
+                "42,2024-01-03,Buy,100,10.0000,5.0000\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                backtest_compare.qbt_trades(missing_sym)
+
 
 if __name__=="__main__":
     unittest.main()

@@ -75,18 +75,19 @@ def jq_trades(directory):
     return trades, unfilled
 
 
+def _parse_qbt_trade(row):
+    return Trade(
+        row["trade_date"],
+        normalize_symbol(row.get("symbol"), row.get("security_id")),
+        SIDE[row["side"].strip().lower()],
+        abs(int(number(row["qty"]))),
+        number(row["price"]),
+        number(row["commission"]),
+    )
+
+
 def qbt_trades(directory):
-    return [
-        Trade(
-            row["trade_date"],
-            normalize_symbol(row["symbol"]),
-            SIDE[row["side"].strip().lower()],
-            abs(int(number(row["qty"]))),
-            number(row["price"]),
-            number(row["commission"]),
-        )
-        for row in read_csv(directory, "trades.csv")
-    ]
+    return [_parse_qbt_trade(row) for row in read_csv(directory, "trades.csv")]
 
 
 def date_values(rows, date_column, value_column):
@@ -249,17 +250,7 @@ def qbt_bundle(directory):
         bundle = read_json(directory, "export.json")
         summary = bundle["summary"]
         equity = date_values(bundle["equity_curve"], "trade_date", "total_equity")
-        fills = [
-            Trade(
-                row["trade_date"],
-                normalize_symbol(row.get("symbol"), row.get("security_id")),
-                SIDE[row["side"].strip().lower()],
-                abs(int(number(row["qty"]))),
-                number(row["price"]),
-                number(row["commission"]),
-            )
-            for row in bundle["trades"]
-        ]
+        fills = [_parse_qbt_trade(row) for row in bundle["trades"]]
         return summary, equity, fills
     raise FileNotFoundError(f"expected summary.json or export.json in {directory}")
 
