@@ -328,6 +328,7 @@ impl KernelSession<'_> {
                 let (kind, table, origin) = match source {
                     WireBacktestFactorSource::Lgbm {
                         preprocess,
+                        sampling,
                         train_universe,
                         train_benchmark,
                         train_min_list_days,
@@ -347,6 +348,7 @@ impl KernelSession<'_> {
                             start,
                             end,
                             preprocess,
+                            sampling.as_ref(),
                             &train_universe,
                             train_benchmark,
                             train_min_list_days,
@@ -395,7 +397,10 @@ impl KernelSession<'_> {
                                 );
                                 let rows = predict_on_view_with_progress(
                                     view,
-                                    preprocess,
+                                    qsuite_combine::Projection {
+                                        preprocess,
+                                        sampling,
+                                    },
                                     &checked,
                                     &fold_models,
                                     library.as_deref(),

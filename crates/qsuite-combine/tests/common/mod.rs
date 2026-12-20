@@ -10,12 +10,16 @@ use std::collections::BTreeMap;
 use tempfile::TempDir;
 
 pub fn fixture(change_future: bool) -> (TempDir, DataStore, Vec<TradeDate>) {
+    market(change_future, 10, 120)
+}
+
+pub fn market(change_future: bool, width: u32, days: i32) -> (TempDir, DataStore, Vec<TradeDate>) {
     let dir = tempfile::tempdir().unwrap();
     let store = DataStore::new(dir.path());
     let first = TradeDate::from_ymd(1990, 12, 19)
         .unwrap()
         .days_since_epoch();
-    let dates: Vec<_> = (0..120)
+    let dates: Vec<_> = (0..days)
         .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
         .collect();
     let index = "000300.SH".parse().unwrap();
@@ -31,19 +35,27 @@ pub fn fixture(change_future: bool) -> (TempDir, DataStore, Vec<TradeDate>) {
 
     let mut bars = BTreeMap::<_, Vec<_>>::new();
     let mut members = Vec::new();
-    for col in 0..10_u32 {
+    for col in 0..width {
         let id = format!("6000{col:02}.SH").parse().unwrap();
         securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
         members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
         for (row, &date) in dates.iter().enumerate() {
-            let suspended = col == 0 && row == 80;
+            let suspended = if width == 10 {
+                col == 0 && row == 80
+            } else {
+                change_future && row == 578 && col == 1
+            };
+            let locked =
+                width == 100 && col == 0 && ((row == 100) || (change_future && row == 578));
             let price = 100 + col * 6 + row as u32 * (col + 1);
-            let open = if change_future && row >= 77 {
+            let open = if width == 100 && col == 0 {
+                2
+            } else if width == 10 && change_future && row >= 77 {
                 price + (row as u32 * (10 - col) % 71) * 4
             } else {
                 price
             };
-            let close = open + col % 3;
+            let close = if suspended { open } else { open + col % 3 };
             let volume = if suspended { 0 } else { 100 };
             bars.entry(date.year()).or_default().push(DailyBar {
                 security_id: id,
@@ -54,16 +66,20 @@ pub fn fixture(change_future: bool) -> (TempDir, DataStore, Vec<TradeDate>) {
                 close: close.into(),
                 pre_close: open.into(),
                 volume,
-                amount: ((open + close) * volume as u32 / 2).into(),
-                has_price_limit: false,
-                limit_up: Decimal::ZERO,
-                limit_down: Decimal::ZERO,
+                amount: if width == 100 && !suspended {
+                    30_000_000.into()
+                } else {
+                    ((open + close) * volume as u32 / 2).into()
+                },
+                has_price_limit: locked,
+                limit_up: if locked { close.into() } else { Decimal::ZERO },
+                limit_down: if locked { Decimal::ONE } else { Decimal::ZERO },
                 trade_status: if suspended {
                     TradeStatus::Suspended
                 } else {
                     TradeStatus::Trading
                 },
-                risk_status: if col == 1 && row == 81 {
+                risk_status: if width == 10 && col == 1 && row == 81 {
                     RiskStatus::St
                 } else {
                     RiskStatus::Normal
@@ -78,6 +94,20 @@ pub fn fixture(change_future: bool) -> (TempDir, DataStore, Vec<TradeDate>) {
     store.publish_security_info(&securities).unwrap();
     store.publish_index_tables(&index_bars, &members).unwrap();
     store.publish_market_tables(&[], &bars, true).unwrap();
+    if width == 100 {
+        store
+            .publish_share_capital(
+                &(0..width)
+                    .map(|i| qsuite_core::ShareCapital {
+                        security_id: format!("6000{i:02}.SH").parse().unwrap(),
+                        change_date: dates[0],
+                        total_shares: 1_000_000_000,
+                        circulating_shares: if i < 50 { 1_000_000_000 } else { 1 },
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+    }
     (dir, store, dates)
 }
 

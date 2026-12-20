@@ -550,3 +550,64 @@ fn archived_replay_with_inference_warmup_matches_training_eval_for_rolling_and_s
         assert_eq!(replay_val, expected_val);
     }
 }
+
+#[test]
+fn filtered_walk_forward_keeps_entry_exclusion_label_only() {
+    use qsuite_data_engine::DataEngine;
+    let (_dir, store, dates) = common::market(false, 100, 1799);
+    let (mut eval, mut cfg) = configs(&dates);
+    eval.start = dates[580];
+    cfg.train_window = 480;
+    cfg.valid_window = 60;
+    cfg.label_horizon = 5;
+    cfg.embargo_days = Some(6);
+    cfg.retrain_every = 20;
+    cfg.lgbm.num_boost_round = 2;
+    cfg.sample_filter=Some(serde_json::from_str(r#"{"min_circ_cap_yi":20.0,"min_avg_amount_20d_wan":3000.0,"min_price":2.0,"exclude_st":true,"exclude_star":true,"exclude_entry_limit_up":true}"#).unwrap());
+    let factors = inputs();
+    let report = run_combine(&mut DataEngine::new(store.clone()), &factors, &eval, &cfg).unwrap();
+    assert_eq!(report.folds.len(), 61);
+    assert_eq!(report.folds[0].train_samples, 479 * 50);
+    assert_eq!(report.folds[0].valid_samples, 60 * 50);
+    assert_eq!(report.folds[0].pool.as_ref().unwrap().skipped_days, 1);
+    assert_eq!(report.eval.portfolio.avg_pool_count, 50.);
+    assert_eq!(report.oos_predicted_cells, 1220 * 50);
+    assert_eq!(report.folds.last().unwrap().train_samples, 480 * 50);
+    for fold in &report.folds {
+        let pool = fold.pool.as_ref().unwrap();
+        assert_eq!(pool.before, pool.days * 100);
+        assert_eq!(pool.after, pool.days * 50);
+    }
+    let day = report.folds[0].pred_start;
+    let predict = |store, config: &qsuite_combine::CombineConfig| {
+        predict_combo_signals(
+            &mut DataEngine::new(store),
+            day,
+            dates[579],
+            &eval.universe,
+            None,
+            0,
+            config.projection(),
+            &factors.clone().map(|i| i.spec),
+            &report.fold_models,
+            None,
+        )
+        .unwrap()
+    };
+    let base = predict(store.clone(), &cfg);
+    let (_dir, other, _) = common::market(true, 100, 580);
+    let changed = predict(other, &cfg);
+    assert_eq!(base[&day].len(), 50);
+    assert_eq!(base[&day], changed[&day]);
+    assert_eq!(changed[&dates[578]].len(), 49);
+    cfg.predict_scope = Some(qsuite_combine::PredictScope::All);
+    assert_eq!(predict(store.clone(), &cfg)[&day].len(), 100);
+    cfg.train_window = 40;
+    cfg.sample_filter.as_mut().unwrap().min_price = Some(qsuite_combine::Threshold(3.into()));
+    assert!(
+        run_combine(&mut DataEngine::new(store), &factors, &eval, &cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("no usable training")
+    );
+}

@@ -165,7 +165,9 @@ fn train_checked(
         panel.latest_trade_date,
     )?;
     let device = resolve_device(config.gru.device)?;
-    let grid = FeatureGrid::build(panel, ctx.mask(), extras, config)?;
+    let pool = ctx.sample_pool(config.walk_forward().sampling(), true)?;
+    let grid =
+        FeatureGrid::build_with_pool(panel, ctx.mask(), extras, config, 0, Some(1), pool.as_ref())?;
     let inference_warmup = gru_inference_warmup(config, extras.iter().map(|e| e.warmup_days));
     let first_obs_idx = ctx
         .obs_dates()
@@ -176,9 +178,20 @@ fn train_checked(
         .min(oos_start)
         .saturating_sub(config.seq_len.saturating_sub(1));
     let oos_grid = (oos_feature_start > 0 && extras.iter().any(crate::features::factor_uses_sma))
-        .then(|| FeatureGrid::build_from(panel, ctx.mask(), extras, config, oos_feature_start))
+        .then(|| {
+            FeatureGrid::build_with_pool(
+                panel,
+                ctx.mask(),
+                extras,
+                config,
+                oos_feature_start,
+                Some(1),
+                pool.as_ref(),
+            )
+        })
         .transpose()?;
 
+    let filtered = pool.is_some();
     let members: Vec<_> = (feature_start..panel.dates.len())
         .flat_map(|day| {
             ctx.mask()
@@ -186,17 +199,39 @@ fn train_checked(
                 .iter()
                 .enumerate()
                 .map(move |(col, &member)| {
-                    member && panel.risk_status[day * n + col] == Some(RiskStatus::Normal)
+                    member
+                        && (filtered
+                            || panel.risk_status[day * n + col] == Some(RiskStatus::Normal))
                 })
         })
         .collect();
+    let eligible = pool.as_ref().map(|pool| {
+        let mut allowed = vec![false; members.len()];
+        for day in feature_start..panel.dates.len() {
+            for col in grid.sequence_members(day) {
+                allowed[(day - feature_start) * n + col] = pool.label(day * n + col);
+            }
+        }
+        allowed
+    });
     let labels = forward_labels(
         &members,
         n,
         &ctx.price_history,
         config.label_horizon,
         config.label_mode,
+        eligible.as_deref(),
+        config.rank_within_filtered.unwrap_or(true),
     );
+    let usable: Vec<_> = if filtered {
+        labels
+            .chunks_exact(n)
+            .map(|row| row.iter().filter(|v| v.is_finite()).count())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    drop(eligible);
     let labeled = LabeledGrid {
         grid: &grid,
         labels: &labels,
@@ -262,6 +297,14 @@ fn train_checked(
         }
         oos_predicted_cells += pred_samples;
         folds.push(GruFoldSummary {
+            pool: pool.as_ref().map(|p| {
+                p.summary(
+                    feature_start,
+                    fold.train.clone(),
+                    fold.valid.clone(),
+                    &usable,
+                )
+            }),
             fold_index,
             train_start: dates[fold.train.start],
             train_end: dates[fold.train.end - 1],
@@ -664,13 +707,15 @@ pub fn predict_gru_signals_on_view_with_threads(
     let oos_feature_start = first_obs_idx
         .min(panel.eval_start_idx)
         .saturating_sub(config.seq_len.saturating_sub(1));
-    let grid = FeatureGrid::build_from_with_threads(
+    let pool = view.sample_pool(config.walk_forward().sampling(), false)?;
+    let grid = FeatureGrid::build_with_pool(
         panel,
         mask,
         extras,
         config,
         oos_feature_start,
         Some(threads),
+        pool.as_ref(),
     )?;
     let device = resolve_device(config.gru.device)?;
     folds.sort_by_key(|(range, _)| range.0);
@@ -807,6 +852,8 @@ fn forward_labels(
     prices: &[f64],
     horizon: usize,
     mode: LabelMode,
+    eligible: Option<&[bool]>,
+    within: bool,
 ) -> Vec<f32> {
     let mut labels = vec![f32::NAN; members.len()];
     if n == 0 {
@@ -828,6 +875,20 @@ fn forward_labels(
                 }
             }
         }
+        if let Some(eligible) = eligible {
+            if within {
+                section.retain(|&(k, _)| eligible[k]);
+            }
+            if section
+                .iter()
+                .filter(|&&(k, _)| eligible[k])
+                .take(50)
+                .count()
+                < 50
+            {
+                continue;
+            }
+        }
         match mode {
             LabelMode::ExcessReturn if !section.is_empty() => {
                 let n = section.len() as f64;
@@ -840,7 +901,9 @@ fn forward_labels(
             _ => continue,
         }
         for &(cell, value) in &section {
-            labels[cell] = value as f32;
+            if eligible.is_none_or(|e| e[cell]) {
+                labels[cell] = value as f32;
+            }
         }
     }
     labels

@@ -1,6 +1,8 @@
+mod sampling;
 use crate::eval::FactorEvalReport;
 use qsuite_core::TradeDate;
 use qsuite_factor::FactorSpec;
+pub use sampling::*;
 use serde::{Deserialize, Serialize};
 use std::ffi::c_int;
 use std::{fmt, str::FromStr};
@@ -218,6 +220,12 @@ pub struct CombineConfig {
     pub label_horizon: usize,
     pub label_mode: LabelMode,
     pub preprocess: FeaturePreprocess,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_filter: Option<Box<crate::combine::SampleFilter>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank_within_filtered: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predict_scope: Option<crate::combine::PredictScope>,
     pub lgbm: TrainParams,
 }
 
@@ -232,12 +240,28 @@ impl Default for CombineConfig {
             label_horizon: 5,
             label_mode: LabelMode::CsRank,
             preprocess: FeaturePreprocess::CsZscore,
+            sample_filter: None,
+            rank_within_filtered: None,
+            predict_scope: None,
             lgbm: TrainParams::default(),
         }
     }
 }
 
 impl CombineConfig {
+    pub fn sampling(&self) -> Option<Sampling> {
+        self.sample_filter.as_ref().map(|filter| Sampling {
+            filter: filter.clone(),
+            rank_within_filtered: self.rank_within_filtered.unwrap_or(true),
+            predict_scope: self.predict_scope.unwrap_or_default(),
+        })
+    }
+    pub fn projection(&self) -> Projection {
+        Projection {
+            preprocess: self.preprocess,
+            sampling: self.sampling(),
+        }
+    }
     pub fn resolved_embargo(&self) -> usize {
         self.embargo_days
             .unwrap_or_else(|| self.label_horizon.saturating_add(1))
@@ -279,6 +303,15 @@ impl CombineConfig {
                 "required history exceeds the supported range".into(),
             ));
         }
+        if let Some(sampling) = self.sampling() {
+            sampling.validate()?;
+        } else if self.rank_within_filtered == Some(false)
+            || self.predict_scope == Some(PredictScope::All)
+        {
+            return Err(CombineTypeError::InvalidConfig(
+                "non-default rank_within_filtered or predict_scope requires sample_filter".into(),
+            ));
+        }
         self.lgbm.validate()?;
         Ok(())
     }
@@ -316,6 +349,8 @@ pub struct FoldSummary {
     pub train_samples: usize,
     pub valid_samples: usize,
     pub pred_samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<crate::combine::PoolSummary>,
     pub iterations_run: usize,
     pub best_iteration: usize,
     pub best_valid_loss: Option<f64>,

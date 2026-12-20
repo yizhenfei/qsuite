@@ -1,7 +1,8 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
-use qsuite_combine::{rank, zscore};
+use qsuite_combine::preprocess_section;
 use qsuite_core::{RiskStatus, TradeStatus};
+use qsuite_data_engine::SamplePool;
 use qsuite_factor::{
     BuiltinField::*, CheckedFactor, ExprKind, FieldSet, MarketPanel, Op, UniverseMask,
     evaluate_on_panel_from,
@@ -20,7 +21,7 @@ pub(crate) fn factor_uses_sma(checked: &CheckedFactor) -> bool {
     false
 }
 
-use crate::{BuiltinFeatureSet, FeaturePreprocess, GruError, GruTrainConfig};
+use crate::{BuiltinFeatureSet, GruError, GruTrainConfig};
 
 pub const OHLCV_BASIC_FEATURES: [&str; 8] = [
     "ret_1d",
@@ -114,7 +115,31 @@ impl FeatureGrid {
         eval_start_row: usize,
         compute_threads: Option<usize>,
     ) -> Result<Self, GruError> {
+        Self::build_with_pool(
+            panel,
+            mask,
+            extras,
+            config,
+            eval_start_row,
+            compute_threads,
+            None,
+        )
+    }
+    pub(crate) fn build_with_pool(
+        panel: &MarketPanel,
+        mask: &UniverseMask,
+        extras: &[CheckedFactor],
+        config: &GruTrainConfig,
+        eval_start_row: usize,
+        compute_threads: Option<usize>,
+        pool: Option<&SamplePool>,
+    ) -> Result<Self, GruError> {
         config.validate(extras.len())?;
+        if config.sample_filter.is_some() != pool.is_some() {
+            return Err(GruError::Data(
+                "sample_filter requires the matching market view".into(),
+            ));
+        }
         let rows = panel.dates.len();
         let securities = panel.securities.len();
         if eval_start_row > rows {
@@ -189,7 +214,7 @@ impl FeatureGrid {
             for (col, security) in panel.securities.iter().enumerate() {
                 let cell = day * securities + col;
                 if !grid.members[cell]
-                    || panel.risk_status[cell] != Some(RiskStatus::Normal)
+                    || (pool.is_none() && panel.risk_status[cell] != Some(RiskStatus::Normal))
                     || panel.trade_status[cell] != Some(TradeStatus::Trading)
                     || !volume[cell].is_finite()
                     || volume[cell] <= 0.0
@@ -214,10 +239,14 @@ impl FeatureGrid {
                     let raw = daily[col * features + feature];
                     raw.is_finite().then_some((col, raw))
                 }));
-                match config.preprocess {
-                    FeaturePreprocess::None => {}
-                    FeaturePreprocess::CsZscore => zscore(&mut section),
-                    FeaturePreprocess::CsRank => rank(&mut section),
+                if let Some(reference) = pool.filter(|p| p.policy.rank_within_filtered) {
+                    preprocess_section(
+                        &mut section,
+                        config.preprocess,
+                        Some(&|col| reference.members[day * securities + col]),
+                    );
+                } else {
+                    preprocess_section(&mut section, config.preprocess, None);
                 }
                 for &(col, value) in &section {
                     let value = value as f32;
@@ -225,6 +254,11 @@ impl FeatureGrid {
                         grid.values[(day * securities + col) * features + feature] = value;
                     }
                 }
+            }
+        }
+        if let Some(pool) = pool {
+            for (k, member) in grid.members.iter_mut().enumerate() {
+                *member &= pool.predicts(k);
             }
         }
         Ok(grid)

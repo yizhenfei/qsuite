@@ -23,12 +23,12 @@ fn reference(
     checked: &[CheckedFactor],
     mode: FeaturePreprocess,
 ) -> Vec<Vec<f32>> {
-    let layout = Samples::new(panel, mask, first);
+    let layout = Samples::new(panel, mask, first, false);
     checked
         .iter()
         .map(|f| {
             let raw = evaluate_on_panel_from(f, panel, mask, first).unwrap();
-            layout.preprocess(0..layout.rows, &raw.values, mode)
+            layout.preprocess(0..layout.rows, &raw.values, mode, None)
         })
         .collect()
 }
@@ -67,7 +67,7 @@ fn spill_threshold_and_sparse_selection_across_feature_waves() {
         let folds: Vec<_> = schedule(history..history + ctx.obs_dates().len(), &cfg).collect();
         let training = reference(panel, ctx.mask(), first, &factors, mode);
         let prediction = reference(panel, ctx.mask(), panel.eval_start_idx, &factors, mode);
-        let layout = Samples::new(panel, ctx.mask(), first);
+        let layout = Samples::new(panel, ctx.mask(), first, false);
         let prefix = layout.row_offsets[history];
         assert!(layout.sample_cells.len() < layout.rows * layout.securities);
         if mode == FeaturePreprocess::None {
@@ -84,7 +84,7 @@ fn spill_threshold_and_sparse_selection_across_feature_waves() {
             let mut cache = create(limit);
             assert_eq!(cache.on_disk(), limit < bytes);
             let mut builder =
-                Features::new(panel, ctx.mask(), first, &factors, mode, threads).unwrap();
+                Features::new(panel, ctx.mask(), first, &factors, mode, threads, None).unwrap();
             assert_eq!(builder.extra_columns(), 3);
             assert_eq!(
                 builder
@@ -213,6 +213,7 @@ fn cancelled_and_empty_windows_leave_no_readable_partial_dataset() {
         &factors,
         FeaturePreprocess::None,
         2,
+        None,
     )
     .unwrap();
     let folds = Vec::from_iter(schedule(history..history + ctx.obs_dates().len(), &cfg));

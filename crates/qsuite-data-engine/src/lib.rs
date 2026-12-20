@@ -4,7 +4,9 @@ mod grid;
 mod loader;
 mod panel;
 pub mod quotes;
+mod sampling;
 mod shared;
+pub use sampling::SamplePool;
 mod simulation;
 #[cfg(test)]
 mod tests;
@@ -111,6 +113,7 @@ pub struct PrepareStats {
 
 #[derive(Clone)]
 pub struct DataView {
+    pub sample_source: Option<Arc<SharedDataEngine>>,
     pub manifest_id: ManifestId,
     pub prepare_stats: PrepareStats,
     pub load_timing: ContextLoadTiming,
@@ -531,6 +534,7 @@ impl JobDataSession {
             let start = panel.dates.partition_point(|date| *date < c.eval_start);
 
             let view = DataView {
+                sample_source: Some(self.shared.clone()),
                 manifest_id: snap.id.clone(),
                 prepare_stats: PrepareStats::default(),
                 latest: panel.latest_trade_date,

@@ -337,6 +337,13 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
     change!(label_horizon, "预测收益周期");
     change!(label_mode, "预测目标");
     change!(preprocess, "特征预处理");
+    let pool = |c: &CombineConfig| {
+        c.sampling().map_or_else(
+            || "未启用".to_string(),
+            |p| serde_json::to_string(&p).expect("sampling settings"),
+        )
+    };
+    compare("sample_filter", "训练样本池", pool(base), pool(current));
     change!(window_mode, "窗口模式");
     change!(train_window, "训练窗口");
     change!(valid_window, "验证窗口");

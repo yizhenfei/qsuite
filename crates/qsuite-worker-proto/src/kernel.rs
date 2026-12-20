@@ -497,7 +497,11 @@ impl ComputeKernel {
                     .saturating_mul(features)
                     .saturating_mul(4)
                     .min(SPILL_CAP_BYTES);
-                grid.saturating_add(lgbm_train)
+                grid.saturating_add(lgbm_train).saturating_add(sample_bytes(
+                    r.combine_config.sample_filter.is_some(),
+                    days,
+                    sec,
+                ))
             }
             ComputeRequest::EvalLgbm(r) => {
                 let days = trading_days(r.segment_start, r.segment_end);
@@ -506,6 +510,7 @@ impl ComputeKernel {
                     .saturating_mul(features)
                     .saturating_mul(4)
                     .min(SPILL_CAP_BYTES)
+                    .saturating_add(sample_bytes(r.sampling.is_some(), days, sec))
             }
             ComputeRequest::RunGruTrain(r) => {
                 let days = trading_days(r.eval.start, r.eval.end)
@@ -525,7 +530,11 @@ impl ComputeKernel {
                     .saturating_mul(r.gru_config.seq_len.max(1) as u64)
                     .saturating_mul(features)
                     .saturating_mul(16);
-                grid.saturating_add(autograd)
+                grid.saturating_add(autograd).saturating_add(sample_bytes(
+                    r.gru_config.sample_filter.is_some(),
+                    days,
+                    sec,
+                ))
             }
             ComputeRequest::RunBacktest(r) => {
                 // Both shared compact MarketSnapshotBase and shared DailyFactorTable are
@@ -1621,6 +1630,15 @@ impl DedupWork<'_> {
     }
 }
 
+fn sample_bytes(enabled: bool, days: u64, sec: u64) -> u64 {
+    // Two daily masks, one calendar year's fixed-point projection and rolling windows.
+    if enabled {
+        sec.saturating_mul(days.saturating_mul(2).saturating_add(366 * 16 + 1024))
+    } else {
+        0
+    }
+}
+
 #[cfg(any(feature = "backtest", test))]
 pub(crate) fn estimate_factor_signal_bytes(
     source: &WireBacktestFactorSource,
@@ -1655,7 +1673,14 @@ pub(crate) fn estimate_factor_signal_bytes(
         }
         WireBacktestFactorSource::Expr { .. } => eval_days.saturating_mul(sec).saturating_mul(16),
     };
-    retained_signals.saturating_add(signal_gen)
+    let filtered = match source {
+        WireBacktestFactorSource::Lgbm { sampling, .. } => sampling.is_some(),
+        WireBacktestFactorSource::Gru { gru_config, .. } => gru_config.sample_filter.is_some(),
+        _ => false,
+    };
+    retained_signals
+        .saturating_add(signal_gen)
+        .saturating_add(sample_bytes(filtered, eval_days, sec))
 }
 
 #[cfg(test)]
@@ -1848,6 +1873,19 @@ mod broker_tests {
             inputs: vec![],
         });
         assert!(kernel.estimate_private_bytes(&combine_req).unwrap() > 0);
+
+        // Both training paths run in worker-proto consumers without backtest support.
+        for mut req in [combine_req, gru_req] {
+            let base = kernel.estimate_private_bytes(&req).unwrap();
+            match &mut req {
+                ComputeRequest::RunCombine(r) => {
+                    r.combine_config.sample_filter = Some(Box::default())
+                }
+                ComputeRequest::RunGruTrain(r) => r.gru_config.sample_filter = Some(Box::default()),
+                _ => unreachable!(),
+            }
+            assert!(kernel.estimate_private_bytes(&req).unwrap() > base);
+        }
     }
 
     #[test]
@@ -1974,6 +2012,7 @@ mod broker_tests {
 
         let lgbm_source = |inputs: usize| WireBacktestFactorSource::Lgbm {
             preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
+            sampling: None,
             train_universe: qsuite_eval::UniverseSpec::AllStock,
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 0,

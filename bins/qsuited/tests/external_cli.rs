@@ -427,5 +427,16 @@ async fn external_cli() {
     assert_eq!(combine["factor_set_id"], set_id);
     assert_eq!(combine["status"], "queued");
     assert!(combine["combine_config"]["train_window"].is_number());
+    let filtered = cli(&format!(
+        r#"combine run --factor-set {set_id} --overrides {{"label_horizon":5,"embargo_days":6,"train_window":480,"valid_window":60,"sample_filter":{{"min_circ_cap_yi":20.0,"min_avg_amount_20d_wan":3000.0,"min_price":2.0,"min_circ_cap_pct":0.30,"exclude_st":true,"exclude_star":true,"exclude_entry_limit_up":true}},"rank_within_filtered":true}}"#
+    ));
+    let config = &filtered["combine_config"];
+    assert_eq!(config["train_window"], 480);
+    assert_eq!(config["rank_within_filtered"], true);
+    assert_eq!(
+        config["sample_filter"]["min_circ_cap_pct"].to_string(),
+        "0.3"
+    );
+    assert_eq!(config["sample_filter"]["exclude_entry_limit_up"], true);
     server.abort();
 }

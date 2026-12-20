@@ -530,7 +530,31 @@ impl Combine {
             } => {
                 let fields = overrides.as_object_mut().ok_or("expected JSON object")?;
                 fields.insert("factor_set_id".into(), json!(factor_set));
-                fields.entry("combine_config").or_insert_with(|| json!({}));
+                let mut config = fields.remove("combine_config").unwrap_or_else(|| json!({}));
+                let settings = config
+                    .as_object_mut()
+                    .ok_or("combine_config must be an object")?;
+                for name in [
+                    "window_mode",
+                    "train_window",
+                    "valid_window",
+                    "retrain_every",
+                    "embargo_days",
+                    "label_horizon",
+                    "label_mode",
+                    "preprocess",
+                    "lgbm",
+                    "sample_filter",
+                    "rank_within_filtered",
+                    "predict_scope",
+                ] {
+                    if let Some(value) = fields.remove(name)
+                        && settings.insert(name.into(), value).is_some()
+                    {
+                        return Err(format!("duplicate combine_config.{name}").into());
+                    }
+                }
+                fields.insert("combine_config".into(), config);
                 let run = c.post(&path, overrides)?;
                 if wait {
                     c.poll(&format!("{path}/{}", id(&run, "id")?), run)

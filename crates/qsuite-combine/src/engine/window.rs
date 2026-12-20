@@ -1,5 +1,6 @@
 use super::{Fold, check_stop, finite_f32, investable};
 use crate::{CombineError, FeaturePreprocess, preprocess};
+use qsuite_data_engine::SamplePool;
 use qsuite_factor::{CheckedFactor, FactorStream, MarketPanel, UniverseMask};
 use std::{fs::File, io, ops::Range, path::Path};
 
@@ -19,7 +20,7 @@ pub(super) struct Samples {
 }
 
 impl Samples {
-    fn new(panel: &MarketPanel, mask: &UniverseMask, start: usize) -> Self {
+    fn new(panel: &MarketPanel, mask: &UniverseMask, start: usize, filtered: bool) -> Self {
         let securities = panel.securities.len();
         let rows = panel.dates.len() - start;
         let mut row_offsets = Vec::with_capacity(rows + 1);
@@ -27,7 +28,12 @@ impl Samples {
         row_offsets.push(0);
         for row in 0..rows {
             for col in 0..securities {
-                if investable(panel, mask, start + row, col) {
+                let included = if filtered {
+                    mask.get(start + row, col)
+                } else {
+                    investable(panel, mask, start + row, col)
+                };
+                if included {
                     sample_cells.push(row * securities + col);
                 }
             }
@@ -50,6 +56,7 @@ impl Samples {
         rows: Range<usize>,
         values: &[f64],
         mode: FeaturePreprocess,
+        reference: Option<&[bool]>,
     ) -> Vec<f32> {
         let samples = self.samples(rows.clone());
         let first = rows.start * self.securities;
@@ -61,10 +68,14 @@ impl Samples {
                 let v = values[self.sample_cells[sample] - first];
                 v.is_finite().then_some((sample - samples.start, v))
             }));
-            match mode {
-                FeaturePreprocess::None => {}
-                FeaturePreprocess::CsZscore => preprocess::zscore(&mut section),
-                FeaturePreprocess::CsRank => preprocess::rank(&mut section),
+            if let Some(reference) = reference {
+                preprocess::preprocess_section(
+                    &mut section,
+                    mode,
+                    Some(&|i| reference[self.sample_cells[samples.start + i]]),
+                );
+            } else {
+                preprocess::preprocess_section(&mut section, mode, None);
             }
             for &(i, value) in &section {
                 column[i] = finite_f32(value);
@@ -104,6 +115,7 @@ impl FeatureBlock {
 pub(super) struct Features<'a> {
     pub layout: Samples,
     pub next: usize,
+    reference: Option<&'a [bool]>,
     origin: usize,
     oos_start: usize,
     streams: Vec<FactorStream<'a>>,
@@ -120,6 +132,7 @@ impl<'a> Features<'a> {
         checked: &[CheckedFactor],
         mode: FeaturePreprocess,
         threads: usize,
+        pool: Option<&'a SamplePool>,
     ) -> Result<Self, CombineError> {
         let mut streams = Vec::with_capacity(checked.len());
         let mut overrides = Vec::new();
@@ -134,7 +147,10 @@ impl<'a> Features<'a> {
             streams.push(stream);
         }
         Ok(Self {
-            layout: Samples::new(panel, mask, origin),
+            layout: Samples::new(panel, mask, origin, pool.is_some()),
+            reference: pool
+                .filter(|p| p.policy.rank_within_filtered)
+                .map(|p| &p.members[origin * panel.securities.len()..]),
             next: 0,
             origin,
             oos_start: panel.eval_start_idx - origin,
@@ -184,7 +200,9 @@ impl<'a> Features<'a> {
             check_stop(stopped)?;
             let raw = stream.advance(self.origin + end)?;
             check_stop(stopped)?;
-            Ok(self.layout.preprocess(rows.clone(), &raw, self.mode))
+            Ok(self
+                .layout
+                .preprocess(rows.clone(), &raw, self.mode, self.reference))
         };
         let columns =
             qsuite_eval::evaluate_batch(self.streams.iter_mut().collect(), self.threads, evaluate)

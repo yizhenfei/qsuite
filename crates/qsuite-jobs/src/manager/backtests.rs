@@ -682,6 +682,7 @@ impl JobManager {
                                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
                         WireBacktestFactorSource::Lgbm {
                             preprocess: spec.combine_config.preprocess,
+                            sampling: spec.combine_config.sampling(),
                             train_universe: parse(&spec.train_universe)?,
                             train_benchmark: parse(&spec.train_benchmark)?,
                             train_min_list_days: spec.train_min_list_days,

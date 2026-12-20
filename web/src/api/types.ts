@@ -166,7 +166,27 @@ export interface LgbmTrainParams {
   num_threads: number;
 }
 
-export interface CombineConfig {
+export interface SampleFilter {
+  min_circ_cap_yi?: number | null;
+  min_circ_cap_pct?: number | null;
+  min_avg_amount_20d_wan?: number | null;
+  min_avg_amount_pct?: number | null;
+  min_price?: number | null;
+  min_list_days?: number | null;
+  exclude_st?: boolean;
+  exclude_star?: boolean;
+  exclude_bj?: boolean;
+  exclude_suspended?: boolean;
+  exclude_entry_limit_up?: boolean;
+}
+
+export interface SampleOptions {
+  sample_filter?: SampleFilter | null;
+  rank_within_filtered?: boolean | null;
+  predict_scope?: 'filtered' | 'all' | null;
+}
+
+export interface CombineConfig extends SampleOptions {
   window_mode: WindowMode;
   train_window: number;
   valid_window: number;
@@ -360,6 +380,7 @@ export interface LgbmFactorSpec {
     train_samples: number;
     valid_samples: number;
     pred_samples: number;
+    pool?: { days: number; before: number; after: number; skipped_days: number };
     iterations_run: number;
     best_iteration: number;
     best_valid_loss: number | null;
@@ -1487,7 +1508,7 @@ export type GruBackendCapability = 'cpu' | 'metal' | 'cuda';
 export type GruDevice = GruBackendCapability | 'auto';
 export type GruFeature = 'price_volume_std' | 'ohlcv_basic' | 'none';
 export type GruLoss = 'ic_loss' | 'mse' | 'huber';
-type GruWalkForward = Omit<CombineConfig, 'label_horizon' | 'lgbm'>;
+type GruWalkForward = Omit<CombineConfig, 'label_horizon' | 'lgbm' | keyof SampleOptions>;
 
 interface GruHyperParams {
   hidden_size: number;
@@ -1505,7 +1526,7 @@ interface GruHyperParams {
   device: GruDevice;
 }
 
-export interface GruTrainConfig extends GruWalkForward {
+export interface GruTrainConfig extends GruWalkForward, SampleOptions {
   label_horizon: number;
   feature_set: GruFeature;
   seq_len: number;

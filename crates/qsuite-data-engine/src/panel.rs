@@ -41,7 +41,7 @@ type Window = (TradeDate, Option<TradeDate>, u16, u16, u16);
 pub(crate) struct Metadata {
     actions: HashMap<SecurityId, Vec<qsuite_core::CorporateAction>>,
     assignments: HashMap<SecurityId, Vec<Window>>,
-    shares: HashMap<SecurityId, Vec<qsuite_core::ShareCapital>>,
+    pub(super) shares: HashMap<SecurityId, Vec<qsuite_core::ShareCapital>>,
 }
 
 pub(crate) mod tushare;
@@ -435,6 +435,19 @@ mod math {
                 limit_down: optional(batch, "limit_down")?,
                 limited: optional(batch, "has_price_limit")?,
             })
+        }
+        pub(crate) fn raw_close(&self, i: usize) -> i64 {
+            self.close.expect("projected close").value(i)
+        }
+        pub(crate) fn raw_amount(&self, i: usize) -> i64 {
+            self.amount.expect("projected amount").value(i)
+        }
+        pub(crate) fn locked_up(&self, i: usize) -> bool {
+            self.limited(i)
+                && self.high.expect("projected high").value(i)
+                    == self.limit_up.expect("projected limit").value(i)
+                && self.low.expect("projected low").value(i)
+                    == self.limit_up.expect("projected limit").value(i)
         }
         pub(crate) fn volume(&self, i: usize) -> i64 {
             self.volume.expect("projected volume").value(i)

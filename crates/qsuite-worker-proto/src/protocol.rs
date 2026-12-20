@@ -449,6 +449,8 @@ pub struct EvalLgbmRequest {
     pub eval_template: EvalConfig,
     pub factor_expr_hash: String,
     pub preprocess: qsuite_combine::FeaturePreprocess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<qsuite_combine::Sampling>,
     pub inputs: Vec<WireCombineInputFactor>,
     pub fold_models: Vec<qsuite_combine::FoldModelSnapshot>,
 }
@@ -946,6 +948,8 @@ pub enum WireBacktestFactorSource {
     },
     Lgbm {
         preprocess: FeaturePreprocess,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sampling: Option<qsuite_combine::Sampling>,
         train_universe: UniverseSpec,
         #[serde(with = "qsuite_eval::display_serde")]
         train_benchmark: SecurityId,
@@ -1050,6 +1054,7 @@ impl RunBacktestRequest {
             }
             WireBacktestFactorSource::Lgbm {
                 preprocess,
+                sampling,
                 train_universe,
                 train_benchmark,
                 train_min_list_days,
@@ -1057,6 +1062,12 @@ impl RunBacktestRequest {
                 fold_models,
             } => {
                 feed(&mut h, b"lgbm");
+                if let Some(s) = sampling {
+                    feed(
+                        &mut h,
+                        serde_json::to_string(s).expect("sampling").as_bytes(),
+                    );
+                }
                 feed(
                     &mut h,
                     serde_json::to_string(preprocess)
@@ -1263,6 +1274,7 @@ fn gru_device_and_lightgbm_requirements() {
                 1,
                 WireBacktestFactorSource::Lgbm {
                     preprocess: FeaturePreprocess::CsZscore,
+                    sampling: None,
                     train_universe: eval.universe.clone(),
                     train_benchmark: eval.resolved_benchmark(),
                     train_min_list_days: 60,
@@ -1422,6 +1434,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
         slots: vec!["combo".into()],
         source: WireBacktestFactorSource::Lgbm {
             preprocess: FeaturePreprocess::CsRank,
+            sampling: None,
             train_universe: UniverseSpec::AllStock,
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 60,

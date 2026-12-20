@@ -150,6 +150,12 @@ pub struct GruTrainConfig {
     pub label_horizon: usize,
     pub label_mode: LabelMode,
     pub preprocess: FeaturePreprocess,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_filter: Option<Box<crate::combine::SampleFilter>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank_within_filtered: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predict_scope: Option<crate::combine::PredictScope>,
     pub feature_set: BuiltinFeatureSet,
     pub seq_len: usize,
     pub min_valid_steps_ratio: f64,
@@ -168,6 +174,9 @@ impl Default for GruTrainConfig {
             label_horizon: common.label_horizon,
             label_mode: common.label_mode,
             preprocess: common.preprocess,
+            sample_filter: None,
+            rank_within_filtered: None,
+            predict_scope: None,
             feature_set: BuiltinFeatureSet::default(),
             seq_len: 20,
             min_valid_steps_ratio: 0.5,
@@ -187,6 +196,9 @@ impl GruTrainConfig {
             label_horizon: self.label_horizon,
             label_mode: self.label_mode,
             preprocess: self.preprocess,
+            sample_filter: self.sample_filter.clone(),
+            rank_within_filtered: self.rank_within_filtered,
+            predict_scope: self.predict_scope,
             ..CombineConfig::default()
         }
     }
@@ -285,6 +297,8 @@ pub struct GruFoldSummary {
     pub train_samples: usize,
     pub valid_samples: usize,
     pub pred_samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<crate::combine::PoolSummary>,
     pub seeds: Vec<GruSeedSummary>,
 }
 
@@ -613,6 +627,9 @@ impl GruMineConfig {
             label_horizon: s.label_horizons[horizon],
             label_mode: w.label_mode,
             preprocess: w.preprocess,
+            sample_filter: None,
+            rank_within_filtered: None,
+            predict_scope: None,
             feature_set: s.feature_sets[feature],
             seq_len: s.seq_lens[seq],
             min_valid_steps_ratio: s.min_valid_steps_ratio,

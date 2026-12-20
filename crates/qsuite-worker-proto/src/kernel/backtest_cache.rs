@@ -96,6 +96,7 @@ impl BacktestSignalKey {
         start_date: TradeDate,
         end_date: TradeDate,
         preprocess: FeaturePreprocess,
+        sampling: Option<&qsuite_combine::Sampling>,
         train_universe: &UniverseSpec,
         train_benchmark: SecurityId,
         train_min_list_days: i32,
@@ -106,6 +107,9 @@ impl BacktestSignalKey {
         let mut h = Sha256::new();
         feed_bytes(&mut h, b"lgbm:v1");
         feed_json(&mut h, &preprocess);
+        if let Some(s) = sampling {
+            feed_json(&mut h, s);
+        }
         feed_json(&mut h, train_universe);
         feed_bytes(&mut h, train_benchmark.to_string().as_bytes());
         h.update(train_min_list_days.to_le_bytes());

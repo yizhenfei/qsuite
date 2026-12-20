@@ -205,6 +205,7 @@ fn gru_train_archive_replay_and_cancel() {
             eval_template: cfg.eval.clone(),
             factor_expr_hash: String::new(),
             preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsZscore,
+            sampling: None,
             inputs: vec![],
             fold_models: (0..3)
                 .map(
@@ -223,6 +224,26 @@ fn gru_train_archive_replay_and_cancel() {
             report: *report,
         }));
         assert_eq!(result.completed_units(request.estimated_units()), 3);
+        let filtered_sampling = qsuite_factor_types::combine::Sampling {
+            filter: Box::new(qsuite_factor_types::combine::SampleFilter {
+                exclude_st: true,
+                exclude_entry_limit_up: true,
+                ..Default::default()
+            }),
+            rank_within_filtered: true,
+            predict_scope: qsuite_factor_types::combine::PredictScope::Filtered,
+        };
+        let ComputeRequest::EvalLgbm(mut filtered_req) = request.clone() else {
+            panic!()
+        };
+        filtered_req.sampling = Some(filtered_sampling.clone());
+        let roundtrip: EvalLgbmRequest =
+            serde_json::from_str(&serde_json::to_string(&filtered_req).unwrap()).unwrap();
+        assert_eq!(roundtrip.sampling, Some(filtered_sampling));
+        assert_eq!(
+            result.completed_units(ComputeRequest::EvalLgbm(roundtrip).estimated_units()),
+            3
+        );
         let duplicate = queue(&f, &cfg);
         execute(&f.store, duplicate, &mut backend, &blobs, &stop).unwrap();
         assert_eq!(

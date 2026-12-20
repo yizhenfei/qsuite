@@ -17,6 +17,9 @@ use qsuite_store::DataStore;
 use crate::{train::section_loss, *};
 
 fn fixture() -> (tempfile::TempDir, DataStore, Vec<TradeDate>) {
+    sized_market(12, false)
+}
+fn sized_market(width: u32, locked: bool) -> (tempfile::TempDir, DataStore, Vec<TradeDate>) {
     let dir = tempfile::tempdir().unwrap();
     let store = DataStore::new(dir.path());
     let first = TradeDate::from_ymd(1990, 12, 19)
@@ -36,13 +39,14 @@ fn fixture() -> (tempfile::TempDir, DataStore, Vec<TradeDate>) {
         .collect();
     let mut bars = BTreeMap::<_, Vec<_>>::new();
     let mut members = Vec::new();
-    for col in 0..12_u32 {
+    for col in 0..width {
         let id = format!("6000{col:02}.SH").parse().unwrap();
         members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
         securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
         for (row, &date) in dates.iter().enumerate() {
             let open = 100 + col * 6 + row as u32 * (col + 1);
-            let close = open + col % 3;
+            let limit = width == 100 && col == 51 && (row == 12 || (locked && row == 28));
+            let close = if limit { open } else { open + col % 3 };
             bars.entry(date.year()).or_default().push(DailyBar {
                 security_id: id,
                 trade_date: date,
@@ -52,10 +56,18 @@ fn fixture() -> (tempfile::TempDir, DataStore, Vec<TradeDate>) {
                 close: close.into(),
                 pre_close: open.into(),
                 volume: 100,
-                amount: ((open + close) * 50).into(),
-                has_price_limit: false,
-                limit_up: Decimal::ZERO,
-                limit_down: Decimal::ZERO,
+                amount: if width == 100 {
+                    if col >= 50 {
+                        30_000_000.into()
+                    } else {
+                        100.into()
+                    }
+                } else {
+                    ((open + close) * 50).into()
+                },
+                has_price_limit: limit,
+                limit_up: if limit { close.into() } else { Decimal::ZERO },
+                limit_down: if limit { Decimal::ONE } else { Decimal::ZERO },
                 trade_status: TradeStatus::Trading,
                 risk_status: RiskStatus::Normal,
             });
@@ -592,4 +604,59 @@ fn cpu_parallel_fold_prediction_is_bit_exact() {
     for (i, (a, b)) in serial.iter().zip(&parallel).enumerate() {
         assert_eq!(a.to_bits(), b.to_bits(), "cell {i}: {a} != {b}");
     }
+}
+
+#[test]
+fn sample_filter_uses_only_history_for_gru_replay() {
+    let (_dir, store, dates) = sized_market(100, false);
+    let eval = eval_config(&dates);
+    let mut config = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        train_window: 10,
+        valid_window: 4,
+        retrain_every: 10,
+        embargo_days: Some(2),
+        label_horizon: 1,
+        seq_len: 3,
+        sample_filter: Some(Box::new(qsuite_combine::SampleFilter {
+            min_avg_amount_20d_wan: Some(qsuite_combine::Threshold(3000.into())),
+            exclude_entry_limit_up: true,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    config.gru.epochs = 1;
+    config.gru.hidden_size = 4;
+    config.gru.seeds = vec![7];
+    config.gru.device = DevicePreference::Cpu;
+    let trained = run_gru_train(&mut DataEngine::new(store.clone()), &[], &eval, &config).unwrap();
+    assert_eq!(trained.folds[0].train_samples, 450);
+    assert_eq!(trained.folds[0].valid_samples, 200);
+    assert_eq!(trained.folds[0].pool.as_ref().unwrap().skipped_days, 1);
+    assert_eq!(trained.eval.portfolio.avg_pool_count, 50.);
+    let score = |store, config: &GruTrainConfig| {
+        predict_gru_signals(
+            &mut DataEngine::new(store),
+            &eval,
+            &[],
+            config,
+            &trained.fold_models,
+        )
+        .unwrap()
+    };
+    let scores = score(store.clone(), &config);
+    assert_eq!(
+        trained
+            .oos_signals
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        scores.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+    assert!(scores[..50].iter().all(|v| v.is_nan()));
+    let (_dir, changed, _) = sized_market(100, true);
+    let second = score(changed, &config);
+    assert_eq!(scores[50..100], second[50..100]);
+    config.predict_scope = Some(qsuite_combine::PredictScope::All);
+    assert!(score(store, &config)[..100].iter().all(|v| v.is_finite()));
 }

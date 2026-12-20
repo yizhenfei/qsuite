@@ -698,6 +698,7 @@ impl Run<'_> {
                 let bytes = read_blob(self.blobs_dir, &spec.model_blob_sha256)?;
                 Ok(WireBacktestFactorSource::Lgbm {
                     preprocess: spec.combine_config.preprocess,
+                    sampling: spec.combine_config.sampling(),
                     train_universe: parse_stored(spec.train_universe)?,
                     train_benchmark: parse_stored(spec.train_benchmark)?,
                     train_min_list_days: spec.train_min_list_days,

@@ -1525,6 +1525,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
         },
         eval,
         folds: vec![FoldSummary {
+            pool: None,
             fold_index: 0,
             train_start: date,
             train_end: date,

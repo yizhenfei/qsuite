@@ -88,6 +88,7 @@ fn panel(
         }
         WireBacktestFactorSource::Lgbm {
             preprocess,
+            sampling,
             input_exprs,
             fold_models,
             ..
@@ -100,7 +101,10 @@ fn panel(
             let ctx = EvalContext::prepare(data, eval, warmup, FieldSet::from_batch(&checked))?;
             let signals = predict_on_view_with_runtime(
                 ctx.0,
-                *preprocess,
+                qsuite_combine::Projection {
+                    preprocess: *preprocess,
+                    sampling: sampling.clone(),
+                },
                 &checked,
                 fold_models,
                 library,

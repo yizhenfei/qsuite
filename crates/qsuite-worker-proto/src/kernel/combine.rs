@@ -116,7 +116,10 @@ impl KernelSession<'_> {
         );
         let signals = predict_on_view_with_runtime(
             ctx.0,
-            req.preprocess,
+            qsuite_combine::Projection {
+                preprocess: req.preprocess,
+                sampling: req.sampling,
+            },
             &checked,
             &req.fold_models,
             self.lgbm_library_path,

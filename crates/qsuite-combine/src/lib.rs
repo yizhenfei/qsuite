@@ -1,7 +1,7 @@
 mod engine;
 mod preprocess;
 pub use engine::{Fold, schedule_strict};
-pub use preprocess::{rank, standardize, zscore};
+pub use preprocess::{preprocess_section, rank, standardize, zscore};
 
 pub use engine::{
     CombineFoldProgress, CombineProgressEvent, compute_factor_signals,

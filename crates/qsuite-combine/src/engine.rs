@@ -1,6 +1,8 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
 mod window;
+#[cfg(test)]
+use crate::FeaturePreprocess;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, ops::Range, path::Path};
 use window::{Features, Samples, TrainingWindow};
@@ -15,8 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     CombineConfig, CombineError, CombineFactorMeta, CombineInputFactor, CombineReport,
-    FeatureImportanceRow, FeaturePreprocess, FoldModelSnapshot, FoldSummary, LabelMode, WindowMode,
-    preprocess,
+    FeatureImportanceRow, FoldModelSnapshot, FoldSummary, LabelMode, WindowMode, preprocess,
 };
 
 #[derive(Debug, Clone)]
@@ -91,7 +92,14 @@ fn finite_f32(value: f64) -> f32 {
     if value.is_finite() { value } else { f32::NAN }
 }
 
-fn forward_labels(grid: &Samples, prices: &[f64], horizon: usize, mode: LabelMode) -> Vec<f32> {
+fn forward_labels(
+    grid: &Samples,
+    prices: &[f64],
+    horizon: usize,
+    mode: LabelMode,
+    pool: Option<&qsuite_data_engine::SamplePool>,
+    origin: usize,
+) -> Vec<f32> {
     let n = grid.securities;
     let mut labels = vec![f32::NAN; grid.sample_cells.len()];
     let mut section = Vec::with_capacity(n);
@@ -110,6 +118,22 @@ fn forward_labels(grid: &Samples, prices: &[f64], horizon: usize, mode: LabelMod
                 }
             }
         }
+        let eligible =
+            |sample: usize| pool.is_none_or(|p| p.label(origin * n + grid.sample_cells[sample]));
+        if let Some(p) = pool {
+            if p.policy.rank_within_filtered {
+                section.retain(|&(i, _)| eligible(i));
+            }
+            if section
+                .iter()
+                .filter(|&&(i, _)| eligible(i))
+                .take(50)
+                .count()
+                < 50
+            {
+                continue;
+            }
+        }
         match mode {
             LabelMode::ExcessReturn if !section.is_empty() => {
                 let n = section.len() as f64;
@@ -122,7 +146,9 @@ fn forward_labels(grid: &Samples, prices: &[f64], horizon: usize, mode: LabelMod
             _ => continue,
         }
         for &(sample, value) in &section {
-            labels[sample] = finite_f32(value);
+            if eligible(sample) {
+                labels[sample] = finite_f32(value);
+            }
         }
     }
     labels
@@ -378,6 +404,7 @@ fn run_inner<L>(
         });
         check_stop()?;
     }
+    let pool = ctx.sample_pool(combine_config.sampling(), true)?;
     let mut features = Features::new(
         panel,
         ctx.mask(),
@@ -385,6 +412,7 @@ fn run_inner<L>(
         &checked,
         combine_config.preprocess,
         threads,
+        pool.as_ref(),
     )?;
     let mut factors = Vec::with_capacity(inputs.len());
     let mut feature_importance = Vec::with_capacity(inputs.len());
@@ -413,7 +441,21 @@ fn run_inner<L>(
         &ctx.price_history,
         combine_config.label_horizon,
         combine_config.label_mode,
+        pool.as_ref(),
+        feature_start_idx,
     );
+    let usable: Vec<_> = if pool.is_some() {
+        (0..features.layout.rows)
+            .map(|day| {
+                labels[features.layout.samples(day..day + 1)]
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .count()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     check_stop()?;
     let mut window = TrainingWindow::new(
         &features.layout,
@@ -501,7 +543,7 @@ fn run_inner<L>(
         let model_str = booster.save_model_to_string(summary.best_iteration)?;
         drop(booster);
         let (archived, _) = Booster::load_from_string(&library, &model_str)?;
-        let pred_samples_len = features.layout.samples(fold.pred.clone()).len();
+        let mut pred_samples_len = 0;
         while features.next < fold.pred.end {
             let block = features.advance(fold.pred.end, Some(&mut window), &stopped)?;
             let samples = block.samples.clone();
@@ -517,7 +559,13 @@ fn run_inner<L>(
                 .iter()
                 .zip(predictions)
             {
-                oos_signal[cell - oos_offset] = prediction;
+                if pool
+                    .as_ref()
+                    .is_none_or(|p| p.predicts(cell + feature_start_idx * n))
+                {
+                    oos_signal[cell - oos_offset] = prediction;
+                    pred_samples_len += 1;
+                }
             }
         }
         drop(archived);
@@ -541,6 +589,14 @@ fn run_inner<L>(
             train_samples,
             valid_samples,
             pred_samples: pred_samples_len,
+            pool: pool.as_ref().map(|p| {
+                p.summary(
+                    feature_start_idx,
+                    fold.train.clone(),
+                    fold.valid.clone(),
+                    &usable,
+                )
+            }),
             iterations_run: summary.iterations_run,
             best_iteration: summary.best_iteration,
             best_valid_loss: summary.best_valid_loss,
@@ -558,8 +614,13 @@ fn run_inner<L>(
                 done_folds,
                 total_folds,
                 line: format!(
-                    "Fold {done_folds}/{total_folds}  {pred_start}..{pred_end}  best_iteration={}\n",
-                    summary.best_iteration
+                    "Fold {done_folds}/{total_folds}  {pred_start}..{pred_end}  best_iteration={}  train_samples={train_samples} valid_samples={valid_samples} {}\n",
+                    summary.best_iteration,
+                    fold_summary
+                        .pool
+                        .as_ref()
+                        .map(|p| p.log())
+                        .unwrap_or_default()
                 ),
             });
         }
@@ -621,7 +682,7 @@ pub fn predict_combo_signals(
     universe: &UniverseSpec,
     benchmark: Option<SecurityId>,
     min_list_days: i32,
-    preprocess: FeaturePreprocess,
+    preprocess: impl Into<crate::Projection>,
     factor_specs: &[FactorSpec],
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
@@ -648,7 +709,7 @@ pub fn predict_combo_signals_cancellable(
     universe: &UniverseSpec,
     benchmark: Option<SecurityId>,
     min_list_days: i32,
-    preprocess: FeaturePreprocess,
+    preprocess: impl Into<crate::Projection>,
     factor_specs: &[FactorSpec],
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
@@ -702,7 +763,7 @@ pub fn predict_combo_signals_with_threads(
     universe: &UniverseSpec,
     benchmark: Option<SecurityId>,
     min_list_days: i32,
-    preprocess: FeaturePreprocess,
+    preprocess: impl Into<crate::Projection>,
     input_specs: &[FactorSpec],
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
@@ -743,7 +804,7 @@ pub fn predict_combo_signals_with_threads(
 }
 pub fn predict_on_view(
     view: &DataView,
-    preprocess: FeaturePreprocess,
+    preprocess: impl Into<crate::Projection>,
     checked: &[CheckedFactor],
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
@@ -760,7 +821,7 @@ pub fn predict_on_view(
 }
 pub fn predict_on_view_with_runtime(
     view: &DataView,
-    preprocess: FeaturePreprocess,
+    preprocess: impl Into<crate::Projection>,
     checked: &[CheckedFactor],
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
@@ -781,7 +842,7 @@ pub fn predict_on_view_with_runtime(
 #[expect(clippy::too_many_arguments)]
 pub fn predict_on_view_with_progress(
     view: &DataView,
-    preprocess: FeaturePreprocess,
+    preprocess: impl Into<crate::Projection>,
     checked: &[CheckedFactor],
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
@@ -811,7 +872,17 @@ pub fn predict_on_view_with_progress(
     let threads = compute_threads
         .unwrap_or_else(qsuite_eval::default_compute_threads)
         .max(1);
-    let mut features = Features::new(panel, mask, first, checked, preprocess, threads)?;
+    let projection = preprocess.into();
+    let pool = view.sample_pool(projection.sampling, false)?;
+    let mut features = Features::new(
+        panel,
+        mask,
+        first,
+        checked,
+        projection.preprocess,
+        threads,
+        pool.as_ref(),
+    )?;
     let mut models: Vec<_> = fold_models.iter().collect();
     models.sort_by_key(|model| model.pred_start);
     let folds: Vec<_> = models
@@ -862,7 +933,12 @@ pub fn predict_on_view_with_progress(
                         .iter()
                         .copied()
                         .zip(row_scores.iter().copied())
-                        .filter(|(_, score)| score.is_finite())
+                        .filter(|(cell, score)| {
+                            score.is_finite()
+                                && pool.as_ref().is_none_or(|p| {
+                                    p.predicts(*cell + first * features.layout.securities)
+                                })
+                        })
                         .map(|(cell, score)| {
                             (
                                 panel.securities[cell % features.layout.securities].security_id,
@@ -1183,7 +1259,7 @@ mod tests {
                 f64::NEG_INFINITY,
                 100.0,
             ];
-            let column = grid.preprocess(0..grid.rows, &values, mode);
+            let column = grid.preprocess(0..grid.rows, &values, mode, None);
             let expected = match mode {
                 FeaturePreprocess::None => [1.0, 2.0],
                 FeaturePreprocess::CsRank => [-0.5, 0.5],
@@ -1207,13 +1283,13 @@ mod tests {
         let prices = [
             1.0, 1.0, 1.0, 10.0, 20.0, 10.0, 11.0, 18.0, 100.0, 22.0, 9.0, 100.0,
         ];
-        let labels = forward_labels(&grid, &prices, 1, LabelMode::ExcessReturn);
+        let labels = forward_labels(&grid, &prices, 1, LabelMode::ExcessReturn, None, 0);
         assert!((labels[0] - 0.1).abs() < f32::EPSILON);
         assert!((labels[1] + 0.1).abs() < f32::EPSILON);
         assert_eq!(labels[2], 0.0);
         assert!(labels[3..].iter().all(|label| label.is_nan()));
 
-        let labels = forward_labels(&grid, &prices, 1, LabelMode::CsRank);
+        let labels = forward_labels(&grid, &prices, 1, LabelMode::CsRank, None, 0);
         assert_eq!(labels[..2], [0.5, -0.5]);
         assert!(labels[2..].iter().all(|label| label.is_nan()));
     }
@@ -1305,7 +1381,7 @@ mod tests {
             let mask = view.mask();
             let first = panel.eval_start_idx;
             let obs_dates = &panel.dates[first..];
-            let mut features = Features::new(panel, mask, first, &checked, mode, 1).unwrap();
+            let mut features = Features::new(panel, mask, first, &checked, mode, 1, None).unwrap();
             let mut models: Vec<_> = report.fold_models.iter().collect();
             models.sort_by_key(|m| m.pred_start);
             let folds: Vec<_> = models.iter().map(|m| (m.pred_start, m.pred_end)).collect();

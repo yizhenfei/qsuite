@@ -81,7 +81,7 @@ pub fn evaluate_archived_lgbm_factor(
     let models = read_models(spec, blobs_dir)?;
     let signals = predict_on_view(
         context.0,
-        spec.combine_config.preprocess,
+        spec.combine_config.projection(),
         &checked,
         &models,
         library_path,
@@ -120,6 +120,7 @@ pub(super) fn execute_study_combine_run_with_backend(
             expr_toml: f.expr_toml.clone(),
         })
         .collect();
+    let expected_sampling = run.combine_config.sampling();
     let req = ComputeRequest::RunCombine(RunCombineRequest {
         segment_start: eval_template.start,
         segment_end: eval_template.end,
@@ -153,7 +154,12 @@ pub(super) fn execute_study_combine_run_with_backend(
     };
     let mut report = output.report;
     report.fold_models = output.fold_models;
-    if report.combo_hash.len() != 64
+    if report.combine_config.sampling() != expected_sampling
+        || report
+            .folds
+            .iter()
+            .any(|fold| fold.pool.is_some() != expected_sampling.is_some())
+        || report.combo_hash.len() != 64
         || !report.combo_hash.bytes().all(|b| b.is_ascii_hexdigit())
         || report.factors.len() != factors.len()
         || report.fold_models.is_empty()
@@ -206,6 +212,7 @@ pub fn lgbm_eval_request(
         eval_template,
         factor_expr_hash,
         preprocess: spec.combine_config.preprocess,
+        sampling: spec.combine_config.sampling(),
         inputs,
         fold_models,
     }))
