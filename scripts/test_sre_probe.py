@@ -16,6 +16,37 @@ except ImportError:
     from sre_probe import collect_db
 
 
+PHASES = {
+    "seed": (
+        "扫描候选",
+        "queued",
+        "curating",
+        "selecting",
+        "evaluating",
+        "deduping",
+        "admitting",
+        "completed",
+        "cancelled",
+        "failed",
+    ),
+    "curation": (
+        "准备范围",
+        "排队等待执行",
+        "准备治理环境",
+        "加载历史代表因子",
+        "校验公式静态结构",
+        "评估股票域因子",
+        "评估 ETF 域因子",
+        "等待算力节点接入",
+        "服务重启待自动续跑",
+        "已暂停",
+        "已取消",
+        "执行失败",
+        "已完成",
+    ),
+}
+
+
 class SreProbeTest(unittest.TestCase):
     now = 1797768000
 
@@ -331,6 +362,35 @@ class SreProbeTest(unittest.TestCase):
         self.assertEqual(row["started_at"], self.now - 600)
         self.assertEqual(before, "\n".join(self.db.iterdump()))
         self.assertTrue(Path(str(self.path) + "-wal").exists())
+
+    def test_stage_round_trip_and_comparable_samples(self):
+        if __package__:
+            from .sre_inspect import comparable
+        else:
+            from sre_inspect import comparable
+
+        expected = {}
+        for kind, phases in PHASES.items():
+            for stage in phases:
+                task_id = len(expected) + 1
+                expected[task_id] = stage
+                self.task(
+                    task_id,
+                    "completed",
+                    kind=kind,
+                    stage=stage,
+                    progress_unit="因子",
+                    finished_at=self.at(-10),
+                    progress_done=100,
+                    wait_reason="provider",
+                )
+        rows = collect_db(self.path, self.now)["completed"]
+        self.assertEqual(len(rows), len(expected))
+        for row in rows:
+            with self.subTest(stage=expected[row["task_id"]]):
+                self.assertEqual(row["stage"], expected[row["task_id"]])
+                self.assertEqual(row["wait_reason"], "provider")
+                self.assertIsNotNone(comparable(row))
 
     def test_absent_database_is_never_created(self):
         missing = Path(self.tmp.name) / "not-created.sqlite"

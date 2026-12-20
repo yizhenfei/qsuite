@@ -14,8 +14,15 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from websockets.exceptions import WebSocketException
-from websockets.sync.client import unix_connect
+# Local status commands and offline tests do not open a transport.
+try:
+    from websockets.exceptions import WebSocketException
+except ModuleNotFoundError as error:
+    if error.name != "websockets":
+        raise
+    TRANSPORT_ERRORS = ()
+else:
+    TRANSPORT_ERRORS = (WebSocketException,)
 
 SCHEDULER_ERRORS = (
     OSError,
@@ -25,7 +32,7 @@ SCHEDULER_ERRORS = (
     TypeError,
     IndexError,
     subprocess.SubprocessError,
-    WebSocketException,
+    *TRANSPORT_ERRORS,
 )
 
 HOME = Path.home()
@@ -151,6 +158,10 @@ class Client:
         self.path = path
 
     def __enter__(self):
+        if not TRANSPORT_ERRORS:
+            raise RuntimeError("WebSocket transport requires the locked heartbeat environment")
+        from websockets.sync.client import unix_connect
+
         self.ws = unix_connect(
             self.path,
             uri="ws://localhost",

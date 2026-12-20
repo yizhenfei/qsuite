@@ -158,7 +158,10 @@ macro_rules! fixed_point {
             pub fn from_yuan(yuan: i64) -> Self {
                 Self(yuan.checked_mul(PRICE_SCALE_FACTOR).unwrap_or($none))
             }
-            #[allow(clippy::float_arithmetic)]
+            #[expect(
+                clippy::float_arithmetic,
+                reason = "Explicit SDK conversion for strategy analytics only"
+            )]
             pub fn to_f64(self) -> f64 {
                 self.0 as f64 / PRICE_SCALE_FACTOR as f64
             }

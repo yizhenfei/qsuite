@@ -15,7 +15,7 @@
     <key>ThrottleInterval</key>
     <integer>3</integer>
     <key>ExitTimeOut</key>
-    <integer>90</integer>
+    <integer>330</integer>
     <key>Umask</key>
     <integer>63</integer>
 </dict>

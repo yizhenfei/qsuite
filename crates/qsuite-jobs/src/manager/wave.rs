@@ -403,7 +403,7 @@ fn guard(
 ) -> qsuite_llm_client::client::RequestGuard {
     Box::new(move || {
         let mut cancel = control.cancel.subscribe();
-        ctx.set_wait_reason(Some("等待模型请求额度"))
+        ctx.set_wait_reason(Some("provider"))
             .map_err(journal_error)?;
         let acquired = tokio::runtime::Handle::current().block_on(async {
             tokio::select! {

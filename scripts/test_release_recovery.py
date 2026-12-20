@@ -1,13 +1,20 @@
 import copy
 import json
+import plistlib
 import subprocess
 import unittest
+from itertools import pairwise
+from pathlib import Path
 from unittest.mock import patch
 
 if __package__:
     from . import release_recovery as recovery
+    from .sre_probe import STAGES, safe_enum
+    from .test_sre_probe import PHASES
 else:
     import release_recovery as recovery
+    from sre_probe import STAGES, safe_enum
+    from test_sre_probe import PHASES
 
 
 def task(**changes):
@@ -39,6 +46,31 @@ def snap(*tasks, workers=True):
 
 
 class RecoveryTest(unittest.TestCase):
+    def test_cross_stage_reset_is_not_a_restart(self):
+        for kind, phases in PHASES.items():
+            for previous, current in pairwise(phases):
+                with self.subTest(kind=kind, stage=current):
+                    before = snap(task(kind=kind, stage=safe_enum(previous, STAGES)))
+                    after = snap(
+                        task(
+                            kind=kind,
+                            stage=safe_enum(current, STAGES),
+                            run_epoch=2,
+                            progress_done=0,
+                        )
+                    )
+                    result = recovery.evaluate(before, after, elapsed=300)
+                    self.assertEqual(result["severity"], "ok", result)
+                    self.assertEqual(result["pending_task_ids"], [])
+
+    def test_native_stop_timeouts_cover_grace_and_teardown(self):
+        deploy = Path(__file__).resolve().parents[1] / "deploy"
+        launch = plistlib.loads((deploy / "com.qsuite.qsuited.plist").read_bytes())
+        self.assertEqual(launch["ExitTimeOut"], 330)
+        self.assertIn(
+            "TimeoutStopSec=330", (deploy / "qsuited.service").read_text().splitlines()
+        )
+
     def test_active_tasks_do_not_block_release(self):
         before = snap(task())
         result = recovery.evaluate(before, copy.deepcopy(before), elapsed=10)

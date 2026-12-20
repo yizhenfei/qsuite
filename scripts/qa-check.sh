@@ -10,7 +10,7 @@ usage() {
 Usage: scripts/qa-check.sh <mode>
 
 Modes:
-  guards      Run offline architectural invariant guards + shell syntax checks
+  guards      Run architecture, script, DevBox, doctest and strategy guards
   web         Run Web console TypeScript typecheck and production Vite build
   reconcile   Run offline unit tests in tools/jq_reconcile
   fast        Run cargo fmt --check + guards + web + reconcile
@@ -19,30 +19,61 @@ Modes:
 EOF
 }
 
-run_guards() {
-    echo "==> [guards] Checking shell script syntax"
-    local script
-    for script in scripts/*.sh deploy/*.sh; do
-        if [[ -f "$script" ]]; then
-            bash -n "$script"
-        fi
-    done
-    echo "==> [guards] Checking architectural invariants"
-    python3 scripts/check-invariants.py
-    echo "==> [guards] Testing scripts/gh-issue-flow.sh state machine"
-    python3 -m unittest scripts/test_gh_issue_flow.py -v
-    echo "==> [guards] Testing read-only SRE inspections"
+find_guard_python() {
     local py
-    for py in "${QSUITE_RECONCILE_PYTHON:-}" python3 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3.13; do
+    for py in "${QSUITE_RECONCILE_PYTHON:-}" python3 python3.15 python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11; do
         if [[ -n "$py" ]] && command -v "$py" >/dev/null 2>&1 && "$py" -c 'import tomllib' 2>/dev/null; then
-            "$py" -m unittest discover -s scripts -p 'test_sre*.py' -v
-            echo "==> [guards] Testing offline release gates and recovery"
-            "$py" -m unittest discover -s scripts -p 'test_release*.py' -v
+            command -v "$py"
             return
         fi
     done
-    echo "SRE tests require Python 3.11 or newer" >&2
+    echo "Guards require Python 3.11 or newer" >&2
     return 1
+}
+
+check_strategies() (
+    local manifest scratch home="${CARGO_HOME:-$HOME/.cargo}"
+    # Isolated gates mount the registry read-only. Reuse its index and
+    # checksummed archives, but let Cargo unpack the excluded crates locally.
+    if [[ ${CARGO_NET_OFFLINE:-} == true && -d $home/registry && ! -w $home/registry ]]; then
+        scratch="$(mktemp -d)"
+        trap 'rm -rf -- "$scratch"' EXIT
+        mkdir "$scratch/registry"
+        ln -s "$home/registry/index" "$home/registry/cache" "$scratch/registry/"
+        if [[ -f $home/config.toml ]]; then
+            ln -s "$home/config.toml" "$scratch/config.toml"
+        fi
+        export CARGO_HOME="$scratch"
+    fi
+    for manifest in examples/etf-momentum/Cargo.toml reconcile/strategies/Cargo.toml; do
+        cargo check --locked --workspace --manifest-path "$manifest"
+    done
+)
+
+run_guards() {
+    local script py
+    py="$(find_guard_python)"
+    echo "==> [guards] Checking shell syntax and ShellCheck"
+    local scripts=(scripts/*.sh deploy/*.sh infra/devbox/*.sh infra/devbox/heartbeat/heartbeat)
+    for script in "${scripts[@]}"; do
+        bash -n "$script"
+    done
+    shellcheck "${scripts[@]}"
+    echo "==> [guards] Checking architectural invariants"
+    "$py" scripts/check-invariants.py
+    "$py" -m unittest discover -s scripts -p 'test_invariants.py' -v
+    echo "==> [guards] Testing scripts/gh-issue-flow.sh state machine"
+    "$py" -m unittest scripts/test_gh_issue_flow.py -v
+    echo "==> [guards] Testing read-only SRE inspections"
+    "$py" -m unittest discover -s scripts -p 'test_sre*.py' -v
+    echo "==> [guards] Testing offline release gates and recovery"
+    "$py" -m unittest discover -s scripts -p 'test_release*.py' -v
+    echo "==> [guards] Testing DevBox and staged install"
+    QSUITE_GUARD_PYTHON="$py" infra/devbox/test.sh
+    echo "==> [guards] Checking standalone strategy workspaces"
+    check_strategies
+    echo "==> [guards] Running workspace doctests"
+    cargo test --locked --workspace --doc
 }
 
 run_fmt() {

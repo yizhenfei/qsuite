@@ -11,7 +11,7 @@ ExecStart=/usr/local/bin/qsuited --config /etc/qsuite/qsuited.toml
 Restart=always
 RestartSec=3
 KillMode=mixed
-TimeoutStopSec=90
+TimeoutStopSec=330
 UMask=0077
 
 [Install]
