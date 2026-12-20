@@ -19,7 +19,14 @@
 
 ## 权限与恢复
 
-工具自动审核仅处理工具调用。设计、发布与解除暂停的人工裁决独立生效。试用权限有固定期限，跨重启保留截止时间，只统计脱敏类别。过期收回联网和独立缓存写入，等待审批的角色由独立告警对话提示。`~/.codex/rules/*.rules` 的命令放行规则仅在 Codex 线程首次加载时读取，不对已常驻会话热重载；初次写入或后续增改规则后须重启 `codex app-server` 守护进程使旧会话重新加载。
+前提条件：GitHub 仓库已将新建 Issue 限制为仅协作者可发（公开仓库建议同时启用 Interaction limits 阻止外部评论注入）。
+
+权限采用「内松外紧」模型，取消原 72 小时临时试用（`heartbeat trial`）：
+
+- **研发与验收（`rd`、`rd2`–`rd8`、`qa`）**：永久使用 `workspaceWrite` 沙箱，`networkAccess = true`，可写根目录为 `[project, ~/.cache, ~/.cargo, ~/.npm]`。允许在本单/验收工作区内直接运行原生开发与定向测试工具（`cargo`、`cargo nextest`、`npm`、`uv`、`python3`、`scripts/init-dev-home.sh` 等），并与 `qsuite-ops` 共享按角色隔离的 `~/.cache/qsuite-agents/<role>/target` 增量缓存；`qsuite-ops` 不再套用 `bwrap` 或锁定 `build-input-sha256.json`。对外写操作（远端 Git 推送、GitHub 工单流转、正式验收回执）仍收敛在 `/usr/local/bin/qsuite-ops` 薄门禁内。
+- **巡检与发布（`sre`、`release`）**：保持 `workspaceWrite`、`networkAccess = false` 与仅 `[project]` 可写。`qsuite-release` 在 `common.rules` / `release.rules` 中覆盖其全部受限子命令，避免自动审核阻塞；生产发布账户 `qsrelease` 及其离线 `bwrap` 验证通道（`release/isolated.py`）保持物理隔离。
+
+工具自动审核仅处理工具调用。设计、发布与解除暂停的人工裁决独立生效。等待审批的角色由独立告警对话提示。`~/.codex/rules/*.rules` 的命令放行规则仅在 Codex 线程首次加载时读取，不对已常驻会话热重载；初次写入或后续增改规则后须重启 `codex app-server` 守护进程使旧会话重新加载。
 
 部署端固定脚本和依赖输入，限制 SSH 来源及允许的操作。部署脚本和生产端协议变更要配套审核、重新生成和验收。首发、精确目标、CI、人工批准与恢复逻辑遵循[持续部署与长任务恢复](continuous-release.md)。健康检查不能代替备份可恢复性证明。
 

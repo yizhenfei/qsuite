@@ -36,7 +36,6 @@ fixture = types.ModuleType("settings")
 fixture.CONFIG = CONFIG
 fixture.SCRIPT_ROOT = Path("/fixture/scripts")
 fixture.PINS = {}
-fixture.BUILD_PINS = {}
 real_settings_src = (LIB / "settings.py").read_text().split("CONFIG = ")[0]
 settings_helpers = {"__file__": str(LIB / "settings.py")}
 exec(compile(real_settings_src, str(LIB / "settings.py"), "exec"), settings_helpers)
@@ -136,6 +135,7 @@ class Boundaries(unittest.TestCase):
         self.assertEqual(ops.PERM["rd"], ops.PERM["rd2"])
         self.assertEqual(ops.PERM["rd"], ops.PERM["rd3"])
         self.assertEqual(ops.PERM["rd"], ops.PERM["rd4"])
+        self.assertNotIn("isolation", ops.DEV)
 
     def test_claims_and_cache_separated(self):
         with (
@@ -301,7 +301,6 @@ class Boundaries(unittest.TestCase):
                 "cargo",
                 "build",
                 "--release",
-                "--offline",
                 "--locked",
                 "--workspace",
                 "--bins",
@@ -321,7 +320,7 @@ class Boundaries(unittest.TestCase):
                 patch.multiple(builds, HOME=home, STATE=state),
                 patch.object(builds, "get_tree", return_value=tree),
             ):
-                with patch.object(builds, "box", return_value=0) as mocked:
+                with patch.object(builds, "run_dev", return_value=0) as mocked:
                     self.assertEqual(
                         builds.develop(THREADS["qa"], "build-release", ["qa87"]), 0
                     )
@@ -329,7 +328,7 @@ class Boundaries(unittest.TestCase):
                     self.assertEqual(mocked.call_args.args[2], expected_build)
                     self.assertIsNone(mocked.call_args.kwargs.get("target_profile"))
 
-                with patch.object(builds, "box", return_value=0) as mocked:
+                with patch.object(builds, "run_dev", return_value=0) as mocked:
                     self.assertEqual(
                         builds.develop(THREADS["qa"], "reconcile-release", ["qa87"]), 0
                     )
@@ -342,14 +341,14 @@ class Boundaries(unittest.TestCase):
                         second.kwargs.get("target_profile"), "release"
                     )
 
-                with patch.object(builds, "box", return_value=101) as mocked:
+                with patch.object(builds, "run_dev", return_value=101) as mocked:
                     self.assertEqual(
                         builds.develop(THREADS["qa"], "reconcile-release", ["qa87"]),
                         101,
                     )
                     self.assertEqual(mocked.call_count, 1)
 
-    def test_box_release_profile_fail_closed_and_release_only_bind(self):
+    def test_run_dev_release_profile_fail_closed_and_release_only_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             root = base / "tree"
@@ -359,21 +358,21 @@ class Boundaries(unittest.TestCase):
             fake_rc = types.SimpleNamespace(returncode=0)
             with patch.object(builds, "run", return_value=fake_rc) as runner:
                 with self.assertRaises(ops.Denied):
-                    builds.box(root, cache, ["true"], target_profile="release")
+                    builds.run_dev(root, cache, ["true"], target_profile="release")
 
                 release_dir = cache / "target" / "release"
                 release_dir.mkdir(parents=True)
                 for name in ("qsuite", "qsuited"):
                     (release_dir / name).write_bytes(b"bin")
                 with self.assertRaises(ops.Denied):
-                    builds.box(root, cache, ["true"], target_profile="release")
+                    builds.run_dev(root, cache, ["true"], target_profile="release")
 
                 qworker = release_dir / "qworker"
                 real_qworker = base / "real-qworker"
                 real_qworker.write_bytes(b"bin")
                 qworker.symlink_to(real_qworker)
                 with self.assertRaises(ops.Denied):
-                    builds.box(root, cache, ["true"], target_profile="release")
+                    builds.run_dev(root, cache, ["true"], target_profile="release")
 
                 qworker.unlink()
                 qworker.write_bytes(b"bin")
@@ -381,37 +380,24 @@ class Boundaries(unittest.TestCase):
                 debug_dir.mkdir(parents=True)
                 (debug_dir / "qsuite").write_bytes(b"debug-bin")
 
+                observed = {}
+
+                def inspect_run(_argv, **kwargs):
+                    target = Path(kwargs["env"]["CARGO_TARGET_DIR"])
+                    observed["target"] = target
+                    observed["build_dir"] = Path(kwargs["env"]["CARGO_BUILD_BUILD_DIR"])
+                    observed["entries"] = sorted(p.name for p in target.iterdir())
+                    observed["release_link"] = (target / "release").resolve()
+                    return fake_rc
+
+                runner.side_effect = inspect_run
                 self.assertEqual(
-                    builds.box(root, cache, ["true"], target_profile="release"), 0
+                    builds.run_dev(root, cache, ["true"], target_profile="release"), 0
                 )
-                argv = runner.call_args.args[0]
-                expected_slice = [
-                    "--tmpfs",
-                    "/build",
-                    "--dir",
-                    "/build/release",
-                    "--ro-bind",
-                    str(release_dir),
-                    "/build/release",
-                ]
-                idx = argv.index("--tmpfs")
-                # Locate the exact release-only /build mount sequence.
-                self.assertTrue(
-                    any(
-                        argv[i : i + len(expected_slice)] == expected_slice
-                        for i in range(len(argv) - len(expected_slice) + 1)
-                    ),
-                    argv,
-                )
-                target_bind = ["--bind", str(cache / "target"), "/build"]
-                self.assertFalse(
-                    any(
-                        argv[i : i + len(target_bind)] == target_bind
-                        for i in range(len(argv) - len(target_bind) + 1)
-                    ),
-                    argv,
-                )
-                del idx
+                self.assertEqual(observed["target"], observed["build_dir"])
+                self.assertEqual(observed["entries"], ["release"])
+                self.assertEqual(observed["release_link"], release_dir)
+                self.assertFalse(observed["target"].exists())
 
     def test_rd_handle_validates_pkg_ops_args(self):
         for op in ("check-pkg", "test-pkg"):
@@ -448,7 +434,7 @@ class Boundaries(unittest.TestCase):
             with (
                 patch.multiple(builds, HOME=home, STATE=state),
                 patch.object(builds, "get_tree", return_value=tree),
-                patch.object(builds, "box", return_value=0) as mocked,
+                patch.object(builds, "run_dev", return_value=0) as mocked,
             ):
                 self.assertEqual(builds.develop(THREADS["rd"], "rd-quality", ["rd61"]), 0)
                 cmds = [call.args[2] for call in mocked.call_args_list]
@@ -457,7 +443,6 @@ class Boundaries(unittest.TestCase):
                         "cargo",
                         "check",
                         "--locked",
-                        "--offline",
                         "-p",
                         "qsuite-worker-proto",
                         "--lib",
@@ -469,7 +454,6 @@ class Boundaries(unittest.TestCase):
                         "cargo",
                         "check",
                         "--locked",
-                        "--offline",
                         "-p",
                         "qsuited",
                         "--bins",
@@ -491,7 +475,6 @@ class Boundaries(unittest.TestCase):
                             "cargo",
                             "check",
                             "--locked",
-                            "--offline",
                             "-p",
                             "qsuite-worker-proto",
                             "--lib",
@@ -500,7 +483,6 @@ class Boundaries(unittest.TestCase):
                             "cargo",
                             "check",
                             "--locked",
-                            "--offline",
                             "-p",
                             "qsuite-worker-proto",
                             "--all-targets",
@@ -519,7 +501,6 @@ class Boundaries(unittest.TestCase):
                             "cargo",
                             "check",
                             "--locked",
-                            "--offline",
                             "-p",
                             "qsuited",
                             "--all-targets",
@@ -534,12 +515,11 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual(
                     [call.args[2] for call in mocked.call_args_list],
                     [
-                        ["cargo", "build", "--offline", "--locked", "--bin", "qworker"],
+                        ["cargo", "build", "--locked", "--bin", "qworker"],
                         [
                             "cargo",
                             "nextest",
                             "run",
-                            "--offline",
                             "--locked",
                             "-p",
                             "qsuited",
@@ -633,6 +613,96 @@ class Boundaries(unittest.TestCase):
             text = buf.getvalue()
             self.assertIn(expected, text)
             self.assertNotIn("/secret/path", text)
+
+    def test_role_cache_and_dev_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            with patch.object(builds, "HOME", home):
+                roles = ("rd", "rd2", "rd3", "rd4", "qa")
+                caches = {role: builds.role_cache(THREADS[role]) for role in roles}
+                self.assertEqual(len(set(caches.values())), len(roles))
+                for role, cache in caches.items():
+                    self.assertEqual(cache, home / ".cache/qsuite-agents" / role)
+                    env = builds.dev_env(cache)
+                    expected_target = str(cache / "target")
+                    self.assertEqual(env["CARGO_TARGET_DIR"], expected_target)
+                    self.assertEqual(env["CARGO_BUILD_BUILD_DIR"], expected_target)
+                    self.assertNotIn("CARGO_NET_OFFLINE", env)
+
+    def test_ensure_web_deps_caches_by_lockfile_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            web_dir = root / "web"
+            cache = root / "cache"
+            web_dir.mkdir()
+            cache.mkdir()
+            lock = web_dir / "package-lock.json"
+            lock.write_text('{"lockfileVersion": 3}\n')
+
+            def fake_run_dev(_root, _cache, _args, *, cwd=None):
+                (web_dir / "node_modules").mkdir(exist_ok=True)
+                return 0
+
+            with patch.object(builds, "run_dev", side_effect=fake_run_dev) as runner:
+                self.assertEqual(builds.ensure_web_deps(web_dir, cache, "rd1"), 0)
+                self.assertEqual(runner.call_count, 1)
+                self.assertEqual(builds.ensure_web_deps(web_dir, cache, "rd1"), 0)
+                self.assertEqual(runner.call_count, 1)
+                lock.write_text('{"lockfileVersion": 3, "updated": true}\n')
+                self.assertEqual(builds.ensure_web_deps(web_dir, cache, "rd1"), 0)
+                self.assertEqual(runner.call_count, 2)
+
+    def test_tree_remove_ignores_gitignored_and_rejects_dirty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state = root / "state"
+            home = root / "home"
+            home.mkdir()
+            tid = THREADS["qa"]
+            dest = root / ".dev-home/ops-trees" / tid / "qa1"
+            dest.mkdir(parents=True)
+            (dest / ".git").write_text("gitdir: /fixture/wt\n")
+            flag_dir = state / tid
+            flag_dir.mkdir(parents=True)
+            (flag_dir / "tree-qa1").write_text("gitdir: /fixture/wt\n")
+            cache_dir = home / ".cache/qsuite-agents/qa"
+            bins_dir = cache_dir / "bins/qa1/debug"
+            bins_dir.mkdir(parents=True)
+            (bins_dir / "qsuite").write_bytes(b"bin")
+            lock_stamp = cache_dir / "web-lock-qa1"
+            lock_stamp.write_text("abc\n")
+
+            calls = []
+
+            def fake_run(argv, **kwargs):
+                calls.append(argv)
+                return types.SimpleNamespace(returncode=0)
+
+            with (
+                patch.multiple(builds, ROOT=root, STATE=state, HOME=home),
+                patch.object(builds, "git_config"),
+                patch.object(builds, "run", side_effect=fake_run),
+                patch.object(builds, "output", return_value="") as out_mock,
+            ):
+                self.assertEqual(builds.git_action(tid, "tree-remove", ["qa1"]), 0)
+                status_cmd = out_mock.call_args_list[0].args[0]
+                self.assertNotIn("--ignored", status_cmd)
+                self.assertIn("--untracked-files=all", status_cmd)
+                self.assertIn(
+                    [builds.GIT, "worktree", "remove", "--force", str(dest)], calls
+                )
+                self.assertFalse((flag_dir / "tree-qa1").exists())
+                self.assertFalse((cache_dir / "bins/qa1").exists())
+                self.assertFalse(lock_stamp.exists())
+
+            (flag_dir / "tree-qa1").write_text("gitdir: /fixture/wt\n")
+            with (
+                patch.multiple(builds, ROOT=root, STATE=state, HOME=home),
+                patch.object(builds, "git_config"),
+                patch.object(builds, "output", return_value=" M src/lib.rs"),
+                self.assertRaises(ops.Denied),
+            ):
+                builds.git_action(tid, "tree-remove", ["qa1"])
 
 
 if __name__ == "__main__":

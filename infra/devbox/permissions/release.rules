@@ -1,0 +1,5 @@
+prefix_rule(
+    pattern=["/usr/local/bin/qsuite-release", ["verify", "request-review", "run", "resume", "bug", "comment"]],
+    decision="allow",
+    justification="Bound Release Manager workflow; thread binding, active heartbeat, CI gates and human approvals are enforced by qsuite-release.",
+)

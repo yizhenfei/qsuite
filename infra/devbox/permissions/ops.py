@@ -40,7 +40,6 @@ DEV = {
     "test",
     "quick",
     "web",
-    "isolation",
     "reconcile",
     "reconcile-release",
 }

@@ -1,10 +1,10 @@
 prefix_rule(
-    pattern = ["/usr/local/bin/qsuite-ops", ["who", "fetch", "tree-add", "tree-remove", "deps", "build", "build-release", "check-pkg", "test-pkg", "test", "quick", "web", "isolation", "reconcile", "reconcile-release", "queue", "issues", "issue", "search", "fingerprints", "inspect-once", "preview-qa", "preview-sre"]],
+    pattern = ["/usr/local/bin/qsuite-ops", ["who", "fetch", "tree-add", "tree-remove", "deps", "build", "build-release", "check-pkg", "test-pkg", "test", "quick", "web", "reconcile", "reconcile-release", "queue", "issues", "issue", "search", "fingerprints", "inspect-once", "preview-qa", "preview-sre"]],
     decision = "allow",
     justification = "Role-specific project tools validate the thread, working directory and arguments.",
 )
 prefix_rule(
-    pattern = ["/usr/local/bin/qsuite-release", ["who", "observe", "check", "verify-backup", "fetch", "issue", "search", "fingerprints"]],
+    pattern = ["/usr/local/bin/qsuite-release", ["who", "observe", "check", "verify-backup", "fetch", "issues", "issue", "search", "fingerprints"]],
     decision = "allow",
     justification = "The release service validates the caller, active role and exact command including the observe mode.",
 )

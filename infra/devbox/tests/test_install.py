@@ -114,6 +114,13 @@ class StageTests(unittest.TestCase):
         self.assertIn(
             "reports/rd2/", (self.user / bundle.RUNTIME / "env/rd2.md").read_text()
         )
+        for role in ("rd", "rd2", "qa"):
+            env_text = (self.user / bundle.RUNTIME / f"env/{role}.md").read_text()
+            self.assertIn(f"~/.cache/qsuite-agents/{role}/target", env_text)
+        self.assertFalse((self.user / bundle.RUNTIME / "trial.py").exists())
+        self.assertTrue(
+            (self.user / ".codex/rules/qsuite-devbox-release.rules").is_file()
+        )
         self.assertFalse((self.user / bundle.STATE / "tools-trial.json").exists())
 
     def test_access_fragments_use_separate_identities_only(self):
@@ -127,14 +134,11 @@ class StageTests(unittest.TestCase):
         self.assertEqual(len(list((self.stage / "access").iterdir())), 4)
 
     def test_content_pins_and_units(self):
-        for source, sub in (
-            ("script-sha256.json", "scripts"),
-            ("build-input-sha256.json", ""),
-        ):
-            manifest = json.loads((self.lib / source).read_text())
-            for name, value in manifest.items():
-                folder = "deploy" if name == "docker-compose.master.yml" else sub
-                self.assertEqual(value, bundle.digest(config.ROOT / folder / name))
+        self.assertFalse((self.lib / "build-input-sha256.json").exists())
+        manifest = json.loads((self.lib / "script-sha256.json").read_text())
+        for name, value in manifest.items():
+            folder = "deploy" if name == "docker-compose.master.yml" else "scripts"
+            self.assertEqual(value, bundle.digest(config.ROOT / folder / name))
         for name in bundle.UNITS:
             text = (self.stage / "system/etc/systemd/system" / name).read_text()
             self.assertNotRegex(text, r"@[A-Z_]+@")
@@ -193,14 +197,6 @@ class StageTests(unittest.TestCase):
         )
         self.assertEqual(len(result.stdout.splitlines()), 5)
         self.assertTrue(all("paused 300s" in row for row in result.stdout.splitlines()))
-        trial = subprocess.run(
-            [*args, "trial", "status"],
-            env={"HOME": str(self.user)},
-            text=True,
-            check=True,
-            capture_output=True,
-        )
-        self.assertFalse(json.loads(trial.stdout)["enabled"])
 
     def test_generated_production_no_shell(self):
         for entry in ("reader.py", "gate.py"):
@@ -278,6 +274,10 @@ class StageTests(unittest.TestCase):
             )
             self.assertIn(
                 "本轮身份为 rd4", (user / bundle.RUNTIME / "env/rd4.md").read_text()
+            )
+            self.assertIn(
+                "~/.cache/qsuite-agents/rd3/target",
+                (user / bundle.RUNTIME / "env/rd3.md").read_text(),
             )
             listed = subprocess.run(
                 [

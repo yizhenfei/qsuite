@@ -264,7 +264,7 @@ def check(n, rec, tree):
     actions = ["rd-quality", "test"]
     files = git(tree, "diff", "--name-only", "origin/main...HEAD").splitlines()
     if any(f.startswith("web/") for f in files):
-        actions.extend(["deps", "rd-web-check"])
+        actions.append("rd-web-check")
     if any(f.startswith("tools/jq_reconcile/") for f in files):
         actions.append("reconcile")
     for task in actions:

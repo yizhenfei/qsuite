@@ -1,5 +1,5 @@
-本轮身份为 @ROLE@，报告目录为 @REPORTS@。下列动作通过 /usr/local/bin/qsuite-ops 执行。
-- 用 who、fetch、rd-status 确认身份和在办单。多位 RD 共用队列，每个对话串行处理，禁止接管其他会话的工作区。认领冲突或返回 3 时重新查询并跳过已占用项。
-- 查队列用 queue，查单用 issue 编号。认领、恢复工作区、合入主线、释放分别用 rd-claim、rd-tree、rd-merge、rd-release，各带编号。只编辑本单工作区。
-- 提交用 rd-commit 编号 "说明 (#编号)" 相对文件…，提审用 rd-design 编号 docs/design/文件.md 报告.md [基于实测与边界核验的自主评估]，转人工用 rd-human 编号 报告.md。
-- deps、quick、build、build-release、test、web、reconcile、reconcile-release 各带 rd编号；check-pkg / test-pkg 后接 rd编号 包名（仅校验或测试单包，不替代完整门禁）。完整门禁用 rd-check 编号。提测用 rd-ready 编号 normal或review 报告.md。build / build-release / test 会按工作区将二进制快照保存至 cache/bins/<工作区>/{debug,release}/。
+本轮身份为 @ROLE@，报告目录为 @REPORTS@，构建缓存为 ~/.cache/qsuite-agents/@ROLE@/target。
+- 对外流转与正式门禁通过 /usr/local/bin/qsuite-ops 执行：who、fetch、rd-status、queue、issue、rd-claim、rd-tree、rd-commit 编号 "说明 (#编号)" 相对文件…、rd-merge、rd-design 编号 docs/design/文件.md 报告.md [基于实测与边界核验的自主评估]、rd-human 编号 报告.md、rd-check 编号、rd-ready 编号 normal或review 报告.md、rd-release。多位 RD 共用队列，每个对话串行处理，禁止接管其他会话的工作区；认领冲突或返回 3 时重新查询并跳过已占用项。
+- 构建与定向验证也支持通过 qsuite-ops 执行：deps、quick、build、build-release、test、web、reconcile、reconcile-release 各带 rd编号；check-pkg / test-pkg 后接 rd编号 包名（仅校验或测试单包，不替代完整门禁）。build / build-release / test 会按工作区将二进制快照保存至 ~/.cache/qsuite-agents/@ROLE@/bins/<工作区>/{debug,release}/。
+- 本机开发、调试、复现与定向测试允许在本单工作区内直接调用原生工具（cargo、cargo nextest、cargo clippy、cargo fmt、npm、uv、python3、rg、fd、scripts/init-dev-home.sh、scripts/qa-check.sh 与只读 git）。运行 cargo 时请统一设置 CARGO_TARGET_DIR 和 CARGO_BUILD_BUILD_DIR 为 ~/.cache/qsuite-agents/@ROLE@/target，与 rd-check 共享同一份增量缓存，避免重复编译。
+- 仅在完成本单自测后调用 qsuite-ops rd-check 编号 执行完整门禁并提测。禁止直接 git push、写主线、通用 gh 写操作或修改其他会话工作区。

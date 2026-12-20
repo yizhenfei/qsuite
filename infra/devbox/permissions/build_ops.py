@@ -1,4 +1,4 @@
-"""Git worktrees for QSuite and isolated, offline build actions."""
+"""Git worktrees for QSuite and native per-role build/check actions."""
 
 import fcntl
 import hashlib
@@ -11,26 +11,28 @@ import tomllib
 from pathlib import Path
 
 from ops import (
+    CONFIG,
+    GH,
     HOME,
     PROXY,
     RECONCILE_ENV,
     ROOT,
     STATE,
     URL,
+    Denied,
     checked_dir,
     git_config,
     output,
     private,
     require,
+    role_for,
     run,
     secure_read,
 )
-from settings import BUILD_PINS
 
 GIT = "/usr/bin/git"
 RUST = HOME / ".rustup/toolchains/stable-x86_64-unknown-linux-gnu"
 NODE = HOME / ".local"
-LOCKS = BUILD_PINS
 
 
 def tree_path(tid, name):
@@ -48,6 +50,113 @@ def get_tree(tid, name):
     saved = secure_read(STATE / tid / ("tree-" + name), 1024)
     require(secure_read(tree / ".git", 1024) == saved, "unregistered worktree")
     return tree
+
+
+def role_cache(tid):
+    base = HOME / ".cache"
+    base.mkdir(parents=True, exist_ok=True)
+    base = base.resolve(strict=True)
+    require(base.is_dir(), "invalid cache base")
+    return private(base / "qsuite-agents" / role_for(tid))
+
+
+def node_cmd(*args):
+    node_bin = NODE / "bin/node"
+    return [str(node_bin) if node_bin.is_file() else "node", *args]
+
+
+def npm_cmd(*args):
+    node_bin = NODE / "bin/node"
+    npm_cli = NODE / "lib/node_modules/npm/bin/npm-cli.js"
+    if node_bin.is_file() and npm_cli.is_file():
+        return [str(node_bin), str(npm_cli), *args]
+    return ["npm", *args]
+
+
+def dev_env(cache, *, target_dir=None):
+    target = target_dir if target_dir is not None else private(cache / "target")
+    path_parts = []
+    for entry in (
+        str(RUST / "bin"),
+        str(NODE / "bin"),
+        str(HOME / ".cargo/bin"),
+        str(Path(GH).parent),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ):
+        if entry not in path_parts:
+            path_parts.append(entry)
+    env = {
+        "HOME": str(HOME),
+        "USER": CONFIG["user"],
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PATH": ":".join(path_parts),
+        "CARGO_TARGET_DIR": str(target),
+        "CARGO_BUILD_BUILD_DIR": str(target),
+        "CARGO_BUILD_JOBS": "8",
+        "CARGO_TERM_COLOR": "never",
+        "NEXTEST_NO_INPUT": "1",
+        "CI": "true",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "QSUITE_RECONCILE_PYTHON": str(Path(RECONCILE_ENV) / ".venv/bin/python"),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_PAGER": "cat",
+        "NO_PROXY": "localhost,127.0.0.1,::1",
+    }
+    if PROXY:
+        env["HTTPS_PROXY"] = PROXY
+        env["HTTP_PROXY"] = PROXY
+    return env
+
+
+def run_dev(root, cache, args, *, cwd=None, target_profile=None):
+    require(target_profile in (None, "release"))
+    if target_profile == "release":
+        release_dir = cache / "target" / "release"
+        require(
+            release_dir.is_dir() and release_dir.resolve() == release_dir,
+            "missing release target; run build-release first",
+        )
+        for binary in ("qsuite", "qsuited", "qworker"):
+            path = release_dir / binary
+            require(
+                path.is_file() and path.resolve() == path,
+                f"missing release binary ({binary}); run build-release first",
+            )
+        with tempfile.TemporaryDirectory(dir=cache, prefix="release-target-") as tmp:
+            (Path(tmp) / "release").symlink_to(release_dir)
+            return run(
+                args,
+                cwd=cwd or root,
+                env=dev_env(cache, target_dir=Path(tmp)),
+                seconds=2400,
+            ).returncode
+    return run(args, cwd=cwd or root, env=dev_env(cache), seconds=2400).returncode
+
+
+def ensure_web_deps(web_dir, cache, name, *, force=False):
+    lock_hash = hashlib.sha256(
+        secure_read(web_dir / "package-lock.json", 4_000_000)
+    ).hexdigest()
+    stamp = cache / ("web-lock-" + name)
+    if (
+        force
+        or not (web_dir / "node_modules").is_dir()
+        or not stamp.is_file()
+        or stamp.read_text().strip() != lock_hash
+    ):
+        rc = run_dev(
+            web_dir,
+            cache,
+            npm_cmd("ci", "--ignore-scripts", "--no-audit", "--no-fund"),
+            cwd=web_dir,
+        )
+        if rc:
+            return rc
+        stamp.write_text(lock_hash + "\n")
+    return 0
 
 
 def git_action(tid, op, tail):
@@ -98,11 +207,10 @@ def git_action(tid, op, tail):
                 str(dest),
                 "status",
                 "--porcelain",
-                "--ignored",
                 "--untracked-files=all",
             ]
         ),
-        "tree contains local or ignored changes",
+        "tree contains local changes",
     )
     require(
         run(
@@ -116,12 +224,22 @@ def git_action(tid, op, tail):
         ).returncode
         == 0
     )
-    r = run([GIT, "worktree", "remove", str(dest)])
+    r = run([GIT, "worktree", "remove", "--force", str(dest)])
     if not r.returncode:
         flag.unlink()
-        bins_dir = STATE / tid / "cache" / "bins" / name
-        if bins_dir.exists() and not bins_dir.is_symlink() and bins_dir.resolve() == bins_dir:
-            shutil.rmtree(bins_dir)
+        try:
+            cache = role_cache(tid)
+        except (Denied, ValueError):
+            cache = None
+        if cache is not None:
+            bins_dir = cache / "bins" / name
+            if (
+                bins_dir.exists()
+                and not bins_dir.is_symlink()
+                and bins_dir.resolve() == bins_dir
+            ):
+                shutil.rmtree(bins_dir)
+            (cache / ("web-lock-" + name)).unlink(missing_ok=True)
     return r.returncode
 
 
@@ -251,204 +369,6 @@ def snapshot_bins(cache, name, sha, profile):
         print(f"qsuite-ops bins ({profile}): {dest} @ {sha[:12] or 'unknown'}")
 
 
-def verify_inputs(root):
-    for src, h in LOCKS.items():
-        require(
-            hashlib.sha256(secure_read(root / src, 4000000)).hexdigest() == h,
-            "dependency file changed: " + src,
-        )
-    for path in [
-        ".cargo",
-        ".npmrc",
-        "web/.npmrc",
-        "rust-toolchain",
-        "rust-toolchain.toml",
-    ]:
-        require(
-            not (root / path).exists() and not (root / path).is_symlink(),
-            "unreviewed project config",
-        )
-
-
-GUARD_INIT = r"""
-from pathlib import Path
-import sys,subprocess,os
-p=Path('/project/.git')
-if p.is_file():p.unlink()
-subprocess.run(['git','init','-q','--object-format=sha256','-b','main'],check=True)
-(p/'objects/info/alternates').write_text('/git-input\n')
-subprocess.run(['git','update-ref','HEAD',sys.argv[1]],check=True)
-subprocess.run(['git','read-tree','HEAD'],check=True)
-os.execv('/bin/bash',['bash','scripts/qa-check.sh','guards'])
-"""
-
-
-def box(root, cache, args, *, network=False, web=False, target_profile=None):
-    # Only expose source, toolchains and separate disposable build outputs.
-    require(target_profile in (None, "release"))
-    private(cache / "target")
-    private(cache / "node_modules")
-    private(cache / "registry")
-    if target_profile == "release":
-        release_dir = cache / "target" / "release"
-        require(
-            release_dir.is_dir() and release_dir.resolve() == release_dir,
-            "missing release target; run build-release first",
-        )
-        for binary in ("qsuite", "qsuited", "qworker"):
-            path = release_dir / binary
-            require(
-                path.is_file() and path.resolve() == path,
-                f"missing release binary ({binary}); run build-release first",
-            )
-        build_binds = [
-            "--tmpfs",
-            "/build",
-            "--dir",
-            "/build/release",
-            "--ro-bind",
-            str(release_dir),
-            "/build/release",
-        ]
-    else:
-        build_binds = ["--bind", str(cache / "target"), "/build"]
-    binds = [
-        "/usr/bin/bwrap",
-        "--die-with-parent",
-        "--new-session",
-        "--unshare-all",
-        "--cap-drop",
-        "ALL",
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--symlink",
-        "usr/lib64",
-        "/lib64",
-        "--symlink",
-        "usr/bin",
-        "/bin",
-        "--symlink",
-        "usr/sbin",
-        "/sbin",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-        "--ro-bind",
-        "/etc/alternatives",
-        "/etc/alternatives",
-        "--ro-bind",
-        "/etc/ld.so.cache",
-        "/etc/ld.so.cache",
-        "--ro-bind",
-        "/etc/hosts",
-        "/etc/hosts",
-        "--ro-bind",
-        "/etc/passwd",
-        "/etc/passwd",
-        "--ro-bind",
-        "/etc/group",
-        "/etc/group",
-        "--ro-bind",
-        str(RUST),
-        "/opt/rust",
-        "--ro-bind",
-        str(NODE / "bin/cargo-nextest"),
-        "/opt/tools/cargo-nextest",
-        "--ro-bind",
-        str(NODE / "bin/node"),
-        "/opt/tools/node",
-        "--ro-bind",
-        str(NODE / "lib/node_modules/npm"),
-        "/opt/npm",
-        "--ro-bind",
-        str(HOME / ".cargo/config.toml"),
-        "/home/dev/.cargo/config.toml",
-        "--ro-bind",
-        RECONCILE_ENV,
-        RECONCILE_ENV,
-        "--ro-bind",
-        str(NODE / "share/uv/python"),
-        str(NODE / "share/uv/python"),
-        *(
-            ["--ro-bind", str(root), "/project"]
-            if network
-            else ["--overlay-src", str(root), "--tmp-overlay", "/project"]
-        ),
-        *build_binds,
-        "--bind" if network else "--ro-bind",
-        str(cache / "registry"),
-        "/home/dev/.cargo/registry",
-    ]
-    if not network and args == ["bash", "scripts/qa-check.sh", "guards"]:
-        # This worktree is a tmpfs overlay. Expose only Git objects, never host config or credentials.
-        sha = output([GIT, "-C", str(root), "rev-parse", "--verify", "HEAD"])
-        require(re.fullmatch("[a-f0-9]{64}", sha))
-        binds += ["--ro-bind", str(checked_dir(ROOT / ".git/objects")), "/git-input"]
-        args = ["python3", "-I", "-B", "-c", GUARD_INIT, sha]
-    if (root / ".dev-home").is_dir():
-        binds += ["--tmpfs", "/project/.dev-home"]
-    if (root / ".git").is_dir():
-        binds += ["--tmpfs", "/project/.git"]
-    if (root / "target").is_dir():
-        binds += ["--tmpfs", "/project/target"]
-    if web:
-        private(cache / "node_modules" / ".vite-temp")
-        binds += ["--tmpfs", "/web"]
-        front = checked_dir(root / "web")
-        for item in ["package.json", "package-lock.json"] + (
-            []
-            if network
-            else ["src", "public", "index.html", "tsconfig.json", "vite.config.ts"]
-        ):
-            src = front / item
-            require(src.exists() and src.resolve() == src, "invalid web source")
-            binds += ["--ro-bind", str(src), "/web/" + item]
-        binds += [
-            "--bind" if network else "--ro-bind",
-            str(cache / "node_modules"),
-            "/web/node_modules",
-        ]
-        if not network:
-            binds += ["--tmpfs", "/web/node_modules/.vite-temp"]
-    env = {
-        "HOME": "/home/dev",
-        "USER": "dev",
-        "LANG": "C.UTF-8",
-        "PATH": "/opt/rust/bin:/opt/tools:/usr/bin:/bin",
-        "CARGO_TARGET_DIR": "/build",
-        "CARGO_BUILD_BUILD_DIR": "/build",
-        "CARGO_NET_OFFLINE": "false" if network else "true",
-        "CARGO_BUILD_JOBS": "8",
-        "CARGO_TERM_COLOR": "never",
-        "NEXTEST_NO_INPUT": "1",
-        "CARGO_HOME": "/home/dev/.cargo",
-        "NPM_CONFIG_CACHE": "/tmp/npm",
-        "CI": "true",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "QSUITE_RECONCILE_PYTHON": str(Path(RECONCILE_ENV) / ".venv/bin/python"),
-    }
-    if network:
-        binds += [
-            "--share-net",
-            "--ro-bind",
-            "/etc/resolv.conf",
-            "/etc/resolv.conf",
-            "--ro-bind",
-            "/etc/ssl",
-            "/etc/ssl",
-        ]
-        env.update(HTTPS_PROXY=PROXY, HTTP_PROXY=PROXY)
-    binds += ["--chdir", "/web" if web else "/project", "--", *args]
-    return run(binds, env=env, cwd=ROOT, seconds=2400).returncode
-
-
 def develop(tid, op, tail):
     if op in ("fetch", "tree-add", "tree-remove"):
         with (STATE / "git.lock").open("a") as f:
@@ -463,12 +383,9 @@ def develop(tid, op, tail):
         name = tail[0] if tail else "main"
         pkg = None
     root = get_tree(tid, name)
-    # Build caches live outside the checkout. Never share writable artifacts across threads.
-    cache = private(STATE / tid / "cache")
+    cache = role_cache(tid)
     with (cache / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not (cache / "registry").exists():
-            shutil.copytree(HOME / ".cargo/registry", cache / "registry", symlinks=True)
         if op == "rd-quality":
             sha = invalidate_workspace_fingerprints(cache, root, name, "debug")
             for cmd in (
@@ -478,7 +395,6 @@ def develop(tid, op, tail):
                     "cargo",
                     "clippy",
                     "--locked",
-                    "--offline",
                     "--all-targets",
                     "--",
                     "-D",
@@ -488,7 +404,6 @@ def develop(tid, op, tail):
                     "cargo",
                     "check",
                     "--locked",
-                    "--offline",
                     "-p",
                     "qsuite-worker-proto",
                     "--lib",
@@ -497,14 +412,13 @@ def develop(tid, op, tail):
                     "cargo",
                     "check",
                     "--locked",
-                    "--offline",
                     "-p",
                     "qsuited",
                     "--bins",
                 ],
             ):
                 print("Checking", " ".join(cmd), flush=True)
-                rc = box(root, cache, cmd)
+                rc = run_dev(root, cache, cmd)
                 if rc:
                     return rc
             record_build_state(cache, name, sha, "debug")
@@ -514,17 +428,17 @@ def develop(tid, op, tail):
             require(info is not None, "unknown workspace package")
             sha = invalidate_workspace_fingerprints(cache, root, name, "debug")
             if info["has_lib"]:
-                rc = box(
+                rc = run_dev(
                     root,
                     cache,
-                    ["cargo", "check", "--locked", "--offline", "-p", pkg, "--lib"],
+                    ["cargo", "check", "--locked", "-p", pkg, "--lib"],
                 )
                 if rc:
                     return rc
-            rc = box(
+            rc = run_dev(
                 root,
                 cache,
-                ["cargo", "check", "--locked", "--offline", "-p", pkg, "--all-targets"],
+                ["cargo", "check", "--locked", "-p", pkg, "--all-targets"],
             )
             if rc == 0:
                 record_build_state(cache, name, sha, "debug")
@@ -534,21 +448,20 @@ def develop(tid, op, tail):
             require(info is not None, "unknown workspace package")
             sha = invalidate_workspace_fingerprints(cache, root, name, "debug")
             if pkg == "qsuited":
-                rc = box(
+                rc = run_dev(
                     root,
                     cache,
-                    ["cargo", "build", "--offline", "--locked", "--bin", "qworker"],
+                    ["cargo", "build", "--locked", "--bin", "qworker"],
                 )
                 if rc:
                     return rc
-            rc = box(
+            rc = run_dev(
                 root,
                 cache,
                 [
                     "cargo",
                     "nextest",
                     "run",
-                    "--offline",
                     "--locked",
                     "-p",
                     pkg,
@@ -564,68 +477,43 @@ def develop(tid, op, tail):
             if rc == 0:
                 record_build_state(cache, name, sha, "debug")
             return rc
-        if op == "rd-web-check":
-            rc = box(
-                root,
-                cache,
-                ["node", "node_modules/typescript/bin/tsc", "--noEmit"],
-                web=True,
-            )
-            if rc:
-                return rc
-            op = "web"
-        if op == "isolation":
-            return box(
-                root,
-                cache,
-                [
-                    "/usr/bin/python3",
-                    "-I",
-                    "-c",
-                    "from pathlib import Path;import os,socket;assert not any(Path(x).exists() for x in ('/home/dev/.ssh','/home/dev/.config/gh','/home/dev/.codex','/run/docker.sock'));assert not any(k in os.environ for k in ('GH_TOKEN','GITHUB_TOKEN','SSH_AUTH_SOCK'));assert all(n=='lo' for i,n in socket.if_nameindex());print('isolation OK: loopback only, no SSH, GitHub, Codex or Docker credentials')",
-                ],
-            )
         if op == "deps":
-            verify_inputs(root)
-            r = box(
+            rc = run_dev(
                 root,
                 cache,
                 ["cargo", "fetch", "--locked", "--target", "x86_64-unknown-linux-gnu"],
-                network=True,
             )
-            if r:
-                return r
-            return box(
+            if rc:
+                return rc
+            return ensure_web_deps(checked_dir(root / "web"), cache, name, force=True)
+        if op in ("rd-web-check", "web"):
+            web_dir = checked_dir(root / "web")
+            rc = ensure_web_deps(web_dir, cache, name)
+            if rc:
+                return rc
+            if op == "rd-web-check":
+                rc = run_dev(
+                    root,
+                    cache,
+                    node_cmd("node_modules/typescript/bin/tsc", "--noEmit"),
+                    cwd=web_dir,
+                )
+                if rc:
+                    return rc
+            return run_dev(
                 root,
                 cache,
-                [
-                    "node",
-                    "/opt/npm/bin/npm-cli.js",
-                    "ci",
-                    "--ignore-scripts",
-                    "--no-audit",
-                    "--no-fund",
-                    "--registry=https://registry.npmjs.org",
-                ],
-                network=True,
-                web=True,
-            )
-        if op == "web":
-            return box(
-                root,
-                cache,
-                [
-                    "node",
+                node_cmd(
                     "node_modules/vite/bin/vite.js",
                     "build",
                     "--outDir",
-                    "/build/web-output",
+                    str(cache / "web-output"),
                     "--emptyOutDir",
-                ],
-                web=True,
+                ),
+                cwd=web_dir,
             )
         if op == "reconcile":
-            return box(
+            return run_dev(
                 root,
                 cache,
                 [
@@ -641,10 +529,10 @@ def develop(tid, op, tail):
                 ],
             )
         require(op in ("quick", "build", "build-release", "reconcile-release", "test"))
-        flags = ["--offline", "--locked"]
+        flags = ["--locked"]
         if op in ("build-release", "reconcile-release"):
             sha = invalidate_workspace_fingerprints(cache, root, name, "release")
-            rc = box(
+            rc = run_dev(
                 root,
                 cache,
                 ["cargo", "build", "--release", *flags, "--workspace", "--bins"],
@@ -655,7 +543,7 @@ def develop(tid, op, tail):
             snapshot_bins(cache, name, sha, "release")
             if op == "build-release":
                 return 0
-            return box(
+            return run_dev(
                 root,
                 cache,
                 [
@@ -672,7 +560,7 @@ def develop(tid, op, tail):
                 target_profile="release",
             )
         sha = invalidate_workspace_fingerprints(cache, root, name, "debug")
-        rc = box(
+        rc = run_dev(
             root,
             cache,
             [
@@ -688,7 +576,7 @@ def develop(tid, op, tail):
         snapshot_bins(cache, name, sha, "debug")
         if op == "build":
             return 0
-        return box(
+        return run_dev(
             root,
             cache,
             [

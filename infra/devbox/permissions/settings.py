@@ -93,14 +93,3 @@ if not all(
     Path(k).name == k and re.fullmatch(r"[0-9a-f]{64}", v) for k, v in PINS.items()
 ):
     raise ValueError("invalid script hashes")
-
-BUILD_PINS = trusted_json(BASE / "build-input-sha256.json")
-
-if set(BUILD_PINS) != {
-    "Cargo.lock",
-    "Cargo.toml",
-    "web/package.json",
-    "web/package-lock.json",
-    "tools/jq_reconcile/requirements.txt",
-} or not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in BUILD_PINS.values()):
-    raise ValueError("invalid approved build input hashes")
