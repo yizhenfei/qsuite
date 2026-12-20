@@ -30,7 +30,14 @@ description: Manage the human review inbox for pending issue designs and escalat
 ## 汇总呈现
 
 - 逐单列出优先级、工单链接、当前 12 位版本、需要决定的事项、推荐方案与关键取舍，并逐条给出可直接复制的回复例句（如“批准单号对应版本”“退回单号并说明修改点”“裁决单号采用方案一”）。
-- 建议书缺少问题证据、受影响范围、选项利弊或可恢复链接时直接指出缺项，禁止替用户猜测或补全。
+
+[工单自主设计与集中审阅](../../../docs/design/rd-design-decisions.md)
+
+1. 审阅前先核查提交者是否已完成充分调查、提供真实可选方案、给出明确推荐并讲清必须人工介入的原因，直接拒收含糊空话与占位内容。
+2. 向用户呈现时须用直白语言说明具体业务或技术影响、研发推荐建议，并收敛为一个可直接作答的明确问题。
+3. 设计材料不全或逻辑缺失时，由唯一绑定对话按授权退还研发补充，绝不代替研发猜测或补答，定时提醒保持只读。
+
+`scripts/gh-issue-flow.sh reassess-design <id> --rev <review_version> --body-file feedback.md`
 
 ## 逐单落账
 

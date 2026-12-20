@@ -2365,6 +2365,65 @@ async fn status_reports_manual_backups_and_pending_storage_alerts() {
 }
 
 #[tokio::test]
+async fn storage_alert_confirmation_closes_only_the_current_occurrence() {
+    let (_dir, manager, router) = fixture(None);
+    let events = "/api/maintenance/events";
+    for kind in [
+        "disk_low_space",
+        "backup_failed",
+        "db_integrity_error",
+        "storage_alert",
+    ] {
+        let report = || {
+            manager
+                .store()
+                .upsert_storage_alert(kind, "Alert", "First\nSecond", "{}")
+                .unwrap();
+        };
+        report();
+        let pending = get(&router, &format!("{events}?status=pending")).await;
+        assert_eq!(pending[0]["summary"], "First\nSecond");
+        let id = pending[0]["id"].as_i64().unwrap();
+        api(
+            &router,
+            Method::POST,
+            &format!("{events}/{id}/reject"),
+            None,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        let approve = format!("{events}/{id}/approve");
+        let closed = api(&router, Method::POST, &approve, None, StatusCode::OK).await;
+        assert_eq!(closed["status"], "resolved");
+        assert!(closed["resolved_at"].is_string());
+        assert_eq!(closed["resolution_note"], "Manually acknowledged");
+        let status = get(&router, "/api/status").await;
+        assert_eq!(status["pending_maintenance_events"], 0);
+        assert_eq!(status["storage"]["active_alerts"], json!([]));
+        assert_eq!(
+            get(&router, &format!("{events}?status=pending")).await,
+            json!([])
+        );
+
+        report();
+        report();
+        api(&router, Method::POST, &approve, None, StatusCode::CONFLICT).await;
+        let status = get(&router, "/api/status").await;
+        assert_eq!(status["pending_maintenance_events"], 1);
+        let active = status["storage"]["active_alerts"].as_array().unwrap();
+        assert_eq!(active.len(), 1);
+        assert!(active[0]["id"].as_i64().unwrap() > id);
+        manager
+            .store()
+            .resolve_storage_alert(kind, "Recovered")
+            .unwrap();
+        let history = get(&router, &format!("{events}?status=resolved")).await;
+        assert_eq!(history[0]["resolution_note"], "Recovered");
+        assert_eq!(history[1], closed);
+    }
+}
+
+#[tokio::test]
 async fn archived_gzip_logs_preserve_http_byte_offsets() {
     let (_dir, manager, router) = fixture(None);
     let job_id = submit(&router).await;

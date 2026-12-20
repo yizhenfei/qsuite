@@ -248,6 +248,7 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 .event-title { gap: 10px; flex-wrap: wrap; }
 .event-title h2 { font-size: 14px; font-weight: 500; }
 .event-summary { padding: 10px 16px; }
+.event-diagnostics { white-space: pre-line; overflow-wrap: anywhere; }
 .diff-table td:first-child { min-width: 140px; }
 .diff-table .diff-old { text-decoration: line-through; }
 .diff-table .diff-value summary { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }

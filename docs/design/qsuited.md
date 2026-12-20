@@ -129,7 +129,7 @@ stateDiagram-v2
 | `mining_round_metrics` | 每轮精确计量表：`id`, `job_id`, `wave_no`, `run_id`, `round_no`, `recorded_at`, `generated`, `accepted`, `gate1_failed`, `gate2_dup`, `hash_dup`, `rejected_syntax`, `input_cache_hit_tokens`, `input_cache_miss_tokens`, `output_tokens`, `pricing_tier`, `round_cost`, `currency`。用于实时滑动时间窗口聚合与前端趋势展示。 |
 | `pricing_sources` | 报价抓取源：`id`, `name`, `url`, `auto_sync_enabled`, `sync_interval_secs`, `last_checked_at`, `last_verified_at`, `last_error`, `created_at`, `updated_at`。 |
 | `model_pricing` | 当前生效的模型分时段价目表：`model`（主键）, `source_id`（手动创建时为 `NULL`）, `currency`, `timezone`, `tiers_json`, `updated_at`。 |
-| `maintenance_events` | 通用维护事件表：`id`, `event_type`（一期为 `pricing_change` / `pricing_check`）, `status`（`pending` / `verified` / `approved` / `rejected` / `superseded`）, `title`, `summary`, `source_id`, `payload_json`（含新旧快照与 Diff）, `resolution_note`, `created_at`, `resolved_at`。 |
+| `maintenance_events` | 报价事件与存储告警共用此表。`id` 标识单次事件，`event_type` 表示类型，`is_storage_alert` 区分存储告警。除 `status`、`title`、`summary`、`source_id` 外，`payload_json` 保存报价快照与 Diff 或告警诊断，`resolution_note` 记录关闭原因，`created_at`、`updated_at`、`resolved_at` 记录生命周期。 |
 | `settings` | 全局键值对配置表：`key`（主键，如 `pricing_parser_llm`）, `value_json`, `updated_at`。 |
 
 - **重启恢复语义**：`qsuited` 启动时自动将 `jobs` 中遗留的 `running` 记录重置回 `queued` 并由调度器自动重新拉起（优先尝试 `--resume <current_run_id>`），实现无人值守续挖。
@@ -162,9 +162,9 @@ stateDiagram-v2
 | `POST /api/pricing/sources/{id}/sync` | 立即抓取该网页并用全局解析 LLM 解析比对；一致则静默更新核验时间（并关闭旧 `pending` 为 `superseded`），有差异则将旧 `pending` 置为 `superseded` 并新建 `pending` 维护事件。 |
 | `GET /api/pricing/models` | 列出当前生效的全部模型分时段价目表。 |
 | `POST /api/pricing/models` / `PUT /api/pricing/models/{model}` / `DELETE /api/pricing/models/{model}` | 手动新增、编辑或删除任意模型的分时段价目表。 |
-| `GET /api/maintenance/events` | 列出维护事件（支持按 `status=pending/verified/approved/rejected/superseded` 筛选）。 |
-| `POST /api/maintenance/events/{id}/approve` | 确认并应用该维护事件（对 `pricing_change` 原子更新 `model_pricing`）。 |
-| `POST /api/maintenance/events/{id}/reject` | 驳回/忽略该维护事件。 |
+| `GET /api/maintenance/events` | 列出维护事件，支持按 `pending / verified / approved / rejected / superseded / resolved` 筛选。 |
+| `POST /api/maintenance/events/{id}/approve` | 对待确认的报价变动原子更新 `model_pricing` 并返回 `approved`。对待确认的存储告警仅关闭指定 ID，记录人工确认原因并返回 `resolved`。重复确认返回 409。 |
+| `POST /api/maintenance/events/{id}/reject` | 驳回待确认的报价变动。存储告警不支持驳回，返回 409。 |
 
 ### 6.3 静态前端托管
 
@@ -180,8 +180,9 @@ stateDiagram-v2
    - **新建任务弹窗**：显式选择模型（下拉列表来自当前已生效价目表，作为模型单一信源）、设置单因子边际成本上限、时间窗口（默认 60 分钟）与可选总费用上限，并粘贴 TOML 或填本地路径（TOML 中无需填写 `[llm].model`，若旧文件带有 `model` 字段则提交时由服务端统一以下拉框所选模型覆盖）。
    - **任务详情抽屉**：点击任务行展开，展示当前状态摘要、逐轮 Token（Hit / Miss / Output）与忙/闲时计费明细表、以及增量实时日志。
 2. **维护事件页**
-   - 按 `待确认 / 自动核验 / 已生效 / 已驳回 / 已取代 / 全部` 筛选；
+   - 按 `待确认 / 自动核验 / 已生效 / 已驳回 / 已取代 / 已关闭 / 全部` 筛选；
    - 每日定时/手动拉取且无变动时留存 `自动核验`（无需确认、不计入红点）；存在变动的待确认事件直接展示逐模型新旧价目表 Diff 对照，提供「确认生效」与「驳回」按钮。
+   - 待确认的存储告警保留诊断摘要换行，提供「确认关闭」按钮并说明下次巡检仍有异常会再次告警。操作后刷新列表与顶栏计数。人工确认、巡检恢复和停用巡检关闭的事件均可在「已关闭」中查看原因，详见[存储告警生命周期](storage-architecture.md#62-告警发出与生命周期站内控制面)。
 3. **模型报价页**
    - 顶部紧凑配置区：全局「解析用 LLM」设置（`endpoint` / `model` / `api_key` 密码输入）与报价抓取源列表（名称、URL、定时检查开关、上次核验时间、「同步报价」按钮）；
    - 下方直接呈现当前生效的分时段价目表，支持「+ 手动新增模型」、编辑与删除。
