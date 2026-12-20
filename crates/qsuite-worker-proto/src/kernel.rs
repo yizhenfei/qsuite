@@ -154,6 +154,7 @@ struct Panels {
     ttl: Duration,
     used: usize,
     entries: HashMap<PanelKey, StashedPanel>,
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 impl Default for EphemeralPanelStash {
     fn default() -> Self {
@@ -162,65 +163,203 @@ impl Default for EphemeralPanelStash {
 }
 impl EphemeralPanelStash {
     pub fn new(limit: usize, ttl: Duration) -> Self {
+        Self::with_clock(limit, ttl, Arc::new(Instant::now))
+    }
+    pub fn with_clock(
+        limit: usize,
+        ttl: Duration,
+        clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    ) -> Self {
         Self(Arc::new(std::sync::Mutex::new(Panels {
             limit,
             ttl,
             used: 0,
             entries: HashMap::new(),
+            clock,
         })))
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Panels> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+    pub fn used_bytes(&self) -> usize {
+        self.lock().used
+    }
+    pub fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn set_limit(&self, limit: usize) {
+        let mut expired = Vec::new();
+        let mut retired = Vec::new();
+        {
+            let mut state = self.lock();
+            state.limit = limit;
+            state.expire_into(&mut expired);
+            while state.used > limit {
+                let Some(oldest) = state.oldest_idle_key() else {
+                    break;
+                };
+                if let Some(entry) = state.remove(&oldest) {
+                    retired.push(entry);
+                }
+            }
+        }
+        drop(expired);
+        drop(retired);
+    }
+    pub fn expire(&self) {
+        let mut expired = Vec::new();
+        self.lock().expire_into(&mut expired);
+        drop(expired);
+    }
+    pub fn stats(&self) -> (usize, usize, usize, Option<Instant>) {
+        let mut expired = Vec::new();
+        let result = {
+            let mut state = self.lock();
+            state.expire_into(&mut expired);
+            let mut reclaimable = 0usize;
+            let mut oldest_idle: Option<Instant> = None;
+            for entry in state.entries.values() {
+                if entry.panel.is_unshared() {
+                    reclaimable = reclaimable.saturating_add(entry.panel.heap_bytes());
+                    if oldest_idle.is_none_or(|best| entry.last < best) {
+                        oldest_idle = Some(entry.last);
+                    }
+                }
+            }
+            (state.used, reclaimable, state.entries.len(), oldest_idle)
+        };
+        drop(expired);
+        result
+    }
+    pub fn oldest_idle_instant(&self) -> Option<Instant> {
+        let mut expired = Vec::new();
+        let oldest = {
+            let mut state = self.lock();
+            state.expire_into(&mut expired);
+            state
+                .entries
+                .values()
+                .filter(|entry| entry.panel.is_unshared())
+                .map(|entry| entry.last)
+                .min()
+        };
+        drop(expired);
+        oldest
+    }
+    pub fn evict_one_oldest_idle(&self) -> usize {
+        let mut expired = Vec::new();
+        let removed = {
+            let mut state = self.lock();
+            state.expire_into(&mut expired);
+            let oldest = state.oldest_idle_key();
+            oldest.and_then(|key| state.remove(&key))
+        };
+        let mut freed = expired
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.panel.heap_bytes()));
+        if let Some(entry) = removed {
+            freed = freed.saturating_add(entry.panel.heap_bytes());
+            drop(entry);
+        }
+        drop(expired);
+        freed
+    }
+    pub fn evict_idle(&self) {
+        let mut expired = Vec::new();
+        let mut retired = Vec::new();
+        {
+            let mut state = self.lock();
+            state.expire_into(&mut expired);
+            let idle: Vec<_> = state
+                .entries
+                .iter()
+                .filter(|(_, e)| e.panel.is_unshared())
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in idle {
+                if let Some(entry) = state.remove(&key) {
+                    retired.push(entry);
+                }
+            }
+        }
+        drop(expired);
+        drop(retired);
+    }
 }
 impl Panels {
-    fn expire(&mut self) {
-        self.entries.retain(|_, entry| {
-            if entry.last.elapsed() >= self.ttl {
-                self.used -= entry.panel.heap_bytes();
-                false
-            } else {
-                true
+    fn expire_into(&mut self, retired: &mut Vec<StashedPanel>) {
+        let now = (self.clock)();
+        let ttl = self.ttl;
+        let expired: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| now.saturating_duration_since(entry.last) >= ttl)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            if let Some(entry) = self.remove(&key) {
+                retired.push(entry);
             }
-        })
+        }
+    }
+    fn expire(&mut self) {
+        let mut retired = Vec::new();
+        self.expire_into(&mut retired);
+        drop(retired);
+    }
+    fn oldest_idle_key(&self) -> Option<PanelKey> {
+        self.entries
+            .iter()
+            .filter(|(_, v)| v.panel.is_unshared())
+            .min_by_key(|(_, v)| v.last)
+            .map(|(k, _)| k.clone())
     }
     fn remove(&mut self, key: &PanelKey) -> Option<StashedPanel> {
         let entry = self.entries.remove(key)?;
-        self.used -= entry.panel.heap_bytes();
+        self.used = self.used.saturating_sub(entry.panel.heap_bytes());
         Some(entry)
     }
     fn get(&mut self, key: &PanelKey) -> Option<(DedupRankPanel, Option<RecomputedPanelSource>)> {
         self.expire();
+        let now = (self.clock)();
         let entry = self.entries.get_mut(key)?;
-        entry.last = Instant::now();
+        entry.last = now;
         Some((entry.panel.clone(), entry.source.clone()))
     }
     fn put(&mut self, key: PanelKey, panel: DedupRankPanel, source: Option<RecomputedPanelSource>) {
-        self.expire();
-        self.remove(&key);
+        let mut retired = Vec::new();
+        self.expire_into(&mut retired);
+        if let Some(old) = self.remove(&key) {
+            retired.push(old);
+        }
         let size = panel.heap_bytes();
         if size > self.limit {
+            drop(retired);
             return;
         }
-        while size > self.limit - self.used {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.last)
-                .unwrap()
-                .0
-                .clone();
-            self.remove(&oldest);
+        while size > self.limit.saturating_sub(self.used) {
+            let Some(oldest) = self.oldest_idle_key() else {
+                drop(retired);
+                return;
+            };
+            if let Some(old) = self.remove(&oldest) {
+                retired.push(old);
+            }
         }
-        self.used += size;
+        self.used = self.used.saturating_add(size);
+        let now = (self.clock)();
         self.entries.insert(
             key,
             StashedPanel {
-                last: Instant::now(),
+                last: now,
                 panel,
                 source,
             },
         );
+        drop(retired);
     }
 }
 pub struct ChunkContext {
@@ -235,7 +374,7 @@ pub struct ComputeKernel {
     pub engine: Arc<SharedDataEngine>,
     pub pool: Arc<ComputePool>,
     pub broker: Arc<ExecutionBroker>,
-    pub memory: MiningMemory,
+    local_guard: Arc<IncrementalMemoryGuard>,
     pub panel_cache: Arc<DedupPanelCache>,
     pub stash: EphemeralPanelStash,
     pub curation: Arc<CurationRepCache>,
@@ -263,10 +402,7 @@ impl ComputeKernel {
         Arc::new(
             IncrementalMemoryGuard::new(hello, move || {
                 fields.evict_idle_fields();
-                let mut state = stash.lock();
-                state.entries.clear();
-                state.used = 0;
-                drop(state);
+                stash.evict_idle();
                 panels.evict_idle();
                 #[cfg(feature = "backtest")]
                 markets.evict_idle();
@@ -298,6 +434,7 @@ impl ComputeKernel {
             .field_cache_used_bytes()
             .saturating_add(self.panel_cache.used_bytes())
             .saturating_add(self.curation.usage().0)
+            .saturating_add(self.stash.used_bytes())
             .saturating_add({
                 #[cfg(feature = "backtest")]
                 {
@@ -312,6 +449,7 @@ impl ComputeKernel {
             })
     }
     pub(crate) fn enforce_shared_cache_budget(&self, target_bytes: usize) {
+        self.stash.expire();
         while self.total_resident_cache_bytes() > target_bytes {
             let mut oldest: Option<(Instant, u8)> = None;
             let mut consider = |instant: Option<Instant>, id: u8| {
@@ -328,6 +466,7 @@ impl ComputeKernel {
             consider(self.market_cache.oldest_idle_instant(), 3);
             #[cfg(feature = "backtest")]
             consider(self.signal_cache.oldest_idle_instant(), 4);
+            consider(self.stash.oldest_idle_instant(), 5);
             let Some((_, winner)) = oldest else {
                 break;
             };
@@ -339,6 +478,7 @@ impl ComputeKernel {
                 3 => self.market_cache.evict_one_oldest_idle(),
                 #[cfg(feature = "backtest")]
                 4 => self.signal_cache.evict_one_oldest_idle(),
+                5 => self.stash.evict_one_oldest_idle(),
                 _ => 0,
             };
             if freed == 0 {
@@ -388,8 +528,11 @@ impl ComputeKernel {
         let screen_bytes = self.curation.trim_idle(screen_limit);
         self.panel_cache
             .set_resident_target(panel_cap.min(effective_shared).saturating_sub(screen_bytes));
+        self.stash
+            .set_limit((512 * 1024 * 1024 / divisor).min(effective_shared));
         if t.memory_pressure {
             self.panel_cache.evict_idle();
+            self.stash.evict_idle();
             #[cfg(feature = "backtest")]
             self.market_cache.evict_idle();
         }
@@ -426,14 +569,23 @@ impl ComputeKernel {
             .field_cache_max_bytes()
             .saturating_add(panel_cache.max_bytes());
         let broker = Arc::new(ExecutionBroker::new(pool.clone()));
+        let stash = EphemeralPanelStash::default();
+        let fields_evict = engine.clone();
+        let panels_evict = panel_cache.clone();
+        let stash_evict = stash.clone();
+        let local_guard = Arc::new(IncrementalMemoryGuard::local_default(move || {
+            fields_evict.evict_idle_fields();
+            stash_evict.evict_idle();
+            panels_evict.evict_idle();
+        }));
         Self {
             engine,
             lgbm_library_path: None,
-            memory: MiningMemory::new(pool.num_threads()),
+            local_guard,
             pool,
             broker,
             panel_cache,
-            stash: Default::default(),
+            stash,
             curation: Default::default(),
             #[cfg(feature = "backtest")]
             market_cache: Default::default(),
@@ -469,12 +621,16 @@ impl ComputeKernel {
         on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<ComputeResponse, ProtoError> {
         let finalize = matches!(request, ComputeRequest::FinalizeRound(_));
-        let _permit = if finalize {
+        if !finalize && stop.load(Ordering::Acquire) {
+            return Err(ProtoError::Cancelled);
+        }
+        let _sync_stop = if finalize {
             None
         } else {
-            self.memory
-                .refresh(&self.engine, &self.panel_cache, &self.pool);
-            Some(self.memory.acquire(stop).ok_or(ProtoError::Cancelled)?)
+            Some(
+                self.local_guard
+                    .enter(0, Arc::new(AtomicBool::new(false)), Arc::default(), None),
+            )
         };
         self.run_session(
             request,
@@ -505,7 +661,10 @@ impl ComputeKernel {
             ComputeRequest::CurateScreen(r) => {
                 r.blobs.len().max(r.expanded_bytes()?).saturating_mul(2) as u64
             }
-            ComputeRequest::EvalGru(r) => r.blobs.len().saturating_mul(2) as u64,
+            ComputeRequest::EvalGru(r) => {
+                let days = trading_days(r.eval.start, r.eval.end);
+                estimate_eval_gru_private_bytes(r, days, sec, self.pool.num_threads())?
+            }
             ComputeRequest::RunCombine(r) => {
                 let days = trading_days(r.segment_start, r.segment_end)
                     .saturating_add(r.combine_config.required_history_days() as u64);
@@ -630,7 +789,7 @@ impl ComputeKernel {
     }
     pub(crate) fn cache_pressure(&self, admission: Option<&ChunkAdmission>) -> bool {
         admission.map_or_else(
-            || self.memory.snapshot().pressure > 0,
+            || self.local_guard.memory_pressure(),
             ChunkAdmission::memory_pressure,
         )
     }
@@ -668,11 +827,11 @@ impl ComputeKernel {
             panel_cache: &self.panel_cache,
             stash: &self.stash,
             curation: &self.curation,
-            memory: Some(&self.memory),
             scratch,
         };
         let release = should_release_idle_data(&request);
         let is_curate_inspect = matches!(request, ComputeRequest::CurateInspect(_));
+        let stash_before = self.stash.used_bytes();
         let result = match request {
             #[cfg(feature = "backtest")]
             ComputeRequest::RunBacktest(req) => {
@@ -697,16 +856,68 @@ impl ComputeKernel {
                 data.release_idle_data(pressure);
             });
         }
+        if self.shared_cache_budget_bytes > 0 && self.stash.used_bytes() > stash_before {
+            let divisor = if self.cache_pressure(admission.as_deref()) {
+                2
+            } else {
+                1
+            };
+            let target = self.shared_cache_budget_bytes / divisor;
+            if self.total_resident_cache_bytes() > target {
+                self.enforce_shared_cache_budget(target);
+            }
+        }
         result
     }
     pub fn telemetry(&self) -> WorkerTelemetry {
-        let mut stats = telemetry(&self.engine.new_session().into(), &self.panel_cache);
-        let (bytes, entries) = self.curation.usage();
-        stats.dedup_cache_used_mb = (self.panel_cache.used_bytes() + bytes) as u64 / 1048576;
-        stats.dedup_cache_entries += entries;
-        let field_bytes = self.engine.field_cache_used_bytes() as u64;
-        let dedup_bytes = (self.panel_cache.used_bytes() + bytes) as u64;
-        stats.reclaimable_cache_mb = field_bytes.saturating_add(dedup_bytes) / 1048576;
+        let field = self.engine.field_cache_stats();
+        let (dedup_bytes, dedup_reclaimable, dedup_entries, _) = self.panel_cache.stats();
+        let (curation_bytes, curation_reclaimable, curation_entries, _) = self.curation.stats();
+        let (stash_bytes, stash_reclaimable, stash_entries, _) = self.stash.stats();
+        #[cfg(feature = "backtest")]
+        let (market_bytes, market_reclaimable, market_entries, _) = self.market_cache.stats();
+        #[cfg(not(feature = "backtest"))]
+        let (market_bytes, market_reclaimable, market_entries) = (0usize, 0usize, 0usize);
+        #[cfg(feature = "backtest")]
+        let (signal_bytes, signal_reclaimable, signal_entries, _) = self.signal_cache.stats();
+        #[cfg(not(feature = "backtest"))]
+        let (signal_bytes, signal_reclaimable, signal_entries) = (0usize, 0usize, 0usize);
+
+        let total_cache_bytes = (field.used_bytes as u64)
+            .saturating_add(dedup_bytes as u64)
+            .saturating_add(curation_bytes as u64)
+            .saturating_add(stash_bytes as u64)
+            .saturating_add(market_bytes as u64)
+            .saturating_add(signal_bytes as u64);
+        let reclaimable_cache_bytes = (field.reclaimable_bytes as u64)
+            .saturating_add(dedup_reclaimable as u64)
+            .saturating_add(curation_reclaimable as u64)
+            .saturating_add(stash_reclaimable as u64)
+            .saturating_add(market_reclaimable as u64)
+            .saturating_add(signal_reclaimable as u64);
+
+        #[cfg_attr(not(feature = "backtest"), allow(unused_mut))]
+        let mut stats = WorkerTelemetry {
+            field_cache_used_mb: field.used_bytes as u64 / 1048576,
+            field_cache_blocks: field.entries,
+            dedup_cache_used_mb: (dedup_bytes.saturating_add(curation_bytes)) as u64 / 1048576,
+            dedup_cache_entries: dedup_entries.saturating_add(curation_entries),
+            reclaimable_cache_mb: reclaimable_cache_bytes / 1048576,
+            cache_telemetry_v2: true,
+            field_cache_bytes: field.used_bytes as u64,
+            dedup_cache_bytes: dedup_bytes as u64,
+            curation_cache_bytes: curation_bytes as u64,
+            curation_cache_entries: curation_entries,
+            ephemeral_stash_bytes: stash_bytes as u64,
+            ephemeral_stash_entries: stash_entries,
+            market_cache_bytes: market_bytes as u64,
+            market_cache_entries: market_entries,
+            signal_cache_bytes: signal_bytes as u64,
+            signal_cache_entries: signal_entries,
+            total_cache_bytes,
+            reclaimable_cache_bytes,
+            ..Default::default()
+        };
         #[cfg(feature = "backtest")]
         {
             let pm = self.plugin_cache.metrics();
@@ -763,7 +974,6 @@ pub struct KernelSession<'a> {
     pub panel_cache: &'a DedupPanelCache,
     pub stash: &'a EphemeralPanelStash,
     pub curation: &'a CurationRepCache,
-    pub memory: Option<&'a MiningMemory>,
     pub scratch: Option<Arc<dyn qsuite_combine::ScratchAdmission>>,
 }
 fn check_stop(stop: &AtomicBool) -> Result<(), ProtoError> {
@@ -876,7 +1086,6 @@ impl KernelSession<'_> {
             panel_cache: &DedupPanelCache::new(LIMIT),
             stash: &EphemeralPanelStash::new(LIMIT, Duration::from_secs(180)),
             curation: &CurationRepCache::default(),
-            memory: None,
             scratch: None,
         })
     }
@@ -1271,7 +1480,7 @@ impl KernelSession<'_> {
             perf,
             items,
             blobs,
-            memory: self.memory.map(MiningMemory::snapshot),
+            memory: None,
             batch: EvalBatchPerf {
                 timings,
                 stats,
@@ -1744,6 +1953,143 @@ fn sample_bytes(enabled: bool, days: u64, sec: u64) -> u64 {
     } else {
         0
     }
+}
+
+fn checked_mul(a: u64, b: u64, label: &'static str) -> Result<u64, ProtoError> {
+    a.checked_mul(b)
+        .ok_or_else(|| ProtoError::Config(format!("EvalGru memory estimate overflow: {label}")))
+}
+
+fn checked_add(a: u64, b: u64, label: &'static str) -> Result<u64, ProtoError> {
+    a.checked_add(b)
+        .ok_or_else(|| ProtoError::Config(format!("EvalGru memory estimate overflow: {label}")))
+}
+
+fn estimate_source_recompute_bytes(
+    source: &WireBacktestFactorSource,
+    days: u64,
+    securities: u64,
+) -> Result<u64, ProtoError> {
+    const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
+    let cells = checked_mul(days, securities, "cells")?;
+    let signal_f64 = checked_mul(cells, 8, "signal_f64")?;
+    match source {
+        WireBacktestFactorSource::Expr { .. } => Ok(signal_f64),
+        WireBacktestFactorSource::Lgbm { input_exprs, .. } => {
+            let features = (input_exprs.len().max(1)) as u64;
+            let raw_grid =
+                checked_mul(checked_mul(cells, features, "lgbm_cells")?, 4, "lgbm_grid")?;
+            checked_add(raw_grid.min(SPILL_CAP_BYTES), signal_f64, "lgbm_total")
+        }
+        WireBacktestFactorSource::Gru {
+            gru_config,
+            extra_factors,
+            ..
+        } => {
+            let builtin = match gru_config.feature_set {
+                qsuite_factor_types::gru::BuiltinFeatureSet::None => 0u64,
+                qsuite_factor_types::gru::BuiltinFeatureSet::OhlcvBasic => 8,
+                qsuite_factor_types::gru::BuiltinFeatureSet::PriceVolumeStd => 16,
+            };
+            let features = checked_add(builtin, extra_factors.len() as u64, "gru_features")?.max(1);
+            let total_days = checked_add(
+                days,
+                gru_config.required_history_days() as u64,
+                "gru_total_days",
+            )?;
+            let feature_cells = checked_mul(total_days, securities, "gru_feature_cells")?;
+            let feature_grid = checked_mul(
+                checked_mul(feature_cells, features, "gru_grid_cells")?,
+                4,
+                "gru_grid_bytes",
+            )?;
+            let seq_batch_days = gru_config.gru.days_per_batch.max(1) as u64;
+            let seq_len = gru_config.seq_len.max(1) as u64;
+            let seq_batch = checked_mul(
+                checked_mul(
+                    checked_mul(seq_batch_days, securities, "gru_batch_cells")?,
+                    seq_len,
+                    "gru_batch_seq",
+                )?,
+                checked_mul(features, 4, "gru_batch_feat_bytes")?,
+                "gru_batch_bytes",
+            )?;
+            let with_batch = checked_add(feature_grid, seq_batch, "gru_grid_plus_batch")?;
+            checked_add(with_batch, signal_f64, "gru_total")
+        }
+    }
+}
+
+/// Checked peak private host memory estimate for `EvalGruRequest` across all 4 sub-modes.
+/// Counts `req.blobs` exactly once, sums coexisting allocations, and takes the max across
+/// mutually exclusive phases. Shared market cache hits are not double-counted.
+pub fn estimate_eval_gru_private_bytes(
+    req: &EvalGruRequest,
+    days: u64,
+    securities: u64,
+    threads: usize,
+) -> Result<u64, ProtoError> {
+    const MIB: u64 = 1024 * 1024;
+    const CACHED_FP_BYTES: u64 = 8 * 1024;
+    if days == 0 || securities == 0 {
+        return Ok(req.blobs.len() as u64);
+    }
+    let cells = checked_mul(days, securities, "eval_gru_cells")?;
+    let rank_panel = checked_mul(cells, 4, "rank_panel")?;
+    let signal_f64 = checked_mul(cells, 8, "signal_f64")?;
+    let blob_once = req.blobs.len() as u64;
+    let par = threads.max(1) as u64;
+    let peak = match &req.task {
+        GruEvalTask::Prepare => {
+            let index_bytes = checked_mul(cells, 2, "prepare_index")?;
+            checked_add(index_bytes, 8 * MIB, "prepare_total")?
+        }
+        GruEvalTask::Evaluate(source) => {
+            let recompute = estimate_source_recompute_bytes(source, days, securities)?;
+            let workspace = checked_add(signal_f64, 16 * MIB, "eval_workspace")?;
+            checked_add(recompute, workspace, "eval_total")?
+        }
+        GruEvalTask::Screen { history, .. } => {
+            let mut cached_bytes = 0u64;
+            let mut source_peaks = Vec::new();
+            for (_, item) in history {
+                match item {
+                    GruReference::Cached(_) => {
+                        cached_bytes = checked_add(cached_bytes, CACHED_FP_BYTES, "screen_fp")?;
+                    }
+                    GruReference::Source(src) => {
+                        let s = estimate_source_recompute_bytes(src, days, securities)?;
+                        source_peaks.push(checked_add(s, rank_panel, "screen_source_panel")?);
+                    }
+                }
+            }
+            source_peaks.sort_unstable_by(|a, b| b.cmp(a));
+            let mut concurrent = 0u64;
+            for p in source_peaks.into_iter().take(par as usize) {
+                concurrent = checked_add(concurrent, p, "screen_concurrent")?;
+            }
+            let cand_fp = checked_add(CACHED_FP_BYTES, cached_bytes, "screen_fps")?;
+            checked_add(cand_fp, concurrent, "screen_total")?
+        }
+        GruEvalTask::Exact { candidate, history } => {
+            let cand_recompute = estimate_source_recompute_bytes(candidate, days, securities)?;
+            let mut hist_peaks = Vec::with_capacity(history.len());
+            for (_, src) in history {
+                let s = estimate_source_recompute_bytes(src, days, securities)?;
+                let with_panel = checked_add(s, rank_panel, "exact_hist_panel")?;
+                // Correlation workspace alongside candidate and history rank panels.
+                hist_peaks.push(checked_add(with_panel, rank_panel, "exact_corr_ws")?);
+            }
+            hist_peaks.sort_unstable_by(|a, b| b.cmp(a));
+            let mut concurrent_hist = 0u64;
+            for p in hist_peaks.into_iter().take(par as usize) {
+                concurrent_hist = checked_add(concurrent_hist, p, "exact_concurrent")?;
+            }
+            let phase_peak = cand_recompute.max(concurrent_hist);
+            checked_add(rank_panel, phase_peak, "exact_total")?
+        }
+    };
+    checked_add(blob_once, peak, "eval_gru_with_blobs")
 }
 
 #[cfg(any(feature = "backtest", test))]
@@ -2275,5 +2621,170 @@ mod broker_tests {
                 .any(|r| matches!(r, Err(ProtoError::Cancelled)))
         );
         assert_eq!(ran.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn eval_gru_private_bytes_models_four_modes_and_overflow() {
+        use qsuite_factor_types::gru::{BuiltinFeatureSet, GruHyperParams, GruTrainConfig};
+        let eval = EvalConfig::new("2024-01-02".parse().unwrap());
+        let fp = FingerprintConfig::default();
+        let make_gru = || {
+            Box::new(WireBacktestFactorSource::Gru {
+                train_universe: qsuite_eval::UniverseSpec::AllStock,
+                train_benchmark: "000300.SH".parse().unwrap(),
+                train_min_list_days: 0,
+                gru_config: GruTrainConfig {
+                    feature_set: BuiltinFeatureSet::PriceVolumeStd,
+                    seq_len: 20,
+                    gru: GruHyperParams {
+                        days_per_batch: 16,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                extra_factors: vec![],
+                spec_hash: "h".into(),
+                model_sha256: "0".repeat(64),
+                model_blob: BlobRef { offset: 0, len: 0 },
+            })
+        };
+        let make_expr = || {
+            Box::new(WireBacktestFactorSource::Expr {
+                expr_toml: "[steps]\noutput = 'close'".into(),
+            })
+        };
+        let prep = EvalGruRequest {
+            eval: eval.clone(),
+            fp: fp.clone(),
+            task: GruEvalTask::Prepare,
+            blobs: vec![0; 4096],
+        };
+        let eval_req = EvalGruRequest {
+            eval: eval.clone(),
+            fp: fp.clone(),
+            task: GruEvalTask::Evaluate(make_gru()),
+            blobs: vec![0; 4096],
+        };
+        let screen_req = EvalGruRequest {
+            eval: eval.clone(),
+            fp: fp.clone(),
+            task: GruEvalTask::Screen {
+                candidate: WireFingerprint {
+                    fp_config_hash: "h".into(),
+                    data_latest_date: "2024-01-02".into(),
+                    start_date: "2024-01-02".into(),
+                    end_date: "2024-01-02".into(),
+                    universe: "all-stock".into(),
+                    neutralize: qsuite_eval::NeutralizeMode::None,
+                    sample_days: 1,
+                    security_count: 1,
+                    coverage_ratio: 1.0,
+                    encoding: FingerprintEncoding::Raw,
+                    data: BlobRef { offset: 0, len: 0 },
+                },
+                threshold: 0.7,
+                history: vec![(1, GruReference::Source(make_gru()))],
+            },
+            blobs: vec![0; 4096],
+        };
+        let exact_req = EvalGruRequest {
+            eval,
+            fp,
+            task: GruEvalTask::Exact {
+                candidate: make_gru(),
+                history: vec![(1, *make_expr()), (2, *make_gru())],
+            },
+            blobs: vec![0; 4096],
+        };
+
+        let p_bytes = estimate_eval_gru_private_bytes(&prep, 252, 1000, 4).unwrap();
+        let e_bytes = estimate_eval_gru_private_bytes(&eval_req, 252, 1000, 4).unwrap();
+        let s_bytes = estimate_eval_gru_private_bytes(&screen_req, 252, 1000, 4).unwrap();
+        let x_bytes = estimate_eval_gru_private_bytes(&exact_req, 252, 1000, 4).unwrap();
+        assert!(p_bytes > 8 * 1024 * 1024);
+        assert!(e_bytes > p_bytes);
+        assert!(e_bytes > 4096 * 2); // Vastly exceeds legacy blobs.len() * 2!
+        assert!(s_bytes > 0 && x_bytes > s_bytes);
+
+        // Overflow must return explicit ProtoError::Config instead of wrapping.
+        assert!(matches!(
+            estimate_eval_gru_private_bytes(&eval_req, u64::MAX, 2, 1),
+            Err(ProtoError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn ephemeral_stash_controllable_clock_ttl_borrow_and_zero_session_telemetry() {
+        use std::sync::Mutex;
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let clock = {
+            let now = now.clone();
+            Arc::new(move || *now.lock().unwrap())
+        };
+        let stash = EphemeralPanelStash::with_clock(1024 * 1024, Duration::from_secs(10), clock);
+        let dates = vec!["2024-01-02".parse().unwrap()];
+        let panel = DedupRankPanel::new(Arc::new(qsuite_eval::NeutralizedPanel::from_rows(
+            dates,
+            1,
+            vec![vec![(0, 1.0)]],
+            1.0,
+        )));
+        let size = panel.heap_bytes();
+        assert!(size > 0);
+        let k1 = ("s".into(), 0, "p1".into());
+        let k2 = ("s".into(), 0, "p2".into());
+        stash.lock().put(k1.clone(), panel.clone(), None);
+        // Borrowed entry is resident but NOT reclaimable.
+        let (used, reclaimable, entries, oldest) = stash.stats();
+        assert_eq!((used, reclaimable, entries), (size, 0, 1));
+        assert!(oldest.is_none());
+        // Cannot evict borrowed entry.
+        assert_eq!(stash.evict_one_oldest_idle(), 0);
+        assert_eq!(stash.len(), 1);
+        // Release external borrow -> becomes reclaimable.
+        drop(panel);
+        let (used, reclaimable, entries, oldest) = stash.stats();
+        assert_eq!((used, reclaimable, entries), (size, size, 1));
+        assert!(oldest.is_some());
+
+        // Advance clock by 5s and add a second entry; oldest should expire first at t+10s.
+        *now.lock().unwrap() += Duration::from_secs(5);
+        let p2 = DedupRankPanel::new(Arc::new(qsuite_eval::NeutralizedPanel::from_rows(
+            vec!["2024-01-02".parse().unwrap()],
+            1,
+            vec![vec![(0, 2.0)]],
+            1.0,
+        )));
+        stash.lock().put(k2.clone(), p2, None);
+        assert_eq!(stash.len(), 2);
+
+        *now.lock().unwrap() += Duration::from_secs(6);
+        // k1 expired (11s >= 10s), k2 still live (6s < 10s).
+        let (used, reclaimable, entries, _) = stash.stats();
+        assert_eq!((used, reclaimable, entries), (size, size, 1));
+
+        // Verify ComputeKernel::telemetry() aggregates all 6 categories cleanly.
+        let mut kernel = ComputeKernel::new(
+            Arc::new(SharedDataEngine::new(qsuite_store::DataStore::new(
+                "unused",
+            ))),
+            Arc::new(ComputePool::new(1)),
+            Arc::new(DedupPanelCache::new(1024 * 1024)),
+        );
+        kernel.stash = stash;
+        let t = kernel.telemetry();
+        assert!(t.cache_telemetry_v2);
+        assert_eq!(t.ephemeral_stash_bytes, size as u64);
+        assert_eq!(t.ephemeral_stash_entries, 1);
+        assert_eq!(
+            t.total_cache_bytes,
+            t.field_cache_bytes
+                + t.dedup_cache_bytes
+                + t.curation_cache_bytes
+                + t.ephemeral_stash_bytes
+                + t.market_cache_bytes
+                + t.signal_cache_bytes
+        );
+        assert_eq!(t.reclaimable_cache_bytes, size as u64);
     }
 }

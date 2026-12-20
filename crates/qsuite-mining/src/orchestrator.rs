@@ -246,8 +246,6 @@ pub struct MineOrchestrator<'a> {
     #[cfg(any(test, feature = "test-support"))]
     max_eval_concurrency: usize,
     #[cfg(any(test, feature = "test-support"))]
-    memory_budget: Option<&'a MiningMemory>,
-    #[cfg(any(test, feature = "test-support"))]
     pool: Option<&'a ComputePool>,
     #[cfg(any(test, feature = "test-support"))]
     panel_cache: Option<&'a DedupPanelCache>,
@@ -519,7 +517,6 @@ impl<'a> MineOrchestrator<'a> {
             #[cfg(any(test, feature = "test-support"))]
             max_eval_concurrency: default_compute_threads(),
             #[cfg(any(test, feature = "test-support"))]
-            memory_budget: None,
             #[cfg(any(test, feature = "test-support"))]
             pool: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -546,7 +543,6 @@ impl<'a> MineOrchestrator<'a> {
             #[cfg(any(test, feature = "test-support"))]
             max_eval_concurrency: default_compute_threads(),
             #[cfg(any(test, feature = "test-support"))]
-            memory_budget: None,
             #[cfg(any(test, feature = "test-support"))]
             pool: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -573,7 +569,6 @@ impl<'a> MineOrchestrator<'a> {
             log: None,
             local_engine: RefCell::new(Some(engine.into())),
             max_eval_concurrency: default_compute_threads(),
-            memory_budget: None,
             pool: None,
             panel_cache: None,
         }
@@ -596,12 +591,6 @@ impl<'a> MineOrchestrator<'a> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_dedup_panel_cache(mut self, cache: &'a DedupPanelCache) -> Self {
         self.panel_cache = Some(cache);
-        self
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_memory_budget(mut self, memory: &'a MiningMemory) -> Self {
-        self.memory_budget = Some(memory);
         self
     }
 
@@ -850,7 +839,6 @@ impl<'a> MineOrchestrator<'a> {
                             panel_cache,
                             stash: &stash,
                             curation: &curation,
-                            memory: self.memory_budget,
                             scratch: None,
                         };
                         &mut local
@@ -1173,17 +1161,6 @@ impl<'a> MineOrchestrator<'a> {
                     })
                     .max();
                 let admission = Instant::now();
-                #[cfg(any(test, feature = "test-support"))]
-                let permit = if let (Some(_), Some(budget)) = (warmup, self.memory_budget) {
-                    let Some(permit) = budget.acquire(&self.stop_flag) else {
-                        return Ok("stop_requested");
-                    };
-                    Some(permit)
-                } else {
-                    None
-                };
-                #[cfg(not(any(test, feature = "test-support")))]
-                let permit: Option<()> = None;
                 let wait_ms = elapsed_ms(admission);
                 let mut context_error = if let Some(days) = warmup {
                     let max_accepted_warmup = timed(&mut round.timing.ctx_ms, || {
@@ -1220,10 +1197,6 @@ impl<'a> MineOrchestrator<'a> {
                 if self.stop_flag.load(Ordering::Relaxed) {
                     session.round_fields = FieldSet::new();
                     session.finalize()?;
-                    #[cfg(any(test, feature = "test-support"))]
-                    drop(permit);
-                    #[cfg(not(any(test, feature = "test-support")))]
-                    let _ = permit;
                     return Ok("stop_requested");
                 }
                 if context_error.is_none() {
@@ -1279,17 +1252,7 @@ impl<'a> MineOrchestrator<'a> {
                 }
                 session.round_fields = FieldSet::new();
                 session.finalize()?;
-                #[cfg(any(test, feature = "test-support"))]
-                if let Some(budget) = self.memory_budget {
-                    let mut stats = budget.snapshot();
-                    stats.wait_ms = wait_ms;
-
-                    round.timing.memory_control = Some(stats);
-                }
-                #[cfg(not(any(test, feature = "test-support")))]
-                let _ = (wait_ms, permit);
-                #[cfg(any(test, feature = "test-support"))]
-                drop(permit);
+                let _ = wait_ms;
                 if stopped_mid_round
                     || (round.generated > 0
                         && recorded.feedback.is_empty()

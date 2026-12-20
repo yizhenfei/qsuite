@@ -324,13 +324,24 @@ fn run_trials(
         .iter()
         .map(|&idx| gru_training_units(&eval, &trials[idx].candidate.train_config))
         .fold(0usize, usize::saturating_add);
-    backend.report_supply(ComputeKind::RunGruTrain, units, remaining_non_dup);
-
     let required_gru_backend = match ctx.cfg.device {
         DevicePreference::Cuda => Some(qsuite_factor_types::gru::GruBackendCapability::Cuda),
         DevicePreference::Metal => Some(qsuite_factor_types::gru::GruBackendCapability::Metal),
         _ => None,
     };
+    let gru_demand_spec = qsuite_worker_proto::ComputeDemandSpec {
+        kind: ComputeKind::RunGruTrain,
+        requires_lightgbm: false,
+        required_gru_backend,
+        required_target_abi: None,
+        min_memory_mb: 0,
+    };
+    backend.report_supply_spec(
+        "gru_train",
+        gru_demand_spec.clone(),
+        units,
+        remaining_non_dup,
+    );
 
     let mut next_commit = 0usize;
     let mut callback_err: Option<FactorStoreError> = None;
@@ -438,7 +449,7 @@ fn run_trials(
         stream_res.map_err(proto_error)?;
     }
     if stopped_early {
-        backend.report_supply(ComputeKind::RunGruTrain, 0, 0);
+        backend.report_supply_spec("gru_train", gru_demand_spec, 0, 0);
     }
     if !stopped_early {
         while next_commit < trials.len() {

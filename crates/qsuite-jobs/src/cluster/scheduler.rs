@@ -49,14 +49,38 @@ impl SchedulerDemandSnapshot {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct SupplyForecast {
     pub task_id: i64,
     pub run_epoch: i64,
-    pub kind: ComputeKind,
+    pub stage: String,
+    pub spec: ComputeDemandSpec,
+    pub seq: u64,
     pub units: usize,
     pub max_parallelism: usize,
     pub expires_at: Instant,
+}
+
+impl SupplyForecast {
+    pub fn legacy(
+        task_id: i64,
+        run_epoch: i64,
+        kind: ComputeKind,
+        units: usize,
+        max_parallelism: usize,
+        expires_at: Instant,
+    ) -> Self {
+        Self {
+            task_id,
+            run_epoch,
+            stage: format!("{kind:?}"),
+            spec: ComputeDemandSpec::for_kind(kind),
+            seq: 0,
+            units,
+            max_parallelism,
+            expires_at,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -398,7 +422,7 @@ pub(super) struct ComputeScheduler {
     pub batches: BTreeMap<u64, ComputeBatch>,
     flows: HashMap<FlowKey, Flow>,
     costs: HashMap<String, ComputeCostStat>,
-    forecasts: HashMap<(i64, ComputeKind), SupplyForecast>,
+    forecasts: HashMap<(i64, String, ComputeDemandSpecKey), SupplyForecast>,
     stats: SchedulerDemandSnapshot,
     surplus: HashSet<u64>,
     cold_fetch_secs: f64,
@@ -797,25 +821,62 @@ impl ComputeScheduler {
         units: usize,
         parallelism_delta: usize,
     ) {
-        if let Some(id) = task_id.task_id()
-            && let Some(f) = self.forecasts.get_mut(&(id, kind))
-            && f.run_epoch == run_epoch
-        {
-            f.units = f.units.saturating_sub(units);
-            if f.kind == ComputeKind::RunGruTrain {
-                f.max_parallelism = f.max_parallelism.saturating_sub(parallelism_delta);
+        if let Some(id) = task_id.task_id() {
+            let mut rem = units;
+            for f in self.forecasts.values_mut() {
+                if rem == 0 {
+                    break;
+                }
+                if f.task_id == id && f.run_epoch == run_epoch && f.spec.kind == kind && f.units > 0
+                {
+                    let take = rem.min(f.units);
+                    f.units = f.units.saturating_sub(take);
+                    rem = rem.saturating_sub(take);
+                    if matches!(
+                        f.spec.kind,
+                        ComputeKind::RunGruTrain
+                            | ComputeKind::RunCombine
+                            | ComputeKind::RunBacktest
+                            | ComputeKind::EvalSingleFactor
+                            | ComputeKind::EvalLgbm
+                            | ComputeKind::EvalGru
+                    ) {
+                        f.max_parallelism = f.max_parallelism.saturating_sub(parallelism_delta);
+                    }
+                }
             }
         }
     }
     pub fn submit(&mut self, b: ComputeBatch, priority: TaskPriority) {
         if !b.input.is_ordered()
             && let Some(id) = b.task_id.task_id()
-            && let Some(f) = self.forecasts.get_mut(&(id, b.input.payload.kind()))
-            && f.run_epoch == b.run_epoch
         {
-            f.units = f.units.saturating_sub(b.input.work_units);
-            if f.kind == ComputeKind::RunGruTrain {
-                f.max_parallelism = f.max_parallelism.saturating_sub(1);
+            let kind = b.input.payload.kind();
+            let mut rem = b.input.work_units;
+            for f in self.forecasts.values_mut() {
+                if rem == 0 {
+                    break;
+                }
+                if f.task_id == id
+                    && f.run_epoch == b.run_epoch
+                    && f.spec.kind == kind
+                    && f.units > 0
+                {
+                    let take = rem.min(f.units);
+                    f.units = f.units.saturating_sub(take);
+                    rem = rem.saturating_sub(take);
+                    if matches!(
+                        kind,
+                        ComputeKind::RunGruTrain
+                            | ComputeKind::RunCombine
+                            | ComputeKind::RunBacktest
+                            | ComputeKind::EvalSingleFactor
+                            | ComputeKind::EvalLgbm
+                            | ComputeKind::EvalGru
+                    ) {
+                        f.max_parallelism = f.max_parallelism.saturating_sub(1);
+                    }
+                }
             }
         }
         self.flows.entry(b.task_id.flow_key()).or_default().weight = weight(priority);
@@ -1440,15 +1501,20 @@ impl ComputeScheduler {
                 || b.input.payload.requires_lightgbm(),
                 |s| s.requires_lightgbm,
             );
+            let base_mem_mb =
+                demand_for_batch(b, None, ordered_first.as_ref(), self.security_count_hint)
+                    .memory_mb;
             let slice = |core_secs, parallelism: usize, min_memory_mb: u64| DemandSlice {
                 task_id: b.task_id.task_id(),
                 kind: batch_kind,
                 lightgbm: requires_lightgbm,
                 required_gru_backend,
                 required_target_abi: required_target_abi.clone(),
-                min_memory_mb,
+                min_memory_mb: min_memory_mb.max(base_mem_mb),
                 core_secs,
                 parallelism: parallelism.max(1),
+                source: crate::DemandSource::Actual,
+                stage: None,
             };
             let enqueued = b.input.ordered_enqueued();
             if b.cursor < enqueued {
@@ -1501,16 +1567,18 @@ impl ComputeScheduler {
             .values()
             .filter(|f| f.expires_at > now && f.units > 0 && f.max_parallelism > 0)
         {
-            let w = f.units as f64 * self.unit(f.kind);
+            let w = f.units as f64 * self.unit(f.spec.kind);
             s.work.push(DemandSlice {
                 task_id: Some(f.task_id),
-                kind: f.kind,
-                lightgbm: matches!(f.kind, ComputeKind::RunCombine | ComputeKind::EvalLgbm),
-                required_gru_backend: None,
-                required_target_abi: None,
-                min_memory_mb: 0,
+                kind: f.spec.kind,
+                lightgbm: f.spec.requires_lightgbm,
+                required_gru_backend: f.spec.required_gru_backend,
+                required_target_abi: f.spec.required_target_abi.clone(),
+                min_memory_mb: f.spec.min_memory_mb,
                 core_secs: w,
                 parallelism: f.max_parallelism.min(f.units),
+                source: crate::DemandSource::Forecast,
+                stage: Some(f.stage.clone()),
             });
             s.forecast_core_secs += w;
             s.forecast_parallelism += f.max_parallelism.min(f.units);
@@ -1543,7 +1611,7 @@ impl WorkerCluster {
                     .compute_threads
                     .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
                 memory_mb: worker.memory_limit_mb.unwrap_or(u64::MAX),
-                capabilities: WorkerCapabilities::new(true),
+                capabilities: self.local_capabilities.clone(),
             });
         (demand, self.snapshot_locked(&nodes), boot)
     }
@@ -1567,17 +1635,25 @@ impl WorkerCluster {
         scheduler
             .forecasts
             .retain(|_, v| v.expires_at > now && v.units > 0);
-        let key = (f.task_id, f.kind);
+        let key = (f.task_id, f.stage.clone(), f.spec.key());
+        if let Some(old) = scheduler.forecasts.get(&key) {
+            if f.run_epoch < old.run_epoch {
+                return;
+            }
+            if f.run_epoch == old.run_epoch && f.seq > 0 && old.seq > 0 && f.seq < old.seq {
+                return;
+            }
+        }
         if f.units == 0 || f.max_parallelism == 0 {
             if scheduler
                 .forecasts
                 .get(&key)
-                .is_some_and(|old| old.run_epoch == f.run_epoch)
+                .is_some_and(|old| old.run_epoch <= f.run_epoch)
             {
                 scheduler.forecasts.remove(&key);
             }
             self.scale_wake.notify_one();
-        } else if f.kind != ComputeKind::FinalizeRound && f.expires_at > now {
+        } else if f.spec.kind != ComputeKind::FinalizeRound && f.expires_at > now {
             scheduler.forecasts.insert(key, f);
             self.scale_wake.notify_one();
         }

@@ -149,6 +149,15 @@ pub trait ComputeBackend {
         WorkerTelemetry::default()
     }
     fn report_supply(&mut self, _kind: ComputeKind, _units: usize, _parallelism: usize) {}
+    fn report_supply_spec(
+        &mut self,
+        _stage: &str,
+        spec: qsuite_worker_proto::ComputeDemandSpec,
+        units: usize,
+        parallelism: usize,
+    ) {
+        self.report_supply(spec.kind, units, parallelism);
+    }
     operation!(
         eval_candidates,
         EvalCandidates,
@@ -225,12 +234,7 @@ impl ComputeBackend for KernelSession<'_> {
         req: ComputeRequest,
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, LlmError> {
-        let release = matches!(req, ComputeRequest::FinalizeRound(_));
-        let result = KernelSession::execute(self, req, stop)?;
-        if release && let Some(memory) = self.memory {
-            self.data.release_idle_data(memory.snapshot().pressure > 0);
-        }
-        Ok(result)
+        Ok(KernelSession::execute(self, req, stop)?)
     }
     fn telemetry(&self) -> WorkerTelemetry {
         telemetry(self.data, self.panel_cache)

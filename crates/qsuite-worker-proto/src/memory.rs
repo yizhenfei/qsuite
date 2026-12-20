@@ -1,7 +1,4 @@
-use qsuite_data_engine::SharedDataEngine;
-use qsuite_eval::{ComputePool, DedupPanelCache};
 use std::{
-    collections::VecDeque,
     path::Path,
     sync::{
         Condvar, Mutex, MutexGuard,
@@ -121,6 +118,7 @@ impl Capacity {
         Some(cap)
     }
 
+    #[cfg(test)]
     fn level(self, previous: u8) -> u8 {
         let reserve = (self.total / 4).min(6 * 1024 * MIB);
         if self.available < reserve / 2 || (previous == 2 && self.available < reserve) {
@@ -137,130 +135,6 @@ impl Capacity {
 
 pub(crate) fn linux_memory_mb() -> Option<(u64, u64)> {
     Capacity::read().map(|c| (c.total / MIB, c.available.min(c.total) / MIB))
-}
-struct State {
-    stats: MiningMemoryStats,
-    next: u64,
-    waiters: VecDeque<u64>,
-}
-
-pub struct MiningMemory {
-    workers: usize,
-    state: Mutex<State>,
-    wake: Condvar,
-}
-
-impl MiningMemory {
-    pub fn new(threads: usize) -> Self {
-        let workers = threads.max(1);
-        Self {
-            workers,
-            state: Mutex::new(State {
-                stats: MiningMemoryStats {
-                    round_limit: workers,
-                    ..Default::default()
-                },
-                next: 0,
-                waiters: VecDeque::new(),
-            }),
-            wake: Condvar::new(),
-        }
-    }
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub fn refresh(&self, fields: &SharedDataEngine, panels: &DedupPanelCache, pool: &ComputePool) {
-        if let Some(cap) = Capacity::read() {
-            self.adjust(cap, fields, panels, pool);
-        }
-    }
-
-    fn adjust(
-        &self,
-        cap: Capacity,
-        fields: &SharedDataEngine,
-        panels: &DedupPanelCache,
-        pool: &ComputePool,
-    ) {
-        let mut state = self.lock();
-        let stats = &mut state.stats;
-        let level = cap.level(stats.pressure);
-        let max_rounds = ((cap.total / (4096 * MIB)) as usize).clamp(1, self.workers);
-        let new_limit = max_rounds.min(match level {
-            2 => 1,
-            1 => 2,
-            _ => self.workers,
-        });
-        let available = cap.available / MIB;
-        stats.available_mb = Some(available);
-        stats.low_water_mb = Some(
-            stats
-                .low_water_mb
-                .map_or(available, |old| old.min(available)),
-        );
-        let changed = stats.pressure != level;
-        if !changed && stats.round_limit == new_limit {
-            return;
-        }
-        if level > stats.pressure {
-            stats.pressure_events += 1;
-        }
-        stats.pressure = level;
-        stats.round_limit = new_limit;
-        drop(state);
-        if changed {
-            let budget = |max| match level {
-                2 => 0,
-                1 => max / 2,
-                _ => max,
-            };
-            pool.set_worker_limit(if level == 2 { 2 } else { self.workers });
-            panels.set_resident_target(budget(panels.max_bytes()));
-            fields.set_field_cache_target(budget(fields.field_cache_max_bytes()));
-        }
-        self.wake.notify_all();
-    }
-
-    // Cap concurrent compute phases only; LLM I/O remains concurrent and cancel-responsive.
-    pub fn acquire(&self, stop: &AtomicBool) -> Option<RoundPermit<'_>> {
-        let mut state = self.lock();
-        let ticket = state.next;
-        state.next = state.next.wrapping_add(1);
-        state.waiters.push_back(ticket);
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                state.waiters.retain(|&v| v != ticket);
-                self.wake.notify_all();
-                return None;
-            }
-            if state.stats.active_rounds < state.stats.round_limit
-                && state.waiters.front() == Some(&ticket)
-            {
-                state.waiters.pop_front();
-                state.stats.active_rounds += 1;
-                self.wake.notify_all();
-                return Some(RoundPermit(self));
-            }
-            state = self
-                .wake
-                .wait_timeout(state, Duration::from_millis(100))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-    }
-
-    pub fn snapshot(&self) -> MiningMemoryStats {
-        self.lock().stats.clone()
-    }
-}
-
-pub struct RoundPermit<'a>(&'a MiningMemory);
-impl Drop for RoundPermit<'_> {
-    fn drop(&mut self) {
-        self.0.lock().stats.active_rounds -= 1;
-        self.0.wake.notify_all();
-    }
 }
 
 use crate::{ProtoError, WorkerHello, WorkerTelemetry};
@@ -545,6 +419,30 @@ impl IncrementalMemoryGuard {
     }
     pub(crate) fn scratch_admission(&self) -> Arc<ScratchDiskGuard> {
         self.scratch.clone()
+    }
+    pub(crate) fn memory_pressure(&self) -> bool {
+        let (rss, safe) = self.limits();
+        let state = self.lock_state();
+        self.pressured(rss, safe, state.reserved)
+    }
+    pub fn local_default(evict: impl Fn() + Send + Sync + 'static) -> Self {
+        let total = crate::detect_total_memory_mb().max(512);
+        let limit = total.saturating_mul(4) / 5;
+        let scratch = (limit / 32).clamp(64, 1024);
+        Self {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            safe_static: limit.saturating_sub(scratch) * MIB,
+            headroom: (crate::system_reserve_mb(crate::WorkerKind::Local, total) + scratch) * MIB,
+            sample: Box::new(move || (crate::process_rss_mb() * MIB, limit * MIB)),
+            evict: Box::new(evict),
+            last_resort: None,
+            combine_slots: Arc::new(CombineSlotGuard::new(1)),
+            scratch: Arc::new(ScratchDiskGuard::new(
+                qsuite_combine::default_scratch_dir(),
+                None,
+            )),
+        }
     }
     pub(crate) fn with_last_resort(mut self, evict: impl Fn() + Send + Sync + 'static) -> Self {
         self.last_resort = Some(Box::new(evict));
@@ -895,6 +793,8 @@ mod admission_tests {
     }
     #[test]
     fn pressure_reduces_capacity_and_recovers() {
+        use qsuite_data_engine::SharedDataEngine;
+        use qsuite_eval::{ComputePool, DedupPanelCache};
         let mut g = guard(Arc::default());
         let kernel = crate::ComputeKernel::new(
             Arc::new(SharedDataEngine::new(qsuite_store::DataStore::new(
@@ -1323,63 +1223,6 @@ mod tests {
         assert_eq!(cap(7).level(2), 1);
         assert_eq!(cap(9).level(1), 1);
         assert_eq!(cap(11).level(1), 0);
-    }
-    #[test]
-    fn adjusts_active_rounds_and_recovers_after_memory_pressure() {
-        let fields = SharedDataEngine::new(qsuite_store::DataStore::new("unused"));
-        let panels = DedupPanelCache::new(0);
-        let workers = ComputePool::new(3);
-        let governor = MiningMemory::new(3);
-        for (gb, level, limit, events) in [
-            (19u64, 0, 3, 0),
-            (5, 1, 2, 1),
-            (2, 2, 1, 2),
-            (4, 2, 1, 2),
-            (8, 1, 2, 2),
-            (12, 0, 3, 2),
-        ] {
-            governor.adjust(
-                Capacity {
-                    total: 30 * 1024 * MIB,
-                    available: gb * 1024 * MIB,
-                },
-                &fields,
-                &panels,
-                &workers,
-            );
-            let s = governor.snapshot();
-            assert_eq!(
-                (s.pressure, s.round_limit, s.pressure_events),
-                (level, limit, events)
-            );
-            assert_eq!(s.available_mb, Some(gb * 1024));
-            assert_eq!(workers.evaluate(vec![3, 1, 2], |x| x).0, vec![3, 1, 2]);
-        }
-        assert_eq!(governor.snapshot().low_water_mb, Some(2048));
-    }
-
-    #[test]
-    fn cancellation_and_unwind_return_capacity() {
-        let guard = MiningMemory::new(1);
-        let stop = AtomicBool::new(false);
-        let permit = guard.acquire(&stop).unwrap();
-        std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| guard.acquire(&stop).is_none());
-            while guard.lock().waiters.is_empty() {
-                std::thread::yield_now();
-            }
-            stop.store(true, Ordering::Relaxed);
-            assert!(waiting.join().unwrap());
-        });
-        assert!(guard.lock().waiters.is_empty());
-        drop(permit);
-        stop.store(false, Ordering::Relaxed);
-        let _ = std::panic::catch_unwind(|| {
-            let _p = guard.acquire(&stop).unwrap();
-            panic!("test unwind");
-        });
-        assert_eq!(guard.snapshot().active_rounds, 0);
-        assert!(guard.acquire(&stop).is_some());
     }
 
     #[test]

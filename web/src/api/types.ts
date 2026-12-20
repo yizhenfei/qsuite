@@ -690,15 +690,68 @@ export interface ManagedInstanceView {
   created_at: string | null;
 }
 
+export interface DemandSlice {
+  task_id: number | null;
+  kind: string;
+  lightgbm: boolean;
+  required_gru_backend?: string | null;
+  required_target_abi?: { os: string; arch: string } | null;
+  min_memory_mb: number;
+  core_secs: number;
+  parallelism: number;
+  source?: 'actual' | 'forecast';
+  stage?: string;
+}
+
+export interface SpecLaunchPlan {
+  instance_type: string;
+  count: number;
+  vcpus: number;
+  safe_memory_mb: number;
+  fallback_types: string[];
+}
+
+export interface DisabledInstanceSpec {
+  instance_type: string;
+  reason: string;
+}
+
+export interface UnsolvableDemandGroup {
+  kind: string;
+  lightgbm: boolean;
+  required_gru_backend?: string | null;
+  required_target_abi?: { os: string; arch: string } | null;
+  min_memory_mb: number;
+  core_secs: number;
+  reason: string;
+}
+
+export interface ShadowMultiSlicePlan {
+  recommended_launches: SpecLaunchPlan[];
+  total_recommended_instances: number;
+  unsolvable_groups: UnsolvableDemandGroup[];
+  disabled_specs: DisabledInstanceSpec[];
+  diff_from_active_launches: number;
+  shadow_reason: string;
+}
+
 export interface AutoscalerSnapshot {
   state_version: number;
   release_pending: boolean;
   release_summary: { instance_ids: string[]; active_batches: number; op_id: string } | null;
   decision: {
-    demand: { unassigned: number; worker_queued: number; in_flight_remaining: number; forecast_core_secs: number; data_fetch_ms: number };
+    demand: {
+      unassigned: number;
+      worker_queued: number;
+      in_flight_remaining: number;
+      forecast_core_secs: number;
+      data_fetch_ms: number;
+      work?: DemandSlice[];
+    };
     online_threads: number; booting_threads: number; gap_core_secs: number; gap_duration_secs: number;
     target_backlog_secs: number; boot_estimate_secs: number; eta_secs: number | null;
     projected_eta_secs: number | null; requested_instances: number; reason: string;
+    shadow_plan?: ShadowMultiSlicePlan;
   };
   configured: boolean;
   settings: AutoscalerRuntimeSettings;

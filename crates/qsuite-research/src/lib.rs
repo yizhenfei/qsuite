@@ -1068,47 +1068,53 @@ fn execute_seed_inner(
     };
     commit(&mut checkpoints, job_slots.first().map_or(total, |s| s.0))?;
     if !jobs.is_empty() {
+        let seed_units = jobs.len();
+        let seed_spec = qsuite_worker_proto::ComputeDemandSpec::for_kind(ComputeKind::EvalSeeds);
+        backend.report_supply_spec("seed", seed_spec.clone(), seed_units, seed_units);
         let req = ComputeRequest::EvalSeeds(EvalSeedBatch {
             eval: prepared.eval.clone(),
             warmup_days,
             fp: FingerprintConfig::default(),
             items: jobs,
         });
-        stream_compute(backend, req, None, execution.stop, |_, range, response| {
-            let ComputeResponse::SeedsEvaluated(out) = response else {
-                return Err(invalid("expected SeedsEvaluated"));
-            };
-            if out.panel_scope != prepared.panel_scope
-                || out.meta.panel_scope != prepared.panel_scope
-                || out.meta.fp_config_hash != prepared.fp_config_hash
-                || out.items.len() != range.len()
-            {
-                return Err(invalid("sync batch context or size mismatch"));
-            }
-            let committed_cursor = total - checkpoints.len();
-            let end = job_slots.get(range.end).map_or(total, |s| s.0);
-            for (index, item) in range.zip(out.items) {
-                let (slot, need_fp) = job_slots[index];
-                let checkpoint = &mut checkpoints[slot - committed_cursor];
-                if checkpoint.factor_id != item.factor_id
-                    || checkpoint.cached_eval_id.is_none() != item.report.is_some()
-                    || need_fp != item.fingerprint.is_some()
-                    || item
-                        .fingerprint
-                        .as_ref()
-                        .is_some_and(|fp| fp.fp_config_hash != prepared.fp_config_hash)
+        let stream_res =
+            stream_compute(backend, req, None, execution.stop, |_, range, response| {
+                let ComputeResponse::SeedsEvaluated(out) = response else {
+                    return Err(invalid("expected SeedsEvaluated"));
+                };
+                if out.panel_scope != prepared.panel_scope
+                    || out.meta.panel_scope != prepared.panel_scope
+                    || out.meta.fp_config_hash != prepared.fp_config_hash
+                    || out.items.len() != range.len()
                 {
-                    return Err(invalid("sync result mismatch"));
+                    return Err(invalid("sync batch context or size mismatch"));
                 }
-                checkpoint.report = item.report;
-                checkpoint.fingerprint = item
-                    .fingerprint
-                    .map(|fp| fp.unpack(&out.blobs))
-                    .transpose()
-                    .map_err(proto_error)?;
-            }
-            commit(&mut checkpoints, end)
-        })?;
+                let committed_cursor = total - checkpoints.len();
+                let end = job_slots.get(range.end).map_or(total, |s| s.0);
+                for (index, item) in range.zip(out.items) {
+                    let (slot, need_fp) = job_slots[index];
+                    let checkpoint = &mut checkpoints[slot - committed_cursor];
+                    if checkpoint.factor_id != item.factor_id
+                        || checkpoint.cached_eval_id.is_none() != item.report.is_some()
+                        || need_fp != item.fingerprint.is_some()
+                        || item
+                            .fingerprint
+                            .as_ref()
+                            .is_some_and(|fp| fp.fp_config_hash != prepared.fp_config_hash)
+                    {
+                        return Err(invalid("sync result mismatch"));
+                    }
+                    checkpoint.report = item.report;
+                    checkpoint.fingerprint = item
+                        .fingerprint
+                        .map(|fp| fp.unpack(&out.blobs))
+                        .transpose()
+                        .map_err(proto_error)?;
+                }
+                commit(&mut checkpoints, end)
+            });
+        backend.report_supply_spec("seed", seed_spec, 0, 0);
+        stream_res?;
     }
     execution.complete(&mut db, &study, report, started)
 }

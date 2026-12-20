@@ -280,14 +280,14 @@ impl Scheduler {
         );
     }
     fn supply(&self, units: usize) {
-        self.manager.report_compute_supply(SupplyForecast {
-            task_id: 999999,
-            run_epoch: 1,
-            kind: ComputeKind::EvalCandidates,
+        self.manager.report_compute_supply(SupplyForecast::legacy(
+            999999,
+            1,
+            ComputeKind::EvalCandidates,
             units,
-            max_parallelism: 128,
-            expires_at: Instant::now() + Duration::from_secs(90),
-        });
+            128,
+            Instant::now() + Duration::from_secs(90),
+        ));
     }
     fn submit(&self) -> i64 {
         self.manager
@@ -750,6 +750,8 @@ fn demand(w: f64, parallelism: usize) -> SchedulerDemandSnapshot {
             min_memory_mb: 0,
             core_secs: w,
             parallelism,
+            source: qsuite_jobs::DemandSource::Actual,
+            stage: None,
         }],
         ..Default::default()
     }
@@ -1193,6 +1195,8 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
             min_memory_mb: 0,
             core_secs: 600.,
             parallelism: 1,
+            source: qsuite_jobs::DemandSource::Actual,
+            stage: None,
         }],
         ..Default::default()
     };
@@ -1228,6 +1232,8 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
         min_memory_mb: 12000,
         core_secs: 300.,
         parallelism: 4,
+        source: qsuite_jobs::DemandSource::Actual,
+        stage: None,
     };
     assert!(!cpu_candidate.supports(&big_mem_demand));
     assert!(gpu_candidate.supports(&big_mem_demand));
@@ -1258,6 +1264,8 @@ fn heterogeneous_backtest_demand_never_scales_incompatible_cloud_abi() {
             min_memory_mb: 0,
             core_secs: 600.,
             parallelism: 1,
+            source: qsuite_jobs::DemandSource::Actual,
+            stage: None,
         }],
         ..Default::default()
     };
@@ -1272,4 +1280,209 @@ fn heterogeneous_backtest_demand_never_scales_incompatible_cloud_abi() {
     let decision = policy.decide(Instant::now(), &cfg, bt_demand, &[], &linux_cloud, 0);
     assert_eq!(decision.requested_instances, 0);
     assert_eq!(decision.reason, "incompatible");
+}
+
+#[test]
+fn verified_spec_catalog_disables_unknown_and_conflicting_specs() {
+    use qsuite_storage::config::{AliyunAutoscalerConfig, CloudInstanceSpecOverride};
+    let mut cfg = AliyunAutoscalerConfig {
+        instance_types: vec![
+            "ecs.c7.2xlarge".into(),
+            "ecs.gn7i.2xlarge".into(),
+            "ecs.mystery.2xlarge".into(),
+            "ecs.c8y.2xlarge".into(),
+            "ecs.custom.4xlarge".into(),
+        ],
+        image_target_abi: Some("linux/x86_64".into()),
+        ..Default::default()
+    };
+    cfg.instance_specs.insert(
+        "ecs.custom.4xlarge".into(),
+        CloudInstanceSpecOverride {
+            vcpus: Some(16),
+            memory_mb: Some(32768),
+            gru_backend: Some("cpu".into()),
+            target_abi: Some("linux/x86_64".into()),
+            lightgbm_available: Some(true),
+        },
+    );
+    let (verified, disabled) = qsuite_jobs::resolve_instance_specs(&cfg);
+    let v_names: Vec<_> = verified.iter().map(|s| s.instance_type.as_str()).collect();
+    assert_eq!(
+        v_names,
+        vec!["ecs.c7.2xlarge", "ecs.gn7i.2xlarge", "ecs.custom.4xlarge"]
+    );
+    assert_eq!(disabled.len(), 2);
+    assert!(
+        disabled
+            .iter()
+            .any(|d| d.instance_type == "ecs.mystery.2xlarge")
+    );
+    assert!(
+        disabled
+            .iter()
+            .any(|d| d.instance_type == "ecs.c8y.2xlarge" && d.reason.contains("conflicts"))
+    );
+}
+
+#[test]
+fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
+    use qsuite_worker_proto::{GruBackendCapability, WorkerTargetAbi};
+    let linux_x86 = WorkerTargetAbi::for_target("linux", "x86_64");
+    let linux_arm = WorkerTargetAbi::for_target("linux", "aarch64");
+    let make_spec = |ty: &str, vcpus, safe_mem, gru, abi: &WorkerTargetAbi| {
+        let mut capabilities = WorkerCapabilities::new(true);
+        capabilities.gru_backend = gru;
+        capabilities.target_abi = abi.clone();
+        qsuite_jobs::VerifiedInstanceSpec {
+            instance_type: ty.into(),
+            vcpus,
+            safe_memory_mb: safe_mem,
+            capabilities,
+        }
+    };
+    let specs = vec![
+        make_spec(
+            "ecs.c7.large",
+            2,
+            4096,
+            GruBackendCapability::Cpu,
+            &linux_x86,
+        ),
+        make_spec(
+            "ecs.gn7i.2xlarge",
+            8,
+            32768,
+            GruBackendCapability::Cuda,
+            &linux_x86,
+        ),
+        make_spec(
+            "ecs.c8y.xlarge",
+            4,
+            8192,
+            GruBackendCapability::Cpu,
+            &linux_arm,
+        ),
+    ];
+    let s_cpu = DemandSlice {
+        task_id: Some(1),
+        kind: ComputeKind::EvalSeeds,
+        lightgbm: false,
+        required_gru_backend: None,
+        required_target_abi: Some(linux_x86.clone()),
+        min_memory_mb: 2048,
+        core_secs: 600.,
+        parallelism: 2,
+        source: qsuite_jobs::DemandSource::Forecast,
+        stage: Some("seed".into()),
+    };
+    let s_gpu = DemandSlice {
+        task_id: Some(2),
+        kind: ComputeKind::RunGruTrain,
+        lightgbm: false,
+        required_gru_backend: Some(GruBackendCapability::Cuda),
+        required_target_abi: None,
+        min_memory_mb: 24576,
+        core_secs: 4000.,
+        parallelism: 8,
+        source: qsuite_jobs::DemandSource::Forecast,
+        stage: Some("gru_train".into()),
+    };
+    let s_arm = DemandSlice {
+        task_id: Some(3),
+        kind: ComputeKind::EvalSeeds,
+        lightgbm: false,
+        required_gru_backend: None,
+        required_target_abi: Some(linux_arm.clone()),
+        min_memory_mb: 6144,
+        core_secs: 600.,
+        parallelism: 2,
+        source: qsuite_jobs::DemandSource::Forecast,
+        stage: Some("arm_seed".into()),
+    };
+    let settings = AutoscalerRuntimeSettings {
+        enabled: true,
+        max_instances: 6,
+        target_backlog_secs: 600,
+        boot_estimate_secs: 60,
+        ..Default::default()
+    };
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let all = [s_cpu.clone(), s_gpu.clone(), s_arm.clone()];
+    for perm in orders {
+        let demand = SchedulerDemandSnapshot {
+            work: perm.into_iter().map(|i| all[i].clone()).collect(),
+            ..Default::default()
+        };
+        let plan = qsuite_jobs::plan_shadow(&demand, &[], &specs, vec![], &settings, 0, 0);
+        assert!(plan.unsolvable_groups.is_empty(), "perm={perm:?}");
+        let chosen: Vec<_> = plan
+            .recommended_launches
+            .iter()
+            .map(|l| l.instance_type.as_str())
+            .collect();
+        for required in ["ecs.c7.large", "ecs.gn7i.2xlarge", "ecs.c8y.xlarge"] {
+            assert!(
+                chosen.contains(&required),
+                "perm={perm:?} missing {required} in {chosen:?}"
+            );
+        }
+    }
+
+    // Consolidation: when GPU only needs 1 vCPU / 600s, reuse the remaining 7 x86_64 vCPUs
+    // on ecs.gn7i.2xlarge to absorb s_cpu in 2 total instances instead of over-buying 3.
+    let mut s_gpu_light = s_gpu.clone();
+    s_gpu_light.core_secs = 600.;
+    s_gpu_light.parallelism = 1;
+    let consolidated = qsuite_jobs::plan_shadow(
+        &SchedulerDemandSnapshot {
+            work: vec![s_cpu.clone(), s_gpu_light, s_arm.clone()],
+            ..Default::default()
+        },
+        &[],
+        &specs,
+        vec![],
+        &settings,
+        0,
+        0,
+    );
+    assert_eq!(consolidated.total_recommended_instances, 2);
+
+    // Unsolvable group is isolated so solvable groups still get planned.
+    let unsolvable = DemandSlice {
+        task_id: Some(9),
+        kind: ComputeKind::RunBacktest,
+        lightgbm: false,
+        required_gru_backend: None,
+        required_target_abi: Some(WorkerTargetAbi::for_target("macos", "aarch64")),
+        min_memory_mb: 1024,
+        core_secs: 600.,
+        parallelism: 1,
+        source: qsuite_jobs::DemandSource::Forecast,
+        stage: Some("bt_mac".into()),
+    };
+    let mixed = SchedulerDemandSnapshot {
+        work: vec![unsolvable, s_cpu.clone()],
+        ..Default::default()
+    };
+    let plan = qsuite_jobs::plan_shadow(&mixed, &[], &specs, vec![], &settings, 0, 0);
+    assert_eq!(plan.unsolvable_groups.len(), 1);
+    assert_eq!(plan.total_recommended_instances, 1);
+    assert_eq!(plan.recommended_launches[0].instance_type, "ecs.c7.large");
+
+    // Quota = 0 produces zero launches cleanly.
+    let solvable_only = SchedulerDemandSnapshot {
+        work: vec![s_cpu],
+        ..Default::default()
+    };
+    let zero_quota = qsuite_jobs::plan_shadow(&solvable_only, &[], &specs, vec![], &settings, 6, 0);
+    assert_eq!(zero_quota.total_recommended_instances, 0);
+    assert_eq!(zero_quota.shadow_reason, "quota_exhausted");
 }

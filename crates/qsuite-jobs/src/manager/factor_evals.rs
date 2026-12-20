@@ -443,21 +443,36 @@ impl JobManager {
                     rx,
                     drain,
                     None,
-                    |backend| match backend
-                        .execute_request(request, &stop)
-                        .map_err(|e| JobsError::External(e.to_string()))?
-                    {
-                        ComputeResponse::SingleFactorEvaluated(out) => Ok(out.report),
-                        ComputeResponse::LgbmEvaluated(out) => Ok(out.report),
-                        ComputeResponse::EvalGru(out) => match *out {
-                            EvalGruResponse::Evaluated(report) => Ok(*report),
+                    |backend| {
+                        let fe_mem_mb = match &request {
+                            ComputeRequest::EvalGru(r) => ((r.blobs.len() as u64)
+                                .saturating_add(64 * 1024 * 1024))
+                            .div_ceil(1024 * 1024),
+                            ComputeRequest::EvalLgbm(r) => ((r.blobs.len() as u64)
+                                .saturating_add(64 * 1024 * 1024))
+                            .div_ceil(1024 * 1024),
+                            _ => 0,
+                        };
+                        let fe_spec = qsuite_worker_proto::ComputeDemandSpec::from_request(
+                            &request, fe_mem_mb,
+                        );
+                        let fe_units = request.estimated_units().max(1);
+                        backend.report_supply_spec("factor_eval", fe_spec.clone(), fe_units, 1);
+                        let fe_res = backend.execute_request(request, &stop);
+                        backend.report_supply_spec("factor_eval", fe_spec, 0, 0);
+                        match fe_res.map_err(|e| JobsError::External(e.to_string()))? {
+                            ComputeResponse::SingleFactorEvaluated(out) => Ok(out.report),
+                            ComputeResponse::LgbmEvaluated(out) => Ok(out.report),
+                            ComputeResponse::EvalGru(out) => match *out {
+                                EvalGruResponse::Evaluated(report) => Ok(*report),
+                                _ => Err(JobsError::External(
+                                    "unexpected GRU evaluation response".into(),
+                                )),
+                            },
                             _ => Err(JobsError::External(
-                                "unexpected GRU evaluation response".into(),
+                                "unexpected factor evaluation response".into(),
                             )),
-                        },
-                        _ => Err(JobsError::External(
-                            "unexpected factor evaluation response".into(),
-                        )),
+                        }
                     },
                 )?;
                 if !spec.include_series {

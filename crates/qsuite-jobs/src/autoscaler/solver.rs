@@ -6,6 +6,14 @@ use super::*;
 use crate::SchedulerDemandSnapshot;
 use qsuite_worker_proto::{ComputeKind, GruBackendCapability, WorkerCapabilities, WorkerTargetAbi};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DemandSource {
+    #[default]
+    Actual,
+    Forecast,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DemandSlice {
     pub task_id: Option<i64>,
@@ -18,6 +26,10 @@ pub struct DemandSlice {
     pub min_memory_mb: u64,
     pub core_secs: f64,
     pub parallelism: usize,
+    #[serde(default)]
+    pub source: DemandSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +72,8 @@ pub struct AutoscalerDecisionSnapshot {
     pub reason: String,
     pub scale_down_candidates: Vec<String>,
     pub pending_operations: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_plan: Option<super::multi_slice::ShadowMultiSlicePlan>,
 }
 
 fn simulate(work: &[DemandSlice], pool: &[Capacity], horizon: f64) -> f64 {
@@ -360,6 +374,8 @@ fn minimum_retention_precedes_cache_preference_for_mixed_sizes() {
             min_memory_mb: 0,
             core_secs: 3000.,
             parallelism: 32,
+            source: DemandSource::Actual,
+            stage: None,
         }],
         ..Default::default()
     };

@@ -1392,7 +1392,7 @@ async fn seed_batches_are_independent_of_thread_capacity() {
         .execute_study_seed_run_with_backend(run.id, &mut backend, None)
         .unwrap();
     assert_eq!(backend.sizes, [256, 69]);
-    assert!(backend.forecast.is_empty());
+    assert_eq!(backend.forecast, vec![325, 0]);
 }
 
 #[tokio::test]

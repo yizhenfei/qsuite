@@ -142,7 +142,11 @@ pub(super) fn execute_study_combine_run_with_backend(
             }
         }
     };
+    let demand_spec = qsuite_worker_proto::ComputeDemandSpec::from_request(&req, 64);
+    let demand_units = req.estimated_units().max(1);
+    backend.report_supply_spec("combine", demand_spec.clone(), demand_units, 1);
     let result = backend.execute_request_with_progress(req, stop, Some(&mut progress));
+    backend.report_supply_spec("combine", demand_spec, 0, 0);
     if let Some(e) = failure {
         return Err(e);
     }

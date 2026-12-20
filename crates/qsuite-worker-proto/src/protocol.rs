@@ -108,7 +108,98 @@ pub struct WorkerTelemetry {
     pub scratch_reserve_bytes: u64,
     #[serde(default)]
     pub scratch_probe_ok: bool,
+    #[serde(default)]
+    pub cache_telemetry_v2: bool,
+    #[serde(default)]
+    pub field_cache_bytes: u64,
+    #[serde(default)]
+    pub dedup_cache_bytes: u64,
+    #[serde(default)]
+    pub curation_cache_bytes: u64,
+    #[serde(default)]
+    pub curation_cache_entries: usize,
+    #[serde(default)]
+    pub ephemeral_stash_bytes: u64,
+    #[serde(default)]
+    pub ephemeral_stash_entries: usize,
+    #[serde(default)]
+    pub market_cache_bytes: u64,
+    #[serde(default)]
+    pub market_cache_entries: usize,
+    #[serde(default)]
+    pub signal_cache_bytes: u64,
+    #[serde(default)]
+    pub signal_cache_entries: usize,
+    #[serde(default)]
+    pub total_cache_bytes: u64,
+    #[serde(default)]
+    pub reclaimable_cache_bytes: u64,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ComputeDemandSpec {
+    pub kind: ComputeKind,
+    #[serde(default)]
+    pub requires_lightgbm: bool,
+    #[serde(default)]
+    pub required_gru_backend: Option<GruBackendCapability>,
+    #[serde(default)]
+    pub required_target_abi: Option<WorkerTargetAbi>,
+    #[serde(default)]
+    pub min_memory_mb: u64,
+}
+
+pub type ComputeDemandSpecKey = (
+    ComputeKind,
+    bool,
+    Option<GruBackendCapability>,
+    Option<WorkerTargetAbi>,
+);
+
+impl ComputeDemandSpec {
+    pub fn for_kind(kind: ComputeKind) -> Self {
+        Self {
+            kind,
+            requires_lightgbm: matches!(kind, ComputeKind::RunCombine | ComputeKind::EvalLgbm),
+            required_gru_backend: None,
+            required_target_abi: None,
+            min_memory_mb: 0,
+        }
+    }
+
+    pub fn from_request(req: &ComputeRequest, min_memory_mb: u64) -> Self {
+        use qsuite_factor_types::gru::DevicePreference;
+        let required_gru_backend = match req {
+            ComputeRequest::RunGruTrain(r) => match r.device_preference {
+                DevicePreference::Cuda => Some(GruBackendCapability::Cuda),
+                DevicePreference::Metal => Some(GruBackendCapability::Metal),
+                DevicePreference::Cpu | DevicePreference::Auto => None,
+            },
+            _ => None,
+        };
+        let required_target_abi = match req {
+            ComputeRequest::RunBacktest(r) => Some(r.plugin_target_abi.clone()),
+            ComputeRequest::CompileStrategy(r) => Some(r.target_abi.clone()),
+            _ => None,
+        };
+        Self {
+            kind: req.kind(),
+            requires_lightgbm: req.requires_lightgbm(),
+            required_gru_backend,
+            required_target_abi,
+            min_memory_mb,
+        }
+    }
+
+    pub fn key(&self) -> ComputeDemandSpecKey {
+        (
+            self.kind,
+            self.requires_lightgbm,
+            self.required_gru_backend,
+            self.required_target_abi.clone(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeErrorWire {
     pub kind: ErrorKind,

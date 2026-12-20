@@ -302,6 +302,16 @@ impl Default for AutoscalerConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CloudInstanceSpecOverride {
+    pub vcpus: Option<usize>,
+    pub memory_mb: Option<u64>,
+    pub gru_backend: Option<String>,
+    pub target_abi: Option<String>,
+    pub lightgbm_available: Option<bool>,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AliyunAutoscalerConfig {
@@ -319,6 +329,12 @@ pub struct AliyunAutoscalerConfig {
     pub system_disk_size_gb: u32,
     pub cas_max_cache_gb: u64,
     pub cluster_id: String,
+    #[serde(default)]
+    pub instance_specs: std::collections::BTreeMap<String, CloudInstanceSpecOverride>,
+    #[serde(default)]
+    pub image_target_abi: Option<String>,
+    #[serde(default)]
+    pub image_lightgbm_available: Option<bool>,
 }
 
 impl Default for AliyunAutoscalerConfig {
@@ -338,6 +354,9 @@ impl Default for AliyunAutoscalerConfig {
             system_disk_size_gb: 40,
             cas_max_cache_gb: 20,
             cluster_id: "default".into(),
+            instance_specs: std::collections::BTreeMap::new(),
+            image_target_abi: None,
+            image_lightgbm_available: None,
         }
     }
 }

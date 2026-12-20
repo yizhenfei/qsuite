@@ -380,6 +380,20 @@ impl<K: Clone + Eq + std::hash::Hash + HasManifestId, V> CacheState<K, V> {
         self.used_bytes += bytes;
     }
 
+    fn stats(&self) -> (usize, usize, usize, Option<Instant>) {
+        let mut reclaimable = 0usize;
+        let mut oldest_idle: Option<Instant> = None;
+        for entry in self.lru.values() {
+            if Arc::strong_count(&entry.value) == 1 {
+                reclaimable = reclaimable.saturating_add(entry.bytes);
+                if oldest_idle.is_none_or(|best| entry.last_used < best) {
+                    oldest_idle = Some(entry.last_used);
+                }
+            }
+        }
+        (self.used_bytes, reclaimable, self.lru.len(), oldest_idle)
+    }
+
     fn oldest_idle_instant(&self) -> Option<Instant> {
         self.lru
             .values()
@@ -531,6 +545,10 @@ impl MarketSnapshotCache {
         };
         drop(old);
         freed
+    }
+
+    pub fn stats(&self) -> (usize, usize, usize, Option<Instant>) {
+        self.lock().stats()
     }
 
     pub fn evict_idle(&self) {
@@ -734,6 +752,10 @@ impl BacktestSignalCache {
         };
         drop(old);
         freed
+    }
+
+    pub fn stats(&self) -> (usize, usize, usize, Option<Instant>) {
+        self.lock().stats()
     }
 
     pub fn evict_idle(&self) {

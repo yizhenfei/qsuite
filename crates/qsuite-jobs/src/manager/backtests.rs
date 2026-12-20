@@ -638,11 +638,22 @@ impl JobManager {
                     last_write = Some(std::time::Instant::now());
                     bt_changes.send_replace(());
                 };
-                match backend.execute_request_with_progress(
-                    ComputeRequest::RunBacktest(Box::new(req)),
+                let req_enum = ComputeRequest::RunBacktest(Box::new(req));
+                let bt_mem_mb = if let ComputeRequest::RunBacktest(ref b) = req_enum {
+                    ((b.blobs.len() as u64).saturating_add(64 * 1024 * 1024)).div_ceil(1024 * 1024)
+                } else {
+                    64
+                };
+                let bt_spec = qsuite_worker_proto::ComputeDemandSpec::from_request(&req_enum, bt_mem_mb);
+                let bt_units = req_enum.estimated_units().max(1);
+                backend.report_supply_spec("backtest", bt_spec.clone(), bt_units, 1);
+                let bt_result = backend.execute_request_with_progress(
+                    req_enum,
                     &stop,
                     Some(&mut on_progress),
-                ) {
+                );
+                backend.report_supply_spec("backtest", bt_spec, 0, 0);
+                match bt_result {
                     Ok(ComputeResponse::BacktestCompleted(out)) => Ok(Some((hash, out))),
                     Ok(_) => Err(JobsError::External("unexpected backtest response".into())),
                     Err(ProtoError::Cancelled) => Ok(None),

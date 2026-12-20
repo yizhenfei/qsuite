@@ -1,8 +1,12 @@
 mod journal;
+pub mod multi_slice;
 mod solver;
+pub mod specs;
 use journal::Journal;
+pub use multi_slice::{ShadowMultiSlicePlan, SpecLaunchPlan, UnsolvableDemandGroup, plan_shadow};
 use qsuite_worker_proto::WorkerCapabilities;
 pub use solver::*;
+pub use specs::{DisabledInstanceSpec, VerifiedInstanceSpec, resolve_instance_specs};
 use std::sync::atomic::Ordering;
 mod aliyun;
 
@@ -1047,11 +1051,39 @@ impl State {
             }
         }
         cluster.concentrate(surplus);
+        let demand_for_shadow = demand.clone();
         let mut decision =
             self.policy
                 .decide(now, settings, demand, &pool, &candidate, nodes.len());
         decision.scale_down_candidates = candidates;
         decision.pending_operations = pending_ops.len();
+        if let Some(aliyun_cfg) = config.aliyun.as_ref() {
+            let (verified_specs, disabled_specs) = specs::resolve_instance_specs(aliyun_cfg);
+            let shadow = multi_slice::plan_shadow(
+                &demand_for_shadow,
+                &pool,
+                &verified_specs,
+                disabled_specs,
+                settings,
+                nodes.len(),
+                decision.requested_instances,
+            );
+            if shadow.diff_from_active_launches != 0
+                || !shadow.unsolvable_groups.is_empty()
+                || !shadow.disabled_specs.is_empty()
+            {
+                tracing::info!(
+                    active_requested = decision.requested_instances,
+                    shadow_recommended = shadow.total_recommended_instances,
+                    diff = shadow.diff_from_active_launches,
+                    unsolvable = shadow.unsolvable_groups.len(),
+                    disabled_specs = shadow.disabled_specs.len(),
+                    shadow_reason = %shadow.shadow_reason,
+                    "autoscaler shadow multi-slice plan differs from active legacy plan"
+                );
+            }
+            decision.shadow_plan = Some(shadow);
+        }
         if unresolved > 0
             || self.backoff.until.is_some_and(|t| t > now)
             || (self.release_all && !nodes.is_empty() && decision.requested_instances > 0)

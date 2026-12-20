@@ -2987,6 +2987,22 @@ impl KernelBackend for ClusterComputeBackend {
     }
 
     fn report_supply(&mut self, kind: ComputeKind, units: usize, max_parallelism: usize) {
+        <Self as KernelBackend>::report_supply_spec(
+            self,
+            &format!("{kind:?}"),
+            ComputeDemandSpec::for_kind(kind),
+            units,
+            max_parallelism,
+        );
+    }
+
+    fn report_supply_spec(
+        &mut self,
+        stage: &str,
+        spec: ComputeDemandSpec,
+        units: usize,
+        max_parallelism: usize,
+    ) {
         let Some(task_id) = self.dispatch.workload.task_id() else {
             return;
         };
@@ -2998,10 +3014,13 @@ impl KernelBackend for ClusterComputeBackend {
         else {
             return;
         };
+        let seq = self.dispatch.cluster.next_id();
         self.dispatch.cluster.forecast(SupplyForecast {
             task_id,
             run_epoch,
-            kind,
+            stage: stage.to_owned(),
+            spec,
+            seq,
             units,
             max_parallelism: max_parallelism.min(units),
             expires_at: Instant::now() + Duration::from_secs(600),
@@ -3063,5 +3082,14 @@ impl ComputeBackend for ClusterComputeBackend {
     }
     fn report_supply(&mut self, kind: ComputeKind, units: usize, parallelism: usize) {
         <Self as KernelBackend>::report_supply(self, kind, units, parallelism);
+    }
+    fn report_supply_spec(
+        &mut self,
+        stage: &str,
+        spec: ComputeDemandSpec,
+        units: usize,
+        parallelism: usize,
+    ) {
+        <Self as KernelBackend>::report_supply_spec(self, stage, spec, units, parallelism);
     }
 }

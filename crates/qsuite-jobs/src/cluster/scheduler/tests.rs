@@ -666,11 +666,16 @@ fn supply_is_capped_and_cleared_only_for_the_current_epoch() {
     let demand = c.demand_snapshot();
     assert_eq!(demand.forecast_core_secs, 4.);
     assert_eq!(demand.forecast_parallelism, 8);
-    let forecast = c.scheduler.lock().unwrap().forecasts[&(task_id, ComputeKind::EvalSeeds)];
+    let forecast_key = (
+        task_id,
+        "EvalSeeds".to_owned(),
+        ComputeDemandSpec::for_kind(ComputeKind::EvalSeeds).key(),
+    );
+    let forecast = c.scheduler.lock().unwrap().forecasts[&forecast_key].clone();
     c.forecast(SupplyForecast {
         units: 0,
         run_epoch: 0,
-        ..forecast
+        ..forecast.clone()
     });
     assert_eq!(c.demand_snapshot().forecast_core_secs, 4.);
     backend.report_supply(ComputeKind::EvalSeeds, 0, 16);
@@ -1547,14 +1552,14 @@ fn reserve_hysteresis_serial_capacity_and_monotonic_demand() {
     assert_eq!(n.gap().unwrap().0, 150.);
     c.nodes.lock().unwrap().insert(1, n);
     let input = Arc::new(Input::new(seeds(500), None).unwrap());
-    c.forecast(SupplyForecast {
-        task_id: 1,
-        run_epoch: 1,
-        kind: ComputeKind::EvalSeeds,
-        units: 510,
-        max_parallelism: 8,
-        expires_at: Instant::now() + Duration::from_secs(2),
-    });
+    c.forecast(SupplyForecast::legacy(
+        1,
+        1,
+        ComputeKind::EvalSeeds,
+        510,
+        8,
+        Instant::now() + Duration::from_secs(2),
+    ));
     c.scheduler
         .lock()
         .unwrap()
@@ -1927,20 +1932,25 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
     assert!(gru_in.work_units > 1);
     let units = gru_in.work_units;
     let mut gru_b = batch(10, 10, gru_in);
+    let gru_key = (
+        10,
+        "RunGruTrain".to_owned(),
+        ComputeDemandSpec::for_kind(ComputeKind::RunGruTrain).key(),
+    );
     s.forecasts.insert(
-        (10, ComputeKind::RunGruTrain),
-        SupplyForecast {
-            task_id: 10,
-            run_epoch: gru_b.run_epoch,
-            kind: ComputeKind::RunGruTrain,
-            units: 2 * units,
-            max_parallelism: 2,
-            expires_at: Instant::now() + Duration::from_secs(60),
-        },
+        gru_key.clone(),
+        SupplyForecast::legacy(
+            10,
+            gru_b.run_epoch,
+            ComputeKind::RunGruTrain,
+            2 * units,
+            2,
+            Instant::now() + Duration::from_secs(60),
+        ),
     );
     gru_b.task_id = WorkloadId::GruRun(10);
     s.submit(gru_b, TaskPriority::Normal);
-    let remaining = s.forecasts[&(10, ComputeKind::RunGruTrain)];
+    let remaining = s.forecasts[&gru_key].clone();
     assert_eq!(remaining.units, units);
     assert_eq!(remaining.max_parallelism, 1);
 
@@ -2402,14 +2412,14 @@ async fn ordered_gru_stream_runs_12_concurrent_trials_and_delivers_in_order_with
             |r| r.get(0),
         )
         .unwrap();
-    c.forecast(SupplyForecast {
+    c.forecast(SupplyForecast::legacy(
         task_id,
         run_epoch,
-        kind: ComputeKind::PrepareSeedEval,
-        units: 32,
-        max_parallelism: 32,
-        expires_at: Instant::now() + Duration::from_secs(600),
-    });
+        ComputeKind::PrepareSeedEval,
+        32,
+        32,
+        Instant::now() + Duration::from_secs(600),
+    ));
 
     let delivered_order = Arc::new(Mutex::new(Vec::<usize>::new()));
     let progress_seen = Arc::new(Mutex::new(Vec::<(usize, Option<f64>)>::new()));
@@ -3337,4 +3347,115 @@ async fn resource_busy_retries_with_bounded_backoff_without_consuming_failure_bu
         out.is_ok(),
         "ResourceBusy must not hit the 4-failure cap: {out:?}"
     );
+}
+
+#[test]
+fn capability_aware_forecasts_deduct_atomically_reject_stale_seq_and_verify_local_boot() {
+    let (_dir, c) = cluster();
+    let mac = WorkerTargetAbi::for_target("macos", "aarch64");
+    let gru_spec = ComputeDemandSpec {
+        kind: ComputeKind::RunGruTrain,
+        requires_lightgbm: false,
+        required_gru_backend: Some(GruBackendCapability::Cuda),
+        required_target_abi: None,
+        min_memory_mb: 16384,
+    };
+    let bt_spec = ComputeDemandSpec {
+        kind: ComputeKind::RunBacktest,
+        requires_lightgbm: true,
+        required_gru_backend: None,
+        required_target_abi: Some(mac.clone()),
+        min_memory_mb: 2048,
+    };
+    c.forecast(SupplyForecast {
+        task_id: 42,
+        run_epoch: 2,
+        stage: "gru_train".into(),
+        spec: gru_spec.clone(),
+        seq: 10,
+        units: 20,
+        max_parallelism: 4,
+        expires_at: Instant::now() + Duration::from_secs(60),
+    });
+    // Stale seq must be rejected.
+    c.forecast(SupplyForecast {
+        task_id: 42,
+        run_epoch: 2,
+        stage: "gru_train".into(),
+        spec: gru_spec.clone(),
+        seq: 5,
+        units: 1,
+        max_parallelism: 1,
+        expires_at: Instant::now() + Duration::from_secs(60),
+    });
+    // Stale run_epoch must be rejected.
+    c.forecast(SupplyForecast {
+        task_id: 42,
+        run_epoch: 1,
+        stage: "gru_train".into(),
+        spec: gru_spec.clone(),
+        seq: 99,
+        units: 0,
+        max_parallelism: 0,
+        expires_at: Instant::now() + Duration::from_secs(60),
+    });
+    c.forecast(SupplyForecast {
+        task_id: 43,
+        run_epoch: 1,
+        stage: "backtest".into(),
+        spec: bt_spec.clone(),
+        seq: 1,
+        units: 5,
+        max_parallelism: 1,
+        expires_at: Instant::now() + Duration::from_secs(60),
+    });
+    let snap = c.demand_snapshot();
+    assert_eq!(snap.work.len(), 2);
+    let g = snap
+        .work
+        .iter()
+        .find(|w| w.kind == ComputeKind::RunGruTrain)
+        .unwrap();
+    assert_eq!(g.source, crate::DemandSource::Forecast);
+    assert_eq!(g.stage.as_deref(), Some("gru_train"));
+    assert_eq!(g.required_gru_backend, Some(GruBackendCapability::Cuda));
+    assert_eq!(g.min_memory_mb, 16384);
+    let bt = snap
+        .work
+        .iter()
+        .find(|w| w.kind == ComputeKind::RunBacktest)
+        .unwrap();
+    assert_eq!(bt.source, crate::DemandSource::Forecast);
+    assert_eq!(bt.stage.as_deref(), Some("backtest"));
+    assert!(bt.lightgbm);
+    assert_eq!(bt.required_target_abi.as_ref(), Some(&mac));
+    assert_eq!(bt.min_memory_mb, 2048);
+
+    // Atomic deduction on submit doesn't go below zero.
+    {
+        let mut s = c.scheduler.lock().unwrap();
+        s.debit_forecast_item(WorkloadId::GruRun(42), 2, ComputeKind::RunGruTrain, 8, 1);
+        let key = (42, "gru_train".to_owned(), gru_spec.key());
+        assert_eq!(s.forecasts[&key].units, 12);
+        assert_eq!(s.forecasts[&key].max_parallelism, 3);
+    }
+
+    // Booting local worker uses verified WorkerTargetAbi::current(), not hardcoded defaults.
+    let (_, _, boot) = c.scaling_snapshot();
+    let boot = boot.expect("local boot candidate expected with forecast demand");
+    assert_eq!(boot.capabilities.target_abi, WorkerTargetAbi::current());
+
+    // Clearing with newer seq removes forecast cleanly.
+    c.forecast(SupplyForecast {
+        task_id: 42,
+        run_epoch: 2,
+        stage: "gru_train".into(),
+        spec: gru_spec,
+        seq: 11,
+        units: 0,
+        max_parallelism: 0,
+        expires_at: Instant::now() + Duration::from_secs(60),
+    });
+    c.end_epoch(43, 1);
+    assert!(c.scheduler.lock().unwrap().forecasts.is_empty());
 }

@@ -443,6 +443,26 @@ impl CurationRepCache {
                 (bytes + bucket.bytes, count + bucket.reps.len())
             })
     }
+    pub(super) fn stats(&self) -> (usize, usize, usize, Option<Instant>) {
+        let cache = self.0.lock().unwrap();
+        let mut used = 0usize;
+        let mut reclaimable = 0usize;
+        let mut entries = 0usize;
+        let mut oldest_idle: Option<Instant> = None;
+        for bucket in cache.values() {
+            used = used.saturating_add(bucket.bytes);
+            entries = entries.saturating_add(bucket.reps.len());
+            if bucket.reps.values().all(|r| Arc::strong_count(r) == 1) {
+                reclaimable = reclaimable.saturating_add(bucket.bytes);
+                if let Some(t) = bucket.last_used
+                    && oldest_idle.is_none_or(|best| t < best)
+                {
+                    oldest_idle = Some(t);
+                }
+            }
+        }
+        (used, reclaimable, entries, oldest_idle)
+    }
 }
 
 impl KernelSession<'_> {

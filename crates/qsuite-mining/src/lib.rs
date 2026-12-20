@@ -3,7 +3,7 @@ pub mod error;
 pub mod firewall;
 pub mod gate;
 pub use backend::*;
-pub use qsuite_worker_proto::{MiningMemory, MiningMemoryStats};
+pub use qsuite_worker_proto::MiningMemoryStats;
 pub mod orchestrator;
 pub mod parser;
 pub mod policy;

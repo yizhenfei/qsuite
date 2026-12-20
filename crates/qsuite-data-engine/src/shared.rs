@@ -391,6 +391,14 @@ impl SnapshotLru {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FieldCacheStats {
+    pub used_bytes: usize,
+    pub reclaimable_bytes: usize,
+    pub entries: usize,
+    pub oldest_idle: Option<std::time::Instant>,
+}
+
 pub struct SharedDataEngine {
     max_field_cache_bytes: usize,
     field_cache: Mutex<FieldCacheState>,
@@ -572,6 +580,46 @@ impl SharedDataEngine {
     pub fn field_cache_len(&self) -> usize {
         let state = self.cache_state();
         state.blocks.len() + state.raw_sim.len() + state.bases.len()
+    }
+    pub fn field_cache_stats(&self) -> FieldCacheStats {
+        let state = self.cache_state();
+        let mut reclaimable_bytes = 0usize;
+        let mut oldest_idle: Option<std::time::Instant> = None;
+        let mut consider = |t: std::time::Instant| {
+            if oldest_idle.is_none_or(|best| t < best) {
+                oldest_idle = Some(t);
+            }
+        };
+        for entry in state.blocks.values() {
+            if Arc::strong_count(&entry.block) == 1 {
+                reclaimable_bytes = reclaimable_bytes.saturating_add(entry.block.heap_bytes());
+                consider(entry.last_used);
+            }
+        }
+        for entry in state.raw_sim.values() {
+            if Arc::strong_count(&entry.block) == 1 {
+                reclaimable_bytes =
+                    reclaimable_bytes.saturating_add(raw_sim_heap_bytes(entry.block.len()));
+                consider(entry.last_used);
+            }
+        }
+        if !state.bases.is_empty()
+            && state
+                .bases
+                .values()
+                .all(|base| Arc::strong_count(base) == 1)
+        {
+            reclaimable_bytes = reclaimable_bytes.saturating_add(state.base_bytes);
+            if let Some(t) = state.bases_last_used {
+                consider(t);
+            }
+        }
+        FieldCacheStats {
+            used_bytes: state.used_bytes,
+            reclaimable_bytes,
+            entries: state.blocks.len() + state.raw_sim.len() + state.bases.len(),
+            oldest_idle,
+        }
     }
     pub(super) fn cache_projection_bases(
         &self,

@@ -20,8 +20,8 @@ use qsuite_core::{SecurityId, TradeDate};
 use qsuite_factor::{FieldSet, MarketPanel, PanelView, UniverseMask};
 use qsuite_store::DataStore;
 pub use shared::{
-    AssetAxis, BlockKey, DatasetKey, FieldBlock, ManifestId, PartitionBase, RawSimCol, RawSimKey,
-    SharedDataEngine, TimePartition,
+    AssetAxis, BlockKey, DatasetKey, FieldBlock, FieldCacheStats, ManifestId, PartitionBase,
+    RawSimCol, RawSimKey, SharedDataEngine, TimePartition,
 };
 use shared::{BaseKey, ManifestSnapshot, series};
 use simulation::build_sim;

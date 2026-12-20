@@ -755,6 +755,16 @@ pub trait KernelBackend: AsKernelBackend {
 
     fn report_supply(&mut self, _kind: ComputeKind, _units: usize, _max_parallelism: usize) {}
 
+    fn report_supply_spec(
+        &mut self,
+        _stage: &str,
+        spec: ComputeDemandSpec,
+        units: usize,
+        max_parallelism: usize,
+    ) {
+        self.report_supply(spec.kind, units, max_parallelism);
+    }
+
     fn execute_request_with_progress(
         &mut self,
         req: ComputeRequest,

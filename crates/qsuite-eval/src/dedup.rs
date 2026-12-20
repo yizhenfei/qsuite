@@ -284,6 +284,25 @@ impl DedupPanelCache {
     pub fn used_bytes(&self) -> usize {
         self.lock().used_bytes
     }
+    pub fn stats(&self) -> (usize, usize, usize, Option<std::time::Instant>) {
+        let state = self.lock();
+        let mut reclaimable = 0usize;
+        let mut oldest_idle: Option<std::time::Instant> = None;
+        for entry in state.entries.values() {
+            if entry.panel.is_unshared() {
+                reclaimable = reclaimable.saturating_add(entry.panel.heap_bytes());
+                if oldest_idle.is_none_or(|best| entry.last_used < best) {
+                    oldest_idle = Some(entry.last_used);
+                }
+            }
+        }
+        (
+            state.used_bytes,
+            reclaimable,
+            state.entries.len(),
+            oldest_idle,
+        )
+    }
     pub fn len(&self) -> usize {
         self.lock().entries.len()
     }
