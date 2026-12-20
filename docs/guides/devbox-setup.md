@@ -79,10 +79,14 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now qsuite-release.socket
 sudo loginctl enable-linger "$(id -un)"
 systemctl --user daemon-reload
+~/.local/bin/codex app-server daemon stop || true
 systemctl --user enable --now devbox-codex.service devbox-heartbeat.timer devbox-approval-watch.timer
+systemctl --user restart devbox-codex.service
 heartbeat doctor
 heartbeat list
 heartbeat alerts
 ```
+
+第 1 步预创建的六个对话可能已常驻在既有 `codex app-server` 进程中；Codex 仅在线程首次加载（`thread_spawn`）时读取 `~/.codex/rules/*.rules`，不会热重载已常驻会话，且 `devbox-codex.service` 的启动/重载检查不会重启已存活的守护进程。先停旧进程再重启 `devbox-codex.service`，可确保守护进程运行在用户级服务 cgroup 中并让所有预建对话重新加载完整规则。
 
 五个角色应全部处于暂停状态，试用授权默认关闭。按[日常运维](devbox-operations.md)逐个启用并核对首轮。审批提醒和角色指令不得代替人工决定。
