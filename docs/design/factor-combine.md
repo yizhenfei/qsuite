@@ -72,7 +72,7 @@
 
 对于任意历史观察日 $d$：
 
-1. **特征对齐**：所有输入公式因子在同一 `MarketPanel` 与 `UniverseMask` 上一次性求值，在观察日 $d$ 收盘得到特征向量 $x_{d, i} \in \mathbb{R}^F$。
+1. **特征对齐**：所有输入公式因子在同一 `MarketPanel` 与 `UniverseMask` 上按日期顺序分块求值，在观察日 $d$ 收盘得到特征向量 $x_{d, i} \in \mathbb{R}^F$。
 2. **标签对齐（远期收益）**：复用 `qsuite-eval` 一致的执行价口径（`open` 或 `vwap`）与停牌/退市回退规则，观察日 $d$ 的信号在 $d + 1$ 建仓、持有 $H = \text{label\_horizon} \ge 1$ 个交易日至 $d + 1 + H$ 结算：
    $$r^{(H)}_{d, i} = \frac{P_{\text{exec}}(d + 1 + H,\ i)}{P_{\text{exec}}(d + 1,\ i)} - 1.0$$
 3. **标签变换（`LabelMode`）**：
@@ -100,6 +100,12 @@
 - `cs_rank`：在当日可投资股票池截面内计算百分位排名并映射至 $[-0.5, 0.5]$。
 
 非有限值（`NaN` / `Inf`）统一转为 `f32::NAN` 交由 LightGBM 原生缺失值分支处理；训练/验证样本仅纳入当日在 `UniverseMask` 内、`risk_status == Normal` 且标签有限的证券。
+
+#### 按折推进特征窗口
+
+样本索引与标签按交易日、证券顺序生成。特征预处理使用当日全部可投资样本，之后才按标签是否有限筛选训练和验证行。训练缓存按行保存，容量取各折从训练起点到预测起点之间所需的最大有效样本数。滚动模式覆盖已过期的行，扩展模式保留后续训练仍要使用的历史。缓存超过 512 MiB 时使用单个匿名临时文件循环读写。预测区间分块计算，重叠的历史行跨折复用。
+
+公式按时间顺序追加输出。有限窗口算子保留原始交易日历上的计算边界，递推算子跨块续用状态，缺失日不重置。训练和归档推理的预热起点不同，只有输出依赖 `ts_sma(x, n, m)` 且 `m < n` 的公式需要独立的预测状态。预测前保留后续训练需要的原始列，再按原列号替换当前块中受影响的列。预测结束即释放该块，归档回放使用同一分块求值路径。
 
 ### 3.3 LightGBM 默认超参
 
@@ -169,7 +175,7 @@
      - 截面秩相关正交去重（`max_abs_rank_corr`）复杂度为 $O(N \cdot K \cdot T \cdot M)$ 的二维横截面矩阵运算。若塞入控制面同步 HTTP 预览，会导致控制面承受数万个 CAS 指纹解压与高维内积峰值压力并被迫设置人工数量上限。因此，凡未设置 `max_abs_rank_corr` 的因子集在单事务内同步即刻落库就绪；凡设置 `max_abs_rank_corr` 的因子集自动生成 `TaskKind::FactorSet` 任务（写入共享主键扩展表 `study_factor_set_tasks(task_id PK/FK, study_id, set_id, segment_seq)`，运行状态与进度完全由 `tasks` 主表投影），交由 `qworker` 集群自动补齐缺漏采样指纹并以「分布式多核采样筛选 + 临界窄带全样本日截面精确秩相关（`ExactDedup`）」无上限完成构建，就绪前自动拦截下游合成与子集派生引用；
      - 课题原料池同时执行源头净水：除显式 `accepted` 因子外，`evaluated` 因子严格要求满足 `factor_curations` 代表存活条件（排除 `dup_*` 克隆与病态/死水废片）。
    - **`study_combine_runs`**：承载 Web 控制台提交的异步单模型训练任务（`1 个合成任务 = 训练 1 个组合模型`），记录 `study_id`、`segment_seq`、`status`（`queued` / `running` / `completed` / `cancelled` / `failed`）、输入因子集 `factor_set_id`、目标模型 `name` / `description`、派生来源 `base_factor_id`、输入因子 ID 快照 `input_factor_ids_json`、`combine_config_json`、折训练进度（`done_folds` / `total_folds`）、训练日志 `log_text`、产出组合模型 `result_factor_id` 及错误信息（`factor_lgbm_specs` 同步持久化 `factor_set_id`）；
-   - 控制面 `qsuited` 绝不在本进程内加载全市场行情或训练模型，而是按 FIFO 单并发串行经 `WorkerCluster` 下发无状态 `RunCombine` 请求至 `qworker` 算力节点（同时计入 `demand_cores` 自动唤醒 `CloudAutoscaler` 弹性扩容）；`qworker` 分波次多核并行计算入模特征，采用紧凑有效样本网格并在超阈值（`512 MiB`）时自动按列落盘至匿名临时文件、每折建完 `Dataset` 即释放训练/验证缓冲，再以节点全核训练各折 LightGBM 并实时流式回传阶段与折进度，最终将各折模型文本压缩回传 `qsuited` 统一落盘归档。
+   - `qsuited` 按 FIFO 单并发经 `WorkerCluster` 下发无状态 `RunCombine` 请求至 `qworker`，并将需求计入 `demand_cores`。节点按折推进特征窗口，建完 LightGBM `Dataset` 后释放对应的训练或验证缓冲。节点流式回传阶段与折进度，最终将各折模型文本压缩回传 `qsuited` 统一落盘归档。
 
 ## 5. `qfactor` 命令行接口规范
 

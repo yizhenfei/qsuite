@@ -766,12 +766,7 @@ fn combine_training_diff_and_holdout_inference() {
     let log = s.get_study_combine_run(base.id).unwrap().log_text;
     let mut lines = log.lines();
     assert!(lines.next().unwrap().starts_with("行情面板就绪"));
-    assert!(
-        lines
-            .next()
-            .unwrap()
-            .starts_with("特征矩阵与远期标签构建完成")
-    );
+    assert!(lines.next().unwrap().starts_with("首折特征与远期标签就绪"));
     assert_eq!(
         lines.filter(|line| line.starts_with("Fold ")).count(),
         base.done_folds

@@ -124,7 +124,7 @@ flowchart LR
    - `FactorCuration` 与 `StudySeedRun` 在运行期实时向调度器申报剩余未派发工作量的 `SupplyForecast`（退出时 RAII 自动归零），使 `CloudAutoscaler` 准确感知全量积压按需横向扩容；所有经 `WorkerCluster` 执行的子批次（含同步帧与失败重试尝试）均通过 `BatchAccounting` 守卫在单次 `write_tx` 内原子累加回写 `task_stats.total_core_secs`。
 3. **课题因子合成与推进后组合评测（`StudyCombineRun` / `EvalLgbm`）**：
    - `qsuited` 从 SQLite 读取课题样本段契约与入模公式因子的 `expr_toml` 快照，按 FIFO 单并发串行经 `WorkerCluster` 向 `qworker` 下发无状态 `RunCombine` 请求（主节点全程零 `DataEngine` 行情加载）；
-   - `qworker` 利用本地 CAS 行情缓存分波次多核并行求值入模特征与截面预处理（与单线程逐位一致）；特征矩阵仅压缩存储可投资有效样本，超过内存阈值（`512 MiB`）时自动按列顺序落盘至匿名临时文件，每折训练按窗口切片读取并在建完 LightGBM `Dataset` 后立即释放 `train_x`/`valid_x` 缓冲，确保数百因子规模下内存峰值可控；训练期间通过 `WorkerToMaster::Progress` 帧流式回传总折数与逐折进度，完成后将 `CombineReport` 与各折模型文本一次性回传 `qsuited` 落盘写库；
+   - `qworker` 利用本地 CAS 行情缓存并行求值入模特征和截面预处理，按[组合训练窗口](factor-combine.md#按折推进特征窗口)追加有效样本。训练缓存超过 512 MiB 时按行循环读写匿名临时文件，每折建完 LightGBM `Dataset` 后释放 `train_x` 和 `valid_x`。预测只为依赖递推起点的输入维护独立状态。训练期间通过 `WorkerToMaster::Progress` 帧流式回传总折数与逐折进度，完成后将 `CombineReport` 与各折模型文本一次性回传 `qsuited` 落盘写库。
    - 课题推进解锁新样本段后，`qsuited` 读取已采纳组合模型的归档折模型文件，下发无状态 `EvalLgbm` 至 `qworker` 完成样本外推理与六步模拟评测。
 4. **研究课题策略回测（`WorkloadId::BacktestTask` / `RunBacktest`）**：
    - `qsuited` 仅读取 SQLite 中的课题口径、策略构建二进制与挂载的公式因子/LightGBM 折模型元数据，通过 `QSW1` 原始二进制附件下发至 `qworker`；

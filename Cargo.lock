@@ -2297,6 +2297,7 @@ dependencies = [
 name = "qsuite-combine"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "qsuite-core",
  "qsuite-data-engine",
  "qsuite-eval",
