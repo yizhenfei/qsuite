@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod faults;
+
 use super::*;
 use crate::engine::{common, schedule};
 use crate::{CombineConfig, WindowMode};
@@ -136,7 +139,7 @@ fn spill_threshold_and_sparse_selection_across_feature_waves() {
                         "prediction fold {i} {mode:?}, {window_mode:?}"
                     );
                     if let Storage::Disk(file) = &cache.storage {
-                        assert!(file.metadata().unwrap().len() <= bytes as u64);
+                        assert!(file.file.metadata().unwrap().len() <= bytes as u64);
                     }
                 }
             }
@@ -151,7 +154,7 @@ fn spill_threshold_and_sparse_selection_across_feature_waves() {
                 );
             }
             if let Storage::Disk(file) = &cache.storage {
-                assert_eq!(file.metadata().unwrap().len(), bytes as u64);
+                assert_eq!(file.file.metadata().unwrap().len(), bytes as u64);
             }
         }
     }

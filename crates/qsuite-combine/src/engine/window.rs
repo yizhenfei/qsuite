@@ -1,11 +1,10 @@
 use super::{Fold, check_stop, finite_f32, investable};
 use crate::{CombineError, FeaturePreprocess, preprocess};
 use qsuite_factor::{CheckedFactor, FactorStream, MarketPanel, UniverseMask};
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom, Write},
-    ops::Range,
-};
+use std::{fs::File, io, ops::Range, path::Path};
+
+mod spill;
+use spill::{Spill, WindowFile};
 
 const MAX_FEATURE_THREADS: usize = 16;
 const MAX_BLOCK_DAYS: usize = 64;
@@ -217,23 +216,19 @@ impl<'a> Features<'a> {
     }
 }
 
-fn grid_io(error: std::io::Error) -> CombineError {
-    CombineError::Data(format!("feature grid temporary file: {error}"))
-}
-
-enum Storage {
+enum Storage<F> {
     Memory(Vec<f32>),
-    Disk(File),
+    Disk(Spill<F>),
 }
 
-pub(super) struct TrainingWindow {
+pub(super) struct TrainingWindow<F = File> {
     offsets: Vec<usize>,
     source: Vec<usize>,
     labels: Vec<f32>,
     features: usize,
     capacity: usize,
     written: usize,
-    storage: Storage,
+    storage: Storage<F>,
 }
 
 impl TrainingWindow {
@@ -243,6 +238,21 @@ impl TrainingWindow {
         folds: &[Fold],
         features: usize,
         memory_limit: usize,
+    ) -> Result<Self, CombineError> {
+        Self::with_file(layout, labels, folds, features, memory_limit, |dir| {
+            tempfile::tempfile_in(dir)
+        })
+    }
+}
+
+impl<F: WindowFile> TrainingWindow<F> {
+    fn with_file(
+        layout: &Samples,
+        labels: &[f32],
+        folds: &[Fold],
+        features: usize,
+        memory_limit: usize,
+        create: impl FnOnce(&Path) -> io::Result<F>,
     ) -> Result<Self, CombineError> {
         let mut used = vec![false; layout.rows];
         for fold in folds {
@@ -278,7 +288,7 @@ impl TrainingWindow {
         let storage = if bytes <= memory_limit {
             Storage::Memory(vec![0.; capacity * features])
         } else {
-            Storage::Disk(tempfile::tempfile().map_err(grid_io)?)
+            Storage::Disk(Spill::new(bytes, create)?)
         };
         Ok(Self {
             offsets,
@@ -322,10 +332,7 @@ impl TrainingWindow {
             match &mut self.storage {
                 Storage::Memory(buf) => buf[offset..offset + data.len()].copy_from_slice(&data),
                 Storage::Disk(file) => {
-                    file.seek(SeekFrom::Start((offset * size_of::<f32>()) as u64))
-                        .map_err(grid_io)?;
-                    file.write_all(bytemuck::cast_slice(&data))
-                        .map_err(grid_io)?;
+                    file.write_page(offset * size_of::<f32>(), bytemuck::cast_slice(&data))?;
                 }
             }
             self.written += count;
@@ -365,11 +372,10 @@ impl TrainingWindow {
                     chunk.copy_from_slice(&values[offset..offset + chunk.len()])
                 }
                 Storage::Disk(file) => {
-                    file.seek(SeekFrom::Start((offset * size_of::<f32>()) as u64))
-                        .map_err(grid_io)?;
+                    file.seek_read(offset * size_of::<f32>())?;
                     for page in bytemuck::cast_slice_mut(chunk).chunks_mut(IO_BYTES) {
                         check_stop(stopped)?;
-                        file.read_exact(page).map_err(grid_io)?;
+                        file.read_page(page)?;
                     }
                 }
             }

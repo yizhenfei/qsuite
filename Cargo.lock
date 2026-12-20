@@ -2306,6 +2306,7 @@ dependencies = [
  "qsuite-factor-types",
  "qsuite-lgbm",
  "qsuite-store",
+ "rustix",
  "serde_json",
  "sha2",
  "tempfile",

@@ -423,6 +423,19 @@ fn run_inner<L>(
         max_in_memory_bytes,
     )?;
     drop(labels);
+    if window.on_disk()
+        && let Some(callback) = &mut on_progress
+    {
+        callback(CombineProgressEvent {
+            done_folds: 0,
+            total_folds,
+            line: format!(
+                "正在填充训练临时文件，窗口上限 planned_bytes={}\n",
+                window.bytes()
+            ),
+        });
+        check_stop()?;
+    }
     while features.next < oos_start {
         features.advance(oos_start, Some(&mut window), &stopped)?;
     }
@@ -1010,7 +1023,8 @@ mod tests {
         ] {
             config.preprocess = mode;
             let run = |limit| {
-                run_inner(
+                let mut progress = Vec::new();
+                let output = run_inner(
                     &mut DataEngine::new(store.clone()),
                     &inputs,
                     &eval,
@@ -1019,10 +1033,25 @@ mod tests {
                     || Ok((Some(2), ())),
                     || false,
                     None,
-                    None,
+                    Some(&mut |event| progress.push(event)),
                     limit,
                 )
-                .unwrap()
+                .unwrap();
+                let planned = progress
+                    .iter()
+                    .position(|event| event.line.contains("planned_bytes="));
+                assert_eq!(planned.is_some(), limit == 0);
+                if let Some(index) = planned {
+                    assert_eq!(progress[index].done_folds, 0);
+                    assert!(
+                        index
+                            < progress
+                                .iter()
+                                .position(|event| event.line.starts_with("首折特征"))
+                                .unwrap()
+                    );
+                }
+                output
             };
             let (_, memory, expected) = run(usize::MAX);
             let (_, spilled, actual) = run(0);

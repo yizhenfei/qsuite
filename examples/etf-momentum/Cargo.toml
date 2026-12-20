@@ -1,3 +1,6 @@
+# Keep this standalone example isolated even in worktrees nested under another workspace.
+[workspace]
+
 [package]
 name = "etf-momentum"
 version = "0.1.0"
