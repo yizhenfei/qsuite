@@ -132,6 +132,7 @@ impl RecomputedPanelSource {
 
 struct CachedEntry {
     tick: u64,
+    last_used: std::time::Instant,
     panel: DedupRankPanel,
     source: Option<RecomputedPanelSource>,
 }
@@ -209,6 +210,48 @@ impl DedupPanelCache {
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
     }
+    pub fn oldest_idle_instant(&self) -> Option<std::time::Instant> {
+        let state = self.lock();
+        state
+            .secondary
+            .values()
+            .chain(state.priority.values())
+            .filter_map(|key| {
+                let entry = state.entries.get(key)?;
+                entry.panel.is_unshared().then_some(entry.last_used)
+            })
+            .min()
+    }
+    pub fn evict_one_oldest_idle(&self) -> usize {
+        let mut state = self.lock();
+        let oldest = state
+            .secondary
+            .values()
+            .chain(state.priority.values())
+            .filter_map(|key| {
+                let entry = state.entries.get(key)?;
+                entry
+                    .panel
+                    .is_unshared()
+                    .then_some((entry.last_used, key.clone()))
+            })
+            .min_by_key(|(t, _)| *t)
+            .map(|(_, k)| k);
+        let Some(key) = oldest else {
+            return 0;
+        };
+        let entry = state.entries.remove(&key).unwrap();
+        if state.priority.remove(&entry.tick).is_some() {
+            state.priority_bytes -= entry.panel.raw_bytes();
+        } else {
+            state.secondary.remove(&entry.tick);
+        }
+        let freed = entry.panel.heap_bytes();
+        state.used_bytes -= freed;
+        drop(state);
+        drop(entry);
+        freed
+    }
     pub fn evict_idle(&self) {
         let mut state = self.lock();
         let idle: Vec<_> = state
@@ -218,9 +261,20 @@ impl DedupPanelCache {
             .filter(|key| state.entries[*key].panel.is_unshared())
             .cloned()
             .collect();
+        let mut retired = Vec::with_capacity(idle.len());
         for key in idle {
-            state.remove(&key);
+            if let Some(entry) = state.entries.remove(&key) {
+                if state.priority.remove(&entry.tick).is_some() {
+                    state.priority_bytes -= entry.panel.raw_bytes();
+                } else {
+                    state.secondary.remove(&entry.tick);
+                }
+                state.used_bytes -= entry.panel.heap_bytes();
+                retired.push(entry);
+            }
         }
+        drop(state);
+        drop(retired);
     }
     pub fn set_resident_target(&self, bytes: usize) {
         let mut state = self.lock();
@@ -266,6 +320,7 @@ impl DedupPanelCache {
         priority.remove(&entry.tick)?;
         *tick += 1;
         entry.tick = *tick;
+        entry.last_used = std::time::Instant::now();
         priority.insert(*tick, key);
         Some(entry.panel.clone())
     }
@@ -304,6 +359,7 @@ impl DedupPanelCache {
             key,
             CachedEntry {
                 tick,
+                last_used: std::time::Instant::now(),
                 panel,
                 source,
             },

@@ -14,7 +14,7 @@ pub use config::{BacktestConfig, DividendTaxMode, StampDutyMode};
 pub use corporate_action::{CorporateActionEvent, DelistEvent, SettlementEvent};
 pub use engine::{BacktestEngine, BacktestResult};
 pub use error::BacktestError;
-pub use market_view::MarketView;
+pub use market_view::{MarketSnapshotBase, MarketView};
 pub use metrics::{BacktestMetrics, YearlyMetrics};
 pub use order::{
     DailyEquityRow, FillRecord, OrderRecord, RejectStats, RejectStatsExt, StrategyLogEntry,
@@ -27,6 +27,10 @@ use rust_decimal::Decimal;
 
 fn date_int(date: TradeDate) -> DateInt {
     DateInt(date.days_since_epoch())
+}
+
+pub fn symbol_from_security_id(id: SecurityId) -> Symbol {
+    symbol(id)
 }
 
 fn symbol(id: SecurityId) -> Symbol {

@@ -57,6 +57,33 @@ impl BacktestEngine {
     }
     pub fn run_with_options<S: Strategy, W: Write>(
         store: &DataStore,
+        config: BacktestConfig,
+        strategy: &mut S,
+        params: &BTreeMap<String, String>,
+        log_writer: Option<&mut W>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<BacktestResult, BacktestError> {
+        let check_stop = || {
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                Err(BacktestError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        config.validate()?;
+        check_stop()?;
+        let market = MarketView::load_with_benchmark(
+            store,
+            config.start_date,
+            config.end_date,
+            config.lookback_days,
+            config.benchmark,
+        )?;
+        Self::run_with_market_view(market, config, strategy, params, log_writer, stop)
+    }
+
+    pub fn run_with_market_view<S: Strategy, W: Write>(
+        market: MarketView,
         mut config: BacktestConfig,
         strategy: &mut S,
         params: &BTreeMap<String, String>,
@@ -75,13 +102,6 @@ impl BacktestEngine {
             daily.sort_by_key(|factor| factor.symbol);
         }
         check_stop()?;
-        let market = MarketView::load_with_benchmark(
-            store,
-            config.start_date,
-            config.end_date,
-            config.lookback_days,
-            config.benchmark,
-        )?;
         let trading_days = market.trading_days().to_vec();
         let mut ctx = EngineContext {
             market,

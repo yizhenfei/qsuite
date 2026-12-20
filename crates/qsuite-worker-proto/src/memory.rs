@@ -274,6 +274,7 @@ struct AdmissionState {
     flights: HashSet<LoadKey>,
     executing: usize,
     waiting: usize,
+    flight_waiting: usize,
     hits: u64,
     requests: u64,
 }
@@ -385,7 +386,7 @@ impl IncrementalMemoryGuard {
             t.wait_reason = Some("memory".into());
             t.memory_waiters.extend(&state.memory_waiters);
         }
-        t.inflight_chunks = state.executing + state.waiting;
+        t.inflight_chunks = state.executing + state.waiting + state.flight_waiting;
     }
 }
 impl ChunkAdmission {
@@ -462,6 +463,13 @@ impl ChunkAdmission {
             evicted = false;
         }
     }
+    pub(crate) fn park_for_flight(&self) -> FlightParkGuard<'_> {
+        let mut state = self.guard.lock_state();
+        state.executing -= 1;
+        state.flight_waiting += 1;
+        self.guard.wake.notify_all();
+        FlightParkGuard(self)
+    }
     pub(crate) fn reserve_private(&self, bytes: u64) -> Result<Box<dyn Send>, ProtoError> {
         self.acquire(&mut || LoadPlan {
             peak_bytes: bytes,
@@ -473,6 +481,15 @@ impl ChunkAdmission {
         let msg = error.to_string();
         *self.failure.lock().unwrap() = Some(error);
         DataEngineError::DataError(msg)
+    }
+}
+pub(crate) struct FlightParkGuard<'a>(&'a ChunkAdmission);
+impl Drop for FlightParkGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.guard.lock_state();
+        state.flight_waiting -= 1;
+        state.executing += 1;
+        self.0.guard.wake.notify_all();
     }
 }
 impl LoadAdmission for ChunkAdmission {
@@ -634,6 +651,36 @@ mod admission_tests {
         });
         assert_eq!(g.lock_state().executing, 0);
         assert_eq!(g.lock_state().waiting, 0);
+    }
+
+    #[test]
+    fn flight_park_allows_leader_last_resort_and_does_not_report_memory_wait() {
+        let mut g = guard(Arc::default());
+        let last_resort_calls = Arc::new(AtomicUsize::new(0));
+        let calls = last_resort_calls.clone();
+        Arc::get_mut(&mut g).unwrap().last_resort = Some(Box::new(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+        }));
+        let leader = chunk(&g);
+        let followers = [
+            g.enter(1, Arc::default(), Arc::default(), None),
+            g.enter(2, Arc::default(), Arc::default(), None),
+            g.enter(3, Arc::default(), Arc::default(), None),
+        ];
+        let _parks: Vec<_> = followers.iter().map(|c| c.park_for_flight()).collect();
+        let mut t = WorkerTelemetry::default();
+        g.report(&mut t);
+        assert_eq!(t.wait_reason, None);
+        assert_eq!(t.inflight_chunks, 4);
+        assert!(t.memory_waiters.is_empty());
+        assert_eq!(g.lock_state().executing, 1);
+        assert_eq!(g.lock_state().flight_waiting, 3);
+        let res = leader.reserve_private(7 * GB);
+        assert!(matches!(res, Err(ProtoError::InsufficientMemory(_))));
+        assert_eq!(last_resort_calls.load(Ordering::Relaxed), 1);
+        drop(_parks);
+        assert_eq!(g.lock_state().executing, 4);
+        assert_eq!(g.lock_state().flight_waiting, 0);
     }
 
     #[test]

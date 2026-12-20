@@ -1,6 +1,8 @@
+use super::backtest_cache::{MarketLoadOrigin, MarketSnapshotCache, MarketSnapshotKey};
 use super::*;
 use qsuite_backtest::{
-    BacktestConfig, BacktestEngine, BacktestError, DividendTaxMode, StampDutyMode,
+    BacktestConfig, BacktestEngine, BacktestError, DividendTaxMode, MarketSnapshotBase, MarketView,
+    StampDutyMode,
 };
 use qsuite_combine::{
     CombineError, compute_factor_signals_cancellable, predict_combo_signals_with_threads,
@@ -13,11 +15,16 @@ fn config_error(error: impl std::fmt::Display) -> ProtoError {
     ProtoError::Config(error.to_string())
 }
 impl KernelSession<'_> {
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn run_backtest(
         &mut self,
         req: RunBacktestRequest,
         stop: &AtomicBool,
         library: Option<&Path>,
+        market_cache: &MarketSnapshotCache,
+        admission: Option<&ChunkAdmission>,
+        security_count_hint: usize,
+        enforce_budget: impl FnOnce(),
     ) -> Result<ComputeResponse, ProtoError> {
         check_stop(stop)?;
         let current_abi = WorkerTargetAbi::current();
@@ -173,6 +180,41 @@ impl KernelSession<'_> {
         file.write_all(bytes)?;
         drop(file.persist(&path).map_err(|e| e.error)?);
         check_stop(stop)?;
+        let (manifest_id, first_date, last_date) =
+            MarketSnapshotBase::resolve_window(store, start, end, config.lookback_days)
+                .map_err(config_error)?;
+        let market_key = MarketSnapshotKey {
+            manifest_id,
+            first_date,
+            last_date,
+        };
+        let (base, origin) = market_cache.get_or_load(market_key, admission, stop, || {
+            let days = (last_date.days_since_epoch() - first_date.days_since_epoch()).max(1) as u64;
+            let trading_days = days.saturating_mul(5) / 7;
+            // Compact SoA base uses 97 B/cell; reserve 112 B/cell for transient load buffers.
+            let reserve = trading_days
+                .max(1)
+                .saturating_mul(security_count_hint as u64)
+                .saturating_mul(112);
+            let _held = admission
+                .filter(|_| reserve > 0)
+                .map(|a| a.reserve_private(reserve))
+                .transpose()?;
+            MarketSnapshotBase::load_range(store, first_date, last_date).map_err(config_error)
+        })?;
+        if origin == MarketLoadOrigin::Miss {
+            enforce_budget();
+        }
+        let market = MarketView::from_base(
+            base,
+            store,
+            start,
+            end,
+            config.lookback_days,
+            config.benchmark,
+        )
+        .map_err(config_error)?;
+        check_stop(stop)?;
         let _lease = self.lease_external(1, stop)?;
         let mut strategy = qsuite_plugin_loader::DynamicStrategy::load(&path).map_err(|err| {
             use qsuite_plugin_loader::PluginLoadError::*;
@@ -184,8 +226,8 @@ impl KernelSession<'_> {
             }
         })?;
         let mut logs = Vec::new();
-        let result = BacktestEngine::run_with_options(
-            store,
+        let result = BacktestEngine::run_with_market_view(
+            market,
             config,
             &mut strategy,
             &req.params,

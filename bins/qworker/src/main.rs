@@ -176,16 +176,29 @@ impl Worker {
         } else {
             DataStore::new(&cfg.root)
         };
+        let shared_cache_bytes = (hello
+            .field_cache_limit_mb
+            .saturating_add(hello.dedup_cache_limit_mb) as usize)
+            .saturating_mul(1048576);
+        let field_cap = cfg
+            .explicit_field_cache_mb
+            .map(|mb| (mb.min(hello.field_cache_limit_mb) as usize).saturating_mul(1048576));
+        let panel_cap = cfg
+            .explicit_dedup_cache_mb
+            .map(|mb| (mb.min(hello.dedup_cache_limit_mb) as usize).saturating_mul(1048576));
+        let screen_cap = (hello.dedup_cache_limit_mb as usize).saturating_mul(1048576);
         let kernel = ComputeKernel::new(
             Arc::new(SharedDataEngine::with_field_cache_bytes(
                 store,
-                (hello.field_cache_limit_mb as usize).saturating_mul(1048576),
+                field_cap.unwrap_or(shared_cache_bytes),
             )),
             Arc::new(ComputePool::new(hello.compute_threads)),
             Arc::new(DedupPanelCache::new(
-                (hello.dedup_cache_limit_mb as usize).saturating_mul(1048576),
+                panel_cap.unwrap_or(shared_cache_bytes),
             )),
         )
+        .with_shared_cache_budget(shared_cache_bytes)
+        .with_explicit_cache_caps(field_cap, panel_cap, Some(screen_cap))
         .with_lgbm_library_path(cfg.lightgbm_library_path.clone());
         Ok(Self {
             guard: kernel.memory_guard(hello),

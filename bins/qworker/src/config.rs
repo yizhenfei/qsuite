@@ -50,6 +50,8 @@ pub struct Config {
     pub hello: WorkerHello,
     pub idle: u64,
     pub lightgbm_library_path: Option<PathBuf>,
+    pub explicit_field_cache_mb: Option<u64>,
+    pub explicit_dedup_cache_mb: Option<u64>,
 }
 fn hostname() -> String {
     std::env::var("HOSTNAME")
@@ -125,12 +127,12 @@ impl Config {
                 "effective memory_limit_mb below 512".into(),
             ));
         }
-        let field_cache_limit_mb = worker
-            .field_cache_mb
+        let explicit_field_cache_mb = worker.field_cache_mb;
+        let explicit_dedup_cache_mb = worker.dedup_panel_cache_mb;
+        let field_cache_limit_mb = explicit_field_cache_mb
             .unwrap_or(memory_limit_mb.saturating_mul(2) / 5)
             .min(memory_limit_mb);
-        let dedup_cache_limit_mb = worker
-            .dedup_panel_cache_mb
+        let dedup_cache_limit_mb = explicit_dedup_cache_mb
             .unwrap_or(memory_limit_mb / 4)
             .min(memory_limit_mb - field_cache_limit_mb);
         let name = node
@@ -170,6 +172,8 @@ impl Config {
             idle: worker
                 .idle_timeout_secs
                 .unwrap_or(if remote { 0 } else { 300 }),
+            explicit_field_cache_mb,
+            explicit_dedup_cache_mb,
         })
     }
 }

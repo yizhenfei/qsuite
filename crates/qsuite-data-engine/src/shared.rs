@@ -74,6 +74,7 @@ impl FieldBlock {
 struct CachedFieldBlock {
     block: Arc<FieldBlock>,
     tick: u64,
+    last_used: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -81,6 +82,7 @@ struct FieldCacheState {
     blocks: HashMap<BlockKey, CachedFieldBlock>,
     bases: HashMap<BaseKey, Arc<PartitionBase>>,
     base_bytes: usize,
+    bases_last_used: Option<std::time::Instant>,
     order: BTreeMap<u64, BlockKey>,
     tick: u64,
     used_bytes: usize,
@@ -89,14 +91,15 @@ struct FieldCacheState {
 }
 
 impl FieldCacheState {
-    fn clear_bases(&mut self) {
-        self.bases.clear();
+    fn clear_bases(&mut self) -> Vec<Arc<PartitionBase>> {
         self.used_bytes -= self.base_bytes;
         self.base_bytes = 0;
+        self.bases_last_used = None;
+        self.bases.drain().map(|(_, base)| base).collect()
     }
     fn trim(&mut self, limit: usize, evicted: &mut Vec<Arc<FieldBlock>>) {
         if self.base_bytes > limit / 4 {
-            self.clear_bases();
+            let _ = self.clear_bases();
         }
         while self.used_bytes > limit {
             let (_, oldest) = self.order.pop_first().unwrap();
@@ -108,7 +111,7 @@ impl FieldCacheState {
 
     fn retain_manifest(&mut self, id: &ManifestId, evicted: &mut Vec<Arc<FieldBlock>>) {
         if self.manifest_id.as_ref() != Some(id) {
-            self.clear_bases();
+            let _ = self.clear_bases();
             evicted.extend(self.blocks.drain().map(|(_, entry)| entry.block));
             self.order.clear();
             self.used_bytes = 0;
@@ -270,8 +273,9 @@ impl SharedDataEngine {
         drop(state);
     }
     pub fn evict_idle_fields(&self) {
+        let mut evicted_blocks = Vec::new();
         let mut state = self.cache_state();
-        state.clear_bases();
+        let evicted_bases = state.clear_bases();
         let idle: Vec<_> = state
             .order
             .iter()
@@ -280,8 +284,69 @@ impl SharedDataEngine {
             .collect();
         for tick in idle {
             let key = state.order.remove(&tick).unwrap();
-            state.used_bytes -= state.blocks.remove(&key).unwrap().block.heap_bytes();
+            let old = state.blocks.remove(&key).unwrap();
+            state.used_bytes -= old.block.heap_bytes();
+            evicted_blocks.push(old.block);
         }
+        drop(state);
+        drop(evicted_bases);
+        drop(evicted_blocks);
+    }
+    pub fn oldest_idle_instant(&self) -> Option<std::time::Instant> {
+        let state = self.cache_state();
+        let block_oldest = state
+            .blocks
+            .values()
+            .filter(|entry| Arc::strong_count(&entry.block) == 1)
+            .map(|entry| entry.last_used)
+            .min();
+        let base_oldest = (!state.bases.is_empty()
+            && state
+                .bases
+                .values()
+                .all(|base| Arc::strong_count(base) == 1))
+        .then_some(state.bases_last_used)
+        .flatten();
+        match (block_oldest, base_oldest) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    pub fn evict_one_oldest_idle(&self) -> usize {
+        let mut state = self.cache_state();
+        let block_oldest = state.order.iter().find_map(|(&tick, key)| {
+            let entry = state.blocks.get(key)?;
+            (Arc::strong_count(&entry.block) == 1).then_some((tick, entry.last_used))
+        });
+        let base_oldest = (!state.bases.is_empty()
+            && state
+                .bases
+                .values()
+                .all(|base| Arc::strong_count(base) == 1))
+        .then_some(state.bases_last_used)
+        .flatten();
+        let evict_bases = match (block_oldest, base_oldest) {
+            (Some((_, bt)), Some(base_t)) => base_t < bt,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if evict_bases {
+            let freed = state.base_bytes;
+            let bases = state.clear_bases();
+            drop(state);
+            drop(bases);
+            return freed;
+        }
+        if let Some((tick, _)) = block_oldest {
+            let key = state.order.remove(&tick).unwrap();
+            let old = state.blocks.remove(&key).unwrap();
+            let freed = old.block.heap_bytes();
+            state.used_bytes -= freed;
+            drop(state);
+            drop(old);
+            return freed;
+        }
+        0
     }
     pub fn field_cache_used_bytes(&self) -> usize {
         self.cache_state().used_bytes
@@ -305,12 +370,14 @@ impl SharedDataEngine {
         if state.manifest_id.as_ref() != Some(id) || bytes > target / 4 {
             return;
         }
-        state.clear_bases();
+        let _old_bases = state.clear_bases();
         state.bases.clone_from(bases);
         state.base_bytes = bytes;
+        state.bases_last_used = Some(std::time::Instant::now());
         state.used_bytes += bytes;
         state.trim(target, &mut evicted);
         drop(state);
+        drop(_old_bases);
     }
     fn retain_manifest(&self, id: &ManifestId) {
         if self.max_field_cache_bytes != 0 {
@@ -328,10 +395,12 @@ impl SharedDataEngine {
         state.retain_manifest(&key.manifest_id, &mut evicted);
         state.tick += 1;
         let tick = state.tick;
+        let now = std::time::Instant::now();
         if let Some(entry) = state.blocks.get_mut(key)
             && Arc::ptr_eq(&entry.block, block)
         {
             let previous = std::mem::replace(&mut entry.tick, tick);
+            entry.last_used = now;
             let key = state.order.remove(&previous).unwrap();
             state.order.insert(tick, key);
             return;
@@ -351,6 +420,7 @@ impl SharedDataEngine {
             CachedFieldBlock {
                 block: Arc::clone(block),
                 tick,
+                last_used: now,
             },
         );
         state.used_bytes += bytes;
