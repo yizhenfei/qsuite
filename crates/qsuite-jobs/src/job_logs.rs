@@ -1,4 +1,4 @@
-use crate::{LogChunk, Result, Store};
+use crate::{LogChunk, Result, Store, store::TerminalTaskLog};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use flate2::{Compression, GzBuilder, read::MultiGzDecoder};
 use qsuite_storage::{StorageLayout, StorageSettings, fs::atomic_write_file};
@@ -244,8 +244,29 @@ pub fn maintain_job_logs(
     now: DateTime<Utc>,
     dry_run: bool,
 ) -> Result<JobLogReport> {
+    let logs = Store::terminal_task_logs_in(&store.pool().read())?;
+    maintain_logs(logs, layout, settings, now, dry_run)
+}
+
+pub fn preview_job_logs_in(
+    db: &rusqlite::Connection,
+    layout: &StorageLayout,
+    settings: &StorageSettings,
+    now: DateTime<Utc>,
+) -> Result<JobLogReport> {
+    let logs = Store::terminal_task_logs_in(db)?;
+    maintain_logs(logs, layout, settings, now, true)
+}
+
+fn maintain_logs(
+    logs: Vec<TerminalTaskLog>,
+    layout: &StorageLayout,
+    settings: &StorageSettings,
+    now: DateTime<Utc>,
+    dry_run: bool,
+) -> Result<JobLogReport> {
     let mut report = JobLogReport::default();
-    for job in store.terminal_task_logs()? {
+    for job in logs {
         let job_id = job.id;
         let path = layout.task_log_path(job_id);
         let _lock = match lock_log_dir(&path, !dry_run) {

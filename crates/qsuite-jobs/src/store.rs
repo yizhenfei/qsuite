@@ -1600,9 +1600,9 @@ impl Store {
         find_job(&self.pool.read(), id)
     }
 
-    pub(crate) fn terminal_task_logs(&self) -> Result<Vec<TerminalTaskLog>> {
+    pub(crate) fn terminal_task_logs_in(db: &Connection) -> Result<Vec<TerminalTaskLog>> {
         many(
-            &self.pool.read(),
+            db,
             "SELECT task_id, finished_at FROM tasks
              WHERE status IN ('completed', 'failed', 'cancelled') ORDER BY task_id",
             [],

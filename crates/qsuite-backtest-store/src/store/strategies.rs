@@ -198,7 +198,10 @@ fn detail(db: &Connection, id: i64) -> Result<StrategyDetail> {
 
 impl BacktestStore {
     pub fn active_strategy_source_hashes(&self) -> Result<BTreeSet<String>> {
-        let conn = self.pool.read();
+        Self::active_strategy_source_hashes_in(&self.pool.read())
+    }
+
+    pub fn active_strategy_source_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
         let mut stmt = conn.prepare("SELECT DISTINCT source_sha256 FROM strategy_builds")?;
         Ok(stmt
             .query_map([], |row| row.get(0))?
