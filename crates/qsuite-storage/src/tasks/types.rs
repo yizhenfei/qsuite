@@ -11,6 +11,7 @@ pub enum TaskKind {
     Backtest,
     FactorSet,
     Gru,
+    FactorEval,
 }
 impl ToSql for TaskKind {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
@@ -22,6 +23,7 @@ impl ToSql for TaskKind {
             Self::FactorSet => ToSqlOutput::from("factor_set"),
             Self::Gru => ToSqlOutput::from("gru"),
             Self::Backtest => ToSqlOutput::from("backtest"),
+            Self::FactorEval => ToSqlOutput::from("factor_eval"),
         })
     }
 }
@@ -35,6 +37,7 @@ impl FromSql for TaskKind {
             "factor_set" => Ok(Self::FactorSet),
             "gru" => Ok(Self::Gru),
             "backtest" => Ok(Self::Backtest),
+            "factor_eval" => Ok(Self::FactorEval),
             _ => Err(FromSqlError::InvalidType),
         }
     }

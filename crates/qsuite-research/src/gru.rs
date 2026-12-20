@@ -580,6 +580,8 @@ impl Run<'_> {
                 }
             }
             self.running()?;
+            put_blob(self.blobs_dir, bytes)?;
+            let prepared_fp_sha = self.store.prepare_fingerprint_blob(&fingerprint)?;
             let result = self.store.write_tx(|tx| {
                 if self.cfg.mine.is_some() {
                     let mut stmt = tx.prepare(ACCEPTED_IDS)?;
@@ -593,9 +595,6 @@ impl Run<'_> {
                         return Ok(None);
                     }
                 }
-                let is_new = !tx
-                    .prepare("SELECT 1 FROM factors WHERE expr_hash=?")?
-                    .exists([&trial.hash])?;
                 let generated = self.cfg.mine.as_ref().map(|_| {
                     format!(
                         "{}_{}",
@@ -603,9 +602,8 @@ impl Run<'_> {
                         &trial.hash[..12]
                     )
                 });
-                let (factor, _) = FactorStore::create_gru_factor_in(
+                let (factor, _) = FactorStore::create_gru_factor_with_prepared_fp_in(
                     tx,
-                    &self.store.blobs_dir(),
                     CreateGruFactorInput {
                         name: generated.as_deref().or(self.cfg.name.as_deref()),
                         description: self.cfg.description.as_deref(),
@@ -630,6 +628,7 @@ impl Run<'_> {
                         report,
                         fingerprint: Some(&fingerprint),
                     },
+                    Some(&prepared_fp_sha),
                 )?;
                 FactorStore::record_gru_mining_attempt_in(
                     tx,
@@ -665,9 +664,6 @@ impl Run<'_> {
                             error_message: None,
                         },
                     )?;
-                }
-                if is_new {
-                    put_blob(self.blobs_dir, bytes)?;
                 }
                 Ok(Some(()))
             });

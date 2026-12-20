@@ -808,7 +808,8 @@ impl FactorStore {
             let build = input.factor_ids.is_none()
                 && input.source_kind == FactorSetSourceKind::Derived
                 && spec.max_abs_rank_corr.is_some();
-            let (ids, metric_passed_count) = if let Some(ids) = &input.factor_ids {
+            let (ids, frozen_candidates, metric_passed_count) = if let Some(ids) = &input.factor_ids
+            {
                 for id in ids {
                     if !all.contains_key(id) {
                         return Err(InvalidInput(format!(
@@ -816,9 +817,11 @@ impl FactorStore {
                         )));
                     }
                 }
-                (ids.iter().copied().collect(), 0)
+                (ids.iter().copied().collect(), Vec::new(), 0)
             } else {
-                let (_, items) = scalar_items(db, spec, &all, None)?;
+                let (_, mut items) = scalar_items(db, spec, &all, None)?;
+                sort(&mut items, spec.priority);
+                let frozen_candidates: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
                 let count = items.len();
                 let mut ids: BTreeSet<_> = items.into_iter().map(|i| i.factor_id).collect();
                 for id in &spec.exclude_ids {
@@ -830,7 +833,7 @@ impl FactorStore {
                         .filter(|id| all.contains_key(id))
                         .copied(),
                 );
-                (ids, count)
+                (ids, frozen_candidates, count)
             };
             if ids.is_empty() {
                 return Err(InvalidInput(
@@ -877,6 +880,12 @@ impl FactorStore {
                      VALUES(?,?,?,?)",
                     params![task, sid, id, study.current_segment_seq],
                 )?;
+                let mut input_stmt = db.prepare_cached(
+                    "INSERT INTO study_factor_set_inputs(task_id, seq, factor_id) VALUES (?1, ?2, ?3)",
+                )?;
+                for (seq, factor_id) in frozen_candidates.iter().enumerate() {
+                    input_stmt.execute(params![task, seq as i64, factor_id])?;
+                }
             } else {
                 save_items(db, id, ids.into_iter().map(|id| (id, 0)))?;
             }
@@ -1053,30 +1062,71 @@ impl FactorStore {
         let spec: FactorSetFilterSpec = serde_json::from_str(&json)?;
         validate(&tx, sid, &spec)?;
         let all = pool(&tx, &study, true, None, None)?;
-        let (_, mut items) = scalar_items(&tx, &spec, &all, None)?;
-        let candidate_ids: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
+        let frozen_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT factor_id FROM study_factor_set_inputs WHERE task_id=? ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map([task_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
         let included: HashSet<_> = spec.include_ids.iter().copied().collect();
-        items.extend(
-            included
-                .difference(&candidate_ids)
-                .filter_map(|id| all.get(id).map(|e| e.item.clone())),
-        );
-        sort(&mut items, spec.priority);
         let mut valid_include_ids = Vec::new();
-        let mut final_rank = HashMap::with_capacity(items.len());
-        let mut candidates = Vec::with_capacity(candidate_ids.len());
+        let mut final_rank = HashMap::new();
+        let mut candidates = Vec::new();
         let mut stmt = tx.prepare("SELECT expr_toml FROM factors WHERE id=?")?;
-        for (rank, item) in items.into_iter().enumerate() {
-            let factor_id = item.factor_id;
-            final_rank.insert(factor_id, rank);
-            if included.contains(&factor_id) {
-                valid_include_ids.push(factor_id);
+        if !frozen_ids.is_empty() {
+            let candidate_ids: HashSet<_> = frozen_ids.iter().copied().collect();
+            let mut items = Vec::with_capacity(frozen_ids.len() + included.len());
+            for &factor_id in &frozen_ids {
+                if let Some(entry) = all.get(&factor_id) {
+                    items.push(entry.item.clone());
+                }
             }
-            if candidate_ids.contains(&factor_id) {
+            items.extend(
+                included
+                    .difference(&candidate_ids)
+                    .filter_map(|id| all.get(id).map(|e| e.item.clone())),
+            );
+            sort(&mut items, spec.priority);
+            for (rank, item) in items.into_iter().enumerate() {
+                let factor_id = item.factor_id;
+                final_rank.insert(factor_id, rank);
+                if included.contains(&factor_id) {
+                    valid_include_ids.push(factor_id);
+                }
+            }
+            for factor_id in frozen_ids {
+                let next_rank = final_rank.len();
+                final_rank.entry(factor_id).or_insert(next_rank);
+                if included.contains(&factor_id) && !valid_include_ids.contains(&factor_id) {
+                    valid_include_ids.push(factor_id);
+                }
                 candidates.push(FactorSetBuildCandidate {
                     factor_id,
                     expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
                 });
+            }
+        } else {
+            let (_, mut items) = scalar_items(&tx, &spec, &all, None)?;
+            let candidate_ids: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
+            items.extend(
+                included
+                    .difference(&candidate_ids)
+                    .filter_map(|id| all.get(id).map(|e| e.item.clone())),
+            );
+            sort(&mut items, spec.priority);
+            for (rank, item) in items.into_iter().enumerate() {
+                let factor_id = item.factor_id;
+                final_rank.insert(factor_id, rank);
+                if included.contains(&factor_id) {
+                    valid_include_ids.push(factor_id);
+                }
+                if candidate_ids.contains(&factor_id) {
+                    candidates.push(FactorSetBuildCandidate {
+                        factor_id,
+                        expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
+                    });
+                }
             }
         }
         Ok(FactorSetBuildPlan {

@@ -46,16 +46,69 @@ impl TaskStore {
         before: Option<i64>,
         limit: u32,
     ) -> Result<Vec<TaskRecord>> {
-        Ok(tx.prepare("SELECT * FROM tasks WHERE (?1 IS NULL OR study_id=?1) AND (?2 IS NULL OR kind=?2) AND (?3 IS NULL OR status=?3) AND (?4 IS NULL OR task_id<?4) ORDER BY task_id DESC LIMIT ?5")?.query_map(params![study,kind,status,before,limit],TaskRecord::from_row)?.collect::<rusqlite::Result<_>>()?)
+        Self::list_tasks_filtered_in(tx, study, kind, status, before, limit, true)
+    }
+    pub fn list_tasks_filtered_in(
+        tx: &Transaction<'_>,
+        study: Option<i64>,
+        kind: Option<TaskKind>,
+        status: Option<TaskStatus>,
+        before: Option<i64>,
+        limit: u32,
+        include_completed_factor_evals: bool,
+    ) -> Result<Vec<TaskRecord>> {
+        Ok(tx
+            .prepare(
+                "SELECT * FROM tasks
+                 WHERE (?1 IS NULL OR study_id=?1)
+                   AND (?2 IS NULL OR kind=?2)
+                   AND (?3 IS NULL OR status=?3)
+                   AND (?4 IS NULL OR task_id<?4)
+                   AND (?6 OR ?2='factor_eval' OR NOT (kind='factor_eval' AND status='completed'))
+                 ORDER BY task_id DESC LIMIT ?5",
+            )?
+            .query_map(
+                params![
+                    study,
+                    kind,
+                    status,
+                    before,
+                    limit,
+                    include_completed_factor_evals
+                ],
+                TaskRecord::from_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
     }
     pub fn claim_next_task_in(
         tx: &Transaction<'_>,
         max_active_tasks: u32,
         now: &str,
     ) -> Result<Option<TaskRecord>> {
-        Ok(tx.query_row("UPDATE tasks SET status='running',started_at=coalesce(started_at,?1),updated_at=?1,run_epoch=run_epoch+1,state_version=state_version+1
- WHERE task_id=(SELECT task_id FROM tasks WHERE status='queued' ORDER BY priority DESC,enqueued_at ASC,task_id ASC LIMIT 1)
- AND (SELECT count(*) FROM tasks WHERE status IN ('running','pausing','cancelling'))<?2 RETURNING *",params![now,max_active_tasks],TaskRecord::from_row).optional()?)
+        let max_factor_evals = (max_active_tasks / 2).clamp(1, 8);
+        Self::claim_next_task_with_quotas_in(tx, max_active_tasks, max_factor_evals, now)
+    }
+    pub fn claim_next_task_with_quotas_in(
+        tx: &Transaction<'_>,
+        max_active_tasks: u32,
+        max_active_factor_evals: u32,
+        now: &str,
+    ) -> Result<Option<TaskRecord>> {
+        Ok(tx.query_row(
+            "UPDATE tasks SET status='running',started_at=coalesce(started_at,?1),updated_at=?1,run_epoch=run_epoch+1,state_version=state_version+1
+             WHERE task_id=(
+                SELECT task_id FROM tasks
+                WHERE status='queued'
+                  AND (
+                    kind <> 'factor_eval'
+                    OR (SELECT count(*) FROM tasks WHERE kind='factor_eval' AND status IN ('running','pausing','cancelling')) < ?3
+                  )
+                ORDER BY priority DESC,enqueued_at ASC,task_id ASC LIMIT 1
+             )
+             AND (SELECT count(*) FROM tasks WHERE status IN ('running','pausing','cancelling'))<?2 RETURNING *",
+            params![now, max_active_tasks, max_active_factor_evals],
+            TaskRecord::from_row,
+        ).optional()?)
     }
     pub fn transition_task_state_in(
         tx: &Transaction<'_>,

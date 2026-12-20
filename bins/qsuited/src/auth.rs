@@ -271,7 +271,7 @@ pub(crate) fn authorize(
             | [
                 "studies",
                 _,
-                "combine-runs" | "gru-runs" | "backtest-tasks",
+                "combine-runs" | "gru-runs" | "backtest-tasks" | "factor-evals",
                 _,
                 "cancel",
             ]

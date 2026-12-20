@@ -100,6 +100,10 @@ fn decorate(t: &mut Value, usd_to_cny: rust_decimal::Decimal) {
             t["study_id"], t["task_id"]
         ),
         Some("gru") => format!("/api/studies/{}/gru-runs/{}", t["study_id"], t["task_id"]),
+        Some("factor_eval") => format!(
+            "/api/studies/{}/factor-evals/fe_{}",
+            t["study_id"], t["task_id"]
+        ),
         Some("factor_set") => match fs_set_id {
             Some(id) => format!("/api/studies/{}/factor-sets/{id}", t["study_id"]),
             None => format!("/api/studies/{}/factor-sets", t["study_id"]),
@@ -163,8 +167,16 @@ impl TaskManager {
                 "backtest",
                 "factor_set",
                 "gru",
+                "factor_eval",
             ],
         )?;
+        let include_short_factor_evals =
+            match q.get("include_short_factor_evals").map(String::as_str) {
+                None | Some("false" | "0") => false,
+                Some("true" | "1") => true,
+                Some(_) => return Err(invalid("include_short_factor_evals")),
+            };
+        let show_completed_factor_evals = include_short_factor_evals || kind == Some("factor_eval");
         let statuses = [
             "queued",
             "running",
@@ -186,7 +198,7 @@ impl TaskManager {
         let page = number(q, "page", 1, 1, 100000000)?;
         let limit = number(q, "limit", number(q, "page_size", 50, 1, 200)?, 1, 200)?;
         let offset = number(q, "offset", (page - 1) * limit, 0, i64::MAX)?;
-        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3 IS NULL OR t.priority=?3) AND (?4 IS NULL OR instr(lower(t.title),lower(?4)) OR cast(t.task_id AS TEXT)=?4)";
+        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3 IS NULL OR t.priority=?3) AND (?4 IS NULL OR instr(lower(t.title),lower(?4)) OR cast(t.task_id AS TEXT)=?4) AND (?5=1 OR NOT (t.kind='factor_eval' AND t.status='completed'))";
         let conn = self.db_pool().read();
         let db = conn.unchecked_transaction()?;
         let mut counts = json!({});
@@ -194,10 +206,11 @@ impl TaskManager {
             counts[s] = json!(0);
         }
         let mut total = 0;
+        let show_flag: i64 = i64::from(show_completed_factor_evals);
         for r in rows(
             &db,
             &format!("SELECT t.status status,count(*) n FROM tasks t {filter} GROUP BY t.status"),
-            params![kind, study, p, search],
+            params![kind, study, p, search, show_flag],
         )? {
             let s = r["status"].as_str().unwrap();
             counts[s] = r["n"].clone();
@@ -208,9 +221,9 @@ impl TaskManager {
         let mut items = rows(
             &db,
             &format!(
-                "{TASK} {filter} AND (?5 IS NULL OR t.status=?5) ORDER BY t.task_id DESC LIMIT ?6 OFFSET ?7"
+                "{TASK} {filter} AND (?6 IS NULL OR t.status=?6) ORDER BY t.task_id DESC LIMIT ?7 OFFSET ?8"
             ),
-            params![kind, study, p, search, status, limit, offset],
+            params![kind, study, p, search, show_flag, status, limit, offset],
         )?;
         let rate = self.usd_to_cny();
         items.iter_mut().for_each(|t| decorate(t, rate));

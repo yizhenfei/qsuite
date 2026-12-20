@@ -321,10 +321,15 @@ impl FactorStore {
     }
 
     pub fn fail_curation_run(&self, run_id: i64, err: &str) -> Result<()> {
-        self.write_tx(|conn| {
-            conn.execute("UPDATE factor_curation_runs SET status='failed',error_message=?,finished_at=? WHERE id=? AND status='running'",params![err,now(),run_id])?;
-            Ok(())
-        })
+        self.write_tx(|conn| Self::fail_curation_run_in(conn, run_id, err))
+    }
+
+    pub fn fail_curation_run_in(conn: &Connection, run_id: i64, err: &str) -> Result<()> {
+        conn.execute(
+            "UPDATE factor_curation_runs SET status='failed',error_message=?,finished_at=? WHERE id=? AND status='running'",
+            params![err, now(), run_id],
+        )?;
+        Ok(())
     }
     pub fn recover_stale_curation_runs(&self) -> Result<usize> {
         if matches!(&self.backend, Backend::Lazy {path,..} if !path.exists()) {

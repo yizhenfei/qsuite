@@ -144,3 +144,10 @@ pub(super) async fn evaluation(
 ) -> Result<Json<FactorEvalJobRecord>, ApiError> {
     blocking(move || manager.get_factor_eval(&target, &id).map(Json)).await
 }
+
+pub(super) async fn cancel_evaluation(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, String)>,
+) -> Result<Json<FactorEvalJobRecord>, ApiError> {
+    Ok(Json(manager.cancel_factor_eval(target, id).await?))
+}

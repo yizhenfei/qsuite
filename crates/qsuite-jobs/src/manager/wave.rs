@@ -353,8 +353,10 @@ impl LlmProvider for LimitedClient<'_> {
             Sha256::digest(serde_json::to_vec(messages).map_err(journal_error)?)
         );
         let (run,round):(i64,i64)=db.read().query_row("SELECT r.id,r.rounds_completed+1 FROM mining_runs r JOIN jobs j ON j.current_run_id=r.id WHERE j.task_id=?",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(journal_error)?;
-        let saved=db.read().query_row("SELECT digest,response_json FROM mining_requests WHERE task_id=? AND run_id=? AND round_no=?",[id,run,round],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional().map_err(journal_error)?;
-        if let Some((prior, response)) = saved {
+        let saved=db.read().query_row("SELECT digest,response_json,reconcile_status FROM mining_requests WHERE task_id=? AND run_id=? AND round_no=?",[id,run,round],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?))).optional().map_err(journal_error)?;
+        if let Some((prior, response, reconcile_status)) = saved
+            && reconcile_status != "discarded"
+        {
             if prior != digest {
                 return Err(journal_error("input changed during recovery"));
             }
@@ -365,14 +367,21 @@ impl LlmProvider for LimitedClient<'_> {
         }
         *self.pending.lock().unwrap() = Some((run, round, digest));
         let response = self.client.complete_messages(messages);
+        let stamp = timestamp(Utc::now());
         match &response {
             Ok(value) => {
                 let json = serde_json::to_string(value).map_err(journal_error)?;
-                db.write_tx(|tx|tx.execute("UPDATE mining_requests SET response_json=? WHERE task_id=? AND run_id=? AND round_no=?",params![json,id,run,round])).map_err(journal_error)?;
+                db.write_tx_finalizing(|tx| {
+                    tx.execute(
+                        "UPDATE mining_requests SET response_json=?, reconcile_status='confirmed', updated_at=? WHERE task_id=? AND run_id=? AND round_no=?",
+                        params![json, stamp, id, run, round],
+                    )
+                })
+                .map_err(journal_error)?;
             }
             Err(_) if self.control.stop.load(Ordering::Acquire) => {}
             Err(_) => {
-                db.write_tx(|tx| {
+                db.write_tx_finalizing(|tx| {
                     tx.execute(
                         "DELETE FROM mining_requests WHERE task_id=? AND run_id=? AND round_no=?",
                         [id, run, round],
@@ -406,12 +415,14 @@ fn guard(
         ctx.set_wait_reason(None).map_err(journal_error)?;
         let permit = acquired?;
         if let Some((run, round, digest)) = pending.lock().unwrap().take() {
+            let stamp = timestamp(Utc::now());
             ctx.manager
                 .db_pool()
                 .write_tx(|tx| {
                     tx.execute(
-                "INSERT INTO mining_requests(task_id,run_id,round_no,digest) VALUES(?,?,?,?)",
-                params![ctx.task.task_id, run, round, digest],
+                "INSERT INTO mining_requests(task_id,run_id,round_no,digest,reconcile_status,updated_at) VALUES(?,?,?,?,'pending',?)
+                 ON CONFLICT(task_id,run_id,round_no) DO UPDATE SET digest=excluded.digest,response_json=NULL,reconcile_status='pending',updated_at=excluded.updated_at",
+                params![ctx.task.task_id, run, round, digest, stamp],
             )
                 })
                 .map_err(journal_error)?;

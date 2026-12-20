@@ -18,13 +18,31 @@ impl FactorStore {
         &self,
         input: CreateGruFactorInput<'_>,
     ) -> Result<(FactorRecord, i64)> {
-        self.write_tx(|tx| Self::create_gru_factor_in(tx, &self.blobs_dir(), input))
+        let prepared_fp = input
+            .fingerprint
+            .map(|fp| self.prepare_fingerprint_blob(fp))
+            .transpose()?;
+        self.write_tx(|tx| {
+            Self::create_gru_factor_with_prepared_fp_in(tx, input, prepared_fp.as_deref())
+        })
     }
 
     pub fn create_gru_factor_in(
         tx: &Transaction<'_>,
         blobs_dir: &Path,
         input: CreateGruFactorInput<'_>,
+    ) -> Result<(FactorRecord, i64)> {
+        let prepared_fp = input
+            .fingerprint
+            .map(|fp| Self::prepare_fingerprint_blob_in(blobs_dir, fp))
+            .transpose()?;
+        Self::create_gru_factor_with_prepared_fp_in(tx, input, prepared_fp.as_deref())
+    }
+
+    pub fn create_gru_factor_with_prepared_fp_in(
+        tx: &Transaction<'_>,
+        input: CreateGruFactorInput<'_>,
+        prepared_fp_sha256: Option<&str>,
     ) -> Result<(FactorRecord, i64)> {
         validate_sha256(input.model_blob_sha256).map_err(|e| InvalidInput(e.to_string()))?;
         input
@@ -128,8 +146,8 @@ impl FactorStore {
                 [sid, id],
             )?;
         }
-        if let Some(fp) = input.fingerprint {
-            Self::write_fingerprints(tx, blobs_dir, &[(id, fp)])?;
+        if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
+            Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
         }
         Ok((record(tx, sid, id)?, eval_id))
     }

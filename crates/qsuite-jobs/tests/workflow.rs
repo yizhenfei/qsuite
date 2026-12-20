@@ -1975,7 +1975,13 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
         .cancel_study_combine_run("fifo".into(), 3)
         .await
         .unwrap();
-    assert_eq!(cancelled.status, StudyCombineRunStatus::Cancelled);
+    assert!(matches!(
+        cancelled.status,
+        StudyCombineRunStatus::Queued
+            | StudyCombineRunStatus::Running
+            | StudyCombineRunStatus::Cancelled
+    ));
+    wait_combine(&store, 3, |r| r.status == StudyCombineRunStatus::Cancelled).await;
     wait_combine(&store, 2, |r| r.status == StudyCombineRunStatus::Failed).await;
     let first = store.get_study_combine_run(1).unwrap().run;
     assert_eq!(first.status, StudyCombineRunStatus::Running);
@@ -2326,10 +2332,14 @@ async fn seed_worker_fifth_failure_manual_retry_and_active_cancellation() {
         .cancel_study_seed_run("seed".into(), id)
         .await
         .unwrap();
-    assert_eq!(cancelled.status, StudySeedRunStatus::Cancelled);
+    assert!(matches!(
+        cancelled.status,
+        StudySeedRunStatus::Running | StudySeedRunStatus::Cancelled
+    ));
     assert!(
         matches!(seed_message(&mut ws).await,MasterToWorker::Cancel{req_id} if req_id==request)
     );
+    wait_seed(&store, id, |r| r.status == StudySeedRunStatus::Cancelled).await;
     stop_scheduler(stop, task).await;
     let run = store.get_study_seed_run(id).unwrap();
     assert_eq!(run.status, StudySeedRunStatus::Cancelled);

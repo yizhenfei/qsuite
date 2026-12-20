@@ -190,13 +190,13 @@ impl JobManager {
     ) -> Result<BacktestTaskRecord> {
         self.blocking(move |manager| {
             manager.visible_task(&manager.backtest_store(), &study_target, task_id)?;
-            manager.cancel_current(task_id)?;
-            Ok(())
+            let task = manager.cancel_current(task_id)?;
+            if task.status == qsuite_storage::tasks::TaskStatus::Cancelled {
+                manager.log_queued_cancellation(task_id);
+            }
+            Ok(manager.backtest_store().get_backtest_task(task_id)?)
         })
-        .await?;
-        self.wait_control(task_id).await?;
-        self.log_queued_cancellation(task_id);
-        Ok(self.backtest_store().get_backtest_task(task_id)?)
+        .await
     }
 
     pub(super) fn signal_backtest_cancellation(&self, ids: &[i64]) {
@@ -337,7 +337,7 @@ impl JobManager {
                 path.write_if(out.logs.as_bytes(), || Ok(true))?;
                 store.save_and_complete_backtest_task(id, &hash, out.run)?;
             } else {
-                store.cancel_backtest_task(id)?;
+                let _ = store.cancel_backtest_task(id);
                 append_log(&path, "[qsuited] 回测任务已取消");
             }
             Ok(())

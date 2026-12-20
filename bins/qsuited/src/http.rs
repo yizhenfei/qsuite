@@ -165,6 +165,10 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
             "/studies/{target}/factor-evals/{eval_id}",
             get(research::evaluation),
         )
+        .route(
+            "/studies/{target}/factor-evals/{eval_id}/cancel",
+            post(research::cancel_evaluation),
+        )
         .route("/factors/{target}", get(get_factor).put(update_factor))
         .route("/mining/universes", get(universes::list))
         .route("/mining/benchmarks", get(universes::benchmarks))
@@ -178,6 +182,10 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         )
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/retry", post(retry_job))
+        .route(
+            "/jobs/{id}/reconcile-llm-request",
+            post(reconcile_llm_request),
+        )
         .route("/jobs/{id}/logs", get(logs))
         .route(
             "/settings/mining",
@@ -954,18 +962,16 @@ async fn get_curation_run(
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<CurationRunRecord>, ApiError> {
     let run = blocking(move || {
-        factor_store(&manager).get_curation_run(id).map_err(|err| {
-            if matches!(&err, FactorStoreError::InvalidInput(msg) if msg == "unknown curation run")
-            {
-                ApiError(
+        manager
+            .get_curation_run_or_task(id)
+            .map_err(|err| match err {
+                JobsError::NotFound(_) => ApiError(
                     StatusCode::NOT_FOUND,
                     "not_found",
                     format!("curation run #{id} not found"),
-                )
-            } else {
-                err.into()
-            }
-        })
+                ),
+                other => ApiError::from(other),
+            })
     })
     .await?;
     Ok(Json(run))
@@ -1649,6 +1655,32 @@ async fn retry_job(
             manager
                 .retry_job(id)
                 .map(|job| JobResponse::new(&manager, job))
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconcileLlmRequestBody {
+    #[serde(default)]
+    expected_state_version: Option<i64>,
+    action: qsuite_jobs::MiningLlmReconcileAction,
+}
+
+async fn reconcile_llm_request(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<ReconcileLlmRequestBody>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        blocking(move || {
+            let task = manager.reconcile_mining_llm_request(
+                id,
+                body.expected_state_version,
+                body.action,
+            )?;
+            manager.task_view(task.task_id)
         })
         .await?,
     ))

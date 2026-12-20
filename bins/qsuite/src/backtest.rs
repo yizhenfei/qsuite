@@ -48,6 +48,9 @@ pub enum Backtest {
     Logs {
         task_id: i64,
     },
+    Cancel {
+        task_id: i64,
+    },
     Export {
         run_id: i64,
         #[arg(long)]
@@ -120,6 +123,7 @@ impl Backtest {
                 json!({"q":q,"side":side,"limit":limit,"offset":offset}),
             )),
             Self::Logs { task_id } => c.get(&format!("{tasks}/{task_id}/logs")),
+            Self::Cancel { task_id } => c.post(&format!("{tasks}/{task_id}/cancel"), json!({})),
             Self::Export { run_id, out } => {
                 let v = c.get(&format!("{runs}/{run_id}/export"))?;
                 fs::create_dir_all(&out)?;

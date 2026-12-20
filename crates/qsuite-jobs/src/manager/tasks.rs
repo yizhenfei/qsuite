@@ -6,6 +6,13 @@ use qsuite_storage::{
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiningLlmReconcileAction {
+    DiscardAndResume,
+    Abort,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ControlSignal {
     Run,
@@ -148,6 +155,7 @@ impl TaskExecutor for Business {
                 TaskKind::Curation => ("准备范围", "因子"),
                 TaskKind::Combine => ("样本准备", "折"),
                 TaskKind::Backtest => ("准备数据", "交易日"),
+                TaskKind::FactorEval => ("单因子评测", "因子"),
             };
             if self.0 == TaskKind::Gru {
                 ctx.display("stage=?1,progress_unit=?2", params![stage, unit, now(), id])?;
@@ -203,6 +211,8 @@ impl TaskExecutor for Business {
                 manager
                     .run_background(id, checkpoint, &mut shutdown)
                     .await?;
+            } else if self.0 == TaskKind::FactorEval {
+                manager.run_factor_eval(id, &ctx, &mut shutdown).await?;
             } else if self.0 == TaskKind::Mining {
                 let job = manager.execution_state(id).await?;
                 manager.run_job_inner(job, shutdown, &ctx).await?;
@@ -334,14 +344,35 @@ impl TaskManager {
                 &now(),
             )?)
         })?;
-        match task.status {
-            Pausing => self.signal(id, ControlSignal::Pause),
-            Cancelling => self.signal(id, ControlSignal::Cancel),
+        let task = match task.status {
+            Pausing => {
+                self.signal(id, ControlSignal::Pause);
+                if !self.inner.active.lock().unwrap().contains_key(&id)
+                    && let Ok(_guard) = self.inner.scheduler.try_lock()
+                {
+                    self.finish(&task, TaskOutcome::Interrupted, 0)?;
+                    self.task(id)?
+                } else {
+                    task
+                }
+            }
+            Cancelling => {
+                self.signal(id, ControlSignal::Cancel);
+                if !self.inner.active.lock().unwrap().contains_key(&id)
+                    && let Ok(_guard) = self.inner.scheduler.try_lock()
+                {
+                    self.finish(&task, TaskOutcome::Interrupted, 0)?;
+                    self.task(id)?
+                } else {
+                    task
+                }
+            }
             Queued => {
                 self.wake_tasks();
+                task
             }
-            _ => {}
-        }
+            _ => task,
+        };
         self.inner.wake.notify_one();
         Ok(task)
     }
@@ -477,11 +508,11 @@ impl TaskManager {
                     .map(|r| r.id)
                     .min();
                 let (ready, at) = self.ready_segment(Instant::now(), next);
-                if let Some(index) = ready {
+                if let Some(key) = ready {
                     let m = self.clone();
                     let mut stop = shutdown.clone();
                     segment = Some(tokio::spawn(async move {
-                        m.evaluate_segment(index, &mut stop).await;
+                        m.evaluate_segment(key, &mut stop).await;
                     }));
                 } else {
                     deadline = at.filter(|at| *at > Instant::now());
@@ -565,6 +596,7 @@ impl TaskContext {
                     TaskKind::Combine=>db.query_row("SELECT json_object('segment',segment_seq,'inputs',input_factor_ids_json,'config',combine_config_json) FROM study_combine_runs WHERE task_id=?",[id],|r|r.get(0))?,
                     TaskKind::Seed=>db.query_row("SELECT json_object('segment',segment_seq,'phase',phase,'evaluated',evaluated_count,'total',candidates_total) FROM study_seed_runs WHERE task_id=?",[id],|r|r.get(0))?,
                     TaskKind::Curation=>db.query_row("SELECT checkpoint_json FROM background_tasks WHERE task_id=?",[id],|r|r.get(0))?,
+                    TaskKind::FactorEval=>db.query_row("SELECT json_object('segment',segment_seq,'factor_id',factor_id,'target_kind',target_kind) FROM study_factor_eval_tasks WHERE task_id=?",[id],|r|r.get(0))?,
                     TaskKind::Backtest=>{
                         drop(db);
                         let task=m.backtest_store().get_backtest_task(id)?;
@@ -578,7 +610,7 @@ impl TaskContext {
                     return Err(JobsError::Invalid("checkpoint does not match committed task inputs".into()))
                 }
             }
-            if state.kind==TaskKind::Mining && db.prepare("SELECT 1 FROM mining_requests WHERE task_id=? AND response_json IS NULL")?.exists([id])?{
+            if state.kind==TaskKind::Mining && db.prepare("SELECT 1 FROM mining_requests WHERE task_id=? AND response_json IS NULL AND reconcile_status='pending'")?.exists([id])?{
                 return Err(JobsError::Conflict("unconfirmed LLM request requires manual reconciliation".into()))
             }
             Ok(cp)
@@ -660,6 +692,108 @@ impl TaskManager {
         self.inner.wake.notify_one();
         Ok(())
     }
+    pub fn reconcile_mining_llm_request(
+        &self,
+        task_id: i64,
+        expected_state_version: Option<i64>,
+        action: MiningLlmReconcileAction,
+    ) -> Result<TaskRecord> {
+        let task = self.db_pool().write_tx(|tx| {
+            let task = current(tx, task_id)?;
+            if task.kind != TaskKind::Mining {
+                return Err(JobsError::NotFound("job"));
+            }
+            if expected_state_version.is_some_and(|v| v != task.state_version) {
+                return Err(conflict(task_id));
+            }
+            if !matches!(task.status, Failed | Paused) {
+                return Err(conflict(task_id));
+            }
+            let stamp = now();
+            let pending = tx.execute(
+                "UPDATE mining_requests
+                 SET reconcile_status = 'discarded', updated_at = ?1
+                 WHERE task_id = ?2 AND response_json IS NULL AND reconcile_status = 'pending'",
+                params![stamp, task_id],
+            )?;
+            if pending == 0 {
+                return Err(JobsError::Conflict(
+                    "no pending unconfirmed LLM request to reconcile".into(),
+                ));
+            }
+            match action {
+                MiningLlmReconcileAction::DiscardAndResume => {
+                    if let Some(study_id) = task.study_id {
+                        let study = FactorStore::resolve_study_in(tx, Some(&study_id.to_string()))?;
+                        if study.status != StudyStatus::Active
+                            || !study.is_phase_active(PhaseKind::FactorMining)
+                        {
+                            return Err(conflict(task_id));
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE tasks
+                         SET status = 'queued',
+                             state_version = state_version + 1,
+                             error_message = NULL,
+                             stop_reason = NULL,
+                             finished_at = NULL,
+                             enqueued_at = ?1,
+                             updated_at = ?1
+                         WHERE task_id = ?2 AND state_version = ?3",
+                        params![stamp, task_id, task.state_version],
+                    )?;
+                    tx.execute(
+                        "UPDATE jobs
+                         SET status = 'queued',
+                             error_message = NULL,
+                             stop_reason = NULL,
+                             finished_at = NULL,
+                             updated_at = ?1
+                         WHERE task_id = ?2",
+                        params![stamp, task_id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO task_events(task_id, run_epoch, event_kind, from_status, to_status, created_at)
+                         VALUES (?1, ?2, 'llm_reconcile_discard_and_resume', ?3, 'queued', ?4)",
+                        params![task_id, task.run_epoch, task.status, stamp],
+                    )?;
+                }
+                MiningLlmReconcileAction::Abort => {
+                    tx.execute(
+                        "UPDATE tasks
+                         SET status = 'cancelled',
+                             state_version = state_version + 1,
+                             stop_reason = 'user_stopped',
+                             finished_at = coalesce(finished_at, ?1),
+                             updated_at = ?1
+                         WHERE task_id = ?2 AND state_version = ?3",
+                        params![stamp, task_id, task.state_version],
+                    )?;
+                    tx.execute(
+                        "UPDATE jobs
+                         SET status = 'cancelled',
+                             stop_reason = 'user_stopped',
+                             finished_at = coalesce(finished_at, ?1),
+                             updated_at = ?1
+                         WHERE task_id = ?2",
+                        params![stamp, task_id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO task_events(task_id, run_epoch, event_kind, from_status, to_status, created_at)
+                         VALUES (?1, ?2, 'llm_reconcile_abort', ?3, 'cancelled', ?4)",
+                        params![task_id, task.run_epoch, task.status, stamp],
+                    )?;
+                }
+            }
+            current(tx, task_id)
+        })?;
+        if action == MiningLlmReconcileAction::DiscardAndResume {
+            self.wake_tasks();
+        }
+        Ok(task)
+    }
+
     pub fn retry(&self, id: i64, op_id: &str) -> Result<TaskRecord> {
         self.retry_checked(id, op_id, None)
     }
@@ -687,13 +821,15 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
                 let study=FactorStore::resolve_study_in(tx,Some(&study.to_string()))?;
                 if study.status!=StudyStatus::Active{return Err(conflict(id))}
                 if old.kind==TaskKind::FactorSet && !qsuite_factor_store::is_editable_study(&study){return Err(conflict(id))}
-                if old.kind==TaskKind::Gru && !study.is_phase_active(PhaseKind::FactorMining){return Err(conflict(id))}
+                if matches!(old.kind, TaskKind::Gru | TaskKind::Mining) && !study.is_phase_active(PhaseKind::FactorMining){return Err(conflict(id))}
+                if old.kind==TaskKind::Combine && !study.is_phase_active(PhaseKind::FactorCombine){return Err(conflict(id))}
                 let table = match old.kind {
                     TaskKind::Gru => Some("gru_mining_runs"),
                     TaskKind::FactorSet => Some("study_factor_set_tasks"),
                     TaskKind::Seed => Some("study_seed_runs"),
                     TaskKind::Combine => Some("study_combine_runs"),
                     TaskKind::Backtest => Some("backtest_tasks"),
+                    TaskKind::FactorEval => Some("study_factor_eval_tasks"),
                     _ => None,
                 };
                 if let Some(table)=table && !tx.prepare(&format!("SELECT 1 FROM {table} WHERE task_id=? AND segment_seq=?"))?.exists(params![id,study.current_segment_seq])?{return Err(conflict(id))}
@@ -711,6 +847,11 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
                         WHERE fst.task_id=?2 AND fst.study_id=?3 AND
                         fst.task_id=(SELECT max(f.task_id) FROM study_factor_set_tasks f WHERE f.set_id=fst.set_id)",
                         params![new,id,old.study_id])?!=1{return Err(conflict(id))}
+                    tx.execute(
+                        "INSERT INTO study_factor_set_inputs(task_id, seq, factor_id)
+                         SELECT ?1, seq, factor_id FROM study_factor_set_inputs WHERE task_id=?2",
+                        params![new, id],
+                    )?;
                     tx.execute("UPDATE tasks SET stage='排队等待执行',progress_total=?,progress_unit='因子' WHERE task_id=?",params![old.progress_total,new])?;
                     None
                 }
@@ -720,7 +861,7 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
                     None
                 }
                 TaskKind::Curation=>{
-                    if tx.prepare("SELECT 1 FROM background_tasks WHERE status IN ('queued','running','paused') UNION ALL SELECT 1 FROM factor_curation_runs WHERE status='running'")?.exists([])?{return Err(conflict(id))}
+                    if tx.prepare("SELECT 1 FROM background_tasks WHERE status IN ('queued','running','pausing','paused','cancelling') UNION ALL SELECT 1 FROM factor_curation_runs WHERE status='running'")?.exists([])?{return Err(conflict(id))}
                     Some("INSERT INTO background_tasks(task_id,kind,title,status,stage,params_json,summary_json,created_at,updated_at)
                           SELECT ?1,kind,title,'queued','排队等待执行',params_json,json_object('mode',json_extract(summary_json,'$.mode'),'kept_count',0,'dup_count',0,'low_quality_count',0,'detail',json('{}')),?2,?2 FROM background_tasks WHERE task_id=?3")
                 }
@@ -757,6 +898,8 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
                         SELECT ?1,study_id,segment_seq,?4,strategy_id,strategy_build_id,'queued',request_json,?2,?2 FROM backtest_tasks WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
                     None
                 }
+                TaskKind::FactorEval=>Some("INSERT INTO study_factor_eval_tasks(task_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
+                    SELECT ?1,study_id,segment_seq,factor_id,target_kind,request_json,?2,?2 FROM study_factor_eval_tasks WHERE task_id=?3"),
             };
             if let Some(sql)=sql && tx.execute(sql,params![new,stamp,id])?!=1{return Err(conflict(id))}
             if old.kind==TaskKind::Mining && !tx.prepare("SELECT 1 FROM jobs WHERE task_id=?")?.exists([new])?{return Err(conflict(id))}

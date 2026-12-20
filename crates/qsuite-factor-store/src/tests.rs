@@ -4442,3 +4442,100 @@ fn holdout_audit_enforces_zero_tuning_contract_and_preserves_locked_eval() {
     s.save_factor_eval_in_study(study.id, Some(2), "tuned", &locked_tuned_holdout)
         .unwrap();
 }
+
+#[test]
+fn factor_set_build_freezes_candidate_inputs_against_later_factors() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let study = s
+        .create_study(study_input(
+            "freeze_inputs",
+            &[StudySegmentInput {
+                name: "train".into(),
+                start_date: "2024-01-02".into(),
+                end_date: Some("2024-12-31".into()),
+            }],
+            &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+            ],
+        ))
+        .unwrap();
+    let contract_eval = |rec: &FactorRecord, start: &str, end: &str, tag: &str| {
+        let mut ev = report(rec, "000300.SH");
+        ev.eval_config_hash = format!("cfg_{}_{tag}", rec.id);
+        ev.config.start_date = start.parse().unwrap();
+        ev.config.end_date = end.parse().unwrap();
+        ev.config.data_latest_date = end.parse().unwrap();
+        ev.config.benchmark = "000300.SH".into();
+        ev.config.min_list_days = 60;
+        ev.config.neutralize = NeutralizeMode::Market;
+        ev.config.exec_price = ExecPriceMode::Open;
+        ev
+    };
+    let mut ids = Vec::new();
+    for (name, expr) in [
+        ("f1", "[steps]\noutput='close'"),
+        ("f2", "[steps]\noutput='open'"),
+    ] {
+        let rec = s
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    expr_toml: expr,
+                    name: Some(name),
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+        let ev = contract_eval(&rec, "2024-01-02", "2024-12-31", name);
+        s.save_factor_eval_in_study(study.id, Some(1), name, &ev)
+            .unwrap();
+        ids.push(rec.id);
+    }
+    let input: CreateStudyFactorSetInput = serde_json::from_value(serde_json::json!({
+        "name": "frozen_ortho",
+        "spec": { "max_abs_rank_corr": 0.7 }
+    }))
+    .unwrap();
+    let detail = s
+        .create_study_factor_set(Some(&study.id.to_string()), &input)
+        .unwrap();
+    let task_id = detail.set.build_task_id.unwrap();
+    let plan_before = s.prepare_factor_set_build(task_id).unwrap();
+    let before_ids: Vec<i64> = plan_before.candidates.iter().map(|c| c.factor_id).collect();
+    assert_eq!(before_ids.len(), 2);
+
+    // Add a 3rd evaluated factor to the study AFTER the FactorSet task was queued.
+    let f3 = s
+        .create_factor_in_study(
+            study.id,
+            CreateFactorInput {
+                expr_toml: "[steps]\noutput='high'",
+                name: Some("f3"),
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            },
+        )
+        .unwrap();
+    let ev3 = contract_eval(&f3, "2024-01-02", "2024-12-31", "f3");
+    s.save_factor_eval_in_study(study.id, Some(1), "f3", &ev3)
+        .unwrap();
+
+    // prepare_factor_set_build must read the frozen snapshot and stay bit-exact identical.
+    let plan_after = s.prepare_factor_set_build(task_id).unwrap();
+    let after_ids: Vec<i64> = plan_after.candidates.iter().map(|c| c.factor_id).collect();
+    assert_eq!(after_ids, before_ids);
+    assert!(!after_ids.contains(&f3.id));
+}

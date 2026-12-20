@@ -475,6 +475,50 @@ impl FactorStore {
                     ),
                 });
             }
+            let n: usize = tx.query_row(
+                "SELECT count(*) FROM gru_mining_runs
+                 WHERE study_id=? AND status IN ('queued','running')",
+                [study.id],
+                |r| r.get(0),
+            )?;
+            if n > 0 {
+                advance_warnings.push(AdvanceWarning {
+                    code: "active_gru_runs".into(),
+                    message: format!(
+                        "当前课题仍有 {n} 个运行或排队中的 GRU 训练任务，确认推进后将自动取消。"
+                    ),
+                });
+            }
+            let n: usize = tx.query_row(
+                "SELECT count(*) FROM study_seed_runs
+                 WHERE study_id=? AND status IN ('queued','running')",
+                [study.id],
+                |r| r.get(0),
+            )?;
+            if n > 0 {
+                advance_warnings.push(AdvanceWarning {
+                    code: "active_seed_runs".into(),
+                    message: format!(
+                        "当前课题仍有 {n} 个运行或排队中的因子同步任务，确认推进后将自动取消。"
+                    ),
+                });
+            }
+            if has_table(&tx, "study_factor_eval_tasks")? && has_table(&tx, "tasks")? {
+                let n: usize = tx.query_row(
+                    "SELECT count(*) FROM study_factor_eval_tasks fe JOIN tasks t USING(task_id)
+                     WHERE fe.study_id=? AND t.status IN ('queued','running','pausing','paused')",
+                    [study.id],
+                    |r| r.get(0),
+                )?;
+                if n > 0 {
+                    advance_warnings.push(AdvanceWarning {
+                        code: "active_factor_evals".into(),
+                        message: format!(
+                            "当前课题仍有 {n} 个运行或排队中的单因子评测任务，确认推进后将自动取消。"
+                        ),
+                    });
+                }
+            }
             if study.phase_segment_seq(PhaseKind::FactorCombine) == Some(study.current_segment_seq)
             {
                 if accepted_lgbm_count == 0 {
@@ -546,6 +590,38 @@ impl FactorStore {
                 };
                 TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
                 tx.execute("UPDATE tasks SET error_message='课题阶段推进或状态变更，自动取消在途建集' WHERE task_id=?",[tid])?;
+            }
+        }
+        if has_table(tx, "study_factor_eval_tasks")? && has_table(tx, "tasks")? {
+            use qsuite_storage::tasks::{TaskStatus, TaskStore};
+            let mut stmt = tx.prepare(
+                "SELECT t.task_id,t.status,t.state_version
+                 FROM study_factor_eval_tasks fe JOIN tasks t USING(task_id)
+                 WHERE fe.study_id=? AND t.status IN ('queued','running','pausing','paused')
+                   AND (? OR fe.segment_seq<>?)",
+            )?;
+            let tasks = stmt
+                .query_map(
+                    params![
+                        id,
+                        saved.status != StudyStatus::Active,
+                        saved.current_segment_seq
+                    ],
+                    |r| Ok((r.get(0)?, r.get::<_, TaskStatus>(1)?, r.get(2)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let stamp = now();
+            for (tid, status, version) in tasks {
+                let next = if matches!(status, TaskStatus::Queued | TaskStatus::Paused) {
+                    TaskStatus::Cancelled
+                } else {
+                    TaskStatus::Cancelling
+                };
+                TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
+                tx.execute(
+                    "UPDATE tasks SET error_message='课题阶段推进或状态变更，自动取消在途评测' WHERE task_id=?",
+                    [tid],
+                )?;
             }
         }
         if has_table(tx, "backtest_tasks")? {

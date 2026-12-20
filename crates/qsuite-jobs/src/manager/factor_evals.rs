@@ -2,13 +2,16 @@ use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, ExecPriceMode, FactorEvalReport, NeutralizeMode};
 use qsuite_factor_store::FactorKind;
+use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{ComputeRequest, ComputeResponse, EvalSingleFactorRequest};
 use qsuite_worker_proto::{EvalGruRequest, EvalGruResponse, GruEvalTask};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use rusqlite::{OptionalExtension, params};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FactorEvalJobRecord {
     pub eval_id: String,
+    pub task_id: i64,
     pub study_id: i64,
     pub factor_id: i64,
     pub factor_name: String,
@@ -32,6 +35,7 @@ pub struct FactorEvalOverrides {
     pub ic_horizon: Option<usize>,
     pub min_list_days: Option<i32>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitFactorEval {
@@ -43,6 +47,26 @@ pub struct SubmitFactorEval {
     pub include_series: bool,
     #[serde(default)]
     pub overrides: FactorEvalOverrides,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FactorEvalTaskSpec {
+    factor_name: String,
+    effective_params: BTreeMap<String, String>,
+    eval_config: EvalConfig,
+    include_series: bool,
+}
+
+fn parse_eval_task_id(id: &str) -> Option<i64> {
+    let raw = id.strip_prefix("fe_").unwrap_or(id);
+    raw.parse::<i64>().ok().filter(|&n| n > 0)
+}
+
+fn eval_status_str(task_status: &str) -> String {
+    match task_status {
+        "completed" => "succeeded".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn f64_bits(v: f64) -> u64 {
@@ -70,28 +94,110 @@ fn locked_param_map(json_text: &str) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
+fn load_factor_eval_row(
+    conn: &rusqlite::Connection,
+    study_id: i64,
+    max_segment_seq: i32,
+    task_id: i64,
+) -> Result<Option<FactorEvalJobRecord>> {
+    let row = conn
+        .query_row(
+            "SELECT e.task_id, e.study_id, e.factor_id, e.segment_seq, e.request_json,
+                    e.result_summary_json, t.status, t.created_at, t.finished_at, t.error_message
+             FROM study_factor_eval_tasks e
+             JOIN tasks t USING(task_id)
+             WHERE e.task_id = ?1 AND e.study_id = ?2 AND e.segment_seq <= ?3",
+            params![task_id, study_id, max_segment_seq],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i32>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        task_id,
+        study_id,
+        factor_id,
+        segment_seq,
+        request_json,
+        result_summary_json,
+        status,
+        created_at,
+        finished_at,
+        error,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let spec: FactorEvalTaskSpec = serde_json::from_str(&request_json)?;
+    let report = result_summary_json
+        .as_deref()
+        .map(serde_json::from_str::<FactorEvalReport>)
+        .transpose()?;
+    Ok(Some(FactorEvalJobRecord {
+        eval_id: format!("fe_{task_id}"),
+        task_id,
+        study_id,
+        factor_id,
+        factor_name: spec.factor_name,
+        segment_seq,
+        status: eval_status_str(&status),
+        created_at,
+        finished_at,
+        error,
+        report,
+    }))
+}
+
 impl JobManager {
     pub fn get_factor_eval(&self, target: &str, id: &str) -> Result<FactorEvalJobRecord> {
+        let task_id = parse_eval_task_id(id).ok_or(JobsError::NotFound("factor evaluation"))?;
         let study = self.factor_store().resolve_study(Some(target))?;
-        self.inner
-            .factor_evals
-            .lock()
-            .unwrap()
-            .values()
-            .find(|r| {
-                r.study_id == study.id
-                    && r.eval_id == id
-                    && r.segment_seq <= study.current_segment_seq
-            })
-            .cloned()
+        let conn = self.db_pool().read();
+        load_factor_eval_row(&conn, study.id, study.current_segment_seq, task_id)?
             .ok_or(JobsError::NotFound("factor evaluation"))
     }
+
+    pub async fn cancel_factor_eval(
+        &self,
+        target: String,
+        id: String,
+    ) -> Result<FactorEvalJobRecord> {
+        self.blocking(move |m| {
+            let task_id =
+                parse_eval_task_id(&id).ok_or(JobsError::NotFound("factor evaluation"))?;
+            let study = m.factor_store().resolve_study(Some(&target))?;
+            {
+                let conn = m.db_pool().read();
+                if load_factor_eval_row(&conn, study.id, study.current_segment_seq, task_id)?
+                    .is_none()
+                {
+                    return Err(JobsError::NotFound("factor evaluation"));
+                }
+            }
+            m.cancel_current(task_id)?;
+            let conn = m.db_pool().read();
+            load_factor_eval_row(&conn, study.id, study.current_segment_seq, task_id)?
+                .ok_or(JobsError::NotFound("factor evaluation"))
+        })
+        .await
+    }
+
     pub fn submit_factor_eval(
         &self,
         target: &str,
         input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let store = self.factor_store();
         let study = store.resolve_study(Some(target))?;
         if study.status != StudyStatus::Active {
@@ -102,9 +208,10 @@ impl JobManager {
         }
         let study_id = study.id;
         let segment_seq = input.segment_seq.unwrap_or(study.current_segment_seq);
-        if segment_seq > study.current_segment_seq {
+        if segment_seq != study.current_segment_seq {
             return Err(JobsError::Conflict(format!(
-                "segment {segment_seq} is locked"
+                "segment {segment_seq} is frozen or locked; current segment is {}",
+                study.current_segment_seq
             )));
         }
         let factor = store.get_factor_in_study(Some(study_id), &input.factor)?;
@@ -173,146 +280,203 @@ impl JobManager {
         eval_config
             .validate_mode()
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let now = Utc::now();
+
         let factor_id = factor.id;
-        let record = FactorEvalJobRecord {
-            eval_id: format!("fe_{seq}_{}", now.timestamp_micros()),
+        let factor_name = factor.name.unwrap_or_else(|| factor_id.to_string());
+        let target_kind = factor.kind.to_string();
+        let spec = FactorEvalTaskSpec {
+            factor_name: factor_name.clone(),
+            effective_params,
+            eval_config,
+            include_series: input.include_series,
+        };
+        let request_json = serde_json::to_string(&spec)?;
+        let stamp = timestamp(Utc::now());
+        let task_id = self.db_pool().write_tx(|tx| {
+            let task_id = TaskStore::create_task_in(
+                tx,
+                TaskKind::FactorEval,
+                &format!("单因子评测 · {factor_name}"),
+                Some(study_id),
+                TaskPriority::Normal,
+                None,
+                &stamp,
+            )?;
+            tx.execute(
+                "INSERT INTO study_factor_eval_tasks(
+                    task_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    task_id,
+                    study_id,
+                    segment_seq,
+                    factor_id,
+                    target_kind,
+                    request_json,
+                    stamp
+                ],
+            )?;
+            Ok::<_, JobsError>(task_id)
+        })?;
+        self.wake_tasks();
+        Ok(FactorEvalJobRecord {
+            eval_id: format!("fe_{task_id}"),
+            task_id,
             study_id,
             factor_id,
-            factor_name: factor.name.unwrap_or_else(|| factor_id.to_string()),
+            factor_name,
             segment_seq,
             status: "queued".into(),
-            created_at: timestamp(now),
+            created_at: stamp,
             finished_at: None,
             error: None,
             report: None,
-        };
-        {
-            let mut jobs = self.inner.factor_evals.lock().unwrap();
-            if jobs.len() >= 256 {
-                let key = jobs
-                    .iter()
-                    .find_map(|(&k, r)| r.finished_at.is_some().then_some(k))
-                    .ok_or_else(|| JobsError::Conflict("factor evaluation queue full".into()))?;
-                jobs.remove(&key);
-            }
-            jobs.insert(seq, record.clone());
-        }
-        let manager = self.clone();
-        tokio::spawn(async move {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !manager.inner.cluster.is_serving()
-                && !*manager.inner.seed_shutdown.borrow()
-                && Instant::now() < deadline
-            {
-                sleep(Duration::from_millis(25)).await;
-            }
-            let result = manager
-                .blocking(move |m| {
-                    m.inner
-                        .factor_evals
-                        .lock()
-                        .unwrap()
-                        .get_mut(&seq)
-                        .unwrap()
-                        .status = "running".into();
-                    let request = match factor.kind {
-                        FactorKind::Gru => {
-                            let detail = store.get_factor_detail_in_study(
-                                Some(study_id),
-                                &factor_id.to_string(),
-                            )?;
-                            let spec = detail.gru_spec.ok_or_else(|| {
-                                JobsError::Invalid("missing GRU specification".into())
-                            })?;
-                            let mut blobs = Vec::new();
-                            let source = qsuite_research::gru::archived_source(
-                                spec,
-                                factor.expr_hash,
-                                &m.layout().blobs_dir(),
-                                &mut blobs,
-                            )?;
-                            ComputeRequest::EvalGru(EvalGruRequest {
-                                eval: eval_config,
-                                fp: Default::default(),
-                                task: GruEvalTask::Evaluate(Box::new(source)),
-                                blobs,
-                            })
-                        }
-                        FactorKind::Lgbm => {
-                            let detail = store.get_factor_detail_in_study(
-                                Some(study_id),
-                                &factor_id.to_string(),
-                            )?;
-                            let spec = detail.lgbm_spec.ok_or_else(|| {
-                                JobsError::Invalid("missing LightGBM specification".into())
-                            })?;
-                            qsuite_research::lgbm_eval_request(
-                                spec,
-                                factor.expr_hash,
-                                eval_config,
-                                &m.layout().blobs_dir(),
-                            )?
-                        }
-                        FactorKind::Expr => {
-                            ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
-                                spec_toml: factor.expr_toml,
-                                params: effective_params,
-                                eval_config,
-                                include_series: input.include_series,
-                            }))
-                        }
-                    };
-                    let mut report = m.with_backend(
-                        WorkloadId::FactorEval(seq),
-                        m.inner.seed_shutdown.subscribe(),
-                        Arc::default(),
-                        None,
-                        |backend| match backend
-                            .execute_request(request, &AtomicBool::new(false))
-                            .map_err(|e| JobsError::External(e.to_string()))?
-                        {
-                            ComputeResponse::SingleFactorEvaluated(out) => Ok(out.report),
-                            ComputeResponse::LgbmEvaluated(out) => Ok(out.report),
-                            ComputeResponse::EvalGru(out) => match *out {
-                                EvalGruResponse::Evaluated(report) => Ok(*report),
-                                _ => Err(JobsError::External(
-                                    "unexpected GRU evaluation response".into(),
-                                )),
-                            },
+        })
+    }
+
+    pub(super) async fn run_factor_eval(
+        &self,
+        task_id: i64,
+        ctx: &TaskContext,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let (study_id, segment_seq, factor_id, spec) = self
+            .blocking(move |m| {
+                let conn = m.db_pool().read();
+                let (study_id, segment_seq, factor_id, request_json): (i64, i32, i64, String) =
+                    conn.query_row(
+                        "SELECT study_id, segment_seq, factor_id, request_json
+                         FROM study_factor_eval_tasks WHERE task_id = ?",
+                        [task_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?
+                    .ok_or(JobsError::NotFound("factor evaluation"))?;
+                let spec: FactorEvalTaskSpec = serde_json::from_str(&request_json)?;
+                Ok((study_id, segment_seq, factor_id, spec))
+            })
+            .await?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(AtomicBool::new(false));
+        let (cancel, rx) = watch::channel(false);
+        let mut control = ctx.control_signal();
+        let work = self.blocking({
+            let stop = stop.clone();
+            let drain = drain.clone();
+            move |m| {
+                let store = m.factor_store();
+                let factor = store.get_factor_in_study(Some(study_id), &factor_id.to_string())?;
+                let request = match factor.kind {
+                    FactorKind::Gru => {
+                        let detail = store
+                            .get_factor_detail_in_study(Some(study_id), &factor_id.to_string())?;
+                        let gru_spec = detail.gru_spec.ok_or_else(|| {
+                            JobsError::Invalid("missing GRU specification".into())
+                        })?;
+                        let mut blobs = Vec::new();
+                        let source = qsuite_research::gru::archived_source(
+                            gru_spec,
+                            factor.expr_hash,
+                            &m.layout().blobs_dir(),
+                            &mut blobs,
+                        )?;
+                        ComputeRequest::EvalGru(EvalGruRequest {
+                            eval: spec.eval_config,
+                            fp: Default::default(),
+                            task: GruEvalTask::Evaluate(Box::new(source)),
+                            blobs,
+                        })
+                    }
+                    FactorKind::Lgbm => {
+                        let detail = store
+                            .get_factor_detail_in_study(Some(study_id), &factor_id.to_string())?;
+                        let lgbm_spec = detail.lgbm_spec.ok_or_else(|| {
+                            JobsError::Invalid("missing LightGBM specification".into())
+                        })?;
+                        qsuite_research::lgbm_eval_request(
+                            lgbm_spec,
+                            factor.expr_hash,
+                            spec.eval_config,
+                            &m.layout().blobs_dir(),
+                        )?
+                    }
+                    FactorKind::Expr => {
+                        ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
+                            spec_toml: factor.expr_toml,
+                            params: spec.effective_params,
+                            eval_config: spec.eval_config,
+                            include_series: spec.include_series,
+                        }))
+                    }
+                };
+                let mut report = m.with_backend(
+                    WorkloadId::FactorEval(task_id as u64),
+                    rx,
+                    drain,
+                    None,
+                    |backend| match backend
+                        .execute_request(request, &stop)
+                        .map_err(|e| JobsError::External(e.to_string()))?
+                    {
+                        ComputeResponse::SingleFactorEvaluated(out) => Ok(out.report),
+                        ComputeResponse::LgbmEvaluated(out) => Ok(out.report),
+                        ComputeResponse::EvalGru(out) => match *out {
+                            EvalGruResponse::Evaluated(report) => Ok(*report),
                             _ => Err(JobsError::External(
-                                "unexpected factor evaluation response".into(),
+                                "unexpected GRU evaluation response".into(),
                             )),
                         },
-                    )?;
-                    if !input.include_series {
-                        report.daily.clear();
-                        report.ic_series.clear();
-                    }
-                    store.save_factor_eval_in_study(
+                        _ => Err(JobsError::External(
+                            "unexpected factor evaluation response".into(),
+                        )),
+                    },
+                )?;
+                if !spec.include_series {
+                    report.daily.clear();
+                    report.ic_series.clear();
+                }
+                let report_json = serde_json::to_string(&report)?;
+                let stamp = timestamp(Utc::now());
+                m.db_pool().write_tx(|tx| {
+                    FactorStore::save_factor_eval_in_study_in(
+                        tx,
                         study_id,
                         Some(segment_seq),
                         &factor_id.to_string(),
                         &report,
                     )?;
-                    Ok(report)
-                })
-                .await;
-            let mut jobs = manager.inner.factor_evals.lock().unwrap();
-            let job = jobs.get_mut(&seq).unwrap();
-            job.finished_at = Some(timestamp(Utc::now()));
-            match result {
-                Ok(report) => {
-                    job.report = Some(report);
-                    job.status = "succeeded".into();
-                }
-                Err(e) => {
-                    job.error = Some(e.to_string());
-                    job.status = "failed".into();
-                }
+                    tx.execute(
+                        "UPDATE study_factor_eval_tasks
+                         SET result_summary_json = ?1, updated_at = ?2
+                         WHERE task_id = ?3",
+                        params![report_json, stamp, task_id],
+                    )?;
+                    Ok::<_, JobsError>(())
+                })?;
+                Ok(())
             }
         });
-        Ok(record)
+        tokio::pin!(work);
+        let result = tokio::select! {
+            result = &mut work => result,
+            _ = control_requested(&mut control) => {
+                stop.store(true, Ordering::Release);
+                cancel.send_replace(true);
+                let _ = work.await;
+                return Ok(());
+            }
+            _ = shutdown_requested(shutdown) => {
+                drain.store(true, Ordering::Release);
+                stop.store(true, Ordering::Release);
+                self.inner.cluster.changed();
+                let _ = work.await;
+                return Ok(());
+            }
+        };
+        if shutting_down(shutdown) || *control.borrow() != ControlSignal::Run {
+            return Ok(());
+        }
+        result
     }
 }

@@ -1162,6 +1162,21 @@ async fn background_tasks_lifecycle_http() {
         StatusCode::OK,
     )
     .await;
+    assert!(
+        matches!(paused["status"].as_str(), Some("pausing" | "paused")),
+        "unexpected pause status: {paused}"
+    );
+    let paused = timeout(Duration::from_secs(5), async {
+        loop {
+            let current = get(&router, &path).await;
+            if current["status"] == "paused" {
+                break current;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(paused["status"], "paused");
     assert_eq!(get(&router, &path).await, paused);
     assert_eq!(manager.status().unwrap().active_background_tasks, 0);
@@ -1383,16 +1398,7 @@ async fn curation_and_seed_http() {
     assert_eq!(queued["study_id"], study);
     let id = queued["id"].as_i64().unwrap();
     let action = format!("{history}/{id}");
-    let second = api(&router, Method::POST, &seed, None, StatusCode::OK).await;
-    assert_ne!(second["id"], id);
-    api(
-        &router,
-        Method::POST,
-        &format!("{history}/{}/cancel", second["id"]),
-        None,
-        StatusCode::OK,
-    )
-    .await;
+    api(&router, Method::POST, &seed, None, StatusCode::CONFLICT).await;
     timeout(Duration::from_secs(5), async {
         loop {
             let list = get(&router, &history).await;
@@ -1439,6 +1445,21 @@ async fn curation_and_seed_http() {
         StatusCode::OK,
     )
     .await;
+    assert!(
+        matches!(cancelled["status"].as_str(), Some("running" | "cancelled")),
+        "unexpected seed cancel status: {cancelled}"
+    );
+    let cancelled = timeout(Duration::from_secs(5), async {
+        loop {
+            let current = get(&router, &action).await;
+            if current["status"] == "cancelled" {
+                break current;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(cancelled["phase"], "cancelled");
     let new = api(
@@ -1490,8 +1511,9 @@ async fn curation_and_seed_http() {
     assert_eq!(pending["mode"], "incremental");
     timeout(Duration::from_secs(10), async {
         loop {
-            let result = get(&router, stats).await;
-            if result["last_completed_run"]["id"] == pending["id"] {
+            let run_state = get(&router, &format!("/api/curation/runs/{}", pending["id"])).await;
+            if run_state["status"] == "completed" {
+                let result = get(&router, stats).await;
                 assert!(result["active_run"].is_null());
                 assert_eq!(result["pending_factors"], 0);
                 break;
@@ -1519,7 +1541,7 @@ async fn curation_and_seed_http() {
         assert_eq!(report["evaluated_count"], report["candidates_total"]);
     }
     let list = get(&router, &history).await;
-    assert_eq!(list.as_array().unwrap().len(), 5);
+    assert_eq!(list.as_array().unwrap().len(), 4);
     assert!(!manager.layout().local_worker_config_path().exists());
     assert_eq!(list[0]["status"], "completed");
     assert_eq!(list[2]["status"], "cancelled");
@@ -3382,7 +3404,20 @@ async fn factor_set_cancel_retry_delete_and_advance_http() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(stopped["status"], "cancelled");
+    assert!(
+        matches!(stopped["status"].as_str(), Some("running" | "cancelled")),
+        "unexpected cancel status: {stopped}"
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&router, &detail).await["status"] == "cancelled" {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     let retry = api(
         &router,
         Method::POST,
@@ -3839,4 +3874,416 @@ async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_r
     child.kill().await.unwrap();
     shutdown.send_replace(true);
     scheduler.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn design03_study_completed_cancels_jobs_and_advance_warnings() {
+    let (_dir, manager, router) = study_fixture();
+    let study = api(
+        &router,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name": "d03_complete",
+            "universe": "000905.SH",
+            "neutralize": "sector",
+            "segments": [
+                { "name": "训练", "start_date": "2020-01-02", "end_date": "2025-01-02" }
+            ],
+            "phases": [
+                { "phase_kind": "factor_mining", "segment_seq": 1 }
+            ]
+        })),
+        StatusCode::CREATED,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/set-default"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let job_id = submit(&router).await;
+    let factor = api(
+        &router,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "study": study.to_string(),
+            "name": "d03_f1",
+            "toml": "[steps]\noutput = 'close'"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert!(factor["id"].is_i64());
+    let eval_job = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/factor-evals"),
+        Some(json!({ "factor": "d03_f1" })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let eval_task_id = eval_job["task_id"].as_i64().unwrap();
+
+    // Mark study Completed -> must cascade-cancel BOTH mining job AND factor_eval task!
+    api(
+        &router,
+        Method::PUT,
+        &format!("/api/studies/{study}"),
+        Some(json!({ "status": "completed" })),
+        StatusCode::OK,
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&router, &format!("/api/jobs/{job_id}")).await["status"] == "cancelled" {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&router, &format!("/api/tasks/{eval_task_id}")).await["status"] == "cancelled" {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        manager.task(job_id).unwrap().status,
+        qsuite_storage::tasks::TaskStatus::Cancelled
+    );
+
+    // Also verify GET study detail exposes active_factor_evals advance_warning on an advanceable study!
+    let adv_study = create_study(&router, "d03_adv_warn").await;
+    api(
+        &router,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "study": adv_study.to_string(),
+            "name": "d03_warn_f",
+            "toml": "[steps]\noutput = 'open'"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{adv_study}/factor-evals"),
+        Some(json!({ "factor": "d03_warn_f" })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let detail = get(&router, &format!("/api/studies/{adv_study}")).await;
+    assert!(
+        detail["advance_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "active_factor_evals"),
+        "expected active_factor_evals warning: {detail}"
+    );
+}
+
+#[tokio::test]
+async fn design03_mining_llm_reconcile_discard_and_abort() {
+    let (_dir, manager, router) = study_fixture();
+    let study = create_study(&router, "d03_reconcile").await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/set-default"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let id_resume = submit(&router).await;
+    let id_abort = submit(&router).await;
+
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            for id in [id_resume, id_abort] {
+                tx.execute(
+                    "UPDATE tasks SET status='failed', error_message='unconfirmed LLM request requires manual reconciliation' WHERE task_id=?",
+                    [id],
+                )?;
+                tx.execute(
+                    "INSERT INTO mining_requests(task_id, run_id, round_no, digest, response_json, reconcile_status) VALUES(?, 1, 1, 'abc', NULL, 'pending')",
+                    [id],
+                )?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+
+    // Discard and resume -> marks discarded and requeues!
+    let ver = get(&router, &format!("/api/tasks/{id_resume}")).await["state_version"]
+        .as_i64()
+        .unwrap();
+    let resumed = api(
+        &router,
+        Method::POST,
+        &format!("/api/jobs/{id_resume}/reconcile-llm-request"),
+        Some(json!({ "expected_state_version": ver, "action": "discard_and_resume" })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(resumed["status"], "queued");
+    let rec_status: String = manager
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT reconcile_status FROM mining_requests WHERE task_id=?",
+            [id_resume],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rec_status, "discarded");
+
+    // Abort -> marks discarded and cancels!
+    let aborted = api(
+        &router,
+        Method::POST,
+        &format!("/api/jobs/{id_abort}/reconcile-llm-request"),
+        Some(json!({ "action": "abort" })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(aborted["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn design03_curation_and_factor_eval_managed_in_tasks() {
+    let (_dir, manager, router) = study_fixture();
+    let study = create_study(&router, "d03_managed").await;
+    // 1. CLI /api/curation/run folds into managed TaskKind::Curation
+    let cur = api(
+        &router,
+        Method::POST,
+        "/api/curation/run",
+        Some(json!({ "mode": "incremental", "wait": false })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let cur_id = cur["id"].as_i64().unwrap();
+    let cur_task = get(&router, &format!("/api/tasks/{cur_id}")).await;
+    assert_eq!(cur_task["kind"], "curation");
+    // Cancel via unified background-tasks cancel endpoint and verify cancelled
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/background-tasks/{cur_id}/cancel"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&router, &format!("/api/tasks/{cur_id}")).await["status"] == "cancelled" {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. factor_eval is persisted in tasks + study_factor_eval_tasks
+    api(
+        &router,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "study": study.to_string(),
+            "name": "d03_fe",
+            "toml": "[steps]\noutput = 'close'"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let fe = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/factor-evals"),
+        Some(json!({ "factor": "d03_fe" })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let fe_id = fe["eval_id"].as_str().unwrap().to_string();
+    let fe_task_id = fe["task_id"].as_i64().unwrap();
+    assert_eq!(
+        get(&router, &format!("/api/tasks/{fe_task_id}")).await["kind"],
+        "factor_eval"
+    );
+
+    // Mark completed and verify default /api/tasks hides completed factor_eval while toggle shows it
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='completed', finished_at='2026-01-01T00:00:00Z' WHERE task_id=?",
+                [fe_task_id],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let hidden = get(&router, "/api/tasks").await;
+    assert!(
+        !hidden["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["task_id"] == fe_task_id),
+        "completed factor_eval must be hidden by default"
+    );
+    let shown = get(&router, "/api/tasks?include_short_factor_evals=true").await;
+    assert!(
+        shown["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["task_id"] == fe_task_id),
+        "include_short_factor_evals=true must include completed factor_eval"
+    );
+
+    // 3. Submit another factor_eval, then advance study -> cancels active factor_eval & forbids frozen segment eval
+    let fe2 = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/factor-evals"),
+        Some(json!({ "factor": "d03_fe" })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let fe2_task_id = fe2["task_id"].as_i64().unwrap();
+    let fe2_cancel_check = get(
+        &router,
+        &format!("/api/studies/{study}/factor-evals/{fe_id}"),
+    )
+    .await;
+    assert_eq!(fe2_cancel_check["status"], "succeeded");
+
+    // Advance study to segment 2 (create_study has segments 1, 2, 3 with FactorMining only in segment 1)
+    let multi = create_study(&router, "d03_adv").await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{multi}/set-default"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "study": multi.to_string(),
+            "name": "d03_adv_f",
+            "toml": "[steps]\noutput = 'open'"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let mining_id = submit(&router).await;
+    let adv_fe = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{multi}/factor-evals"),
+        Some(json!({ "factor": "d03_adv_f" })),
+        StatusCode::ACCEPTED,
+    )
+    .await["task_id"]
+        .as_i64()
+        .unwrap();
+    // Advance -> cancels active factor_eval + mining job
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{multi}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&router, &format!("/api/tasks/{adv_fe}")).await["status"] == "cancelled" {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&router, &format!("/api/tasks/{mining_id}")).await["status"] == "cancelled" {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Submitting factor_eval targeting frozen segment 1 must return 409 Conflict
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{multi}/factor-evals"),
+        Some(json!({ "factor": "d03_adv_f", "segment_seq": 1 })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    // AC-3.7: Retrying mining task after FactorMining phase ended must return 409 Conflict!
+    let mining_ver = get(&router, &format!("/api/tasks/{mining_id}")).await["state_version"]
+        .as_i64()
+        .unwrap();
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/tasks/{mining_id}/retry"),
+        Some(json!({ "expected_state_version": mining_ver, "op_id": "retry-after-advance" })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    // Also verify async cancel endpoint on study factor-evals
+    let cancelled_fe2 = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/factor-evals/fe_{fe2_task_id}/cancel"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        matches!(
+            cancelled_fe2["status"].as_str(),
+            Some("cancelling" | "cancelled")
+        ),
+        "unexpected factor_eval cancel status: {cancelled_fe2}"
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&router, &format!("/api/tasks/{fe2_task_id}")).await["status"] == "cancelled" {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

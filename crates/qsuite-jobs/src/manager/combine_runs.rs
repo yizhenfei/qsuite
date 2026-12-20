@@ -28,6 +28,18 @@ pub(super) struct SegmentEval {
     failures: usize,
 }
 
+#[derive(Default)]
+pub(super) struct SegmentEvalQueue {
+    pub(super) items: BTreeMap<(i64, i32), SegmentEval>,
+    pub(super) in_flight: HashMap<(i64, i32), watch::Sender<bool>>,
+}
+
+impl SegmentEvalQueue {
+    pub(super) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
 fn retry_delay(error: &FactorStoreError, failures: usize) -> Option<Duration> {
     match error {
         FactorStoreError::Storage(_) => RETRY_SECONDS
@@ -45,11 +57,9 @@ impl JobManager {
         }
         let after_run = self.factor_store().latest_study_combine_run_id()?;
         let mut queue = self.inner.pending_segment_evals.lock().unwrap();
-        if !queue
-            .iter()
-            .any(|item| item.study_id == study_id && item.segment_seq == segment_seq)
-        {
-            queue.push_back(SegmentEval {
+        let key = (study_id, segment_seq);
+        if !queue.in_flight.contains_key(&key) {
+            queue.items.entry(key).or_insert(SegmentEval {
                 study_id,
                 segment_seq,
                 after_run,
@@ -63,11 +73,13 @@ impl JobManager {
     }
 
     pub(super) fn purge_study_segment_evals(&self, study_id: i64) {
-        self.inner
-            .pending_segment_evals
-            .lock()
-            .unwrap()
-            .retain(|item| item.study_id != study_id);
+        let mut queue = self.inner.pending_segment_evals.lock().unwrap();
+        queue.items.retain(|&(sid, _), _| sid != study_id);
+        for (&(sid, _), cancel_tx) in &queue.in_flight {
+            if sid == study_id {
+                cancel_tx.send_replace(true);
+            }
+        }
     }
 
     pub(super) fn recover_pending_lgbm_evals(&self) -> Result<bool> {
@@ -106,17 +118,18 @@ impl JobManager {
         let mut queue = self.inner.pending_segment_evals.lock().unwrap();
         let mut added = false;
         for (study_id, segment_seq, after_run) in pending {
-            if !queue
-                .iter()
-                .any(|item| item.study_id == study_id && item.segment_seq == segment_seq)
-            {
-                queue.push_back(SegmentEval {
-                    study_id,
-                    segment_seq,
-                    after_run,
-                    ready_at: now,
-                    failures: 0,
-                });
+            let key = (study_id, segment_seq);
+            if !queue.in_flight.contains_key(&key) && !queue.items.contains_key(&key) {
+                queue.items.insert(
+                    key,
+                    SegmentEval {
+                        study_id,
+                        segment_seq,
+                        after_run,
+                        ready_at: now,
+                        failures: 0,
+                    },
+                );
                 added = true;
             }
         }
@@ -224,11 +237,9 @@ impl JobManager {
                 return Err(JobsError::NotFound("study combine run"));
             }
             m.cancel_current(run_id)?;
-            Ok(())
+            Ok(store.get_study_combine_run(run_id)?.run)
         })
-        .await?;
-        self.wait_control(run_id).await?;
-        Ok(self.factor_store().get_study_combine_run(run_id)?.run)
+        .await
     }
 
     pub fn stop_cancelled_combine_tasks(&self, study_id: i64) -> Result<()> {
@@ -239,31 +250,42 @@ impl JobManager {
         &self,
         now: Instant,
         next_run: Option<i64>,
-    ) -> (Option<usize>, Option<Instant>) {
+    ) -> (Option<(i64, i32)>, Option<Instant>) {
         let queue = self.inner.pending_segment_evals.lock().unwrap();
-        let ready = queue.iter().position(|segment| {
-            segment.ready_at <= now && next_run.is_none_or(|id| id > segment.after_run)
-        });
-        (ready, queue.iter().map(|seg| seg.ready_at).min())
+        let ready = queue
+            .items
+            .iter()
+            .find(|(key, segment)| {
+                !queue.in_flight.contains_key(key)
+                    && segment.ready_at <= now
+                    && next_run.is_none_or(|id| id > segment.after_run)
+            })
+            .map(|(&key, _)| key);
+        (ready, queue.items.values().map(|seg| seg.ready_at).min())
     }
 
     pub(super) async fn evaluate_segment(
         &self,
-        index: usize,
+        key: (i64, i32),
         shutdown: &mut watch::Receiver<bool>,
     ) {
-        let (study_id, segment_seq) = {
-            let queue = self.inner.pending_segment_evals.lock().unwrap();
-            let segment = &queue[index];
-            (segment.study_id, segment.segment_seq)
+        let (mut segment, mut purged_rx, backend_cancel_tx, backend_cancel_rx) = {
+            let mut queue = self.inner.pending_segment_evals.lock().unwrap();
+            let Some(segment) = queue.items.remove(&key) else {
+                return;
+            };
+            let (purged_tx, purged_rx) = watch::channel(false);
+            let (backend_cancel_tx, backend_cancel_rx) = watch::channel(false);
+            queue.in_flight.insert(key, purged_tx);
+            (segment, purged_rx, backend_cancel_tx, backend_cancel_rx)
         };
-        let rx = shutdown.clone();
+        let (study_id, segment_seq) = (segment.study_id, segment.segment_seq);
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let work = self.blocking(move |m| {
             m.with_backend(
                 WorkloadId::SegmentLgbmEval(study_id, segment_seq),
-                rx,
+                backend_cancel_rx,
                 Arc::default(),
                 None,
                 |backend| {
@@ -283,14 +305,25 @@ impl JobManager {
             result = &mut work => result,
             _ = shutdown_requested(shutdown) => {
                 stop.store(true, Ordering::Release);
+                backend_cancel_tx.send_replace(true);
+                work.await
+            }
+            _ = shutdown_requested(&mut purged_rx) => {
+                stop.store(true, Ordering::Release);
+                backend_cancel_tx.send_replace(true);
                 work.await
             }
         };
-        if shutting_down(shutdown) {
+        let purged = *purged_rx.borrow();
+        let mut queue = self.inner.pending_segment_evals.lock().unwrap();
+        queue.in_flight.remove(&key);
+        if purged {
             return;
         }
-        let mut queue = self.inner.pending_segment_evals.lock().unwrap();
-        let mut segment = queue.remove(index).expect("scheduled segment");
+        if shutting_down(shutdown) {
+            queue.items.entry(key).or_insert(segment);
+            return;
+        }
         let error = match result {
             Ok(Ok(_)) => return,
             Ok(Err(error)) => error,
@@ -300,7 +333,7 @@ impl JobManager {
         if let Some(delay) = retry_delay(&error, segment.failures) {
             segment.failures += 1;
             segment.ready_at = Instant::now() + delay;
-            queue.push_back(segment);
+            queue.items.entry(key).or_insert(segment);
         }
     }
 
@@ -361,7 +394,7 @@ impl JobManager {
                         abort.send_replace(true);flag.store(true,Ordering::Release);work.await
                     }
                 };
-        if shutting_down(shutdown) {
+        if shutting_down(shutdown) || *control.borrow() != ControlSignal::Run {
             return Ok(None);
         }
         let error = match result {
@@ -379,5 +412,53 @@ impl JobManager {
             Ok(delay.filter(|_| saved.status == Status::Running))
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_eval_queue_purges_study_without_index_shift_or_losing_siblings() {
+        let mut q = SegmentEvalQueue::default();
+        let now = Instant::now();
+        for sid in [10_i64, 20, 30] {
+            q.items.insert(
+                (sid, 2),
+                SegmentEval {
+                    study_id: sid,
+                    segment_seq: 2,
+                    after_run: 0,
+                    ready_at: now,
+                    failures: 0,
+                },
+            );
+        }
+        // Move (20, 2) into in-flight as if evaluate_segment popped it.
+        q.items.remove(&(20, 2)).unwrap();
+        let (tx_b, rx_b) = watch::channel(false);
+        q.in_flight.insert((20, 2), tx_b);
+
+        // Purge study 10 (queued) and study 20 (in-flight).
+        for sid in [10_i64, 20] {
+            q.items.retain(|&(s, _), _| s != sid);
+            for (&(s, _), cancel_tx) in &q.in_flight {
+                if s == sid {
+                    cancel_tx.send_replace(true);
+                }
+            }
+        }
+
+        assert!(
+            *rx_b.borrow(),
+            "in-flight study B must be signalled to cancel"
+        );
+        assert!(!q.items.contains_key(&(10, 2)));
+        assert!(!q.items.contains_key(&(20, 2)));
+        assert!(
+            q.items.contains_key(&(30, 2)),
+            "sibling study C must remain intact"
+        );
     }
 }

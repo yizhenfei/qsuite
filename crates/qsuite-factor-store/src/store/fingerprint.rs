@@ -4,6 +4,23 @@ use qsuite_factor_types::eval::FactorFingerprint;
 use std::io::{Read, Write};
 
 impl FactorStore {
+    pub fn prepare_fingerprint_blob(&self, fp: &FactorFingerprint) -> Result<String> {
+        Self::prepare_fingerprint_blob_in(&self.blobs_dir(), fp)
+    }
+
+    pub fn prepare_fingerprint_blob_in(blobs_dir: &Path, fp: &FactorFingerprint) -> Result<String> {
+        if fp.sample_days.checked_mul(fp.security_count) != Some(fp.data.len()) {
+            return Err(FactorStoreError::InvalidInput(
+                "fingerprint dimensions do not match its data length".into(),
+            ));
+        }
+        let bytes = fp.data.iter().map(|&b| b as u8).collect::<Vec<u8>>();
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&bytes)?;
+        let blob = encoder.finish()?;
+        Ok(qsuite_storage::blobs::put_blob(blobs_dir, &blob)?)
+    }
+
     pub fn upsert_fingerprint(&self, factor_id: i64, fp: &FactorFingerprint) -> Result<()> {
         self.upsert_fingerprints(&[(factor_id, fp)])
     }
@@ -12,12 +29,22 @@ impl FactorStore {
         if batch.is_empty() {
             return Ok(());
         }
-        self.write_tx(|tx| Self::write_fingerprints(tx, &self.blobs_dir(), batch))
+        let blobs_dir = self.blobs_dir();
+        let mut prepared = Vec::with_capacity(batch.len());
+        for &(factor_id, fp) in batch {
+            let sha = Self::prepare_fingerprint_blob_in(&blobs_dir, fp)?;
+            prepared.push((factor_id, fp, sha));
+        }
+        let refs: Vec<(i64, &FactorFingerprint, &str)> = prepared
+            .iter()
+            .map(|(id, fp, sha)| (*id, *fp, sha.as_str()))
+            .collect();
+        self.write_tx(|tx| Self::write_prepared_fingerprints_in(tx, &refs))
     }
-    pub(super) fn write_fingerprints(
+
+    pub fn write_prepared_fingerprints_in(
         tx: &Connection,
-        blobs_dir: &Path,
-        batch: &[(i64, &FactorFingerprint)],
+        batch: &[(i64, &FactorFingerprint, &str)],
     ) -> Result<()> {
         let mut stmt = tx.prepare(
             "INSERT INTO factor_fingerprints (
@@ -35,17 +62,12 @@ impl FactorStore {
                 coverage_ratio = excluded.coverage_ratio,
                 blob_sha256 = excluded.blob_sha256",
         )?;
-        for &(factor_id, fp) in batch {
+        for &(factor_id, fp, blob_sha256) in batch {
             if fp.sample_days.checked_mul(fp.security_count) != Some(fp.data.len()) {
                 return Err(FactorStoreError::InvalidInput(
                     "fingerprint dimensions do not match its data length".into(),
                 ));
             }
-            let bytes = fp.data.iter().map(|&b| b as u8).collect::<Vec<u8>>();
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-            encoder.write_all(&bytes)?;
-            let blob = encoder.finish()?;
-
             stmt.execute(params![
                 factor_id,
                 fp.fp_config_hash,
@@ -57,12 +79,29 @@ impl FactorStore {
                 fp.sample_days,
                 fp.security_count,
                 fp.coverage_ratio,
-                qsuite_storage::blobs::put_blob(blobs_dir, &blob)?,
+                blob_sha256,
                 now(),
             ])?;
         }
 
         Ok(())
+    }
+
+    pub(super) fn write_fingerprints(
+        tx: &Connection,
+        blobs_dir: &Path,
+        batch: &[(i64, &FactorFingerprint)],
+    ) -> Result<()> {
+        let mut prepared = Vec::with_capacity(batch.len());
+        for &(factor_id, fp) in batch {
+            let sha = Self::prepare_fingerprint_blob_in(blobs_dir, fp)?;
+            prepared.push((factor_id, fp, sha));
+        }
+        let refs: Vec<(i64, &FactorFingerprint, &str)> = prepared
+            .iter()
+            .map(|(id, fp, sha)| (*id, *fp, sha.as_str()))
+            .collect();
+        Self::write_prepared_fingerprints_in(tx, &refs)
     }
 
     pub fn list_accepted_fingerprints(

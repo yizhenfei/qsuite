@@ -265,7 +265,10 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
       openGru(gruParam, '无法加载神经挖掘任务');
     } else {
       api.job(taskParam, controller.signal).then(job => {
-        if (!controller.signal.aborted) setSelected(job);
+        if (controller.signal.aborted) return;
+        setKind('all');
+        onTabChange(job.status === 'running' ? 'running' : job.status === 'queued' ? 'queued' : 'ended');
+        setSelected(job);
       }).catch(() => {
         if (!controller.signal.aborted) openGru(taskParam, '无法加载挖掘任务');
       });

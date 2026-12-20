@@ -162,17 +162,22 @@ impl FactorStore {
         input: CreateMiningAttemptInput<'_>,
     ) -> Result<MiningAttemptRecord> {
         self.require_database(&format!("mining run #{}", input.run_id))?;
-        self.write_tx(|conn| {
-            Ok(conn.query_row(
-                "INSERT INTO mining_attempts (run_id,round_no,candidate_index,factor_id,expr_hash,hypothesis,
-                 raw_expr_toml,repair_count,outcome,diagnostic_json,created_at,canonical_hash)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) RETURNING *",
-                params![input.run_id, input.round_no, input.candidate_index, input.factor_id, input.expr_hash,
-                    input.hypothesis, input.raw_expr_toml, input.repair_count,
-                    input.outcome.to_string(), input.diagnostic_json, now(), input.canonical_hash],
-                MiningAttemptRecord::read,
-            )?)
-        })
+        self.write_tx(|conn| Self::record_mining_attempt_in(conn, input))
+    }
+
+    pub fn record_mining_attempt_in(
+        conn: &Connection,
+        input: CreateMiningAttemptInput<'_>,
+    ) -> Result<MiningAttemptRecord> {
+        Ok(conn.query_row(
+            "INSERT INTO mining_attempts (run_id,round_no,candidate_index,factor_id,expr_hash,hypothesis,
+             raw_expr_toml,repair_count,outcome,diagnostic_json,created_at,canonical_hash)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) RETURNING *",
+            params![input.run_id, input.round_no, input.candidate_index, input.factor_id, input.expr_hash,
+                input.hypothesis, input.raw_expr_toml, input.repair_count,
+                input.outcome.to_string(), input.diagnostic_json, now(), input.canonical_hash],
+            MiningAttemptRecord::read,
+        )?)
     }
     pub fn list_mining_attempts(&self, run_id: i64) -> Result<Vec<MiningAttemptRecord>> {
         let Some(conn) = self.open_ro_if_exists()? else {

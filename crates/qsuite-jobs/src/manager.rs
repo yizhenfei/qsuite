@@ -49,7 +49,10 @@ mod monitor;
 mod strategies;
 mod tasks;
 pub use TaskManager as JobManager;
-pub use tasks::{ControlSignal, TaskCapabilities, TaskContext, TaskExecutor, TaskOutcome};
+pub use tasks::{
+    ControlSignal, MiningLlmReconcileAction, TaskCapabilities, TaskContext, TaskExecutor,
+    TaskOutcome,
+};
 mod curation;
 mod factor_sets;
 mod seed_runs;
@@ -78,12 +81,9 @@ struct Inner {
     recovered: std::sync::atomic::AtomicUsize,
     bt_changes: watch::Sender<()>,
     compile_lock: tokio::sync::Mutex<()>,
-    factor_evals: Mutex<BTreeMap<u64, FactorEvalJobRecord>>,
-    pending_segment_evals: Mutex<std::collections::VecDeque<combine_runs::SegmentEval>>,
+    pending_segment_evals: Mutex<combine_runs::SegmentEvalQueue>,
     combine_changed: Notify,
     seed_shutdown: watch::Sender<bool>,
-    direct_runner: Arc<tokio::sync::Mutex<()>>,
-    direct_drain: Arc<std::sync::atomic::AtomicBool>,
     cancellation: watch::Sender<()>,
     retry_seq: std::sync::atomic::AtomicU64,
     retry_signal: watch::Sender<(i64, u64)>,
@@ -472,12 +472,9 @@ impl JobManager {
                 recovered: Default::default(),
                 bt_changes: watch::channel(()).0,
                 compile_lock: Default::default(),
-                factor_evals: Default::default(),
                 pending_segment_evals: Default::default(),
                 combine_changed: Notify::new(),
                 seed_shutdown: watch::channel(false).0,
-                direct_runner: Default::default(),
-                direct_drain: Default::default(),
                 cancellation: watch::channel(()).0,
                 retry_seq: std::sync::atomic::AtomicU64::new(0),
                 retry_signal: watch::channel((0, 0)).0,
@@ -1120,7 +1117,10 @@ impl JobManager {
                 Vec::new()
             };
             let updated = FactorStore::update_study_in(tx, target, input)?;
-            let cancelled = if input.status == Some(StudyStatus::Voided) {
+            let cancelled = if input
+                .status
+                .is_some_and(|status| status != StudyStatus::Active)
+            {
                 Store::cancel_study_jobs_in(tx, updated.id).map_err(jobs_err_to_factor_store_err)?
             } else {
                 Vec::new()
@@ -1275,9 +1275,6 @@ impl JobManager {
             .daemon
             .store(true, std::sync::atomic::Ordering::Release);
         self.inner.seed_shutdown.send_replace(false);
-        self.inner
-            .direct_drain
-            .store(false, std::sync::atomic::Ordering::Release);
         self.blocking(|m| m.recover_running_jobs()).await?;
         let mut listeners = self.inner.cluster.serve().await?;
         let mut services = JoinSet::new();
@@ -1292,14 +1289,10 @@ impl JobManager {
         let result = self.dispatch(shutdown, false).await;
         self.inner.seed_shutdown.send_replace(true);
         self.inner.autoscaler.interrupt();
-        self.inner
-            .direct_drain
-            .store(true, std::sync::atomic::Ordering::Release);
         self.inner.cluster.changed();
         while let Some(result) = services.join_next().await {
             report_task(result);
         }
-        let _direct = self.inner.direct_runner.lock().await;
         self.inner.cluster.shutdown().await;
         listeners.shutdown().await;
         self.inner

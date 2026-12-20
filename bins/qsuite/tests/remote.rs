@@ -361,6 +361,54 @@ fn factors() {
     );
     assert!(err.as_str().unwrap().contains("timeout"));
 }
+
+#[test]
+fn backtest_cancel_and_poll_ready_paused() {
+    let m = Mock::new();
+    let (v, _) = m.run(
+        "backtest cancel 77 --study s",
+        vec![(
+            "POST /studies/s/backtest-tasks/77/cancel",
+            json!({"id":77,"status":"cancelling"}),
+        )],
+    );
+    assert_eq!(v["status"], "cancelling");
+
+    // Poll recognizes both "ready" (FactorSet) and "paused" (BackgroundTask) as non-error completions.
+    let (v_ready, _) = m.run(
+        "factor eval a --study s --wait",
+        vec![
+            (
+                "POST /studies/s/factor-evals",
+                json!({"eval_id":"fe_1","status":"queued"}),
+            ),
+            (
+                "GET /studies/s/factor-evals/fe_1",
+                json!({"status":"ready","report":{}}),
+            ),
+        ],
+    );
+    assert_eq!(v_ready["status"], "ready");
+
+    let (v_paused, _) = m.run(
+        "factor eval a --study s --wait",
+        vec![
+            (
+                "POST /studies/s/factor-evals",
+                json!({"eval_id":"fe_2","status":"queued"}),
+            ),
+            (
+                "GET /studies/s/factor-evals/fe_2",
+                json!({"status":"pausing"}),
+            ),
+            (
+                "GET /studies/s/factor-evals/fe_2",
+                json!({"status":"paused","report":{}}),
+            ),
+        ],
+    );
+    assert_eq!(v_paused["status"], "paused");
+}
 #[test]
 fn backtest() {
     let m = Mock::new();

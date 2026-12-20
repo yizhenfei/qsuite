@@ -182,20 +182,19 @@ impl JobManager {
     }
     pub async fn cancel_gru_run(&self, target: String, id: i64) -> Result<Run> {
         self.blocking(move |m| {
-            let mut db = m.db_pool().read();
-            let tx = db.transaction()?;
-            let study = FactorStore::resolve_study_in(&tx, Some(&target))?;
-            let run = FactorStore::gru_run_in(&tx, study.id, id)?;
-            if !matches!(run.status, Status::Running | Status::Queued) {
-                return Err(JobsError::Conflict("GRU run has ended".into()));
+            {
+                let mut db = m.db_pool().read();
+                let tx = db.transaction()?;
+                let study = FactorStore::resolve_study_in(&tx, Some(&target))?;
+                let run = FactorStore::gru_run_in(&tx, study.id, id)?;
+                if !matches!(run.status, Status::Running | Status::Queued) {
+                    return Err(JobsError::Conflict("GRU run has ended".into()));
+                }
             }
-            Ok(())
+            m.cancel_current(id)?;
+            Ok(m.factor_store().get_gru_mining_run(id)?)
         })
-        .await?;
-        self.cancel_current(id)?;
-        self.wait_control(id).await?;
-        self.blocking(move |m| Ok(m.factor_store().get_gru_mining_run(id)?))
-            .await
+        .await
     }
 
     pub(super) async fn run_gru(

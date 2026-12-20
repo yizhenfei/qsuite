@@ -29,12 +29,12 @@ macro_rules! task_enum {
 
 task_enum!(BackgroundTaskKind { FactorCuration => "factor_curation" });
 task_enum!(BackgroundTaskStatus {
-    Queued => "queued", Running => "running", Paused => "paused",
-    Completed => "completed", Failed => "failed", Cancelled => "cancelled",
+    Queued => "queued", Running => "running", Pausing => "pausing", Paused => "paused",
+    Cancelling => "cancelling", Completed => "completed", Failed => "failed", Cancelled => "cancelled",
 });
 task_enum!(BackgroundTaskFilter {
-    Active => "active", Queued => "queued", Running => "running", Paused => "paused",
-    Completed => "completed", Failed => "failed", Cancelled => "cancelled",
+    Active => "active", Queued => "queued", Running => "running", Pausing => "pausing", Paused => "paused",
+    Cancelling => "cancelling", Completed => "completed", Failed => "failed", Cancelled => "cancelled",
 });
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -138,4 +138,6 @@ pub(crate) struct Checkpoint {
     pub initialized: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wave: Option<WaveBase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<i64>,
 }

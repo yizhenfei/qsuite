@@ -1029,7 +1029,7 @@ export interface StudySeedReport {
 }
 
 export type BackgroundTaskKind = 'factor_curation';
-export type BackgroundTaskStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+export type BackgroundTaskStatus = 'queued' | 'running' | 'pausing' | 'paused' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
 export type BackgroundTaskFilter = 'active' | BackgroundTaskStatus;
 
 export interface BackgroundTaskCounts {

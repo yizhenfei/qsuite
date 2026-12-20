@@ -97,6 +97,17 @@ impl Drop for PooledReader<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskWriteFence {
+    /// Default mutating fence: only allows `status IN ('running', 'pausing')`, forbidding
+    /// cancelling tasks from writing new business artifacts (factors, models, evaluations).
+    ActiveMutating,
+    /// Controlled finalization/audit fence: allows `status IN ('running', 'pausing', 'cancelling')`
+    /// solely for recording already-incurred external side effects (billed LLM response),
+    /// accumulating `active_ms`, or cleaning up wave state during shutdown/cancellation.
+    FinalizeOrAudit,
+}
+
 impl SqlitePool {
     pub fn open(
         path: impl AsRef<Path>,
@@ -183,10 +194,33 @@ impl SqlitePool {
         &self,
         work: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
+        self.write_tx_with_fence(TaskWriteFence::ActiveMutating, work)
+    }
+
+    pub fn write_tx_finalizing<T, E: From<rusqlite::Error>>(
+        &self,
+        work: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.write_tx_with_fence(TaskWriteFence::FinalizeOrAudit, work)
+    }
+
+    pub fn write_tx_with_fence<T, E: From<rusqlite::Error>>(
+        &self,
+        fence: TaskWriteFence,
+        work: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
         self.with_writer(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some((id,epoch)) = self.1 {
-                tx.query_row("SELECT 1 FROM tasks WHERE task_id=? AND run_epoch=? AND status IN ('running','pausing')",[id,epoch], |_| Ok(()))?;
+            if let Some((id, epoch)) = self.1 {
+                let sql = match fence {
+                    TaskWriteFence::ActiveMutating => {
+                        "SELECT 1 FROM tasks WHERE task_id=? AND run_epoch=? AND status IN ('running','pausing')"
+                    }
+                    TaskWriteFence::FinalizeOrAudit => {
+                        "SELECT 1 FROM tasks WHERE task_id=? AND run_epoch=? AND status IN ('running','pausing','cancelling')"
+                    }
+                };
+                tx.query_row(sql, [id, epoch], |_| Ok(()))?;
             }
             let out = work(&tx)?;
             tx.commit()?;

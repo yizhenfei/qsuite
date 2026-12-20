@@ -858,6 +858,18 @@ fn initialize(
     qsuite_storage::tasks::migrate_task_schema(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("task_runtime.sql"))?;
+    if !tx
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('mining_requests') WHERE name='reconcile_status'",
+        )?
+        .exists([])?
+    {
+        tx.execute_batch(
+            "ALTER TABLE mining_requests ADD COLUMN reconcile_status TEXT NOT NULL DEFAULT 'pending' CHECK (reconcile_status IN ('pending','confirmed','discarded'));
+             ALTER TABLE mining_requests ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+             UPDATE mining_requests SET reconcile_status='confirmed' WHERE response_json IS NOT NULL AND reconcile_status='pending';",
+        )?;
+    }
     let rate = effective_usd_to_cny(&tx);
     let cny_jobs = tx
         .prepare(
@@ -1536,7 +1548,7 @@ impl Store {
     }
 
     pub(crate) fn finish_child(&self, id: i64, active_ms: u64) -> Result<()> {
-        self.pool.write_tx(move |tx| {
+        self.pool.write_tx_finalizing(move |tx| {
             tx.execute(
                 "UPDATE jobs SET current_pid = NULL, active_ms = max(active_ms, ?2),
                 updated_at = ?3 WHERE task_id = ?1",

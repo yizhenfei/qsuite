@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from '../api/client';
+import { api, request, write } from '../api/client';
 import type {
   BackgroundTask, BackgroundTaskCounts, BackgroundTaskPage, BackgroundTaskStatus, CurationRunMode,
 } from '../api/types';
@@ -22,7 +22,9 @@ const tabLabels: Record<TaskTab, string> = {
 const statusSpecs: Record<BackgroundTaskStatus, { label: string; tone: string; barTone: 'blue' | 'green' | 'amber' | 'red' | 'muted' }> = {
   queued: { label: '排队中', tone: 'muted', barTone: 'blue' },
   running: { label: '进行中', tone: 'green', barTone: 'blue' },
+  pausing: { label: '正在暂停', tone: 'amber', barTone: 'amber' },
   paused: { label: '已暂停', tone: 'amber', barTone: 'amber' },
+  cancelling: { label: '正在取消', tone: 'muted', barTone: 'muted' },
   completed: { label: '已完成', tone: 'green', barTone: 'green' },
   failed: { label: '失败', tone: 'red', barTone: 'red' },
   cancelled: { label: '已取消', tone: 'muted', barTone: 'muted' },
@@ -122,7 +124,7 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
     const prev = trackedActive.current;
     const next = new Set<number>();
     for (const item of pageData.items) {
-      if (item.status === 'queued' || item.status === 'running') {
+      if (item.status === 'queued' || item.status === 'running' || item.status === 'pausing' || item.status === 'cancelling') {
         next.add(item.id);
       } else if (prev.has(item.id)) {
         if (item.status === 'completed') {
@@ -167,7 +169,7 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
         : action === 'resume'
           ? await api.resumeBackgroundTask(id)
           : await api.cancelBackgroundTask(id);
-      if (updated.status === 'queued' || updated.status === 'running') {
+      if (updated.status === 'queued' || updated.status === 'running' || updated.status === 'pausing' || updated.status === 'cancelling') {
         trackedActive.current.add(updated.id);
         setFastPoll(true);
       } else {
@@ -175,8 +177,33 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
       }
       setRevision((v) => v + 1);
       refreshStatus();
-      const verb = action === 'pause' ? '已暂停' : action === 'resume' ? '已从断点继续' : '已取消';
+      const verb = action === 'pause'
+        ? (updated.status === 'pausing' ? '正在暂停' : '已暂停')
+        : action === 'resume'
+          ? '已从断点继续'
+          : (updated.status === 'cancelling' ? '正在取消' : '已取消');
       notify(`任务 #${id} ${verb}`, action === 'cancel' ? 'muted' : action === 'pause' ? 'amber' : 'green');
+    } catch (cause) {
+      setActionError(`任务 #${id} · ${errorMessage(cause)}`);
+    } finally {
+      setActingId(undefined);
+    }
+  }
+
+  async function retryTask(id: number) {
+    setActingId(id);
+    setActionError(undefined);
+    try {
+      const task = await request<{ state_version: number }>(`/tasks/${id}`);
+      const retried = await write<{ task_id: number }>(`/tasks/${id}/retry`, 'POST', {
+        expected_state_version: task.state_version,
+        op_id: `bg-retry-${id}-${Date.now()}`,
+      });
+      trackedActive.current.add(retried.task_id);
+      setFastPoll(true);
+      setRevision((v) => v + 1);
+      refreshStatus();
+      notify(`已重新提交治理任务（#${retried.task_id}）`, 'green');
     } catch (cause) {
       setActionError(`任务 #${id} · ${errorMessage(cause)}`);
     } finally {
@@ -330,16 +357,25 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
                   <td className="nowrap">
                     <div className="row-buttons">
                       {task.status === 'running' && (
-                        <button type="button" className="button" disabled={actingId !== undefined}
-                          onClick={() => void controlTask(task.id, 'pause')}>
-                          {rowBusy ? '暂停中…' : '暂停'}
-                        </button>
+                        <>
+                          <button type="button" className="button" disabled={actingId !== undefined}
+                            onClick={() => void controlTask(task.id, 'pause')}>
+                            {rowBusy ? '处理中…' : '暂停'}
+                          </button>
+                          <button type="button" className="button muted" disabled={actingId !== undefined}
+                            onClick={() => void controlTask(task.id, 'cancel')}>
+                            取消
+                          </button>
+                        </>
                       )}
                       {task.status === 'queued' && (
                         <button type="button" className="button muted" disabled={actingId !== undefined}
                           onClick={() => void controlTask(task.id, 'cancel')}>
                           {rowBusy ? '处理中…' : '取消'}
                         </button>
+                      )}
+                      {(task.status === 'pausing' || task.status === 'cancelling') && (
+                        <span className="muted">{statusSpecs[task.status].label}…</span>
                       )}
                       {task.status === 'paused' && (
                         <>
@@ -355,8 +391,8 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
                       )}
                       {task.status === 'failed' && (
                         <button type="button" className="button primary" disabled={actingId !== undefined}
-                          onClick={() => void controlTask(task.id, 'resume')}>
-                          {rowBusy ? '处理中…' : '继续'}
+                          onClick={() => void retryTask(task.id)}>
+                          {rowBusy ? '处理中…' : '重试'}
                         </button>
                       )}
                       {(task.status === 'completed' || task.status === 'cancelled') && (

@@ -15,7 +15,16 @@ import {
   useRead,
 } from './ConsoleUI';
 
-const kinds = { mining: '挖掘', gru: '神经挖掘', curation: '治理', seed: '同步', factor_set: '建集', combine: '组合', backtest: '回测' };
+const kinds = {
+  mining: '挖掘',
+  gru: '神经挖掘',
+  curation: '治理',
+  seed: '同步',
+  factor_set: '建集',
+  combine: '组合',
+  backtest: '回测',
+  factor_eval: '单因子评测',
+};
 const priorities: Record<number, string> = { 4: '高', 2: '普通', 1: '低' };
 const pages = {
   mining: 'mining-jobs',
@@ -25,6 +34,7 @@ const pages = {
   gru: 'mining-jobs',
   combine: 'combine-jobs',
   backtest: 'backtest-runs',
+  factor_eval: 'mining-factors',
 };
 interface Task {
   task_id: number;
@@ -91,17 +101,24 @@ function Detail({ t, open, command }: { t: Task; open: Open; command: ReturnType
       if (result.task_id !== t.task_id) open(result.task_id);
     });
   }
-  const business =
-    t.kind === 'curation' ? '/curation' : t.study_id ? '/studies/' + t.study_id + '/' + pages[t.kind] : '/studies';
-  const href = business + (t.kind === 'gru' ? '?gru=' : '?task=') + t.task_id;
+  const business = t.kind === 'curation'
+    ? '/curation'
+    : t.study_id
+      ? '/studies/' + t.study_id + '/' + pages[t.kind]
+      : null;
+  const href = business
+    ? business + (t.kind === 'gru' ? '?gru=' : t.kind === 'factor_eval' ? '' : '?task=' + t.task_id)
+    : null;
   return (
     <>
       <Stats values={stats(t)} />
       <div className="toolbar-actions">
         <span>提交于 {dateLabel(t.created_at)}</span>
-        <a className="text-button" href={href}>
-          查看{kinds[t.kind]}详情
-        </a>
+        {href && (
+          <a className="text-button" href={href}>
+            查看{kinds[t.kind]}详情
+          </a>
+        )}
       </div>
       <div className="toolbar-actions">
         优先级
@@ -173,11 +190,13 @@ function useFilters(initial: Record<string, string>) {
 }
 export function TaskCenter({ id, open }: { id?: number; open: Open }) {
   const command = useCommand();
+  const [showShortEvals, setShowShortEvals] = useState(false);
   const f = useFilters({ status: '', kind: '', study_id: '', priority: '', q: '' });
   const global = useRead<Page>('/tasks?limit=1', command.revision);
   const settings = useRead<{ max_active_tasks: number }>('/settings/site');
   const alerts = useRead<{ items: unknown[] }>('/alerts?status=active&limit=1');
   f.params.set('limit', String(size));
+  if (showShortEvals) f.params.set('include_short_factor_evals', 'true');
   const q = useRead<Page>('/tasks?' + f.params, command.revision, 5000);
   const c = global.data?.status_counts;
   const navigate: Open = (v) => {
@@ -206,6 +225,17 @@ export function TaskCenter({ id, open }: { id?: number; open: Open }) {
         <Filter name="状态" options={statuses} {...f.bind('status')} />
         {f.input('study_id', '课题编号', true)}
         <Filter name="优先级" options={priorities} {...f.bind('priority')} />
+        <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={showShortEvals}
+            onChange={(e) => {
+              f.change(0);
+              setShowShortEvals(e.target.checked);
+            }}
+          />
+          显示已完成单因子评测
+        </label>
         <span className="muted">共 {q.data?.total ?? '—'} 项</span>
       </div>
       <ErrorText message={q.error || global.error || settings.error || alerts.error} />

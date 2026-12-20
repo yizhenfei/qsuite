@@ -568,7 +568,7 @@ fn resource_update_waits_for_last_batch_and_cannot_be_resumed() {
             Pending {
                 load: None,
                 progress_tx: None,
-                workload: WorkloadId::CurationRun(1),
+                workload: WorkloadId::SegmentLgbmEval(1, 1),
                 reply,
             },
         );
@@ -602,7 +602,7 @@ fn resource_update_waits_for_last_batch_and_cannot_be_resumed() {
 fn backend(c: &Arc<WorkerCluster>) -> ClusterComputeBackend {
     ClusterComputeBackend::new(
         c.clone(),
-        WorkloadId::CurationRun(1),
+        WorkloadId::SegmentLgbmEval(1, 1),
         watch::channel(false).1,
         Arc::default(),
     )

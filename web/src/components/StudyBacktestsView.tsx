@@ -56,7 +56,9 @@ export default function StudyBacktestsView({ study, onCompare, openLibrary }: {
   const [selected, setSelected] = useState<number[]>([]);
   const [creating, setCreating] = useState(false);
   const [run, setRun] = useState<number>();
-  const [logs, setLogs] = useState<number | undefined>(() => Number(new URLSearchParams(location.search).get('task')) || undefined);
+  const linkedTaskId = Number(new URLSearchParams(location.search).get('task')) || undefined;
+  const handledLinkedTask = useRef<number>();
+  const [logs, setLogs] = useState<number | undefined>();
   const [error, setError] = useState('');
   const [poll, setPoll] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -66,6 +68,17 @@ export default function StudyBacktestsView({ study, onCompare, openLibrary }: {
   const runs = useQuery(useCallback((signal: AbortSignal) =>
     api.studyBacktests(id, { q, segment_seq: segment, offset, limit: 50 }, signal), [id, segment, q, offset]), { refresh });
   const previous = useRef<BacktestTaskRecord[]>();
+  useEffect(() => {
+    if (!linkedTaskId || handledLinkedTask.current === linkedTaskId || !tasks.data) return;
+    handledLinkedTask.current = linkedTaskId;
+    const matched = tasks.data.find(t => t.id === linkedTaskId);
+    if (matched?.status === 'completed' && matched.run_id != null) {
+      setRun(matched.run_id);
+      setLogs(undefined);
+    } else {
+      setLogs(linkedTaskId);
+    }
+  }, [linkedTaskId, tasks.data]);
   useEffect(() => {
     const list = tasks.data;
     if (!list) return;

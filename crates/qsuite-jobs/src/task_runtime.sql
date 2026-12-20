@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS mining_requests(
     round_no INTEGER NOT NULL,
     digest TEXT NOT NULL,
     response_json TEXT,
+    reconcile_status TEXT NOT NULL DEFAULT 'pending' CHECK (reconcile_status IN ('pending','confirmed','discarded')),
+    updated_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(task_id,run_id,round_no)
 );
 CREATE TRIGGER IF NOT EXISTS task_status_event AFTER UPDATE OF status ON tasks

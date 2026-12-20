@@ -85,13 +85,11 @@ impl JobManager {
         run_id: i64,
     ) -> Result<StudySeedRunRecord> {
         self.blocking(move |m| {
-            m.seed_store_for_target(&target, run_id)?;
+            let store = m.seed_store_for_target(&target, run_id)?;
             m.cancel_current(run_id)?;
-            Ok(())
+            Ok(store.get_study_seed_run(run_id)?)
         })
-        .await?;
-        self.wait_control(run_id).await?;
-        Ok(self.factor_store().get_study_seed_run(run_id)?)
+        .await
     }
 
     pub async fn retry_study_seed_run(
@@ -169,7 +167,7 @@ impl JobManager {
                 work.await
             }
         };
-        if shutting_down(shutdown) {
+        if shutting_down(shutdown) || *control.borrow() != ControlSignal::Run {
             return Ok(None);
         }
         let Err(error) = result else { return Ok(None) };

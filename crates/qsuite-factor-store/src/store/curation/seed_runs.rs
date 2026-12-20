@@ -91,7 +91,7 @@ impl FactorStore {
             let study = load_study(db, Some(id))?;
             require_sync_phase(&study)?;
             use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
-            let task_id = TaskStore::create_task_in(
+            let task_id = match TaskStore::create_task_in(
                 db,
                 TaskKind::Seed,
                 "因子同步",
@@ -99,7 +99,17 @@ impl FactorStore {
                 TaskPriority::Normal,
                 None,
                 &now(),
-            )?;
+            ) {
+                Ok(task_id) => task_id,
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    return Err(FactorStoreError::Conflict(format!(
+                        "study #{id} already has an active seed run"
+                    )));
+                }
+                Err(err) => return Err(err.into()),
+            };
             db.execute(
                 "INSERT INTO study_seed_runs
                  (task_id,study_id,segment_seq,status,options_json,created_at,updated_at)

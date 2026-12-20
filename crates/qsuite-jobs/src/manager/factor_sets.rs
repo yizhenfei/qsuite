@@ -30,6 +30,7 @@ impl TaskManager {
         target: String,
         set_id: i64,
         require_active: bool,
+        wait_for_terminal: bool,
     ) -> Result<String> {
         let (target, task) = self
             .blocking(move |m| {
@@ -52,7 +53,7 @@ impl TaskManager {
                 }
             })
             .await?;
-        if let Some(id) = task {
+        if wait_for_terminal && let Some(id) = task {
             self.wait_control(id).await?;
         }
         Ok(target)
@@ -63,7 +64,7 @@ impl TaskManager {
         target: String,
         set_id: i64,
     ) -> Result<StudyFactorSetDetail> {
-        let target = self.stop_set_build(target, set_id, true).await?;
+        let target = self.stop_set_build(target, set_id, true, false).await?;
         self.blocking(move |m| {
             Ok(m.factor_store()
                 .get_study_factor_set(Some(&target), set_id)?)
@@ -72,7 +73,7 @@ impl TaskManager {
     }
 
     pub async fn delete_study_factor_set(&self, target: String, set_id: i64) -> Result<bool> {
-        let target = self.stop_set_build(target, set_id, false).await?;
+        let target = self.stop_set_build(target, set_id, false, true).await?;
         self.blocking(move |m| {
             Ok(m.factor_store()
                 .delete_study_factor_set(Some(&target), set_id)?)

@@ -223,8 +223,19 @@ fn claim_and_checkpoint_fences() -> Result<()> {
     migrate_task_schema(&mut db)?;
     let tx = db.transaction()?;
     use TaskPriority::*;
-    for (priority, time) in [(Low, "0"), (High, "2"), (High, "1"), (High, "1")] {
-        TaskStore::create_task_in(&tx, TaskKind::Seed, "seed", Some(7), priority, None, time)?;
+    for (idx, (priority, time)) in [(Low, "0"), (High, "2"), (High, "1"), (High, "1")]
+        .into_iter()
+        .enumerate()
+    {
+        TaskStore::create_task_in(
+            &tx,
+            TaskKind::Seed,
+            "seed",
+            Some(7 + idx as i64),
+            priority,
+            None,
+            time,
+        )?;
     }
     let t = TaskStore::claim_next_task_in(&tx, 1, "3")?.unwrap();
     assert_eq!((t.task_id, t.state_version, t.run_epoch), (3, 2, 1));
@@ -424,5 +435,64 @@ fn factor_set_task_extension_and_kind() -> Result<()> {
         !tx.prepare("SELECT 1 FROM study_factor_set_tasks")?
             .exists([])?
     );
+    Ok(())
+}
+
+#[test]
+fn write_tx_fence_blocks_mutating_but_allows_finalizing_on_cancelling() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = qsuite_storage::sqlite::SqlitePool::open_with_init(
+        dir.path().join("fence.db"),
+        &Default::default(),
+        2,
+        migrate_task_schema,
+    )?;
+    let task_id = pool.write_tx(|tx| {
+        let id = TaskStore::create_task_in(
+            tx,
+            TaskKind::Mining,
+            "m",
+            Some(1),
+            TaskPriority::Normal,
+            None,
+            "0",
+        )?;
+        TaskStore::claim_next_task_in(tx, 4, "1")?;
+        TaskStore::transition_task_state_in(tx, id, 2, TaskStatus::Cancelling, "2")?;
+        Ok::<_, StorageError>(id)
+    })?;
+    let scoped = pool.for_task(task_id, 1);
+    assert!(matches!(
+        scoped.write_tx(|tx| {
+            tx.execute("UPDATE tasks SET stage='bad' WHERE task_id=?", [task_id])?;
+            Ok::<_, StorageError>(())
+        }),
+        Err(StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    ));
+    scoped.write_tx_finalizing(|tx| {
+        tx.execute(
+            "UPDATE tasks SET stage='finalized' WHERE task_id=?",
+            [task_id],
+        )?;
+        Ok::<_, StorageError>(())
+    })?;
+    let stage: String =
+        pool.read()
+            .query_row("SELECT stage FROM tasks WHERE task_id=?", [task_id], |r| {
+                r.get(0)
+            })?;
+    assert_eq!(stage, "finalized");
+    // Once terminal (cancelled), even write_tx_finalizing must be fenced.
+    pool.write_tx(|tx| {
+        TaskStore::transition_task_state_in(tx, task_id, 3, TaskStatus::Cancelled, "3")?;
+        Ok::<_, StorageError>(())
+    })?;
+    assert!(matches!(
+        scoped.write_tx_finalizing(|tx| {
+            tx.execute("UPDATE tasks SET stage='late' WHERE task_id=?", [task_id])?;
+            Ok::<_, StorageError>(())
+        }),
+        Err(StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    ));
     Ok(())
 }

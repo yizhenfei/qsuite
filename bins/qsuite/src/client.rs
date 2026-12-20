@@ -140,10 +140,10 @@ impl Client {
         let mut initial = true;
         loop {
             match value["status"].as_str() {
-                Some("succeeded" | "completed") => return Ok(value),
+                Some("succeeded" | "completed" | "ready" | "paused") => return Ok(value),
                 Some(
                     "running" | "queued" | "pending" | "compiling" | "canceling" | "cancelling"
-                    | "submitted",
+                    | "pausing" | "submitted",
                 ) => {}
                 None if initial => {}
                 Some("failed") => {

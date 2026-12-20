@@ -64,8 +64,53 @@ pub fn migrate_task_schema(db: &mut Connection) -> Result<()> {
                 segment_seq INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_study_factor_set_tasks_set
-                ON study_factor_set_tasks(set_id, task_id DESC);",
+                ON study_factor_set_tasks(set_id, task_id DESC);
+            CREATE TABLE IF NOT EXISTS study_factor_set_inputs (
+                task_id INTEGER NOT NULL REFERENCES study_factor_set_tasks(task_id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                factor_id INTEGER NOT NULL,
+                PRIMARY KEY (task_id, seq)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_study_factor_set_inputs_factor
+                ON study_factor_set_inputs(task_id, factor_id);",
             )?;
+        }
+        if tx
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='studies'")?
+            .exists([])?
+            && tx
+                .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='factors'")?
+                .exists([])?
+        {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS study_factor_eval_tasks (
+                task_id             INTEGER PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+                study_id            INTEGER NOT NULL REFERENCES studies(id) ON DELETE CASCADE,
+                segment_seq         INTEGER NOT NULL,
+                factor_id           INTEGER REFERENCES factors(id) ON DELETE SET NULL,
+                target_kind         TEXT    NOT NULL CHECK (target_kind IN ('expr', 'lgbm', 'gru')),
+                request_json        TEXT    NOT NULL,
+                result_summary_json TEXT,
+                created_at          TEXT    NOT NULL,
+                updated_at          TEXT    NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_study_factor_eval_tasks_study
+                ON study_factor_eval_tasks(study_id, segment_seq, task_id DESC);",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_one_active_seed_per_study
+                ON tasks(study_id)
+                WHERE kind = 'seed'
+                  AND study_id IS NOT NULL
+                  AND status IN ('queued', 'running', 'pausing', 'cancelling');
+            CREATE INDEX IF NOT EXISTS idx_tasks_study_active_kind
+                ON tasks(study_id, kind)
+                WHERE study_id IS NOT NULL
+                  AND status IN ('queued', 'running', 'pausing', 'cancelling');",
+        )?;
+        if upgrade_background_tasks_statuses(&tx)? {
+            changed = true;
         }
         if changed {
             validate(&tx)?;
@@ -232,12 +277,103 @@ fn rebuild(tx: &Transaction<'_>, table: &str, kind: &str) -> Result<()> {
             .filter(|name| has(name))
             .map(|name| format!(",{name}=NEW.{name}"))
             .collect::<String>();
-        tx.execute_batch(&format!("CREATE TRIGGER sync_task_{table} AFTER UPDATE OF status ON tasks
-            WHEN NEW.kind='{kind}' AND NEW.status IN ('queued','running','completed','failed','cancelled')
+        let sync_statuses = if table == "background_tasks" {
+            "'queued','running','pausing','paused','cancelling','cancelled','completed','failed'"
+        } else {
+            "'queued','running','completed','failed','cancelled'"
+        };
+        tx.execute_batch(&format!(
+            "CREATE TRIGGER sync_task_{table} AFTER UPDATE OF status ON tasks
+            WHEN NEW.kind='{kind}' AND NEW.status IN ({sync_statuses})
             BEGIN
               UPDATE {table} SET status=NEW.status, updated_at=NEW.updated_at{timestamps}
               WHERE task_id=NEW.task_id AND status<>NEW.status;
-            END;"))?;
+            END;"
+        ))?;
     }
     Ok(())
+}
+
+fn upgrade_background_tasks_statuses(tx: &Transaction<'_>) -> Result<bool> {
+    let Some(ddl): Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='background_tasks'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if !tx
+        .prepare("SELECT 1 FROM pragma_table_info('background_tasks') WHERE name='task_id'")?
+        .exists([])?
+    {
+        return Ok(false);
+    }
+    let needs_table_upgrade = ddl.contains("CHECK")
+        && ddl.contains("active_ms")
+        && (!ddl.contains("'pausing'") || !ddl.contains("'cancelling'"));
+    if needs_table_upgrade {
+        let objects = tx
+            .prepare(
+                "SELECT sql FROM sqlite_schema
+                 WHERE tbl_name='background_tasks' AND type IN ('index','trigger')
+                   AND name <> 'sync_task_background_tasks' AND sql IS NOT NULL",
+            )?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE bg_copy AS SELECT * FROM background_tasks;
+             DROP TABLE background_tasks;
+             CREATE TABLE background_tasks (
+                 task_id         INTEGER PRIMARY KEY REFERENCES tasks(task_id),
+                 kind            TEXT NOT NULL,
+                 title           TEXT NOT NULL,
+                 status          TEXT NOT NULL CHECK (status IN ('queued', 'running', 'pausing', 'paused', 'cancelling', 'completed', 'failed', 'cancelled')),
+                 stage           TEXT NOT NULL DEFAULT '',
+                 progress_done   INTEGER NOT NULL DEFAULT 0,
+                 progress_total  INTEGER NOT NULL DEFAULT 0,
+                 params_json     TEXT NOT NULL DEFAULT '{}',
+                 checkpoint_json TEXT NOT NULL DEFAULT '{}',
+                 summary_json    TEXT NOT NULL DEFAULT '{}',
+                 error_message   TEXT,
+                 active_ms       INTEGER NOT NULL DEFAULT 0,
+                 created_at      TEXT NOT NULL,
+                 started_at      TEXT,
+                 finished_at     TEXT,
+                 updated_at      TEXT NOT NULL
+             );
+             INSERT INTO background_tasks SELECT * FROM bg_copy;
+             DROP TABLE bg_copy;",
+        )?;
+        for sql in objects {
+            tx.execute_batch(&sql)?;
+        }
+    }
+    let trigger_sql: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='sync_task_background_tasks'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if needs_table_upgrade
+        || trigger_sql
+            .as_deref()
+            .is_some_and(|sql| !sql.contains("'pausing'") || !sql.contains("'cancelling'"))
+    {
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS sync_task_background_tasks;
+             CREATE TRIGGER sync_task_background_tasks AFTER UPDATE OF status ON tasks
+             WHEN NEW.kind='curation' AND NEW.status IN ('queued','running','pausing','paused','cancelling','completed','failed','cancelled')
+             BEGIN
+               UPDATE background_tasks
+               SET status=NEW.status, updated_at=NEW.updated_at, started_at=NEW.started_at, finished_at=NEW.finished_at, error_message=NEW.error_message
+               WHERE task_id=NEW.task_id AND status<>NEW.status;
+             END;",
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
 }

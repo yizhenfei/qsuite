@@ -68,7 +68,6 @@ pub(crate) enum WorkloadId {
     MiningJob(i64),
     BackgroundTask(i64),
     BacktestTask(i64),
-    CurationRun(i64),
     SeedRun(i64),
     FactorSetBuild(i64),
     CombineRun(i64),
@@ -407,6 +406,7 @@ impl WorkerCluster {
             closing: watch::channel(false).0,
         }))
     }
+    #[cfg(test)]
     pub(crate) fn is_serving(&self) -> bool {
         self.serving.load(Ordering::Acquire)
     }

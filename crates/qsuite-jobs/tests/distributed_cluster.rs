@@ -871,14 +871,15 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
     add_expressions(&store, TOTAL);
     let id = m.submit_background_task(curation_input()).await.unwrap().id;
     wait_background(&m, id, waiting).await;
-    assert_eq!(
-        timeout(Duration::from_secs(5), m.pause_background_task(id))
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        BgStatus::Paused
-    );
+    let paused = timeout(Duration::from_secs(5), m.pause_background_task(id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        paused.status,
+        BgStatus::Pausing | BgStatus::Paused
+    ));
+    wait_background(&m, id, |t| t.status == BgStatus::Paused).await;
     let checkpoint = |id| {
         m.db_pool()
             .read()
@@ -1559,13 +1560,19 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
         .unwrap();
     wait(|| waiting(first.id)).await;
     wait(|| m.scheduler_demand().scalable_core_secs() > 0.).await;
-    assert_eq!(
-        m.cancel_study_combine_run(study.name.clone(), first.id)
-            .await
-            .unwrap()
-            .status,
-        StudyCombineRunStatus::Cancelled
-    );
+    let cancelled = m
+        .cancel_study_combine_run(study.name.clone(), first.id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        cancelled.status,
+        StudyCombineRunStatus::Running | StudyCombineRunStatus::Cancelled
+    ));
+    wait(|| {
+        store.get_study_combine_run(first.id).unwrap().run.status
+            == StudyCombineRunStatus::Cancelled
+    })
+    .await;
     wait(|| m.scheduler_demand().scalable_core_secs() <= 0.).await;
     let run = m
         .start_study_combine(study.name.clone(), input, false)

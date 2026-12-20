@@ -896,9 +896,34 @@ impl<'a> MineOrchestrator<'a> {
                     llm_ms: None,
                 })
             };
+            let persisted_messages = if resume_run_id.is_some() {
+                store.list_mining_messages(run.id)?
+            } else {
+                Vec::new()
+            };
+            let mut pending_assistant_by_round: HashMap<usize, (String, Vec<GeneratedCandidate>)> =
+                HashMap::new();
+            if resume_run_id.is_some() {
+                let mut has_user_followup: HashSet<usize> = HashSet::new();
+                for msg in &persisted_messages {
+                    if msg.round_no > 0 && msg.role == MiningMessageRole::User {
+                        has_user_followup.insert(msg.round_no);
+                    }
+                }
+                for msg in &persisted_messages {
+                    if msg.round_no > run.rounds_completed
+                        && msg.role == MiningMessageRole::Assistant
+                        && msg.parse_error.is_none()
+                        && !has_user_followup.contains(&msg.round_no)
+                        && let Ok(parsed_candidates) = parse_candidates_response(&msg.content)
+                    {
+                        pending_assistant_by_round
+                            .insert(msg.round_no, (msg.content.clone(), parsed_candidates));
+                    }
+                }
+            }
             let mut next_seq = if resume_run_id.is_some() {
-                store
-                    .list_mining_messages(run.id)?
+                persisted_messages
                     .last()
                     .map_or(1, |message| message.seq + 1)
             } else {
@@ -943,96 +968,126 @@ impl<'a> MineOrchestrator<'a> {
                     round_no: run.rounds_completed + 1,
                     ..Default::default()
                 };
-                let response = match timed(&mut round.timing.llm_ms, || {
-                    provider.complete_messages(&messages)
-                }) {
-                    Err(_) if self.stop_flag.load(Ordering::Relaxed) => {
-                        return Ok("stop_requested");
-                    }
-                    result => result?,
-                };
-                usage.add_assign(response.usage);
-                let parsed = parse_candidates_response(&response.content);
-                let parse_error = parsed.as_ref().err().map(ToString::to_string);
-                store.record_mining_message(CreateMiningMessageInput {
-                    run_id: run.id,
-                    round_no: round.round_no,
-                    seq: next_seq,
-                    role: MiningMessageRole::Assistant,
-                    content: &response.content,
-                    reasoning_content: response.reasoning_content.as_deref(),
-                    parse_error: parse_error.as_deref(),
-                    prompt_tokens: Some(response.usage.prompt_tokens),
-                    cached_tokens: Some(response.usage.cached_tokens),
-                    completion_tokens: Some(response.usage.completion_tokens),
-                    llm_ms: Some(round.timing.llm_ms),
-                })?;
-                next_seq += 1;
-                let candidates = match parsed {
-                    Ok(candidates) => {
-                        consecutive_parse_errors = 0;
-                        candidates
-                    }
-                    Err(error) => {
-                        consecutive_parse_errors += 1;
-                        let line = format!(
-                            "[qworker] round {} parse error ({}/{}): {error}",
-                            round.round_no, consecutive_parse_errors, MAX_CONSECUTIVE_PARSE_ERRORS
-                        );
-                        if let Some(log) = self.log {
-                            log(line);
-                        } else {
-                            eprintln!("{line}");
-                        }
-                        round.usage = response.usage;
-                        round.timing.total_ms = elapsed_ms(round_start);
-                        std::mem::take(&mut session.perf)
-                            .finish(&mut round.timing, session.backend.telemetry());
-                        run_timing.add_assign(&round.timing);
-                        if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
-                            if let Some(callback) = on_round.as_deref_mut() {
-                                callback(&round);
-                            }
-                            return Err(error);
-                        }
-                        run.rounds_completed = round.round_no;
-                        save_run(store, &run, usage)?;
-                        if let Some(callback) = on_round.as_deref_mut() {
-                            callback(&round);
-                        }
-                        continue;
-                    }
-                };
-                (round.generated, round.usage) = (candidates.len(), response.usage);
                 let mut recorded = rounds.remove(&round.round_no).unwrap_or_default();
-                let offset = recorded
-                    .feedback
-                    .last()
-                    .map_or(0, |item| item.candidate_index + 1);
-                let assistant = if offset > 0 {
-                    recorded.candidates.extend(candidates.iter().cloned());
-                    json!({"candidates": recorded.candidates}).to_string()
-                } else if candidates.is_empty() {
-                    recorded.assistant_content()
-                } else {
-                    response.content
-                };
+                let (candidates_with_indices, assistant, offset) =
+                    if let Some((saved_content, saved_candidates)) =
+                        pending_assistant_by_round.remove(&round.round_no)
+                    {
+                        let done_indices: HashSet<usize> = recorded
+                            .feedback
+                            .iter()
+                            .map(|item| item.candidate_index)
+                            .collect();
+                        let remaining: Vec<(usize, GeneratedCandidate)> = saved_candidates
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(idx, _)| !done_indices.contains(idx))
+                            .collect();
+                        round.generated = remaining.len();
+                        (remaining, saved_content, 0usize)
+                    } else {
+                        let response = match timed(&mut round.timing.llm_ms, || {
+                            provider.complete_messages(&messages)
+                        }) {
+                            Err(_) if self.stop_flag.load(Ordering::Relaxed) => {
+                                return Ok("stop_requested");
+                            }
+                            result => result?,
+                        };
+                        usage.add_assign(response.usage);
+                        let parsed = parse_candidates_response(&response.content);
+                        let parse_error = parsed.as_ref().err().map(ToString::to_string);
+                        store.record_mining_message(CreateMiningMessageInput {
+                            run_id: run.id,
+                            round_no: round.round_no,
+                            seq: next_seq,
+                            role: MiningMessageRole::Assistant,
+                            content: &response.content,
+                            reasoning_content: response.reasoning_content.as_deref(),
+                            parse_error: parse_error.as_deref(),
+                            prompt_tokens: Some(response.usage.prompt_tokens),
+                            cached_tokens: Some(response.usage.cached_tokens),
+                            completion_tokens: Some(response.usage.completion_tokens),
+                            llm_ms: Some(round.timing.llm_ms),
+                        })?;
+                        next_seq += 1;
+                        let candidates = match parsed {
+                            Ok(candidates) => {
+                                consecutive_parse_errors = 0;
+                                candidates
+                            }
+                            Err(error) => {
+                                consecutive_parse_errors += 1;
+                                let line = format!(
+                                    "[qworker] round {} parse error ({}/{}): {error}",
+                                    round.round_no,
+                                    consecutive_parse_errors,
+                                    MAX_CONSECUTIVE_PARSE_ERRORS
+                                );
+                                if let Some(log) = self.log {
+                                    log(line);
+                                } else {
+                                    eprintln!("{line}");
+                                }
+                                round.usage = response.usage;
+                                round.timing.total_ms = elapsed_ms(round_start);
+                                std::mem::take(&mut session.perf)
+                                    .finish(&mut round.timing, session.backend.telemetry());
+                                run_timing.add_assign(&round.timing);
+                                if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
+                                    if let Some(callback) = on_round.as_deref_mut() {
+                                        callback(&round);
+                                    }
+                                    return Err(error);
+                                }
+                                run.rounds_completed = round.round_no;
+                                save_run(store, &run, usage)?;
+                                if let Some(callback) = on_round.as_deref_mut() {
+                                    callback(&round);
+                                }
+                                continue;
+                            }
+                        };
+                        (round.generated, round.usage) = (candidates.len(), response.usage);
+                        run.total_generated += round.generated;
+                        let offset = recorded
+                            .feedback
+                            .last()
+                            .map_or(0, |item| item.candidate_index + 1);
+                        let assistant = if offset > 0 {
+                            recorded.candidates.extend(candidates.iter().cloned());
+                            json!({"candidates": recorded.candidates}).to_string()
+                        } else if candidates.is_empty() {
+                            recorded.assistant_content()
+                        } else {
+                            response.content
+                        };
+                        (
+                            candidates.into_iter().enumerate().collect::<Vec<_>>(),
+                            assistant,
+                            offset,
+                        )
+                    };
                 let mut snapshot = ConversationSnapshot {
                     opening_prompt: save_opening.then_some(messages[1].content.as_str()),
                     assistant_response: Some(&assistant),
                 };
-                run.total_generated += round.generated;
-                let mut staged = Vec::with_capacity(round.generated);
-                for (index, candidate) in candidates.iter().enumerate() {
+                let mut stopped_mid_round = false;
+                let mut staged = Vec::with_capacity(candidates_with_indices.len());
+                for (index, candidate) in &candidates_with_indices {
                     if self.stop_flag.load(Ordering::Relaxed) {
+                        stopped_mid_round = true;
                         break;
                     }
                     let stage = self.precheck(&candidate.expr_toml);
                     let failed = stage.is_err();
-                    staged.push((index, candidate, stage));
+                    staged.push((*index, candidate, stage));
                     if failed {
                         break;
                     }
+                }
+                if stopped_mid_round {
+                    return Ok("stop_requested");
                 }
 
                 let auto_flip = self.config.quality_gate.auto_flip_sign;
@@ -1080,6 +1135,9 @@ impl<'a> MineOrchestrator<'a> {
                     .err();
                 }
                 if self.stop_flag.load(Ordering::Relaxed) {
+                    session.round_fields = FieldSet::new();
+                    session.finalize()?;
+                    drop(permit);
                     return Ok("stop_requested");
                 }
                 if context_error.is_none() {
@@ -1108,6 +1166,7 @@ impl<'a> MineOrchestrator<'a> {
                 }
                 for (index, candidate, stage) in staged {
                     if self.stop_flag.load(Ordering::Relaxed) {
+                        stopped_mid_round = true;
                         break;
                     }
                     let (outcome, item) = self.process(
@@ -1141,12 +1200,14 @@ impl<'a> MineOrchestrator<'a> {
                     round.timing.memory_control = Some(stats);
                 }
                 drop(permit);
-                if round.generated > 0
-                    && recorded.feedback.is_empty()
-                    && self.stop_flag.load(Ordering::Relaxed)
+                if stopped_mid_round
+                    || (round.generated > 0
+                        && recorded.feedback.is_empty()
+                        && self.stop_flag.load(Ordering::Relaxed))
                 {
                     return Ok("stop_requested");
                 }
+                recorded.feedback.sort_by_key(|item| item.candidate_index);
                 messages.push(ChatMessage::assistant(assistant));
                 let followup =
                     build_followup_user_prompt(round.round_no, batch_size, &recorded.feedback);
@@ -1196,7 +1257,7 @@ impl<'a> MineOrchestrator<'a> {
         candidate: &'c GeneratedCandidate,
         position: (i64, usize, usize),
         snapshot: &'c ConversationSnapshot<'c>,
-        probe_audit: Option<WindowProbeAudit>,
+        probe_audit: Option<&'c WindowProbeAudit>,
     ) -> impl Fn(
         MiningOutcome,
         Option<i64>,
@@ -1314,7 +1375,7 @@ impl<'a> MineOrchestrator<'a> {
             Precheck::Ready(pending) => pending.probe_audit.take(),
             Precheck::Rejected(_) => None,
         };
-        let audit = self.auditor(candidate, position, snapshot, probe_audit);
+        let audit = self.auditor(candidate, position, snapshot, probe_audit.as_ref());
         let audit_rejection = |rejected: RejectedCandidate| {
             audit(
                 rejected.outcome,
@@ -1445,141 +1506,275 @@ impl<'a> MineOrchestrator<'a> {
                     .values()
                     .flatten()
                     .any(|entry| entry.factor_id.is_some()));
-        let factor_id = if persist {
-            let created = match store.create_factor_in_study(
-                session.study_id,
-                CreateFactorInput {
-                    expr_toml: &expr_toml,
-                    name: None,
-                    description,
-                    parents: &[],
-                    source: FactorSource::Llm,
-                    source_model: Some(&self.config.llm.model),
-                },
-            ) {
-                Ok(record) => record,
-                Err(FactorStoreError::DuplicateExprHash {
-                    existing_id,
-                    expr_hash,
-                }) => {
-                    drop(state);
-                    let existing = store
-                        .get_factor_in_study(Some(session.study_id), &existing_id.to_string())?;
-                    return audit_rejection(RejectedCandidate::duplicate(
-                        (Some(existing.id), existing.status),
-                        &expr_hash,
-                        &checked.canonical_hash,
-                    ));
-                }
-                Err(error) => return Err(error.into()),
-            };
-            store.save_factor_eval_in_study(
-                session.study_id,
-                Some(session.segment_seq),
-                &created.id.to_string(),
-                &report,
-            )?;
-            Some(created.id)
+        let prepared_fp_sha = match &fingerprint {
+            Some(fp) => Some(timed(&mut timing.dedup_ms, || {
+                store.prepare_fingerprint_blob(fp)
+            })?),
+            None => None,
+        };
+        let old_expr = if fingerprint.is_none() {
+            conflict.map(|(old, _)| {
+                state
+                    .active
+                    .get(&old)
+                    .expect("accepted conflict")
+                    .expr_toml
+                    .clone()
+            })
         } else {
             None
         };
-        let (outcome, detail, feedback) = if let Some(fp) = fingerprint {
-            let id = factor_id.expect("accepted factor persisted");
-            timed(&mut timing.dedup_ms, || store.upsert_fingerprint(id, &fp))?;
-            let accepted = finalize_factor_status(
-                store,
-                session.study_id,
-                id,
-                FactorStatus::Accepted,
-                None,
-                candidate.name.as_deref(),
-            )?;
-            if let Some((old, _)) = &conflict {
-                set_status(
-                    store,
-                    session.study_id,
-                    *old,
-                    FactorStatus::Rejected,
-                    Some(&format!("replaced by #{id}")),
-                )?;
-                session.invalidated.push(*old);
-                for (other, status) in session.hashes.values_mut() {
-                    if *other == Some(*old) {
-                        *status = FactorStatus::Rejected;
+        enum AtomicProcessOutcome {
+            Duplicate(MiningOutcome, RoundFeedbackItem),
+            Committed {
+                outcome: MiningOutcome,
+                factor_id: Option<i64>,
+                accepted: Option<Box<FactorRecord>>,
+                feedback: RoundFeedbackItem,
+            },
+        }
+        let candidate_name = candidate
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let tx_outcome = store.write_tx(
+            |tx| -> std::result::Result<AtomicProcessOutcome, FactorStoreError> {
+                let factor_id = if persist {
+                    match FactorStore::create_factor_in_study_in(
+                        tx,
+                        session.study_id,
+                        CreateFactorInput {
+                            expr_toml: &expr_toml,
+                            name: None,
+                            description,
+                            parents: &[],
+                            source: FactorSource::Llm,
+                            source_model: Some(&self.config.llm.model),
+                        },
+                    ) {
+                        Ok(created) => {
+                            FactorStore::save_factor_eval_in_study_in(
+                                tx,
+                                session.study_id,
+                                Some(session.segment_seq),
+                                &created.id.to_string(),
+                                &report,
+                            )?;
+                            Some(created.id)
+                        }
+                        Err(FactorStoreError::DuplicateExprHash {
+                            existing_id,
+                            expr_hash,
+                        }) => {
+                            let existing = FactorStore::get_factor_in_study_in(
+                                tx,
+                                Some(session.study_id),
+                                &existing_id.to_string(),
+                            )?;
+                            let rejected = RejectedCandidate::duplicate(
+                                (Some(existing.id), existing.status),
+                                &expr_hash,
+                                &checked.canonical_hash,
+                            );
+                            let feedback = RoundFeedbackItem {
+                                candidate_index: position.2,
+                                name: candidate_name.clone(),
+                                outcome: rejected.feedback,
+                            };
+                            let mut diagnostic = json!({
+                                "detail": rejected.detail,
+                                "feedback": feedback,
+                                "conversation": snapshot,
+                                "candidate_name": candidate.name,
+                            });
+                            if let Some(probe) = &probe_audit {
+                                diagnostic["window_probe"] = json!(probe);
+                            }
+                            FactorStore::record_mining_attempt_in(
+                                tx,
+                                CreateMiningAttemptInput {
+                                    run_id: position.0,
+                                    round_no: position.1,
+                                    candidate_index: position.2,
+                                    factor_id: None,
+                                    expr_hash: Some(&expr_hash),
+                                    canonical_hash: Some(&checked.canonical_hash),
+                                    hypothesis: Some(&candidate.hypothesis),
+                                    raw_expr_toml: &candidate.expr_toml,
+                                    repair_count: 0,
+                                    outcome: rejected.outcome,
+                                    diagnostic_json: &diagnostic.to_string(),
+                                },
+                            )?;
+                            return Ok(AtomicProcessOutcome::Duplicate(rejected.outcome, feedback));
+                        }
+                        Err(error) => return Err(error),
                     }
+                } else {
+                    None
+                };
+                let (outcome, detail, feedback_outcome, accepted) =
+                    if let (Some(fp), Some(fp_sha)) = (&fingerprint, prepared_fp_sha.as_deref()) {
+                        let id = factor_id.expect("accepted factor persisted");
+                        FactorStore::write_prepared_fingerprints_in(tx, &[(id, fp, fp_sha)])?;
+                        let accepted = finalize_factor_status_in(
+                            tx,
+                            session.study_id,
+                            id,
+                            FactorStatus::Accepted,
+                            None,
+                            candidate.name.as_deref(),
+                        )?;
+                        if let Some((old, _)) = &conflict {
+                            set_status_in(
+                                tx,
+                                session.study_id,
+                                *old,
+                                FactorStatus::Rejected,
+                                Some(&format!("replaced by #{id}")),
+                            )?;
+                        }
+                        let detail = json!({"replaced": conflict.map(|(old, _)| old)});
+                        (
+                            Accepted,
+                            detail,
+                            SanitizedOutcome::Accepted,
+                            Some(Box::new(accepted)),
+                        )
+                    } else if let Some((old, corr)) = conflict {
+                        if let Some(id) = factor_id {
+                            finalize_factor_status_in(
+                                tx,
+                                session.study_id,
+                                id,
+                                FactorStatus::Rejected,
+                                Some(&format!("dup of #{old} (corr={corr:.3})")),
+                                candidate.name.as_deref(),
+                            )?;
+                        }
+                        let feedback = SanitizedOutcome::from_correlated_conflict(
+                            old_expr.clone().expect("accepted conflict expr"),
+                            corr,
+                        );
+                        (
+                            TooCorrelated,
+                            json!({"conflict_id": old, "corr": corr}),
+                            feedback,
+                            None,
+                        )
+                    } else {
+                        if let Some(id) = factor_id {
+                            finalize_factor_status_in(
+                                tx,
+                                session.study_id,
+                                id,
+                                FactorStatus::Rejected,
+                                None,
+                                candidate.name.as_deref(),
+                            )?;
+                        }
+                        let detail = json!({
+                            "failures": verdict.failures,
+                            "coverage_ratio": verdict.coverage_ratio
+                        });
+                        (
+                            QualityFailed,
+                            detail,
+                            SanitizedOutcome::from_quality_verdict(&verdict),
+                            None,
+                        )
+                    };
+                let feedback = RoundFeedbackItem {
+                    candidate_index: position.2,
+                    name: candidate_name.clone(),
+                    outcome: feedback_outcome,
+                };
+                let mut diagnostic = json!({
+                    "detail": detail,
+                    "feedback": feedback,
+                    "conversation": snapshot,
+                    "candidate_name": candidate.name,
+                });
+                if let Some(probe) = &probe_audit {
+                    diagnostic["window_probe"] = json!(probe);
                 }
-                session.accepted.retain(|r| r.id != *old);
-            }
-            session
-                .round_accepted
-                .insert(position.2, (checked.expr_hash.clone(), id));
-            session.portfolios.insert(
-                id,
-                (
-                    report.portfolio.fitness,
-                    report.portfolio.two_sided_turnover,
-                ),
-            );
-            state.commit(
-                accepted.clone(),
-                conflict.map(|v| v.0),
-                session.context(),
-                Arc::new(PreparedFingerprint::new(fp)),
-            );
-            session.accepted.push(accepted);
-            let detail = json!({"replaced": conflict.map(|(old, _)| old)});
-            (Accepted, detail, SanitizedOutcome::Accepted)
-        } else if let Some((old, corr)) = conflict {
-            if let Some(id) = factor_id {
-                finalize_factor_status(
-                    store,
-                    session.study_id,
-                    id,
-                    FactorStatus::Rejected,
-                    Some(&format!("dup of #{old} (corr={corr:.3})")),
-                    candidate.name.as_deref(),
+                FactorStore::record_mining_attempt_in(
+                    tx,
+                    CreateMiningAttemptInput {
+                        run_id: position.0,
+                        round_no: position.1,
+                        candidate_index: position.2,
+                        factor_id,
+                        expr_hash: Some(&checked.expr_hash),
+                        canonical_hash: Some(&checked.canonical_hash),
+                        hypothesis: Some(&candidate.hypothesis),
+                        raw_expr_toml: &candidate.expr_toml,
+                        repair_count: 0,
+                        outcome,
+                        diagnostic_json: &diagnostic.to_string(),
+                    },
                 )?;
+                Ok(AtomicProcessOutcome::Committed {
+                    outcome,
+                    factor_id,
+                    accepted,
+                    feedback,
+                })
+            },
+        )?;
+        match tx_outcome {
+            AtomicProcessOutcome::Duplicate(outcome, feedback) => {
+                drop(state);
+                Ok((outcome, feedback))
             }
-            let old_expr = &state.active.get(&old).expect("accepted conflict").expr_toml;
-            let feedback = SanitizedOutcome::from_correlated_conflict(old_expr.clone(), corr);
-            (
-                TooCorrelated,
-                json!({"conflict_id": old, "corr": corr}),
+            AtomicProcessOutcome::Committed {
+                outcome,
+                factor_id,
+                accepted,
                 feedback,
-            )
-        } else {
-            if let Some(id) = factor_id {
-                finalize_factor_status(
-                    store,
-                    session.study_id,
-                    id,
-                    FactorStatus::Rejected,
-                    None,
-                    candidate.name.as_deref(),
-                )?;
+            } => {
+                if let (Some(accepted), Some(fp)) = (accepted, fingerprint) {
+                    let accepted = *accepted;
+                    let id = accepted.id;
+                    if let Some((old, _)) = &conflict {
+                        session.invalidated.push(*old);
+                        for (other, status) in session.hashes.values_mut() {
+                            if *other == Some(*old) {
+                                *status = FactorStatus::Rejected;
+                            }
+                        }
+                        session.accepted.retain(|r| r.id != *old);
+                    }
+                    session
+                        .round_accepted
+                        .insert(position.2, (checked.expr_hash.clone(), id));
+                    session.portfolios.insert(
+                        id,
+                        (
+                            report.portfolio.fitness,
+                            report.portfolio.two_sided_turnover,
+                        ),
+                    );
+                    state.commit(
+                        accepted.clone(),
+                        conflict.map(|v| v.0),
+                        session.context(),
+                        Arc::new(PreparedFingerprint::new(fp)),
+                    );
+                    session.accepted.push(accepted);
+                }
+                let status = if outcome == Accepted {
+                    FactorStatus::Accepted
+                } else {
+                    FactorStatus::Rejected
+                };
+                session.hashes.insert(key.to_owned(), (factor_id, status));
+                drop(state);
+                Ok((outcome, feedback))
             }
-            let detail =
-                json!({"failures": verdict.failures, "coverage_ratio": verdict.coverage_ratio});
-            (
-                QualityFailed,
-                detail,
-                SanitizedOutcome::from_quality_verdict(&verdict),
-            )
-        };
-        let status = if outcome == Accepted {
-            FactorStatus::Accepted
-        } else {
-            FactorStatus::Rejected
-        };
-        session.hashes.insert(key.to_owned(), (factor_id, status));
-        drop(state);
-        audit(
-            outcome,
-            factor_id,
-            Some((&checked.expr_hash, &checked.canonical_hash)),
-            detail,
-            feedback,
-        )
+        }
     }
 }
 
@@ -2318,27 +2513,41 @@ fn save_run(store: &FactorStore, run: &MiningRunRecord, usage: TokenUsage) -> Re
         .map_err(Into::into)
 }
 
-#[rustfmt::skip]
-fn set_status(store: &FactorStore, study_id: i64, id: i64, new_status: FactorStatus, status_note: Option<&str>) -> Result<FactorRecord, LlmError> {
-    store.update_factor_status_in_study(study_id, UpdateStatusInput {
-        target: &id.to_string(), new_status, status_note, name: None, description: None,
-    }).map_err(Into::into)
+fn set_status_in(
+    tx: &rusqlite::Transaction<'_>,
+    study_id: i64,
+    id: i64,
+    new_status: FactorStatus,
+    status_note: Option<&str>,
+) -> std::result::Result<FactorRecord, FactorStoreError> {
+    FactorStore::update_factor_status_in_study_in(
+        tx,
+        study_id,
+        UpdateStatusInput {
+            target: &id.to_string(),
+            new_status,
+            status_note,
+            name: None,
+            description: None,
+        },
+    )
 }
 
-fn finalize_factor_status(
-    store: &FactorStore,
+fn finalize_factor_status_in(
+    tx: &rusqlite::Transaction<'_>,
     study_id: i64,
     id: i64,
     new_status: FactorStatus,
     status_note: Option<&str>,
     proposed_name: Option<&str>,
-) -> Result<FactorRecord, LlmError> {
+) -> std::result::Result<FactorRecord, FactorStoreError> {
     let target = id.to_string();
     if let Some(name) = proposed_name.filter(|name| validate_factor_name(name).is_ok()) {
         let names =
             std::iter::once(name.to_owned()).chain((2_usize..).map(|n| format!("{name}_{n}")));
         for name in names {
-            match store.update_factor_status_in_study(
+            match FactorStore::update_factor_status_in_study_in(
+                tx,
                 study_id,
                 UpdateStatusInput {
                     target: &target,
@@ -2349,11 +2558,11 @@ fn finalize_factor_status(
                 },
             ) {
                 Err(FactorStoreError::DuplicateName { .. }) => continue,
-                result => return Ok(result?),
+                result => return result,
             }
         }
     }
-    set_status(store, study_id, id, new_status, status_note)
+    set_status_in(tx, study_id, id, new_status, status_note)
 }
 
 #[cfg(test)]

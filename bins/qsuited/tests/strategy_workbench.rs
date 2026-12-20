@@ -561,7 +561,15 @@ async fn strategy_workbench() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(cancelled["status"], "cancelled");
+    assert!(
+        matches!(cancelled["status"].as_str(), Some("running" | "cancelled")),
+        "unexpected backtest cancel status: {cancelled}"
+    );
+    wait_task(&manager, slow, false).await;
+    assert_eq!(
+        get(&router, &format!("{tasks}/{slow}")).await["status"],
+        "cancelled"
+    );
 
     assert!(
         get(&router, &format!("{tasks}/{slow}/logs")).await["content"]

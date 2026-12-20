@@ -196,21 +196,28 @@ impl JobManager {
     }
 
     pub async fn resume_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        self.store().get_background_task(id)?;
-        self.resume(id, self.task(id)?.state_version)?;
-        self.get_background_task(id).await
+        self.blocking(move |m| {
+            m.store().get_background_task(id)?;
+            m.resume(id, m.task(id)?.state_version)?;
+            m.store().get_background_task(id)
+        })
+        .await
     }
     pub async fn pause_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        self.store().get_background_task(id)?;
-        self.pause_current(id)?;
-        self.wait_control(id).await?;
-        self.get_background_task(id).await
+        self.blocking(move |m| {
+            m.store().get_background_task(id)?;
+            m.pause_current(id)?;
+            m.store().get_background_task(id)
+        })
+        .await
     }
     pub async fn cancel_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        self.store().get_background_task(id)?;
-        self.cancel_current(id)?;
-        self.wait_control(id).await?;
-        self.get_background_task(id).await
+        self.blocking(move |m| {
+            m.store().get_background_task(id)?;
+            m.cancel_current(id)?;
+            m.store().get_background_task(id)
+        })
+        .await
     }
     fn reconcile_wave(
         &self,
@@ -247,7 +254,9 @@ impl JobManager {
         if let Some(base) = checkpoint.wave {
             self.reconcile_wave(&mut task, base)?;
         }
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire)
+            || *self.control.as_ref().unwrap().borrow() != super::ControlSignal::Run
+        {
             return Err(JobsError::Conflict("paused".into()));
         }
         if params.mode == CurationRunMode::FullRebuild && !checkpoint.initialized {
@@ -322,6 +331,7 @@ impl JobManager {
         drain: bool,
     ) -> Result<()> {
         use BackgroundTaskStatus::*;
+        let signal = *self.control.as_ref().unwrap().borrow();
         let mut task = self.store().get_background_task(id)?;
         let mut error = result.as_ref().err().map(ToString::to_string);
         let mut checkpoint = self.store().background_checkpoint(id)?;
@@ -331,17 +341,39 @@ impl JobManager {
                 let run_id = base.run_id;
                 let status = self.reconcile_wave(&mut task, base)?;
                 if status == CurationRunStatus::Running {
-                    let message = error
-                        .get_or_insert_with(|| "qworker exited before completing curation".into());
-                    self.factor_store().fail_curation_run(run_id, message)?;
-                } else if status == CurationRunStatus::Failed && error.is_none() {
+                    let message = match signal {
+                        super::ControlSignal::Cancel => "cancelled by user".to_string(),
+                        super::ControlSignal::Pause => "paused by user".to_string(),
+                        super::ControlSignal::Run => error
+                            .get_or_insert_with(|| {
+                                "qworker exited before completing curation".into()
+                            })
+                            .clone(),
+                    };
+                    self.db_pool().write_tx_finalizing(|tx| {
+                        qsuite_factor_store::FactorStore::fail_curation_run_in(
+                            tx, run_id, &message,
+                        )?;
+                        Ok::<_, JobsError>(())
+                    })?;
+                } else if status == CurationRunStatus::Failed
+                    && error.is_none()
+                    && signal == super::ControlSignal::Run
+                {
                     error = Some("curation interrupted".into());
                 }
             }
         }
-        let (status, stage) = match *self.control.as_ref().unwrap().borrow() {
+        let (status, stage) = match signal {
             super::ControlSignal::Pause => (Paused, "已暂停"),
-            super::ControlSignal::Cancel => return Ok(()),
+            super::ControlSignal::Cancel => {
+                task.status = Cancelled;
+                task.stage = "已取消".into();
+                task.error_message = None;
+                self.store()
+                    .finalize_background_task(task, Some(checkpoint))?;
+                return Ok(());
+            }
             _ if drain => (Queued, "服务重启待自动续跑"),
             _ if error.is_some() => {
                 task.error_message = error;
@@ -354,7 +386,8 @@ impl JobManager {
         };
         task.status = status;
         task.stage = stage.into();
-        self.store().save_background_task(task, Some(checkpoint))?;
+        self.store()
+            .finalize_background_task(task, Some(checkpoint))?;
         Ok(())
     }
 }

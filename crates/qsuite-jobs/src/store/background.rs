@@ -4,7 +4,7 @@ use crate::{
     BackgroundTaskPage, BackgroundTaskStatus, Checkpoint, CurationParams, JobsError, Result,
     WaveBase,
 };
-use qsuite_factor_store::{CurationRunMode, CurationRunRecord, FactorStore};
+use qsuite_factor_store::{CurationRunMode, FactorStore};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::json;
 
@@ -48,7 +48,7 @@ fn require_available(tx: &Transaction<'_>, include_paused: bool) -> Result<()> {
     if tx
         .prepare(
             "SELECT 1 FROM background_tasks WHERE kind='factor_curation'
-        AND (status IN ('queued','running') OR (?1 AND status='paused'))",
+        AND (status IN ('queued','running','pausing','cancelling') OR (?1 AND status='paused'))",
         )?
         .exists([include_paused])?
         || tx
@@ -65,7 +65,7 @@ fn require_available(tx: &Transaction<'_>, include_paused: bool) -> Result<()> {
 impl Store {
     pub(crate) fn active_background_tasks(&self) -> Result<u64> {
         Ok(self.pool.read().query_row(
-            "SELECT count(*) FROM background_tasks WHERE status IN ('queued','running')",
+            "SELECT count(*) FROM background_tasks WHERE status IN ('queued','running','pausing','cancelling')",
             [],
             |r| r.get(0),
         )?)
@@ -95,7 +95,7 @@ impl Store {
         let kind = kind.map(|k| k.to_string());
         let status = filter.map(|f| f.to_string());
         let counts = tx.query_row(
-            "SELECT count(*), count(*) FILTER (WHERE status IN ('queued','running')),
+            "SELECT count(*), count(*) FILTER (WHERE status IN ('queued','running','pausing','cancelling')),
             count(*) FILTER (WHERE status='paused'), count(*) FILTER (WHERE status='completed'),
             count(*) FILTER (WHERE status='failed'), count(*) FILTER (WHERE status='cancelled')
             FROM background_tasks WHERE ?1 IS NULL OR kind=?1",
@@ -111,7 +111,7 @@ impl Store {
                 })
             },
         )?;
-        let predicate = "(?1 IS NULL OR kind=?1) AND (?2 IS NULL OR status=?2 OR (?2='active' AND status IN ('queued','running')))";
+        let predicate = "(?1 IS NULL OR kind=?1) AND (?2 IS NULL OR status=?2 OR (?2='active' AND status IN ('queued','running','pausing','cancelling')))";
         let total = tx.query_row(
             &format!("SELECT count(*) FROM background_tasks WHERE {predicate}"),
             params![kind, status],
@@ -134,13 +134,6 @@ impl Store {
             items,
             total,
             counts,
-        })
-    }
-
-    pub(crate) fn start_direct_curation(&self, mode: CurationRunMode) -> Result<CurationRunRecord> {
-        self.pool.write_tx(move |tx| {
-            require_available(tx, false)?;
-            Ok(FactorStore::start_curation_run_in(tx, mode)?)
         })
     }
 
@@ -170,7 +163,11 @@ impl Store {
     pub(crate) fn reset_background_curation(&self, id: i64) -> Result<()> {
         self.pool.write_tx(move |tx| {
             FactorStore::reset_curation_in(tx)?;
-            let initialized = Checkpoint { initialized:true, wave:None };
+            let initialized = Checkpoint {
+                initialized: true,
+                wave: None,
+                last_run_id: None,
+            };
             if tx.execute("UPDATE background_tasks SET checkpoint_json=?,updated_at=? WHERE task_id=? AND status='running'",
                 params![serde_json::to_string(&initialized)?, now(), id])? != 1 {
                 return Err(JobsError::Conflict("inactive background task".into()));
@@ -190,8 +187,9 @@ impl Store {
                     active_ms: task.active_ms,
                     summary: serde_json::from_value(task.summary.clone())?,
                 }),
+                last_run_id: Some(run.id),
             };
-            save_task(tx, task, Some(checkpoint))?;
+            save_task(tx, task, Some(checkpoint), false)?;
             Ok(run.id)
         })
     }
@@ -202,7 +200,16 @@ impl Store {
         checkpoint: Option<Checkpoint>,
     ) -> Result<()> {
         self.pool
-            .write_tx(move |tx| save_task(tx, task, checkpoint))
+            .write_tx(move |tx| save_task(tx, task, checkpoint, false))
+    }
+
+    pub(crate) fn finalize_background_task(
+        &self,
+        task: BackgroundTask,
+        checkpoint: Option<Checkpoint>,
+    ) -> Result<()> {
+        self.pool
+            .write_tx_finalizing(move |tx| save_task(tx, task, checkpoint, true))
     }
 }
 
@@ -210,6 +217,7 @@ fn save_task(
     tx: &Transaction<'_>,
     task: BackgroundTask,
     checkpoint: Option<Checkpoint>,
+    finalizing: bool,
 ) -> Result<()> {
     let time = now();
     let terminal = matches!(
@@ -218,11 +226,31 @@ fn save_task(
             | BackgroundTaskStatus::Failed
             | BackgroundTaskStatus::Cancelled
     );
-    let updated = tx.execute("UPDATE background_tasks SET status=?, stage=?, progress_done=?, progress_total=?,
-        summary_json=?, active_ms=?, error_message=?, finished_at=?, updated_at=?, checkpoint_json=coalesce(?, checkpoint_json)
-        WHERE task_id=? AND status='running'",
-        params![task.status.to_string(),task.stage,task.progress_done,task.progress_total,task.summary.to_string(),
-            task.active_ms,task.error_message,terminal.then_some(&time),time,checkpoint.map(|c| serde_json::to_string(&c)).transpose()?,task.id])?;
+    let sql = if finalizing {
+        "UPDATE background_tasks SET status=?, stage=?, progress_done=?, progress_total=?,
+         summary_json=?, active_ms=?, error_message=?, finished_at=?, updated_at=?, checkpoint_json=coalesce(?, checkpoint_json)
+         WHERE task_id=? AND status IN ('running','pausing','cancelling')"
+    } else {
+        "UPDATE background_tasks SET status=?, stage=?, progress_done=?, progress_total=?,
+         summary_json=?, active_ms=?, error_message=?, finished_at=?, updated_at=?, checkpoint_json=coalesce(?, checkpoint_json)
+         WHERE task_id=? AND status='running'"
+    };
+    let updated = tx.execute(
+        sql,
+        params![
+            task.status.to_string(),
+            task.stage,
+            task.progress_done,
+            task.progress_total,
+            task.summary.to_string(),
+            task.active_ms,
+            task.error_message,
+            terminal.then_some(&time),
+            time,
+            checkpoint.map(|c| serde_json::to_string(&c)).transpose()?,
+            task.id
+        ],
+    )?;
     if updated != 1 {
         return Err(JobsError::Conflict("inactive background task".into()));
     }

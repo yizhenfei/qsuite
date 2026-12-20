@@ -40,12 +40,11 @@ struct Backend {
 }
 
 impl Backend {
-    fn new(f: &Fixture, mode: Mode) -> Self {
-        drop(curation_market(f));
+    fn new(market_dir: PathBuf, mode: Mode) -> Self {
         let nodes = (0..if mode == Mode::Local { 1 } else { 3 })
             .map(|_| {
                 let engine = qsuite_data_engine::SharedDataEngine::new(
-                    qsuite_store::DataStore::new(f.dir.join("market")),
+                    qsuite_store::DataStore::new(market_dir.clone()),
                 );
                 Arc::new(ComputeKernel::new(
                     Arc::new(engine),
@@ -229,11 +228,11 @@ fn snapshot(store: &FactorStore) -> Snapshot {
     out
 }
 
-fn exercise(mode: Mode) -> Vec<Snapshot> {
+fn exercise(market_dir: &std::path::Path, mode: Mode) -> Vec<Snapshot> {
     use CurationVerdict::*;
     let f = Fixture::new();
     let s = &f.store;
-    let mut backend = Backend::new(&f, mode);
+    let mut backend = Backend::new(market_dir.to_path_buf(), mode);
     let opts = CurateOptions {
         batch_size: Some(2),
         ..Default::default()
@@ -295,13 +294,20 @@ fn exercise(mode: Mode) -> Vec<Snapshot> {
 
 #[test]
 fn warm_shards_and_prefetch_match_serial_records_and_blobs_bit_for_bit() {
-    assert_eq!(exercise(Mode::Local), exercise(Mode::Warm));
+    let market_fixture = Fixture::new();
+    drop(curation_market(&market_fixture));
+    let market = market_fixture.dir.join("market");
+    assert_eq!(
+        exercise(&market, Mode::Local),
+        exercise(&market, Mode::Warm)
+    );
 }
 
 #[test]
 fn intra_batch_near_duplicate_is_folded_without_historical_reps() {
     let f = Fixture::new();
-    let mut backend = Backend::new(&f, Mode::Cluster);
+    drop(curation_market(&f));
+    let mut backend = Backend::new(f.dir.join("market"), Mode::Cluster);
     let clean = expression(&f.store, "close", FactorSource::Manual);
     let near = expression(&f.store, "close + low", FactorSource::Manual);
     f.store
@@ -314,16 +320,29 @@ fn intra_batch_near_duplicate_is_folded_without_historical_reps() {
 }
 #[test]
 fn pinned_worker_disconnect_repartitions_without_changing_results() {
-    assert_eq!(exercise(Mode::Local), exercise(Mode::Disconnect));
+    let market_fixture = Fixture::new();
+    drop(curation_market(&market_fixture));
+    let market = market_fixture.dir.join("market");
+    assert_eq!(
+        exercise(&market, Mode::Local),
+        exercise(&market, Mode::Disconnect)
+    );
 }
 #[test]
 fn low_memory_retries_with_one_stream_bucket_per_worker() {
-    assert_eq!(exercise(Mode::Local), exercise(Mode::Memory));
+    let market_fixture = Fixture::new();
+    drop(curation_market(&market_fixture));
+    let market = market_fixture.dir.join("market");
+    assert_eq!(
+        exercise(&market, Mode::Local),
+        exercise(&market, Mode::Memory)
+    );
 }
 #[test]
 fn failed_screen_aborts_and_joins_inspect_and_clears_forecast() {
     let f = Fixture::new();
-    let mut backend = Backend::new(&f, Mode::Abort);
+    drop(curation_market(&f));
+    let mut backend = Backend::new(f.dir.join("market"), Mode::Abort);
     for raw in ["close", "ts_corr(close,volume,3)"] {
         expression(&f.store, raw, FactorSource::Manual);
     }

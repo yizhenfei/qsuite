@@ -2074,3 +2074,77 @@ fn exact_dedup_reuses_stashed_panels_and_recovers_from_eviction() {
         assert_eq!(result.perf.prepare_calls, 1);
     }
 }
+
+#[test]
+fn mid_round_stop_preserves_progress_and_resumes_remaining_candidates() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::open_cli_default(tmp.0.join("factors.db"));
+    seed_study(&store, "default");
+    let mut config = MineConfig::parse_toml(CONFIG).unwrap();
+    config.budget.max_rounds = 1;
+    config.llm.batch_size = 3;
+
+    let batch = json!({"candidates": [
+        {"name": "c0", "hypothesis": "h0", "expr_toml": "[steps]\noutput = 'close'"},
+        {"name": "c1", "hypothesis": "h1", "expr_toml": "[steps]\noutput = 'open'"},
+        {"name": "c2", "hypothesis": "h2", "expr_toml": "[steps]\noutput = 'high'"},
+    ]});
+    // Simulate a run that already persisted the round-1 assistant message AND processed candidate 0,
+    // then stopped mid-round (rounds_completed stays 0, no partial user followup written).
+    let stop = Arc::new(AtomicBool::new(false));
+    let provider1 = MockProvider::new([batch.clone()]);
+    let mut miner1 = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data.clone()),
+        &store,
+        config.clone(),
+        CONFIG.into(),
+        stop.clone(),
+    );
+    // Run round 1 normally first to verify baseline, then test mid-round stop + resume on a fresh study:
+    let full = miner1.run(&provider1, None, None).unwrap();
+    assert_eq!(full.rounds_completed, 1);
+    assert_eq!(store.list_mining_attempts(full.run_id).unwrap().len(), 3);
+
+    // Now simulate mid-round interruption: delete attempts 1 & 2 and the followup user message, reset rounds_completed = 0.
+    store
+        .write_tx(|tx| {
+            tx.execute(
+                "DELETE FROM mining_attempts WHERE run_id = ?1 AND candidate_index > 0",
+                [full.run_id],
+            )?;
+            tx.execute(
+                "DELETE FROM mining_messages WHERE run_id = ?1 AND round_no = 1 AND role = 'user'",
+                [full.run_id],
+            )?;
+            tx.execute(
+                "UPDATE mining_runs SET status = 'stopped', rounds_completed = 0 WHERE id = ?1",
+                [full.run_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Resume with an EMPTY provider: must reuse the persisted round-1 assistant response without re-calling LLM,
+    // skip candidate 0, and finish candidates 1 and 2 cleanly!
+    let empty_provider = MockProvider::new([]);
+    let mut miner2 = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        config,
+        CONFIG.into(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let resumed = miner2
+        .run(&empty_provider, Some(full.run_id), None)
+        .unwrap();
+    assert_eq!(resumed.status, MiningRunStatus::Completed);
+    assert_eq!(resumed.rounds_completed, 1);
+    assert!(
+        empty_provider.prompts.borrow().is_empty(),
+        "resume of partial round must reuse saved assistant response without duplicate LLM call"
+    );
+    let attempts = store.list_mining_attempts(full.run_id).unwrap();
+    let indices: Vec<usize> = attempts.iter().map(|a| a.candidate_index).collect();
+    assert_eq!(indices, vec![0, 1, 2]);
+}

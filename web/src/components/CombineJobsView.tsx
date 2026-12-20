@@ -103,19 +103,19 @@ export default function CombineJobsView({ study, canCombine, onMutated, onCreate
   }
   const selected = tab ?? tabs.find((key) => groups[key].some((r) => r.id === submitted?.id))
     ?? tabs.find((key) => groups[key].length) ?? 'running';
-  const [linked, setLinked] = useState<Run>();
+  const linkedId = Number(new URLSearchParams(location.search).get('task')) || undefined;
+  const handledLinked = useRef<number>();
   useEffect(() => {
-    const id = Number(new URLSearchParams(location.search).get('task'));
-    if (!id) return;
-    const controller = new AbortController();
-    api.studyCombineRun(study.id, id, controller.signal).then(run => {
-      if (controller.signal.aborted) return;
-      setLinked(run);
-      setOpened(id);
-    }).catch(() => { if (!controller.signal.aborted) setError('无法加载组合任务'); });
-    return () => controller.abort();
-  }, [study.id]);
-  const drawer = query.data?.find((r) => r.id === opened) ?? (linked?.id === opened ? linked : undefined);
+    if (!linkedId || handledLinked.current === linkedId) return;
+    handledLinked.current = linkedId;
+    setOpened(linkedId);
+  }, [linkedId]);
+  const inList = query.data?.find((r) => r.id === opened);
+  const linkedQuery = useQuery(
+    useCallback((signal: AbortSignal) => api.studyCombineRun(study.id, opened!, signal), [study.id, opened]),
+    { enabled: Boolean(opened && !inList), interval: 3000 },
+  );
+  const drawer = inList ?? (linkedQuery.data?.id === opened ? linkedQuery.data : undefined);
 
   async function cancel(run: Run) {
     setBusy(true);
