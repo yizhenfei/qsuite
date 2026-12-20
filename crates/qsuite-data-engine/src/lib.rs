@@ -237,14 +237,34 @@ impl DataEngine {
     pub fn fork_admitted_session(&self) -> Self {
         self.session_factory().open()
     }
-    /// Verifies that the current on-disk market manifest matches this session's pinned
+    /// Verifies that the requested/current market manifest matches this session's pinned
     /// `LoadAdmission` manifest (if any) and returns the active `ManifestId`.
     pub fn verify_pinned_manifest(&self) -> Result<ManifestId, DataEngineError> {
-        let snap = self.session.shared.snapshot()?;
-        if let Some(a) = &self.session.admission {
-            a.check_manifest(&snap.id)?;
-        }
+        let snap = self
+            .session
+            .shared
+            .snapshot_for_admitted(self.session.admission.as_deref())?;
         Ok(snap.id.clone())
+    }
+    /// Opens a read-only `DataStore` pinned to `manifest_id`, reporting manifest errors via
+    /// the session's `LoadAdmission`.
+    pub fn open_pinned_store(&self, manifest_id: &str) -> Result<DataStore, DataEngineError> {
+        let admission = self.session.admission.as_deref();
+        self.store()
+            .open_snapshot(Some(manifest_id))
+            .map(|(_, store)| store)
+            .map_err(|err| {
+                if matches!(
+                    &err,
+                    qsuite_store::StoreError::ManifestNotFound(_)
+                        | qsuite_store::StoreError::IntegrityMismatch { .. }
+                        | qsuite_store::StoreError::InvariantViolation(_)
+                ) && let Some(a) = admission
+                {
+                    return a.report_manifest_error(err.to_string());
+                }
+                err.into()
+            })
     }
     pub fn prepare_shared(&mut self, c: &DataRequest) -> Result<Arc<DataView>, DataEngineError> {
         self.prepare(c)?;
@@ -323,6 +343,12 @@ pub trait LoadAdmission: Send + Sync {
     -> Result<Box<dyn Send>, DataEngineError>;
     fn prepared(&self, elapsed: std::time::Duration);
     fn check_manifest(&self, id: &ManifestId) -> Result<(), DataEngineError>;
+    fn expected_manifest_id(&self) -> Option<&str> {
+        None
+    }
+    fn report_manifest_error(&self, detail: String) -> DataEngineError {
+        DataEngineError::DataError(detail)
+    }
 }
 pub struct JobDataSession {
     admission: Option<Arc<dyn LoadAdmission>>,
@@ -419,10 +445,9 @@ impl JobDataSession {
     ) -> Result<&DataView, DataEngineError> {
         use qsuite_factor::BuiltinField::*;
         let started = Instant::now();
-        let snap = self.shared.snapshot()?;
-        if let Some(a) = &self.admission {
-            a.check_manifest(&snap.id)?;
-        }
+        let snap = self
+            .shared
+            .snapshot_for_admitted(self.admission.as_deref())?;
         let end = c.eval_end.unwrap_or(snap.manifest.latest_trade_date()?);
         let mut timing = ContextLoadTiming::default();
         if self
@@ -608,9 +633,8 @@ impl JobDataSession {
                     "security_industry missing from manifest".into(),
                 ));
             }
-            build_sim(view, &self.shared.store, sim, projection, &mut timing)?;
+            build_sim(view, &snap.store, sim, projection, &mut timing)?;
         }
-        self.shared.ensure_current(&snap.id)?;
         let fields_reused = c.fields.difference(&loaded).iter().count();
         let mut fields_loaded: Vec<_> = c
             .fields

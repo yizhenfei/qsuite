@@ -41,15 +41,22 @@ pub use timing::{
 pub use universe::EvalContext;
 
 pub use qsuite_factor_types::eval::{EvalSummaryConfig, FactorEvalReport};
-fn fingerprint(c: &EvalSummaryConfig, params: &BTreeMap<String, serde_json::Value>) -> String {
-    config_hash(c, params).expect("serializable eval config")
+fn fingerprint(
+    c: &EvalSummaryConfig,
+    params: &BTreeMap<String, serde_json::Value>,
+    manifest_id: &str,
+) -> String {
+    config_hash(c, params, manifest_id).expect("serializable eval config")
 }
 
 fn config_hash(
     c: &EvalSummaryConfig,
     params: &BTreeMap<String, serde_json::Value>,
+    manifest_id: &str,
 ) -> Result<String, serde_json::Error> {
     let bytes = serde_json::to_vec(&(
+        "eval_v2",
+        manifest_id,
         c.start_date.to_string(),
         c.end_date.to_string(),
         c.data_latest_date.to_string(),
@@ -89,7 +96,7 @@ pub fn seed_config_hash(
         ic_horizon: c.ic_horizon,
         quantiles: c.quantiles,
     };
-    config_hash(&summary, &BTreeMap::new())
+    config_hash(&summary, &BTreeMap::new(), view.manifest_id.as_str())
 }
 
 pub fn evaluate_factor_report(
@@ -426,7 +433,7 @@ impl EvalContext<'_> {
             self.obs_dates.len(),
             self.max_warmup_days,
         );
-        fingerprint(&summary, &BTreeMap::new())
+        fingerprint(&summary, &BTreeMap::new(), self.0.manifest_id.as_str())
     }
 }
 
@@ -449,7 +456,7 @@ fn build_report(
     FactorEvalReport {
         research: Some(research),
         expr_hash,
-        eval_config_hash: fingerprint(&summary, &params),
+        eval_config_hash: fingerprint(&summary, &params, context.0.manifest_id.as_str()),
         param_overrides_json: serde_json::to_string(&params).expect("serializable parameters"),
         config: summary,
         ic: metrics::ic_summary(sim.ic.iter().map(|r| r.ic).collect(), config.ic_horizon),

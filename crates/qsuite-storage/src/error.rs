@@ -20,6 +20,8 @@ pub enum StorageError {
     TaskMigration(String),
     #[error("task {0} version, epoch or state conflict")]
     TaskConflict(i64),
+    #[error("invalid task snapshot pin: {0}")]
+    InvalidSnapshotPin(String),
     #[error("{operation} {}: {source}", path.display())]
     Io {
         operation: &'static str,

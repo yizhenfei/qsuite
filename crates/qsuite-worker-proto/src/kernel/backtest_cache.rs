@@ -275,8 +275,26 @@ struct CachedEntry<V> {
     last_used: Instant,
 }
 
+const MAX_RESIDENT_MANIFESTS: usize = 2;
+
+trait HasManifestId {
+    fn manifest_id(&self) -> &str;
+}
+
+impl HasManifestId for MarketSnapshotKey {
+    fn manifest_id(&self) -> &str {
+        &self.manifest_id
+    }
+}
+
+impl HasManifestId for BacktestSignalKey {
+    fn manifest_id(&self) -> &str {
+        &self.manifest_id
+    }
+}
+
 struct CacheState<K, V> {
-    manifest_id: Option<String>,
+    retained_manifests: Vec<String>,
     weak: HashMap<K, Weak<V>>,
     lru: HashMap<K, CachedEntry<V>>,
     order: BTreeMap<u64, K>,
@@ -288,7 +306,7 @@ struct CacheState<K, V> {
 impl<K, V> Default for CacheState<K, V> {
     fn default() -> Self {
         Self {
-            manifest_id: None,
+            retained_manifests: Vec::new(),
             weak: HashMap::new(),
             lru: HashMap::new(),
             order: BTreeMap::new(),
@@ -299,15 +317,40 @@ impl<K, V> Default for CacheState<K, V> {
     }
 }
 
-impl<K: Clone + Eq + std::hash::Hash, V> CacheState<K, V> {
+impl<K: Clone + Eq + std::hash::Hash + HasManifestId, V> CacheState<K, V> {
+    fn has_manifest(&self, manifest_id: &str) -> bool {
+        self.retained_manifests.iter().any(|m| m == manifest_id)
+    }
+
     fn retain_manifest(&mut self, manifest_id: &str, retired: &mut Vec<Arc<V>>) {
-        if self.manifest_id.as_deref() != Some(manifest_id) {
-            self.weak.clear();
-            retired.extend(self.lru.drain().map(|(_, entry)| entry.value));
-            self.order.clear();
-            self.used_bytes = 0;
-            self.tick = 0;
-            self.manifest_id = Some(manifest_id.to_owned());
+        if let Some(pos) = self
+            .retained_manifests
+            .iter()
+            .position(|m| m == manifest_id)
+        {
+            if pos + 1 != self.retained_manifests.len() {
+                let id = self.retained_manifests.remove(pos);
+                self.retained_manifests.push(id);
+            }
+            return;
+        }
+        self.retained_manifests.push(manifest_id.to_owned());
+        while self.retained_manifests.len() > MAX_RESIDENT_MANIFESTS {
+            let evicted = self.retained_manifests.remove(0);
+            self.weak.retain(|k, _| k.manifest_id() != evicted);
+            let drop_keys: Vec<K> = self
+                .lru
+                .keys()
+                .filter(|k| k.manifest_id() == evicted)
+                .cloned()
+                .collect();
+            for key in drop_keys {
+                if let Some(entry) = self.lru.remove(&key) {
+                    self.order.remove(&entry.tick);
+                    self.used_bytes -= entry.bytes;
+                    retired.push(entry.value);
+                }
+            }
         }
     }
 
@@ -555,7 +598,7 @@ impl MarketSnapshotCache {
                 Ok(base) => {
                     let mut retired = Vec::new();
                     let mut state = self.lock();
-                    if state.manifest_id.as_deref() == Some(base.manifest_id()) {
+                    if state.has_manifest(base.manifest_id()) {
                         let bytes = base.heap_bytes();
                         state.insert_lru(key.clone(), Arc::clone(&base), bytes, &mut retired);
                     }
@@ -612,7 +655,7 @@ impl SignalLeaderGuard {
     pub(crate) fn publish(mut self, table: Arc<DailyFactorTable>) {
         let mut retired = Vec::new();
         let mut state = self.cache.lock();
-        if state.manifest_id.as_deref() == Some(self.key.manifest_id.as_str()) {
+        if state.has_manifest(&self.key.manifest_id) {
             let bytes = table.heap_bytes();
             state.insert_lru(self.key.clone(), Arc::clone(&table), bytes, &mut retired);
         }
@@ -945,36 +988,39 @@ mod tests {
         assert_eq!(origin, CacheOrigin::Miss);
         assert_eq!(loads.load(Ordering::SeqCst), 3);
 
-        // Changing manifest_id invalidates old cache generation.
+        // Two manifests coexist in the LRU; a third evicts the least-recently-used one.
         let id = SecurityId::new("600000", Exchange::Sse).unwrap();
-        let new_price: Decimal = "10.50".parse().unwrap();
-        let mut by_year = BTreeMap::<i32, Vec<DailyBar>>::new();
-        for &d in &[d1, d2, d3] {
-            by_year.entry(d.year()).or_default().push(DailyBar {
-                security_id: id,
-                trade_date: d,
-                pre_close: new_price,
-                open: new_price,
-                high: new_price,
-                low: new_price,
-                close: new_price,
-                volume: 1000,
-                amount: new_price * Decimal::from(1000),
-                trade_status: TradeStatus::Trading,
-                risk_status: RiskStatus::Normal,
-                has_price_limit: false,
-                limit_up: Decimal::ZERO,
-                limit_down: Decimal::ZERO,
-            });
-        }
-        store.publish_market_tables(&[], &by_year, true).unwrap();
+        let publish_price = |price: &str| {
+            let p: Decimal = price.parse().unwrap();
+            let mut by_year = BTreeMap::<i32, Vec<DailyBar>>::new();
+            for &d in &[d1, d2, d3] {
+                by_year.entry(d.year()).or_default().push(DailyBar {
+                    security_id: id,
+                    trade_date: d,
+                    pre_close: p,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: 1000,
+                    amount: p * Decimal::from(1000),
+                    trade_status: TradeStatus::Trading,
+                    risk_status: RiskStatus::Normal,
+                    has_price_limit: false,
+                    limit_up: Decimal::ZERO,
+                    limit_down: Decimal::ZERO,
+                });
+            }
+            store.publish_market_tables(&[], &by_year, true).unwrap();
+        };
+        publish_price("10.50");
         let w2 = MarketSnapshotBase::resolve_window(&store, d1, d3, 0).unwrap();
         let (manifest2, f2, l2) = (w2.manifest_id, w2.first_date, w2.last_date);
         assert_ne!(manifest2, manifest1);
         let (new_base, new_origin) = cache
             .get_or_load(
                 MarketSnapshotKey {
-                    manifest_id: manifest2,
+                    manifest_id: manifest2.clone(),
                     first_date: f2,
                     last_date: l2,
                 },
@@ -982,14 +1028,98 @@ mod tests {
                 &stop,
                 || {
                     loads.fetch_add(1, Ordering::SeqCst);
-                    MarketSnapshotBase::load_range(&store, f2, l2)
+                    let (_, pinned2) = store
+                        .open_snapshot(Some(&manifest2))
+                        .map_err(|e| ProtoError::Config(e.to_string()))?;
+                    MarketSnapshotBase::load_range(&pinned2, f2, l2)
                         .map_err(|e| ProtoError::Config(e.to_string()))
                 },
             )
             .unwrap();
         assert_eq!(new_origin, CacheOrigin::Miss);
         assert!(!Arc::ptr_eq(&taken_over, &new_base));
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.len(), 2);
+
+        // Touching manifest1 hits cache and promotes manifest1 to MRU (making manifest2 LRU).
+        let (rehit_v1, rehit_origin) = cache
+            .get_or_load(
+                MarketSnapshotKey {
+                    manifest_id: manifest1.clone(),
+                    first_date: first,
+                    last_date: last,
+                },
+                None,
+                &stop,
+                || panic!("manifest1 should still be cached"),
+            )
+            .unwrap();
+        assert_eq!(rehit_origin, CacheOrigin::Hit);
+        assert!(Arc::ptr_eq(&taken_over, &rehit_v1));
+        assert_eq!(cache.len(), 2);
+
+        // Publishing and loading manifest3 evicts manifest2 (LRU), keeping manifest1 and manifest3.
+        publish_price("11.00");
+        let w3 = MarketSnapshotBase::resolve_window(&store, d1, d3, 0).unwrap();
+        let (manifest3, f3, l3) = (w3.manifest_id, w3.first_date, w3.last_date);
+        assert_ne!(manifest3, manifest1);
+        assert_ne!(manifest3, manifest2);
+        let (_base3, origin3) = cache
+            .get_or_load(
+                MarketSnapshotKey {
+                    manifest_id: manifest3,
+                    first_date: f3,
+                    last_date: l3,
+                },
+                None,
+                &stop,
+                || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    MarketSnapshotBase::load_range(&store, f3, l3)
+                        .map_err(|e| ProtoError::Config(e.to_string()))
+                },
+            )
+            .unwrap();
+        assert_eq!(origin3, CacheOrigin::Miss);
+        assert_eq!(cache.len(), 2);
+        drop(new_base);
+        drop(rehit_v1);
+        drop(taken_over);
+        // manifest1 must still be a cache hit.
+        let (_, origin_v1_again) = cache
+            .get_or_load(
+                MarketSnapshotKey {
+                    manifest_id: manifest1,
+                    first_date: first,
+                    last_date: last,
+                },
+                None,
+                &stop,
+                || panic!("manifest1 should remain resident as MRU after manifest3 load"),
+            )
+            .unwrap();
+        assert_eq!(origin_v1_again, CacheOrigin::Hit);
+        // manifest2 was evicted, so loading it must miss.
+        let (_, origin_v2_reloaded) = cache
+            .get_or_load(
+                MarketSnapshotKey {
+                    manifest_id: manifest2.clone(),
+                    first_date: f2,
+                    last_date: l2,
+                },
+                None,
+                &stop,
+                || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    let (_, pinned2) = store
+                        .open_snapshot(Some(&manifest2))
+                        .map_err(|e| ProtoError::Config(e.to_string()))?;
+                    MarketSnapshotBase::load_range(&pinned2, f2, l2)
+                        .map_err(|e| ProtoError::Config(e.to_string()))
+                },
+            )
+            .unwrap();
+        assert_eq!(origin_v2_reloaded, CacheOrigin::Miss);
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]
@@ -1213,16 +1343,25 @@ mod tests {
         assert_eq!(origin, CacheOrigin::Miss);
         assert_eq!(cache.len(), 2);
 
-        // Manifest change invalidates old generation completely.
+        // Two manifests coexist in the LRU; a third evicts the least-recently-used one.
         let next_key = BacktestSignalKey {
             manifest_id: "manifest-v2".into(),
-            ..key
+            ..key.clone()
         };
         let (_fresh, origin) = cache
             .get_or_load(next_key, None, &stop, || Ok(make_table(3.0)))
             .unwrap();
         assert_eq!(origin, CacheOrigin::Miss);
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.len(), 3);
+        let third_key = BacktestSignalKey {
+            manifest_id: "manifest-v3".into(),
+            ..key
+        };
+        let (_third, origin_third) = cache
+            .get_or_load(third_key, None, &stop, || Ok(make_table(4.0)))
+            .unwrap();
+        assert_eq!(origin_third, CacheOrigin::Miss);
+        assert_eq!(cache.len(), 2);
 
         // Two-tier eviction via memory_guard: normal evict drops market_cache but keeps
         // signal_cache intact; last_resort drops signal_cache.

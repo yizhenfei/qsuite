@@ -4,7 +4,7 @@ use super::{
     scheduler::{Attempt, ComputeBatch, CostBucket},
 };
 use qsuite_mining::ComputeBackend;
-use qsuite_storage::tasks::{TaskPriority, TaskStatus};
+use qsuite_storage::tasks::{TaskPriority, TaskStatus, TaskStore};
 use std::time::Instant;
 use tokio::sync::oneshot::error::RecvError;
 
@@ -900,8 +900,6 @@ impl ClusterComputeBackend {
         }
         self.finalized = true;
         self.dispatch.affinity = None;
-        self.dispatch.manifest_pin = None;
-        self.dispatch.manifest = None;
         Ok(ComputeResponse::RoundFinalized)
     }
     #[cfg(test)]
@@ -995,11 +993,97 @@ impl ClusterComputeBackend {
         if self.dispatch.manifest_pin.is_some() {
             return Ok(());
         }
-        if let Some(pin) = self.dispatch.cluster.pin_current_manifest()? {
-            self.dispatch.manifest = Some(pin.manifest_id().to_owned());
+        let cluster = self.dispatch.cluster.clone();
+        let store = qsuite_store::DataStore::new(&cluster.root);
+        let Some(task_id) = self.dispatch.workload.task_id() else {
+            if let Some(pin) = cluster.pin_current_manifest()? {
+                self.dispatch.manifest = Some(pin.manifest_id().to_owned());
+                self.dispatch.manifest_pin = Some(Arc::new(pin));
+            } else {
+                self.dispatch.manifest = None;
+            }
+            return Ok(());
+        };
+        let (run_epoch, _) = self.dispatch.context()?;
+        self.dispatch.epoch = Some(run_epoch);
+        let existing: Option<String> = cluster
+            .pool
+            .read()
+            .query_row(
+                "SELECT snapshot_ref FROM task_checkpoints WHERE task_id = ?1",
+                [task_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| ProtoError::Storage(e.to_string()))?
+            .flatten();
+        if let Some(raw) = existing {
+            let id = qsuite_store::normalize_manifest_id(&raw)
+                .map_err(|e| ProtoError::ManifestMismatch(e.to_string()))?;
+            store
+                .resolve_manifest_bytes(&id)
+                .map_err(|e| ProtoError::ManifestMismatch(e.to_string()))?;
+            let pin = cluster.pin_manifest(id.clone());
+            self.dispatch.manifest = Some(id);
             self.dispatch.manifest_pin = Some(Arc::new(pin));
-        } else {
-            self.dispatch.manifest = None;
+            return Ok(());
+        }
+        let bound: Result<Option<(String, ManifestPin)>, ProtoError> = store
+            .with_market_read_lock(|| -> std::result::Result<Result<Option<(String, ManifestPin)>, ProtoError>, qsuite_store::StoreError> {
+                let Some(current_id) = store.current_manifest_id()? else {
+                    return Ok(Ok(None));
+                };
+                let mut pin = cluster.pin_manifest(current_id.clone());
+                let result = cluster.pool.write_tx(|tx| -> Result<String, JobsError> {
+                    let task = TaskStore::get_task_in(tx, task_id)?
+                        .ok_or(qsuite_storage::StorageError::TaskConflict(task_id))?;
+                    if task.run_epoch != run_epoch || task.status != TaskStatus::Running {
+                        return Err(qsuite_storage::StorageError::TaskConflict(task_id).into());
+                    }
+                    let existing_cp = TaskStore::get_checkpoint_in(tx, task_id)?;
+                    if let Some(raw) = existing_cp.as_ref().and_then(|cp| cp.snapshot_ref.as_deref()) {
+                        return Ok(raw.to_owned());
+                    }
+                    let cursor = if existing_cp.is_some() {
+                        "{}".to_owned()
+                    } else {
+                        crate::manager::tasks::initial_checkpoint_cursor_in(tx, task_id, task.kind)?
+                    };
+                    let now = crate::store::timestamp(Utc::now());
+                    Ok(TaskStore::bind_task_snapshot_in(
+                        tx,
+                        task_id,
+                        run_epoch,
+                        &current_id,
+                        &cursor,
+                        &now,
+                    )?)
+                });
+                let bound_raw = match result {
+                    Ok(id) => id,
+                    Err(e) => return Ok(Err(ProtoError::Storage(e.to_string()))),
+                };
+                let bound_id = match qsuite_store::normalize_manifest_id(&bound_raw) {
+                    Ok(id) => id,
+                    Err(e) => return Ok(Err(ProtoError::ManifestMismatch(e.to_string()))),
+                };
+                if bound_id != current_id {
+                    if let Err(e) = store.resolve_manifest_bytes(&bound_id) {
+                        return Ok(Err(ProtoError::ManifestMismatch(e.to_string())));
+                    }
+                    pin = cluster.pin_manifest(bound_id.clone());
+                }
+                Ok(Ok(Some((bound_id, pin))))
+            })
+            .map_err(|e| ProtoError::Storage(e.to_string()))?;
+        match bound? {
+            Some((id, pin)) => {
+                self.dispatch.manifest = Some(id);
+                self.dispatch.manifest_pin = Some(Arc::new(pin));
+            }
+            None => {
+                self.dispatch.manifest = None;
+            }
         }
         Ok(())
     }

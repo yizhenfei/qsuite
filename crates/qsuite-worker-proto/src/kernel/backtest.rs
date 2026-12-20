@@ -102,7 +102,8 @@ impl KernelSession<'_> {
                 req.plugin_target_abi, current_abi
             )));
         }
-        self.data
+        let manifest_id_pinned = self
+            .data
             .verify_pinned_manifest()
             .map_err(ProtoError::Eval)?;
         let panel_scope = req.affinity_scope();
@@ -112,7 +113,11 @@ impl KernelSession<'_> {
         if format!("{:x}", Sha256::digest(bytes)) != req.plugin_sha256 {
             return Err(ProtoError::Invalid("plugin SHA-256 mismatch"));
         }
-        let store = self.data.store();
+        let pinned_store = self
+            .data
+            .open_pinned_store(manifest_id_pinned.as_str())
+            .map_err(ProtoError::Eval)?;
+        let store = &pinned_store;
         let start = req.start_date;
         let end = match req.end_date {
             Some(d) => d,

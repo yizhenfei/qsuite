@@ -336,12 +336,19 @@ pub fn prepare_market_tables_with_patches(
     mut audit: Option<&mut AuditLog>,
     mut on_progress: impl FnMut(MarketBuildProgress),
 ) -> Result<(Vec<CorporateAction>, DailyBarPartitions)> {
-    let manifest = store.read_manifest()?;
+    let manifest = match store.read_manifest() {
+        Ok(manifest) => Some(manifest),
+        Err(qsuite_store::StoreError::ManifestNotFound(_)) => None,
+        Err(err) => return Err(err.into()),
+    };
 
     let cache = RawCache::new(store.raw_dir());
     let seeds = build_security_seeds_with_patches(cache.root(), cutoff_date, patches)?;
     let mut frozen = BTreeSet::new();
-    if !force_full_rebuild && let Some(daily) = &manifest.tables.daily_bar {
+    if !force_full_rebuild
+        && let Some(manifest) = &manifest
+        && let Some(daily) = &manifest.tables.daily_bar
+    {
         let previous_end = manifest.latest_trade_date()?;
         let next_open = calendar.next_trade_date(previous_end);
         for p in &daily.partitions {
@@ -396,7 +403,10 @@ pub fn prepare_market_tables_with_patches(
     }
     let mut actions = Vec::new();
     let mut years = DailyBarPartitions::new();
-    if !force_full_rebuild && let Some(daily) = &manifest.tables.daily_bar {
+    if !force_full_rebuild
+        && let Some(manifest) = &manifest
+        && let Some(daily) = &manifest.tables.daily_bar
+    {
         for p in &daily.partitions {
             if !frozen.contains(&p.year) {
                 years.entry(p.year).or_default();

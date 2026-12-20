@@ -274,18 +274,20 @@ impl Worker {
             }
             let fetch = Instant::now();
             let _batch = self.cas.as_ref().map(|c| c.pin());
-            let _snapshot = self
-                .cas
-                .as_ref()
-                .map(|cas| cas.sync_manifest(manifest.as_deref()))
-                .transpose();
+            let resolved_manifest = if let Some(cas) = &self.cas {
+                let (id, _) = cas
+                    .ensure_manifest(manifest.as_deref())
+                    .map_err(|e| match e {
+                        qsuite_store::StoreError::IntegrityMismatch { .. } => {
+                            ProtoError::ManifestMismatch(e.to_string())
+                        }
+                        _ => ProtoError::Storage(e.to_string()),
+                    })?;
+                Some(id)
+            } else {
+                manifest
+            };
             stats.data_fetch_ms = fetch.elapsed().as_millis() as u64;
-            let _snapshot = _snapshot.map_err(|e| match e {
-                qsuite_store::StoreError::IntegrityMismatch { .. } => {
-                    ProtoError::ManifestMismatch(e.to_string())
-                }
-                _ => ProtoError::Storage(e.to_string()),
-            })?;
             if let Some(entry) = reports.estimates.lock().unwrap().get_mut(&req_id) {
                 entry.last_update = Some(Instant::now());
             }
@@ -295,7 +297,7 @@ impl Worker {
                     req_id,
                     stop: flag.clone(),
                     drain: reports.drain.clone(),
-                    manifest,
+                    manifest: resolved_manifest,
                     guard: self.guard.clone(),
                 },
                 Some(&mut |KernelProgress {

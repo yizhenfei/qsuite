@@ -12,7 +12,7 @@ use qsuite_ingest::{
     index_weight, margin, money_flow,
 };
 use qsuite_storage::config::TushareConfig;
-use qsuite_store::{DataStore, Manifest, StoreError, VerifyOptions};
+use qsuite_store::{DataStore, Manifest, PublishSession, StoreError, VerifyOptions};
 
 use crate::runner::{RunResult, with_audit};
 use crate::{Command, Dataset, resolve_cutoff_date};
@@ -115,6 +115,14 @@ impl Extension {
         self.only.is_some_and(is_tushare)
     }
 
+    pub(crate) fn skip_index_only(&self) -> bool {
+        self.only == Some(Dataset::Index)
+    }
+
+    pub(crate) fn allow_coverage_lag(&self) -> bool {
+        self.options.allow_coverage_lag
+    }
+
     pub(crate) fn fetch_index_daily(
         &mut self,
         store: &DataStore,
@@ -133,6 +141,191 @@ impl Extension {
             )?;
         }
         Ok(())
+    }
+
+    pub(crate) fn resolve_datasets(
+        &self,
+        store: &DataStore,
+        existing: Option<&Manifest>,
+    ) -> Result<Vec<Dataset>, Box<dyn std::error::Error>> {
+        if self.skip_index_only() {
+            return Ok(Vec::new());
+        }
+        let cache = RawCache::new(store.raw_dir());
+        let raw = cache.root().join("tushare");
+        if self.client.is_none() {
+            if let Some(dataset) = self.only {
+                if !dataset_has_completed_raw(&raw, dataset)? {
+                    return Err(format!(
+                        "no completed {} cache. {TOKEN_REQUIRED}",
+                        dataset.as_str()
+                    )
+                    .into());
+                }
+                return Ok(vec![dataset]);
+            }
+            let mut selected = Vec::new();
+            for dataset in DATASETS {
+                if dataset_has_completed_raw(&raw, dataset)? {
+                    selected.push(dataset);
+                } else if existing
+                    .and_then(|m| table_counts(m, dataset).ok())
+                    .is_some_and(|counts| counts.iter().any(|(_, rows)| *rows > 0))
+                {
+                    return Err(format!(
+                        "no completed {} cache. {TOKEN_REQUIRED}",
+                        dataset.as_str()
+                    )
+                    .into());
+                }
+            }
+            return Ok(selected);
+        }
+        if let Some(dataset) = self.only {
+            Ok(vec![dataset])
+        } else {
+            Ok(DATASETS.to_vec())
+        }
+    }
+
+    pub(crate) fn fetch_datasets(
+        &mut self,
+        store: &DataStore,
+        datasets: &[Dataset],
+        calendar: Option<&TradingCalendar>,
+        audit: &mut AuditLog,
+        live_stderr: bool,
+    ) -> RunResult {
+        let Some(client) = &mut self.client else {
+            return Ok(());
+        };
+        let cache = RawCache::new(store.raw_dir());
+        for &dataset in datasets {
+            let progress = |p: FetchProgress| {
+                let step = if matches!(dataset, Dataset::Financial | Dataset::Forecast) {
+                    5
+                } else {
+                    50
+                };
+                if live_stderr && (p.done == 1 || p.done == p.total || p.done.is_multiple_of(step))
+                {
+                    eprintln!(
+                        "[fetch] {} {}/{} {} interval_ms={} total_rows={}",
+                        dataset.as_str(),
+                        p.done,
+                        p.total,
+                        p.date,
+                        p.interval_ms,
+                        p.total_rows
+                    );
+                }
+            };
+            match dataset {
+                Dataset::Financial => financial::fetch(client, &cache, self.options, progress)?,
+                Dataset::Forecast => forecast::fetch(client, &cache, self.options, progress)?,
+                Dataset::IndexWeight => {
+                    index_weight::fetch(client, &cache, self.options, progress)?
+                }
+                _ => {
+                    let calendar = calendar.ok_or("fetch requires calendar")?;
+                    match dataset {
+                        Dataset::DailyBasic => daily_basic::fetch(
+                            client,
+                            &cache,
+                            calendar,
+                            self.options,
+                            audit,
+                            progress,
+                        )?,
+                        Dataset::Margin => {
+                            margin::fetch(client, &cache, calendar, self.options, audit, progress)?
+                        }
+                        Dataset::MoneyFlow => money_flow::fetch(
+                            client,
+                            &cache,
+                            calendar,
+                            self.options,
+                            audit,
+                            progress,
+                        )?,
+                        Dataset::Events => {
+                            events::fetch(client, &cache, calendar, self.options, progress)?
+                        }
+                        Dataset::FundShare => fund_share::fetch(
+                            client,
+                            &cache,
+                            calendar,
+                            self.options,
+                            audit,
+                            progress,
+                        )?,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage_datasets(
+        &self,
+        store: &DataStore,
+        session: &mut PublishSession<'_>,
+        manifest: &mut Manifest,
+        datasets: &[Dataset],
+        audit: &mut AuditLog,
+    ) -> RunResult {
+        let cutoff = self.options.cutoff;
+        for &dataset in datasets {
+            match dataset {
+                Dataset::DailyBasic => daily_basic::stage(store, session, manifest, cutoff, audit)?,
+                Dataset::Margin => margin::stage(store, session, manifest, cutoff, audit)?,
+                Dataset::MoneyFlow => money_flow::stage(store, session, manifest, cutoff, audit)?,
+                Dataset::Financial => financial::stage(store, session, manifest, cutoff, audit)?,
+                Dataset::Forecast => forecast::stage(store, session, manifest, cutoff, audit)?,
+                Dataset::IndexWeight => {
+                    index_weight::stage(store, session, manifest, cutoff, audit)?
+                }
+                Dataset::Events => events::stage(store, session, manifest, cutoff, audit)?,
+                Dataset::FundShare => fund_share::stage(store, session, manifest, cutoff, audit)?,
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn log_staged(
+        manifest: &Manifest,
+        datasets: &[Dataset],
+        out: &mut impl Write,
+    ) -> RunResult {
+        for &dataset in datasets {
+            let rows: u64 = table_counts(manifest, dataset)?
+                .into_iter()
+                .map(|(_, rows)| rows)
+                .sum();
+            writeln!(out, "[build] {} done (rows={rows})", dataset.as_str())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_datasets(
+        &self,
+        store: &DataStore,
+        datasets: &[Dataset],
+        out: &mut impl Write,
+    ) -> RunResult {
+        if datasets.is_empty() {
+            return Ok(());
+        }
+        verify(
+            store,
+            datasets,
+            VerifyOptions {
+                allow_coverage_lag: self.options.allow_coverage_lag,
+            },
+            out,
+        )
     }
 
     pub(crate) fn run(

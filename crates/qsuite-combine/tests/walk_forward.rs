@@ -611,3 +611,83 @@ fn filtered_walk_forward_keeps_entry_exclusion_label_only() {
             .contains("no usable training")
     );
 }
+
+#[test]
+fn same_day_revision_invalidates_all_four_persistent_hashes() {
+    use qsuite_data_engine::DataEngine;
+    use qsuite_eval::seed_config_hash;
+    use qsuite_factor_types::gru::GruTrainConfig;
+
+    let (_dir, store, dates) = fixture(false);
+    let (eval, combine_cfg) = configs(&dates);
+    let inputs = inputs();
+    let gru_cfg = GruTrainConfig::default();
+
+    let collect_hashes = |s: &qsuite_store::DataStore| {
+        let mut engine = DataEngine::new(s.clone());
+        let ctx = EvalContext::load(&mut engine, &eval, 0).unwrap();
+        let manifest_id = ctx.0.manifest_id().as_str().to_owned();
+        let eval_hash = ctx.base_eval_config_hash(&eval);
+        let seed_hash = seed_config_hash(ctx.0, &eval).unwrap();
+        let resolved_end = *ctx.eval_dates().last().unwrap();
+        let latest = ctx.panel().latest_trade_date;
+        let gru_hash = gru_cfg
+            .spec_hash(&[], &eval, resolved_end, latest, &manifest_id)
+            .unwrap();
+        let combo = run_combine(
+            &mut DataEngine::new(s.clone()),
+            &inputs,
+            &eval,
+            &combine_cfg,
+        )
+        .unwrap();
+        (
+            manifest_id,
+            latest,
+            eval_hash,
+            seed_hash,
+            combo.combo_hash,
+            gru_hash,
+        )
+    };
+
+    let (id1, latest1, eval1, seed1, combo1, gru1) = collect_hashes(&store);
+    // Identical snapshot produces identical hashes.
+    let (id1_rep, _, eval1_rep, seed1_rep, combo1_rep, gru1_rep) = collect_hashes(&store);
+    assert_eq!(
+        (
+            id1.as_str(),
+            eval1.as_str(),
+            seed1.as_str(),
+            combo1.as_str(),
+            gru1.as_str()
+        ),
+        (
+            id1_rep.as_str(),
+            eval1_rep.as_str(),
+            seed1_rep.as_str(),
+            combo1_rep.as_str(),
+            gru1_rep.as_str()
+        )
+    );
+
+    // Revise a bar shard on the SAME latest_trade_date.
+    let year = dates[0].year();
+    let mut bars = store.read_daily_bar_year(year).unwrap();
+    bars[0].volume += 1;
+    store
+        .publish_market_tables(
+            &store.read_corporate_action().unwrap(),
+            &[(year, bars)].into(),
+            false,
+        )
+        .unwrap();
+
+    let (id2, latest2, eval2, seed2, combo2, gru2) = collect_hashes(&store);
+    assert_eq!(latest1, latest2);
+    assert_ne!(id1, id2);
+    assert_ne!(eval1, eval2);
+    assert_ne!(seed1, seed2);
+    assert_ne!(combo1, combo2);
+    assert_ne!(gru1, gru2);
+}

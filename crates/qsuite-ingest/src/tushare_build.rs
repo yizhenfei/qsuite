@@ -259,24 +259,23 @@ pub(crate) struct DailyBuild<T> {
 }
 
 impl<T> DailyBuild<T> {
-    pub(crate) fn build(
+    pub(crate) fn stage(
         self,
         store: &DataStore,
+        session: &mut PublishSession<'_>,
+        manifest: &mut Manifest,
         cutoff: TradeDate,
         audit: &mut AuditLog,
-    ) -> Result<Manifest, IngestError> {
+    ) -> Result<(), IngestError> {
         let cache = RawCache::new(store.raw_dir());
-        let mut session = store.begin_publish()?;
-        let mut manifest = store.read_manifest()?;
-        let calendar = store.read_trading_calendar()?;
-        let refs = store.read_security_info()?;
+        let (calendar, refs) = session.table_references(manifest)?;
         let allowed: HashSet<_> = refs
             .iter()
             .filter(|row| self.security_types.contains(&row.security_type))
             .map(|row| row.security_id)
             .collect();
         let (existing_rows, existing_years): (u64, HashSet<i32>) =
-            match (self.entry)(&mut manifest).as_ref() {
+            match (self.entry)(manifest).as_ref() {
                 Some(entry) => (
                     entry.row_count,
                     entry.partitions.iter().map(|p| p.year).collect(),
@@ -342,8 +341,8 @@ impl<T> DailyBuild<T> {
                 continue;
             }
             let year_rows = BTreeMap::from([(year, rows.into_values().collect())]);
-            (self.stage)(&mut session, &mut manifest, &calendar, &refs, &year_rows)?;
-            let mut entry = (self.entry)(&mut manifest)
+            (self.stage)(session, manifest, &calendar, &refs, &year_rows)?;
+            let mut entry = (self.entry)(manifest)
                 .take()
                 .expect("stage sets daily table entry");
             result.row_count += entry.row_count;
@@ -356,7 +355,19 @@ impl<T> DailyBuild<T> {
                 format!("no completed {} cache", self.endpoint.name),
             ));
         }
-        *(self.entry)(&mut manifest) = Some(result);
+        *(self.entry)(manifest) = Some(result);
+        Ok(())
+    }
+
+    pub(crate) fn build(
+        self,
+        store: &DataStore,
+        cutoff: TradeDate,
+        audit: &mut AuditLog,
+    ) -> Result<Manifest, IngestError> {
+        let mut session = store.begin_publish()?;
+        let mut manifest = store.read_manifest()?;
+        self.stage(store, &mut session, &mut manifest, cutoff, audit)?;
         manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         Ok(session.commit(manifest)?)
     }

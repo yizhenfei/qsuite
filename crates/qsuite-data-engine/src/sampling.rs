@@ -109,8 +109,7 @@ impl DataView {
         let source = self.sample_source.as_ref().ok_or_else(|| {
             DataEngineError::DataError("sample_filter needs a market snapshot".into())
         })?;
-        source.ensure_current(&self.manifest_id)?;
-        let snap = source.snapshot()?;
+        let snap = source.snapshot_for(Some(self.manifest_id.as_str()))?;
         let panel = &self.panel;
         let n = panel.securities.len();
         let cells = n * panel.dates.len();
@@ -143,7 +142,7 @@ impl DataView {
                 let start = calendar.partition_point(|d| d.year() < calendar[end - 1].year());
                 let mut previous = vec![AmountWindow::default(); n];
                 visit(
-                    source.store(),
+                    &snap.store,
                     &calendar[start..end],
                     &panel.securities,
                     &["amount", "trade_status"],
@@ -194,7 +193,7 @@ impl DataView {
             let mut quotes = vec![(0i64, 0i64); (end - start) * n];
             if !fields.is_empty() {
                 visit(
-                    source.store(),
+                    &snap.store,
                     &panel.dates[start..end],
                     &panel.securities,
                     &fields,
@@ -282,7 +281,6 @@ impl DataView {
             }
             start = end;
         }
-        source.ensure_current(&self.manifest_id)?;
         Ok(Some(SamplePool {
             policy,
             members,

@@ -676,13 +676,25 @@ fn validate_checkpoint(layout: &StorageLayout, c: &TaskCheckpoint) -> Result<()>
             "incompatible or corrupt task checkpoint".into(),
         ));
     }
+    if let Some(raw) = c.snapshot_ref.as_deref() {
+        let id = qsuite_store::normalize_manifest_id(raw).map_err(|e| {
+            JobsError::Invalid(format!("invalid task checkpoint snapshot_ref {raw:?}: {e}"))
+        })?;
+        DataStore::new(&layout.market_dir)
+            .resolve_manifest_bytes(&id)
+            .map_err(|e| {
+                JobsError::Invalid(format!(
+                    "missing or corrupt pinned market snapshot {id}: {e}"
+                ))
+            })?;
+    }
     let files = c
         .artifact_refs
         .as_deref()
         .map(serde_json::from_str::<Vec<String>>)
         .transpose()?
         .unwrap_or_default();
-    for file in c.snapshot_ref.iter().chain(&files) {
+    for file in &files {
         if file.is_empty() || !layout.home_dir.join(file).exists() {
             return Err(JobsError::Invalid(format!(
                 "missing task checkpoint reference {file}"
@@ -690,6 +702,54 @@ fn validate_checkpoint(layout: &StorageLayout, c: &TaskCheckpoint) -> Result<()>
         }
     }
     Ok(())
+}
+
+pub(crate) fn initial_checkpoint_cursor_in(
+    tx: &Transaction<'_>,
+    task_id: i64,
+    kind: TaskKind,
+) -> std::result::Result<String, rusqlite::Error> {
+    match kind {
+        TaskKind::FactorSet => tx.query_row(FACTOR_SET_INPUTS, [task_id], |r| r.get(0)),
+        TaskKind::Gru => tx.query_row(
+            "SELECT json_object('segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        ),
+        TaskKind::Mining => tx.query_row(
+            "SELECT json_object('run',current_run_id,'rounds',total_rounds,'waves',waves_completed) FROM jobs WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        ),
+        TaskKind::Combine => tx.query_row(
+            "SELECT json_object('segment',segment_seq,'inputs',input_factor_ids_json,'config',combine_config_json) FROM study_combine_runs WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        ),
+        TaskKind::Seed => tx.query_row(
+            "SELECT json_object('segment',segment_seq,'phase',phase,'evaluated',evaluated_count,'total',candidates_total) FROM study_seed_runs WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        ),
+        TaskKind::Curation => tx.query_row(
+            "SELECT checkpoint_json FROM background_tasks WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        ),
+        TaskKind::FactorEval => tx.query_row(
+            "SELECT json_object('segment',segment_seq,'factor_id',factor_id,'target_kind',target_kind) FROM study_factor_eval_tasks WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        ),
+        TaskKind::Backtest => tx.query_row(
+            "SELECT json_object('build',b.strategy_build_id,'source_sha256',s.source_sha256,'segment',b.segment_seq,'request',json(b.request_json))
+             FROM backtest_tasks b
+             JOIN strategy_builds s ON s.id=b.strategy_build_id
+             WHERE b.task_id=?",
+            [task_id],
+            |r| r.get(0),
+        ),
+    }
 }
 impl TaskManager {
     pub(super) async fn wait_control(&self, id: i64) -> Result<()> {

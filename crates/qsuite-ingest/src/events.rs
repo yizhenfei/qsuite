@@ -171,15 +171,14 @@ pub fn fetch(
     fetch_slices(client, cache, options, slices.collect(), progress)
 }
 
-pub fn build(
+pub fn stage(
     store: &DataStore,
+    session: &mut qsuite_store::PublishSession<'_>,
+    manifest: &mut Manifest,
     cutoff: TradeDate,
     audit: &mut AuditLog,
-) -> Result<Manifest, IngestError> {
-    let mut session = store.begin_publish()?;
-    let mut manifest = store.read_manifest()?;
-    let calendar = store.read_trading_calendar()?;
-    let refs = store.read_security_info()?;
+) -> Result<(), IngestError> {
+    let (calendar, refs) = session.table_references(manifest)?;
     let cutoff = cutoff.min(manifest.latest_trade_date()?);
     let source = EventRows {
         cache: &RawCache::new(store.raw_dir()),
@@ -187,15 +186,26 @@ pub fn build(
         cutoff,
     };
     let rows = source.share_float(audit)?;
-    DataStore::stage_share_float(&mut session, &mut manifest, &calendar, &refs, &rows)?;
+    DataStore::stage_share_float(session, manifest, &calendar, &refs, &rows)?;
     let rows = source.holder_trade(audit)?;
-    DataStore::stage_holder_trade(&mut session, &mut manifest, &calendar, &refs, &rows)?;
+    DataStore::stage_holder_trade(session, manifest, &calendar, &refs, &rows)?;
     let rows = source.repurchase(audit)?;
-    DataStore::stage_repurchase(&mut session, &mut manifest, &calendar, &refs, &rows)?;
+    DataStore::stage_repurchase(session, manifest, &calendar, &refs, &rows)?;
     let rows = source.pledge_stat(&calendar, audit)?;
-    DataStore::stage_pledge_stat(&mut session, &mut manifest, &calendar, &refs, &rows)?;
+    DataStore::stage_pledge_stat(session, manifest, &calendar, &refs, &rows)?;
     let rows = source.holder_number(audit)?;
-    DataStore::stage_holder_number(&mut session, &mut manifest, &calendar, &refs, &rows)?;
+    DataStore::stage_holder_number(session, manifest, &calendar, &refs, &rows)?;
+    Ok(())
+}
+
+pub fn build(
+    store: &DataStore,
+    cutoff: TradeDate,
+    audit: &mut AuditLog,
+) -> Result<Manifest, IngestError> {
+    let mut session = store.begin_publish()?;
+    let mut manifest = store.read_manifest()?;
+    stage(store, &mut session, &mut manifest, cutoff, audit)?;
     manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     Ok(session.commit(manifest)?)
 }

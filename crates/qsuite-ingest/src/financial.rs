@@ -83,6 +83,24 @@ pub fn fetch(
     Ok(())
 }
 
+pub fn stage(
+    store: &DataStore,
+    session: &mut qsuite_store::PublishSession<'_>,
+    manifest: &mut Manifest,
+    cutoff: TradeDate,
+    audit: &mut AuditLog,
+) -> Result<(), IngestError> {
+    let (calendar, refs) = session.table_references(manifest)?;
+    let rows = prepare(
+        &RawCache::new(store.raw_dir()),
+        &securities(&refs, false),
+        cutoff.min(manifest.latest_trade_date()?),
+        audit,
+    )?;
+    DataStore::stage_financial_report(session, manifest, &calendar, &refs, &rows)?;
+    Ok(())
+}
+
 pub fn build(
     store: &DataStore,
     cutoff: TradeDate,
@@ -90,15 +108,7 @@ pub fn build(
 ) -> Result<Manifest, IngestError> {
     let mut session = store.begin_publish()?;
     let mut manifest = store.read_manifest()?;
-    let calendar = store.read_trading_calendar()?;
-    let refs = store.read_security_info()?;
-    let rows = prepare(
-        &RawCache::new(store.raw_dir()),
-        &securities(&refs, false),
-        cutoff.min(manifest.latest_trade_date()?),
-        audit,
-    )?;
-    DataStore::stage_financial_report(&mut session, &mut manifest, &calendar, &refs, &rows)?;
+    stage(store, &mut session, &mut manifest, cutoff, audit)?;
     manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     Ok(session.commit(manifest)?)
 }

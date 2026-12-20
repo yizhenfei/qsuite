@@ -496,3 +496,136 @@ fn write_tx_fence_blocks_mutating_but_allows_finalizing_on_cancelling() -> Resul
     ));
     Ok(())
 }
+
+#[test]
+fn persistent_snapshot_pinning_and_fail_closed_gc_queries() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate_task_schema(&mut db)?;
+    let tx = db.transaction()?;
+    let task_id = TaskStore::create_task_in(
+        &tx,
+        TaskKind::Backtest,
+        "bt",
+        None,
+        TaskPriority::Normal,
+        None,
+        "1",
+    )?;
+    let claimed = TaskStore::claim_next_task_in(&tx, 1, "2")?.unwrap();
+    assert_eq!(claimed.task_id, task_id);
+    let v1 = "A".repeat(64);
+    let v1_lower = v1.to_ascii_lowercase();
+    let v2 = "b".repeat(64);
+
+    // Invalid manifest ID and stale run_epoch fail closed.
+    assert!(matches!(
+        TaskStore::bind_task_snapshot_in(&tx, task_id, claimed.run_epoch, "not-hex", "{}", "3"),
+        Err(StorageError::InvalidSnapshotPin(_))
+    ));
+    assert!(matches!(
+        TaskStore::bind_task_snapshot_in(&tx, task_id, claimed.run_epoch + 1, &v1, "{}", "3"),
+        Err(StorageError::TaskConflict(_))
+    ));
+
+    // Initial bind normalizes lowercase, writes commit_seq=1, and logs snapshot_bound.
+    let bound = TaskStore::bind_task_snapshot_in(
+        &tx,
+        task_id,
+        claimed.run_epoch,
+        &v1,
+        r#"{"segment":1}"#,
+        "3",
+    )?;
+    assert_eq!(bound, v1_lower);
+    let cp = TaskStore::get_checkpoint_in(&tx, task_id)?.unwrap();
+    assert_eq!(cp.snapshot_ref.as_deref(), Some(v1_lower.as_str()));
+    assert_eq!(cp.commit_seq, 1);
+    assert_eq!(cp.cursor_json, r#"{"segment":1}"#);
+
+    // Repeated bind is idempotent and does not emit a duplicate snapshot_bound event.
+    assert_eq!(
+        TaskStore::bind_task_snapshot_in(&tx, task_id, claimed.run_epoch, &v2, "{}", "4")?,
+        v1_lower
+    );
+    let events: i64 = tx.query_row(
+        "SELECT count(*) FROM task_events WHERE task_id=? AND event_kind='snapshot_bound'",
+        [task_id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(events, 1);
+
+    // Upsert with snapshot_ref=None preserves existing pin; changing pin is rejected.
+    let mut next_cp = TaskCheckpoint {
+        commit_seq: 2,
+        cursor_json: r#"{"segment":1,"step":2}"#.into(),
+        snapshot_ref: None,
+        ..cp.clone()
+    };
+    assert!(TaskStore::upsert_checkpoint_in(
+        &tx,
+        claimed.run_epoch,
+        &next_cp
+    )?);
+    assert_eq!(
+        TaskStore::get_checkpoint_in(&tx, task_id)?
+            .unwrap()
+            .snapshot_ref
+            .as_deref(),
+        Some(v1_lower.as_str())
+    );
+    next_cp.commit_seq = 3;
+    next_cp.snapshot_ref = Some(v2.clone());
+    assert!(matches!(
+        TaskStore::upsert_checkpoint_in(&tx, claimed.run_epoch, &next_cp),
+        Err(StorageError::TaskConflict(_))
+    ));
+
+    // Active task is returned by persistent_pinned_manifests_in.
+    assert_eq!(
+        TaskStore::persistent_pinned_manifests_in(&tx)?,
+        std::collections::HashSet::from([v1_lower.clone()])
+    );
+
+    // Terminal task releases persistent pin protection.
+    TaskStore::transition_task_state_in(
+        &tx,
+        task_id,
+        claimed.state_version,
+        TaskStatus::Completed,
+        "5",
+    )?;
+    assert!(TaskStore::persistent_pinned_manifests_in(&tx)?.is_empty());
+
+    // Fail closed on malformed snapshot_ref and unknown task status.
+    let bad_task = TaskStore::create_task_in(
+        &tx,
+        TaskKind::Seed,
+        "bad",
+        None,
+        TaskPriority::Normal,
+        None,
+        "6",
+    )?;
+    tx.execute(
+        "INSERT INTO task_checkpoints(task_id,schema_version,commit_seq,snapshot_ref,cursor_json,updated_at)
+         VALUES(?1,1,1,'corrupt-ref','{}','6')",
+        [bad_task],
+    )?;
+    assert!(matches!(
+        TaskStore::persistent_pinned_manifests_in(&tx),
+        Err(StorageError::InvalidSnapshotPin(_))
+    ));
+    tx.execute(
+        "UPDATE task_checkpoints SET snapshot_ref=?1 WHERE task_id=?2",
+        rusqlite::params![v2, bad_task],
+    )?;
+    tx.execute(
+        "UPDATE tasks SET status='bogus_status' WHERE task_id=?1",
+        [bad_task],
+    )?;
+    assert!(matches!(
+        TaskStore::persistent_pinned_manifests_in(&tx),
+        Err(StorageError::InvalidSnapshotPin(_))
+    ));
+    Ok(())
+}

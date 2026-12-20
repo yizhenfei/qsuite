@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 #[cfg(unix)]
@@ -6,9 +6,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
-use sha2::{Digest, Sha256};
+use chrono::{DateTime, NaiveDateTime, Utc};
 
+use crate::manifest::{manifest_id_of_bytes, normalize_manifest_id};
 use crate::store::{
     MarketLock, daily_manifest, sync_dir, verify_file_integrity, write_manifest_atomic,
 };
@@ -44,16 +44,32 @@ pub fn gc_unreferenced_parquet_with_pins(
     min_age: Duration,
     pinned_manifest_ids: &HashSet<String>,
 ) -> Result<GcReport, StoreError> {
+    gc_unreferenced_parquet_locked(root, keep_history, min_age, || {
+        Ok(pinned_manifest_ids.clone())
+    })
+}
+
+pub fn gc_unreferenced_parquet_locked<E, F>(
+    root: &Path,
+    keep_history: usize,
+    min_age: Duration,
+    collect_pins: F,
+) -> Result<GcReport, E>
+where
+    F: FnOnce() -> Result<HashSet<String>, E>,
+    E: From<StoreError>,
+{
     let store = DataStore::new(root);
     let _lock = acquire_gc_lock(&store)?;
-    collect_gc(
+    let pinned_manifest_ids = collect_pins()?;
+    Ok(collect_gc(
         &store,
         GcMode::Market(keep_history),
         min_age,
         SystemTime::now(),
-        pinned_manifest_ids,
+        &pinned_manifest_ids,
     )?
-    .apply()
+    .apply()?)
 }
 
 pub fn preview_unreferenced_parquet(
@@ -70,18 +86,35 @@ pub fn preview_unreferenced_parquet_with_pins(
     min_age: Duration,
     pinned_manifest_ids: &HashSet<String>,
 ) -> Result<GcReport, StoreError> {
+    preview_unreferenced_parquet_locked(root, keep_history, min_age, || {
+        Ok(pinned_manifest_ids.clone())
+    })
+}
+
+pub fn preview_unreferenced_parquet_locked<E, F>(
+    root: &Path,
+    keep_history: usize,
+    min_age: Duration,
+    collect_pins: F,
+) -> Result<GcReport, E>
+where
+    F: FnOnce() -> Result<HashSet<String>, E>,
+    E: From<StoreError>,
+{
     let store = DataStore::new(root);
     validate_market_root(&store)?;
-    store.with_read_lock(|| {
-        Ok(collect_gc(
-            &store,
-            GcMode::Market(keep_history),
-            min_age,
-            SystemTime::now(),
-            pinned_manifest_ids,
-        )?
-        .report())
-    })
+    let lock = store.acquire_existing_read_lock()?;
+    let pinned_manifest_ids = collect_pins()?;
+    let report = collect_gc(
+        &store,
+        GcMode::Market(keep_history),
+        min_age,
+        SystemTime::now(),
+        &pinned_manifest_ids,
+    )?
+    .report();
+    drop(lock);
+    Ok(report)
 }
 
 pub(crate) fn gc_legacy(
@@ -168,18 +201,119 @@ fn history_exists(path: &Path) -> Result<bool, StoreError> {
     }
 }
 
-pub(crate) fn archive_previous_manifest(store: &DataStore) -> Result<(), StoreError> {
+pub(crate) fn archive_previous_manifest(
+    store: &DataStore,
+    new_bytes: &[u8],
+) -> Result<(), StoreError> {
     let Some(previous) = current_bytes(store)? else {
         return Ok(());
     };
+    if previous == new_bytes {
+        return Ok(());
+    }
+    let old_id = manifest_id_of_bytes(&previous);
     let history = store.root().join(HISTORY_DIR);
     if !history_exists(&history)? {
         fs::create_dir(&history)?;
     }
-    write_manifest_atomic(&next_archive_path(&history, Utc::now())?, &previous)?;
+    let dest = history.join(format!("{old_id}.json"));
+    match optional_metadata(&dest)? {
+        Some(meta) if meta.is_file() => {
+            let existing = fs::read(&dest)?;
+            if manifest_id_of_bytes(&existing) != old_id {
+                return Err(StoreError::IntegrityMismatch {
+                    path: format!("{HISTORY_DIR}/{old_id}.json"),
+                    detail: "archived manifest digest mismatch".into(),
+                });
+            }
+            // Refresh recency so re-archiving the same manifest keeps it at the head of history.
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(&dest) {
+                let _ = file.set_modified(SystemTime::now());
+            }
+        }
+        Some(_) => {
+            return Err(StoreError::IntegrityMismatch {
+                path: format!("{HISTORY_DIR}/{old_id}.json"),
+                detail: "archived manifest must be a regular file".into(),
+            });
+        }
+        None => {
+            write_manifest_atomic(&dest, &previous)?;
+            sync_dir(&history)?;
+        }
+    }
     sync_dir(store.root())
 }
 
+pub(crate) fn is_hex_manifest_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn resolve_local_manifest_bytes(
+    root: &Path,
+    manifest_id: &str,
+) -> Result<(String, Vec<u8>), StoreError> {
+    let norm = normalize_manifest_id(manifest_id)?;
+    let store = DataStore::new(root);
+    if let Some(bytes) = current_bytes(&store)?
+        && manifest_id_of_bytes(&bytes) == norm
+    {
+        parse_manifest(&bytes)?;
+        return Ok((norm, bytes));
+    }
+    let history = root.join(HISTORY_DIR);
+    if history_exists(&history)? {
+        let direct = history.join(format!("{norm}.json"));
+        match optional_metadata(&direct)? {
+            Some(meta) if meta.is_file() => {
+                let bytes = fs::read(&direct)?;
+                if manifest_id_of_bytes(&bytes) != norm {
+                    return Err(StoreError::IntegrityMismatch {
+                        path: format!("{HISTORY_DIR}/{norm}.json"),
+                        detail: "manifest digest mismatch".into(),
+                    });
+                }
+                parse_manifest(&bytes)?;
+                return Ok((norm, bytes));
+            }
+            Some(_) => {
+                return Err(StoreError::IntegrityMismatch {
+                    path: format!("{HISTORY_DIR}/{norm}.json"),
+                    detail: "manifest history entry must be a regular file".into(),
+                });
+            }
+            None => {}
+        }
+        // Legacy fallback: scan only non-content-addressed (timestamp-named) files.
+        for entry in fs::read_dir(&history)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_hex_manifest_id(stem) {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_file() {
+                continue;
+            }
+            let bytes = fs::read(&path)?;
+            if manifest_id_of_bytes(&bytes) == norm {
+                parse_manifest(&bytes)?;
+                return Ok((norm, bytes));
+            }
+        }
+    }
+    Err(StoreError::ManifestNotFound(
+        history.join(format!("{norm}.json")),
+    ))
+}
+
+#[cfg(test)]
 fn next_archive_path(history: &Path, mut timestamp: DateTime<Utc>) -> Result<PathBuf, StoreError> {
     loop {
         let stamp = timestamp.format(ARCHIVE_TIMESTAMP_FORMAT);
@@ -187,7 +321,7 @@ fn next_archive_path(history: &Path, mut timestamp: DateTime<Utc>) -> Result<Pat
         if optional_metadata(&path)?.is_none() {
             return Ok(path);
         }
-        timestamp += TimeDelta::nanoseconds(1);
+        timestamp += chrono::TimeDelta::nanoseconds(1);
     }
 }
 
@@ -296,6 +430,7 @@ pub(crate) fn validate_publish_references(
 struct GcPlan {
     history: Option<PathBuf>,
     expired: Vec<PathBuf>,
+    migrations: Vec<(PathBuf, String, PathBuf, SystemTime)>,
     orphans: Vec<(PathBuf, u64)>,
     stale_staging: Vec<PathBuf>,
 }
@@ -313,7 +448,39 @@ impl GcPlan {
         for path in &self.expired {
             fs::remove_file(path)?;
         }
-        if !self.expired.is_empty()
+        for (src, id, dst, ts) in &self.migrations {
+            match optional_metadata(dst)? {
+                Some(meta) if meta.is_file() => {
+                    let existing = fs::read(dst)?;
+                    if manifest_id_of_bytes(&existing) != *id {
+                        return Err(StoreError::IntegrityMismatch {
+                            path: dst.display().to_string(),
+                            detail: "content-addressed manifest digest mismatch during migration"
+                                .into(),
+                        });
+                    }
+                    if meta.modified().ok().is_some_and(|m| *ts > m)
+                        && let Ok(file) = fs::OpenOptions::new().write(true).open(dst)
+                    {
+                        let _ = file.set_modified(*ts);
+                    }
+                    fs::remove_file(src)?;
+                }
+                Some(_) => {
+                    return Err(StoreError::IntegrityMismatch {
+                        path: dst.display().to_string(),
+                        detail: "manifest history entry must be a regular file".into(),
+                    });
+                }
+                None => {
+                    fs::rename(src, dst)?;
+                    if let Ok(file) = fs::OpenOptions::new().write(true).open(dst) {
+                        let _ = file.set_modified(*ts);
+                    }
+                }
+            }
+        }
+        if (!self.expired.is_empty() || !self.migrations.is_empty())
             && let Some(history) = &self.history
         {
             sync_dir(history)?;
@@ -341,11 +508,30 @@ fn collect_gc(
     now: SystemTime,
     pinned_manifest_ids: &HashSet<String>,
 ) -> Result<GcPlan, StoreError> {
+    let current_raw =
+        current_bytes(store)?.ok_or_else(|| StoreError::ManifestNotFound(store.manifest_path()))?;
+    let current_id = manifest_id_of_bytes(&current_raw);
     let (_, mut references) = verified_current(store)?;
+    let mut normalized_pins = HashSet::with_capacity(pinned_manifest_ids.len());
+    for pin in pinned_manifest_ids {
+        normalized_pins.insert(normalize_manifest_id(pin)?);
+    }
+    // Fail-closed: every pinned manifest must exist and validate before deleting anything.
+    for pin_id in &normalized_pins {
+        if *pin_id == current_id {
+            continue;
+        }
+        let (_, bytes) = resolve_local_manifest_bytes(store.root(), pin_id)?;
+        let manifest = parse_manifest(&bytes)?;
+        let pinned_refs =
+            active_references(store.root(), &manifest, matches!(mode, GcMode::Market(_)))?;
+        references.extend(pinned_refs);
+    }
     let history = store.root().join(HISTORY_DIR);
     let mut plan = GcPlan {
         history: history_exists(&history)?.then_some(history),
         expired: Vec::new(),
+        migrations: Vec::new(),
         orphans: Vec::new(),
         stale_staging: Vec::new(),
     };
@@ -354,13 +540,15 @@ fn collect_gc(
             GcMode::Market(keep_history) => Some(keep_history),
             GcMode::Legacy => None,
         };
+        let (ordered, duplicates) = history_snapshots(history)?;
+        plan.expired.extend(duplicates);
         let mut retained = 0;
-        for (_, path) in history_snapshots(history)?.into_iter().rev() {
-            let is_pinned = !pinned_manifest_ids.is_empty()
-                && fs::read(&path).ok().is_some_and(|bytes| {
-                    let id = format!("{:x}", Sha256::digest(&bytes));
-                    pinned_manifest_ids.contains(&id)
-                });
+        for (ts, id, path) in ordered.into_iter().rev() {
+            if id == current_id {
+                // Current ID never consumes a history retention slot.
+                continue;
+            }
+            let is_pinned = normalized_pins.contains(&id);
             if !is_pinned && keep_history == Some(retained) {
                 plan.expired.push(path);
                 continue;
@@ -368,13 +556,24 @@ fn collect_gc(
             match history_references(store.root(), &path, mode) {
                 Ok(archived) => {
                     references.extend(archived);
+                    if keep_history.is_some() {
+                        let is_hex = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(is_hex_manifest_id);
+                        if !is_hex {
+                            let dst = history.join(format!("{id}.json"));
+                            plan.migrations.push((path, id, dst, SystemTime::from(ts)));
+                        }
+                    }
                     if !is_pinned {
                         retained += 1;
                     }
                 }
                 Err(StoreError::Io(err)) => return Err(err.into()),
-                Err(_) if keep_history.is_some() && !is_pinned => plan.expired.push(path),
-                Err(_) => (),
+                Err(err) if is_pinned => return Err(err),
+                Err(_) if keep_history.is_some() => plan.expired.push(path),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -463,26 +662,64 @@ fn stale_staging_dirs(
     Ok(stale)
 }
 
-fn history_snapshots(history: &Path) -> Result<Vec<(DateTime<Utc>, PathBuf)>, StoreError> {
-    let mut snapshots = Vec::new();
+#[allow(clippy::type_complexity)]
+fn history_snapshots(
+    history: &Path,
+) -> Result<(Vec<(DateTime<Utc>, String, PathBuf)>, Vec<PathBuf>), StoreError> {
+    let mut by_id: HashMap<String, (DateTime<Utc>, PathBuf, bool)> = HashMap::new();
+    let mut duplicates = Vec::new();
     for entry in fs::read_dir(history)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "json") || !entry.file_type()?.is_file() {
+        if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let stamp = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(|stem| NaiveDateTime::parse_from_str(stem, ARCHIVE_TIMESTAMP_FORMAT).ok());
-        let timestamp = match stamp {
-            Some(stamp) => stamp.and_utc(),
-            None => entry.metadata()?.modified()?.into(),
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let is_hex = is_hex_manifest_id(stem);
+        let stamp = NaiveDateTime::parse_from_str(stem, ARCHIVE_TIMESTAMP_FORMAT)
+            .ok()
+            .map(|naive| naive.and_utc());
+        let timestamp: DateTime<Utc> = match stamp {
+            Some(ts) => ts,
+            None => meta.modified()?.into(),
         };
-        snapshots.push((timestamp, path));
+        let bytes = fs::read(&path)?;
+        let actual_id = manifest_id_of_bytes(&bytes);
+        if is_hex && stem.to_ascii_lowercase() != actual_id {
+            return Err(StoreError::IntegrityMismatch {
+                path: path.display().to_string(),
+                detail: "content-addressed manifest digest mismatch".into(),
+            });
+        }
+        if let Some((prev_ts, prev_path, prev_is_hex)) = by_id.get_mut(&actual_id) {
+            let newest_ts = (*prev_ts).max(timestamp);
+            let replace_path = match (is_hex, *prev_is_hex) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => timestamp > *prev_ts || (timestamp == *prev_ts && path > *prev_path),
+            };
+            *prev_ts = newest_ts;
+            if replace_path {
+                let old_path = std::mem::replace(prev_path, path);
+                *prev_is_hex = is_hex;
+                duplicates.push(old_path);
+            } else {
+                duplicates.push(path);
+            }
+        } else {
+            by_id.insert(actual_id, (timestamp, path, is_hex));
+        }
     }
-    snapshots.sort_unstable();
-    Ok(snapshots)
+    let mut snapshots: Vec<(DateTime<Utc>, String, PathBuf)> = by_id
+        .into_iter()
+        .map(|(id, (ts, path, _))| (ts, id, path))
+        .collect();
+    snapshots.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok((snapshots, duplicates))
 }
 
 fn history_references(root: &Path, path: &Path, mode: GcMode) -> Result<References, StoreError> {

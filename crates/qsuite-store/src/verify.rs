@@ -73,7 +73,7 @@ fn check_physical_layout(path: &Path) -> Result<(), StoreError> {
 }
 
 impl VerifyReport {
-    pub(crate) fn into_checked(self) -> Result<Self, StoreError> {
+    pub fn into_checked(self) -> Result<Self, StoreError> {
         if self.issues.is_empty() {
             Ok(self)
         } else {
@@ -174,7 +174,7 @@ impl DataStore {
         self.inspect_snapshot_with_options(&self.verify_manifest_files()?, options)
     }
 
-    pub(crate) fn inspect_snapshot(&self, manifest: &Manifest) -> Result<VerifyReport, StoreError> {
+    pub fn inspect_snapshot(&self, manifest: &Manifest) -> Result<VerifyReport, StoreError> {
         self.inspect_snapshot_with_options(manifest, VerifyOptions::default())
     }
 

@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use chrono::{NaiveDateTime, TimeDelta, Utc};
 use qsuite_core::{CALENDAR_START_DATE, TradingCalendar};
 use qsuite_store::{
     DataStore, GcReport, LOCK_FILE, LegacyGcReport, Manifest, StoreError, gc_unreferenced_parquet,
-    gc_unreferenced_parquet_with_pins, preview_unreferenced_parquet, validate_market_manifest,
+    gc_unreferenced_parquet_with_pins, manifest_id_of_bytes, preview_unreferenced_parquet,
+    validate_market_manifest,
 };
 
 const HISTORY: &str = "manifest.history";
@@ -48,8 +48,8 @@ fn archives_original_bytes_on_every_replacement_with_sortable_utc_names() {
     let canonical = fs::read(store.manifest_path()).unwrap();
     let mut original = canonical.clone();
     original.extend_from_slice(b" \n\t");
+    let original_id = manifest_id_of_bytes(&original);
     fs::write(store.manifest_path(), &original).unwrap();
-    let before = Utc::now();
     for _ in 0..3 {
         store
             .begin_publish()
@@ -58,32 +58,22 @@ fn archives_original_bytes_on_every_replacement_with_sortable_utc_names() {
             .unwrap();
         assert_eq!(fs::read(store.manifest_path()).unwrap(), canonical);
     }
-    let after = Utc::now() + TimeDelta::nanoseconds(2);
 
-    let mut paths: Vec<_> = fs::read_dir(root.join(HISTORY))
+    // Content-addressed archiving stores distinct replaced bytes once under <id>.json.
+    let paths: Vec<_> = fs::read_dir(root.join(HISTORY))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    paths.sort_unstable();
-    assert_eq!(paths.len(), 3);
-    let mut timestamps = Vec::new();
-    for (path, bytes) in paths.iter().zip([&original, &canonical, &canonical]) {
-        assert_eq!(path.extension().unwrap(), "json");
-        assert_eq!(&fs::read(path).unwrap(), bytes);
-        let stamp = path.file_stem().unwrap().to_str().unwrap();
-        let time = NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%S%.9fZ")
-            .unwrap()
-            .and_utc();
-        assert!((before..=after).contains(&time));
-        timestamps.push(time);
-    }
-    assert!(timestamps.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(
+        paths,
+        vec![root.join(HISTORY).join(format!("{original_id}.json"))]
+    );
+    assert_eq!(fs::read(&paths[0]).unwrap(), original);
 
-    let report = gc_unreferenced_parquet(root, 2, Duration::ZERO).unwrap();
+    let report = gc_unreferenced_parquet(root, 0, Duration::ZERO).unwrap();
     assert_eq!(report.pruned_manifests, 1);
     assert_eq!(report.deleted_parquet_files, 0);
     assert!(!paths[0].exists());
-    assert!(paths[1].is_file() && paths[2].is_file());
 }
 
 #[test]
@@ -100,8 +90,8 @@ fn archives_superseded_manifests_and_reclaims_only_expired_orphans() {
     let current = publish(&store, "1990-12-24");
     let oldest_archive = archive_path(&history, &oldest_bytes);
     let retained_archive = archive_path(&history, &retained_bytes);
-    set_mtime(&oldest_archive, 20);
-    set_mtime(&retained_archive, 10);
+    set_mtime(&oldest_archive, 10);
+    set_mtime(&retained_archive, 20);
 
     let oldest_file = file(&store, &oldest);
     let retained_file = file(&store, &retained);
@@ -284,7 +274,15 @@ fn invalid_histories_are_pruned_and_older_valid_histories_fill_the_retention_lim
     ] {
         assert!(!path.exists(), "{}", path.display());
     }
-    for path in [&older_archive, &newer_archive, &older_file, &newer_file] {
+    let migrated_older_archive =
+        history.join(format!("{}.json", manifest_id_of_bytes(&older_bytes)));
+    assert!(!older_archive.exists());
+    for path in [
+        &migrated_older_archive,
+        &newer_archive,
+        &older_file,
+        &newer_file,
+    ] {
         assert!(path.is_file(), "{}", path.display());
     }
     assert_eq!(validate_market_manifest(root).unwrap(), current);

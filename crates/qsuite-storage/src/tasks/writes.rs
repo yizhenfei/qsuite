@@ -11,7 +11,7 @@ impl TaskStore {
              ON CONFLICT(task_id) DO UPDATE SET
              schema_version=excluded.schema_version,
              commit_seq=excluded.commit_seq,
-             snapshot_ref=excluded.snapshot_ref,
+             snapshot_ref=COALESCE(task_checkpoints.snapshot_ref, excluded.snapshot_ref),
              cursor_json=excluded.cursor_json,
              artifact_refs=excluded.artifact_refs,
              updated_at=excluded.updated_at",

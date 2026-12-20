@@ -1358,3 +1358,117 @@ fn init_dev_home_clones_blobs_and_rejects_missing_referenced_artifacts() {
     assert!(!broken_ws.join("qsuited.toml").exists());
     assert!(!broken_ws.join(".dev-home").exists());
 }
+
+#[test]
+fn gc_honors_persistent_pins_instance_lock_and_aborts_on_corrupt_pin() {
+    let legacy = Legacy::new();
+    success(legacy.migrate(&legacy.target, false));
+    let config = legacy.root.path().join("qsuited.toml");
+    fs::write(
+        &config,
+        format!(
+            "[paths]\nhome_dir = {}\n[storage]\nmarket_snapshots_keep = 0\n",
+            json!(legacy.target)
+        ),
+    )
+    .unwrap();
+    let market = legacy.target.join("market");
+    let store = DataStore::new(&market);
+    let history = market.join("manifest.history");
+    let (v1_id, v1_hist, v1_bytes) = fs::read_dir(&history)
+        .unwrap()
+        .find_map(|e| {
+            let path = e.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                let bytes = fs::read(&path).unwrap();
+                Some((qsuite_store::manifest_id_of_bytes(&bytes), path, bytes))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let v1_manifest: qsuite_store::Manifest = serde_json::from_slice(&v1_bytes).unwrap();
+    let v1_parquet = market.join(v1_manifest.tables.trading_calendar.unwrap().path);
+    File::open(&v1_parquet)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let orphan = market.join("data/orphan.parquet");
+    fs::write(&orphan, "unreferenced").unwrap();
+    File::open(&orphan)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+
+    // Pin v1 from a paused task in the SQLite database.
+    let db_path = legacy.target.join("db/qsuite.db");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute(
+        "INSERT INTO tasks(task_id,kind,title,priority,status,run_epoch,state_version,created_at,enqueued_at,updated_at)
+         VALUES(99,'backtest','pinned',0,'paused',1,1,'2024-01-01T00:00:00Z','2024-01-01T00:00:00Z','2024-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO task_checkpoints(task_id,schema_version,commit_seq,snapshot_ref,cursor_json,updated_at)
+         VALUES(99,1,1,?1,'{}','2024-01-01T00:00:00Z')",
+        [&v1_id],
+    )
+    .unwrap();
+    drop(db);
+
+    let gc = |dry_run| {
+        let mut command = cli(legacy.root.path());
+        command.args(["storage", "gc", "--config"]).arg(&config);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command.output().unwrap()
+    };
+
+    // Dry-run and real GC with keep=0 both preserve pinned v1.
+    let dry = success(gc(true));
+    assert!(dry.contains("0 manifests pruned"), "{dry}");
+    assert!(v1_hist.is_file());
+    assert!(v1_parquet.is_file());
+
+    // Holding InstanceLock refuses non-dry-run offline GC.
+    let layout = StorageLayout::new(legacy.target.clone(), PathSource::Cli);
+    let lock = InstanceLock::acquire(
+        &layout,
+        Utc::now(),
+        "test",
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    )
+    .unwrap();
+    fails(gc(false), "another QSuite instance holds");
+    drop(lock);
+
+    // Corrupting the pinned manifest aborts GC without deleting orphan.
+    fs::write(&v1_hist, b"corrupt").unwrap();
+    fails(gc(false), "digest mismatch");
+    assert!(orphan.is_file());
+    fs::write(&v1_hist, &v1_bytes).unwrap();
+
+    // Real GC preserves pinned v1 & its Parquet file while removing orphan (and migrates legacy name to <id>.json).
+    let out = success(gc(false));
+    assert!(
+        out.contains("1 files, 12 bytes, 0 manifests pruned"),
+        "{out}"
+    );
+    assert!(!orphan.exists());
+    let v1_hex = history.join(format!("{v1_id}.json"));
+    assert!(v1_hex.is_file());
+    assert!(v1_parquet.is_file());
+
+    // Completing the task allows subsequent GC to reclaim v1.
+    let db = Connection::open(&db_path).unwrap();
+    db.execute("UPDATE tasks SET status='completed' WHERE task_id=99", [])
+        .unwrap();
+    drop(db);
+    let out = success(gc(false));
+    assert!(out.contains("1 manifests pruned"), "{out}");
+    assert!(!v1_hex.exists());
+    assert!(!v1_parquet.exists());
+    let _ = store;
+}

@@ -25,11 +25,25 @@ pub fn fetch(
     ENDPOINT.fetch(client, cache, calendar, options, audit, progress)
 }
 
+pub fn stage(
+    store: &DataStore,
+    session: &mut qsuite_store::PublishSession<'_>,
+    manifest: &mut Manifest,
+    cutoff: TradeDate,
+    audit: &mut AuditLog,
+) -> Result<(), IngestError> {
+    daily_build().stage(store, session, manifest, cutoff, audit)
+}
+
 pub fn build(
     store: &DataStore,
     cutoff: TradeDate,
     audit: &mut AuditLog,
 ) -> Result<Manifest, IngestError> {
+    daily_build().build(store, cutoff, audit)
+}
+
+fn daily_build() -> DailyBuild<MoneyFlow> {
     DailyBuild {
         endpoint: ENDPOINT,
         security_types: &[SecurityType::Stock],
@@ -39,7 +53,6 @@ pub fn build(
         stage: DataStore::stage_money_flow,
         convert: |id, date, row, warnings| Some(convert(id, date, row, warnings)),
     }
-    .build(store, cutoff, audit)
 }
 
 fn convert(

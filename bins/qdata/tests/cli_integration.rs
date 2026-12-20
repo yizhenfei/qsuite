@@ -303,7 +303,10 @@ fn offline_security_cli_fetch_build_verify_status_and_sync() {
         String::from_utf8(out).unwrap()
     };
     let sync = run(&["sync", "--until", "1990-12-21"]);
-    assert!(sync.find("[verify] calendar ok").unwrap() < sync.find("[fetch] security").unwrap());
+    assert!(sync.contains("[fetch] security"));
+    assert!(
+        sync.find("[verify] calendar ok").unwrap() < sync.find("[verify] security ok").unwrap()
+    );
     assert!(sync.contains("[verify] security ok (rows=1)"));
     for stage in ["fetch", "build", "sync"] {
         let output = run(&[stage, "--only", "security", "--until", "2020-01-01"]);
@@ -433,10 +436,14 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
     .unwrap_err();
     assert!(err.contains("market fixture boundary"));
     let full = String::from_utf8(output).unwrap();
-    assert!(
-        full.find("[verify] calendar ok").unwrap() < full.find("[verify] security ok").unwrap()
-    );
-    assert!(full.find("[verify] security ok").unwrap() < full.find("[verify] index ok").unwrap());
+    // Single atomic publish: failing during market fetch leaves no published manifest.json.
+    assert!(full.contains("[build] calendar cutoff="));
+    assert!(full.contains("[build] security cutoff="));
+    assert!(full.contains("[build] index cutoff="));
+    assert!(!tmp.path().join("market/manifest.json").exists());
+    // Raw calendar/security caches are populated; publish prerequisites explicitly for `--only index`.
+    run(&["build", "--only", "calendar", "--until", until]);
+    run(&["build", "--only", "security", "--until", until]);
     for stage in ["build", "verify", "sync"] {
         let mut args = vec![stage, "--only", "index"];
         if stage != "verify" {
@@ -855,6 +862,21 @@ fn offline_default_sync_publishes_nine_tables_and_build_failure_is_atomic() {
             && output.contains("[verify] snapshot table daily_bar ok")
     );
     let store = DataStore::new(tmp.path().join("market"));
+    // Initial full sync publishes atomically once with zero archived history.
+    let history_dir = store.root().join("manifest.history");
+    let history_count = || {
+        if !history_dir.exists() {
+            return 0;
+        }
+        fs::read_dir(&history_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+            .count()
+    };
+    assert_eq!(history_count(), 0);
+    let v1_bytes = fs::read(store.manifest_path()).unwrap();
+    let v1_id = qsuite_store::manifest_id_of_bytes(&v1_bytes);
     let mut manifest = store.read_manifest().unwrap();
     let t = &manifest.tables;
     assert!(
@@ -871,6 +893,31 @@ fn offline_default_sync_publishes_nine_tables_and_build_failure_is_atomic() {
     assert_eq!(store.verify_security_industry().unwrap().len(), 2);
     assert_eq!(manifest.latest_trade_date, until);
     assert_eq!(store.verify_share_capital().unwrap().len(), 2);
+    let mut out = vec![];
+    qdata::run_with_transports(
+        cli(tmp.path(), &["build", "--until", until]),
+        now(),
+        &http,
+        &mut || panic!("offline build should not open BaoStock"),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(history_count(), 1);
+    let mut histories: Vec<_> = fs::read_dir(&history_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    histories.sort();
+    assert_eq!(histories, vec![format!("{v1_id}.json")]);
+    let v2_bytes = fs::read(store.manifest_path()).unwrap();
+    let v2_id = qsuite_store::manifest_id_of_bytes(&v2_bytes);
+    assert_ne!(v1_id, v2_id);
+
+    // Re-committing identical manifest bytes creates no additional history archive.
+    let v2_manifest = store.read_manifest().unwrap();
+    store.begin_publish().unwrap().commit(v2_manifest).unwrap();
+    assert_eq!(fs::read(store.manifest_path()).unwrap(), v2_bytes);
+    assert_eq!(history_count(), 1);
 
     for stage in ["fetch", "build", "sync", "verify"] {
         let mut args = vec![stage, "--only", "share-capital"];

@@ -296,12 +296,29 @@ impl StorageMaintenanceWorker {
             tracing::info!(path = %path.display(), "market Parquet GC skipped (read-only market)");
             return None;
         }
-        let pinned = self.manager.active_pinned_manifests();
-        qsuite_store::gc_unreferenced_parquet_with_pins(
+        qsuite_store::gc_unreferenced_parquet_locked(
             path,
             self.settings.market_snapshots_keep,
             MARKET_GC_MIN_AGE,
-            &pinned,
+            || -> std::result::Result<std::collections::HashSet<String>, qsuite_store::StoreError> {
+                let mut pins = {
+                    let db = self.manager.db_pool().read();
+                    let tx = db.unchecked_transaction().map_err(|e| {
+                        qsuite_store::StoreError::InvariantViolation(format!(
+                            "failed to begin read tx for market GC pins: {e}"
+                        ))
+                    })?;
+                    qsuite_storage::tasks::TaskStore::persistent_pinned_manifests_in(&tx).map_err(
+                        |e| {
+                            qsuite_store::StoreError::InvariantViolation(format!(
+                                "failed to read persistent market snapshot pins: {e}"
+                            ))
+                        },
+                    )?
+                };
+                pins.extend(self.manager.active_pinned_manifests());
+                Ok(pins)
+            },
         )
         .err()
         .map(|error| {

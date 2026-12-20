@@ -649,6 +649,12 @@ impl LoadAdmission for ChunkAdmission {
         }
         Ok(())
     }
+    fn expected_manifest_id(&self) -> Option<&str> {
+        self.manifest.as_deref()
+    }
+    fn report_manifest_error(&self, detail: String) -> DataEngineError {
+        self.record(ProtoError::ManifestMismatch(detail))
+    }
 }
 #[cfg(test)]
 mod admission_tests {

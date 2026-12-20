@@ -10,9 +10,8 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper_util::rt::TokioIo;
-use qsuite_store::Manifest;
+use qsuite_store::{DataStore, Manifest, manifest_id_of_bytes};
 use qsuite_worker_proto::ws::{WebSocket, WsMessage, WsRole, websocket_accept};
-use sha2::{Digest, Sha256};
 use std::{
     io,
     path::{Component, Path},
@@ -23,13 +22,15 @@ use tokio_util::io::ReaderStream;
 
 #[derive(Default)]
 struct Catalog {
-    version: Option<(SystemTime, u64)>,
+    current_version: Option<(SystemTime, u64)>,
+    indexed_manifests: std::collections::HashSet<String>,
     paths: HashMap<String, PathBuf>,
 }
 impl Catalog {
-    async fn read(&mut self, file: &Path) -> io::Result<()> {
-        let manifest: Manifest = serde_json::from_slice(&fs::read(file).await?)?;
-        manifest.validate_header().map_err(io::Error::other)?;
+    fn index_manifest(&mut self, manifest_id: String, manifest: &Manifest) {
+        if !self.indexed_manifests.insert(manifest_id) {
+            return;
+        }
         for (rel, _, sha) in manifest.referenced_files() {
             let path = Path::new(rel);
             if path.components().all(|c| matches!(c, Component::Normal(_)))
@@ -38,33 +39,52 @@ impl Catalog {
                 self.paths.insert(sha.to_ascii_lowercase(), path.into());
             }
         }
+    }
+    async fn read_and_index(&mut self, file: &Path) -> io::Result<()> {
+        let bytes = fs::read(file).await?;
+        let id = manifest_id_of_bytes(&bytes);
+        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        manifest.validate_header().map_err(io::Error::other)?;
+        self.index_manifest(id, &manifest);
         Ok(())
     }
     async fn reload(&mut self, root: &Path, version: (SystemTime, u64)) -> io::Result<()> {
         let current = root.join("manifest.json");
-        let mut new = Self::default();
+        self.paths.clear();
+        self.indexed_manifests.clear();
+        self.read_and_index(&current).await?;
         if let Ok(mut history) = fs::read_dir(root.join("manifest.history")).await {
             while let Some(entry) = history.next_entry().await? {
                 if entry.path().extension().is_some_and(|e| e == "json")
                     && entry.file_type().await?.is_file()
                 {
-                    let _ = new.read(&entry.path()).await;
+                    let _ = self.read_and_index(&entry.path()).await;
                 }
             }
         }
-        new.read(&current).await?;
-        new.version = Some(version);
-        *self = new;
+        self.current_version = Some(version);
         Ok(())
     }
-    async fn resolve(&mut self, root: &Path, sha: &str) -> io::Result<PathBuf> {
+    async fn index_current_if_changed(&mut self, root: &Path) -> io::Result<(SystemTime, u64)> {
         let current = root.join("manifest.json");
         let meta = fs::metadata(&current).await?;
         let version = (meta.modified()?, meta.len());
-        let key = sha.to_ascii_lowercase();
-        if self.version != Some(version) || !self.paths.contains_key(&key) {
-            self.reload(root, version).await?;
+        if self.current_version != Some(version) {
+            let _ = self.read_and_index(&current).await;
+            self.current_version = Some(version);
         }
+        Ok(version)
+    }
+    async fn resolve(&mut self, root: &Path, sha: &str) -> io::Result<PathBuf> {
+        let version = self.index_current_if_changed(root).await?;
+        let key = sha.to_ascii_lowercase();
+        if let Some(p) = self.paths.get(&key) {
+            let full = root.join(p);
+            if fs::metadata(&full).await.is_ok() {
+                return Ok(full);
+            }
+        }
+        self.reload(root, version).await?;
         self.paths
             .get(&key)
             .map(|p| root.join(p))
@@ -160,29 +180,18 @@ async fn manifest_by_id(
     State(app): State<App>,
     Param(manifest_id): Param<String>,
 ) -> Result<Vec<u8>, StatusCode> {
-    if manifest_id.len() != 64 || !manifest_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(StatusCode::NOT_FOUND);
+    let root = app.cluster.root.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        DataStore::new(root).resolve_manifest_bytes(&manifest_id)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::NOT_FOUND)?;
+    if let Ok(parsed) = serde_json::from_slice::<Manifest>(&bytes) {
+        let id = manifest_id_of_bytes(&bytes);
+        app.catalog.lock().await.index_manifest(id, &parsed);
     }
-    let expected = manifest_id.to_ascii_lowercase();
-    let root = &app.cluster.root;
-    if let Ok(bytes) = fs::read(root.join("manifest.json")).await
-        && format!("{:x}", Sha256::digest(&bytes)) == expected
-    {
-        return Ok(bytes);
-    }
-    if let Ok(mut history) = fs::read_dir(root.join("manifest.history")).await {
-        while let Ok(Some(entry)) = history.next_entry().await {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "json")
-                && entry.file_type().await.is_ok_and(|ft| ft.is_file())
-                && let Ok(bytes) = fs::read(&path).await
-                && format!("{:x}", Sha256::digest(&bytes)) == expected
-            {
-                return Ok(bytes);
-            }
-        }
-    }
-    Err(StatusCode::NOT_FOUND)
+    Ok(bytes)
 }
 async fn blob(State(app): State<App>, Param(sha): Param<String>) -> Result<Response, StatusCode> {
     let missing = StatusCode::NOT_FOUND;
@@ -575,7 +584,7 @@ async fn historical_cas_manifest_endpoint_serves_archived_snapshot_and_pin_regis
         let cal = TradingCalendar::new(vec![CALENDAR_START_DATE, date.parse().unwrap()]).unwrap();
         store.publish_trading_calendar(&cal).unwrap();
         let bytes = std::fs::read(store.manifest_path()).unwrap();
-        let id = format!("{:x}", Sha256::digest(&bytes));
+        let id = qsuite_store::manifest_id_of_bytes(&bytes);
         (id, bytes)
     };
     let (id_v1, bytes_v1) = publish_day("1990-12-20");

@@ -42,7 +42,7 @@ impl JobDataSession {
                 b
             } else {
                 let b = Arc::new(panel::load_base(
-                    &shared.store,
+                    &snap.store,
                     &snap.metadata,
                     snap.dates(key.2),
                     snap.securities(key.1),
@@ -188,7 +188,7 @@ impl JobDataSession {
                 source.attach(&mut panel, &self.active_blocks, RawClose, benchmark);
             }
             let buffers = panel::load_columns(
-                &self.shared.store,
+                &snap.store,
                 &snap.metadata,
                 &panel,
                 benchmark,

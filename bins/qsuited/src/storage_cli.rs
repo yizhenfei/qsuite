@@ -11,7 +11,7 @@ use clap::{Args, Subcommand};
 use qsuite_jobs::{Store, maintain_job_logs, maintenance::backup_now, preview_job_logs_in};
 use qsuite_storage::{StorageError, config, fs::disk_usage, sqlite};
 use qsuite_store::{
-    gc_unreferenced_parquet, preview_unreferenced_parquet, validate_market_manifest,
+    gc_unreferenced_parquet_locked, preview_unreferenced_parquet_locked, validate_market_manifest,
 };
 use rusqlite::{Connection, OpenFlags};
 
@@ -97,7 +97,19 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
         }
         Operation::Gc { paths, dry_run } => {
             let (layout, settings) = config::resolve_with_settings(paths.config)?;
-            let mut db = sqlite::open_read_only(&layout.db_path(), &(&settings).into())?;
+            let _instance_lock = if dry_run {
+                None
+            } else {
+                Some(qsuite_storage::fs::InstanceLock::acquire(
+                    &layout,
+                    Utc::now(),
+                    env!("CARGO_PKG_VERSION"),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                )?)
+            };
+            let db_path = layout.db_path();
+            let sqlite_cfg: sqlite::SqliteConfig = (&settings).into();
+            let mut db = sqlite::open_read_only(&db_path, &sqlite_cfg)?;
             if sqlite::validate_migrations(&mut db, "jobs", qsuite_jobs::JOBS_MIGRATIONS)?
                 != qsuite_jobs::JOBS_MIGRATIONS.len() as i64
             {
@@ -106,11 +118,34 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             let market = layout.market_dir();
             let keep = settings.market_snapshots_keep;
             let market_read_only = layout.market_read_only;
+            let load_pins = || -> std::result::Result<
+                std::collections::HashSet<String>,
+                qsuite_store::StoreError,
+            > {
+                let conn = sqlite::open_read_only(&db_path, &sqlite_cfg).map_err(|e| {
+                    qsuite_store::StoreError::InvariantViolation(format!(
+                        "open read-only db for GC pins: {e}"
+                    ))
+                })?;
+                let tx = conn.unchecked_transaction().map_err(|e| {
+                    qsuite_store::StoreError::InvariantViolation(format!(
+                        "begin read tx for GC pins: {e}"
+                    ))
+                })?;
+                qsuite_storage::tasks::TaskStore::persistent_pinned_manifests_in(&tx).map_err(
+                    |e| {
+                        qsuite_store::StoreError::InvariantViolation(format!(
+                            "read persistent market pins: {e}"
+                        ))
+                    },
+                )
+            };
             let preview = if !market_read_only && has_market_manifest(&market)? {
-                Some(preview_unreferenced_parquet(
+                Some(preview_unreferenced_parquet_locked(
                     &market,
                     keep,
                     MARKET_GC_MIN_AGE,
+                    load_pins,
                 )?)
             } else {
                 None
@@ -143,7 +178,9 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                 );
             }
             let report = match (dry_run, preview) {
-                (false, Some(_)) => gc_unreferenced_parquet(&market, keep, MARKET_GC_MIN_AGE)?,
+                (false, Some(_)) => {
+                    gc_unreferenced_parquet_locked(&market, keep, MARKET_GC_MIN_AGE, load_pins)?
+                }
                 (_, preview) => preview.unwrap_or_default(),
             };
             println!(

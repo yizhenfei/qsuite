@@ -178,8 +178,14 @@ fn combo_hash(
         eval_config.ic_horizon,
         eval_config.quantiles,
     );
-    let bytes = serde_json::to_vec(&(hashes, combine_config, eval_details))
-        .map_err(|err| CombineError::Data(format!("cannot fingerprint combination: {err}")))?;
+    let bytes = serde_json::to_vec(&(
+        "combine_v2",
+        ctx.0.manifest_id.as_str(),
+        hashes,
+        combine_config,
+        eval_details,
+    ))
+    .map_err(|err| CombineError::Data(format!("cannot fingerprint combination: {err}")))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 

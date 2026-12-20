@@ -194,6 +194,7 @@ impl KernelSession<'_> {
                         .last()
                         .ok_or(ProtoError::Invalid("missing evaluation dates"))?,
                     data_latest_date: ctx.panel().latest_trade_date,
+                    manifest_id: ctx.0.manifest_id.as_str().to_owned(),
                 }
             }
             GruEvalTask::Evaluate(source) => {

@@ -314,6 +314,21 @@ pub fn hash_and_size_file(path: &Path) -> Result<(u64, String), StoreError> {
     Ok((size, hex))
 }
 
+/// Computes the lowercase 64-hex SHA-256 manifest ID of raw manifest JSON bytes.
+pub fn manifest_id_of_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Validates and lowercases a 64-character hexadecimal manifest ID.
+pub fn normalize_manifest_id(id: &str) -> Result<String, StoreError> {
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StoreError::InvariantViolation(format!(
+            "invalid manifest_id (expected 64 hex chars): {id}"
+        )));
+    }
+    Ok(id.to_ascii_lowercase())
+}
+
 /// Formats an immutable relative Parquet path such as `data/trading_calendar.<hash16>.parquet`.
 pub fn immutable_rel_path(dir: &str, stem: &str, sha256: &str) -> String {
     let prefix = &sha256[..HASH_PREFIX_LEN.min(sha256.len())];

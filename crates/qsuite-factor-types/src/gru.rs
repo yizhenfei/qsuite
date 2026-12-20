@@ -238,8 +238,16 @@ impl GruTrainConfig {
         eval: &EvalConfig,
         resolved_end: TradeDate,
         data_latest_date: TradeDate,
+        manifest_id: &str,
     ) -> Result<String, GruTypeError> {
         self.validate(extra_hashes.len())?;
+        let manifest_id = manifest_id.trim();
+        if manifest_id.is_empty() {
+            return Err(GruTypeError::InvalidConfig(
+                "manifest_id must not be empty".into(),
+            ));
+        }
+        let manifest_id = manifest_id.to_ascii_lowercase();
         let mut canonical = self.clone();
         canonical.embargo_days = Some(self.resolved_embargo());
         canonical.min_valid_steps_ratio = canonical.min_valid_steps_ratio.abs();
@@ -252,7 +260,8 @@ impl GruTrainConfig {
             .expect("serialized GRU hyperparameters")
             .remove("device");
         let bytes = serde_json::to_vec(&(
-            "gru",
+            "gru_v2",
+            manifest_id,
             config,
             extra_hashes,
             &eval.universe,
@@ -853,8 +862,20 @@ mod contract_tests {
         let date = "2025-01-02".parse().unwrap();
         let eval = EvalConfig::new(date);
         let mut cfg = GruTrainConfig::default();
-        let hash = |c: &GruTrainConfig| c.spec_hash(&[], &eval, date, date).unwrap();
+        let manifest_v1 = "a".repeat(64);
+        let manifest_v2 = "b".repeat(64);
+        let hash = |c: &GruTrainConfig| c.spec_hash(&[], &eval, date, date, &manifest_v1).unwrap();
         let original = hash(&cfg);
+        assert_eq!(
+            cfg.spec_hash(&[], &eval, date, date, &manifest_v1.to_ascii_uppercase())
+                .unwrap(),
+            original
+        );
+        assert_ne!(
+            cfg.spec_hash(&[], &eval, date, date, &manifest_v2).unwrap(),
+            original
+        );
+        assert!(cfg.spec_hash(&[], &eval, date, date, " ").is_err());
         cfg.gru.device = DevicePreference::Cpu;
         cfg.embargo_days = Some(cfg.resolved_embargo());
         assert_eq!(hash(&cfg), original);

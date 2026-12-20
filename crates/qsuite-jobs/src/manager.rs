@@ -47,7 +47,7 @@ mod backtests;
 mod control;
 mod monitor;
 mod strategies;
-mod tasks;
+pub(crate) mod tasks;
 pub use TaskManager as JobManager;
 pub use tasks::{
     ControlSignal, MiningLlmReconcileAction, TaskCapabilities, TaskContext, TaskExecutor,

@@ -15,10 +15,13 @@ pub use error::StoreError;
 pub use manifest::{
     CURRENT_SCHEMA_VERSION, DailyBarManifest, HASH_PREFIX_LEN, Manifest, ManifestTables,
     PartitionedTableManifest, TableEntry, YearPartition, hash_and_size_file, immutable_rel_path,
+    manifest_id_of_bytes, normalize_manifest_id,
 };
 pub use market_gc::{
-    GcReport, gc_unreferenced_parquet, gc_unreferenced_parquet_with_pins,
-    preview_unreferenced_parquet, preview_unreferenced_parquet_with_pins, validate_market_manifest,
+    GcReport, gc_unreferenced_parquet, gc_unreferenced_parquet_locked,
+    gc_unreferenced_parquet_with_pins, preview_unreferenced_parquet,
+    preview_unreferenced_parquet_locked, preview_unreferenced_parquet_with_pins,
+    validate_market_manifest,
 };
 pub use qsuite_storage::fs::{sync_dir_for_path, sync_file_for_path};
 pub use store::{

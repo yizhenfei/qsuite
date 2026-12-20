@@ -1018,13 +1018,17 @@ fn etf_nav_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
 
 /// Prepare against the new calendar without exposing its watermark to readers
 /// until the matching index, corporate actions and yearly partitions are ready.
+#[allow(clippy::too_many_arguments)]
 fn advance_snapshot(
     store: &DataStore,
-    previous: &Manifest,
+    previous: Option<&Manifest>,
+    base_id: Option<&str>,
     date: TradeDate,
     force: bool,
     patches: &MarketPatchSet,
     fetch: Option<(&HttpClient, &mut BaoStockFactory<'_>)>,
+    mut extension: Option<crate::tushare_runner::Extension>,
+    live_stderr: bool,
     out: &mut impl Write,
 ) -> RunResult {
     let command = if fetch.is_some() { "sync" } else { "build" };
@@ -1091,7 +1095,11 @@ fn advance_snapshot(
         if let Some((http, factory)) = &mut fetch {
             market_fetch(http, factory, store, date, force, out)?;
         }
-        let rebuild = force || calendar.last() < previous.latest_trade_date()?;
+        let rebuild = force
+            || previous.is_some_and(|prev| {
+                prev.latest_trade_date()
+                    .is_ok_and(|latest| calendar.last() < latest)
+            });
         log_progress(out, format_args!("[build] market cutoff={date}"))?;
         let (actions, years) = prepare_market_tables_with_patches(
             store,
@@ -1113,8 +1121,36 @@ fn advance_snapshot(
             prepare_share_capital(&cache, &securities, date, calendar.last(), Some(audit))?;
         log_progress(out, format_args!("[build] etf-nav cutoff={date}"))?;
         let etf_nav = prepare_etf_nav(&cache, &securities, date, &calendar)?;
-        let manifest = store.publish_snapshot_with_optional_tables(
-            previous,
+
+        let ts_datasets = if let Some(ext) = extension.as_mut() {
+            let ds = ext.resolve_datasets(store, previous)?;
+            if sync {
+                ext.fetch_datasets(store, &ds, Some(&calendar), audit, live_stderr)?;
+            }
+            ds
+        } else {
+            Vec::new()
+        };
+
+        // Single atomic PublishSession covering core + all enabled Tushare extension tables.
+        let mut session = store.begin_publish()?;
+        let live_id = store.current_manifest_id()?;
+        if live_id.as_deref() != base_id {
+            return Err("snapshot changed during build; retry against the latest baseline".into());
+        }
+        let mut manifest = match previous {
+            Some(prev) => prev.clone(),
+            None => Manifest {
+                schema_version: qsuite_store::CURRENT_SCHEMA_VERSION,
+                generated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                calendar_start_date: qsuite_core::CALENDAR_START_DATE.to_string(),
+                latest_trade_date: calendar.last().to_string(),
+                tables: qsuite_store::ManifestTables::default(),
+            },
+        };
+        store.stage_snapshot_into(
+            &mut session,
+            &mut manifest,
             qsuite_store::SnapshotTables {
                 calendar: &calendar,
                 securities: &securities,
@@ -1132,6 +1168,23 @@ fn advance_snapshot(
                 let _ = log_progress(out, format_args!("[build] staging {detail}"));
             },
         )?;
+        if let Some(ext) = extension.as_ref()
+            && !ts_datasets.is_empty()
+        {
+            ext.stage_datasets(store, &mut session, &mut manifest, &ts_datasets, audit)?;
+        }
+        let manifest = session.commit_checked(manifest, |candidate| {
+            if candidate.tables.security_industry.is_some() {
+                let _ = log_progress(
+                    out,
+                    format_args!("[build] staging snapshot_cross_table_verify"),
+                );
+                store.inspect_snapshot(candidate)?.into_checked()?;
+            } else {
+                store.validate_retained_tushare(candidate, &calendar, &securities)?;
+            }
+            Ok(())
+        })?;
         log_progress(
             out,
             format_args!(
@@ -1174,12 +1227,17 @@ fn advance_snapshot(
             out,
             format_args!("[build] etf-nav done (rows={})", etf_nav.len()),
         )?;
+        if !ts_datasets.is_empty() {
+            crate::tushare_runner::Extension::log_staged(&manifest, &ts_datasets, out)?;
+        }
         drop(years);
         if sync {
             full_verify(
                 store,
                 Some(audit),
-                VerifyOptions::default(),
+                VerifyOptions {
+                    allow_coverage_lag: extension.as_ref().is_some_and(|e| e.allow_coverage_lag()),
+                },
                 out,
                 VerifyProgress::SameAsOut,
             )?;
@@ -1226,6 +1284,9 @@ fn advance_snapshot(
                 out,
                 format_args!("[verify] etf-nav ok (rows={})", etf_nav.len()),
             )?;
+            if let Some(ext) = extension.as_ref() {
+                ext.verify_datasets(store, &ts_datasets, out)?;
+            }
         }
         Ok(())
     })
@@ -1267,20 +1328,55 @@ fn dispatch<'a>(
                     return extension.run(&store, out, live_stderr);
                 }
                 extension.fetch_index_daily(&store, out)?;
-                run_command(command, &store, now, client, factory, out, live_stderr)?;
+                if matches!(
+                    &command,
+                    Command::Build { only: None, .. } | Command::Sync { only: None, .. }
+                ) {
+                    return run_command(
+                        command,
+                        &store,
+                        now,
+                        client,
+                        factory,
+                        Some(extension),
+                        out,
+                        live_stderr,
+                    );
+                }
+                run_command(
+                    command,
+                    &store,
+                    now,
+                    client,
+                    factory,
+                    None,
+                    out,
+                    live_stderr,
+                )?;
                 return extension.run(&store, out, live_stderr);
             }
-            run_command(command, &store, now, client, factory, out, live_stderr)
+            run_command(
+                command,
+                &store,
+                now,
+                client,
+                factory,
+                None,
+                out,
+                live_stderr,
+            )
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_command<'a>(
     mut command: Command,
     store: &DataStore,
     now: DateTime<Utc>,
     client: impl Fn() -> &'a HttpClient + Copy,
     factory: &mut BaoStockFactory<'_>,
+    extension: Option<crate::tushare_runner::Extension>,
     out: &mut impl Write,
     live_stderr: bool,
 ) -> RunResult {
@@ -1308,19 +1404,25 @@ fn run_command<'a>(
     {
         let patches = load_market_patches(patch_dir.as_deref())?;
         let date = resolve_cutoff_date(now, cutoff.include_today, cutoff.until)?;
-        if store.manifest_path().is_file() {
-            let previous = store.read_manifest()?;
-            let sync = matches!(command, Command::Sync { .. });
-            if previous.tables.security_industry.is_some()
-                || previous.tables.share_capital.is_some()
-                || previous.tables.etf_nav.is_some()
-                || (previous.tables.has_other_tables_besides_calendar()
-                    && (!sync || date != previous.latest_trade_date()?))
-            {
-                let fetch = sync.then(|| (client(), factory));
-                return advance_snapshot(store, &previous, date, *force, &patches, fetch, out);
-            }
-        }
+        let sync = matches!(command, Command::Sync { .. });
+        let base_id = store.current_manifest_id()?;
+        let previous = base_id
+            .as_ref()
+            .map(|_| store.read_manifest())
+            .transpose()?;
+        let fetch = sync.then(|| (client(), factory));
+        return advance_snapshot(
+            store,
+            previous.as_ref(),
+            base_id.as_deref(),
+            date,
+            *force,
+            &patches,
+            fetch,
+            extension,
+            live_stderr,
+            out,
+        );
     }
     if let Some(only @ None) = selection(&mut command) {
         *only = Some(Dataset::Calendar);
@@ -1330,6 +1432,7 @@ fn run_command<'a>(
             now,
             client,
             factory,
+            None,
             out,
             live_stderr,
         )?;
@@ -1340,6 +1443,7 @@ fn run_command<'a>(
             now,
             client,
             factory,
+            None,
             out,
             live_stderr,
         )?;
@@ -1361,6 +1465,7 @@ fn run_command<'a>(
                 now,
                 client,
                 factory,
+                None,
                 out,
                 live_stderr,
             )?;
@@ -1372,6 +1477,7 @@ fn run_command<'a>(
             now,
             client,
             factory,
+            None,
             out,
             live_stderr,
         )?;
@@ -1398,6 +1504,7 @@ fn run_command<'a>(
             now,
             client,
             factory,
+            None,
             out,
             live_stderr,
         )?;
@@ -1408,6 +1515,7 @@ fn run_command<'a>(
             now,
             client,
             factory,
+            None,
             out,
             live_stderr,
         )?;
@@ -1416,7 +1524,7 @@ fn run_command<'a>(
             allow_coverage_lag, ..
         } = command
         {
-            run_command(command, store, now, client, factory, out, live_stderr)?;
+            run_command(command, store, now, client, factory, None, out, live_stderr)?;
             return with_audit(store, "sync", &date.to_string(), |audit| {
                 full_verify(
                     store,

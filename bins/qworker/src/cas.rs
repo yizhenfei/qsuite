@@ -8,7 +8,7 @@ use std::{
     net::TcpStream,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicU16, Ordering},
     },
     time::{Duration, SystemTime},
@@ -108,7 +108,6 @@ pub struct CasMarketStore {
     token: String,
     index: Mutex<Index>,
     flights: Mutex<HashMap<String, Weak<Mutex<()>>>>,
-    manifest: RwLock<()>,
     fatal: AtomicU16,
 }
 
@@ -148,7 +147,6 @@ impl CasMarketStore {
             token,
             index: Mutex::new(index),
             flights: Mutex::default(),
-            manifest: RwLock::default(),
             fatal: AtomicU16::new(0),
         };
         let _ = store.index.lock().unwrap().next();
@@ -181,12 +179,20 @@ impl CasMarketStore {
     }
 
     fn evict(&self, index: &mut Index) {
+        let active: BTreeSet<String> = self
+            .flights
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, w)| w.strong_count() > 0)
+            .map(|(k, _)| k.clone())
+            .collect();
         let cutoff = index.batches.first().copied().unwrap_or(index.tick);
         while index.bytes > self.limit {
             let Some((sha, blob)) = index
                 .blobs
                 .iter()
-                .filter(|(_, b)| b.last_used_tick < cutoff)
+                .filter(|(k, b)| b.last_used_tick < cutoff && !active.contains(*k))
                 .min_by_key(|(_, b)| b.last_used_tick)
             else {
                 break;
@@ -250,73 +256,66 @@ impl CasMarketStore {
         Ok(reader.take(size))
     }
 
-    pub fn sync_manifest(
-        &self,
-        expected: Option<&str>,
-    ) -> Result<RwLockReadGuard<'_, ()>, StoreError> {
-        if let Some(id) = expected
-            && !is_hex_sha256(id)
-        {
-            return Err(mismatch("manifest.json"));
+    fn flight(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut flights = self.flights.lock().unwrap();
+        flights.retain(|_, v| v.strong_count() > 0);
+        if let Some(flight) = flights.get(key).and_then(Weak::upgrade) {
+            flight
+        } else {
+            let lock = Arc::new(Mutex::new(()));
+            flights.insert(key.to_owned(), Arc::downgrade(&lock));
+            lock
         }
-        let expected_lower = expected.map(str::to_ascii_lowercase);
-        let path = self.root.join("manifest.json");
-        let matches = |bytes: &[u8]| {
-            expected_lower
-                .as_deref()
-                .is_none_or(|id| format!("{:x}", Sha256::digest(bytes)) == id)
-        };
-        let valid_manifest = |bytes: &[u8]| {
-            matches(bytes)
-                && serde_json::from_slice::<Manifest>(bytes)
-                    .is_ok_and(|m| m.validate_header().is_ok())
-        };
-        let current = || fs::read(&path).is_ok_and(|bytes| valid_manifest(&bytes));
-        loop {
-            let read = self.manifest.read().unwrap();
-            if current() {
-                return Ok(read);
-            }
-            drop(read);
-            let write = self.manifest.write().unwrap();
-            if current() {
-                continue;
-            }
+    }
 
-            let bytes = if let Some(id) = expected_lower.as_deref() {
-                let cached_path = self.manifest_cache_path(id);
-                if let Ok(cached) = fs::read(&cached_path)
-                    && valid_manifest(&cached)
-                {
-                    cached
-                } else {
-                    let mut fetched = Vec::new();
-                    self.get(&format!("manifests/{id}"))?
-                        .take(64 * 1024 * 1024)
-                        .read_to_end(&mut fetched)?;
-                    if !matches(&fetched) {
-                        return Err(mismatch("manifest.json"));
-                    }
-                    let manifest: Manifest = serde_json::from_slice(&fetched)?;
-                    manifest.validate_header()?;
-                    qsuite_storage::fs::atomic_write_bytes(&cached_path, &fetched)
-                        .map_err(io::Error::other)?;
-                    fetched
-                }
-            } else {
-                let mut fetched = Vec::new();
-                self.get("manifest")?
-                    .take(64 * 1024 * 1024)
-                    .read_to_end(&mut fetched)?;
-                let manifest: Manifest = serde_json::from_slice(&fetched)?;
-                manifest.validate_header()?;
-                let id = format!("{:x}", Sha256::digest(&fetched));
-                let cached_path = self.manifest_cache_path(&id);
-                let _ = qsuite_storage::fs::atomic_write_bytes(&cached_path, &fetched);
-                fetched
+    pub fn ensure_manifest(&self, expected: Option<&str>) -> Result<(String, Vec<u8>), StoreError> {
+        if let Some(id) = expected {
+            if !is_hex_sha256(id) {
+                return Err(mismatch("manifest.json"));
+            }
+            let id_lower = id.to_ascii_lowercase();
+            let matches = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes)) == id_lower;
+            let valid_manifest = |bytes: &[u8]| {
+                matches(bytes)
+                    && serde_json::from_slice::<Manifest>(bytes)
+                        .is_ok_and(|m| m.validate_header().is_ok())
             };
-            qsuite_storage::fs::atomic_write_bytes(&path, &bytes).map_err(io::Error::other)?;
-            drop(write);
+            let cached_path = self.manifest_cache_path(&id_lower);
+            if let Ok(cached) = fs::read(&cached_path)
+                && valid_manifest(&cached)
+            {
+                return Ok((id_lower, cached));
+            }
+            let flight = self.flight(&format!("manifest:{id_lower}"));
+            let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(cached) = fs::read(&cached_path)
+                && valid_manifest(&cached)
+            {
+                return Ok((id_lower, cached));
+            }
+            let mut fetched = Vec::new();
+            self.get(&format!("manifests/{id_lower}"))?
+                .take(64 * 1024 * 1024)
+                .read_to_end(&mut fetched)?;
+            if !matches(&fetched) {
+                return Err(mismatch(&format!("manifests/{id_lower}.json")));
+            }
+            let manifest: Manifest = serde_json::from_slice(&fetched)?;
+            manifest.validate_header()?;
+            qsuite_storage::fs::atomic_write_bytes(&cached_path, &fetched)
+                .map_err(io::Error::other)?;
+            Ok((id_lower, fetched))
+        } else {
+            let mut fetched = Vec::new();
+            self.get("manifest")?
+                .take(64 * 1024 * 1024)
+                .read_to_end(&mut fetched)?;
+            let manifest: Manifest = serde_json::from_slice(&fetched)?;
+            manifest.validate_header()?;
+            let id = format!("{:x}", Sha256::digest(&fetched));
+            let cached_path = self.manifest_cache_path(&id);
+            let _ = qsuite_storage::fs::atomic_write_bytes(&cached_path, &fetched);
+            Ok((id, fetched))
         }
     }
 
@@ -369,17 +368,7 @@ impl MarketFileResolver for CasMarketStore {
         let path = self.blob_path(&sha_lower);
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
-        let flight = {
-            let mut flights = self.flights.lock().unwrap();
-            flights.retain(|_, v| v.strong_count() > 0);
-            if let Some(flight) = flights.get(&sha_lower).and_then(Weak::upgrade) {
-                flight
-            } else {
-                let lock = Arc::new(Mutex::new(()));
-                flights.insert(sha_lower.clone(), Arc::downgrade(&lock));
-                lock
-            }
-        };
+        let flight = self.flight(&sha_lower);
         let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
         if self.hit(&path, size, &sha_lower)? {
             return Ok(path);
@@ -408,7 +397,27 @@ impl MarketFileResolver for CasMarketStore {
         let file = tmp.persist(&path).map_err(|e| e.error)?;
         let mut idx = self.index.lock().unwrap();
         idx.record(&sha_lower, &path, &file.metadata()?, true);
+        drop(_guard);
         self.evict(&mut idx);
         Ok(path)
+    }
+
+    fn read_manifest_bytes(&self, root: &Path, manifest_id: &str) -> Result<Vec<u8>, StoreError> {
+        if root != self.root {
+            return Err(StoreError::InvariantViolation(
+                "invalid CAS root for manifest read".into(),
+            ));
+        }
+        self.ensure_manifest(Some(manifest_id))
+            .map(|(_, bytes)| bytes)
+    }
+
+    fn read_current_manifest_bytes(&self, root: &Path) -> Result<(String, Vec<u8>), StoreError> {
+        if root != self.root {
+            return Err(StoreError::InvariantViolation(
+                "invalid CAS root for manifest read".into(),
+            ));
+        }
+        self.ensure_manifest(None)
     }
 }

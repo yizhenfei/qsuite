@@ -1069,6 +1069,9 @@ impl MarketView {
 }
 
 fn manifest_digest(store: &DataStore) -> Result<String, StoreError> {
+    if let Some(id) = store.pinned_manifest_id() {
+        return Ok(id.to_owned());
+    }
     let bytes = std::fs::read(store.manifest_path())?;
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }

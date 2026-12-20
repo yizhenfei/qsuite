@@ -967,3 +967,130 @@ fn managed_backups_are_0644_inside_0700_dirs_and_manual_backups_stay_0600() {
         0o600
     );
 }
+
+#[test]
+fn market_gc_preserves_persistently_pinned_manifest_until_terminal() {
+    use qsuite_core::{CALENDAR_START_DATE, TradingCalendar};
+    use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
+    use qsuite_store::DataStore;
+
+    let (_root, worker) = fixture(StorageSettings {
+        backup_enabled: false,
+        disk_warn_free_bytes: 0,
+        disk_warn_free_percent: 0,
+        market_snapshots_keep: 0,
+        ..StorageSettings::default()
+    });
+    let market = worker.manager.layout().market_dir();
+    let store = DataStore::new(&market);
+    store
+        .publish_trading_calendar(
+            &TradingCalendar::new(vec![CALENDAR_START_DATE, "1990-12-20".parse().unwrap()])
+                .unwrap(),
+        )
+        .unwrap();
+    let v1_manifest = store.read_manifest().unwrap();
+    let v1_id = store.current_manifest_id().unwrap().unwrap();
+    let v1_parquet = market.join(v1_manifest.tables.trading_calendar.unwrap().path);
+
+    // Publish v2 so v1 moves to manifest.history/<v1_id>.json.
+    store
+        .publish_trading_calendar(
+            &TradingCalendar::new(vec![
+                CALENDAR_START_DATE,
+                "1990-12-20".parse().unwrap(),
+                "1990-12-21".parse().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+    let v1_hist = market.join(format!("manifest.history/{v1_id}.json"));
+    let v1_original_bytes = fs::read(&v1_hist).unwrap();
+    assert!(v1_hist.is_file());
+    File::open(&v1_parquet)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let orphan = market.join("data/orphan.parquet");
+    File::create(&orphan)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+
+    // Create a paused task pinned to v1.
+    let task_id = worker
+        .manager
+        .db_pool()
+        .write_tx(|tx| {
+            let id = TaskStore::create_task_in(
+                tx,
+                TaskKind::Backtest,
+                "pinned",
+                None,
+                TaskPriority::Normal,
+                None,
+                "2026-12-01T00:00:00Z",
+            )?;
+            let claimed = TaskStore::claim_next_task_in(tx, 4, "2026-12-01T00:00:01Z")?.unwrap();
+            TaskStore::bind_task_snapshot_in(
+                tx,
+                id,
+                claimed.run_epoch,
+                &v1_id,
+                r#"{"segment":1}"#,
+                "2026-12-01T00:00:02Z",
+            )?;
+            let t = TaskStore::transition_task_state_in(
+                tx,
+                id,
+                claimed.state_version,
+                TaskStatus::Pausing,
+                "2026-12-01T00:00:03Z",
+            )?;
+            TaskStore::transition_task_state_in(
+                tx,
+                id,
+                t.state_version,
+                TaskStatus::Paused,
+                "2026-12-01T00:00:04Z",
+            )?;
+            Ok::<_, crate::JobsError>(id)
+        })
+        .unwrap();
+
+    // Corrupt pinned v1: GC must abort without deleting orphan.
+    fs::write(&v1_hist, b"tampered").unwrap();
+    worker.run_at(at(4, 19));
+    assert!(alert(&worker, STORAGE_ALERT.kind).is_some());
+    assert!(orphan.is_file());
+    assert!(v1_parquet.is_file());
+
+    // Restore v1: with keep=0, paused pin keeps v1 alive while orphan is removed.
+    fs::write(&v1_hist, &v1_original_bytes).unwrap();
+    worker.run_at(at(5, 19));
+    assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
+    assert!(!orphan.exists());
+    assert!(v1_hist.is_file());
+    assert!(v1_parquet.is_file());
+
+    // Cancel task: pin protection is released and v1 is reclaimed on next GC.
+    worker
+        .manager
+        .db_pool()
+        .write_tx(|tx| {
+            let task = TaskStore::get_task_in(tx, task_id)?.unwrap();
+            TaskStore::transition_task_state_in(
+                tx,
+                task_id,
+                task.state_version,
+                TaskStatus::Cancelled,
+                "2026-12-06T00:00:00Z",
+            )?;
+            Ok::<_, crate::JobsError>(())
+        })
+        .unwrap();
+    worker.run_at(at(6, 19));
+    assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
+    assert!(!v1_hist.exists());
+    assert!(!v1_parquet.exists());
+}

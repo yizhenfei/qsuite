@@ -255,10 +255,17 @@ fn recovery_requeues_interrupted_backtests_and_preserves_the_queue() {
     };
     let first = enqueue();
     let second = enqueue();
+    let valid_pin = "a".repeat(64);
+    let third = enqueue();
+    let fourth = enqueue();
     store.claim_next_queued_backtest_task().unwrap().unwrap();
     manager.db_pool().write_tx(|tx|{
         tx.execute("INSERT INTO task_checkpoints(task_id,commit_seq,schema_version,snapshot_ref,cursor_json,updated_at)
             VALUES(?1,1,1,'artifacts/strategies/old.so',json_object('build',?2,'segment',1,'request',json('{}')),'t')",rusqlite::params![first,build.id])?;
+        tx.execute("INSERT INTO task_checkpoints(task_id,commit_seq,schema_version,snapshot_ref,cursor_json,updated_at)
+            VALUES(?1,1,1,?2,json_object('build',?3,'segment',1,'request',json('{}')),'t')",rusqlite::params![third,valid_pin,build.id])?;
+        tx.execute("INSERT INTO task_checkpoints(task_id,commit_seq,schema_version,snapshot_ref,cursor_json,updated_at)
+            VALUES(?1,1,1,'corrupt-ref',json_object('build',?2,'segment',1,'request',json('{}')),'t')",rusqlite::params![fourth,build.id])?;
         Ok::<_,qsuite_jobs::JobsError>(())
     }).unwrap();
     drop(manager);
@@ -267,6 +274,26 @@ fn recovery_requeues_interrupted_backtests_and_preserves_the_queue() {
         "SELECT snapshot_ref,json_extract(cursor_json,'$.source_sha256') FROM task_checkpoints WHERE task_id=?",[first],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert!(reference.is_none());
     assert_eq!(source, build.source_sha256);
+    let preserved_pin: Option<String> = restarted
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT snapshot_ref FROM task_checkpoints WHERE task_id=?",
+            [third],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(preserved_pin.as_deref(), Some(valid_pin.as_str()));
+    let preserved_corrupt: Option<String> = restarted
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT snapshot_ref FROM task_checkpoints WHERE task_id=?",
+            [fourth],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(preserved_corrupt.as_deref(), Some("corrupt-ref"));
     let interrupted = store.get_backtest_task(first).unwrap();
     assert_eq!(interrupted.status, BacktestTaskStatus::Queued);
     assert!(interrupted.error_message.is_none());
@@ -407,7 +434,15 @@ async fn strategy_workbench() {
     let home = &manager.layout().home_dir;
     assert!(!manager.layout().local_worker_config_path().exists());
     let cache = home.join("remote");
-    let manifest = DataStore::new(&cache).read_manifest().unwrap();
+    assert!(!cache.join("manifest.json").exists());
+    let manifest_id = DataStore::new(manager.layout().market_dir())
+        .current_manifest_id()
+        .unwrap()
+        .unwrap();
+    let cached_manifest_path = cache.join("manifests").join(format!("{manifest_id}.json"));
+    assert!(cached_manifest_path.is_file());
+    let manifest: qsuite_store::Manifest =
+        serde_json::from_slice(&std::fs::read(&cached_manifest_path).unwrap()).unwrap();
     let sha = &manifest.tables.daily_bar.unwrap().partitions[0].sha256;
     assert!(
         cache

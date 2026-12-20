@@ -163,6 +163,7 @@ fn train_checked(
             .last()
             .ok_or_else(|| GruError::Data("no evaluation dates".into()))?,
         panel.latest_trade_date,
+        ctx.0.manifest_id.as_str(),
     )?;
     let device = resolve_device(config.gru.device)?;
     let pool = ctx.sample_pool(config.walk_forward().sampling(), true)?;

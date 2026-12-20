@@ -308,7 +308,13 @@ fn trains_repeatable_multiseed_folds_and_predicts_archived_signals() {
     other_device.embargo_days = Some(config.resolved_embargo());
     let hash = |config: &GruTrainConfig| {
         config
-            .spec_hash(&["extra"], &eval, dates[42], dates[42])
+            .spec_hash(
+                &["extra"],
+                &eval,
+                dates[42],
+                dates[42],
+                engine.manifest_id().unwrap().as_str(),
+            )
             .unwrap()
     };
     assert_eq!(hash(&other_device), hash(&config));

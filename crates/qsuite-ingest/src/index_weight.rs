@@ -49,16 +49,15 @@ pub fn fetch(
     fetch_slices(client, cache, options, slices.collect(), progress)
 }
 
-pub fn build(
+pub fn stage(
     store: &DataStore,
+    session: &mut qsuite_store::PublishSession<'_>,
+    manifest: &mut Manifest,
     cutoff: TradeDate,
     audit: &mut AuditLog,
-) -> Result<Manifest, IngestError> {
-    let mut session = store.begin_publish()?;
-    let mut manifest = store.read_manifest()?;
+) -> Result<(), IngestError> {
     let cutoff = cutoff.min(manifest.latest_trade_date()?);
-    let calendar = store.read_trading_calendar()?;
-    let refs = store.read_security_info()?;
+    let (calendar, refs) = session.table_references(manifest)?;
     let stocks = securities(&refs, false);
     let cache = RawCache::new(store.raw_dir());
     let mut weights = BTreeMap::new();
@@ -132,7 +131,18 @@ pub fn build(
         }
     }
     let weights: Vec<_> = weights.into_values().collect();
-    DataStore::stage_index_weight(&mut session, &mut manifest, &calendar, &refs, &weights)?;
+    DataStore::stage_index_weight(session, manifest, &calendar, &refs, &weights)?;
+    Ok(())
+}
+
+pub fn build(
+    store: &DataStore,
+    cutoff: TradeDate,
+    audit: &mut AuditLog,
+) -> Result<Manifest, IngestError> {
+    let mut session = store.begin_publish()?;
+    let mut manifest = store.read_manifest()?;
+    stage(store, &mut session, &mut manifest, cutoff, audit)?;
     manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     Ok(session.commit(manifest)?)
 }

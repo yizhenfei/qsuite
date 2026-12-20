@@ -532,6 +532,7 @@ pub enum EvalGruResponse {
         resolved_end: TradeDate,
         #[serde(with = "qsuite_eval::display_serde")]
         data_latest_date: TradeDate,
+        manifest_id: String,
     },
     Evaluated(Box<FactorEvalReport>),
     Screened(Vec<i64>),

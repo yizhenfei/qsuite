@@ -2159,7 +2159,17 @@ fn field_cache_clears_on_manifest_publish_even_without_requested_fields() {
     f.store
         .publish_market_tables(
             &f.store.read_corporate_action().unwrap(),
-            &[(1990, bars)].into(),
+            &[(1990, bars.clone())].into(),
+            true,
+        )
+        .unwrap();
+    session.prepare(&request(&f, [])).unwrap();
+    assert_eq!(engine.field_cache_len(), 1);
+    bars[0].volume += 1;
+    f.store
+        .publish_market_tables(
+            &f.store.read_corporate_action().unwrap(),
+            &[(1990, bars.clone())].into(),
             true,
         )
         .unwrap();
@@ -2399,7 +2409,7 @@ fn publish_rebinds_explicit_end_and_preserves_previous_view() {
     f.store
         .publish_market_tables(
             &f.store.read_corporate_action().unwrap(),
-            &[(1990, bars)].into(),
+            &[(1990, bars.clone())].into(),
             true,
         )
         .unwrap();
@@ -2499,7 +2509,7 @@ fn queued_daily_fields_merge_without_leaking_into_other_sessions() {
     let req = request(&f, []);
     a.prepare(&req).unwrap();
     b.prepare(&req).unwrap();
-    let snap = engine.snapshot().unwrap();
+    let snap = engine.snapshot_for(None).unwrap();
     let key = a.active_bases.keys().next().unwrap();
     let schedule = |f| [super::BlockKey::new(key, f, req.resolved_benchmark())].into();
     let first = schedule(TurnoverRate);
@@ -2628,4 +2638,104 @@ fn idle_release_and_budget_changes_rebuild_identical_columns() {
     shared.set_field_cache_target(usize::MAX);
     assert_eq!(bits(engine.prepare(&req).unwrap()), expected);
     assert!(shared.field_cache_used_bytes() > 0);
+}
+
+#[test]
+fn concurrent_dual_snapshot_barrier_and_tampered_pin_failure() {
+    use crate::{DataEngineError, LoadAdmission, LoadPlan, ManifestId};
+    use BuiltinField::AdjClose;
+    struct PinAdmission(String);
+    impl LoadAdmission for PinAdmission {
+        fn reserve(
+            &self,
+            _plan: &mut dyn FnMut() -> LoadPlan,
+        ) -> Result<Box<dyn Send>, DataEngineError> {
+            Ok(Box::new(()))
+        }
+        fn prepared(&self, _elapsed: std::time::Duration) {}
+        fn check_manifest(&self, id: &ManifestId) -> Result<(), DataEngineError> {
+            if id.as_str() != self.0 {
+                return Err(DataEngineError::DataError("manifest changed".into()));
+            }
+            Ok(())
+        }
+        fn expected_manifest_id(&self) -> Option<&str> {
+            Some(&self.0)
+        }
+    }
+
+    let f = shared_fixture();
+    let v1_id = f.store.current_manifest_id().unwrap().unwrap();
+    let shared = Arc::new(SharedDataEngine::with_field_cache_bytes(
+        f.store.clone(),
+        1024 * 1024,
+    ));
+    let req = request(&f, [AdjClose]);
+    let gate = Arc::new(Barrier::new(2));
+
+    let v1_shared = Arc::clone(&shared);
+    let v1_req = req.clone();
+    let v1_gate = Arc::clone(&gate);
+    let v1_pin = v1_id.clone();
+    let v1_thread = std::thread::spawn(move || {
+        let mut s = v1_shared
+            .new_session()
+            .with_admission(Arc::new(PinAdmission(v1_pin)));
+        // Hold before preparing v1 until v2 is published and read on the same SharedDataEngine.
+        v1_gate.wait();
+        let view = s.prepare(&v1_req).unwrap();
+        let col = &view.panel.loaded.numeric[&AdjClose];
+        (
+            view.manifest_id.as_str().to_owned(),
+            col.row(0)[0].to_bits(),
+        )
+    });
+
+    // Publish same-day revised v2 while v1 waits at the barrier.
+    let mut bars = f.store.read_daily_bar_year(1990).unwrap();
+    let orig_close = bars[0].close;
+    for b in &mut bars {
+        if b.trade_status == qsuite_core::TradeStatus::Trading {
+            let one = qsuite_core::Decimal::from(1);
+            b.open += one;
+            b.high += one;
+            b.low += one;
+            b.close += one;
+        }
+    }
+    assert_ne!(bars[0].close, orig_close);
+    f.store
+        .publish_market_tables(
+            &f.store.read_corporate_action().unwrap(),
+            &[(1990, bars.clone())].into(),
+            true,
+        )
+        .unwrap();
+    let v2_id = f.store.current_manifest_id().unwrap().unwrap();
+    assert_ne!(v1_id, v2_id);
+
+    let mut s_v2 = shared
+        .new_session()
+        .with_admission(Arc::new(PinAdmission(v2_id.clone())));
+    let view_v2 = s_v2.prepare(&req).unwrap();
+    let v2_val = view_v2.panel.loaded.numeric[&AdjClose].row(0)[0].to_bits();
+
+    // Release v1 after v2 completed; both generations coexist and see distinct values.
+    gate.wait();
+    let (seen_v1_id, v1_val) = v1_thread.join().unwrap();
+    assert_eq!(seen_v1_id, v1_id);
+    assert_ne!(v1_val, v2_val);
+    assert_eq!(shared.field_cache_len(), 2);
+
+    // Tampering with archived v1 fails closed on a fresh v1-pinned session (never falls back to v2).
+    let fresh_shared = Arc::new(SharedDataEngine::new(f.store.clone()));
+    let hist_v1 = f
+        .store
+        .root()
+        .join(format!("manifest.history/{v1_id}.json"));
+    std::fs::write(&hist_v1, b"tampered").unwrap();
+    let mut s_tampered = fresh_shared
+        .new_session()
+        .with_admission(Arc::new(PinAdmission(v1_id)));
+    assert!(s_tampered.prepare(&req).is_err());
 }

@@ -159,19 +159,28 @@ fn sync_manifest_fetches_historical_manifest_by_id_and_caches_locally() {
     });
 
     let store = CasMarketStore::new(root.into(), 1024 * 1024, addr, "secret".into()).unwrap();
-    {
-        let _g = store.sync_manifest(Some(&m1_id)).unwrap();
-        assert_eq!(fs::read(root.join("manifest.json")).unwrap(), m1_bytes);
-    }
-    {
-        let _g = store.sync_manifest(Some(&m2_id)).unwrap();
-        assert_eq!(fs::read(root.join("manifest.json")).unwrap(), m2_bytes);
-    }
-    // Switching back to historical m1_id MUST hit local manifests/<m1_id>.json cache with zero extra HTTP call!
-    {
-        let _g = store.sync_manifest(Some(&m1_id)).unwrap();
-        assert_eq!(fs::read(root.join("manifest.json")).unwrap(), m1_bytes);
-    }
+    let (id1, bytes1) = store.ensure_manifest(Some(&m1_id)).unwrap();
+    assert_eq!(id1, m1_id);
+    assert_eq!(bytes1, m1_bytes);
+    assert_eq!(
+        fs::read(root.join("manifests").join(format!("{m1_id}.json"))).unwrap(),
+        m1_bytes
+    );
+    assert!(!root.join("manifest.json").exists());
+
+    let (id2, bytes2) = store.ensure_manifest(Some(&m2_id)).unwrap();
+    assert_eq!(id2, m2_id);
+    assert_eq!(bytes2, m2_bytes);
+    assert_eq!(
+        fs::read(root.join("manifests").join(format!("{m2_id}.json"))).unwrap(),
+        m2_bytes
+    );
+    assert!(!root.join("manifest.json").exists());
+
+    // Switching back to historical m1_id hits local manifests/<m1_id>.json cache with zero extra HTTP call!
+    let (id1_again, bytes1_again) = store.ensure_manifest(Some(&m1_id)).unwrap();
+    assert_eq!(id1_again, m1_id);
+    assert_eq!(bytes1_again, m1_bytes);
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     server.join().unwrap();
 }

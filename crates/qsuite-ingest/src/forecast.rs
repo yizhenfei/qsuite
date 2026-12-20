@@ -55,6 +55,24 @@ pub fn fetch(
     fetch_slices(client, cache, options, slices.collect(), progress)
 }
 
+pub fn stage(
+    store: &DataStore,
+    session: &mut qsuite_store::PublishSession<'_>,
+    manifest: &mut Manifest,
+    cutoff: TradeDate,
+    audit: &mut AuditLog,
+) -> Result<(), IngestError> {
+    let (calendar, refs) = session.table_references(manifest)?;
+    let stocks = securities(&refs, false);
+    let cutoff = cutoff.min(manifest.latest_trade_date()?);
+    let cache = RawCache::new(store.raw_dir());
+    let forecasts = prepare(&cache, &stocks, cutoff, audit, FORECAST.0, forecast);
+    DataStore::stage_forecast(session, manifest, &calendar, &refs, &forecasts?)?;
+    let expresses = prepare(&cache, &stocks, cutoff, audit, EXPRESS.0, express);
+    DataStore::stage_express(session, manifest, &calendar, &refs, &expresses?)?;
+    Ok(())
+}
+
 pub fn build(
     store: &DataStore,
     cutoff: TradeDate,
@@ -62,15 +80,7 @@ pub fn build(
 ) -> Result<Manifest, IngestError> {
     let mut session = store.begin_publish()?;
     let mut manifest = store.read_manifest()?;
-    let calendar = store.read_trading_calendar()?;
-    let refs = store.read_security_info()?;
-    let stocks = securities(&refs, false);
-    let cutoff = cutoff.min(manifest.latest_trade_date()?);
-    let cache = RawCache::new(store.raw_dir());
-    let forecasts = prepare(&cache, &stocks, cutoff, audit, FORECAST.0, forecast);
-    DataStore::stage_forecast(&mut session, &mut manifest, &calendar, &refs, &forecasts?)?;
-    let expresses = prepare(&cache, &stocks, cutoff, audit, EXPRESS.0, express);
-    DataStore::stage_express(&mut session, &mut manifest, &calendar, &refs, &expresses?)?;
+    stage(store, &mut session, &mut manifest, cutoff, audit)?;
     manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     Ok(session.commit(manifest)?)
 }

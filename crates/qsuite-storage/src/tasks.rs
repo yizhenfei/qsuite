@@ -4,7 +4,18 @@ mod writes;
 use crate::{Result, StorageError, sqlite::SqlitePool};
 pub use migration::migrate_task_schema;
 use rusqlite::{OptionalExtension, Transaction, params};
+use std::collections::HashSet;
 pub use types::*;
+
+fn normalize_hex_manifest_id(raw: &str) -> Result<String> {
+    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(raw.to_ascii_lowercase())
+    } else {
+        Err(StorageError::InvalidSnapshotPin(format!(
+            "expected 64-char hex manifest id, got {raw:?}"
+        )))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TaskStore {
@@ -142,8 +153,27 @@ impl TaskStore {
         value: &TaskCheckpoint,
     ) -> Result<bool> {
         let id = value.task_id;
-        if !tx.prepare("SELECT 1 FROM tasks WHERE task_id=? AND run_epoch=? AND status IN ('running','pausing')")?.exists([id,epoch])?{return Err(StorageError::TaskConflict(id))}
+        if !tx
+            .prepare("SELECT 1 FROM tasks WHERE task_id=? AND run_epoch=? AND status IN ('running','pausing')")?
+            .exists([id, epoch])?
+        {
+            return Err(StorageError::TaskConflict(id));
+        }
+        let next_snapshot = value
+            .snapshot_ref
+            .as_deref()
+            .map(normalize_hex_manifest_id)
+            .transpose()?;
         let prev = Self::get_checkpoint_in(tx, id)?;
+        if let (Some(existing), Some(next)) = (
+            prev.as_ref().and_then(|p| p.snapshot_ref.as_deref()),
+            next_snapshot.as_deref(),
+        ) {
+            let existing_norm = normalize_hex_manifest_id(existing)?;
+            if existing_norm != next {
+                return Err(StorageError::TaskConflict(id));
+            }
+        }
         if prev
             .as_ref()
             .is_some_and(|p| p.commit_seq == value.commit_seq)
@@ -153,8 +183,106 @@ impl TaskStore {
         if prev.map_or(0, |p| p.commit_seq).checked_add(1) != Some(value.commit_seq) {
             return Err(StorageError::TaskConflict(id));
         }
-        Self::write_checkpoint_in(tx, value)?;
+        let normalized = TaskCheckpoint {
+            snapshot_ref: next_snapshot,
+            ..value.clone()
+        };
+        Self::write_checkpoint_in(tx, &normalized)?;
         Ok(true)
+    }
+
+    /// Atomically binds a task's immutable market `manifest_id` snapshot pin.
+    ///
+    /// Returns the existing pinned ID if already bound, without mutating `commit_seq`.
+    pub fn bind_task_snapshot_in(
+        tx: &Transaction<'_>,
+        task_id: i64,
+        run_epoch: i64,
+        manifest_id: &str,
+        initial_cursor_json: &str,
+        now: &str,
+    ) -> Result<String> {
+        let norm = normalize_hex_manifest_id(manifest_id)?;
+        if !tx
+            .prepare("SELECT 1 FROM tasks WHERE task_id=?1 AND run_epoch=?2 AND status='running'")?
+            .exists(params![task_id, run_epoch])?
+        {
+            return Err(StorageError::TaskConflict(task_id));
+        }
+        let prev = Self::get_checkpoint_in(tx, task_id)?;
+        match prev {
+            Some(cp) => {
+                if let Some(existing) = cp.snapshot_ref.as_deref() {
+                    return normalize_hex_manifest_id(existing);
+                }
+                tx.execute(
+                    "UPDATE task_checkpoints SET snapshot_ref=?1, updated_at=?2
+                     WHERE task_id=?3 AND snapshot_ref IS NULL",
+                    params![norm, now, task_id],
+                )?;
+            }
+            None => {
+                let valid = serde_json::from_str::<serde_json::Value>(initial_cursor_json)
+                    .is_ok_and(|v| v.is_object());
+                if !valid {
+                    return Err(StorageError::InvalidInput(
+                        "initial cursor must be a JSON object",
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO task_checkpoints(task_id,schema_version,commit_seq,snapshot_ref,cursor_json,artifact_refs,updated_at)
+                     VALUES(?1,1,1,?2,?3,NULL,?4)",
+                    params![task_id, norm, initial_cursor_json, now],
+                )?;
+            }
+        }
+        let detail = serde_json::json!({ "manifest_id": norm }).to_string();
+        tx.execute(
+            "INSERT INTO task_events(task_id,run_epoch,event_kind,detail_json,created_at)
+             VALUES(?1,?2,'snapshot_bound',?3,?4)",
+            params![task_id, run_epoch, detail, now],
+        )?;
+        Ok(norm)
+    }
+
+    /// Returns the set of all manifest IDs persistently pinned by non-terminal tasks.
+    ///
+    /// Fails closed on unknown task statuses or malformed `snapshot_ref` values.
+    pub fn persistent_pinned_manifests_in(tx: &Transaction<'_>) -> Result<HashSet<String>> {
+        let unknown: Option<String> = tx
+            .query_row(
+                "SELECT status FROM tasks
+                 WHERE status NOT IN ('queued','running','pausing','paused','cancelling','completed','failed','cancelled')
+                 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(status) = unknown {
+            return Err(StorageError::InvalidSnapshotPin(format!(
+                "unknown task status {status:?}"
+            )));
+        }
+        let mut stmt = tx.prepare(
+            "SELECT tc.task_id, tc.snapshot_ref
+             FROM tasks t
+             JOIN task_checkpoints tc ON tc.task_id = t.task_id
+             WHERE t.status IN ('queued','running','pausing','paused','cancelling')
+               AND tc.snapshot_ref IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut pins = HashSet::with_capacity(rows.len());
+        for (task_id, raw) in rows {
+            let norm = normalize_hex_manifest_id(&raw).map_err(|_| {
+                StorageError::InvalidSnapshotPin(format!(
+                    "task {task_id} has invalid snapshot_ref {raw:?}"
+                ))
+            })?;
+            pins.insert(norm);
+        }
+        Ok(pins)
     }
     pub fn delete_checkpoint_in(tx: &Transaction<'_>, id: i64) -> Result<usize> {
         Ok(tx.execute("DELETE FROM task_checkpoints WHERE task_id=?", [id])?)

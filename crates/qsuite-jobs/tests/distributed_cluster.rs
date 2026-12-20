@@ -285,11 +285,17 @@ async fn remote_fanout_cas_and_capacity() {
     );
     let home = &m.layout().home_dir;
     assert!(m.layout().local_worker_config_path().exists());
+    let manifest_id = qsuite_store::DataStore::new(m.layout().market_dir())
+        .current_manifest_id()
+        .unwrap()
+        .unwrap();
     for name in ["a", "b"] {
         let cache = home.join(name);
-        let manifest = qsuite_store::DataStore::new(&cache)
-            .read_manifest()
-            .unwrap();
+        assert!(!cache.join("manifest.json").exists());
+        let cached_manifest = cache.join("manifests").join(format!("{manifest_id}.json"));
+        assert!(cached_manifest.is_file());
+        let manifest: qsuite_store::Manifest =
+            serde_json::from_slice(&std::fs::read(&cached_manifest).unwrap()).unwrap();
         let sha = &manifest.tables.daily_bar.unwrap().partitions[0].sha256;
         assert!(
             cache
@@ -771,11 +777,17 @@ fn waiting(task: &BackgroundTask) -> bool {
 fn check_cache(manager: &JobManager, names: [&str; 2]) {
     let home = &manager.layout().home_dir;
     assert!(!manager.layout().local_worker_config_path().exists());
+    let manifest_id = qsuite_store::DataStore::new(manager.layout().market_dir())
+        .current_manifest_id()
+        .unwrap()
+        .unwrap();
     for name in names {
         let cache = home.join(name);
-        let manifest = qsuite_store::DataStore::new(&cache)
-            .read_manifest()
-            .unwrap();
+        assert!(!cache.join("manifest.json").exists());
+        let cached_manifest = cache.join("manifests").join(format!("{manifest_id}.json"));
+        assert!(cached_manifest.is_file());
+        let manifest: qsuite_store::Manifest =
+            serde_json::from_slice(&std::fs::read(&cached_manifest).unwrap()).unwrap();
         let sha = &manifest.tables.daily_bar.unwrap().partitions[0].sha256;
         assert!(
             cache

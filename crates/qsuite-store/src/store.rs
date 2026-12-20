@@ -1,5 +1,6 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -28,10 +29,11 @@ use crate::index_info::*;
 use crate::industry::*;
 use crate::manifest::{
     CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, PartitionedTableManifest, TableEntry,
-    hash_and_size_file, immutable_rel_path,
+    hash_and_size_file, immutable_rel_path, manifest_id_of_bytes, normalize_manifest_id,
 };
 use crate::market_gc::{
-    archive_previous_manifest, gc_legacy, optional_metadata, validate_publish_references,
+    archive_previous_manifest, gc_legacy, optional_metadata, resolve_local_manifest_bytes,
+    validate_publish_references,
 };
 use crate::{
     express::*, forecast::*, holder_number::*, holder_trade::*, index_weight::*,
@@ -79,13 +81,28 @@ pub trait MarketFileResolver: Send + Sync + std::fmt::Debug {
         expected_size: u64,
         expected_sha256: &str,
     ) -> Result<PathBuf, StoreError>;
+
+    fn read_manifest_bytes(&self, root: &Path, manifest_id: &str) -> Result<Vec<u8>, StoreError> {
+        let _ = (root, manifest_id);
+        Err(StoreError::InvariantViolation(
+            "resolver does not support reading manifest by id".into(),
+        ))
+    }
+
+    fn read_current_manifest_bytes(&self, root: &Path) -> Result<(String, Vec<u8>), StoreError> {
+        let _ = root;
+        Err(StoreError::InvariantViolation(
+            "resolver does not support reading current manifest".into(),
+        ))
+    }
 }
 
 /// Handle to a `<data_root>` directory managing atomic snapshot reads, writes, and GC.
 #[derive(Debug, Clone)]
 pub struct DataStore {
     root: PathBuf,
-    resolver: Option<std::sync::Arc<dyn MarketFileResolver>>,
+    resolver: Option<Arc<dyn MarketFileResolver>>,
+    pinned_manifest: Option<Arc<(String, Manifest)>>,
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
@@ -272,15 +289,116 @@ impl DataStore {
         Self {
             root: root.into(),
             resolver: None,
+            pinned_manifest: None,
         }
     }
-    pub fn with_resolver(
-        root: impl Into<PathBuf>,
-        resolver: std::sync::Arc<dyn MarketFileResolver>,
-    ) -> Self {
+    pub fn with_resolver(root: impl Into<PathBuf>, resolver: Arc<dyn MarketFileResolver>) -> Self {
         Self {
             root: root.into(),
             resolver: Some(resolver),
+            pinned_manifest: None,
+        }
+    }
+
+    /// Returns the pinned manifest ID if this handle is an immutable snapshot view.
+    pub fn pinned_manifest_id(&self) -> Option<&str> {
+        self.pinned_manifest.as_ref().map(|p| p.0.as_str())
+    }
+
+    /// Resolves and verifies the raw JSON bytes of a specific immutable manifest by ID.
+    /// Never falls back to the current `manifest.json` when the requested ID is missing or corrupt.
+    pub fn resolve_manifest_bytes(&self, manifest_id: &str) -> Result<Vec<u8>, StoreError> {
+        let norm = normalize_manifest_id(manifest_id)?;
+        if let Some(resolver) = &self.resolver {
+            let bytes = resolver.read_manifest_bytes(&self.root, &norm)?;
+            if manifest_id_of_bytes(&bytes) != norm {
+                return Err(StoreError::IntegrityMismatch {
+                    path: format!("manifests/{norm}.json"),
+                    detail: "manifest digest mismatch".into(),
+                });
+            }
+            let manifest: Manifest = serde_json::from_slice(&bytes)?;
+            manifest.validate_header()?;
+            return Ok(bytes);
+        }
+        resolve_local_manifest_bytes(&self.root, &norm).map(|(_, bytes)| bytes)
+    }
+
+    /// Opens an immutable read-only `DataStore` view pinned to `manifest_id` (or the current snapshot if `None`).
+    pub fn open_snapshot(
+        &self,
+        manifest_id: Option<&str>,
+    ) -> Result<(String, DataStore), StoreError> {
+        if let Some(id) = manifest_id {
+            let norm = normalize_manifest_id(id)?;
+            if let Some(pinned) = &self.pinned_manifest
+                && pinned.0 == norm
+            {
+                return Ok((norm, self.clone()));
+            }
+            let bytes = self.resolve_manifest_bytes(&norm)?;
+            let manifest: Manifest = serde_json::from_slice(&bytes)?;
+            manifest.validate_header()?;
+            return Ok((
+                norm.clone(),
+                Self {
+                    root: self.root.clone(),
+                    resolver: self.resolver.clone(),
+                    pinned_manifest: Some(Arc::new((norm, manifest))),
+                },
+            ));
+        }
+        if let Some(pinned) = &self.pinned_manifest {
+            return Ok((pinned.0.clone(), self.clone()));
+        }
+        let (id, bytes) = if let Some(resolver) = &self.resolver {
+            let (id, bytes) = resolver.read_current_manifest_bytes(&self.root)?;
+            let norm = normalize_manifest_id(&id)?;
+            if manifest_id_of_bytes(&bytes) != norm {
+                return Err(StoreError::IntegrityMismatch {
+                    path: MANIFEST_FILE.to_owned(),
+                    detail: "current manifest digest mismatch".into(),
+                });
+            }
+            (norm, bytes)
+        } else {
+            let path = self.manifest_path();
+            match optional_metadata(&path)? {
+                Some(meta) if meta.is_file() => {
+                    let bytes = fs::read(&path)?;
+                    (manifest_id_of_bytes(&bytes), bytes)
+                }
+                Some(_) => {
+                    return Err(StoreError::InvariantViolation(format!(
+                        "market manifest must be a regular file: {}",
+                        path.display()
+                    )));
+                }
+                None => return Err(StoreError::ManifestNotFound(path)),
+            }
+        };
+        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        manifest.validate_header()?;
+        Ok((
+            id.clone(),
+            Self {
+                root: self.root.clone(),
+                resolver: self.resolver.clone(),
+                pinned_manifest: Some(Arc::new((id, manifest))),
+            },
+        ))
+    }
+
+    /// Reads the raw ID of the current on-disk `manifest.json`, or `None` if absent.
+    pub fn current_manifest_id(&self) -> Result<Option<String>, StoreError> {
+        let path = self.manifest_path();
+        match optional_metadata(&path)? {
+            None => Ok(None),
+            Some(meta) if meta.is_file() => Ok(Some(manifest_id_of_bytes(&fs::read(&path)?))),
+            Some(_) => Err(StoreError::InvariantViolation(format!(
+                "market manifest must be a regular file: {}",
+                path.display()
+            ))),
         }
     }
     fn ensure_and_verify_file(
@@ -361,7 +479,7 @@ impl DataStore {
         result
     }
 
-    fn acquire_existing_read_lock(&self) -> Result<Option<MarketLock>, StoreError> {
+    pub(crate) fn acquire_existing_read_lock(&self) -> Result<Option<MarketLock>, StoreError> {
         let lock_path = self.root.join(LOCK_FILE);
         if !validate_lock_file(&lock_path)? {
             return Ok(None);
@@ -370,8 +488,19 @@ impl DataStore {
         lock_file(file, lock_path, File::try_lock_shared).map(Some)
     }
 
-    /// Lock-free read and header validation of `manifest.json`.
+    /// Runs `operation` while holding a shared market read lock (if `.lock` exists).
+    pub fn with_market_read_lock<T>(
+        &self,
+        operation: impl Fn() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.with_read_lock(operation)
+    }
+
+    /// Lock-free read and header validation of `manifest.json` (or the pinned immutable manifest).
     pub fn read_manifest(&self) -> Result<Manifest, StoreError> {
+        if let Some(pinned) = &self.pinned_manifest {
+            return Ok(pinned.1.clone());
+        }
         let path = self.manifest_path();
         if !path.is_file() {
             return Err(StoreError::ManifestNotFound(path));
@@ -434,6 +563,11 @@ impl DataStore {
 
     /// Acquires the exclusive `.lock` and opens a staged Route B publishing session.
     pub fn begin_publish(&self) -> Result<PublishSession<'_>, StoreError> {
+        if self.pinned_manifest.is_some() {
+            return Err(StoreError::InvariantViolation(
+                "cannot publish on a pinned read-only snapshot view".into(),
+            ));
+        }
         self.ensure_layout()?;
         let lock = self.acquire_write_lock()?;
         let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -580,7 +714,7 @@ impl DataStore {
         Ok(())
     }
 
-    fn validate_retained_tushare(
+    pub fn validate_retained_tushare(
         &self,
         manifest: &Manifest,
         calendar: &TradingCalendar,
@@ -1246,6 +1380,61 @@ impl<'a> PublishSession<'a> {
         })
     }
 
+    /// Resolves a candidate table file to its staged path when staged in this session,
+    /// or to the verified existing file under `<data_root>`.
+    pub fn resolve_staged_or_stored_path(
+        &self,
+        rel: &str,
+        expected_size: u64,
+        expected_sha256: &str,
+    ) -> Result<PathBuf, StoreError> {
+        let target = self.store.root.join(rel);
+        if let Some((staged_path, _, _)) = self
+            .staged
+            .iter()
+            .rev()
+            .find(|(_, p, sha)| *p == target && sha == expected_sha256)
+        {
+            return Ok(staged_path.clone());
+        }
+        verify_file_integrity(&self.store.root, rel, expected_size, expected_sha256)?;
+        Ok(target)
+    }
+
+    /// Reads the trading calendar from the candidate manifest (preferring staged files).
+    pub fn read_calendar(&self, manifest: &Manifest) -> Result<TradingCalendar, StoreError> {
+        let entry = manifest.tables.trading_calendar.as_ref().ok_or_else(|| {
+            StoreError::InvariantViolation("trading_calendar missing from manifest".into())
+        })?;
+        let path =
+            self.resolve_staged_or_stored_path(&entry.path, entry.byte_size, &entry.sha256)?;
+        read_trading_calendar_parquet(&path)
+    }
+
+    /// Reads security metadata from the candidate manifest (preferring staged files).
+    pub fn read_securities(&self, manifest: &Manifest) -> Result<Vec<SecurityInfo>, StoreError> {
+        let entry = security_info_entry(manifest)?;
+        let path =
+            self.resolve_staged_or_stored_path(&entry.path, entry.byte_size, &entry.sha256)?;
+        read_security_info_parquet(&path)
+    }
+
+    /// Reads calendar and security references from the candidate manifest (preferring staged files).
+    pub fn table_references(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<(TradingCalendar, Vec<SecurityInfo>), StoreError> {
+        let calendar = self.read_calendar(manifest)?;
+        let latest = manifest.latest_trade_date()?;
+        if calendar.last() != latest {
+            return Err(StoreError::InvariantViolation(format!(
+                "trading_calendar last date {} != manifest latest_trade_date {latest}",
+                calendar.last()
+            )));
+        }
+        Ok((calendar, self.read_securities(manifest)?))
+    }
+
     /// Writes a candidate Parquet artifact into `.staging/`, hashes it, and prepares its immutable target.
     pub fn stage_file(
         &mut self,
@@ -1259,8 +1448,18 @@ impl<'a> PublishSession<'a> {
             .join(format!("{stem}.{}.parquet", self.staged.len()));
         writer(&staged_path)?;
         let (byte_size, sha256) = hash_and_size_file(&staged_path)?;
-        let rel_path = immutable_rel_path(rel_dir, stem, &sha256);
-        let target_path = self.store.root.join(&rel_path);
+        let mut rel_path = immutable_rel_path(rel_dir, stem, &sha256);
+        let mut target_path = self.store.root.join(&rel_path);
+        // Guard against short-hash collision: never overwrite differing content.
+        let staged_collision = self
+            .staged
+            .iter()
+            .any(|(_, p, s)| *p == target_path && *s != sha256);
+        let disk_collision = target_path.is_file() && hash_and_size_file(&target_path)?.1 != sha256;
+        if staged_collision || disk_collision {
+            rel_path = format!("{rel_dir}/{stem}.{sha256}.parquet");
+            target_path = self.store.root.join(&rel_path);
+        }
         self.staged.push((staged_path, target_path, sha256.clone()));
         Ok(TableEntry {
             path: rel_path,
@@ -1361,7 +1560,7 @@ impl<'a> PublishSession<'a> {
         Ok(())
     }
 
-    fn commit_checked(
+    pub fn commit_checked(
         mut self,
         mut manifest: Manifest,
         validate: impl FnOnce(&Manifest) -> Result<(), StoreError>,
@@ -1372,8 +1571,15 @@ impl<'a> PublishSession<'a> {
             if let Some(parent) = target_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if target_path.is_file() && hash_and_size_file(target_path)?.1 == *sha256 {
-                fs::remove_file(staged_path)?;
+            if target_path.is_file() {
+                if hash_and_size_file(target_path)?.1 == *sha256 {
+                    fs::remove_file(staged_path)?;
+                } else {
+                    return Err(StoreError::IntegrityMismatch {
+                        path: target_path.display().to_string(),
+                        detail: "refusing to overwrite existing immutable Parquet with differing SHA-256".into(),
+                    });
+                }
             } else {
                 fs::rename(staged_path, target_path)?;
                 if let Some(parent) = target_path.parent() {
@@ -1385,7 +1591,7 @@ impl<'a> PublishSession<'a> {
         validate(&manifest)?;
         let mut json = serde_json::to_vec_pretty(&manifest)?;
         json.push(b'\n');
-        archive_previous_manifest(self.store)?;
+        archive_previous_manifest(self.store, &json)?;
         write_manifest_atomic(&self.store.manifest_path(), &json)?;
         self.committed = true;
         let _ = fs::remove_dir_all(&self.staging_dir);
@@ -1758,22 +1964,17 @@ impl DataStore {
         )
     }
 
-    pub fn publish_snapshot_with_optional_tables(
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_snapshot_into(
         &self,
-        previous: &Manifest,
+        session: &mut PublishSession<'_>,
+        manifest: &mut Manifest,
         rows: SnapshotTables<'_>,
         share_capital: Option<&[ShareCapital]>,
         etf_nav: Option<&[EtfNav]>,
         force: bool,
         mut on_stage: impl FnMut(&str),
-    ) -> Result<Manifest, StoreError> {
-        let mut session = self.begin_publish()?;
-        let mut manifest = self.read_manifest()?;
-        if manifest != *previous {
-            return Err(StoreError::InvariantViolation(
-                "snapshot changed during build".into(),
-            ));
-        }
+    ) -> Result<(), StoreError> {
         let calendar = rows.calendar;
         let securities = rows.securities;
         validate_security_info_table(securities)?;
@@ -1793,49 +1994,37 @@ impl DataStore {
         )?);
         if let Some(industry) = rows.industry {
             on_stage(&format!("security_industry (rows={})", industry.len()));
-            Self::stage_industry(&mut session, &mut manifest, calendar, securities, industry)?;
+            Self::stage_industry(session, manifest, calendar, securities, industry)?;
         } else {
-            self.validate_retained_industry(&manifest, securities)?;
+            self.validate_retained_industry(manifest, securities)?;
         }
         if let Some(rows) = share_capital {
             on_stage(&format!("share_capital (rows={})", rows.len()));
-            Self::stage_share_capital(&mut session, &mut manifest, calendar, securities, rows)?;
+            Self::stage_share_capital(session, manifest, calendar, securities, rows)?;
         } else {
-            self.validate_retained_share_capital(&manifest, securities, calendar.last())?;
+            self.validate_retained_share_capital(manifest, securities, calendar.last())?;
         }
         if let Some(rows) = etf_nav {
             on_stage(&format!("etf_nav (rows={})", rows.len()));
-            Self::stage_etf_nav(&mut session, &mut manifest, calendar, securities, rows)?;
+            Self::stage_etf_nav(session, manifest, calendar, securities, rows)?;
         } else {
-            self.validate_retained_etf_nav(&manifest, calendar, securities)?;
+            self.validate_retained_etf_nav(manifest, calendar, securities)?;
         }
         if let Some((bars, members)) = rows.index {
             if !bars.is_empty() {
                 on_stage(&format!("index_daily_bar (rows={})", bars.len()));
-                Self::stage_bars(&mut session, &mut manifest, calendar, securities, bars)?;
+                Self::stage_bars(session, manifest, calendar, securities, bars)?;
             }
             if !members.is_empty() {
                 on_stage(&format!("index_constituent (rows={})", members.len()));
-                Self::stage_constituents(
-                    &mut session,
-                    &mut manifest,
-                    calendar,
-                    securities,
-                    members,
-                )?;
+                Self::stage_constituents(session, manifest, calendar, securities, members)?;
             }
         }
         on_stage(&format!("corporate_action (rows={})", rows.actions.len()));
-        Self::stage_actions(
-            &mut session,
-            &mut manifest,
-            calendar,
-            securities,
-            rows.actions,
-        )?;
+        Self::stage_actions(session, manifest, calendar, securities, rows.actions)?;
         self.stage_partitions(
-            &mut session,
-            &mut manifest,
+            session,
+            manifest,
             calendar,
             securities,
             rows.actions,
@@ -1845,6 +2034,36 @@ impl DataStore {
         )?;
         manifest.latest_trade_date = calendar.last().to_string();
         manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        Ok(())
+    }
+
+    pub fn publish_snapshot_with_optional_tables(
+        &self,
+        previous: &Manifest,
+        rows: SnapshotTables<'_>,
+        share_capital: Option<&[ShareCapital]>,
+        etf_nav: Option<&[EtfNav]>,
+        force: bool,
+        mut on_stage: impl FnMut(&str),
+    ) -> Result<Manifest, StoreError> {
+        let mut session = self.begin_publish()?;
+        let mut manifest = self.read_manifest()?;
+        if manifest != *previous {
+            return Err(StoreError::InvariantViolation(
+                "snapshot changed during build".into(),
+            ));
+        }
+        let calendar = rows.calendar;
+        let securities = rows.securities;
+        self.stage_snapshot_into(
+            &mut session,
+            &mut manifest,
+            rows,
+            share_capital,
+            etf_nav,
+            force,
+            &mut on_stage,
+        )?;
         session.commit_checked(manifest, |candidate| {
             if candidate.tables.security_industry.is_some() {
                 on_stage("snapshot_cross_table_verify");

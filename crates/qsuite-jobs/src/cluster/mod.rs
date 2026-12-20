@@ -422,15 +422,14 @@ impl WorkerCluster {
     pub(crate) fn pin_current_manifest(
         self: &Arc<Self>,
     ) -> Result<Option<ManifestPin>, ProtoError> {
-        use sha2::{Digest, Sha256};
-        match std::fs::read(self.root.join("manifest.json")) {
-            Ok(bytes) => {
-                let id = format!("{:x}", Sha256::digest(&bytes));
-                Ok(Some(self.pin_manifest(id)))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        let store = qsuite_store::DataStore::new(&self.root);
+        let pin = store
+            .with_market_read_lock(|| {
+                let id = store.current_manifest_id()?;
+                Ok(id.map(|id| self.pin_manifest(id)))
+            })
+            .map_err(|e| ProtoError::Storage(e.to_string()))?;
+        Ok(pin)
     }
     pub(crate) fn active_pinned_manifests(&self) -> HashSet<String> {
         self.pinned_manifests

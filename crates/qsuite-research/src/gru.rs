@@ -205,6 +205,7 @@ fn run_trials(
         universe_avg,
         resolved_end,
         data_latest_date,
+        manifest_id,
     } = dispatch(backend, &cfg.eval, &fp, GruEvalTask::Prepare, vec![], stop)?
     else {
         return Err(invalid("expected GRU evaluation context"));
@@ -223,7 +224,13 @@ fn run_trials(
         candidate.train_config.gru.device = cfg.device;
         let hash = candidate
             .train_config
-            .spec_hash(&extra_hashes, &cfg.eval, resolved_end, data_latest_date)
+            .spec_hash(
+                &extra_hashes,
+                &cfg.eval,
+                resolved_end,
+                data_latest_date,
+                &manifest_id,
+            )
             .map_err(invalid)?;
         let duplicate = !seen.insert(hash.clone());
         trials.push(Trial {

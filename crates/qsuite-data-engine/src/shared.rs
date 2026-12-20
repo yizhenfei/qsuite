@@ -77,6 +77,8 @@ struct CachedFieldBlock {
     last_used: std::time::Instant,
 }
 
+const MAX_RESIDENT_MANIFESTS: usize = 2;
+
 #[derive(Default)]
 struct FieldCacheState {
     blocks: HashMap<BlockKey, CachedFieldBlock>,
@@ -87,12 +89,13 @@ struct FieldCacheState {
     tick: u64,
     used_bytes: usize,
     target: Option<usize>,
-    manifest_id: Option<ManifestId>,
+    /// MRU at back; at most `MAX_RESIDENT_MANIFESTS` generations retained under the shared budget.
+    retained_manifests: Vec<ManifestId>,
 }
 
 impl FieldCacheState {
     fn clear_bases(&mut self) -> Vec<Arc<PartitionBase>> {
-        self.used_bytes -= self.base_bytes;
+        self.used_bytes = self.used_bytes.saturating_sub(self.base_bytes);
         self.base_bytes = 0;
         self.bases_last_used = None;
         self.bases.drain().map(|(_, base)| base).collect()
@@ -102,21 +105,66 @@ impl FieldCacheState {
             let _ = self.clear_bases();
         }
         while self.used_bytes > limit {
-            let (_, oldest) = self.order.pop_first().unwrap();
-            let old = self.blocks.remove(&oldest).unwrap();
-            self.used_bytes -= old.block.heap_bytes();
-            evicted.push(old.block);
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some(old) = self.blocks.remove(&oldest) {
+                self.used_bytes = self.used_bytes.saturating_sub(old.block.heap_bytes());
+                evicted.push(old.block);
+            }
         }
     }
 
-    fn retain_manifest(&mut self, id: &ManifestId, evicted: &mut Vec<Arc<FieldBlock>>) {
-        if self.manifest_id.as_ref() != Some(id) {
-            let _ = self.clear_bases();
-            evicted.extend(self.blocks.drain().map(|(_, entry)| entry.block));
-            self.order.clear();
-            self.used_bytes = 0;
-            self.tick = 0;
-            self.manifest_id = Some(id.clone());
+    fn evict_manifest(
+        &mut self,
+        id: &ManifestId,
+        evicted_blocks: &mut Vec<Arc<FieldBlock>>,
+        evicted_bases: &mut Vec<Arc<PartitionBase>>,
+    ) {
+        let base_keys: Vec<BaseKey> = self.bases.keys().filter(|k| &k.0 == id).cloned().collect();
+        for key in base_keys {
+            if let Some(base) = self.bases.remove(&key) {
+                let b = base.heap_bytes();
+                self.base_bytes = self.base_bytes.saturating_sub(b);
+                self.used_bytes = self.used_bytes.saturating_sub(b);
+                evicted_bases.push(base);
+            }
+        }
+        if self.bases.is_empty() {
+            self.bases_last_used = None;
+        }
+        let block_keys: Vec<(u64, BlockKey)> = self
+            .blocks
+            .iter()
+            .filter(|(k, _)| &k.manifest_id == id)
+            .map(|(k, entry)| (entry.tick, k.clone()))
+            .collect();
+        for (tick, key) in block_keys {
+            self.order.remove(&tick);
+            if let Some(entry) = self.blocks.remove(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(entry.block.heap_bytes());
+                evicted_blocks.push(entry.block);
+            }
+        }
+    }
+
+    fn retain_manifest(
+        &mut self,
+        id: &ManifestId,
+        evicted_blocks: &mut Vec<Arc<FieldBlock>>,
+        evicted_bases: &mut Vec<Arc<PartitionBase>>,
+    ) {
+        if let Some(pos) = self.retained_manifests.iter().position(|m| m == id) {
+            if pos + 1 != self.retained_manifests.len() {
+                let item = self.retained_manifests.remove(pos);
+                self.retained_manifests.push(item);
+            }
+            return;
+        }
+        self.retained_manifests.push(id.clone());
+        while self.retained_manifests.len() > MAX_RESIDENT_MANIFESTS {
+            let oldest = self.retained_manifests.remove(0);
+            self.evict_manifest(&oldest, evicted_blocks, evicted_bases);
         }
     }
 }
@@ -182,6 +230,7 @@ impl DatasetKey {
 
 pub(super) struct ManifestSnapshot {
     pub id: ManifestId,
+    pub store: DataStore,
     pub manifest: Manifest,
     pub calendar: TradingCalendar,
     pub all_securities: Vec<SecurityInfo>,
@@ -216,12 +265,51 @@ pub(super) struct FlightResult {
     pub blocks: Vec<Arc<FieldBlock>>,
     pub base: Option<Arc<PartitionBase>>,
 }
+#[derive(Default)]
+struct SnapshotLru {
+    tick: u64,
+    entries: HashMap<ManifestId, (u64, Arc<ManifestSnapshot>)>,
+}
+
+impl SnapshotLru {
+    fn get(&mut self, id: &ManifestId) -> Option<Arc<ManifestSnapshot>> {
+        let entry = self.entries.get_mut(id)?;
+        self.tick += 1;
+        entry.0 = self.tick;
+        Some(entry.1.clone())
+    }
+    fn insert(&mut self, snap: Arc<ManifestSnapshot>) -> Vec<ManifestId> {
+        self.tick += 1;
+        self.entries.insert(snap.id.clone(), (self.tick, snap));
+        let mut evicted = Vec::new();
+        while self.entries.len() > MAX_RESIDENT_MANIFESTS {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+            evicted.push(oldest);
+        }
+        evicted
+    }
+    fn latest(&self) -> Option<Arc<ManifestSnapshot>> {
+        self.entries
+            .values()
+            .max_by_key(|(t, _)| *t)
+            .map(|(_, s)| s.clone())
+    }
+}
+
 pub struct SharedDataEngine {
     max_field_cache_bytes: usize,
     field_cache: Mutex<FieldCacheState>,
     pub(super) store: DataStore,
-    snapshot: RwLock<Option<Arc<ManifestSnapshot>>>,
-    metadata_flight: Mutex<()>,
+    snapshots: RwLock<SnapshotLru>,
+    snapshot_flights: Mutex<HashMap<ManifestId, Weak<Mutex<()>>>>,
     pub(super) blocks: RwLock<HashMap<BlockKey, Weak<FieldBlock>>>,
     pub(super) bases: RwLock<HashMap<BaseKey, Weak<PartitionBase>>>,
     flights: Mutex<HashMap<FlightKey, Weak<Flight>>>,
@@ -234,7 +322,7 @@ impl SharedDataEngine {
     /// Best-effort estimate of total securities in the active market snapshot (used for
     /// private peak memory reservation before a chunk allocates feature/backtest buffers).
     pub fn security_count_hint(&self) -> usize {
-        if let Some(snap) = self.snapshot.read().unwrap().as_ref() {
+        if let Some(snap) = self.snapshots.read().unwrap().latest() {
             return snap.all_securities.len();
         }
         self.store
@@ -251,8 +339,8 @@ impl SharedDataEngine {
             max_field_cache_bytes,
             field_cache: Default::default(),
             store,
-            snapshot: Default::default(),
-            metadata_flight: Default::default(),
+            snapshots: Default::default(),
+            snapshot_flights: Default::default(),
             blocks: Default::default(),
             bases: Default::default(),
             flights: Default::default(),
@@ -363,26 +451,39 @@ impl SharedDataEngine {
         if self.max_field_cache_bytes == 0 {
             return;
         }
-        let bytes: usize = bases.values().map(|base| base.heap_bytes()).sum();
-        let mut evicted = Vec::new();
+        let incoming_bytes: usize = bases.values().map(|base| base.heap_bytes()).sum();
+        let mut evicted_blocks = Vec::new();
+        let mut evicted_bases = Vec::new();
         let mut state = self.cache_state();
         let target = state.target.unwrap_or(self.max_field_cache_bytes);
-        if state.manifest_id.as_ref() != Some(id) || bytes > target / 4 {
+        if !state.retained_manifests.contains(id) || incoming_bytes > target / 4 {
             return;
         }
-        let _old_bases = state.clear_bases();
-        state.bases.clone_from(bases);
-        state.base_bytes = bytes;
+        for (key, base) in bases {
+            if let Some(old) = state.bases.insert(key.clone(), Arc::clone(base)) {
+                let b = old.heap_bytes();
+                state.base_bytes = state.base_bytes.saturating_sub(b);
+                state.used_bytes = state.used_bytes.saturating_sub(b);
+                evicted_bases.push(old);
+            }
+            let b = base.heap_bytes();
+            state.base_bytes += b;
+            state.used_bytes += b;
+        }
         state.bases_last_used = Some(std::time::Instant::now());
-        state.used_bytes += bytes;
-        state.trim(target, &mut evicted);
+        state.trim(target, &mut evicted_blocks);
         drop(state);
-        drop(_old_bases);
+        drop(evicted_bases);
+        drop(evicted_blocks);
     }
     fn retain_manifest(&self, id: &ManifestId) {
         if self.max_field_cache_bytes != 0 {
-            let mut evicted = Vec::new();
-            self.cache_state().retain_manifest(id, &mut evicted);
+            let mut evicted_blocks = Vec::new();
+            let mut evicted_bases = Vec::new();
+            self.cache_state()
+                .retain_manifest(id, &mut evicted_blocks, &mut evicted_bases);
+            drop(evicted_bases);
+            drop(evicted_blocks);
         }
     }
     pub(super) fn touch_block(&self, key: &BlockKey, block: &Arc<FieldBlock>) {
@@ -390,9 +491,10 @@ impl SharedDataEngine {
             return;
         }
         let bytes = block.heap_bytes();
-        let mut evicted = Vec::new();
+        let mut evicted_blocks = Vec::new();
+        let mut evicted_bases = Vec::new();
         let mut state = self.cache_state();
-        state.retain_manifest(&key.manifest_id, &mut evicted);
+        state.retain_manifest(&key.manifest_id, &mut evicted_blocks, &mut evicted_bases);
         state.tick += 1;
         let tick = state.tick;
         let now = std::time::Instant::now();
@@ -403,15 +505,21 @@ impl SharedDataEngine {
             entry.last_used = now;
             let key = state.order.remove(&previous).unwrap();
             state.order.insert(tick, key);
+            drop(state);
+            drop(evicted_bases);
+            drop(evicted_blocks);
             return;
         }
         if let Some(old) = state.blocks.remove(key) {
             state.order.remove(&old.tick);
-            state.used_bytes -= old.block.heap_bytes();
-            evicted.push(old.block);
+            state.used_bytes = state.used_bytes.saturating_sub(old.block.heap_bytes());
+            evicted_blocks.push(old.block);
         }
         let target = state.target.unwrap_or(self.max_field_cache_bytes);
         if bytes > target {
+            drop(state);
+            drop(evicted_bases);
+            drop(evicted_blocks);
             return;
         }
         state.order.insert(tick, key.clone());
@@ -424,9 +532,10 @@ impl SharedDataEngine {
             },
         );
         state.used_bytes += bytes;
-        state.trim(target, &mut evicted);
+        state.trim(target, &mut evicted_blocks);
         drop(state);
-        drop(evicted);
+        drop(evicted_bases);
+        drop(evicted_blocks);
     }
     pub fn new_session(self: &Arc<Self>) -> JobDataSession {
         JobDataSession {
@@ -437,40 +546,107 @@ impl SharedDataEngine {
             resident: None,
         }
     }
-    fn bytes(&self) -> Result<(ManifestId, Vec<u8>), DataEngineError> {
-        let bytes =
-            std::fs::read(self.store.manifest_path()).map_err(qsuite_store::StoreError::from)?;
-        Ok((ManifestId::digest(&bytes), bytes))
-    }
-    pub(super) fn ensure_current(&self, id: &ManifestId) -> Result<(), DataEngineError> {
-        if self.bytes()?.0 != *id {
-            return Err(DataEngineError::DataError(
-                "manifest changed during prepare".into(),
-            ));
+    fn snapshot_flight(&self, id: &ManifestId) -> Arc<Mutex<()>> {
+        let mut flights = self.snapshot_flights.lock().unwrap();
+        flights.retain(|_, v| v.strong_count() > 0);
+        if let Some(f) = flights.get(id).and_then(Weak::upgrade) {
+            f
+        } else {
+            let f = Arc::new(Mutex::new(()));
+            flights.insert(id.clone(), Arc::downgrade(&f));
+            f
         }
-        Ok(())
     }
-    pub(super) fn snapshot(&self) -> Result<Arc<ManifestSnapshot>, DataEngineError> {
-        let (id, bytes) = self.bytes()?;
-        let cached = || {
-            self.snapshot
-                .read()
-                .unwrap()
-                .as_ref()
-                .filter(|s| s.id == id)
-                .cloned()
+    pub(super) fn snapshot_for_admitted(
+        &self,
+        admission: Option<&dyn LoadAdmission>,
+    ) -> Result<Arc<ManifestSnapshot>, DataEngineError> {
+        let expected = admission.and_then(|a| a.expected_manifest_id());
+        let report_if_manifest = |err: qsuite_store::StoreError| -> DataEngineError {
+            if expected.is_some()
+                && matches!(
+                    &err,
+                    qsuite_store::StoreError::ManifestNotFound(_)
+                        | qsuite_store::StoreError::IntegrityMismatch { .. }
+                        | qsuite_store::StoreError::InvariantViolation(_)
+                )
+                && let Some(a) = admission
+            {
+                return a.report_manifest_error(err.to_string());
+            }
+            err.into()
         };
-        if let Some(s) = cached() {
-            return Ok(s);
+        let (target_id, pinned_store) = if let Some(req) = expected {
+            let norm = qsuite_store::normalize_manifest_id(req).map_err(&report_if_manifest)?;
+            let id = ManifestId(norm.clone());
+            if let Some(hit) = self.snapshots.write().unwrap().get(&id) {
+                self.retain_manifest(&hit.id);
+                if let Some(a) = admission {
+                    a.check_manifest(&hit.id)?;
+                }
+                return Ok(hit);
+            }
+            (
+                id,
+                self.store
+                    .open_snapshot(Some(&norm))
+                    .map_err(&report_if_manifest)?
+                    .1,
+            )
+        } else {
+            let (norm, store) = self.store.open_snapshot(None)?;
+            let id = ManifestId(norm);
+            if let Some(hit) = self.snapshots.write().unwrap().get(&id) {
+                self.retain_manifest(&hit.id);
+                if let Some(a) = admission {
+                    a.check_manifest(&hit.id)?;
+                }
+                return Ok(hit);
+            }
+            (id, store)
+        };
+        let snap = self.load_snapshot_from(target_id, pinned_store)?;
+        if let Some(a) = admission {
+            a.check_manifest(&snap.id)?;
         }
-        let _guard = self.metadata_flight.lock().unwrap();
-        if let Some(s) = cached() {
-            return Ok(s);
+        Ok(snap)
+    }
+    pub(super) fn snapshot_for(
+        &self,
+        expected: Option<&str>,
+    ) -> Result<Arc<ManifestSnapshot>, DataEngineError> {
+        let (target_id, pinned_store) = if let Some(req) = expected {
+            let norm = qsuite_store::normalize_manifest_id(req)?;
+            let id = ManifestId(norm.clone());
+            if let Some(hit) = self.snapshots.write().unwrap().get(&id) {
+                self.retain_manifest(&hit.id);
+                return Ok(hit);
+            }
+            (id, self.store.open_snapshot(Some(&norm))?.1)
+        } else {
+            let (norm, store) = self.store.open_snapshot(None)?;
+            let id = ManifestId(norm);
+            if let Some(hit) = self.snapshots.write().unwrap().get(&id) {
+                self.retain_manifest(&hit.id);
+                return Ok(hit);
+            }
+            (id, store)
+        };
+        self.load_snapshot_from(target_id, pinned_store)
+    }
+    fn load_snapshot_from(
+        &self,
+        target_id: ManifestId,
+        pinned_store: DataStore,
+    ) -> Result<Arc<ManifestSnapshot>, DataEngineError> {
+        let flight = self.snapshot_flight(&target_id);
+        let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = self.snapshots.write().unwrap().get(&target_id) {
+            self.retain_manifest(&hit.id);
+            return Ok(hit);
         }
-        let manifest: Manifest =
-            serde_json::from_slice(&bytes).map_err(qsuite_store::StoreError::from)?;
-        manifest.validate_header()?;
-        let mut all_securities = self.store.read_security_info()?;
+        let manifest = pinned_store.read_manifest()?;
+        let mut all_securities = pinned_store.read_security_info()?;
         all_securities.sort_by_key(|s| s.security_id);
         let axis = |ty| {
             all_securities
@@ -480,22 +656,33 @@ impl SharedDataEngine {
                 .collect()
         };
         let snapshot = Arc::new(ManifestSnapshot {
-            calendar: self.store.read_trading_calendar()?,
+            calendar: pinned_store.read_trading_calendar()?,
             stock_securities: axis(SecurityType::Stock),
             etf_securities: axis(SecurityType::Etf),
             all_securities,
-            metadata: panel::Metadata::read(&self.store)?,
+            metadata: panel::Metadata::read(&pinned_store)?,
             constituents: if manifest.tables.index_constituent.is_some() {
-                self.store.read_index_constituent()?
+                pinned_store.read_index_constituent()?
             } else {
                 vec![]
             },
-            id,
+            id: target_id,
+            store: pinned_store,
             manifest,
         });
-        self.ensure_current(&snapshot.id)?;
-        let old = self.snapshot.write().unwrap().replace(snapshot.clone());
-        drop(old);
+        let evicted = self.snapshots.write().unwrap().insert(snapshot.clone());
+        if !evicted.is_empty() && self.max_field_cache_bytes != 0 {
+            let mut evicted_blocks = Vec::new();
+            let mut evicted_bases = Vec::new();
+            let mut state = self.cache_state();
+            for old in &evicted {
+                state.retained_manifests.retain(|m| m != old);
+                state.evict_manifest(old, &mut evicted_blocks, &mut evicted_bases);
+            }
+            drop(state);
+            drop(evicted_bases);
+            drop(evicted_blocks);
+        }
         self.retain_manifest(&snapshot.id);
         self.prune();
         Ok(snapshot)

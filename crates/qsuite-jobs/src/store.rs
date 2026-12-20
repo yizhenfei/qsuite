@@ -895,11 +895,31 @@ fn initialize(
             )?;
         }
     }
-    tx.execute("UPDATE task_checkpoints SET cursor_json=json_set(cursor_json,'$.source_sha256',
-        (SELECT s.source_sha256 FROM backtest_tasks b JOIN strategy_builds s ON s.id=b.strategy_build_id WHERE b.task_id=task_checkpoints.task_id))
-        WHERE snapshot_ref IS NOT NULL AND task_id IN (SELECT task_id FROM tasks WHERE kind='backtest')
-        AND json_valid(cursor_json) AND json_type(cursor_json,'$.source_sha256') IS NULL", [])?;
-    tx.execute("UPDATE task_checkpoints SET snapshot_ref = NULL WHERE snapshot_ref IS NOT NULL AND task_id IN (SELECT task_id FROM tasks WHERE kind = 'backtest')", [])?;
+    tx.execute(
+        "UPDATE task_checkpoints SET cursor_json=json_set(cursor_json,'$.source_sha256',
+            (SELECT s.source_sha256 FROM backtest_tasks b JOIN strategy_builds s ON s.id=b.strategy_build_id WHERE b.task_id=task_checkpoints.task_id))
+         WHERE snapshot_ref IS NOT NULL
+           AND task_id IN (SELECT task_id FROM tasks WHERE kind='backtest')
+           AND (snapshot_ref LIKE 'artifacts/strategies/%'
+                OR ((snapshot_ref LIKE '%/%' OR snapshot_ref LIKE '%\\%')
+                    AND (lower(snapshot_ref) LIKE '%.so'
+                         OR lower(snapshot_ref) LIKE '%.dylib'
+                         OR lower(snapshot_ref) LIKE '%.dll')))
+           AND json_valid(cursor_json)
+           AND json_type(cursor_json,'$.source_sha256') IS NULL",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE task_checkpoints SET snapshot_ref = NULL
+         WHERE snapshot_ref IS NOT NULL
+           AND task_id IN (SELECT task_id FROM tasks WHERE kind = 'backtest')
+           AND (snapshot_ref LIKE 'artifacts/strategies/%'
+                OR ((snapshot_ref LIKE '%/%' OR snapshot_ref LIKE '%\\%')
+                    AND (lower(snapshot_ref) LIKE '%.so'
+                         OR lower(snapshot_ref) LIKE '%.dylib'
+                         OR lower(snapshot_ref) LIKE '%.dll')))",
+        [],
+    )?;
     tx.commit()?;
     db.execute(
         "INSERT INTO settings(key,value_json,updated_at) VALUES ('mining_defaults',?1,?2)
