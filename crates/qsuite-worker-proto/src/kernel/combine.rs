@@ -98,12 +98,15 @@ impl KernelSession<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
         check_stop(stop)?;
-        let lease = self.lease_external(self.pool.num_threads(), stop)?;
+        let ctx = EvalContext::prepare(self.data, &eval, warmup, FieldSet::from_batch(&checked))?;
+        let lease = self
+            .broker
+            .map(|broker| broker.lease_external(self.pool.num_threads(), stop))
+            .transpose()?;
         let threads = lease.as_ref().map_or_else(
             || self.pool.effective_threads(),
             ExternalThreadLease::threads,
         );
-        let ctx = EvalContext::prepare(self.data, &eval, warmup, FieldSet::from_batch(&checked))?;
         let signals = predict_on_view_with_runtime(
             ctx.0,
             req.preprocess,

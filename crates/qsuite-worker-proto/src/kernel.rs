@@ -458,20 +458,13 @@ impl ComputeKernel {
         let pool = ComputePool::take_batch_meter();
         let ext = take_external_meter();
         let wait = *admission.wait.lock().unwrap();
-        let fetch = admission
-            .prepare
-            .lock()
-            .unwrap()
-            .saturating_sub(wait - initial_wait);
+        let run_wait = wait.saturating_sub(initial_wait);
+        let fetch = admission.prepare.lock().unwrap().saturating_sub(run_wait);
         stats.data_fetch_ms += fetch.as_millis() as u64;
         stats.memory_wait_ms = wait.as_millis() as u64;
         stats.queue_wait_ms += pool.queue.as_millis() as u64;
-        stats.compute_core_secs = (started
-            .elapsed()
-            .saturating_sub(fetch + (wait - initial_wait) + pool.wall + ext.wall)
-            + pool.busy
-            + ext.busy)
-            .as_secs_f64();
+        stats.compute_core_secs =
+            compute_chunk_core_secs(started.elapsed(), pool, ext, fetch, run_wait);
         stats.is_cpu_time_exact = false;
         if let Some(error) = admission.failure.lock().unwrap().take() {
             return Err(error);
@@ -530,6 +523,18 @@ impl ComputeKernel {
         stats
     }
 }
+
+fn compute_chunk_core_secs(
+    elapsed: Duration,
+    pool: qsuite_eval::BatchMeter,
+    ext: ExternalMeter,
+    fetch: Duration,
+    run_wait: Duration,
+) -> f64 {
+    let gross = elapsed.saturating_sub(pool.wall + ext.wall) + pool.busy + ext.busy;
+    gross.saturating_sub(fetch + run_wait).as_secs_f64()
+}
+
 pub fn telemetry(data: &DataEngine, cache: &DedupPanelCache) -> WorkerTelemetry {
     WorkerTelemetry {
         field_cache_used_mb: data.field_cache_used_bytes() as u64 / 1048576,
@@ -1636,5 +1641,59 @@ mod broker_tests {
             inputs: vec![],
         });
         assert!(kernel.estimate_private_bytes(&combine_req).unwrap() > 0);
+    }
+
+    #[test]
+    fn compute_chunk_core_secs_excludes_fetch_and_wait_inside_metered_regions() {
+        use qsuite_eval::BatchMeter;
+        let ms = Duration::from_millis;
+
+        // Cold backtest task (#53): 17.6s cold fetch occurred inside ComputePool (68s) + 46s backtest engine.
+        let cold_fetch = compute_chunk_core_secs(
+            ms(115_000),
+            BatchMeter {
+                wall: ms(68_000),
+                busy: ms(68_000),
+                queue: Duration::ZERO,
+            },
+            ExternalMeter {
+                wall: ms(46_000),
+                busy: ms(46_000),
+            },
+            ms(17_600),
+            Duration::ZERO,
+        );
+        assert!((cold_fetch - 97.4).abs() < 1e-6, "got {cold_fetch}");
+
+        // Sibling concurrent backtest task blocked 17.0s on load/memory wait inside ComputePool.
+        let cold_wait = compute_chunk_core_secs(
+            ms(114_600),
+            BatchMeter {
+                wall: ms(67_600),
+                busy: ms(67_600),
+                queue: Duration::ZERO,
+            },
+            ExternalMeter {
+                wall: ms(46_000),
+                busy: ms(46_000),
+            },
+            Duration::ZERO,
+            ms(17_000),
+        );
+        assert!((cold_wait - 97.6).abs() < 1e-6, "got {cold_wait}");
+
+        // Prepare outside ComputePool (e.g., EvalCandidates: 10s fetch + 5s overhead + 4x15s pool).
+        let outside = compute_chunk_core_secs(
+            ms(30_000),
+            BatchMeter {
+                wall: ms(15_000),
+                busy: ms(60_000),
+                queue: Duration::ZERO,
+            },
+            ExternalMeter::default(),
+            ms(10_000),
+            Duration::ZERO,
+        );
+        assert!((outside - 65.0).abs() < 1e-6, "got {outside}");
     }
 }
