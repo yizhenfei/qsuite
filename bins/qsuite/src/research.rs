@@ -48,7 +48,25 @@ pub enum Factor {
         #[arg(long, requires = "wait")]
         out: Option<PathBuf>,
     },
+    /// Preview missing research summaries in the current segment, or rebuild a bounded page.
+    EvalBackfill {
+        #[arg(long)]
+        segment: i32,
+        #[arg(long, value_parser = ["expr", "lgbm", "gru"])]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
+        after: i64,
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+        /// Submit one evaluation at a time and stop at the first failure.
+        #[arg(long)]
+        apply: bool,
+    },
     List {
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long, value_parser = ["asc", "desc"])]
+        order: Option<String>,
         #[arg(long)]
         segment: Option<i32>,
         #[arg(long, value_parser = ["expr", "lgbm", "gru"])]
@@ -173,7 +191,41 @@ impl Factor {
                 metrics.retain(|k,_| matches!(k.as_str(),"portfolio"|"ic"|"rank_ic"|"constraints"));
                 Ok(json!({"factor":target,"status":v["status"],"summary":metrics}))
             }
+            Self::EvalBackfill {segment, kind, after, limit, apply} => {
+                let study = study_id(c)?.ok_or("backfill requires a study")?;
+                let path = format!("studies/{study}/factor-evals");
+                let page = c.get(&query("factors", json!({
+                    "study_id":study, "segment_seq":segment, "kind":kind, "sort":"id", "order":"asc",
+                    "missing_research_after":after, "limit":limit
+                })))?;
+                let items = page["items"].as_array().ok_or("missing factor page")?;
+                if items.len() > limit as usize { return Err("backfill page exceeds limit".into()); }
+                let mut cursor = after;
+                let mut selected = Vec::new();
+                for item in items {
+                    let factor = item["factor"]["id"].as_i64().filter(|id| *id > cursor)
+                        .ok_or("invalid backfill cursor")?;
+                    let eval = &item["eval"];
+                    let target = json!({"eval_id":eval["id"].as_i64().ok_or("missing evaluation id")?,
+                        "eval_config_hash":eval["eval_config_hash"].as_str().ok_or("missing evaluation hash")?,
+                        "evaluated_at":eval["evaluated_at"].as_str().ok_or("missing evaluation timestamp")?});
+                    if apply {
+                        let job = c.post(&path, json!({
+                            "factor":factor.to_string(), "segment_seq":segment, "backfill":target
+                        }))?;
+                        let result = c.poll(&format!("{path}/{}",id(&job, "eval_id")?), job)?;
+                        if !matches!(result["status"].as_str(), Some("succeeded" | "completed")) {
+                            return Err(format!("backfill stopped at factor {factor}").into());
+                        }
+                    }
+                    selected.push(json!({"factor_id":factor,"eval_id":eval["id"]}));
+                    cursor = factor;
+                }
+                Ok(json!({"applied":apply,"missing_before":page["total"],"items":selected,"next_after":cursor}))
+            }
             Self::List {
+                filter,
+                order,
                 segment,
                 kind,
                 status,
@@ -185,6 +237,8 @@ impl Factor {
                 json!({
                     "study_id": study_id(c)?,
                     "segment_seq": segment,
+                    "filter": filter,
+                    "order": order,
                     "kind": kind,
                     "status": status,
                     "source": source,

@@ -22,6 +22,8 @@ type Pool = BTreeMap<i64, PoolEntry>;
 
 #[derive(Clone, Copy)]
 struct EvalScalar {
+    margin_bps: Option<f64>,
+    research: ResearchMetrics,
     eval_id: i64,
     ir: Option<f64>,
     fitness: Option<f64>,
@@ -158,6 +160,7 @@ fn check_name(db: &Connection, sid: i64, name: &str, id: i64) -> Result<String> 
 }
 
 fn validate(db: &Connection, sid: i64, s: &FactorSetFilterSpec) -> Result<()> {
+    s.research.validate()?;
     for id in [s.parent_set_id, s.secondary_set_id].into_iter().flatten() {
         if !exists(db, sid, id)? {
             return Err(NotFound(format!("set #{id}")));
@@ -221,7 +224,7 @@ fn load_best_evals(
     };
     let mut stmt = db.prepare(&format!(
         "SELECT a.factor_id, a.segment_seq, v.id, v.ir, v.fitness, v.rank_ic_mean, v.rank_ic_ir,
-                v.ann_excess_return, v.two_sided_turnover
+                v.ann_excess_return, v.two_sided_turnover, v.margin_bps, json_extract(v.detail_json, '$.research')
          FROM study_segment_evals a JOIN factor_evals v ON v.id=a.eval_id
          WHERE a.study_id=?1 AND a.segment_seq<=?4 AND (?2 IS NULL OR v.end_date<=?2) {filter}"
     ))?;
@@ -248,6 +251,13 @@ fn load_best_evals(
             rank_ic_ir: r.get(6)?,
             ann_excess_return: r.get(7)?,
             two_sided_turnover: r.get(8)?,
+            margin_bps: r.get(9)?,
+            research: r
+                .get::<_, Option<String>>(10)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default(),
         };
         match best.get_mut(&fid) {
             Some((prev_rank, prev_val)) if rank > *prev_rank => {
@@ -307,6 +317,8 @@ fn pool(
                     factor_id,
                     name: r.get(1)?,
                     description: r.get(2)?,
+                    research: ev.map(|e| e.research).unwrap_or_default(),
+                    margin_bps: ev.and_then(|e| e.margin_bps),
                     ir: ev.and_then(|e| e.ir),
                     fitness: ev.and_then(|e| e.fitness),
                     rank_ic_mean: ev.and_then(|e| e.rank_ic_mean),
@@ -448,6 +460,12 @@ fn passes_scalar(i: &FactorSetItemSummary, s: &FactorSetFilterSpec) -> bool {
     ]
     .into_iter()
     .all(|(value, min)| value >= min)
+        && s.research.bounds(&i.research, i.margin_bps).all(|b| {
+            b.value.is_some_and(|v| {
+                let v = if b.absolute { v.abs() } else { v };
+                if b.upper { v <= b.limit } else { v >= b.limit }
+            })
+        })
         && s.max_two_sided_turnover
             .is_none_or(|max| i.two_sided_turnover.is_some_and(|x| x <= max))
         && s.max_autocorr
@@ -455,12 +473,7 @@ fn passes_scalar(i: &FactorSetItemSummary, s: &FactorSetFilterSpec) -> bool {
 }
 
 fn sort(items: &mut [FactorSetItemSummary], priority: FactorSetPriority) {
-    let score = |i: &FactorSetItemSummary| match priority {
-        FactorSetPriority::Fitness => i.fitness,
-        FactorSetPriority::Ir => i.ir,
-        FactorSetPriority::AbsRankIcIr => i.rank_ic_ir.map(f64::abs),
-        FactorSetPriority::LowTurnover => i.two_sided_turnover.map(|x| -x),
-    };
+    let score = |i: &FactorSetItemSummary| priority.score(i);
     items.sort_unstable_by(|a, b| {
         score(b)
             .partial_cmp(&score(a))

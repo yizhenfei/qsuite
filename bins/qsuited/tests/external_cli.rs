@@ -46,6 +46,7 @@ async fn external_cli() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let factors = manager.factor_store();
     let scheduler = tokio::spawn(async move { manager.run_scheduler(shutdown).await });
     let profile = root.join("client.toml");
     fs::write(
@@ -119,6 +120,28 @@ async fn external_cli() {
     ));
     assert_eq!(second_eval["report"]["config"]["min_list_days"], 2);
     assert!(second_eval["report"]["quantiles"].is_null());
+    let show = || cli(&format!("factor show {other}"))["evals"][0].clone();
+    let original = show();
+    assert!(original["coverage"].is_number());
+    assert!(original.get("rank_ic_10d").is_some());
+    assert!(original.get("top5_one_sided_turnover_5d").is_some());
+    let filtered = cli(r#"factor list --sort rank_ic_5d --filter {"min_coverage":0}"#);
+    assert_eq!(filtered["total"], 2);
+    factors.write_tx(|tx| {
+        tx.execute("UPDATE factor_evals SET detail_json=json_remove(detail_json,'$.research') WHERE factor_id=?", [other])?;
+        Ok(())
+    }).unwrap();
+    let filtered = cli(r#"factor list --sort rank_ic_5d --filter {"min_coverage":0}"#);
+    assert_eq!(filtered["total"], 1);
+    let selected = cli(r#"factor-set preview --filter {"min_coverage":0,"priority":"rank_ic_5d"}"#);
+    assert_eq!(selected["selected_count"], 1);
+    let preview = "factor eval-backfill --segment 1 --limit 1";
+    let missing = cli(preview);
+    assert_eq!(missing["items"][0]["factor_id"], other);
+    assert!(show()["coverage"].is_null());
+    assert_eq!(cli(&format!("{preview} --apply"))["next_after"], other);
+    assert_eq!(cli(preview)["missing_before"], 0);
+    assert_eq!(show(), original);
     let set = cli(&format!(
         "factor-set create --name signals --factors {id},{other}"
     ));

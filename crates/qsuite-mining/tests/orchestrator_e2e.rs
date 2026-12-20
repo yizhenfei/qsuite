@@ -1021,7 +1021,10 @@ fn round_telemetry_tracks_signal_reuse_and_preserves_legacy_summary() {
         ),
         (2, 1, 1)
     );
-    assert_eq!(engine.fields_loaded, ["volume"]);
+    assert_eq!(
+        engine.fields_loaded,
+        ["amount", "circ_cap", "close", "volume"]
+    );
     let eval = rounds[0].eval_breakdown.as_ref().unwrap();
     assert_eq!(
         (eval.workers, eval.evaluated_candidates, eval.sign_flips),
@@ -1030,7 +1033,7 @@ fn round_telemetry_tracks_signal_reuse_and_preserves_legacy_summary() {
     assert!(!eval.top_ops.is_empty());
     assert_eq!(eval.slowest_candidates[0].candidate_index, 1);
     let warm = rounds[1].data_engine.as_ref().unwrap();
-    assert_eq!((warm.grid_rebuilds, warm.fields_reused), (0, 1));
+    assert_eq!((warm.grid_rebuilds, warm.fields_reused), (0, 4));
     let dedup = rounds[1].dedup_breakdown.as_ref().unwrap();
     assert_eq!(
         (dedup.quality_passed, dedup.coarse_hits, dedup.early_exits),
@@ -1199,11 +1202,14 @@ fn probes_keep_round_columns_and_reuse_released_volume_across_rounds() {
         0
     );
     let first = rounds[0].data_engine.as_ref().unwrap();
-    assert_eq!(first.fields_loaded, ["close", "volume"]);
+    assert_eq!(
+        first.fields_loaded,
+        ["amount", "circ_cap", "close", "volume"]
+    );
     assert_eq!(first.fields_dropped, 0);
     let second = rounds[1].data_engine.as_ref().unwrap();
     assert_eq!(second.fields_dropped, 1);
-    assert_eq!(second.fields_reused, 1);
+    assert_eq!(second.fields_reused, 3);
     let third = rounds[2].data_engine.as_ref().unwrap();
     assert!(!third.fields_loaded.iter().any(|field| field == "volume"));
     assert!(third.fields_reused >= 1);
