@@ -28,6 +28,14 @@ const SDK: &[(&str, &str)] = &[
         include_str!("../../qsuite-strategy-sdk/src/lib.rs"),
     ),
     (
+        "src/stats.rs",
+        include_str!("../../qsuite-strategy-sdk/src/stats.rs"),
+    ),
+    (
+        "src/tests.rs",
+        include_str!("../../qsuite-strategy-sdk/src/tests.rs"),
+    ),
+    (
         "src/types.rs",
         include_str!("../../qsuite-strategy-sdk/src/types.rs"),
     ),

@@ -212,6 +212,7 @@ fn sdk() -> Value {
         "Cargo.toml",
         "src/lib.rs",
         "src/context.rs",
+        "src/stats.rs",
         "src/types.rs",
         "src/ffi.rs",
         "src/tests.rs",
