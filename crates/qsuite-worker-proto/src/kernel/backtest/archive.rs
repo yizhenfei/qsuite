@@ -32,9 +32,10 @@ impl Write for Archive {
         // Writers emit formatted UTF-8 text. Keep every block independently decodable.
         let mut text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
         while !text.is_empty() {
-            let end = text.floor_char_boundary(
-                (crate::BACKTEST_CHUNK_SIZE - self.pending.len()).min(text.len()),
-            );
+            let mut end = (crate::BACKTEST_CHUNK_SIZE - self.pending.len()).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
             self.pending.extend_from_slice(&text.as_bytes()[..end]);
             text = &text[end..];
             if !text.is_empty() || self.pending.len() == crate::BACKTEST_CHUNK_SIZE {
