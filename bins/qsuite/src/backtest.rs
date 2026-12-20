@@ -63,6 +63,8 @@ pub enum Backtest {
         name: Option<String>,
         #[arg(long)]
         factor: Vec<String>,
+        /// Strategy KEY=VALUE. Stock studies can request one safe_haven_etf=511260.SH.
+        /// See capabilities for coverage. 511990.SH also needs safe_haven_income=price_only.
         #[arg(long)]
         param: Vec<String>,
         #[arg(long)]

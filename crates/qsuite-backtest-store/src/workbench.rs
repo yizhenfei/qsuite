@@ -210,6 +210,10 @@ pub struct BacktestPhase {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BacktestTaskRequest {
+    // Server-assigned. Older persisted tasks retain their original market view.
+    pub safe_haven_guard: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safe_haven_manifest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<BacktestPhase>,
     pub holdings_attribution: bool,

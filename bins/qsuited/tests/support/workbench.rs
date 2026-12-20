@@ -6,11 +6,22 @@ use qsuite_storage::StorageLayout;
 use qsuite_store::DataStore;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf, process::Command};
-pub fn market_fixture(layout: &StorageLayout, stock_count: i32) -> Vec<TradeDate> {
+pub fn market_fixture(layout: &StorageLayout, stock_count: i32, with_etfs: bool) -> Vec<TradeDate> {
     let store = DataStore::new(layout.market_dir());
-    let first = CALENDAR_START_DATE.days_since_epoch();
+    let first = if with_etfs {
+        TradeDate::from_ymd(2024, 1, 3).unwrap()
+    } else {
+        CALENDAR_START_DATE
+    }
+    .days_since_epoch();
     let dates: Vec<_> = (0..120)
-        .map(|row| TradeDate::from_days_since_epoch(first + row + (row + 2) / 5 * 2).unwrap())
+        .map(|row| {
+            if row == 0 {
+                CALENDAR_START_DATE
+            } else {
+                TradeDate::from_days_since_epoch(first + row + (row + 2) / 5 * 2).unwrap()
+            }
+        })
         .collect();
     store
         .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
@@ -52,6 +63,51 @@ pub fn market_fixture(layout: &StorageLayout, stock_count: i32) -> Vec<TradeDate
                 limit_up: Decimal::ZERO,
                 limit_down: Decimal::ZERO,
             });
+        }
+    }
+    if with_etfs {
+        use qsuite_core::{FeeType, SettlementCycle};
+        for code in qsuite_store::safe_haven::SYMBOLS {
+            let id = code.parse().unwrap();
+            let fee = if matches!(code, "511880.SH" | "511990.SH") {
+                FeeType::MoneyMarketEtf
+            } else {
+                FeeType::Etf
+            };
+            securities.push(
+                SecurityInfo::etf_with_fee_type(
+                    id,
+                    code,
+                    dates[1],
+                    None,
+                    SettlementCycle::TPlus0,
+                    fee,
+                )
+                .unwrap(),
+            );
+            for &date in &dates[1..] {
+                let price = Decimal::new(100007, 3);
+                bars.entry(date.year()).or_default().push(DailyBar {
+                    security_id: id,
+                    trade_date: date,
+                    pre_close: price,
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume: 10000,
+                    amount: price * Decimal::from(10000),
+                    trade_status: TradeStatus::Trading,
+                    risk_status: RiskStatus::Normal,
+                    has_price_limit: false,
+                    limit_up: Decimal::ZERO,
+                    limit_down: Decimal::ZERO,
+                });
+            }
+        }
+        securities.sort_by_key(|s| s.security_id);
+        for rows in bars.values_mut() {
+            rows.sort_by_key(|r| (r.security_id, r.trade_date));
         }
     }
     let index_bars: Vec<_> = dates

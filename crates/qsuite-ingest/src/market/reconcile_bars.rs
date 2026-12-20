@@ -121,15 +121,22 @@ pub fn build_security_daily_bars(
 
     let mut bars_by_date: BTreeMap<TradeDate, RawMarketBar> = BTreeMap::new();
     let first_primary = primary.iter().map(|row| row.trade_date).min();
-    let leading = sse_yunhq_fallback.iter().filter(|r| {
-        first_primary.is_some_and(|first| r.trade_date < first)
-            && (start..=end).contains(&r.trade_date)
+    let safe_haven = sec.is_safe_haven();
+    let primary_dates: std::collections::BTreeSet<_> = primary
+        .iter()
+        .filter(|_| safe_haven)
+        .map(|r| r.trade_date)
+        .collect();
+    let supplementary = sse_yunhq_fallback.iter().filter(|r| {
+        first_primary.is_some_and(|first| {
+            r.trade_date < first || (safe_haven && !primary_dates.contains(&r.trade_date))
+        }) && (start..=end).contains(&r.trade_date)
     });
     let mut backfilled = 0;
     for (source_name, r) in base_rows
         .iter()
         .map(|r| (source_name, r))
-        .chain(leading.map(|r| ("sse_yunhq", r)))
+        .chain(supplementary.map(|r| ("sse_yunhq", r)))
     {
         if let Some(t) = trunc
             && (t.before.is_some_and(|b| r.trade_date < b)
@@ -150,7 +157,7 @@ pub fn build_security_daily_bars(
             key: id.clone(),
             source: "sse_yunhq".into(),
             value: format!("{backfilled} rows"),
-            reason: "leading BaoStock history gap".into(),
+            reason: "BaoStock history gap".into(),
         })?;
     }
 
@@ -280,6 +287,14 @@ pub fn build_security_daily_bars(
             risk_map.get(&date).copied().unwrap_or(RiskStatus::Normal)
         };
         let raw_opt = bars_by_date.get(&date);
+        if safe_haven && raw_opt.is_none() {
+            return Err(failed(
+                audit,
+                "daily_bar",
+                &key,
+                "missing safe haven ETF session; refresh market sources or supply a verified suspension",
+            ));
+        }
         let is_suspended = raw_opt.is_none_or(RawMarketBar::is_suspended);
 
         let bar = if is_suspended {
@@ -437,6 +452,48 @@ pub fn build_security_daily_bars(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_haven_gaps_need_a_real_exchange_row_or_explicit_suspension() {
+        let [a, b, c] = ["2024-01-02", "2024-01-03", "2024-01-04"].map(|d| d.parse().unwrap());
+        let cal = TradingCalendar::new(vec![qsuite_core::CALENDAR_START_DATE, a, b, c]).unwrap();
+        let sec = SecuritySeed {
+            security_id: "511260.SH".parse().unwrap(),
+            security_type: SecurityType::Etf,
+            board: qsuite_core::Board::Etf,
+            list_date: a,
+            delist_date: None,
+            is_limit_20_etf: false,
+            is_recode_continuation: false,
+        };
+        let row = |trade_date| RawMarketBar {
+            trade_date,
+            pre_close: Some(100.into()),
+            open: 100.into(),
+            high: 100.into(),
+            low: 100.into(),
+            close: 100.into(),
+            volume: 100,
+            amount: Some(10000.into()),
+            trade_status: Some(TradeStatus::Trading),
+            is_st: None,
+        };
+        let build = |primary: &[_], fallback: &[_]| {
+            build_security_daily_bars(&sec, &cal, c, primary, fallback, None, None, None, None)
+        };
+        assert!(build(&[row(a), row(c)], &[]).is_err());
+        let rows = build(&[row(a), row(c)], &[row(a), row(b), row(c)]).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].volume, 100);
+        let pause = RawMarketBar {
+            volume: 0,
+            amount: Some(Decimal::ZERO),
+            trade_status: Some(TradeStatus::Suspended),
+            ..row(b)
+        };
+        let rows = build(&[row(a), pause, row(c)], &[row(b)]).unwrap();
+        assert_eq!(rows[1].trade_status, TradeStatus::Suspended);
+    }
 
     #[test]
     fn vwap_tolerates_integer_yuan_rounding() {

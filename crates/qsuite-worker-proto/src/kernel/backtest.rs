@@ -152,11 +152,11 @@ impl KernelSession<'_> {
             .map_err(config_error)?;
         let manifest_id = window.manifest_id;
         if req
-            .phase_manifest
+            .market_manifest
             .as_ref()
             .is_some_and(|expected| expected != &manifest_id)
         {
-            return Err(ProtoError::Invalid("phase sweep market snapshot changed"));
+            return Err(ProtoError::Invalid("backtest market snapshot changed"));
         }
         let total_days = window.eval_trading_days;
         let eval_days = total_days.max(1) as u64;
@@ -569,6 +569,16 @@ impl KernelSession<'_> {
             config.benchmark,
         )
         .map_err(config_error)?;
+        let market = if req.safe_haven_guard {
+            if req.params.contains_key("safe_haven_etf") && req.market_manifest.is_none() {
+                return Err(ProtoError::Invalid("missing safe haven market revision"));
+            }
+            market
+                .with_stock_access(store, &req.params)
+                .map_err(config_error)?
+        } else {
+            market
+        };
         let market_load_ms = market_started.elapsed().as_millis() as u64;
         let market_cache_status = cache_status(market_origin);
         check_stop(stop)?;

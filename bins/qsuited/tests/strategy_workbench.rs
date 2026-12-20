@@ -287,7 +287,7 @@ async fn strategy_workbench() {
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let dates = market_fixture(&layout, 10);
+    let dates = market_fixture(&layout, 10, false);
     let mut cfg = JobsConfig::new(layout);
     cfg.max_concurrent_jobs = 0;
     cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
@@ -327,6 +327,10 @@ async fn strategy_workbench() {
     let binding = json!({"slot":"signal","factor_id":factor.id});
     let body = |name: &str| json!({"name":name,"strategy_id":strategy,"factor_bindings":[binding]});
     for invalid in [
+        json!({"strategy_id":strategy,"factor_bindings":[binding],"params":{"safe_haven_etf":"511260.SH"}}),
+        json!({"strategy_id":strategy,"factor_bindings":[binding],"safe_haven_guard":true}),
+        json!({"strategy_id":strategy,"factor_bindings":[binding],"safe_haven_manifest":"forged"}),
+        json!({"strategy_id":strategy,"factor_bindings":[binding],"end_date":dates[93].to_string(),"params":{"safe_haven_etf":"511880.SH"}}),
         json!({"phase_sweep":1,"experiment":body("short")}),
         json!({"phase_sweep":21,"experiment":body("long")}),
         json!({"phase_sweep":5,"experiment":{"strategy_id":strategy,"factor_bindings":[binding],"end_date":dates[93].to_string()}}),
@@ -767,7 +771,7 @@ async fn external_factor_workflow() {
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let dates = market_fixture(&layout, 10);
+    let dates = market_fixture(&layout, 10, false);
     let mut cfg = JobsConfig::new(layout);
     cfg.qworker_bin = build_bin("qworker");
     let manager = JobManager::new(cfg).unwrap();
@@ -965,7 +969,7 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let dates = market_fixture(&layout, 10);
+    let dates = market_fixture(&layout, 10, false);
     let mut cfg = JobsConfig::new(layout);
     cfg.max_concurrent_jobs = 0;
     cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {

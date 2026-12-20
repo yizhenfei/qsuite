@@ -218,7 +218,8 @@ impl SecurityRaw<'_> {
         let yun_path = format!("market/daily_bar/sse_yunhq/{id}.json");
         let mut yun = Vec::new();
         if id.exchange() == Exchange::Sse
-            && ((sec.is_delisted_etf() && self.cache.data_path(&yun_path).is_file())
+            && (((sec.is_delisted_etf() || sec.is_safe_haven())
+                && self.cache.data_path(&yun_path).is_file())
                 || (sec.security_type == SecurityType::Stock
                     && sec.effective_bounds(cutoff).is_some_and(|(start, end)| {
                         let dates = calendar.dates();
@@ -230,6 +231,9 @@ impl SecurityRaw<'_> {
                     })))
         {
             yun = parse_sse_yunhq_bars(&self.read("daily_bar", "sse_yunhq", "json")?)?;
+            if sec.is_safe_haven() && bao.is_empty() && !yun.is_empty() {
+                reference_from_actions = true;
+            }
         }
         let mut notice = None;
         if sec.security_type == SecurityType::Stock
@@ -346,15 +350,41 @@ pub fn prepare_market_tables_with_patches(
             if p.year >= calendar.last().year() || next_open.is_some_and(|d| d.year() <= p.year) {
                 continue;
             }
+            let rows = store.read_daily_bar_year(p.year)?;
             let mut previous_id = None;
-            let known: BTreeSet<_> = store
-                .read_daily_bar_year(p.year)?
-                .into_iter()
+            let known: BTreeSet<_> = rows
+                .iter()
                 .map(|r| r.security_id)
                 .filter(|id| previous_id.replace(*id) != Some(*id))
                 .collect();
             let desired = expected_partition_securities(&seeds, calendar, p.year, cutoff_date);
-            let is_frozen = known == desired;
+            // An ETF can be present yet have missing sessions. Reconcile such years
+            // from raw sources, including legacy synthetic suspension rows.
+            let is_frozen = known == desired
+                && seeds
+                    .iter()
+                    .filter(|s| s.is_safe_haven() && desired.contains(&s.security_id))
+                    .all(|s| {
+                        let (start, end) = s.effective_bounds(cutoff_date).expect("eligible seed");
+                        let first = rows.partition_point(|r| r.security_id < s.security_id);
+                        let published = rows[first..]
+                            .iter()
+                            .take_while(|r| r.security_id == s.security_id)
+                            .filter(|r| {
+                                // Recheck legacy suspensions against the raw source.
+                                if r.trade_status == TradeStatus::Suspended {
+                                    daily.safe_haven.is_some()
+                                } else {
+                                    r.volume > 0 && r.amount > Decimal::ZERO
+                                }
+                            });
+                        let expected = calendar
+                            .dates()
+                            .iter()
+                            .copied()
+                            .filter(|d| d.year() == p.year && (start..=end).contains(d));
+                        published.map(|row| row.trade_date).eq(expected)
+                    });
             if is_frozen {
                 frozen.insert(p.year);
             }

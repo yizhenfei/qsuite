@@ -328,7 +328,26 @@ pub fn fetch_market_daily_bar_raw_with_progress(
         &on_progress,
     );
     if !out.cancelled {
-        let fallback = daily_bar_tasks(ctx.cutoff_date, seeds, Some(ctx.cache));
+        let mut fallback = daily_bar_tasks(ctx.cutoff_date, seeds, Some(ctx.cache));
+        // Full market refresh also archives secondary exchange quotes for internal gaps.
+        if ctx.force {
+            for sec in seeds.iter().filter(|sec| {
+                sec.is_safe_haven()
+                    && !sec.is_delisted_etf()
+                    && sec.effective_bounds(ctx.cutoff_date).is_some()
+            }) {
+                let id = sec.security_id;
+                fallback.push(task(
+                    "daily_bar",
+                    "sse_yunhq",
+                    id,
+                    format!("{id}.json"),
+                    sse_yunhq_url(id.code()),
+                    None,
+                    Request::Http,
+                ));
+            }
+        }
         let rest = execute(ctx, fallback, on_progress);
         out.succeeded += rest.succeeded;
         out.skipped += rest.skipped;

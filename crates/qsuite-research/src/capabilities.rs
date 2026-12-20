@@ -11,6 +11,8 @@ pub struct DataStoreCapabilities {
     pub generated_at: Option<String>,
     pub tables: Option<Tables>,
     pub available_index_universes: Vec<String>,
+    pub available_safe_haven_etfs: Vec<qsuite_store::safe_haven::Interval>,
+    pub safe_haven_etf_diagnostics: Vec<qsuite_store::safe_haven::Diagnostic>,
     pub available_benchmarks: Vec<String>,
 }
 
@@ -52,6 +54,7 @@ impl DataStoreCapabilities {
                 };
             }
         };
+        let coverage = manifest.safe_haven_catalog();
         let tables = &manifest.tables;
         let mut daily_bar_years = tables
             .daily_bar
@@ -117,6 +120,8 @@ impl DataStoreCapabilities {
             }),
             available_index_universes,
             available_benchmarks,
+            available_safe_haven_etfs: coverage.available,
+            safe_haven_etf_diagnostics: coverage.diagnostics,
         }
     }
 }

@@ -437,7 +437,13 @@ enum BenchmarkPrior {
     Security(Symbol, TradeDate, Decimal),
 }
 
+struct StockAccess {
+    candidates: [Symbol; qsuite_store::safe_haven::SYMBOLS.len()],
+    allowed: Option<Symbol>,
+}
+
 pub struct MarketView {
+    stock_access: Option<StockAccess>,
     base: Arc<MarketSnapshotBase>,
     range: Range<usize>,
     window_first: TradeDate,
@@ -507,6 +513,7 @@ impl MarketView {
         let constituents_slots = (0..base.indexes.len()).map(|_| OnceCell::new()).collect();
         Ok(Self {
             base,
+            stock_access: None,
             range: start..end,
             window_first,
             window_first_int: date_int(window_first),
@@ -519,6 +526,70 @@ impl MarketView {
             constituents_slots,
             touched_constituents: RefCell::new(Vec::new()),
         })
+    }
+
+    /// Restrict only this task's view. Shared bars and factor panels remain untouched.
+    pub fn with_stock_access(
+        mut self,
+        store: &DataStore,
+        params: &BTreeMap<String, String>,
+    ) -> Result<Self, BacktestError> {
+        let requested = qsuite_store::safe_haven::request(params)
+            .map_err(|e| BacktestError::InvalidConfig(e.into()))?;
+        if let Some(id) = requested {
+            let catalog = store.read_manifest()?.safe_haven_catalog();
+            let days = self.trading_days();
+            if manifest_digest(store)? != self.base.manifest_id()
+                || !catalog.covers(id, days[0], self.range_last())
+                || self.base.security(symbol(id)).is_none_or(|sec| {
+                    days.iter()
+                        .any(|&d| !listed_on(&sec.info, d) || sec.row_on(d).is_none())
+                })
+            {
+                return Err(BacktestError::InvalidConfig(format!(
+                    "unverified ETF coverage for {id}"
+                )));
+            }
+        }
+        if self.stock_access.is_some() || self.phase != TradingPhase::Init {
+            return Err(BacktestError::InvalidConfig(
+                "stock access must be set once before trading".into(),
+            ));
+        }
+        self.filtered.take();
+        self.stock_access = Some(StockAccess {
+            candidates: qsuite_store::safe_haven::SYMBOLS
+                .map(|code| symbol(code.parse().expect("known ETF"))),
+            allowed: requested.map(symbol),
+        });
+        Ok(self)
+    }
+
+    fn accessible(&self, sym: Symbol) -> bool {
+        self.stock_access
+            .as_ref()
+            .is_none_or(|access| access.allowed == Some(sym) || !access.candidates.contains(&sym))
+    }
+
+    pub(crate) fn is_safe_haven(&self, sym: Symbol) -> bool {
+        self.stock_access
+            .as_ref()
+            .is_some_and(|access| access.allowed == Some(sym))
+    }
+
+    fn history_start(&self, sym: Symbol) -> TradeDate {
+        if self.is_safe_haven(sym) {
+            self.trading_days()[0]
+        } else {
+            self.window_first
+        }
+    }
+
+    fn visible_security(&self, sym: Symbol) -> Option<&SecurityBase> {
+        if !self.accessible(sym) {
+            return None;
+        }
+        self.base.security(sym)
     }
 
     pub fn base(&self) -> &Arc<MarketSnapshotBase> {
@@ -605,16 +676,16 @@ impl MarketView {
     }
 
     pub fn raw_bar_on(&self, sym: Symbol, date: TradeDate) -> Option<DailyBar> {
-        if date < self.window_first || date > self.range_last() {
+        if date < self.history_start(sym) || date > self.range_last() {
             return None;
         }
-        let sec = self.base.security(sym)?;
+        let sec = self.visible_security(sym)?;
         let row = sec.row_on(date)?;
         Some(sec.daily_bar(row))
     }
 
     pub fn security_info_core(&self, sym: Symbol) -> Option<&SecurityInfo> {
-        self.base.security(sym).map(|security| &security.info)
+        self.visible_security(sym).map(|security| &security.info)
     }
 
     pub fn corporate_actions_on(&self, date: TradeDate) -> &[CorporateAction] {
@@ -689,9 +760,10 @@ impl MarketView {
     }
 
     pub fn last_known_close(&self, sym: Symbol, up_to: TradeDate) -> Option<Decimal> {
-        let bars = &self.base.security(sym)?.history;
+        let bars = &self.visible_security(sym)?.history;
+        let first = date_int(self.history_start(sym));
         let up_to = date_int(up_to.min(self.range_last()));
-        let floor = bars.partition_point(|bar| bar.trade_date < self.window_first_int);
+        let floor = bars.partition_point(|bar| bar.trade_date < first);
         let end = bars.partition_point(|bar| bar.trade_date <= up_to);
         if end <= floor {
             return None;
@@ -772,6 +844,7 @@ impl MarketView {
                     .filter_map(|&(sym, ref sec)| {
                         let mask = security_type(sec.info.security_type) as u8;
                         if sec.info.security_type == core::SecurityType::Index
+                            || !self.accessible(sym)
                             || filter.security_type_mask & mask == 0
                             || !listed_on(&sec.info, date)
                             || date.days_since_epoch() - sec.info.list_date.days_since_epoch()
@@ -820,6 +893,7 @@ impl MarketView {
                 .iter()
                 .filter(|row| row.is_active_on(self.date()))
                 .map(|row| symbol(row.security_id))
+                .filter(|&sym| self.accessible(sym))
                 .collect();
             members.sort_unstable();
             members.dedup();
@@ -829,7 +903,7 @@ impl MarketView {
     }
 
     pub fn industry(&self, sym: Symbol) -> Option<IndustryView> {
-        let sec = self.base.security(sym)?;
+        let sec = self.visible_security(sym)?;
         let date = self.date();
         let row = latest_on(&sec.industry, date, |row| row.in_date)
             .filter(|row| row.out_date.is_none_or(|out| date < out))?;
@@ -848,7 +922,7 @@ impl MarketView {
     }
 
     pub fn share_capital(&self, sym: Symbol) -> Option<ShareCapitalView> {
-        let sec = self.base.security(sym)?;
+        let sec = self.visible_security(sym)?;
         let date = self.date();
         if !listed_on(&sec.info, date) {
             return None;
@@ -872,12 +946,15 @@ impl MarketView {
     }
 
     pub fn bar(&self, sym: Symbol) -> Option<BarView> {
-        let sec = self.base.security(sym)?;
+        let sec = self.visible_security(sym)?;
         let row = sec.row_on(self.date())?;
         visible_bar(sym, sec, row, self.phase)
     }
 
     pub fn history(&self, sym: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar] {
+        if !self.accessible(sym) {
+            return &[];
+        }
         let Some(sec_idx) = self.base.security_index(sym) else {
             return &[];
         };
@@ -887,9 +964,8 @@ impl MarketView {
         let sec = &self.base.securities[sec_idx].1;
         let date = self.date();
         let today = date_int(date);
-        let floor = sec
-            .history
-            .partition_point(|bar| bar.trade_date < self.window_first_int);
+        let first = date_int(self.history_start(sym));
+        let floor = sec.history.partition_point(|bar| bar.trade_date < first);
         let end = sec.history.partition_point(|bar| {
             bar.trade_date < today || (include_today && bar.trade_date == today)
         });
