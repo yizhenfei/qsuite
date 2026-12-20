@@ -1,5 +1,5 @@
 prefix_rule(
-    pattern = ["/usr/local/bin/qsuite-ops", ["who", "fetch", "tree-add", "tree-remove", "deps", "build", "test", "quick", "web", "isolation", "reconcile", "queue", "issues", "issue", "search", "fingerprints", "inspect-once", "preview-qa", "preview-sre"]],
+    pattern = ["/usr/local/bin/qsuite-ops", ["who", "fetch", "tree-add", "tree-remove", "deps", "build", "build-release", "test", "quick", "web", "isolation", "reconcile", "reconcile-release", "queue", "issues", "issue", "search", "fingerprints", "inspect-once", "preview-qa", "preview-sre"]],
     decision = "allow",
     justification = "Role-specific project tools validate the thread, working directory and arguments.",
 )

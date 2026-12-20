@@ -33,11 +33,13 @@ DEV = {
     "tree-remove",
     "deps",
     "build",
+    "build-release",
     "test",
     "quick",
     "web",
     "isolation",
     "reconcile",
+    "reconcile-release",
 }
 READ = {"issues", "issue", "search", "fingerprints"}
 RD_ACTIONS = {
