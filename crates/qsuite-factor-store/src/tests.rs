@@ -156,6 +156,7 @@ fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport {
         margin_bps: None,
     };
     FactorEvalReport {
+        research: None,
         expr_hash: factor.expr_hash.clone(),
         eval_config_hash: universe.into(),
         param_overrides_json: "{}".into(),
@@ -759,6 +760,107 @@ fn lifecycle_and_idempotent_archival() {
         s.save_factor_eval("beta", &eval),
         Err(FactorStoreError::Storage(_))
     ));
+}
+
+#[test]
+fn research_metrics_filter_before_pagination_and_preview_with_legacy_rows() {
+    let fixture = Fixture::new();
+    let s = &fixture.store;
+    let a = create_accepted(s, "alpha", "open");
+    let b = create_accepted(s, "beta", "high");
+    let c = create_accepted(s, "gamma", "low");
+    let old = create_accepted(s, "legacy", "close");
+    for (f, size, rank) in [(&a, -1., 0.9), (&b, -0.25, 0.035), (&c, 0.2, 0.04)] {
+        let mut r = report(f, "stocks");
+        r.portfolio.margin_bps = Some(15.);
+        r.research = Some(ResearchMetrics {
+            rank_ic_5d: Some(rank),
+            ic_decay_5d: Some(1.4),
+            top5_ann_excess: Some(0.15),
+            top5_one_sided_turnover_5d: Some(0.3),
+            coverage: Some(0.75),
+            tie_ratio: Some(0.3),
+            corr_size: Some(size),
+            ..Default::default()
+        });
+        s.save_factor_eval(&f.id.to_string(), &r).unwrap();
+    }
+    let spec: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+        "priority":"rank_ic_5d", "min_abs_rank_ic_5d":0.035,"min_ic_decay_5d":1.4,
+        "min_margin_bps":15.0,"min_coverage":0.75,"max_tie_ratio":0.3,
+        "min_corr_size":-0.25,"min_top5_ann_excess":0.15,"max_top5_one_sided_turnover_5d":0.3
+    }))
+    .unwrap();
+    let wire = serde_json::to_vec(&spec).unwrap();
+    let decoded: FactorSetFilterSpec = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(decoded, spec);
+    let items = s.preview_study_factor_set(None, &decoded).unwrap().items;
+    let raw = serde_json::to_vec(&items).unwrap();
+    let roundtrip: Vec<FactorSetItemSummary> = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(roundtrip, items);
+    assert_eq!(
+        items.iter().map(|i| i.factor_id).collect::<Vec<_>>(),
+        [c.id, b.id]
+    );
+    let query = ListFactorsQuery {
+        research: spec.research.clone(),
+        sort: "rank_ic_5d".parse().unwrap(),
+        limit: 1,
+        offset: 1,
+        ..Default::default()
+    };
+    let page = s.list_factors_page(&query).unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items[0].factor.id, b.id);
+    assert_eq!(
+        page.items[0].eval.as_ref().unwrap().research,
+        items[1].research
+    );
+    let bad = ResearchFilter {
+        min_corr_size: Some(0.5),
+        max_abs_corr_size: Some(0.1),
+        ..Default::default()
+    };
+    assert!(
+        s.list_factors(&ListFactorsQuery {
+            research: bad,
+            ..Default::default()
+        })
+        .is_err()
+    );
+    let study = s.resolve_study(None).unwrap();
+    let missing = ListFactorsQuery {
+        segment_seq: Some(study.current_segment_seq),
+        missing_research_after: Some(c.id),
+        ..Default::default()
+    };
+    let page = s.list_factors_page(&missing).unwrap();
+    assert_eq!(page.total, 1);
+    let e = page.items[0].eval.as_ref().unwrap();
+    let target = BackfillTarget {
+        eval_id: e.id,
+        evaluated_at: e.evaluated_at.clone(),
+        eval_config_hash: e.eval_config_hash.clone(),
+    };
+    let mut r = report(&old, "stocks");
+    r.research = Some(items[0].research);
+    r.portfolio.ir = Some(99.);
+    let write = |seq, target: &BackfillTarget| {
+        s.write_tx(|tx| FactorStore::backfill_research_in(tx, study.id, seq, old.id, target, &r))
+    };
+    let seq = study.current_segment_seq;
+    assert!(write(seq + 1, &target).is_err());
+    let stale = BackfillTarget {
+        evaluated_at: "stale".into(),
+        ..target.clone()
+    };
+    assert!(write(seq, &stale).is_err());
+    write(seq, &target).unwrap();
+    assert!(write(seq, &target).is_err());
+    assert!(s.list_factors(&missing).unwrap().is_empty());
+    let final_eval = &s.get_factor_detail("legacy").unwrap().evals[0];
+    assert_eq!(final_eval.ir, Some(1.));
+    assert_eq!(final_eval.research, items[0].research);
 }
 
 #[test]

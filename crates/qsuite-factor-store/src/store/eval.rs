@@ -62,6 +62,90 @@ impl FactorStore {
         load_holdout_locked_settings(&tx, study.id, factor_id, segment_seq).map(Some)
     }
 
+    pub fn backfill_source(
+        &self,
+        study_id: i64,
+        seq: i32,
+        factor_id: i64,
+        target: &BackfillTarget,
+    ) -> Result<FactorEvalSummary> {
+        let mut db = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| FactorStoreError::NotFound("study".into()))?;
+        let tx = db.transaction()?;
+        let study = load_study(&tx, Some(study_id))?;
+        if study.status != StudyStatus::Active || study.current_segment_seq != seq {
+            return Err(FactorStoreError::StudyBoundaryViolation(
+                "backfill requires the current writable segment".into(),
+            ));
+        }
+        let eval = tx.query_row(
+            "SELECT e.* FROM study_segment_evals a JOIN factor_evals e ON e.id=a.eval_id AND e.factor_id=a.factor_id
+             WHERE a.study_id=? AND a.segment_seq=? AND a.factor_id=? AND e.id=?
+             AND e.eval_config_hash=? AND e.evaluated_at=? AND json_extract(e.detail_json, '$.research') IS NULL",
+            params![study_id,seq,factor_id,target.eval_id,target.eval_config_hash,target.evaluated_at],
+            FactorEvalSummary::from_row,
+        ).optional()?.ok_or_else(|| FactorStoreError::InvalidInput("evaluation changed or already backfilled".into()))?;
+        check_range(&study, seq, &eval.start_date, &eval.end_date)?;
+        Ok(eval)
+    }
+
+    pub fn backfill_research_in(
+        tx: &Transaction<'_>,
+        study_id: i64,
+        seq: i32,
+        factor_id: i64,
+        target: &BackfillTarget,
+        report: &FactorEvalReport,
+    ) -> Result<()> {
+        let study = load_study(tx, Some(study_id))?;
+        if study.status != StudyStatus::Active || study.current_segment_seq != seq {
+            return Err(FactorStoreError::StudyBoundaryViolation(
+                "backfill requires the current writable segment".into(),
+            ));
+        }
+        check_range(
+            &study,
+            seq,
+            &report.config.start_date.to_string(),
+            &report.config.end_date.to_string(),
+        )?;
+        check_holdout_eval_contract(tx, &study, seq, factor_id, report)?;
+        if record(tx, study_id, factor_id)?.expr_hash != report.expr_hash
+            || target.eval_config_hash != report.eval_config_hash
+        {
+            return Err(FactorStoreError::InvalidInput(
+                "backfill source, configuration or market watermark changed".into(),
+            ));
+        }
+        let metrics = report.research.as_ref().ok_or_else(|| {
+            FactorStoreError::InvalidInput("worker did not return research metrics".into())
+        })?;
+        let changed = tx.execute(
+            "UPDATE factor_evals SET detail_json=json_set(detail_json, '$.research', json(?))
+             WHERE id=? AND factor_id=? AND eval_config_hash=? AND evaluated_at=?
+             AND data_latest_date=? AND json_extract(detail_json, '$.research') IS NULL
+             AND EXISTS(SELECT 1 FROM study_segment_evals a WHERE a.study_id=? AND a.segment_seq=?
+                        AND a.factor_id=factor_evals.factor_id AND a.eval_id=factor_evals.id)",
+            params![
+                serde_json::to_string(metrics)?,
+                target.eval_id,
+                factor_id,
+                target.eval_config_hash,
+                target.evaluated_at,
+                report.config.data_latest_date.to_string(),
+                study_id,
+                seq
+            ],
+        )?;
+        if changed != 1 {
+            return Err(FactorStoreError::InvalidInput(
+                "evaluation changed or already backfilled".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn save_factor_eval(
         &self,
         target: &str,
@@ -163,6 +247,7 @@ impl FactorStore {
         query: &ListFactorsQuery,
         include_metadata: bool,
     ) -> Result<FactorPage> {
+        query.research.validate()?;
         let since = query.since.as_deref().map(normalize_since).transpose()?;
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(FactorPage::default());
@@ -187,6 +272,33 @@ impl FactorStore {
             FactorSortOrder::Asc => "ASC",
             FactorSortOrder::Desc => "DESC",
         };
+        let mut conditions = FACTOR_LIST_FILTERS.to_owned();
+        let mut values = Vec::new();
+        if let Some(after) = query.missing_research_after {
+            if after < 0
+                || query.segment_seq != Some(study.current_segment_seq)
+                || study.status != StudyStatus::Active
+            {
+                return Err(FactorStoreError::InvalidInput(
+                    "backfill requires a nonnegative cursor and current writable segment".into(),
+                ));
+            }
+            conditions.push_str(" AND f.id > ? AND e.id IS NOT NULL AND json_extract(e.detail_json, '$.research') IS NULL");
+            values.push(rusqlite::types::Value::Integer(after));
+        }
+        for bound in query.research.bounds(&Default::default(), None) {
+            let mut field = if bound.field == "margin_bps" {
+                "e.margin_bps".to_owned()
+            } else {
+                format!("json_extract(e.detail_json, '$.research.{}')", bound.field)
+            };
+            if bound.absolute {
+                field = format!("abs({field})");
+            }
+            let op = if bound.upper { "<=" } else { ">=" };
+            conditions.push_str(&format!(" AND {field} {op} ?"));
+            values.push(rusqlite::types::Value::Real(bound.limit));
+        }
         let order = match query.sort {
             FactorSortField::Id => format!("f.id {direction}"),
             FactorSortField::Ir => format!("e.ir {direction} NULLS LAST, f.id"),
@@ -203,11 +315,14 @@ impl FactorStore {
             }
             FactorSortField::CreatedAt => format!("f.created_at {direction}, f.id {direction}"),
             FactorSortField::UpdatedAt => format!("f.updated_at {direction}, f.id {direction}"),
+            field => format!(
+                "json_extract(e.detail_json, '$.research.{field}') {direction} NULLS LAST, f.id"
+            ),
         };
         let sql = format!(
-            "SELECT f.id AS listed_id,e.* {FACTOR_LIST_FILTERS}
+            "SELECT f.id AS listed_id,e.* {conditions}
              ORDER BY {order}
-             LIMIT ?12 OFFSET ?11"
+             LIMIT ? OFFSET ?"
         );
         let filters: [&dyn rusqlite::ToSql; 10] = [
             &query.universe,
@@ -221,13 +336,16 @@ impl FactorStore {
             &query.segment_seq,
             &max_end,
         ];
+        let bindings = || {
+            filters
+                .into_iter()
+                .chain(values.iter().map(|v| v as &dyn rusqlite::ToSql))
+        };
         let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
         let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(
-            filters
-                .into_iter()
-                .chain([&offset as &dyn rusqlite::ToSql, &limit]),
+            bindings().chain([&limit as &dyn rusqlite::ToSql, &offset]),
         ))?;
         let mut page = FactorPage::default();
         while let Some(row) = rows.next()? {
@@ -243,8 +361,8 @@ impl FactorStore {
         }
         if include_metadata {
             page.total = tx.query_row(
-                &format!("SELECT count(*) {FACTOR_LIST_FILTERS}"),
-                filters,
+                &format!("SELECT count(*) {conditions}"),
+                rusqlite::params_from_iter(bindings()),
                 |row| row.get(0),
             )?;
             page.universes = tx
@@ -625,6 +743,7 @@ pub(super) fn archive_seed_eval(
     }
     check_holdout_eval_contract(tx, study, seq, id, report)?;
     let detail = serde_json::to_string(&StoredEvalDetail {
+        research: report.research,
         yearly_breakdown: report.yearly_breakdown.clone(),
         quantiles: report.quantiles.clone(),
     })?;

@@ -299,7 +299,7 @@ fn simulate(sample: &Sample<'_>, c: &EvalConfig, mode: NeutralizeMode) -> Simula
     simulate_with_timing(sample, c, mode, None, None).0
 }
 
-fn prepare_alpha(
+pub(crate) fn prepare_alpha(
     obs: &Observation<'_>,
     mode: NeutralizeMode,
     means: &mut GroupMeans,

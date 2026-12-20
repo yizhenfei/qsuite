@@ -417,7 +417,7 @@ fn backtest_cancel_and_poll_ready_paused() {
 fn backtest() {
     let m = Mock::new();
     let (v, b) = m.run(
-        "backtest run --study s --strategy a --build-id 1 --factor signal=2 --param n=3 --wait",
+        "backtest run --study s --strategy a --build-id 1 --factor signal=2 --param n=3 --wait --slippage-bps 15.5 --slippage-ticks 1 --risk-free-rate 0.02",
         vec![
             (
                 "POST /studies/s/backtest-tasks",
@@ -433,6 +433,9 @@ fn backtest() {
     assert_eq!(b[0]["strategy"], "a");
     assert_eq!(b[0]["strategy_build_id"], 1);
     assert_eq!(b[0]["request"]["params"]["n"], "3");
+    assert_eq!(b[0]["request"]["slippage_bps"], "15.5");
+    assert_eq!(b[0]["request"]["slippage_ticks"], 1);
+    assert_eq!(b[0]["request"]["risk_free_rate"], "0.02");
     assert_eq!(
         b[0]["request"]["factor_bindings"],
         json!([{"slot":"signal","factor_id":2}])
@@ -529,7 +532,7 @@ fn remaining_routes() {
             "GET /studies/s/backtests?segment_seq=2",
         ),
         (
-            "backtest compare 1 2",
+            "backtest compare 1 2 --legacy-array",
             "GET /studies/s/backtests/compare?ids=1,2",
         ),
         (

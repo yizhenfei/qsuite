@@ -5,7 +5,7 @@ use crate::{
     universe::{Observation, Sample},
 };
 
-const ANN: f64 = 242.0;
+pub(crate) const ANN: f64 = 242.0;
 pub use qsuite_factor_types::eval::{
     IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
 };
