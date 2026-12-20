@@ -155,7 +155,7 @@ impl From<&ComputeRequest> for CostBucket {
                 GruEvalTask::Prepare => Self::GruPrepare,
                 GruEvalTask::Evaluate(_) => Self::GruEvaluate,
                 GruEvalTask::Screen { .. } => Self::GruScreen,
-                GruEvalTask::Exact { .. } => Self::GruExact,
+                GruEvalTask::Exact { .. } | GruEvalTask::CorrMatrix { .. } => Self::GruExact,
             },
             _ => request.kind().into(),
         }

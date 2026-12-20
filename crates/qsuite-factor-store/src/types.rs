@@ -276,7 +276,7 @@ macro_rules! research_sorts {
         #[serde(rename_all = "snake_case")]
         pub enum FactorSetPriority {
             #[default]
-            Fitness, Ir, AbsRankIcIr, LowTurnover,
+            Fitness, Ir, AbsRankIcIr, LowTurnover, Margin,
             $(#[serde(rename = $label)] $variant,)+
         }
 
@@ -287,6 +287,7 @@ macro_rules! research_sorts {
                     Self::Ir => item.ir,
                     Self::AbsRankIcIr => item.rank_ic_ir.map(f64::abs),
                     Self::LowTurnover => item.two_sided_turnover,
+                    Self::Margin => item.margin_bps,
                     $(Self::$variant => item.research.$field,)+
                 }
             }
@@ -1059,7 +1060,36 @@ pub struct SingleFactorBenchmark {
 
 controlled_enum!(FactorSetStatus, "snake_case", Queued => "queued", Running => "running", Ready => "ready", Cancelled => "cancelled", Failed => "failed");
 controlled_enum!(FactorSetSourceKind,"snake_case",SeedImport=>"seed_import",Derived=>"derived",ModelPrune=>"model_prune",Manual=>"manual");
-controlled_enum!(FactorSetCombineOp,"snake_case",Union=>"union",Intersect=>"intersect",Subtract=>"subtract");
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactorSetCombineOp {
+    Union,
+    Intersect,
+    #[serde(alias = "diff")]
+    Subtract,
+}
+impl fmt::Display for FactorSetCombineOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Union => "union",
+            Self::Intersect => "intersect",
+            Self::Subtract => "subtract",
+        })
+    }
+}
+impl FromStr for FactorSetCombineOp {
+    type Err = FactorStoreError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "union" => Ok(Self::Union),
+            "intersect" => Ok(Self::Intersect),
+            "subtract" | "diff" => Ok(Self::Subtract),
+            _ => Err(FactorStoreError::InvalidInput(format!(
+                "invalid factor set combine_op: {s}"
+            ))),
+        }
+    }
+}
 fn default_derived_kind() -> FactorSetSourceKind {
     FactorSetSourceKind::Derived
 }
@@ -1082,6 +1112,10 @@ pub struct FactorSetFilterSpec {
     pub max_autocorr: Option<f64>,
     pub min_positive_year_ratio: Option<f64>,
     pub max_abs_rank_corr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_factors: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_orthogonal: bool,
     #[serde(default)]
     pub priority: FactorSetPriority,
     #[serde(default)]
@@ -1146,6 +1180,10 @@ pub struct StudyFactorSetRecord {
     pub secondary_set_name: Option<String>,
     pub source_model_name: Option<String>,
     pub source_seed_run_id: Option<i64>,
+    #[serde(default)]
+    pub segment_seq: Option<i32>,
+    #[serde(default)]
+    pub folded_count: usize,
     pub factor_count: usize,
     pub mean_ir: Option<f64>,
     pub mean_fitness: Option<f64>,

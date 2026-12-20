@@ -276,6 +276,7 @@ pub(crate) fn authorize(
                 "seed"
                 | "factor-evals"
                 | "factor-score-exports"
+                | "factor-corrs"
                 | "factor-sets"
                 | "combine-runs"
                 | "gru-runs"
@@ -297,7 +298,8 @@ pub(crate) fn authorize(
                 | "gru-runs"
                 | "backtest-tasks"
                 | "factor-evals"
-                | "factor-score-exports",
+                | "factor-score-exports"
+                | "factor-corrs",
                 _,
                 "cancel",
             ]
@@ -678,6 +680,8 @@ mod tests {
             (Method::POST, "/strategies/s/compile"),
             (Method::POST, "/studies/t/backtest-tasks"),
             (Method::POST, "/studies/t/backtest-tasks/r/cancel"),
+            (Method::POST, "/studies/t/factor-corrs"),
+            (Method::POST, "/studies/t/factor-corrs/fc_1/cancel"),
         ] {
             assert_eq!(
                 authorize(ReadOnly, &method, path),

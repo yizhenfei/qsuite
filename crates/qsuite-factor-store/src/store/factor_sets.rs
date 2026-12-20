@@ -167,6 +167,26 @@ fn validate(db: &Connection, sid: i64, s: &FactorSetFilterSpec) -> Result<()> {
         }
         require_ready(db, id)?;
     }
+    if s.max_factors == Some(0) {
+        return Err(InvalidInput("max_factors must be positive".into()));
+    }
+    if s.include_ids
+        .iter()
+        .chain(s.exclude_ids.iter())
+        .any(|&id| id <= 0)
+    {
+        return Err(InvalidInput(
+            "include_ids and exclude_ids must be positive integers".into(),
+        ));
+    }
+    if !s.include_ids.is_empty() && !s.exclude_ids.is_empty() {
+        let excluded: HashSet<_> = s.exclude_ids.iter().copied().collect();
+        if s.include_ids.iter().any(|id| excluded.contains(id)) {
+            return Err(InvalidInput(
+                "include_ids and exclude_ids must not overlap".into(),
+            ));
+        }
+    }
     if [
         s.min_ir,
         s.min_fitness,
@@ -645,7 +665,7 @@ fn records(
     id: Option<i64>,
 ) -> Result<Vec<StudyFactorSetDetail>> {
     let mut stmt = db.prepare("SELECT s.*,p.name AS parent_name,b.name AS secondary_name,m.name AS model_name,
- t.task_id,t.status,t.stage,t.progress_done,t.progress_total,t.error_message FROM study_factor_sets s
+ t.task_id,t.status,t.stage,t.progress_done,t.progress_total,t.error_message,fst.segment_seq AS build_segment_seq FROM study_factor_sets s
  LEFT JOIN study_factor_set_tasks fst ON fst.task_id=(SELECT task_id FROM study_factor_set_tasks WHERE set_id=s.id ORDER BY task_id DESC LIMIT 1)
  LEFT JOIN tasks t ON t.task_id=fst.task_id
  LEFT JOIN study_factor_sets p ON p.id=s.parent_set_id LEFT JOIN study_factor_sets b ON b.id=s.secondary_set_id
@@ -699,6 +719,10 @@ fn records(
             parent_set_name: r.get("parent_name")?,
             secondary_set_name: r.get("secondary_name")?,
             source_seed_run_id: r.get("source_seed_run_id")?,
+            segment_seq: r
+                .get::<_, Option<i32>>("build_segment_seq")?
+                .or(Some(study.current_segment_seq)),
+            folded_count: items.iter().map(|i| i.folded_count).sum(),
             source_model_id: r.get("source_model_id")?,
             source_model_name: r.get("model_name")?,
             spec,
@@ -838,6 +862,33 @@ impl FactorStore {
                     }
                 }
                 (ids.iter().copied().collect(), Vec::new(), 0)
+            } else if spec.exact_orthogonal {
+                for &id in &spec.include_ids {
+                    if !all.contains_key(&id) {
+                        return Err(InvalidInput(format!(
+                            "include_ids factor #{id} is not an evaluated or accepted expression in this study"
+                        )));
+                    }
+                }
+                let (_, mut items) = scalar_items(db, spec, &all, None)?;
+                let excluded: HashSet<_> = spec.exclude_ids.iter().copied().collect();
+                items.retain(|i| !excluded.contains(&i.factor_id));
+                let mut seen: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
+                for &id in &spec.include_ids {
+                    if seen.insert(id) {
+                        items.push(all[&id].item.clone());
+                    }
+                }
+                sort(&mut items, spec.priority);
+                if spec.max_abs_rank_corr.is_none()
+                    && let Some(limit) = spec.max_factors
+                {
+                    items.truncate(limit);
+                }
+                let frozen_candidates: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
+                let count = frozen_candidates.len();
+                let ids: BTreeSet<i64> = frozen_candidates.iter().copied().collect();
+                (ids, frozen_candidates, count)
             } else {
                 let (_, mut items) = scalar_items(db, spec, &all, None)?;
                 sort(&mut items, spec.priority);
@@ -1095,36 +1146,46 @@ impl FactorStore {
         let mut candidates = Vec::new();
         let mut stmt = tx.prepare("SELECT expr_toml FROM factors WHERE id=?")?;
         if !frozen_ids.is_empty() {
-            let candidate_ids: HashSet<_> = frozen_ids.iter().copied().collect();
-            let mut items = Vec::with_capacity(frozen_ids.len() + included.len());
-            for &factor_id in &frozen_ids {
-                if let Some(entry) = all.get(&factor_id) {
-                    items.push(entry.item.clone());
+            if spec.exact_orthogonal {
+                for (rank, factor_id) in frozen_ids.into_iter().enumerate() {
+                    final_rank.insert(factor_id, rank);
+                    candidates.push(FactorSetBuildCandidate {
+                        factor_id,
+                        expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
+                    });
                 }
-            }
-            items.extend(
-                included
-                    .difference(&candidate_ids)
-                    .filter_map(|id| all.get(id).map(|e| e.item.clone())),
-            );
-            sort(&mut items, spec.priority);
-            for (rank, item) in items.into_iter().enumerate() {
-                let factor_id = item.factor_id;
-                final_rank.insert(factor_id, rank);
-                if included.contains(&factor_id) {
-                    valid_include_ids.push(factor_id);
+            } else {
+                let candidate_ids: HashSet<_> = frozen_ids.iter().copied().collect();
+                let mut items = Vec::with_capacity(frozen_ids.len() + included.len());
+                for &factor_id in &frozen_ids {
+                    if let Some(entry) = all.get(&factor_id) {
+                        items.push(entry.item.clone());
+                    }
                 }
-            }
-            for factor_id in frozen_ids {
-                let next_rank = final_rank.len();
-                final_rank.entry(factor_id).or_insert(next_rank);
-                if included.contains(&factor_id) && !valid_include_ids.contains(&factor_id) {
-                    valid_include_ids.push(factor_id);
+                items.extend(
+                    included
+                        .difference(&candidate_ids)
+                        .filter_map(|id| all.get(id).map(|e| e.item.clone())),
+                );
+                sort(&mut items, spec.priority);
+                for (rank, item) in items.into_iter().enumerate() {
+                    let factor_id = item.factor_id;
+                    final_rank.insert(factor_id, rank);
+                    if included.contains(&factor_id) {
+                        valid_include_ids.push(factor_id);
+                    }
                 }
-                candidates.push(FactorSetBuildCandidate {
-                    factor_id,
-                    expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
-                });
+                for factor_id in frozen_ids {
+                    let next_rank = final_rank.len();
+                    final_rank.entry(factor_id).or_insert(next_rank);
+                    if included.contains(&factor_id) && !valid_include_ids.contains(&factor_id) {
+                        valid_include_ids.push(factor_id);
+                    }
+                    candidates.push(FactorSetBuildCandidate {
+                        factor_id,
+                        expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
+                    });
+                }
             }
         } else {
             let (_, mut items) = scalar_items(&tx, &spec, &all, None)?;

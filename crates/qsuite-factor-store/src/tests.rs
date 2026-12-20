@@ -5215,3 +5215,107 @@ fn migration_v19_tracks_accepted_expr_generation_and_caches_legacy_warmup() {
         .unwrap();
     assert_eq!(store.study_accepted_generation(study.id).unwrap(), 5);
 }
+
+#[test]
+fn declarative_factor_set_spec_alias_margin_priority_and_validation() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let a = create_accepted(s, "fa", "close").id;
+    let b = create_accepted(s, "fb", "open").id;
+    let c = create_accepted(s, "fc", "high").id;
+    let d = create_accepted(s, "fd", "low").id;
+    let db = Connection::open(s.path()).unwrap();
+    for (fid, margin) in [(a, 10.0), (b, 25.0), (c, 25.0), (d, 5.0)] {
+        db.execute(
+            "UPDATE factor_evals SET margin_bps = ?1 WHERE factor_id = ?2",
+            rusqlite::params![margin, fid],
+        )
+        .unwrap();
+    }
+
+    // Unknown field rejected
+    assert!(
+        serde_json::from_value::<FactorSetFilterSpec>(serde_json::json!({
+            "nonexistent_field": 123
+        }))
+        .is_err()
+    );
+    // diff alias deserializes to Subtract and serializes canonically as "subtract"
+    let spec: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+        "combine_op": "diff",
+        "priority": "margin",
+        "exact_orthogonal": true,
+        "max_factors": 2
+    }))
+    .unwrap();
+    assert_eq!(spec.combine_op, Some(FactorSetCombineOp::Subtract));
+    assert_eq!(
+        serde_json::to_value(&spec).unwrap()["combine_op"],
+        serde_json::json!("subtract")
+    );
+    assert_eq!(spec.priority, FactorSetPriority::Margin);
+
+    // Validation rejects max_factors == 0 and overlapping include/exclude
+    for bad in [
+        serde_json::json!({"name": "z", "spec": {"exact_orthogonal": true, "max_factors": 0}}),
+        serde_json::json!({"name": "ov", "spec": {"exact_orthogonal": true, "include_ids": [a], "exclude_ids": [a]}}),
+        serde_json::json!({"name": "unauth", "spec": {"exact_orthogonal": true, "include_ids": [999999]}}),
+    ] {
+        let input: CreateStudyFactorSetInput = serde_json::from_value(bad).unwrap();
+        assert!(s.create_study_factor_set(None, &input).is_err());
+    }
+
+    // Without max_abs_rank_corr, max_factors truncates immediately by margin DESC, factor_id ASC
+    let base_set = s
+        .create_study_factor_set(
+            None,
+            &serde_json::from_value(serde_json::json!({
+                "name": "base",
+                "factor_ids": [a, b, c, d]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let drop_set = s
+        .create_study_factor_set(
+            None,
+            &serde_json::from_value(serde_json::json!({
+                "name": "drop",
+                "factor_ids": [d]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let derived = s
+        .create_study_factor_set(
+            None,
+            &serde_json::from_value(serde_json::json!({
+                "name": "top2-margin",
+                "source_kind": "derived",
+                "spec": {
+                    "parent_set_id": base_set.set.id,
+                    "secondary_set_id": drop_set.set.id,
+                    "combine_op": "diff",
+                    "priority": "margin",
+                    "exact_orthogonal": true,
+                    "max_factors": 2
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(derived.set.status, FactorSetStatus::Ready);
+    assert_eq!(
+        derived.set.spec.combine_op,
+        Some(FactorSetCombineOp::Subtract)
+    );
+    assert_eq!(derived.factor_ids, vec![b, c]);
+    assert_eq!(
+        derived
+            .items
+            .iter()
+            .map(|i| i.factor_id)
+            .collect::<Vec<_>>(),
+        vec![b, c]
+    );
+}

@@ -432,6 +432,10 @@ impl ComputeRequest {
                 GruEvalTask::Exact { history, .. } => history
                     .iter()
                     .any(|(_, s)| matches!(s, WireBacktestFactorSource::Lgbm { .. })),
+                GruEvalTask::CorrMatrix { queries, targets } => queries
+                    .iter()
+                    .chain(targets.iter())
+                    .any(|(_, s)| matches!(s, WireBacktestFactorSource::Lgbm { .. })),
                 _ => false,
             },
             Self::RunBacktest(b) => b
@@ -493,6 +497,14 @@ impl ComputeRequest {
                 GruEvalTask::Evaluate(_) => 1,
                 GruEvalTask::Screen { history, .. } => history.len().max(1),
                 GruEvalTask::Exact { history, .. } => history.len().max(1),
+                GruEvalTask::CorrMatrix { queries, targets } => {
+                    if targets.is_empty() {
+                        let n = queries.len();
+                        (n.saturating_mul(n.saturating_add(1)) / 2).max(1)
+                    } else {
+                        queries.len().saturating_mul(targets.len()).max(1)
+                    }
+                }
             },
             _ => 1,
         }
@@ -690,6 +702,14 @@ pub enum GruReference {
     Source(Box<WireBacktestFactorSource>),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SignedCorrPair {
+    pub left_id: i64,
+    pub right_id: i64,
+    pub mean_rank_corr: Option<f64>,
+    pub overlap_days: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum GruEvalTask {
     Prepare,
@@ -702,6 +722,10 @@ pub enum GruEvalTask {
     Exact {
         candidate: Box<WireBacktestFactorSource>,
         history: Vec<(i64, WireBacktestFactorSource)>,
+    },
+    CorrMatrix {
+        queries: Vec<(i64, WireBacktestFactorSource)>,
+        targets: Vec<(i64, WireBacktestFactorSource)>,
     },
 }
 
@@ -728,6 +752,7 @@ pub enum EvalGruResponse {
     Evaluated(Box<FactorEvalReport>),
     Screened(Vec<i64>),
     Exact(Vec<(i64, f64)>),
+    CorrPairs(Vec<SignedCorrPair>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

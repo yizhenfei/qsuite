@@ -81,6 +81,13 @@ impl RankCorrelation {
         self.compute(x, y, IcOrder::default(), &[])
     }
 
+    pub(crate) fn correlation_strict(&mut self, x: &[f64], y: &[f64]) -> Option<f64> {
+        debug_assert!(x.len() >= 2 && x.len() == y.len());
+        self.workspace.rank_into(x, &mut self.x_ranks);
+        self.workspace.rank_into(y, &mut self.y_ranks);
+        pearson_strict(&self.x_ranks, &self.y_ranks)
+    }
+
     fn compute(
         &mut self,
         x: &[f64],
@@ -113,6 +120,10 @@ impl RankCorrelation {
 }
 
 pub(crate) fn pearson(x: &[f64], y: &[f64]) -> f64 {
+    pearson_strict(x, y).unwrap_or(0.0)
+}
+
+pub(crate) fn pearson_strict(x: &[f64], y: &[f64]) -> Option<f64> {
     let (mx, my) = (mean(x), mean(y));
     let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
     for (&a, &b) in x.iter().zip(y) {
@@ -123,10 +134,11 @@ pub(crate) fn pearson(x: &[f64], y: &[f64]) -> f64 {
         yy += dy * dy;
     }
     let denom = (xx * yy).sqrt();
-    if denom <= 1e-12 {
-        0.0
+    if !denom.is_finite() || denom <= 1e-12 {
+        None
     } else {
-        (xy / denom).clamp(-1.0, 1.0)
+        let r = (xy / denom).clamp(-1.0, 1.0);
+        r.is_finite().then_some(r)
     }
 }
 #[derive(Default)]

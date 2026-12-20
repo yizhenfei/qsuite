@@ -3,8 +3,8 @@ use axum::Extension;
 use qsuite_factor::{FactorSpec, check_factor};
 use qsuite_factor_store::CreateFactorInput;
 use qsuite_jobs::{
-    FactorEvalJobRecord, FactorScoreExportRecord, ScoreExportChunkRead, SubmitFactorEval,
-    SubmitFactorScoreExport,
+    FactorCorrRecord, FactorEvalJobRecord, FactorScoreExportRecord, ScoreExportChunkRead,
+    SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport,
 };
 use qsuite_research::capabilities::{build_data_store_capabilities, build_factor_dsl_capabilities};
 use qsuite_strategy_compiler::{builtin_strategy_templates, embedded_sdk_files, sdk_fingerprint};
@@ -202,4 +202,27 @@ pub(super) async fn score_export_chunk(
             .into_response()),
         ScoreExportChunkRead::Expired(msg) => Err(ApiError(StatusCode::GONE, "expired", msg)),
     }
+}
+
+pub(super) async fn submit_factor_corr(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(input): ApiJson<SubmitFactorCorr>,
+) -> Result<(StatusCode, Json<FactorCorrRecord>), ApiError> {
+    let job = blocking(move || manager.submit_factor_corr(&target, input)).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+pub(super) async fn get_factor_corr(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, String)>,
+) -> Result<Json<FactorCorrRecord>, ApiError> {
+    blocking(move || manager.get_factor_corr(&target, &id).map(Json)).await
+}
+
+pub(super) async fn cancel_factor_corr(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, String)>,
+) -> Result<Json<FactorCorrRecord>, ApiError> {
+    Ok(Json(manager.cancel_factor_corr(target, id).await?))
 }

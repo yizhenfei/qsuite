@@ -93,6 +93,7 @@ fn dedup_panel_and_fp(
     source: &WireBacktestFactorSource,
     blobs: &[u8],
     library: Option<&Path>,
+    clip_pre_fold: bool,
     stop: &AtomicBool,
 ) -> Result<(DedupRankPanel, FactorFingerprint), ProtoError> {
     check_stop(stop)?;
@@ -131,13 +132,17 @@ fn dedup_panel_and_fp(
             let mut pred_engine = data.fork_admitted_session();
             let ctx =
                 EvalContext::prepare(data, eval, warmup, qsuite_combine::combine_fields(&checked))?;
-            let earliest = fold_models.iter().map(|m| m.pred_start).min().unwrap();
+            let earliest = fold_models
+                .iter()
+                .map(|m| m.pred_start)
+                .min()
+                .ok_or(ProtoError::Invalid("empty LGBM fold models"))?;
             let projection = qsuite_combine::Projection {
                 preprocess: *preprocess,
                 sampling: sampling.clone(),
                 signal_ema_halflife: *signal_ema_halflife,
             };
-            let signals = if signal_ema_halflife.is_some()
+            let mut signals = if signal_ema_halflife.is_some()
                 && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
             {
                 let mut pred_eval = eval.clone();
@@ -168,6 +173,9 @@ fn dedup_panel_and_fp(
                     || stop.load(Ordering::Acquire),
                 )?
             };
+            if clip_pre_fold {
+                signals.retain(|&date, _| date >= earliest);
+            }
             let values = signal_matrix(&ctx, signals);
             (ctx, values)
         }
@@ -398,6 +406,7 @@ impl KernelSession<'_> {
                                     &source,
                                     &blobs,
                                     library.as_deref(),
+                                    false,
                                     stop,
                                 )?
                                 .1
@@ -439,6 +448,7 @@ impl KernelSession<'_> {
                     &candidate,
                     &blobs,
                     library.as_deref(),
+                    false,
                     stop,
                 )?;
                 let (rows, _) = self.pool.evaluate_cancellable(
@@ -454,6 +464,7 @@ impl KernelSession<'_> {
                             &source,
                             &blobs,
                             library.as_deref(),
+                            false,
                             stop,
                         )?;
                         check_stop(stop)?;
@@ -462,6 +473,101 @@ impl KernelSession<'_> {
                 );
                 check_stop(stop)?;
                 EvalGruResponse::Exact(rows.into_iter().collect::<Result<_, _>>()?)
+            }
+            GruEvalTask::CorrMatrix { queries, targets } => {
+                let has_gru = queries
+                    .iter()
+                    .chain(targets.iter())
+                    .any(|(_, s)| matches!(s, WireBacktestFactorSource::Gru { .. }));
+                let _lease = if has_gru {
+                    Some(self.lease_external(1, stop)?)
+                } else {
+                    None
+                };
+                let base = sessions
+                    .open()
+                    .prepare_shared(&eval.data_request(0, FieldSet::new())?)?;
+                let mut seen = HashSet::new();
+                let mut unique_sources = Vec::new();
+                for (id, source) in queries.iter().chain(targets.iter()) {
+                    if seen.insert(*id) {
+                        unique_sources.push((*id, source.clone()));
+                    }
+                }
+                let (panel_rows, _) = self.pool.evaluate_cancellable(
+                    unique_sources,
+                    stop,
+                    move |(id, source), stop| -> Result<_, ProtoError> {
+                        let mut data = sessions.open();
+                        let (panel, _) = dedup_panel_and_fp(
+                            &mut data,
+                            &base,
+                            &eval,
+                            &fp,
+                            &source,
+                            &blobs,
+                            library.as_deref(),
+                            true,
+                            stop,
+                        )?;
+                        Ok((id, panel))
+                    },
+                );
+                check_stop(stop)?;
+                let mut panels = HashMap::with_capacity(panel_rows.len());
+                for row in panel_rows {
+                    let (id, panel) = row?;
+                    panels.insert(id, panel);
+                }
+                let pairs: Vec<(i64, i64)> = if targets.is_empty() {
+                    let mut out = Vec::new();
+                    for (i, (left_id, _)) in queries.iter().enumerate() {
+                        for (right_id, _) in &queries[i..] {
+                            out.push((*left_id, *right_id));
+                        }
+                    }
+                    out
+                } else {
+                    let mut out = Vec::new();
+                    for (q_id, _) in &queries {
+                        for (t_id, _) in &targets {
+                            if q_id != t_id {
+                                out.push((*q_id, *t_id));
+                            }
+                        }
+                    }
+                    out
+                };
+                let panels = Arc::new(panels);
+                let (corr_rows, _) = self.pool.evaluate_cancellable(
+                    pairs,
+                    stop,
+                    move |(left_id, right_id), stop| -> Result<_, ProtoError> {
+                        check_stop(stop)?;
+                        let left = panels
+                            .get(&left_id)
+                            .ok_or(ProtoError::Invalid("missing left correlation panel"))?;
+                        let right = panels
+                            .get(&right_id)
+                            .ok_or(ProtoError::Invalid("missing right correlation panel"))?;
+                        let res = left.correlate_signed_strict(right_id, right)?;
+                        let mean_rank_corr = if left_id == right_id {
+                            (res.overlap_days > 0).then_some(1.0)
+                        } else if res.overlap_days > 0 && res.mean_rank_corr.is_finite() {
+                            Some(res.mean_rank_corr.clamp(-1.0, 1.0))
+                        } else {
+                            None
+                        };
+                        Ok(SignedCorrPair {
+                            left_id,
+                            right_id,
+                            mean_rank_corr,
+                            overlap_days: res.overlap_days,
+                        })
+                    },
+                );
+                check_stop(stop)?;
+                EvalGruResponse::CorrPairs(corr_rows.into_iter().collect::<Result<_, _>>()?)
             }
         };
         check_stop(stop)?;

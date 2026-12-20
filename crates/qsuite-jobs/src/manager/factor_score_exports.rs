@@ -121,7 +121,7 @@ fn export_status_str(task_status: &str) -> String {
     }
 }
 
-fn parse_iso_date(field: &str, raw: &str) -> Result<TradeDate> {
+pub(super) fn parse_iso_date(field: &str, raw: &str) -> Result<TradeDate> {
     raw.trim()
         .parse()
         .map_err(|_| JobsError::Invalid(format!("invalid {field}: {raw:?}")))
@@ -133,7 +133,7 @@ fn is_expired(expires_at: &str) -> bool {
         .unwrap_or(true)
 }
 
-fn factor_version_hash(detail: &FactorDetail) -> Result<String> {
+pub(super) fn factor_version_hash(detail: &FactorDetail) -> Result<String> {
     match detail.factor.kind {
         FactorKind::Expr => Ok(detail.factor.expr_hash.clone()),
         FactorKind::Lgbm => detail
@@ -155,6 +155,15 @@ fn build_wire_source(
     blobs: &mut Vec<u8>,
 ) -> Result<WireBacktestFactorSource> {
     let mut blob_index = HashMap::new();
+    build_wire_source_with_index(detail, blobs_dir, blobs, &mut blob_index)
+}
+
+pub(super) fn build_wire_source_with_index(
+    detail: FactorDetail,
+    blobs_dir: &Path,
+    blobs: &mut Vec<u8>,
+    blob_index: &mut HashMap<String, qsuite_worker_proto::BlobRef>,
+) -> Result<WireBacktestFactorSource> {
     match detail.factor.kind {
         FactorKind::Expr => Ok(WireBacktestFactorSource::Expr {
             expr_toml: detail.factor.expr_toml,
@@ -167,7 +176,7 @@ fn build_wire_source(
             let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
             verify_blob_sha256(&blob, &model_sha256)
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
-            let model_blob = attach_dedup_blob(blobs, &mut blob_index, &model_sha256, &blob)
+            let model_blob = attach_dedup_blob(blobs, blob_index, &model_sha256, &blob)
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
             Ok(WireBacktestFactorSource::Lgbm {
                 preprocess: spec.combine_config.preprocess,
@@ -199,7 +208,7 @@ fn build_wire_source(
             let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
             verify_blob_sha256(&blob, &model_sha256)
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
-            let model_blob = attach_dedup_blob(blobs, &mut blob_index, &model_sha256, &blob)
+            let model_blob = attach_dedup_blob(blobs, blob_index, &model_sha256, &blob)
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
             Ok(WireBacktestFactorSource::Gru {
                 spec_hash: detail.factor.expr_hash,

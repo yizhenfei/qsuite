@@ -110,7 +110,7 @@ fn load_factor_eval_row(
              FROM study_factor_eval_tasks e
              JOIN tasks t USING(task_id)
              WHERE e.task_id = ?1 AND e.study_id = ?2 AND e.segment_seq <= ?3
-               AND COALESCE(json_extract(e.request_json, '$.kind'), '') != 'score_export'",
+               AND COALESCE(json_extract(e.request_json, '$.kind'), '') NOT IN ('score_export', 'factor_corr')",
             params![task_id, study_id, max_segment_seq],
             |r| {
                 Ok((
@@ -384,23 +384,29 @@ impl JobManager {
                 Ok((study_id, segment_seq, factor_id, request_json))
             })
             .await?;
-        let is_score_export = serde_json::from_str::<serde_json::Value>(&request_json)
+        let task_kind = serde_json::from_str::<serde_json::Value>(&request_json)
             .ok()
-            .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
-            .as_deref()
-            == Some("score_export");
-        if is_score_export {
-            return self
-                .run_factor_score_export(
-                    task_id,
-                    study_id,
-                    segment_seq,
-                    factor_id,
-                    request_json,
-                    ctx,
-                    shutdown,
-                )
-                .await;
+            .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned));
+        match task_kind.as_deref() {
+            Some("score_export") => {
+                return self
+                    .run_factor_score_export(
+                        task_id,
+                        study_id,
+                        segment_seq,
+                        factor_id,
+                        request_json,
+                        ctx,
+                        shutdown,
+                    )
+                    .await;
+            }
+            Some("factor_corr") => {
+                return self
+                    .run_factor_corr(task_id, study_id, segment_seq, request_json, ctx, shutdown)
+                    .await;
+            }
+            _ => {}
         }
         let spec: FactorEvalTaskSpec = serde_json::from_str(&request_json)?;
 

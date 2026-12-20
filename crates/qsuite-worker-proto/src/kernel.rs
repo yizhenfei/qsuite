@@ -2111,6 +2111,25 @@ pub fn estimate_eval_gru_private_bytes(
             let phase_peak = cand_recompute.max(concurrent_hist);
             checked_add(rank_panel, phase_peak, "exact_total")?
         }
+        GruEvalTask::CorrMatrix { queries, targets } => {
+            let mut seen = HashSet::new();
+            let mut source_peaks = Vec::new();
+            let mut unique_count = 0u64;
+            for (id, src) in queries.iter().chain(targets.iter()) {
+                if seen.insert(*id) {
+                    unique_count += 1;
+                    source_peaks.push(estimate_source_recompute_bytes(src, days, securities)?);
+                }
+            }
+            source_peaks.sort_unstable_by(|a, b| b.cmp(a));
+            let mut concurrent = 0u64;
+            for p in source_peaks.into_iter().take(par as usize) {
+                concurrent = checked_add(concurrent, p, "corr_matrix_concurrent")?;
+            }
+            let all_panels = checked_mul(unique_count, rank_panel, "corr_matrix_panels")?;
+            let corr_ws = checked_mul(par, rank_panel, "corr_matrix_ws")?;
+            checked_add(all_panels, concurrent.max(corr_ws), "corr_matrix_total")?
+        }
     };
     checked_add(blob_once, peak, "eval_gru_with_blobs")
 }

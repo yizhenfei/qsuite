@@ -1782,3 +1782,264 @@ async fn factor_score_export_isolation_bit_exact_and_cli() {
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn declarative_factor_set_and_exact_corr_cli_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let dates = market_fixture(&layout, 10, false);
+    let mut cfg = JobsConfig::new(layout.clone());
+    cfg.max_concurrent_jobs = 0;
+    cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        heartbeat_interval_secs: 1,
+        heartbeat_timeout_secs: 8,
+        ..Default::default()
+    });
+    let worker_bin = build_bin("qworker");
+    let qsuite_bin = build_bin("qsuite");
+    cfg.qworker_bin = worker_bin.clone();
+    let manager = JobManager::new(cfg).unwrap();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(shutdown).await }
+    });
+    let router = build_router(manager.clone(), dir.path().join("web"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while manager.cluster_status().worker_server_addr.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker server failed to bind"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut worker = remote(&manager, &worker_bin);
+
+    let study_id = study(&router, "corr-study", &dates).await;
+    let other_study_id = study(&router, "other-corr-study", &dates).await;
+    let fs = FactorStore::open_cli_default(manager.layout().db_path());
+    let add_eval = |sid: i64, name: &str, expr: &str, margin: f64| {
+        let f = fs
+            .create_factor_in_study(
+                sid,
+                CreateFactorInput {
+                    name: Some(name),
+                    expr_toml: expr,
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+        let conn = rusqlite::Connection::open(manager.layout().db_path()).unwrap();
+        let now = "2024-01-01T00:00:00Z";
+        conn.execute(
+            "UPDATE study_factors SET status = 'evaluated', updated_at = ?1 WHERE study_id = ?2 AND factor_id = ?3",
+            rusqlite::params![now, sid, f.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO factor_evals(factor_id, eval_config_hash, data_latest_date, start_date, end_date, trading_days, universe, benchmark, min_list_days, neutralize, exec_price, truncation, decay, booksize, ic_horizon, param_overrides_json, ic_periods, ir, fitness, rank_ic_mean, rank_ic_ir, excess_pnl, total_excess_return, ann_excess_return, ann_raw_return, max_drawdown, max_dd_days, win_days_ratio, avg_long_count, avg_pool_count, limit_up_blocked_count, limit_up_blocked_ratio, limit_down_blocked_count, suspended_blocked_count, two_sided_turnover, margin_bps, detail_json, evaluated_at)
+             VALUES (?1, ?2, ?4, ?3, ?4, 10, 'all-a', '000300.SH', 60, 'market', 'open', 0.08, 0, 1.0, 1, '{}', 10, 1.5, 1.2, 0.05, 0.4, 0.0, 0.0, 0.1, 0.1, 0.0, 0, 0.5, 5.0, 10.0, 0, 0.0, 0, 0, 0.2, ?5, '{}', ?6)",
+            rusqlite::params![f.id, f.expr_hash, dates[0].to_string(), dates[20].to_string(), margin, now],
+        )
+        .unwrap();
+        let eval_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO study_segment_evals(study_id, segment_seq, factor_id, eval_id) VALUES (?1, 1, ?2, ?3)",
+            rusqlite::params![sid, f.id, eval_id],
+        )
+        .unwrap();
+        f.id
+    };
+
+    let f_close = add_eval(study_id, "close_f", "[steps]\noutput = 'close'", 30.0);
+    let f_neg = add_eval(study_id, "neg_close_f", "[steps]\noutput = '-close'", 20.0);
+    let f_const = add_eval(
+        study_id,
+        "const_f",
+        "[steps]\noutput = 'close / close'",
+        10.0,
+    );
+    let f_open = add_eval(study_id, "open_f", "[steps]\noutput = 'open'", 5.0);
+    let other_f = add_eval(other_study_id, "other_f", "[steps]\noutput = 'high'", 15.0);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let router = router.clone();
+        async move { axum::serve(listener, router).await.unwrap() }
+    });
+    let url = format!("http://{addr}");
+
+    let eval_count_before: i64 = rusqlite::Connection::open(manager.layout().db_path())
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM factor_evals", [], |r| r.get(0))
+        .unwrap();
+
+    // 1. Declarative exact orthogonal factor set via live CLI (--spec --wait)
+    let run_cli = |args: Vec<String>| {
+        let bin = qsuite_bin.clone();
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(bin).args(args).output().unwrap()
+        })
+    };
+    let created = run_cli(vec![
+        "--url".into(),
+        url.clone(),
+        "--study".into(),
+        study_id.to_string(),
+        "--poll-ms".into(),
+        "100".into(),
+        "--json".into(),
+        "factor-set".into(),
+        "create".into(),
+        "--name".into(),
+        "orth-set".into(),
+        "--spec".into(),
+        r#"{"priority":"margin","max_abs_rank_corr":0.8,"max_factors":2}"#.into(),
+        "--wait".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(
+        created.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&created.stdout),
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let created_json: Value = serde_json::from_slice(&created.stdout).unwrap();
+    assert_eq!(created_json["status"], "ready");
+    assert_eq!(created_json["segment_seq"], 1);
+    assert_eq!(created_json["spec"]["exact_orthogonal"], true);
+    assert_eq!(created_json["spec"]["priority"], "margin");
+    let set_id = created_json["id"].as_i64().unwrap();
+    let members: Vec<i64> = created_json["factor_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    // close_f kept first; neg_close_f and open_f folded (|corr| > 0.8); const_f rejected (0 overlap, not folded)
+    assert!(members.contains(&f_close));
+    assert!(!members.contains(&f_neg));
+    assert!(!members.contains(&f_const));
+    assert!(!members.contains(&f_open));
+    assert_eq!(created_json["folded_count"], 2);
+
+    // 2. Matrix corr mode via live CLI (identical, negated, constant)
+    let corr_out = run_cli(vec![
+        "--url".into(),
+        url.clone(),
+        "--study".into(),
+        study_id.to_string(),
+        "--poll-ms".into(),
+        "100".into(),
+        "--json".into(),
+        "factor".into(),
+        "corr".into(),
+        "--factors".into(),
+        format!("{f_close},{f_neg},{f_const}"),
+    ])
+    .await
+    .unwrap();
+    assert!(
+        corr_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&corr_out.stdout),
+        String::from_utf8_lossy(&corr_out.stderr)
+    );
+    let corr_json: Value = serde_json::from_slice(&corr_out.stdout).unwrap();
+    let task_id = corr_json["task_id"].as_i64().unwrap();
+    let mat = corr_json["result"]["corr"].as_array().unwrap();
+    assert!((mat[0][0].as_f64().unwrap() - 1.0).abs() < 1e-12);
+    assert!((mat[0][1].as_f64().unwrap() + 1.0).abs() < 1e-12);
+    assert!((mat[1][0].as_f64().unwrap() + 1.0).abs() < 1e-12);
+    assert!(mat[0][2].is_null());
+    assert!(mat[2][2].is_null());
+
+    // Corr query must NOT leak into /factor-evals or write factor_evals table
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{study_id}/factor-evals/fe_{task_id}"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let eval_count_after: i64 = rusqlite::Connection::open(manager.layout().db_path())
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM factor_evals", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(eval_count_before, eval_count_after);
+
+    // 3. Against-set nearest neighbor excludes self
+    let nn_out = run_cli(vec![
+        "--url".into(),
+        url.clone(),
+        "--study".into(),
+        study_id.to_string(),
+        "--poll-ms".into(),
+        "100".into(),
+        "--json".into(),
+        "factor".into(),
+        "corr".into(),
+        "--factors".into(),
+        format!("{f_close},{f_neg}"),
+        "--against-set".into(),
+        set_id.to_string(),
+    ])
+    .await
+    .unwrap();
+    assert!(
+        nn_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&nn_out.stdout),
+        String::from_utf8_lossy(&nn_out.stderr)
+    );
+    let nn_json: Value = serde_json::from_slice(&nn_out.stdout).unwrap();
+    let neighbors = nn_json["result"]["neighbors"].as_array().unwrap();
+    // f_close is in set_id -> must exclude itself!
+    assert_ne!(neighbors[0]["nearest_factor_id"].as_i64(), Some(f_close));
+    // f_neg has |corr| == 1.0 with f_close
+    assert_eq!(neighbors[1]["nearest_factor_id"].as_i64(), Some(f_close));
+    assert!((neighbors[1]["max_abs_corr"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+
+    // 4. Reject unlocked segment, cross-study factor, and 201 IDs
+    let _ = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-corrs"),
+        Some(json!({"factor_ids": [f_close], "segment_seq": 2})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let _ = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-corrs"),
+        Some(json!({"factor_ids": [other_f]})),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let too_many: Vec<i64> = (1..=201).collect();
+    let _ = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-corrs"),
+        Some(json!({"factor_ids": too_many})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let _ = f_open;
+
+    server.abort();
+    let _ = worker.kill().await;
+    let _ = worker.wait().await;
+    stop.send_replace(true);
+    scheduler.await.unwrap().unwrap();
+}

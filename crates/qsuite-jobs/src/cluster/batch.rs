@@ -505,6 +505,10 @@ fn validate_pair(
                 | (GruEvalTask::Evaluate(_), EvalGruResponse::Evaluated(_))
                 | (GruEvalTask::Screen { .. }, EvalGruResponse::Screened(_))
                 | (GruEvalTask::Exact { .. }, EvalGruResponse::Exact(_))
+                | (
+                    GruEvalTask::CorrMatrix { .. },
+                    EvalGruResponse::CorrPairs(_)
+                )
         ),
         (RunCombine(_), CombineCompleted(o)) => {
             let model = o.model_blob.bytes(&o.blobs)?;

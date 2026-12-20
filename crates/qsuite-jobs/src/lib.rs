@@ -23,9 +23,10 @@ pub use mining_defaults::MiningDefaults;
 pub use config::JobsConfig;
 pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs, preview_job_logs_in};
 pub use manager::{
-    CombineRunListFilter, FactorEvalJobRecord, FactorEvalOverrides, FactorScoreExportRecord,
-    GruLiveProgress, JobManager, LogChunk, ProviderKeyStatus, ScoreExportChunkRead, ServiceStatus,
-    SiteSettings, SiteSettingsValues, StartGruRun, SubmitFactorEval, SubmitFactorScoreExport,
+    CombineRunListFilter, FactorCorrNeighbor, FactorCorrRecord, FactorCorrResult,
+    FactorEvalJobRecord, FactorEvalOverrides, FactorScoreExportRecord, GruLiveProgress, JobManager,
+    LogChunk, ProviderKeyStatus, ScoreExportChunkRead, ServiceStatus, SiteSettings,
+    SiteSettingsValues, StartGruRun, SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport,
     UpdateSiteSettingsInput,
 };
 pub use store::{

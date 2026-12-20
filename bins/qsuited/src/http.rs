@@ -170,6 +170,18 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
             "/studies/{target}/factor-score-exports/{export_id}/chunks/{part}",
             get(research::score_export_chunk),
         )
+        .route(
+            "/studies/{target}/factor-corrs",
+            post(research::submit_factor_corr),
+        )
+        .route(
+            "/studies/{target}/factor-corrs/{corr_id}",
+            get(research::get_factor_corr),
+        )
+        .route(
+            "/studies/{target}/factor-corrs/{corr_id}/cancel",
+            post(research::cancel_factor_corr),
+        )
         .route("/factors/{target}", get(get_factor).put(update_factor))
         .route("/mining/universes", get(universes::list))
         .route("/mining/benchmarks", get(universes::benchmarks))

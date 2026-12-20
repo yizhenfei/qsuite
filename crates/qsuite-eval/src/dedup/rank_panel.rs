@@ -268,6 +268,89 @@ impl DedupRankPanel {
             }
         }
     }
+
+    pub fn correlate_signed_strict(
+        &self,
+        id: i64,
+        other: &Self,
+    ) -> Result<ExactCorrResult, EvalError> {
+        use Representation::{Dense, Raw};
+        let valid = |p: &Self| !matches!(&p.0,Raw(raw) if raw.row_offsets.len()!=raw.day_count()+1);
+        if self.dates() != other.dates() || !valid(self) || !valid(other) {
+            return Err(EvalError::InvalidConfig(
+                "neutralized panel dates and rows must align".into(),
+            ));
+        }
+        let finalize = |mut res: ExactCorrResult| {
+            if res.overlap_days == 0 {
+                res.mean_rank_corr = f64::NAN;
+                res.abs_mean_rank_corr = f64::NAN;
+                res.avg_overlap_securities = 0.0;
+            }
+            res
+        };
+        match (&self.0, &other.0) {
+            (Raw(a), Raw(b)) => crate::dedup::exact_rank_corr_strict(id, a, b),
+            (Dense(a), Dense(b)) => {
+                let mut left = Ranks::new(a.width);
+                let mut right = Ranks::new(b.width);
+                Ok(finalize(aggregate(id, a.dates.len(), |day| {
+                    let x = a.row(day);
+                    let y = b.row(day);
+                    left.reset();
+                    right.reset();
+                    for (&i, &j) in x.iter().zip(y) {
+                        if i != MISSING && j != MISSING {
+                            left.push(i);
+                            right.push(j);
+                        }
+                    }
+                    let n = left.indices.len();
+                    if n < 2 {
+                        return None;
+                    }
+                    let r = crate::metrics::pearson_strict(
+                        left.values(a.members[day]),
+                        right.values(b.members[day]),
+                    )?;
+                    Some((n, r))
+                })))
+            }
+            (Raw(raw), Dense(dense)) | (Dense(dense), Raw(raw)) => {
+                let mut x = Vec::new();
+                let mut y = Vec::new();
+                let mut corr = RankCorrelation::default();
+                let reverse = matches!(self.0, Dense(_));
+                Ok(finalize(aggregate(id, dense.dates.len(), |day| {
+                    let (cols, values) = raw.row(day);
+                    let codes = dense.row(day);
+                    x.clear();
+                    y.clear();
+                    let mut next = 0;
+                    for (&col, &v) in cols.iter().zip(values) {
+                        let i = col as usize;
+                        if i < next {
+                            continue;
+                        }
+                        let Some(&code) = codes.get(i) else {
+                            break;
+                        };
+                        next = i + 1;
+                        if code != MISSING {
+                            x.push(v);
+                            y.push(f64::from(code));
+                        }
+                    }
+                    let n = x.len();
+                    if n < 2 {
+                        return None;
+                    }
+                    let (left, right) = if reverse { (&y, &x) } else { (&x, &y) };
+                    Some((n, corr.correlation_strict(left, right)?))
+                })))
+            }
+        }
+    }
 }
 
 fn aggregate(
@@ -531,5 +614,69 @@ mod tests {
         let b = DedupRankPanel::new(Arc::new(invalid));
         assert!(a.correlate(1, &b).is_err());
         assert!(b.correlate(1, &b).is_err());
+    }
+
+    #[test]
+    fn correlate_signed_strict_handles_sign_constant_ties_and_partial_overlap() {
+        // Day 0: identical (+1), Day 1: ties (1, 1, 3), Day 2: constant (skipped)
+        let a = DedupRankPanel::new(panel(
+            4,
+            vec![
+                vec![(0, 1.0), (1, 2.0), (2, 3.0), (3, 4.0)],
+                vec![(0, 1.0), (1, 1.0), (2, 3.0), (3, 4.0)],
+                vec![(0, 5.0), (1, 5.0), (2, 5.0)],
+            ],
+        ));
+        let neg_a = DedupRankPanel::new(panel(
+            4,
+            vec![
+                vec![(0, -1.0), (1, -2.0), (2, -3.0), (3, -4.0)],
+                vec![(0, -1.0), (1, -1.0), (2, -3.0), (3, -4.0)],
+                vec![(0, -5.0), (1, -5.0), (2, -5.0)],
+            ],
+        ));
+        let constant = DedupRankPanel::new(panel(
+            4,
+            vec![
+                vec![(0, 2.0), (1, 2.0), (2, 2.0)],
+                vec![(0, 2.0), (1, 2.0), (2, 2.0)],
+                vec![(0, 2.0), (1, 2.0), (2, 2.0)],
+            ],
+        ));
+        let partial = DedupRankPanel::new(panel(
+            4,
+            vec![
+                vec![(0, 10.0)], // <2 overlap -> skipped
+                vec![(0, 1.0), (1, 2.0), (2, 3.0), (3, 4.0)],
+                vec![(0, 1.0), (1, 2.0), (2, 3.0), (3, 4.0)],
+            ],
+        ));
+        // Orthogonal: symmetric V-shape vs monotone on 3 points
+        let mono = DedupRankPanel::new(panel(3, vec![vec![(0, 1.0), (1, 2.0), (2, 3.0)]]));
+        let vshape = DedupRankPanel::new(panel(3, vec![vec![(0, 1.0), (1, 0.0), (2, 1.0)]]));
+
+        let self_res = a.correlate_signed_strict(1, &a).unwrap();
+        assert_eq!(self_res.overlap_days, 2);
+        assert!((self_res.mean_rank_corr - 1.0).abs() < 1e-12);
+
+        let neg_res = a.correlate_signed_strict(2, &neg_a).unwrap();
+        assert_eq!(neg_res.overlap_days, 2);
+        assert!((neg_res.mean_rank_corr + 1.0).abs() < 1e-12);
+
+        let const_res = a.correlate_signed_strict(3, &constant).unwrap();
+        assert_eq!(const_res.overlap_days, 0);
+        assert!(const_res.mean_rank_corr.is_nan());
+
+        let const_self = constant.correlate_signed_strict(3, &constant).unwrap();
+        assert_eq!(const_self.overlap_days, 0);
+        assert!(const_self.mean_rank_corr.is_nan());
+
+        let ortho_res = mono.correlate_signed_strict(4, &vshape).unwrap();
+        assert_eq!(ortho_res.overlap_days, 1);
+        assert!(ortho_res.mean_rank_corr.abs() < 1e-12);
+
+        let part_res = a.correlate_signed_strict(5, &partial).unwrap();
+        assert_eq!(part_res.overlap_days, 1);
+        assert!(part_res.mean_rank_corr > 0.9);
     }
 }

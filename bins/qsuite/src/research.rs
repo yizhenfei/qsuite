@@ -110,6 +110,15 @@ pub enum Factor {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Compute exact full-segment cross-sectional Spearman rank correlations.
+    Corr {
+        #[arg(long, value_delimiter = ',', required = true)]
+        factors: Vec<i64>,
+        #[arg(long)]
+        against_set: Option<i64>,
+        #[arg(long)]
+        segment: Option<i32>,
+    },
 }
 fn input(file: PathBuf) -> Result<String> {
     Ok(if file == Path::new("-") {
@@ -284,6 +293,25 @@ impl Factor {
                 format.as_deref(),
                 &out,
             ),
+            Self::Corr {
+                factors,
+                against_set,
+                segment,
+            } => {
+                validate_corr_factor_ids(&factors)?;
+                let root = c.cfg.study_path(None)?;
+                let path = format!("{root}/factor-corrs");
+                let job = c.post(
+                    &path,
+                    compact(json!({
+                        "factor_ids": factors,
+                        "segment_seq": segment,
+                        "against_set_id": against_set,
+                    })),
+                )?;
+                let corr_id = required(&job, "corr_id")?.to_owned();
+                c.poll(&format!("{path}/{corr_id}"), job)
+            }
             Self::Status {
                 target,
                 status,
@@ -502,8 +530,12 @@ pub enum FactorSet {
     Create {
         #[arg(long)]
         name: String,
-        #[arg(long, value_delimiter = ',', required = true)]
+        #[arg(long, value_delimiter = ',', conflicts_with = "spec")]
         factors: Vec<i64>,
+        #[arg(long, value_parser = parse_json, conflicts_with = "factors")]
+        spec: Option<Value>,
+        #[arg(long)]
+        wait: bool,
         #[arg(long)]
         description: Option<String>,
     },
@@ -523,15 +555,48 @@ impl FactorSet {
             Self::Create {
                 name,
                 factors,
+                spec,
+                wait,
                 description,
-            } => c.post(
-                &path,
-                json!({
-                    "name": name,
-                    "factor_ids": factors,
-                    "description": description.unwrap_or_default()
-                }),
-            ),
+            } => {
+                let body = match (factors.is_empty(), spec) {
+                    (false, None) => json!({
+                        "name": name,
+                        "factor_ids": factors,
+                        "description": description.unwrap_or_default()
+                    }),
+                    (true, Some(mut spec)) => {
+                        let obj = spec.as_object_mut().ok_or("--spec must be a JSON object")?;
+                        if let Some(flag) = obj.get("exact_orthogonal")
+                            && flag.as_bool() != Some(true)
+                        {
+                            return Err("spec.exact_orthogonal must be true".into());
+                        }
+                        obj.insert("exact_orthogonal".into(), json!(true));
+                        json!({
+                            "name": name,
+                            "source_kind": "derived",
+                            "description": description.unwrap_or_default(),
+                            "spec": spec,
+                        })
+                    }
+                    (true, None) => {
+                        return Err("one of --factors or --spec is required".into());
+                    }
+                    (false, Some(_)) => {
+                        return Err("--factors and --spec are mutually exclusive".into());
+                    }
+                };
+                let created = c.post(&path, body)?;
+                if wait && created["status"].as_str() != Some("ready") {
+                    let set_id = id(&created, "id")?;
+                    c.poll(&format!("{path}/{set_id}"), created).map_err(|e| {
+                        format!("factor set #{set_id} wait ended ({e}); task remains on server, inspect with `qsuite factor-set show {set_id}`").into()
+                    })
+                } else {
+                    Ok(created)
+                }
+            }
         }
     }
 }
@@ -609,6 +674,22 @@ impl Combine {
 
 fn parse_json(s: &str) -> serde_json::Result<Value> {
     serde_json::from_str(s)
+}
+
+fn validate_corr_factor_ids(ids: &[i64]) -> Result<()> {
+    if ids.is_empty() || ids.len() > 200 {
+        return Err("--factors must contain between 1 and 200 positive factor IDs".into());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if id <= 0 {
+            return Err("--factors must contain only positive integers".into());
+        }
+        if !seen.insert(id) {
+            return Err(format!("duplicate factor id {id} in --factors").into());
+        }
+    }
+    Ok(())
 }
 
 fn resolve_export_format(out: &Path, explicit: Option<&str>) -> Result<&'static str> {
@@ -848,5 +929,44 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn factor_set_create_and_corr_cli_bounds() {
+        assert!(
+            Cli::try_parse_from([
+                "qsuite",
+                "factor-set",
+                "create",
+                "--name",
+                "s1",
+                "--factors",
+                "1,2",
+                "--spec",
+                "{}",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "qsuite",
+                "factor-set",
+                "create",
+                "--name",
+                "s2",
+                "--spec",
+                r#"{"combine_op":"diff","priority":"margin"}"#,
+                "--wait",
+            ])
+            .is_ok()
+        );
+        assert!(validate_corr_factor_ids(&[]).is_err());
+        assert!(validate_corr_factor_ids(&[0]).is_err());
+        assert!(validate_corr_factor_ids(&[-1]).is_err());
+        assert!(validate_corr_factor_ids(&[1, 1]).is_err());
+        let too_many: Vec<i64> = (1..=201).collect();
+        assert!(validate_corr_factor_ids(&too_many).is_err());
+        let max_ok: Vec<i64> = (1..=200).collect();
+        assert!(validate_corr_factor_ids(&max_ok).is_ok());
     }
 }

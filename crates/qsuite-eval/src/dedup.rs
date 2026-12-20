@@ -811,6 +811,68 @@ pub fn exact_rank_corr(
     })
 }
 
+pub(crate) fn exact_rank_corr_strict(
+    id: i64,
+    a: &NeutralizedPanel,
+    b: &NeutralizedPanel,
+) -> Result<ExactCorrResult, EvalError> {
+    if a.dates != b.dates
+        || a.day_count() + 1 != a.row_offsets.len()
+        || b.day_count() + 1 != b.row_offsets.len()
+    {
+        return Err(EvalError::InvalidConfig(
+            "neutralized panel dates and rows must align".into(),
+        ));
+    }
+    let (mut sum, mut overlap_days, mut overlap_securities) = (0.0, 0, 0);
+    let mut correlation = RankCorrelation::default();
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    for day in 0..a.day_count() {
+        let (a_row, a_values) = a.row(day);
+        let (b_row, b_values) = b.row(day);
+        x.clear();
+        y.clear();
+        let (mut i, mut j) = (0, 0);
+        while let (Some(&a_index), Some(&b_index)) = (a_row.get(i), b_row.get(j)) {
+            match a_index.cmp(&b_index) {
+                Ordering::Less => i += 1,
+                Ordering::Greater => j += 1,
+                Ordering::Equal => {
+                    x.push(a_values[i]);
+                    y.push(b_values[j]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        if x.len() >= 2
+            && let Some(r) = correlation.correlation_strict(&x, &y)
+        {
+            sum += r;
+            overlap_days += 1;
+            overlap_securities += x.len();
+        }
+    }
+    if overlap_days == 0 {
+        return Ok(ExactCorrResult {
+            id,
+            mean_rank_corr: f64::NAN,
+            abs_mean_rank_corr: f64::NAN,
+            overlap_days: 0,
+            avg_overlap_securities: 0.0,
+        });
+    }
+    let days = overlap_days as f64;
+    let mean_rank_corr = sum / days;
+    Ok(ExactCorrResult {
+        id,
+        mean_rank_corr,
+        abs_mean_rank_corr: mean_rank_corr.abs(),
+        overlap_days,
+        avg_overlap_securities: overlap_securities as f64 / days,
+    })
+}
+
 fn neutralized_values(
     obs: &crate::universe::Observation<'_>,
     mode: NeutralizeMode,

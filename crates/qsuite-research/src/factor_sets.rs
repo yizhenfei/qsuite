@@ -318,6 +318,266 @@ impl<'a> Representatives<'a> {
     }
 }
 
+const EXACT_ORTH_WAVE: usize = 24;
+const EXACT_ORTH_TARGET_CHUNK: usize = 64;
+
+fn corr_pair_key(a: i64, b: i64) -> (i64, i64) {
+    (a.min(b), a.max(b))
+}
+
+fn dispatch_corr_matrix(
+    backend: &mut dyn KernelBackend,
+    prepared: &PrepareSeedEvalOutput,
+    queries: Vec<(i64, WireBacktestFactorSource)>,
+    targets: Vec<(i64, WireBacktestFactorSource)>,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<SignedCorrPair>> {
+    let req = ComputeRequest::EvalGru(EvalGruRequest {
+        eval: prepared.eval.clone(),
+        fp: FingerprintConfig::default(),
+        task: GruEvalTask::CorrMatrix { queries, targets },
+        blobs: Vec::new(),
+    });
+    let ComputeResponse::EvalGru(out) = compute(backend, req, stop)? else {
+        return Err(invalid("expected EvalGru response for CorrMatrix"));
+    };
+    let EvalGruResponse::CorrPairs(pairs) = *out else {
+        return Err(invalid("expected EvalGruResponse::CorrPairs"));
+    };
+    Ok(pairs)
+}
+
+fn execute_exact_orthogonal(
+    store: &FactorStore,
+    task_id: i64,
+    plan: FactorSetBuildPlan,
+    backend: &mut dyn KernelBackend,
+    stop: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
+) -> Result<Option<StudyFactorSetDetail>> {
+    check_stop(stop)?;
+    let limit = plan
+        .spec
+        .max_abs_rank_corr
+        .ok_or_else(|| invalid("missing max_abs_rank_corr"))?;
+    let max_factors = plan.spec.max_factors;
+    let prepared = prepare_seed_eval(&plan.study, plan.segment_seq, backend, stop)?;
+    let mut compiled = Vec::with_capacity(plan.candidates.len());
+    for c in plan.candidates {
+        check_stop(stop)?;
+        let checked = compile(&c.expr_toml).map_err(FactorStoreError::Factor)?;
+        compiled.push(Candidate {
+            id: c.factor_id,
+            expr: c.expr_toml,
+            hash: checked.expr_hash,
+            warmup: checked.warmup_days,
+        });
+    }
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(&(
+        "exact_orthogonal",
+        plan.study.id,
+        plan.set_id,
+        plan.segment_seq,
+        &plan.spec,
+        &prepared.eval_config_hash,
+        &prepared.fp_config_hash,
+        &prepared.panel_scope,
+    ))?);
+    for candidate in &compiled {
+        digest.update(candidate.id.to_le_bytes());
+        digest.update(candidate.hash.as_bytes());
+    }
+    let digest = format!("{:x}", digest.finalize());
+    let expr_by_id: HashMap<i64, &str> = compiled.iter().map(|c| (c.id, c.expr.as_str())).collect();
+    let mut kept: Vec<(i64, usize)> = Vec::new();
+    let mut exact_pairs = 0usize;
+    let mut offset = 0usize;
+    let mut commit_seq = plan.commit_seq;
+    let restore = |saved: &FactorSetProgress,
+                   kept: &mut Vec<(i64, usize)>,
+                   exact_pairs: &mut usize|
+     -> Result<usize> {
+        let bad = || invalid("factor set checkpoint does not match candidates");
+        if saved.input_digest != digest || saved.processed > compiled.len() {
+            return Err(bad());
+        }
+        if max_factors.is_some_and(|m| saved.representatives.len() > m) {
+            return Err(bad());
+        }
+        let mut ordered = compiled[..saved.processed].iter();
+        let mut count = 0usize;
+        kept.clear();
+        for &(id, folded) in &saved.representatives {
+            ordered.find(|c| c.id == id).ok_or_else(bad)?;
+            count = count
+                .checked_add(1)
+                .and_then(|n| n.checked_add(folded))
+                .ok_or_else(bad)?;
+            kept.push((id, folded));
+        }
+        if count > saved.processed
+            || (saved.processed > 0 && kept.first().map(|(id, _)| *id) != Some(compiled[0].id))
+        {
+            return Err(bad());
+        }
+        *exact_pairs = saved.exact_pairs;
+        Ok(saved.processed)
+    };
+    let mut checkpoint =
+        |kept: &[(i64, usize)], exact_pairs: usize, processed: usize| -> Result<()> {
+            check_stop(stop)?;
+            commit_seq += 1;
+            let cp = FactorSetProgress {
+                input_digest: digest.clone(),
+                processed,
+                representatives: kept.to_vec(),
+                exact_pairs,
+            };
+            if !store.checkpoint_factor_set_build(
+                task_id,
+                plan.run_epoch,
+                commit_seq,
+                compiled.len(),
+                &cp,
+            )? {
+                return Err(FactorStoreError::Interrupted(
+                    "factor set build stopped".into(),
+                ));
+            }
+            Ok(())
+        };
+    if let Some(saved) = &plan.progress {
+        offset = restore(saved, &mut kept, &mut exact_pairs)?;
+    } else {
+        if let Some(saved) = &plan.retry_progress
+            && saved.input_digest == digest
+        {
+            offset = restore(saved, &mut kept, &mut exact_pairs)?;
+        }
+        checkpoint(&kept, exact_pairs, offset)?;
+    }
+    let supply = SupplyClear(backend, ComputeKind::EvalGru);
+    progress("正交去重", offset, compiled.len())?;
+    while offset < compiled.len() {
+        check_stop(stop)?;
+        if max_factors.is_some_and(|m| kept.len() >= m) {
+            break;
+        }
+        let end = (offset + EXACT_ORTH_WAVE).min(compiled.len());
+        let wave = &compiled[offset..end];
+        let remaining = compiled.len() - offset;
+        supply
+            .0
+            .report_supply(ComputeKind::EvalGru, remaining, remaining);
+        let wave_sources = |slice: &[Candidate]| -> Vec<(i64, WireBacktestFactorSource)> {
+            slice
+                .iter()
+                .map(|c| {
+                    (
+                        c.id,
+                        WireBacktestFactorSource::Expr {
+                            expr_toml: c.expr.clone(),
+                        },
+                    )
+                })
+                .collect()
+        };
+        let mut corrs: HashMap<(i64, i64), (Option<f64>, usize)> = HashMap::new();
+        let kept_snapshot: Vec<i64> = kept.iter().map(|(id, _)| *id).collect();
+        if !kept_snapshot.is_empty() {
+            for target_chunk in kept_snapshot.chunks(EXACT_ORTH_TARGET_CHUNK) {
+                check_stop(stop)?;
+                let targets = target_chunk
+                    .iter()
+                    .map(|&id| {
+                        (
+                            id,
+                            WireBacktestFactorSource::Expr {
+                                expr_toml: expr_by_id[&id].to_owned(),
+                            },
+                        )
+                    })
+                    .collect();
+                let pairs =
+                    dispatch_corr_matrix(supply.0, &prepared, wave_sources(wave), targets, stop)?;
+                exact_pairs = exact_pairs.saturating_add(pairs.len());
+                for p in pairs {
+                    corrs.insert(
+                        corr_pair_key(p.left_id, p.right_id),
+                        (p.mean_rank_corr, p.overlap_days),
+                    );
+                }
+            }
+        }
+        if wave.len() > 1 {
+            check_stop(stop)?;
+            let pairs =
+                dispatch_corr_matrix(supply.0, &prepared, wave_sources(wave), Vec::new(), stop)?;
+            exact_pairs = exact_pairs.saturating_add(pairs.len());
+            for p in pairs {
+                corrs.insert(
+                    corr_pair_key(p.left_id, p.right_id),
+                    (p.mean_rank_corr, p.overlap_days),
+                );
+            }
+        }
+        for (local_idx, cand) in wave.iter().enumerate() {
+            if max_factors.is_some_and(|m| kept.len() >= m) {
+                offset += local_idx;
+                checkpoint(&kept, exact_pairs, offset)?;
+                progress("正交去重", offset, compiled.len())?;
+                break;
+            }
+            let mut folded_into: Option<usize> = None;
+            let mut missing_overlap = false;
+            for (rep_idx, &(rep_id, _)) in kept.iter().enumerate() {
+                let Some(&(corr_opt, overlap_days)) = corrs.get(&corr_pair_key(cand.id, rep_id))
+                else {
+                    return Err(invalid("missing correlation pair in worker response"));
+                };
+                if overlap_days == 0 || corr_opt.is_none_or(|v| !v.is_finite()) {
+                    missing_overlap = true;
+                    break;
+                }
+                if corr_opt.unwrap().abs() > limit {
+                    folded_into = Some(rep_idx);
+                    break;
+                }
+            }
+            if let Some(rep_idx) = folded_into {
+                kept[rep_idx].1 += 1;
+            } else if !missing_overlap {
+                kept.push((cand.id, 0));
+            }
+            if local_idx + 1 == wave.len() {
+                offset = end;
+                checkpoint(&kept, exact_pairs, offset)?;
+                progress("正交去重", offset, compiled.len())?;
+            }
+        }
+        if max_factors.is_some_and(|m| kept.len() >= m) {
+            break;
+        }
+    }
+    drop(supply);
+    check_stop(stop)?;
+    if !store.complete_factor_set_build(
+        task_id,
+        plan.run_epoch,
+        plan.study.id,
+        plan.segment_seq,
+        plan.set_id,
+        &kept,
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(store.get_study_factor_set(
+        Some(&plan.study.id.to_string()),
+        plan.set_id,
+    )?))
+}
+
 pub(super) fn execute(
     store: &FactorStore,
     task_id: i64,
@@ -327,6 +587,9 @@ pub(super) fn execute(
 ) -> Result<Option<StudyFactorSetDetail>> {
     check_stop(stop)?;
     let plan = store.prepare_factor_set_build(task_id)?;
+    if plan.spec.exact_orthogonal {
+        return execute_exact_orthogonal(store, task_id, plan, backend, stop, progress);
+    }
     let limit = plan
         .spec
         .max_abs_rank_corr
