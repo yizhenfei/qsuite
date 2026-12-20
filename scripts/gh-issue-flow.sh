@@ -304,6 +304,7 @@ class Design:
     feedback: str = ""
     proposal_body: str = ""
     submitted_rev: str | None = None
+    policy: str | None = None
 
     @property
     def approved(self):
@@ -352,6 +353,7 @@ def extract_design_state(comments, trusted):
             if not content.strip() or digest(content.strip()) != fields.get("evidence"):
                 continue
             state.rev, state.sha256, state.request = rev, sha, fields.get("request")
+            state.policy = fields.get("policy")
             if fields.get("route") == "human":
                 state.phase, state.proposal_body = "proposal", content.strip()
             elif fields.get("route") == "autonomous" and not manual_only:
@@ -360,6 +362,14 @@ def extract_design_state(comments, trusted):
                         and evidence.strip()):
                     state.phase, state.source = "approved", "autonomous"
                     state.proposal_body, state.manual_only = evidence.strip(), False
+        elif action == "design-reassess" and state.phase == "proposal" and not state.legacy:
+            via = fields.get("via")
+            if (via in ("review", "migration") and (via == "review" or not state.policy)
+                    and state.sha256 and all(fields.get(k) == getattr(state, k) for k in ("doc", "rev", "sha256"))
+                    and content.strip() and digest(content.strip()) == fields.get("evidence")):
+                state.phase, state.manual_only = "reassess", False
+                state.feedback = content.strip()
+                state.request = None
         elif action == "design-approved" and state.phase == "proposal" and fields.get("doc") == state.doc:
             if state.legacy and set(fields) == {"doc"}:
                 state.source, state.phase = "human", "approved"
@@ -628,6 +638,8 @@ def cmd_queue(args, repo, trusted_logins):
                 "design_sha256": design.sha256,
                 "design_approved": design.approved,
                 "approval_source": design.source,
+                "reassessment": design.phase == "reassess",
+                "review_feedback": feedback_notes(comments, trusted_logins),
                 "requires_human": (design.manual_only and not design.approved) or status in ("status:needs-human", "status:design-review"),
                 "review_version": review_version,
                 "target_commit": qa_round(issue, trusted_logins)[0],
@@ -707,6 +719,8 @@ def cmd_release(args, repo, trusted_logins):
         target = "status:design-review"
     elif design.phase == "blocked":
         target = "status:needs-human"
+    elif args.to == "status:design-review":
+        raise FlowError("Submit a complete proposal before requesting review")
     elif args.to:
         target = args.to
     else:
@@ -724,13 +738,131 @@ def cmd_release(args, repo, trusted_logins):
 
 MESSAGES = {
     "manual": "设计已挂起待人工审阅，请前往已绑定的独立审阅对话查看并反馈，工单评论不触发审批。",
-    "auto": "已由研发按低风险边界自主评估批准，记录版本与理由后继续实施。",
+    "auto": "本设计已由研发依据授权自主完成调研、验证与留证，非用户本人审批意见。",
+    "migration": "本单已按授权退回设计队列重新评估，原设计版本、开发分支、用户意见与 QA 记录均完整可恢复。请先通读既有反馈并逐项核验，满足自主条件即可继续推进。此次操作不视作批准，也不关闭工单，严禁覆盖此前已明确的硬性要求。",
+    "return": "当前审阅材料尚不完整，已退回设计队列补充证据并重新评估，本次退回不代表批准。",
     "human": "已在独立审阅对话完成人工批准，版本核验通过并放行进入开发队列。",
     "revise": "人工审阅已退回重做，请按反馈修改设计文档并重新提交人工复审。",
     "resolve": "已在独立审阅对话记录人工裁决结论，工单按流程回流处理。",
     "inbox": "待决人工审阅总目录",
     "missing": "当前建议书缺少必要决策材料，请提交方补齐后再审阅。"
 }
+
+
+DESIGN_SECTIONS = ("背景与影响", "调查与验证", "推荐方案", "验收与回退")
+DECISION_SECTIONS = ("决策边界", "可选方案", "无法自主决定的原因", "请你决定")
+BOUNDARIES = ("核心架构", "数据安全", "重大支出", "目标冲突", "指定确认")
+
+
+def validate_report(text, *, manual, feedback=()):
+    if MARKER_RE.search(text):
+        raise FlowError("Workflow markers are reserved")
+    sections = {}
+    current = fence = None
+    for line in text.splitlines():
+        if fence:
+            if line.strip().startswith(fence):
+                fence = None
+            continue
+        if line.lstrip().startswith(("~~~", chr(96) * 3)):
+            fence = line.lstrip()[:3]
+            continue
+        if line.startswith("## "):
+            current = line[3:].strip()
+            if current in sections:
+                raise FlowError(f"Duplicate section: {current}")
+            sections[current] = []
+        elif current and line.strip():
+            sections[current].append(line.strip())
+    required = DESIGN_SECTIONS + (DECISION_SECTIONS if manual else ())
+    if feedback:
+        required += ("用户意见落实",)
+
+    def substantive(value):
+        value = value.strip(" *-_.。…")
+        return bool(value) and not re.fullmatch(
+            r"(?i)(?:todo|tbd|n/?a|待定|待补充|无|同上|略|<[^>]+>)[。.!！]?", value)
+
+    missing = [name for name in required if not substantive(" ".join(sections.get(name, [])))]
+    if missing:
+        raise FlowError("Missing design evidence (##): " + "、".join(missing))
+    if not manual:
+        if any(k in sections for k in DECISION_SECTIONS):
+            raise FlowError("An autonomous report cannot request a human decision")
+        return
+    if len(sections["决策边界"]) != 1 or sections["决策边界"][0] not in BOUNDARIES:
+        raise FlowError("Choose exactly one decision boundary: " + "、".join(BOUNDARIES))
+    options = set()
+    for line in sections["可选方案"]:
+        option = re.match(r"^(?:[-*+]|\d+[.)、])\s+(.+)", line)
+        if option and substantive(option[1]):
+            options.add(option[1])
+    if len(options) < 2:
+        raise FlowError("Provide at least two distinct options as Markdown list items")
+    if len(re.findall(r"[?？]", "\n".join(sections["请你决定"]))) != 1:
+        raise FlowError("Write a concrete question in 请你决定")
+
+
+def feedback_notes(comments, trusted):
+    notes = []
+    for comment, action, raw in workflow_markers(comments, trusted):
+        fields = attributes(raw)
+        if action not in ("design-revised", "human-resolved", "design-reassess"):
+            continue
+        if fields.get("via") != "review" or not re.fullmatch("[0-9a-f]{12}", fields.get("rev", "")):
+            continue
+        content = comment["body"].replace("\r\n", "\n").partition("\n")[2].strip()
+        if action != "human-resolved" and digest(content) != fields.get("evidence"):
+            continue
+        _, sep, note = content.partition("\n\nrev=" + fields["rev"] + "\n\n")
+        if sep and note.strip():
+            notes.append({"version": fields["rev"], "text": note.strip(), "url": comment.get("url")})
+    return notes
+
+
+def feedback_markdown(notes):
+    return "\n\n".join(
+        "### " + note["version"] + "\n\n" + "\n".join("> " + line for line in note["text"].splitlines())
+        for note in notes
+    )
+
+
+def cmd_reassess_design(args, repo, trusted):
+    issue = fetch_issue(repo, args.number)
+    check_trusted_author(issue, trusted)
+    labels = set(current_labels(issue))
+    if (issue["state"] != "OPEN" or "enhancement" not in labels or labels & {"bug", "release"}
+            or any(s.startswith("qa-lock:") for s in labels)
+            or (issue.get("body") or "").startswith("<!-- qsuite-release:")):
+        raise FlowError("Expected an open, trusted design review")
+    comments = issue.get("comments")
+    design = extract_design_state(comments, trusted)
+    if design.rev != args.rev or not design.sha256 or design.phase not in ("proposal", "reassess"):
+        raise FlowError("Stale or invalid design review; refresh the queue")
+    if args.migrate_legacy and design.policy:
+        raise FlowError("Policy migration applies only to pending pre-policy proposals")
+    if count_verify_failures(comments, trusted) >= 2:
+        raise FlowError("QA escalation requires the human decision workflow")
+    if current_status_labels(issue) != ["status:design-review"]:
+        raise FlowError("Only a pending design can be returned to the design queue")
+    via = "migration" if args.migrate_legacy else "review"
+    if args.migrate_legacy:
+        if args.body or args.body_file:
+            raise FlowError("Migration cannot add or edit human feedback")
+        notes = feedback_notes(comments, trusted)
+        body = MESSAGES["migration"] + "\n\n" + design.binding()
+        if notes:
+            body += "\n\n## 用户意见原文\n\n" + feedback_markdown(notes)
+    else:
+        body = f"{MESSAGES['return']}\n\nrev={design.rev}\n\n{read_body(args)}"
+    if design.phase == "proposal":
+        marker = f"design-reassess {design.binding()} via={via} evidence={digest(body)}"
+        post_comment(repo, args.number, marker, body, dry_run=args.dry_run)
+    elif design.feedback != body:
+        raise FlowError("A different reassessment is already recorded")
+    edit_status_label(repo, issue, "status:needs-design", dry_run=args.dry_run)
+    print(f"Returned #{args.number} rev={design.rev} for RD reassessment" if not args.dry_run
+          else f"[dry-run] reassess #{args.number} rev={design.rev}")
 
 
 def active_enhancement(args, repo, trusted):
@@ -755,6 +887,10 @@ def cmd_submit_design(args, repo, trusted):
         check_trusted_author(issue, trusted)
         if old.manual_only:
             raise FlowError("Human review is required for this design")
+    notes = feedback_notes(issue.get("comments"), trusted)
+    validate_report(summary, manual=not args.autonomous, feedback=notes)
+    if notes:
+        summary += "\n\n## 用户意见原文\n\n" + feedback_markdown(notes)
     mode = "autonomous" if args.autonomous else "human"
     target = "status:in-progress" if args.autonomous else "status:design-review"
     request = digest(json.dumps([doc, sha256, mode, summary, reason]))
@@ -769,7 +905,7 @@ def cmd_submit_design(args, repo, trusted):
             body = f"<!-- issue-flow: design-approved {binding} mode=autonomous -->\n{evidence}"
         else:
             body = f"{summary}\n\n{binding}\n\n{MESSAGES['manual']}"
-        marker = f"design-proposal {binding} route={mode} request={request} evidence={digest(body)}"
+        marker = f"design-proposal {binding} route={mode} policy=rd2 request={request} evidence={digest(body)}"
         post_comment(repo, args.number, marker, body, dry_run=args.dry_run)
     edit_status_label(repo, issue, target, dry_run=args.dry_run)
     if not args.dry_run:
@@ -1088,8 +1224,10 @@ def cmd_approve_release(args, repo, trusted):
 def cmd_needs_human(args, repo, _trusted_logins):
     body = read_body(args)
     issue = fetch_issue(repo, args.number)
-    if issue["state"] != "OPEN":
-        raise FlowError("Cannot escalate a closed issue")
+    if issue["state"] != "OPEN" or "release" in current_labels(issue):
+        raise FlowError("Cannot escalate a closed issue or a release")
+    if current_status_labels(issue) not in (["status:ready-for-qa"], ["status:needs-human"]):
+        validate_report(body, manual=True, feedback=feedback_notes(issue.get("comments"), _trusted_logins))
     design = extract_design_state(issue.get("comments"), _trusted_logins)
     if design.phase != "blocked" or design.feedback != body:
         post_comment(repo, args.number, "needs-human", body, dry_run=args.dry_run)
@@ -1143,6 +1281,14 @@ def build_parser():
         group = subparser.add_mutually_exclusive_group(required=required)
         group.add_argument("--body", help="Comment markdown text")
         group.add_argument("--body-file", help="Path to markdown file (or '-' for stdin)")
+
+    reassess = sub.add_parser("reassess-design", parents=[common],
+                              help="Return the exact pending design for fresh evaluation without approval")
+    reassess.add_argument("number", type=int)
+    reassess.add_argument("--rev", required=True)
+    reassess.add_argument("--migrate-legacy", action="store_true",
+                          help="Explicitly authorized one-time routing of a pre-policy pending design")
+    add_body_args(reassess, required=False)
 
     p_design = sub.add_parser("submit-design", parents=[common], help="Publish a proposal for review or record a justified autonomous approval")
     p_design.add_argument("number", type=int)
@@ -1218,6 +1364,8 @@ def main():
             review_identity(repo, args.subcommand, args.dry_run)
             if args.subcommand in ("review-bind", "review-unbind", "review-check"):
                 return
+        if args.subcommand == "reassess-design" and not args.migrate_legacy:
+            review_identity(repo, args.subcommand, args.dry_run)
         dispatch = {
             "review-inbox": cmd_queue,
             "sync-labels": cmd_sync_labels,
@@ -1225,6 +1373,7 @@ def main():
             "claim": cmd_claim,
             "release": cmd_release,
             "submit-design": cmd_submit_design,
+            "reassess-design": cmd_reassess_design,
             "approve-design": cmd_design_decision,
             "revise-design": cmd_design_decision,
             "resolve-human": cmd_resolve_human,
@@ -1242,9 +1391,15 @@ def main():
         command = dispatch[args.subcommand]
         if command is not cmd_qa and hasattr(args, "number"):
             issue = fetch_issue(repo, args.number)
+            if command is cmd_submit_design:
+                check_trusted_author(issue, trusted_logins,
+                                     allow_untrusted=args.allow_untrusted and not args.autonomous)
+                design_fingerprint(normalize_and_validate_doc(args.doc))
             name = f"qa-lock:{args.number}"
             check_qa = "status:ready-for-qa" in current_labels(issue) or name in current_labels(issue)
-            if check_qa or command in (cmd_design_decision, cmd_resolve_human, cmd_approve_release, cmd_needs_human):
+            if command is cmd_reassess_design and check_qa:
+                raise FlowError("Cannot reassess a QA-owned issue")
+            if check_qa or command in (cmd_claim, cmd_submit_design, cmd_reassess_design, cmd_design_decision, cmd_resolve_human, cmd_approve_release, cmd_needs_human):
                 with issue_operation(repo, args.number, args.dry_run):
                     lock, now = get_label(repo, name) if check_qa else (None, 0)
                     if lock:

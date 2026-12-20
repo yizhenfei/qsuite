@@ -19,7 +19,6 @@ fn eligible(ctx: &dyn StrategyContext, symbol: Symbol) -> bool {
     (info.delist_date.is_none() || info.delist_date > ctx.current_date())
         && bar.trade_status != TradeStatus::Suspended
         && bar.risk_status == RiskStatus::Normal
-        && !(bar.has_price_limit && bar.low == bar.limit_up && bar.high == bar.limit_up)
 }
 
 fn ranked(rows: &[FactorView]) -> Vec<Symbol> {
@@ -33,7 +32,7 @@ impl Strategy for CustomStrategy {
         StrategyMeta {
  name: "双槽位过滤选股调仓".into(),
  version: "1.0.0".into(),
- description: "先按 filter 辅助槽位剔除截面后半区标的，再在通过筛选的池中按 alpha 主槽位排序等权配置。".into(),
+ description: "盘前按前一交易日的 filter 排名筛选，再按 alpha 排名等权调仓。".into(),
 }
     }
 
@@ -76,8 +75,12 @@ impl Strategy for CustomStrategy {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        if !ctx.trade_day_index().is_multiple_of(self.rebalance_days) {
+    fn on_before_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        // 沿用第 0、N、2N 日收盘信号，次日权益入账后再确定委托股数。
+        let Some(signal_day) = ctx.trade_day_index().checked_sub(1) else {
+            return Ok(());
+        };
+        if !signal_day.is_multiple_of(self.rebalance_days) {
             return Ok(());
         }
         let held: BTreeSet<_> = ctx
@@ -111,4 +114,5 @@ impl Strategy for CustomStrategy {
         Ok(())
     }
 }
+#[cfg(not(test))]
 qsuite_strategy_sdk::export_strategy!(CustomStrategy);

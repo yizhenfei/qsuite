@@ -424,8 +424,44 @@ fn default_benchmark_string() -> String {
     qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string()
 }
 
+/// Additional, segment-local research metrics. An absent summary identifies a legacy evaluation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResearchMetrics {
+    pub rank_ic_1d: Option<f64>,
+    pub rank_ic_ir_1d: Option<f64>,
+    pub rank_ic_ir_ann_1d: Option<f64>,
+    pub rank_ic_5d: Option<f64>,
+    pub rank_ic_ir_5d: Option<f64>,
+    pub rank_ic_ir_ann_5d: Option<f64>,
+    pub rank_ic_10d: Option<f64>,
+    pub rank_ic_ir_10d: Option<f64>,
+    pub rank_ic_ir_ann_10d: Option<f64>,
+    pub ic_decay_5d: Option<f64>,
+    pub top5_ann_excess: Option<f64>,
+    pub top5_ir: Option<f64>,
+    pub top5_one_sided_turnover: Option<f64>,
+    pub top5_ann_excess_5d: Option<f64>,
+    pub top5_ir_5d: Option<f64>,
+    pub top5_one_sided_turnover_5d: Option<f64>,
+    pub top10_ann_excess: Option<f64>,
+    pub top10_ir: Option<f64>,
+    pub top10_one_sided_turnover: Option<f64>,
+    pub top10_ann_excess_5d: Option<f64>,
+    pub top10_ir_5d: Option<f64>,
+    pub top10_one_sided_turnover_5d: Option<f64>,
+    pub q1_spread_share: Option<f64>,
+    pub corr_size: Option<f64>,
+    pub corr_liq: Option<f64>,
+    pub corr_vol: Option<f64>,
+    pub coverage: Option<f64>,
+    pub tie_ratio: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorEvalReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research: Option<ResearchMetrics>,
     pub expr_hash: String,
     pub eval_config_hash: String,
     pub param_overrides_json: String,

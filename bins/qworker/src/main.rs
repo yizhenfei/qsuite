@@ -44,11 +44,76 @@ enum Command {
 }
 
 struct InflightEstimate {
-    started: Option<Instant>,
+    active_time: Duration,
+    last_update: Option<Instant>,
     est_core_secs: f64,
     parallelism: usize,
 }
 
+#[allow(
+    clippy::float_arithmetic,
+    reason = "Estimated remaining core-seconds telemetry"
+)]
+fn update_remaining(
+    estimates: &mut HashMap<u64, InflightEstimate>,
+    telemetry: &mut WorkerTelemetry,
+) {
+    let now = Instant::now();
+    let active = estimates
+        .iter()
+        .filter(|(id, e)| e.last_update.is_some() && !telemetry.memory_waiters.contains(id))
+        .count()
+        .max(1);
+    let share = telemetry.effective_threads.max(1) as f64 / active as f64;
+    telemetry.remaining_core_secs = estimates
+        .iter_mut()
+        .map(|(id, est)| {
+            if let Some(previous) = est.last_update {
+                est.last_update = Some(now);
+                if !telemetry.memory_waiters.contains(id) {
+                    let interval = now.saturating_duration_since(previous);
+                    est.active_time += interval;
+                    let elapsed = interval.as_secs_f64();
+                    let threads = share.min(est.parallelism.max(1) as f64);
+                    est.est_core_secs =
+                        (est.est_core_secs - elapsed * threads).max(est.est_core_secs.min(0.001));
+                }
+                telemetry
+                    .request_running_ms
+                    .insert(*id, est.active_time.as_millis() as u64);
+            }
+            est.est_core_secs
+        })
+        .sum::<f64>();
+}
+
+#[test]
+fn one_waiting_request_does_not_freeze_its_peer() {
+    let mut estimates = HashMap::from([1, 2].map(|id| {
+        (
+            id,
+            InflightEstimate {
+                active_time: Duration::ZERO,
+                last_update: Some(Instant::now() - Duration::from_secs(2)),
+                est_core_secs: 10.,
+                parallelism: 1,
+            },
+        )
+    }));
+    let mut t = WorkerTelemetry {
+        effective_threads: 2,
+        wait_reason: Some("memory".into()),
+        memory_waiters: vec![1],
+        ..Default::default()
+    };
+    update_remaining(&mut estimates, &mut t);
+    assert!(t.remaining_core_secs <= 18. && t.remaining_core_secs > 10.);
+    assert_eq!(t.request_running_ms[&1], 0);
+    assert!(t.request_running_ms[&2] >= 2000);
+    estimates.remove(&2);
+    update_remaining(&mut estimates, &mut t);
+    assert_eq!(t.remaining_core_secs, 10.);
+}
 struct SessionReports {
     session_id: String,
     sequence: Mutex<u64>,
@@ -85,35 +150,11 @@ impl SessionReports {
             if let Some((id, _, _)) = &done {
                 estimates.remove(id);
             }
-            telemetry.request_running_ms = estimates
-                .iter()
-                .filter_map(|(&id, est)| est.started.map(|t| (id, t.elapsed().as_millis() as u64)))
-                .collect();
             telemetry.inflight_chunks = estimates.len();
             if estimates.is_empty() {
                 telemetry.busy_threads = 0;
             }
-            #[allow(
-                clippy::float_arithmetic,
-                reason = "Estimated remaining core-seconds telemetry"
-            )]
-            {
-                let inflight_n = estimates.len().max(1) as f64;
-                let eff_threads = telemetry.effective_threads.max(1) as f64;
-                telemetry.remaining_core_secs = estimates
-                    .values()
-                    .map(|est| {
-                        if telemetry.wait_reason.is_some() {
-                            est.est_core_secs
-                        } else {
-                            let elapsed = est.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
-                            let share =
-                                (eff_threads / inflight_n).min(est.parallelism.max(1) as f64);
-                            (est.est_core_secs - elapsed * share).max(est.est_core_secs.min(0.001))
-                        }
-                    })
-                    .sum::<f64>();
-            }
+            update_remaining(&mut estimates, &mut telemetry);
         }
         self.last_degraded.store(
             telemetry.memory_pressure || telemetry.effective_threads < worker.kernel.num_threads(),
@@ -246,7 +287,7 @@ impl Worker {
                 _ => ProtoError::Storage(e.to_string()),
             })?;
             if let Some(entry) = reports.estimates.lock().unwrap().get_mut(&req_id) {
-                entry.started = Some(Instant::now());
+                entry.last_update = Some(Instant::now());
             }
             self.kernel.execute_chunk(
                 payload,
@@ -465,7 +506,8 @@ async fn session(
                             reports.estimates.lock().unwrap().insert(
                                 req_id,
                                 InflightEstimate {
-                                    started: None,
+                                    active_time: Duration::ZERO,
+                                    last_update: None,
                                     est_core_secs,
                                     parallelism,
                                 },

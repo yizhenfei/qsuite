@@ -1,0 +1,13 @@
+[Unit]
+Description=QSuite release manager restricted local channel
+
+[Socket]
+ListenStream=/run/qsuite-release.sock
+Accept=yes
+SocketUser=@USER@
+SocketMode=0600
+MaxConnections=4
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

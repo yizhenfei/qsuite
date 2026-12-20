@@ -3,6 +3,9 @@ use FactorStoreError::InvalidInput;
 use qsuite_storage::blobs::validate_sha256;
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 
+const ACCEPTED_IDS: &str =
+    "SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted' ORDER BY factor_id";
+
 fn mining_study(tx: &Connection, id: Option<i64>, seq: Option<i32>) -> Result<StudyRecord> {
     let study = load_study(tx, id)?;
     require_phase(&study, PhaseKind::FactorMining)?;
@@ -27,16 +30,29 @@ impl FactorStore {
         })
     }
 
-    pub fn create_gru_factor_in(
+    pub fn accepted_factor_ids_in_study(&self, study_id: i64) -> Result<Vec<i64>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(ACCEPTED_IDS)?;
+        Ok(stmt
+            .query_map([study_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn accepted_factor_ids_match_in(
         tx: &Transaction<'_>,
-        blobs_dir: &Path,
-        input: CreateGruFactorInput<'_>,
-    ) -> Result<(FactorRecord, i64)> {
-        let prepared_fp = input
-            .fingerprint
-            .map(|fp| Self::prepare_fingerprint_blob_in(blobs_dir, fp))
-            .transpose()?;
-        Self::create_gru_factor_with_prepared_fp_in(tx, input, prepared_fp.as_deref())
+        study_id: i64,
+        expected: &[i64],
+    ) -> Result<bool> {
+        let mut stmt = tx.prepare(ACCEPTED_IDS)?;
+        let mut rows = stmt.query([study_id])?;
+        for &id in expected {
+            if rows.next()?.map(|row| row.get::<_, i64>(0)).transpose()? != Some(id) {
+                return Ok(false);
+            }
+        }
+        Ok(rows.next()?.is_none())
     }
 
     pub fn create_gru_factor_with_prepared_fp_in(

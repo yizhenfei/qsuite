@@ -19,7 +19,6 @@ fn eligible(ctx: &dyn StrategyContext, symbol: Symbol) -> bool {
     (info.delist_date.is_none() || info.delist_date > ctx.current_date())
         && bar.trade_status != TradeStatus::Suspended
         && bar.risk_status == RiskStatus::Normal
-        && !(bar.has_price_limit && bar.low == bar.limit_up && bar.high == bar.limit_up)
 }
 
 fn ranked(rows: &[FactorView]) -> Vec<Symbol> {
@@ -33,7 +32,7 @@ impl Strategy for CustomStrategy {
         StrategyMeta {
  name: "因子选股定期调仓".into(),
  version: "1.0.0".into(),
- description: "读取 signal 因子槽位全截面打分，剔除停牌、ST 与一字涨停不可买标的，按周期等权调仓并内置换手缓冲带。".into(),
+ description: "盘前按前一交易日的 signal 排名等权调仓，过滤停牌和风险标的，保留换手缓冲带。".into(),
 }
     }
 
@@ -76,8 +75,12 @@ impl Strategy for CustomStrategy {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        if !ctx.trade_day_index().is_multiple_of(self.rebalance_days) {
+    fn on_before_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        // 沿用第 0、N、2N 日收盘信号，次日权益入账后再确定委托股数。
+        let Some(signal_day) = ctx.trade_day_index().checked_sub(1) else {
+            return Ok(());
+        };
+        if !signal_day.is_multiple_of(self.rebalance_days) {
             return Ok(());
         }
         let held: BTreeSet<_> = ctx
@@ -115,4 +118,5 @@ impl Strategy for CustomStrategy {
         Ok(())
     }
 }
+#[cfg(not(test))]
 qsuite_strategy_sdk::export_strategy!(CustomStrategy);

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check DevBox approval waits every 15 seconds
+
+[Timer]
+OnStartupSec=25s
+OnUnitActiveSec=15s
+AccuracySec=1s
+Unit=devbox-approval-watch.service
+
+[Install]
+WantedBy=timers.target

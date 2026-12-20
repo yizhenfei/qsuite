@@ -256,12 +256,16 @@ fn run_trials(
         .filter(|a| a.outcome == Outcome::TrainFailed)
         .count();
     let mut last_failure = None;
-    let mut remaining_non_dup = trials.iter().filter(|t| !t.duplicate).count();
-    backend.report_supply(
-        ComputeKind::RunGruTrain,
-        remaining_non_dup,
-        remaining_non_dup,
-    );
+    let remaining_non_dup = trials.iter().filter(|t| !t.duplicate).count();
+    // Only unsubmitted work belongs in the forecast. The scheduler debits
+    // each trial on submission, including forks that finish out of order.
+    let eval = ctx.training_eval();
+    let units = trials
+        .iter()
+        .filter(|t| !t.duplicate)
+        .map(|t| gru_training_units(&eval, &t.candidate.train_config))
+        .fold(0usize, usize::saturating_add);
+    backend.report_supply(ComputeKind::RunGruTrain, units, remaining_non_dup);
     let can_fork = remaining_non_dup > 1 && backend.fork().is_some();
     let window_cap = if can_fork { 16 } else { 1 };
     if window_cap <= 1 {
@@ -273,12 +277,6 @@ fn run_trials(
                 continue;
             }
             let result = train(backend, ctx.request(trial), stop);
-            remaining_non_dup = remaining_non_dup.saturating_sub(1);
-            backend.report_supply(
-                ComputeKind::RunGruTrain,
-                remaining_non_dup,
-                remaining_non_dup,
-            );
             ctx.running()?;
             match result {
                 Err(ProtoError::Cancelled) => return Err(proto_error(ProtoError::Cancelled)),
@@ -414,12 +412,6 @@ fn run_trials(
                     match rx.recv_timeout(std::time::Duration::from_millis(50)) {
                         Ok((idx, started, res)) => {
                             in_flight = in_flight.saturating_sub(1);
-                            remaining_non_dup = remaining_non_dup.saturating_sub(1);
-                            backend.report_supply(
-                                ComputeKind::RunGruTrain,
-                                remaining_non_dup,
-                                remaining_non_dup,
-                            );
                             pending.insert(idx, (started, res));
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -431,7 +423,6 @@ fn run_trials(
             local_stop.store(true, Ordering::Release);
             run
         });
-        backend.report_supply(ComputeKind::RunGruTrain, 0, 0);
         loop_result?;
     }
     if failures == run.trials_total {
@@ -443,9 +434,15 @@ fn run_trials(
 }
 
 impl Run<'_> {
+    fn training_eval(&self) -> EvalConfig {
+        let mut eval = self.cfg.eval.clone();
+        eval.end.get_or_insert(self.resolved_end);
+        eval
+    }
+
     fn request(&self, trial: &Trial) -> RunGruTrainRequest {
         RunGruTrainRequest {
-            eval: self.cfg.eval.clone(),
+            eval: self.training_eval(),
             gru_config: trial.candidate.train_config.clone(),
             extra_factors: inputs(&self.cfg.extra_factors),
             fingerprint: Some(self.fp.clone()),
@@ -583,17 +580,10 @@ impl Run<'_> {
             put_blob(self.blobs_dir, bytes)?;
             let prepared_fp_sha = self.store.prepare_fingerprint_blob(&fingerprint)?;
             let result = self.store.write_tx(|tx| {
-                if self.cfg.mine.is_some() {
-                    let mut stmt = tx.prepare(ACCEPTED_IDS)?;
-                    let mut rows = stmt.query([self.study_id])?;
-                    for &expected in &history {
-                        if rows.next()?.map(|r| r.get::<_, i64>(0)).transpose()? != Some(expected) {
-                            return Ok(None);
-                        }
-                    }
-                    if rows.next()?.is_some() {
-                        return Ok(None);
-                    }
+                if self.cfg.mine.is_some()
+                    && !FactorStore::accepted_factor_ids_match_in(tx, self.study_id, &history)?
+                {
+                    return Ok(None);
                 }
                 let generated = self.cfg.mine.as_ref().map(|_| {
                     format!(
@@ -685,11 +675,7 @@ impl Run<'_> {
     }
 
     fn accepted_ids(&self) -> Result<Vec<i64>> {
-        self.store.write_tx(|tx| {
-            let mut stmt = tx.prepare(ACCEPTED_IDS)?;
-            let rows = stmt.query_map([self.study_id], |r| r.get(0))?;
-            Ok(rows.collect::<std::result::Result<_, _>>()?)
-        })
+        self.store.accepted_factor_ids_in_study(self.study_id)
     }
 
     fn source(&self, id: i64, blobs: &mut Vec<u8>) -> Result<WireBacktestFactorSource> {
@@ -856,9 +842,6 @@ impl Run<'_> {
         Ok(None)
     }
 }
-
-const ACCEPTED_IDS: &str =
-    "SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted' ORDER BY factor_id";
 
 pub fn archived_source(
     spec: FactorGruSpec,

@@ -310,23 +310,7 @@ impl ComputeRequest {
                     })
                     .unwrap_or(1)
             }
-            Self::RunGruTrain(b) => {
-                let step = b.gru_config.retrain_every.max(1);
-                let seeds = b.gru_config.gru.seeds.len().max(1);
-                let folds = b
-                    .eval
-                    .end
-                    .map(|end| {
-                        let days = ((end.as_naive_date() - b.eval.start.as_naive_date())
-                            .num_days()
-                            .max(0)
-                            * 5
-                            / 7) as usize;
-                        days.div_ceil(step).max(1)
-                    })
-                    .unwrap_or(1);
-                folds.saturating_mul(seeds).max(1)
-            }
+            Self::RunGruTrain(b) => gru_training_units(&b.eval, &b.gru_config),
             Self::EvalLgbm(b) => b.fold_models.len().max(1),
             Self::EvalGru(b) => match &b.task {
                 GruEvalTask::Prepare => 1,
@@ -338,9 +322,25 @@ impl ComputeRequest {
         }
     }
 }
+pub fn gru_training_units(eval: &EvalConfig, config: &GruTrainConfig) -> usize {
+    let days = eval.end.map_or(0, |end| {
+        ((end.as_naive_date() - eval.start.as_naive_date())
+            .num_days()
+            .max(0)
+            * 5
+            / 7) as usize
+    });
+    days.div_ceil(config.retrain_every.max(1))
+        .max(1)
+        .saturating_mul(config.gru.seeds.len().max(1))
+}
+
 impl ComputeResponse {
-    pub fn completed_units(&self) -> u64 {
+    pub fn completed_units(&self, input_units: usize) -> u64 {
         match self {
+            // Successful indivisible evaluations process all inputs. The report
+            // omits the folds and Screened only returns matching history IDs.
+            Self::LgbmEvaluated(_) | Self::EvalGru(_) => input_units as u64,
             Self::RunGruTrain(b) => b
                 .folds
                 .iter()
@@ -985,6 +985,8 @@ pub struct RunBacktestRequest {
     pub etf_min_commission: Decimal,
     pub transfer_fee_rate: Decimal,
     pub slippage_bps: Decimal,
+    pub slippage_ticks: u32,
+    pub risk_free_rate: Decimal,
     pub max_volume_ratio: Decimal,
     pub mounted_factors: Vec<WireBacktestFactor>,
     pub params: BTreeMap<String, String>,
@@ -1149,6 +1151,8 @@ fn backtest_request_uses_binary_plugin_attachment() {
             etf_min_commission: Decimal::from(5),
             transfer_fee_rate: Decimal::new(1, 5),
             slippage_bps: Decimal::new(12345, 7),
+            slippage_ticks: 3,
+            risk_free_rate: Decimal::new(2, 2),
             max_volume_ratio: Decimal::new(1, 1),
             mounted_factors: Vec::new(),
             params: BTreeMap::new(),
@@ -1167,6 +1171,8 @@ fn backtest_request_uses_binary_plugin_attachment() {
     };
     assert_eq!(decoded.plugin_blob.bytes(&decoded.blobs).unwrap(), bytes);
     assert_eq!(decoded.slippage_bps, Decimal::new(12345, 7));
+    assert_eq!(decoded.slippage_ticks, 3);
+    assert_eq!(decoded.risk_free_rate, Decimal::new(2, 2));
 }
 
 #[test]
@@ -1260,6 +1266,19 @@ fn gru_device_and_lightgbm_requirements() {
     });
     assert!(!caps.supports(&req));
     assert!(WorkerCapabilities::new(true).supports(&req));
+    let mut req = req;
+    if let ComputeRequest::EvalGru(EvalGruRequest {
+        task: GruEvalTask::Exact { history, .. },
+        ..
+    }) = &mut req
+    {
+        history.push((2, history[0].1.clone()));
+    }
+    let response =
+        ComputeResponse::EvalGru(Box::new(EvalGruResponse::Exact(vec![(1, 0.1), (2, 0.2)])));
+    assert_eq!(response.completed_units(req.estimated_units()), 2);
+    let screened = ComputeResponse::EvalGru(Box::new(EvalGruResponse::Screened(vec![])));
+    assert_eq!(screened.completed_units(20), 20);
 }
 
 #[test]
@@ -1302,6 +1321,8 @@ fn heterogeneous_backtest_abi_filtering_and_error_kind() {
         etf_min_commission: rust_decimal::Decimal::ZERO,
         transfer_fee_rate: rust_decimal::Decimal::ZERO,
         slippage_bps: rust_decimal::Decimal::ZERO,
+        slippage_ticks: 0,
+        risk_free_rate: Decimal::ZERO,
         max_volume_ratio: rust_decimal::Decimal::ONE,
         mounted_factors: vec![],
         params: Default::default(),
@@ -1346,6 +1367,8 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
         etf_min_commission: rust_decimal::Decimal::ZERO,
         transfer_fee_rate: rust_decimal::Decimal::ZERO,
         slippage_bps: rust_decimal::Decimal::ZERO,
+        slippage_ticks: 0,
+        risk_free_rate: Decimal::ZERO,
         max_volume_ratio: rust_decimal::Decimal::ONE,
         mounted_factors: vec![],
         params: Default::default(),
