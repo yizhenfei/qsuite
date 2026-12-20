@@ -19,6 +19,7 @@ description: >-
    - 所有测试必须在独立工作区沙盒中执行：优先使用 [init-dev-home.sh](../../../scripts/init-dev-home.sh)（按场景加 `--empty-db`、`--writable-market` 或 `--empty-market`，并用 `--bind 127.0.0.1:<空闲端口>` 避开默认端口冲突），或在 `mktemp -d` 临时目录下构造最小合成行情与独立 `qsuited.toml`。
    - **绝对禁止**读写 `~/.config/qsuite/prod.toml`、`~/.local/share/qsuite` 或终止本机常驻生产 `qsuited` 进程；测试结束后必须清理自己拉起的临时 `qsuited` / `qworker` 子进程。
 3. **状态流转统一走脚本**：所有标签切换与结单动作一律通过 [gh-issue-flow.sh](../../../scripts/gh-issue-flow.sh) 执行，禁止手写 `gh issue edit` 留下双 `status:*` 脏状态。首次在新仓库启用前可运行 `scripts/gh-issue-flow.sh sync-labels` 幂等同步标签。
+4. **验收平台口径**：依 [README#目标平台](../../../README.md#目标平台)，**Linux x86_64** 是唯一正式运行与验收平台；DevBox 上需要 `release` 二进制或对账联调验证时，执行 `qsuite-ops build-release` / `qsuite-ops reconcile-release`。**macOS** 仅作本地开发平台，不作为 CI 或自动化 QA 验收门禁；除非人工审阅裁决对具体工单明确要求 macOS 实测，否则不得因缺少 macOS 环境而阻塞或挂起工单。
 
 ---
 
