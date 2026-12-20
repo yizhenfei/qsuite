@@ -1,5 +1,7 @@
 export type AuthState = {
-  auth_enabled: boolean;
+  enabled: boolean;
+  role: 'admin' | 'research' | 'readonly' | null;
+  via_token: boolean;
   authenticated: boolean;
   username: string | null;
 };
@@ -104,7 +106,7 @@ export interface FactorEvalSummary extends PortfolioMetrics {
   evaluated_at: string;
 }
 
-export interface YearlyMetrics extends PortfolioMetrics {
+export interface FactorYearlyMetrics extends PortfolioMetrics {
   year: number;
   trading_days: number;
 }
@@ -116,7 +118,7 @@ export interface QuantileSummary {
 }
 
 export interface FactorEvalWithDetail extends FactorEvalSummary {
-  detail: { yearly_breakdown: YearlyMetrics[]; quantiles: QuantileSummary | null };
+  detail: { yearly_breakdown: FactorYearlyMetrics[]; quantiles: QuantileSummary | null };
 }
 
 export interface FactorListItem {
@@ -426,6 +428,7 @@ export interface WorkerNode {
   total_memory_mb: number;
   active_batches: number;
   active_jobs: number[];
+  active_task_ids: number[];
   field_cache_used_mb: number;
   field_cache_limit_mb: number;
   dedup_cache_used_mb: number;
@@ -1381,12 +1384,12 @@ export interface PeriodMetrics {
   reject_stats: RejectStats;
 }
 
-export interface YearlyMetrics extends PeriodMetrics {
+export interface BacktestYearlyMetrics extends PeriodMetrics {
   year: number;
 }
 
 export interface BacktestMetrics extends PeriodMetrics {
-  yearly: YearlyMetrics[];
+  yearly: BacktestYearlyMetrics[];
 }
 
 export interface DailyEquityRow {

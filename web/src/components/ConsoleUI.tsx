@@ -108,11 +108,11 @@ export function useCommand() {
     } catch (e) {
       if (e instanceof ApiRequestError && e.status === 409) {
         conflict?.();
-        setError('状态已变化，正在刷新，请核对后再操作。');
+        setError(e.code === 'conflict' ? `${e.message}。正在刷新，请核对后再操作。` : '状态已变化，正在刷新，请核对后再操作。');
       } else
         setError(
-          e instanceof ApiRequestError && e.status === 400
-            ? '参数无效，请检查输入范围。'
+          e instanceof ApiRequestError && (e.status === 400 || e.status === 405)
+            ? e.message
             : '操作未完成，请核对当前状态。',
         );
     } finally {
@@ -226,6 +226,7 @@ interface Event {
   event_id: number;
   created_at: string;
   event_kind: string;
+  detail_json?: string | null;
   from_status: string;
   to_status: string;
   stage: string;

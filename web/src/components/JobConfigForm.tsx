@@ -413,7 +413,6 @@ export function MiningConfigBody({
                   {!locked && !form.neutralize && <option value="">未指定</option>}
                   <option value="sector" disabled={form.universe === 'all-etf'}>一级行业</option>
                   <option value="industry" disabled={form.universe === 'all-etf'}>细分行业</option>
-                  <option value="subindustry">子行业</option>
                   <option value="market">全市场</option>
                   <option value="none">不中性化</option>
                 </select>

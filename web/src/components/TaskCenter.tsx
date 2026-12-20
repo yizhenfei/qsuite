@@ -51,6 +51,7 @@ interface Task {
   finished_at: string | null;
   state_version: number;
   allowed_actions: string[];
+  error_message: string | null;
   total_core_secs: number;
   llm_input_tokens: number;
   llm_output_tokens: number;
@@ -107,11 +108,12 @@ function Detail({ t, open, command }: { t: Task; open: Open; command: ReturnType
       ? '/studies/' + t.study_id + '/' + pages[t.kind]
       : null;
   const href = business
-    ? business + (t.kind === 'gru' ? '?gru=' : t.kind === 'factor_eval' ? '' : '?task=' + t.task_id)
+    ? business + (t.kind === 'gru' ? '?gru=' + t.task_id : t.kind === 'factor_eval' ? '' : '?task=' + t.task_id)
     : null;
   return (
     <>
       <Stats values={stats(t)} />
+      {t.status === 'failed' && t.error_message && <ErrorText message={t.error_message} />}
       <div className="toolbar-actions">
         <span>提交于 {dateLabel(t.created_at)}</span>
         {href && (

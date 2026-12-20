@@ -145,7 +145,7 @@ export function Cluster({ id, open }: { id?: string; open: (id?: string) => void
       ) : '—',
       有效线程: n.effective_threads,
       利用率: percent(n.utilization),
-      在途任务: <TaskLinks ids={n.active_jobs} />,
+      在途任务: <TaskLinks ids={n.active_task_ids} />,
       在途分块: n.inflight_chunks,
       储备窗口: duration(n.reserve_secs),
       '内存 MB': number(n.memory_used_mb) + ' / ' + number(n.memory_limit_mb),
