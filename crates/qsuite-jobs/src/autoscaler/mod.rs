@@ -965,8 +965,7 @@ impl State {
             .iter()
             .filter(|w| {
                 !self.managed_workers.contains(&w.worker_id)
-                    && (w.hello.kind == WorkerKind::Remote
-                        || cluster_status.local_max_concurrent_jobs > 0)
+                    && (w.hello.kind == WorkerKind::Remote || cluster_status.local_enabled)
             })
             .flat_map(|w| worker_capacity(w, &demand))
             .chain(local_boot)

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiRequestError, api } from '../api/client';
 import type { CurationRunMode, ManagedTask, ManagedTaskPage, TaskStatus } from '../api/types';
 import type { TaskTab } from '../routes';
+import { AppLink } from './AppLink';
 import { statuses } from './ConsoleUI';
 import { Empty, ErrorText, Pagination, dateLabel, durationLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
@@ -368,7 +369,7 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
               const low = task.curation_summary?.low_quality_count ?? 0;
               return (
                 <tr key={id} aria-busy={rowBusy}>
-                  <td className="mono muted"><a className="text-button" onClick={e => e.stopPropagation()} href={'/tasks/' + id}>#{id}</a></td>
+                  <td className="mono muted"><AppLink className="text-button" stopPropagation href={'/tasks/' + id}>#{id}</AppLink></td>
                   <td>
                     <div className="strong">{task.title}</div>
                     {subtitle && <div className={subtitle.tone}>{subtitle.text}</div>}

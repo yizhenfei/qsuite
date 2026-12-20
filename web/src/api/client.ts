@@ -3,16 +3,17 @@ import type {
   StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
   CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
   BacktestRunPage, BacktestRunDetail, BacktestTradePage, BacktestCompareItem,
-  AutoscalerSnapshot, UpdateAutoscalerSettingsInput,
-  StudyFactorSetRecord, FactorSetFilterSpec, FactorSetPreview, StudyFactorSetDetail, CreateStudyFactorSetInput, UpdateStudyFactorSetInput,
+  AutoscalerEventPageDto, AutoscalerSnapshot, SystemAlertPageDto, TaskAction, TaskEventPageDto,
+  TaskPageDto, TaskViewDto, UpdateAutoscalerSettingsInput, WorkerClusterSummary, WorkerMetricSeriesDto,
+  StudyFactorSetRecord, StudyFactorSetPage, FactorSetFilterSpec, FactorSetPreview, StudyFactorSetDetail, CreateStudyFactorSetInput, UpdateStudyFactorSetInput,
   CombineRunListFilter, CreateStudyCombineRunInput, StudyCombineRunRecord, StudyCombineRunDetail, SingleFactorBenchmark,
   StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
-  AuthState, ManagedTask, ManagedTaskPage, TaskStatusFilter,
+  AuthState, ManagedTaskPage, MiningLlmReconcileAction, TaskStatusFilter,
   CurationOverride, CurationRunMode, CurationTask, CurationStats, EventStatus,
-  FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
+  FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
-  MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput, WorkerNode,
+  MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput,
   StudySeedInput, StudySeedRunRecord, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
 
@@ -120,24 +121,28 @@ export const api = {
   updateAutoscalerSettings: (input: UpdateAutoscalerSettingsInput) =>
     write<AutoscalerSnapshot>('/autoscaler/settings', 'PUT', input),
   releaseAllAutoscalerInstances: (input: { preview: boolean; op_id: string; expected_state_version?: number }) => write<AutoscalerSnapshot>('/autoscaler/release-all', 'POST', input),
-  workers: (signal?: AbortSignal) =>
-    request<{
-      node_count: number;
-      nodes: WorkerNode[];
-      connected_threads: number;
-      effective_threads: number;
-      available_threads: number;
-      utilization: number | null;
-      remaining_core_secs: number;
-      eta_secs: number | null;
-    }>('/workers', { signal }),
+  autoscalerEvents: (
+    params: { limit?: number; before_event_id?: number; filter?: string },
+    signal?: AbortSignal,
+  ) => request<AutoscalerEventPageDto>(`/autoscaler/events${queryString(params)}`, { signal }),
+  alerts: (
+    params: { status?: string; target_kind?: string; target_id?: string; limit?: number; offset?: number },
+    signal?: AbortSignal,
+  ) => request<SystemAlertPageDto>(`/alerts${queryString(params)}`, { signal }),
+  workers: (signal?: AbortSignal) => request<WorkerClusterSummary>('/workers', { signal }),
+  workerMetrics: (id: string, granularity: '1m' | '1h', signal?: AbortSignal) =>
+    request<WorkerMetricSeriesDto>(`/workers/${encodeURIComponent(id)}/metrics${queryString({ granularity })}`, { signal }),
+  workerCommand: (
+    workerId: number,
+    action: 'drain' | 'resume' | 'release',
+    body: { session_id: string; expected_state_version: number; op_id: string },
+  ) => write<unknown>(`/workers/${workerId}/${action}`, 'POST', body),
   studyTemplates: (signal: AbortSignal) => request<StudyTemplate[]>('/study-templates', { signal }),
   studies: (params: { status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>
     request<StudyPage>(`/studies${queryString(params)}`, { signal }),
   createStudy: (input: CreateStudyInput) => write<StudyRecord>('/studies', 'POST', input),
   study: (id: number, signal: AbortSignal) => request<StudyDetail>(`/studies/${id}`, { signal }),
   updateStudy: (id: number, input: UpdateStudyInput) => write<StudyDetail>(`/studies/${id}`, 'PUT', input),
-  setDefaultStudy: (id: number) => write<StudyDetail>(`/studies/${id}/set-default`, 'POST'),
   advanceStudy: (id: number) => write<StudyDetail>(`/studies/${id}/advance`, 'POST'),
   studyGruRuns: (id: number, signal?: AbortSignal) =>
     request<GruMiningRunRecord[]>(`/studies/${id}/gru-runs`, { signal }),
@@ -149,6 +154,11 @@ export const api = {
     write<GruMiningRunRecord>(`/studies/${id}/gru-runs/${run}/cancel`, 'POST'),
   studyFactorSets: (studyId: number, signal?: AbortSignal) =>
     request<StudyFactorSetRecord[]>(`/studies/${studyId}/factor-sets`, { signal }),
+  studyFactorSetsPage: (
+    studyId: number,
+    params: { status?: string; q?: string; limit?: number; offset?: number },
+    signal?: AbortSignal,
+  ) => request<StudyFactorSetPage>(`/studies/${studyId}/factor-sets/page${queryString(params)}`, { signal }),
   previewStudyFactorSet: (studyId: number, spec: FactorSetFilterSpec, signal?: AbortSignal) =>
     request<FactorSetPreview>(`/studies/${studyId}/factor-sets/preview`, { method: 'POST', body: JSON.stringify(spec), signal }),
   createStudyFactorSet: (studyId: number, input: CreateStudyFactorSetInput) =>
@@ -186,13 +196,34 @@ export const api = {
     params: { status?: TaskStatusFilter; limit?: number; offset?: number },
     signal?: AbortSignal,
   ) => request<ManagedTaskPage>(`/tasks${queryString({ kind: 'curation', ...params })}`, { signal }),
-  task: (id: number, signal?: AbortSignal) => request<ManagedTask>(`/tasks/${id}`, { signal }),
+  tasks: (
+    params: {
+      status?: string;
+      kind?: string;
+      study_id?: string | number;
+      priority?: string | number;
+      q?: string;
+      limit?: number;
+      offset?: number;
+      include_short_factor_evals?: string;
+    },
+    signal?: AbortSignal,
+  ) => request<TaskPageDto>(`/tasks${queryString(params)}`, { signal }),
+  taskEvents: (
+    id: number,
+    params: { limit?: number; before_event_id?: number; filter?: string },
+    signal?: AbortSignal,
+  ) => request<TaskEventPageDto>(`/tasks/${id}/events${queryString(params)}`, { signal }),
+  task: (id: number, signal?: AbortSignal) => request<TaskViewDto>(`/tasks/${id}`, { signal }),
   taskCommand: (
     id: number,
-    action: 'pause' | 'resume' | 'cancel' | 'retry',
+    action: TaskAction,
     body: { expected_state_version: number; op_id?: string },
-  ) => write<ManagedTask>(`/tasks/${id}/${action}`, 'POST', body),
-  factorCuration: (id: number, signal?: AbortSignal) => request<FactorCurationDetail>(`/factors/${id}/curation`, { signal }),
+  ) => write<TaskViewDto>(`/tasks/${id}/${action}`, 'POST', body),
+  updateTaskPriority: (
+    id: number,
+    body: { expected_state_version: number; priority: number },
+  ) => write<TaskViewDto>(`/tasks/${id}/priority`, 'PUT', body),
   setCurationOverride: (id: number, value: CurationOverride | null) =>
     write<FactorCurationRecord>(`/factors/${id}/curation-override`, 'PUT', { override: value }),
   jobs: (
@@ -214,6 +245,10 @@ export const api = {
   updateJobCostPolicy: (id: number, input: UpdateCostPolicyInput) => write<Job>(`/jobs/${id}/cost-policy`, 'PUT', input),
   cancelJob: (id: number) => write<Job>(`/jobs/${id}/cancel`, 'POST'),
   retryJob: (id: number) => write<Job>(`/jobs/${id}/retry`, 'POST'),
+  reconcileJobLlmRequest: (
+    id: number,
+    body: { expected_state_version: number; action: MiningLlmReconcileAction },
+  ) => write<TaskViewDto>(`/jobs/${id}/reconcile-llm-request`, 'POST', body),
   metrics: (id: number, limit: number, offset: number, signal: AbortSignal) =>
     request<RoundMetrics[]>(`/jobs/${id}/metrics${queryString({ limit, offset })}`, { signal }),
   conversations: (id: number, signal: AbortSignal) =>

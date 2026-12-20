@@ -1429,8 +1429,6 @@ pub struct SiteSettingsOverride {
     pub idle_timeout_secs: Option<u64>,
     #[serde(default)]
     pub max_active_tasks: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_concurrent_jobs: Option<usize>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -2531,6 +2529,50 @@ impl Store {
 
     pub fn get_site_settings(&self) -> Result<SiteSettingsOverride> {
         self.get_settings("site_settings")
+    }
+
+    /// One-time migration converting legacy `site_settings.max_concurrent_jobs` into
+    /// `local_enabled` without ever mapping a positive slot count into `max_active_tasks`.
+    /// Preserves the original raw JSON under `site_settings_legacy_backup`.
+    pub fn migrate_legacy_site_settings(&self, startup_local_enabled: bool) -> Result<()> {
+        self.pool.write_tx(|tx| -> Result<()> {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM settings WHERE key = 'site_settings'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                return Ok(());
+            };
+            let mut obj: serde_json::Value = serde_json::from_str(&raw)?;
+            let Some(map) = obj.as_object_mut() else {
+                return Ok(());
+            };
+            if !map.contains_key("max_concurrent_jobs") {
+                return Ok(());
+            }
+            let legacy_max = map.remove("max_concurrent_jobs").and_then(|v| v.as_u64());
+            let now = timestamp(Utc::now());
+            tx.execute(
+                "INSERT OR IGNORE INTO settings(key, value_json, updated_at) VALUES ('site_settings_legacy_backup', ?1, ?2)",
+                params![&raw, &now],
+            )?;
+            let mut saved: SiteSettingsOverride = serde_json::from_value(obj)?;
+            saved.local_enabled = saved
+                .local_enabled
+                .or_else(|| legacy_max.map(|n| n > 0))
+                .or(Some(startup_local_enabled));
+            saved.state_version = saved.state_version.max(1) + 1;
+            let cleaned = serde_json::to_string(&saved)?;
+            tx.execute(
+                "INSERT INTO settings(key, value_json, updated_at) VALUES ('site_settings', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                params![&cleaned, &now],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn set_site_settings(&self, value: &SiteSettingsOverride) -> Result<()> {

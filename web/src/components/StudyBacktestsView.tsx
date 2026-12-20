@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { BacktestTaskRecord, BacktestTaskStatus, StudyRecord } from '../api/types';
+import type { BacktestTaskRecord, StudyRecord } from '../api/types';
+import { AppLink } from './AppLink';
+import { statuses } from './taskLabels';
 import { dateLabel, Dialog, Empty, ErrorText, errorMessage, Pagination, useQuery } from './ui';
 import { phaseSeq } from './study';
 import { usePageSearch } from './usePageSearch';
@@ -8,9 +10,6 @@ import { metrics, display, segmentName, strategyLabel, toggleId } from './backte
 import NewBacktestModal from './NewBacktestModal';
 import BacktestDrawer from './BacktestDrawer';
 
-const states: Record<BacktestTaskStatus, string> = {
-  queued: '排队中', running: '运行中', completed: '已完成', failed: '失败', cancelled: '已取消',
-};
 const active = (t: BacktestTaskRecord) => t.status === 'queued' || t.status === 'running';
 
 function Logs({ id, task, live, close }: { id: number; task: number; live: boolean; close: () => void }) {
@@ -110,7 +109,7 @@ export default function StudyBacktestsView({ study, onCompare, openLibrary }: {
     <ErrorText message={error} />
     {!!strip.length && <div className="surface factor-card view">
       {strip.map(t => <div className="toolbar" key={t.id}>
-        <span className="truncate" title={t.error_message ?? undefined}><a className="text-button" onClick={e => e.stopPropagation()} href={'/tasks/' + t.id}>#{t.id}</a>　{t.name || t.strategy_name}　{states[t.status]}　{t.error_message}</span>
+        <span className="truncate" title={t.error_message ?? undefined}><AppLink className="text-button" stopPropagation href={'/tasks/' + t.id}>#{t.id}</AppLink>　{t.name || t.strategy_name}　{statuses[t.status]}　{t.error_message}</span>
         <div className="toolbar-actions">
           <button className="text-button" onClick={() => setLogs(t.id)}>查看日志</button>
           {active(t) && <button className="text-button muted" onClick={async () => {

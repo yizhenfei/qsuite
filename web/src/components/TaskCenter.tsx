@@ -1,6 +1,8 @@
-import { useState } from 'react';
-import { write } from '../api/client';
-import { Dialog, ErrorText, dateLabel, durationLabel, money } from './ui';
+import { useCallback, useState } from 'react';
+import { api } from '../api/client';
+import type { SystemAlertDto, TaskAction, TaskKind, TaskViewDto } from '../api/types';
+import { AppLink } from './AppLink';
+import { Dialog, ErrorText, dateLabel, durationLabel, money, useQuery } from './ui';
 import {
   Events,
   Filter,
@@ -12,10 +14,8 @@ import {
   size,
   statuses,
   taskKinds,
-  type TaskKind,
-  type TaskStatus,
   useCommand,
-  useRead,
+  waitReasonLabel,
 } from './ConsoleUI';
 
 const priorities: Record<number, string> = { 4: '高', 2: '普通', 1: '低' };
@@ -30,43 +30,18 @@ const pages: Record<TaskKind, string> = {
   factor_eval: 'mining-factors',
   segment_eval: '',
 };
-interface Task {
-  task_id: number;
-  study_id: number | null;
-  kind: TaskKind;
-  title: string;
-  status: TaskStatus;
-  stage: string;
-  progress: { done: number; total: number | null; unit: string };
-  wait_reason: string;
-  priority: number;
-  started_at: string | null;
-  created_at: string;
-  finished_at: string | null;
-  state_version: number;
-  allowed_actions: string[];
-  error_message: string | null;
-  total_core_secs: number;
-  llm_input_tokens: number;
-  llm_output_tokens: number;
-  llm_cost_usd: string;
-  llm_cost?: string;
-  llm_currency?: string;
-}
-interface Page {
-  items: Task[];
-  total: number;
-  status_counts: Record<string, number>;
-}
-function stats(t: Task) {
+function stats(t: TaskViewDto) {
   const p = t.progress;
   const status = statuses[t.status];
   const stage = label(t.stage);
+  const hasTokens = t.llm_input_tokens !== undefined || t.llm_output_tokens !== undefined;
+  const tokenTotal = hasTokens ? (t.llm_input_tokens ?? 0) + (t.llm_output_tokens ?? 0) : null;
+  const cost = t.llm_cost ?? t.llm_cost_usd;
   return {
     状态: status,
-    阶段: stage === status || (t.wait_reason && t.stage === '等待算力节点接入') ? '—' : stage,
+    阶段: stage === status ? '—' : stage,
     进度: number(p.done) + ' / ' + (p.total ? number(p.total) : '待定') + ' ' + label(p.unit, ''),
-    等待原因: label(t.wait_reason),
+    等待原因: waitReasonLabel(t.wait_reason),
     耗时: durationLabel(
       Math.max(
         0,
@@ -77,21 +52,28 @@ function stats(t: Task) {
       ),
     ),
     累计核秒: number(t.total_core_secs),
-    '模型 Token': number(t.llm_input_tokens + t.llm_output_tokens),
-    模型费用: money(t.llm_cost ?? t.llm_cost_usd, t.llm_currency ?? 'USD', 4),
+    '模型 Token': tokenTotal === null ? '—' : number(tokenTotal),
+    模型费用: cost === undefined ? '—' : money(cost, t.llm_currency ?? 'USD', 4),
   };
 }
 type Open = (id?: number) => void;
-function Detail({ t, open, command }: { t: Task; open: Open; command: ReturnType<typeof useCommand> }) {
-  const path = '/tasks/' + t.task_id;
+function Detail({ t, open, command }: { t: TaskViewDto; open: Open; command: ReturnType<typeof useCommand> }) {
   const [op] = useState(operation);
-  function act(action: string, priority?: number) {
+  function act(action: TaskAction) {
     if (action === 'cancel' && !confirm('确认取消任务 #' + t.task_id + '？')) return;
     void command.run(async () => {
-      const result = await write<Task>(path + '/' + action, priority ? 'PUT' : 'POST', {
+      const result = await api.taskCommand(t.task_id, action, {
+        expected_state_version: t.state_version,
+        op_id: action === 'retry' ? op : undefined,
+      });
+      if (result.task_id !== t.task_id) open(result.task_id);
+    });
+  }
+  function setPriority(priority: number) {
+    void command.run(async () => {
+      const result = await api.updateTaskPriority(t.task_id, {
         expected_state_version: t.state_version,
         priority,
-        op_id: action === 'retry' ? op : undefined,
       });
       if (result.task_id !== t.task_id) open(result.task_id);
     });
@@ -111,9 +93,9 @@ function Detail({ t, open, command }: { t: Task; open: Open; command: ReturnType
       <div className="toolbar-actions">
         <span>提交于 {dateLabel(t.created_at)}</span>
         {href && (
-          <a className="text-button" href={href}>
+          <AppLink className="text-button" href={href}>
             查看{taskKinds[t.kind]}详情
-          </a>
+          </AppLink>
         )}
       </div>
       <div className="toolbar-actions">
@@ -123,7 +105,7 @@ function Detail({ t, open, command }: { t: Task; open: Open; command: ReturnType
             aria-label="调整优先级"
             value={t.priority}
             disabled={command.busy}
-            onChange={(e) => act('priority', Number(e.target.value))}
+            onChange={(e) => setPriority(Number(e.target.value))}
           >
             {Object.entries(priorities).map(([v, l]) => (
               <option key={v} value={v}>
@@ -150,7 +132,10 @@ function Detail({ t, open, command }: { t: Task; open: Open; command: ReturnType
   );
 }
 function TaskDrawer({ id, open, command }: { id: number; open: Open; command: ReturnType<typeof useCommand> }) {
-  const q = useRead<Task>('/tasks/' + id, command.revision, 5000);
+  const q = useQuery(
+    useCallback((signal: AbortSignal) => api.task(id, signal), [id]),
+    { refresh: command.revision, interval: 5000 },
+  );
   return (
     <Dialog drawer title={'任务 #' + id + ' ' + (q.data?.title ?? '')} onClose={() => open()} busy={command.busy}>
       <div className="drawer-body view">
@@ -179,21 +164,38 @@ function useFilters(initial: Record<string, string>) {
       onChange={(e) => bind(key).onChange(numeric ? e.target.value.replace(/^0+|\D/g, '') : e.target.value)}
     />
   );
-  const params = new URLSearchParams(Object.entries(filters).filter(([, v]) => v !== ''));
-  params.set('offset', String(page * size));
-  params.set('limit', String(size + 1));
-  return { page, change, params, bind, input };
+  return { filters, page, change, bind, input };
 }
 export function TaskCenter({ id, open }: { id?: number; open: Open }) {
   const command = useCommand();
   const [showShortEvals, setShowShortEvals] = useState(false);
   const f = useFilters({ status: '', kind: '', study_id: '', priority: '', q: '' });
-  const global = useRead<Page>('/tasks?limit=1', command.revision);
-  const settings = useRead<{ max_active_tasks: number }>('/settings/site');
-  const alerts = useRead<{ items: unknown[] }>('/alerts?status=active&limit=1');
-  f.params.set('limit', String(size));
-  if (showShortEvals) f.params.set('include_short_factor_evals', 'true');
-  const q = useRead<Page>('/tasks?' + f.params, command.revision, 5000);
+  const global = useQuery(
+    useCallback((signal: AbortSignal) => api.tasks({ limit: 1 }, signal), []),
+    { refresh: command.revision, interval: 10000 },
+  );
+  const settings = useQuery(api.siteSettings, { interval: 10000 });
+  const alerts = useQuery(
+    useCallback((signal: AbortSignal) => api.alerts({ status: 'active', limit: 1 }, signal), []),
+    { interval: 10000 },
+  );
+  const { status, kind, study_id, priority, q: search } = f.filters;
+  const q = useQuery(
+    useCallback(
+      (signal: AbortSignal) => api.tasks({
+        status: status || undefined,
+        kind: kind || undefined,
+        study_id: study_id || undefined,
+        priority: priority || undefined,
+        q: search || undefined,
+        offset: f.page * size,
+        limit: size,
+        include_short_factor_evals: showShortEvals ? 'true' : undefined,
+      }, signal),
+      [status, kind, study_id, priority, search, f.page, showShortEvals],
+    ),
+    { refresh: command.revision, interval: 5000 },
+  );
   const c = global.data?.status_counts;
   const navigate: Open = (v) => {
     command.setError(undefined);
@@ -208,9 +210,9 @@ export function TaskCenter({ id, open }: { id?: number; open: Open }) {
               (c ? c.running + c.pausing + c.cancelling : '—') + ' / ' + (settings.data?.max_active_tasks ?? '—'),
             排队中: c?.queued ?? '—',
             后台告警: (
-              <a className="text-button" href="/alerts">
+              <AppLink className="text-button" href="/alerts">
                 {alerts.data ? (alerts.data.items.length ? '有未解决告警' : '暂无告警') : '—'}
-              </a>
+              </AppLink>
             ),
           }}
         />
@@ -265,21 +267,28 @@ export function TaskCenter({ id, open }: { id?: number; open: Open }) {
     </section>
   );
 }
-const targets = { task: '任务', worker: '节点', autoscaler: '自动扩缩容' };
-const states = { active: '未解决', resolved: '已解决' };
-interface Alert {
-  target_kind: keyof typeof targets;
-  target_id: string;
-  alert_reason: string;
-  status: keyof typeof states;
-  occurrence_count: number;
-  first_seen_at: string;
-  last_seen_at: string;
-  resolved_at: string | null;
-}
+const targets: Record<SystemAlertDto['target_kind'], string> = {
+  task: '任务',
+  worker: '节点',
+  autoscaler: '自动扩缩容',
+};
+const states: Record<SystemAlertDto['status'], string> = { active: '未解决', resolved: '已解决' };
 export function Alerts() {
   const f = useFilters({ status: 'active', target_kind: '', target_id: '' });
-  const q = useRead<{ items: Alert[] }>('/alerts?' + f.params);
+  const { status, target_kind, target_id } = f.filters;
+  const q = useQuery(
+    useCallback(
+      (signal: AbortSignal) => api.alerts({
+        status: status || undefined,
+        target_kind: target_kind || undefined,
+        target_id: target_id || undefined,
+        offset: f.page * size,
+        limit: size + 1,
+      }, signal),
+      [status, target_kind, target_id, f.page],
+    ),
+    { interval: 10000 },
+  );
   return (
     <section className="view">
       <div className="toolbar-actions">
@@ -295,7 +304,7 @@ export function Alerts() {
         next={(q.data?.items.length ?? 0) > size}
         rows={q.data?.items.slice(0, size).map((a) => [
           label(a.alert_reason, '运行异常'),
-          <a
+          <AppLink
             className="text-button"
             href={
               a.target_kind === 'autoscaler'
@@ -305,7 +314,7 @@ export function Alerts() {
           >
             {targets[a.target_kind]}
             {a.target_kind !== 'autoscaler' && ' #' + a.target_id}
-          </a>,
+          </AppLink>,
           states[a.status],
           a.occurrence_count,
           dateLabel(a.first_seen_at),

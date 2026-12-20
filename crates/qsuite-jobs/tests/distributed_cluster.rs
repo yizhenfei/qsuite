@@ -109,7 +109,7 @@ impl Cluster {
             ..Default::default()
         });
         cfg.qworker_bin = binary();
-        cfg.max_concurrent_jobs = local;
+        cfg.worker.local_enabled = local > 0;
         cfg.worker.compute_threads = Some(2);
         cfg.worker.idle_timeout_secs = 1;
         let manager = JobManager::new(cfg).unwrap();
@@ -276,7 +276,7 @@ async fn remote_fanout_cas_and_capacity() {
     let _a = cluster.remote("a", 8).await;
     let _b = cluster.remote("b", 2).await;
     let m = &cluster.manager;
-    assert_eq!(m.cluster_max_concurrent_jobs(), 4);
+    assert_eq!(m.cluster_status().workers.len(), 2);
     let id = cluster.submit();
     let (socket, body) = server.request().await;
     assert!(!body.to_string().contains("mock-toml-key"));
@@ -449,7 +449,7 @@ async fn cancellation_reaches_worker_and_heartbeat_removes_an_unresponsive_peer(
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
     let mut spot = mock_worker(&cluster).await;
-    wait(|| cluster.manager.cluster_max_concurrent_jobs() == 1).await;
+    wait(|| cluster.manager.cluster_status().remote_capacity == 1).await;
     let id = cluster.submit();
     respond(server.request().await.0, &["to_raw_number(volume)"]).await;
     timeout(Duration::from_secs(8), async {
@@ -476,7 +476,7 @@ async fn cancellation_reaches_worker_and_heartbeat_removes_an_unresponsive_peer(
     .unwrap();
     assert_eq!(cluster.terminal(id).await.status, JobStatus::Cancelled);
     wait(|| cluster.manager.cluster_status().workers.is_empty()).await;
-    assert_eq!(cluster.manager.cluster_max_concurrent_jobs(), 0);
+    assert_eq!(cluster.manager.cluster_status().remote_capacity, 0);
     cluster.finish().await;
 }
 #[tokio::test]
@@ -506,7 +506,7 @@ async fn interrupted_batch_waits_for_capacity_and_resumes_on_settings_change() {
     cluster
         .manager
         .update_site_settings(UpdateSiteSettingsInput {
-            max_concurrent_jobs: Some(1),
+            local_enabled: Some(true),
             ..Default::default()
         })
         .unwrap();
@@ -524,7 +524,11 @@ async fn spot_disconnect_replays_eval_without_repeating_llm() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 1).await;
     let mut spot = mock_worker(&cluster).await;
-    wait(|| cluster.manager.cluster_max_concurrent_jobs() == 2).await;
+    wait(|| {
+        let cs = cluster.manager.cluster_status();
+        cs.local_enabled && cs.remote_capacity == 1
+    })
+    .await;
     let id = cluster.submit();
     respond(
         server.request().await.0,
@@ -610,12 +614,12 @@ async fn spot_disconnect_replays_eval_without_repeating_llm() {
     cluster
         .manager
         .update_site_settings(UpdateSiteSettingsInput {
-            max_concurrent_jobs: Some(0),
+            local_enabled: Some(false),
             ..Default::default()
         })
         .unwrap();
     wait(|| cluster.manager.cluster_status().workers.is_empty()).await;
-    assert_eq!(cluster.manager.cluster_max_concurrent_jobs(), 0);
+    assert!(!cluster.manager.cluster_status().local_enabled);
     cluster.finish().await
 }
 #[tokio::test]
@@ -776,12 +780,16 @@ use qsuite_jobs::BackgroundTaskStatus as BgStatus;
 async fn wait_background(
     m: &JobManager,
     id: i64,
-    condition: impl Fn(&serde_json::Value) -> bool,
-) -> serde_json::Value {
+    condition: impl Fn(&qsuite_jobs::TaskViewDto) -> bool,
+) -> qsuite_jobs::TaskViewDto {
     timeout(Duration::from_secs(30), async {
         loop {
             let task = m.task_view(id).unwrap();
-            assert_ne!(task["status"], "failed", "{task:?}");
+            assert_ne!(
+                task.status,
+                qsuite_storage::tasks::TaskStatus::Failed,
+                "{task:?}"
+            );
             if condition(&task) {
                 break task;
             }
@@ -791,8 +799,10 @@ async fn wait_background(
     .await
     .unwrap()
 }
-fn waiting(task: &serde_json::Value) -> bool {
-    task["status"] == "running" && task["stage"] == "等待算力节点接入"
+fn waiting(task: &qsuite_jobs::TaskViewDto) -> bool {
+    task.status == qsuite_storage::tasks::TaskStatus::Running
+        && task.wait_reason.as_deref() == Some("worker")
+        && task.stage.as_deref() != Some("等待算力节点接入")
 }
 fn check_cache(manager: &JobManager, names: [&str; 2]) {
     let home = &manager.layout().home_dir;
@@ -833,7 +843,10 @@ async fn background_zero_slots_drain_while_waiting() {
     cluster.finish().await;
     let task = m.get_curation_task(id).unwrap();
     assert_eq!(task.status, BgStatus::Queued);
-    assert_eq!(m.task_view(id).unwrap()["stage"], "服务重启待自动续跑");
+    assert_eq!(
+        m.task_view(id).unwrap().stage.as_deref(),
+        Some("服务重启待自动续跑")
+    );
     let store = FactorStore::open_cli_default(m.layout().db_path());
     let partial = &store.list_curation_runs(1).unwrap()[0];
     assert_eq!(partial.status, CurationRunStatus::Failed);
@@ -920,7 +933,10 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         paused.status,
         qsuite_storage::tasks::TaskStatus::Pausing | qsuite_storage::tasks::TaskStatus::Paused
     ));
-    wait_background(&m, id, |t| t["status"] == "paused").await;
+    wait_background(&m, id, |t| {
+        t.status == qsuite_storage::tasks::TaskStatus::Paused
+    })
+    .await;
     let checkpoint = |id| {
         m.db_pool()
             .read()
@@ -942,7 +958,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
     assert!(checkpoint(id) > before);
     let (mut a, mut b) = tokio::join!(cluster.remote("bg-a", 2), cluster.remote("bg-b", 2));
     wait_background(&m, id, |t| {
-        t["progress"]["done"].as_i64().unwrap_or(0) > 0 && t["stage"] == "评估股票域因子"
+        t.progress.done > 0 && t.stage.as_deref() == Some("评估股票域因子")
     })
     .await;
     assert!(
@@ -953,9 +969,9 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
     );
     cluster.finish().await;
     let drained = m.task_view(id).unwrap();
-    assert_eq!(drained["status"], "queued");
-    assert_eq!(drained["stage"], "服务重启待自动续跑");
-    let drained_done = drained["progress"]["done"].as_u64().unwrap() as usize;
+    assert_eq!(drained.status, qsuite_storage::tasks::TaskStatus::Queued);
+    assert_eq!(drained.stage.as_deref(), Some("服务重启待自动续跑"));
+    let drained_done = drained.progress.done as usize;
     assert!((1..TOTAL).contains(&drained_done));
     let partial = &store.list_curation_runs(1).unwrap()[0];
     assert_eq!(partial.status, CurationRunStatus::Failed);
@@ -967,17 +983,18 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
     assert_eq!(
-        wait_background(m, id, waiting).await["progress"]["done"]
-            .as_u64()
-            .unwrap() as usize,
+        wait_background(m, id, waiting).await.progress.done as usize,
         drained_done
     );
     let (_a, _b) = tokio::join!(cluster.remote("resume-a", 2), cluster.remote("resume-b", 2));
-    let completed = wait_background(m, id, |t| t["status"] == "completed").await;
+    let completed = wait_background(m, id, |t| {
+        t.status == qsuite_storage::tasks::TaskStatus::Completed
+    })
+    .await;
     assert_eq!(
         (
-            completed["progress"]["done"].as_u64().unwrap() as usize,
-            completed["progress"]["total"].as_u64().unwrap() as usize,
+            completed.progress.done as usize,
+            completed.progress.total.unwrap() as usize,
         ),
         (TOTAL, TOTAL)
     );
@@ -1005,7 +1022,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         )
         .unwrap();
     assert_eq!(
-        completed["curation_summary"]["detail"],
+        completed.curation_summary.as_ref().unwrap()["detail"],
         serde_json::to_value(&single.detail).unwrap()
     );
     for n in 1..=TOTAL {
@@ -1680,18 +1697,25 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     let StudyCombineRunDetail { run, log_text, .. } = detail();
     assert_eq!(run.status, StudyCombineRunStatus::Completed, "{log_text}");
     let combine_task_view = m.task_view(run.id).unwrap();
-    assert_eq!(combine_task_view["status"], "completed");
-    assert_eq!(combine_task_view["stage"], "归档");
-    assert_eq!(combine_task_view["progress"]["done"], run.total_folds);
-    assert_eq!(combine_task_view["progress"]["total"], run.total_folds);
-    assert_eq!(combine_task_view["progress"]["unit"], "折");
-    let combine_events = m.event_page(Some(run.id), &Default::default()).unwrap();
-    let combine_stages: Vec<_> = combine_events["items"]
-        .as_array()
-        .unwrap()
+    assert_eq!(
+        combine_task_view.status,
+        qsuite_storage::tasks::TaskStatus::Completed
+    );
+    assert_eq!(combine_task_view.stage.as_deref(), Some("归档"));
+    assert_eq!(combine_task_view.progress.done, run.total_folds as i64);
+    assert_eq!(
+        combine_task_view.progress.total,
+        Some(run.total_folds as i64)
+    );
+    assert_eq!(combine_task_view.progress.unit.as_deref(), Some("折"));
+    let combine_events = m
+        .task_event_page_for(&qsuite_jobs::TaskActor::Admin, run.id, &Default::default())
+        .unwrap();
+    let combine_stages: Vec<_> = combine_events
+        .items
         .iter()
-        .filter(|e| e["event_kind"] == "stage")
-        .filter_map(|e| e["stage"].as_str())
+        .filter(|e| e.event_kind == "stage")
+        .filter_map(|e| e.stage.as_deref())
         .collect();
     for expected in ["样本准备", "训练", "评估", "归档"] {
         assert!(
@@ -1926,7 +1950,7 @@ async fn worker_ids_and_metrics_persist_per_node_across_daemon_restarts() {
     m.sample_worker_metrics_at(t0).unwrap();
     let q_1m = BTreeMap::from([("granularity".to_string(), "1m".to_string())]);
     let series_a = m.metric_series(&id_a.to_string(), &q_1m).unwrap();
-    assert_eq!(series_a["items"].as_array().unwrap().len(), 1);
+    assert_eq!(series_a.items.len(), 1);
 
     node_a.kill().await.unwrap();
     wait(|| m.cluster_status().workers.is_empty()).await;
@@ -1941,7 +1965,7 @@ async fn worker_ids_and_metrics_persist_per_node_across_daemon_restarts() {
     assert_eq!(id_b, 2);
 
     let before_b_sample = rm.metric_series(&id_b.to_string(), &q_1m).unwrap();
-    assert_eq!(before_b_sample["items"].as_array().unwrap().len(), 0);
+    assert_eq!(before_b_sample.items.len(), 0);
 
     let t1 = chrono::Utc
         .with_ymd_and_hms(2026, 12, 19, 12, 1, 30)
@@ -1949,15 +1973,12 @@ async fn worker_ids_and_metrics_persist_per_node_across_daemon_restarts() {
     rm.sample_worker_metrics_at(t1).unwrap();
     let q_1h = BTreeMap::from([("granularity".to_string(), "1h".to_string())]);
     let series_b_1m = rm.metric_series(&id_b.to_string(), &q_1m).unwrap();
-    assert_eq!(series_b_1m["items"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        series_b_1m["items"][0]["bucket_utc"],
-        "2026-12-19T12:01:00Z"
-    );
+    assert_eq!(series_b_1m.items.len(), 1);
+    assert_eq!(series_b_1m.items[0].bucket_utc, "2026-12-19T12:01:00Z");
     let series_b_1h = rm.metric_series(&id_b.to_string(), &q_1h).unwrap();
-    assert_eq!(series_b_1h["items"].as_array().unwrap().len(), 0);
+    assert_eq!(series_b_1h.items.len(), 0);
     let series_a_1h = rm.metric_series(&id_a.to_string(), &q_1h).unwrap();
-    assert_eq!(series_a_1h["items"].as_array().unwrap().len(), 1);
+    assert_eq!(series_a_1h.items.len(), 1);
 
     node_b.kill().await.unwrap();
     wait(|| rm.cluster_status().workers.is_empty()).await;

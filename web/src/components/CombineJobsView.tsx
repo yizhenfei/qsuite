@@ -3,12 +3,13 @@ import type { ReactNode } from 'react';
 import { api } from '../api/client';
 import type { StudyCombineRunRecord as Run } from '../api/types';
 import type { JobTab } from '../routes';
+import { AppLink } from './AppLink';
+import { statuses } from './taskLabels';
 import { Dialog, Empty, ErrorText, dateLabel, durationLabel, errorMessage, useQuery } from './ui';
 import { objectives, preprocessing, targets, windows } from './combine';
 import type { CombineViewProps } from './combine';
 import CombineDiffCard from './CombineDiffCard';
 
-const statuses = { running: '运行中', queued: '排队中', completed: '已完成', cancelled: '已取消', failed: '失败' };
 const tabs: JobTab[] = ['running', 'queued', 'ended'];
 const active = (r: Run) => r.status === 'running' || r.status === 'queued';
 const listInterval = (runs: Run[]) => runs.some(active) ? 2000 : undefined;
@@ -169,7 +170,7 @@ export default function CombineJobsView({ study, canCombine, onMutated, onCreate
           const elapsed = r.started_at ? Math.max(0, Math.floor(((r.finished_at ? Date.parse(r.finished_at) : Date.now())
             - Date.parse(r.started_at)) / 1000)) : null;
           return <tr className="clickable-row" key={r.id} onClick={() => { setError(undefined); setOpened(r.id); }}>
-            <td className="numeric mono"><div><a className="text-button" onClick={e => e.stopPropagation()} href={'/tasks/' + r.id}>#{r.id}</a></div><div className="muted nowrap">{dateLabel(r.created_at)}</div></td>
+            <td className="numeric mono"><div><AppLink className="text-button" stopPropagation href={'/tasks/' + r.id}>#{r.id}</AppLink></div><div className="muted nowrap">{dateLabel(r.created_at)}</div></td>
             <td className="factor-name">
               <div className="inline-actions">
                 <button className="text-button mono">{runName(r)}</button>

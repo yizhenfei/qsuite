@@ -710,6 +710,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 17, "task_resource_waits"),
                 ("tasks", 1, "init_tasks"),
                 ("tasks", 2, "task_submitted_by"),
+                ("tasks", 3, "normalize_wait_reason_and_curation_stage"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -1283,9 +1284,9 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
     );
     assert_eq!(job.total_cost, Decimal::new(12, 1));
     let view = manager.task_view(job.id).unwrap();
-    assert_eq!(view["llm_cost"], "1.2");
-    assert_eq!(view["llm_currency"], "CNY");
-    assert_eq!(view["llm_cost_usd"], "0.17964072");
+    assert_eq!(view.llm_cost.as_deref(), Some("1.2"));
+    assert_eq!(view.llm_currency.as_deref(), Some("CNY"));
+    assert_eq!(view.llm_cost_usd.as_deref(), Some("0.17964072"));
     let persisted_usd: String = manager
         .db_pool()
         .read()
@@ -1421,9 +1422,9 @@ async fn transient_error_resumes_and_backoff_does_not_consume_active_time() {
     assert_eq!(job.total_rounds, 2);
     assert_eq!(job.total_cost, Decimal::new(12, 1));
     let view = manager.task_view(job.id).unwrap();
-    assert_eq!(view["llm_cost"], "1.2");
-    assert_eq!(view["llm_currency"], "CNY");
-    assert_eq!(view["llm_cost_usd"], "0.17964072");
+    assert_eq!(view.llm_cost.as_deref(), Some("1.2"));
+    assert_eq!(view.llm_currency.as_deref(), Some("CNY"));
+    assert_eq!(view.llm_cost_usd.as_deref(), Some("0.17964072"));
     let persisted_usd: String = manager
         .db_pool()
         .read()
@@ -1872,7 +1873,7 @@ async fn codex_jobs_start_without_blocking_openai_jobs() {
         }
         0
     });
-    config.max_concurrent_jobs = 3;
+    config.worker.local_enabled = true;
     let manager = JobManager::new(config).unwrap();
     let mut model = manager.store().get_model(1).unwrap().input;
     model.provider_id = "codex".into();
@@ -2297,7 +2298,7 @@ use tokio::net::TcpStream;
 
 fn remote_fixture() -> (TempDir, JobsConfig) {
     let (dir, mut cfg) = fixture(|_| panic!("unexpected mining wave"));
-    cfg.max_concurrent_jobs = 0;
+    cfg.worker.local_enabled = false;
     cfg.worker_server = Some(config::WorkerServerConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         auth_token: Some("secret".into()),
@@ -2533,7 +2534,7 @@ async fn global_cap_controls_and_priority_without_workers() {
         w.wait(|| false);
         0
     });
-    cfg.max_concurrent_jobs = 0;
+    cfg.worker.local_enabled = false;
     let m = JobManager::new(cfg.clone()).unwrap();
     assert!(!m.site_settings().local_enabled);
     assert_eq!(m.site_settings().max_active_tasks, 32);
@@ -2854,11 +2855,17 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
     req0.config_toml = Some("[llm]\n[eval]\nuniverse='all-stock'\n".into());
     req0.study_id = Some(study.id);
     let job0 = manager.submit_mining_job(req0).unwrap();
-    let (detail, counts) = manager
+    let (detail, counts, active_by_kind) = manager
         .study_detail_snapshot(&study.id.to_string())
         .unwrap();
     assert_eq!(detail.study.id, study.id);
     assert_eq!(counts.get(&JobStatus::Queued).copied(), Some(1));
+    assert_eq!(
+        active_by_kind
+            .get(&qsuite_storage::tasks::TaskKind::Mining)
+            .copied(),
+        Some(1)
+    );
     assert!(
         detail
             .advance_warnings
@@ -2960,4 +2967,146 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
     );
     assert_eq!(conv32[31].wave_no, 32);
     assert_eq!(conv32[31].run_id, 8032);
+}
+
+#[test]
+fn legacy_site_settings_migration_preserves_backup_and_never_maps_slots_to_max_active() {
+    for (raw, expected_enabled, expected_max_active) in [
+        (
+            r#"{"state_version":1,"max_concurrent_jobs":0}"#,
+            false,
+            32u32,
+        ),
+        (
+            r#"{"state_version":2,"max_concurrent_jobs":5}"#,
+            true,
+            32u32,
+        ),
+        (
+            r#"{"state_version":3,"local_enabled":false,"max_concurrent_jobs":5,"max_active_tasks":12}"#,
+            false,
+            12u32,
+        ),
+    ] {
+        let (_dir, config) = fixture(|_| 1);
+        let store = Store::open(&config.layout, &config.storage, true).unwrap();
+        store
+            .pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO settings(key,value_json,updated_at) VALUES('site_settings',?1,'2026-01-01T00:00:00Z')
+                     ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                    [raw],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        drop(store);
+        let manager = JobManager::new(config).unwrap();
+        let status = manager.status().unwrap();
+        assert_eq!(status.local_enabled, expected_enabled, "{raw}");
+        assert_eq!(status.max_active_tasks, expected_max_active, "{raw}");
+        let backup: String = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT value_json FROM settings WHERE key='site_settings_legacy_backup'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(backup, raw);
+        let cleaned: String = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT value_json FROM settings WHERE key='site_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!cleaned.contains("max_concurrent_jobs"), "{cleaned}");
+    }
+}
+
+#[test]
+fn task_migration_v3_normalizes_waits_and_recovers_curation_stage() {
+    let (_dir, config) = fixture(|_| 1);
+    let manager = JobManager::new(config).unwrap();
+    let pool = manager.db_pool().clone();
+    let ids = pool
+        .write_tx(|tx| {
+            let t1 = qsuite_storage::tasks::TaskStore::create_task_in(
+                tx,
+                qsuite_storage::tasks::TaskKind::Curation,
+                "w1",
+                None,
+                qsuite_storage::tasks::TaskPriority::Normal,
+                None,
+                "2026-01-01T00:00:00Z",
+            )?;
+            let t2 = qsuite_storage::tasks::TaskStore::create_task_in(
+                tx,
+                qsuite_storage::tasks::TaskKind::Mining,
+                "w2",
+                None,
+                qsuite_storage::tasks::TaskPriority::Normal,
+                None,
+                "2026-01-01T00:00:00Z",
+            )?;
+            let t3 = qsuite_storage::tasks::TaskStore::create_task_in(
+                tx,
+                qsuite_storage::tasks::TaskKind::Curation,
+                "w3",
+                None,
+                qsuite_storage::tasks::TaskPriority::Normal,
+                None,
+                "2026-01-01T00:00:00Z",
+            )?;
+            // Transition status first because the task_status_event trigger clears wait_reason on status change.
+            tx.execute("UPDATE tasks SET status='running' WHERE task_id=?1", [t1])?;
+            tx.execute("UPDATE tasks SET status='running' WHERE task_id=?1", [t2])?;
+            tx.execute("UPDATE tasks SET status='completed' WHERE task_id=?1", [t3])?;
+            tx.execute(
+                "UPDATE tasks SET wait_reason='waiting_for_workers', stage='等待算力节点接入' WHERE task_id=?1",
+                [t1],
+            )?;
+            tx.execute(
+                "INSERT INTO task_events(task_id,run_epoch,event_kind,stage,created_at) VALUES(?1,0,'stage','评估股票域因子','2026-01-01T00:00:01Z')",
+                [t1],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET wait_reason='等待模型请求额度' WHERE task_id=?1",
+                [t2],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET wait_reason='memory', wait_started_at='2026-01-01T00:00:00Z' WHERE task_id=?1",
+                [t3],
+            )?;
+            tx.execute_batch(qsuite_storage::tasks::TASK_MIGRATIONS[2].sql)?;
+            Ok::<_, rusqlite::Error>((t1, t2, t3))
+        })
+        .unwrap();
+    let v1 = manager.task_view(ids.0).unwrap();
+    assert_eq!(v1.wait_reason.as_deref(), Some("worker"));
+    assert_eq!(v1.stage.as_deref(), Some("评估股票域因子"));
+    let v2 = manager.task_view(ids.1).unwrap();
+    assert_eq!(v2.wait_reason.as_deref(), Some("provider"));
+    let v3 = manager.task_view(ids.2).unwrap();
+    assert_eq!(v3.wait_reason, None);
+    assert_eq!(v3.wait_started_at, None);
+
+    // Unknown legacy wait strings normalize to "unknown" in read projection.
+    pool.write_tx(|tx| {
+        tx.execute(
+            "UPDATE tasks SET wait_reason='原始未知中文原因' WHERE task_id=?1",
+            [ids.1],
+        )?;
+        Ok::<_, rusqlite::Error>(())
+    })
+    .unwrap();
+    assert_eq!(
+        manager.task_view(ids.1).unwrap().wait_reason.as_deref(),
+        Some("unknown")
+    );
 }

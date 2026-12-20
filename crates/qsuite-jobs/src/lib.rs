@@ -23,11 +23,14 @@ pub use mining_defaults::MiningDefaults;
 pub use config::JobsConfig;
 pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs, preview_job_logs_in};
 pub use manager::{
-    CombineRunListFilter, FactorCorrNeighbor, FactorCorrRecord, FactorCorrResult,
-    FactorEvalJobRecord, FactorEvalOverrides, FactorScoreExportRecord, GruLiveProgress, JobManager,
-    LogChunk, ProviderKeyStatus, ScoreExportChunkRead, ServiceStatus, SiteSettings,
-    SiteSettingsValues, StartGruRun, SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport,
-    TaskActor, UpdateSiteSettingsInput, sanitize_public_text,
+    AutoscalerEventDto, AutoscalerEventPageDto, CombineRunListFilter, FactorCorrNeighbor,
+    FactorCorrRecord, FactorCorrResult, FactorEvalJobRecord, FactorEvalOverrides,
+    FactorScoreExportRecord, GruLiveProgress, JobManager, LogChunk, ProviderKeyStatus,
+    ScoreExportChunkRead, ServiceStatus, SiteSettings, SiteSettingsValues, StartGruRun,
+    SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport, SystemAlertDto,
+    SystemAlertPageDto, TaskAction, TaskActor, TaskEventDto, TaskEventPageDto, TaskPageDto,
+    TaskProgressDto, TaskStatusCountsDto, TaskViewDto, UpdateSiteSettingsInput, WorkerMetricDto,
+    WorkerMetricSeriesDto, sanitize_public_text,
 };
 pub use store::{
     CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,

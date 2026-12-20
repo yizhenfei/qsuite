@@ -1,60 +1,29 @@
 import { useCallback, useState, type ReactNode } from 'react';
-import { ApiRequestError, request } from '../api/client';
-import type { StudySeedRunPhase } from '../api/types';
+import { ApiRequestError, api } from '../api/client';
+import type {
+  AutoscalerEventDto,
+  StudySeedRunPhase,
+  TaskEventDto,
+  TaskKind,
+  TaskStatus,
+  WaitReason,
+} from '../api/types';
+import { AppLink } from './AppLink';
+import { statuses, taskKinds } from './taskLabels';
 import { Empty, ErrorText, Pagination, dateLabel, useQuery } from './ui';
 
-export type TaskKind =
-  | 'mining'
-  | 'gru'
-  | 'curation'
-  | 'seed'
-  | 'factor_set'
-  | 'combine'
-  | 'backtest'
-  | 'factor_eval'
-  | 'segment_eval';
-export type TaskStatus =
-  | 'queued'
-  | 'running'
-  | 'pausing'
-  | 'paused'
-  | 'cancelling'
-  | 'cancelled'
-  | 'completed'
-  | 'failed';
-export const taskKinds: Record<TaskKind, string> = {
-  mining: '挖掘',
-  gru: '神经挖掘',
-  curation: '治理',
-  seed: '同步',
-  factor_set: '建集',
-  combine: '组合',
-  backtest: '回测',
-  factor_eval: '单因子评测',
-  segment_eval: '样本段补评',
-};
+export type { TaskKind, TaskStatus };
+export { statuses, taskKinds };
 export const size = 20;
-export const statuses: Record<TaskStatus, string> = {
-  queued: '排队中',
-  running: '运行中',
-  pausing: '正在暂停',
-  paused: '已暂停',
-  cancelling: '正在取消',
-  cancelled: '已取消',
-  completed: '已完成',
-  failed: '失败',
-};
-export const waitReasons: Record<string, string> = {
+
+export const waitReasons: Record<WaitReason, string> = {
   worker: '等待节点',
   memory: '等待内存',
   slot: '等待训练槽位',
   temporary_disk: '等待临时盘空间',
   provider: '等待模型服务',
   backoff: '等待重试',
-  waiting_for_workers: '等待算力节点接入',
-  capacity: '等待算力',
-  data_fetch: '等待取数',
-  memory_pressure: '内存不足',
+  unknown: '未知等待原因',
 };
 export const progressUnits: Record<string, string> = {
   轮: '轮',
@@ -142,18 +111,17 @@ const words: Record<string, string> = {
   none: '无',
 };
 export function label(key?: string | null, fallback = '—') {
-  return (key && (words[key] || (/[一-鿿]/.test(key) && !/\bS\d+\b/i.test(key) && key))) || fallback;
+  if (!key) return fallback;
+  return words[key] ?? (/[一-鿿]/.test(key) && !/\bS\d+\b/i.test(key) ? key : fallback);
+}
+export function waitReasonLabel(reason?: string | null, fallback = '—') {
+  if (!reason) return fallback;
+  return Object.hasOwn(waitReasons, reason) ? waitReasons[reason as WaitReason] : waitReasons.unknown;
 }
 export const number = (n?: number | null) =>
   n == null ? '—' : n.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
 export const percent = (n?: number | null) => (n == null ? '—' : number(n * 100) + '%');
 export const operation = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
-export function useRead<T>(path: string, refresh = 0, interval = 10000) {
-  return useQuery(
-    useCallback((signal: AbortSignal) => request<T>(path, { signal }), [path]),
-    { refresh, interval },
-  );
-}
 export function useCommand() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -263,16 +231,16 @@ export function TaskLinks({ ids }: { ids: number[] }) {
   return ids?.length ? (
     <div className="toolbar-actions">
       {ids.map((id) => (
-        <a className="text-button" key={id} href={'/tasks/' + id}>
+        <AppLink className="text-button" key={id} href={'/tasks/' + id} stopPropagation>
           #{id}
-        </a>
+        </AppLink>
       ))}
     </div>
   ) : (
     <>—</>
   );
 }
-function ids(raw?: string) {
+function parseIds(raw?: string | null) {
   try {
     const list: unknown = JSON.parse(raw || '[]');
     return Array.isArray(list) ? list.filter(Number.isSafeInteger) : [];
@@ -280,44 +248,74 @@ function ids(raw?: string) {
     return [];
   }
 }
-interface Event {
-  event_id: number;
-  created_at: string;
-  event_kind: string;
-  detail_json?: string | null;
-  from_status: string;
-  to_status: string;
-  stage: string;
-  wait_reason: string;
-  action: string;
-  reason: string;
-  gap_core_secs: number;
-  target_delta: number;
-  related_task_ids_json: string;
-  instance_ids_json: string;
-}
 export function Events({ id, refresh }: { id?: number; refresh: number }) {
   const [filter, setFilter] = useState('');
   const [stack, setStack] = useState<(number | undefined)[]>([undefined]);
   const page = stack.length - 1;
   const cursor = stack[page];
-  const endpoint = id ? '/tasks/' + id : '/autoscaler';
-  const query = useRead<{ items: Event[] }>(
-    endpoint +
-      '/events?limit=' +
-      (size + 1) +
-      (cursor !== undefined ? '&before_event_id=' + cursor : '') +
-      (filter ? '&filter=' + filter : ''),
-    refresh,
+  const taskQuery = useQuery(
+    useCallback(
+      (signal: AbortSignal) => api.taskEvents(
+        id ?? 0,
+        { limit: size + 1, before_event_id: cursor, filter: filter || undefined },
+        signal,
+      ),
+      [id, cursor, filter],
+    ),
+    { enabled: id !== undefined, refresh, interval: 10000 },
   );
-  const items = query.data?.items;
+  const autoscalerQuery = useQuery(
+    useCallback(
+      (signal: AbortSignal) => api.autoscalerEvents(
+        { limit: size + 1, before_event_id: cursor, filter: filter || undefined },
+        signal,
+      ),
+      [cursor, filter],
+    ),
+    { enabled: id === undefined, refresh, interval: 10000 },
+  );
+  const error = id !== undefined ? taskQuery.error : autoscalerQuery.error;
+  const retry = id !== undefined ? taskQuery.retry : autoscalerQuery.retry;
+  const taskItems: TaskEventDto[] | undefined = taskQuery.data?.items;
+  const autoItems: AutoscalerEventDto[] | undefined = autoscalerQuery.data?.items;
+  const rows = id !== undefined
+    ? taskItems?.slice(0, size).map((e) => [
+        dateLabel(e.created_at),
+        e.event_kind === 'wait' && !e.wait_reason ? '结束等待' : label(e.event_kind, '任务更新'),
+        [label(e.from_status, ''), label(e.to_status, '')].filter(Boolean).join(' → ') || '—',
+        label(e.stage),
+        waitReasonLabel(e.wait_reason),
+      ])
+    : autoItems?.slice(0, size).map((e) => [
+        dateLabel(e.created_at),
+        label(e.action, '调度判断'),
+        label(e.reason),
+        number(e.gap_core_secs),
+        e.target_delta,
+        <TaskLinks ids={parseIds(e.related_task_ids_json)} />,
+      ]);
+  const length = (id !== undefined ? taskItems?.length : autoItems?.length) ?? 0;
+  const lastEventId = id !== undefined
+    ? taskItems?.[size - 1]?.event_id
+    : autoItems?.[size - 1]?.event_id;
   return (
     <>
       <div className="toolbar">
         <h2>{id ? '任务事件' : '决策历史'}</h2>
         <Filter
           name={id ? '事件' : '决策原因'}
-          options={id ? { ...statuses, stage: '阶段变化', wait: '等待变化', checkpoint: '保存进度' } : reasons}
+          options={
+            id
+              ? {
+                  ...statuses,
+                  stage: '阶段变化',
+                  wait: '等待变化',
+                  checkpoint: '保存进度',
+                  llm_reconcile_discard_and_resume: '丢弃重跑',
+                  llm_reconcile_abort: '对账中止',
+                }
+              : reasons
+          }
           value={filter}
           onChange={(s) => {
             setFilter(s);
@@ -325,36 +323,17 @@ export function Events({ id, refresh }: { id?: number; refresh: number }) {
           }}
         />
       </div>
-      <ErrorText message={query.error} retry={query.retry} />
+      <ErrorText message={error} retry={retry} />
       <Table
         heads={
           id
             ? ['时间', '事件', '状态变化', '阶段', '等待原因']
             : ['时间', '操作', '原因', '缺口（核秒）', '实例增减', '关联任务']
         }
-        rows={items
-          ?.slice(0, size)
-          .map((e) =>
-            id
-              ? [
-                  dateLabel(e.created_at),
-                  e.event_kind === 'wait' && !e.wait_reason ? '结束等待' : label(e.event_kind, '任务更新'),
-                  [label(e.from_status, ''), label(e.to_status, '')].filter(Boolean).join(' → ') || '—',
-                  label(e.stage),
-                  label(e.wait_reason),
-                ]
-              : [
-                  dateLabel(e.created_at),
-                  label(e.action, '调度判断'),
-                  label(e.reason),
-                  number(e.gap_core_secs),
-                  e.target_delta,
-                  <TaskLinks ids={ids(e.related_task_ids_json)} />,
-                ],
-          )}
+        rows={rows}
         page={page}
-        next={(items?.length ?? 0) > size}
-        change={(p) => setStack(p < page ? stack.slice(0, -1) : [...stack, items![size - 1].event_id])}
+        next={length > size}
+        change={(p) => setStack(p < page ? stack.slice(0, -1) : lastEventId !== undefined ? [...stack, lastEventId] : stack)}
       />
     </>
   );

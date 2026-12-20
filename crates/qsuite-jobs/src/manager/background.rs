@@ -7,7 +7,7 @@ use qsuite_factor_store::{CurateOptions, CurationProgress, CurationRunMode, Cura
 use qsuite_research::FactorResearchExt;
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -52,15 +52,6 @@ impl Wave {
         drain: Arc<AtomicBool>,
     ) -> Result<()> {
         let id = self.task.id;
-        let waiting = {
-            let m = manager.clone();
-            let saved_stage = Arc::new(Mutex::new(None::<String>));
-            Box::new(move |is_waiting: bool| {
-                if let Err(error) = m.set_background_waiting(id, is_waiting, &saved_stage) {
-                    tracing::error!(%error, "could not update background task stage");
-                }
-            })
-        };
         let on_stage = {
             let m = manager.clone();
             Arc::new(move |stage: &str| {
@@ -83,7 +74,7 @@ impl Wave {
             WorkloadId::BackgroundTask(id),
             cancel,
             drain,
-            Some(waiting),
+            None,
             |backend| {
                 Ok(manager.factor_store().curate_factors_with_backend(
                     backend,
@@ -114,41 +105,6 @@ impl JobManager {
         let mut task = self.store().get_background_task(id)?;
         if task.status == BackgroundTaskStatus::Running && task.stage != stage {
             task.stage = stage.into();
-            self.store().save_background_task(task, None)?;
-        }
-        Ok(())
-    }
-
-    fn set_background_waiting(
-        &self,
-        id: i64,
-        is_waiting: bool,
-        saved_stage: &Mutex<Option<String>>,
-    ) -> Result<()> {
-        let mut task = self.store().get_background_task(id)?;
-        if task.status != BackgroundTaskStatus::Running {
-            return Ok(());
-        }
-        if is_waiting {
-            if task.stage != "等待算力节点接入" {
-                let prev = if matches!(
-                    task.stage.as_str(),
-                    "" | "排队等待执行" | "服务重启待自动续跑"
-                ) {
-                    "准备治理环境".to_string()
-                } else {
-                    task.stage.clone()
-                };
-                *saved_stage.lock().unwrap() = Some(prev);
-                task.stage = "等待算力节点接入".into();
-                self.store().save_background_task(task, None)?;
-            }
-        } else if task.stage == "等待算力节点接入" {
-            task.stage = saved_stage
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or_else(|| "准备治理环境".into());
             self.store().save_background_task(task, None)?;
         }
         Ok(())

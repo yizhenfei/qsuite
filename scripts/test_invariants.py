@@ -203,13 +203,13 @@ let sql = "WHERE status IN ('queued','running')";
         )
         self.write(
             "crates/qsuite-jobs/src/task_runtime.sql",
-            "UPDATE tasks SET stage='sql_stage';",
+            "UPDATE tasks SET stage='sql_stage';\nUPDATE tasks SET wait_reason='memory' WHERE wait_reason='memory_pressure';",
         )
         self.write("scripts/sre_probe.py", 'STAGES = {"译文"}\nWAITS = {"provider"}')
         self.write("web/src/components/ConsoleUI.tsx", "  provider: '等待模型服务',")
         stages, waits = guards["task_literals"]()
         self.assertEqual(stages, {"new_stage", "new_phase", "sql_stage"})
-        self.assertEqual(waits, {"new_wait"})
+        self.assertEqual(waits, {"new_wait", "memory"})
         errors = "\n".join(guards["check_task_vocab"]())
         for value in stages | waits | {"译文"}:
             self.assertIn(value, errors)
@@ -220,7 +220,8 @@ let sql = "WHERE status IN ('queued','running')";
             / "crates/qsuite-jobs/src/manager/wave.rs"
         )
         self.assertIn(
-            'set_wait_reason(Some("provider"))', wave.read_text(encoding="utf-8")
+            "set_wait_reason(Some(qsuite_storage::tasks::WaitReason::Provider))",
+            wave.read_text(encoding="utf-8"),
         )
 
     def test_type_aliases_expand_without_false_positives(self):

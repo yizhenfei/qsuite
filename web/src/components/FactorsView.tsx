@@ -26,30 +26,6 @@ const columns: { label: string; numeric?: boolean; sort?: FactorSort; defaultOrd
 ];
 
 type Filters = FactorQuery & { sort: FactorSort; order: FactorSortOrder; offset: number };
-type Row = FactorPage['items'][number];
-
-function sortValue(row: Row, sort: FactorSort) {
-  if (sort === 'id' || sort === 'created_at' || sort === 'updated_at') return row.factor[sort];
-  return row.eval?.[sort];
-}
-
-async function researchFactors(filters: Filters, gruOffset: number, signal: AbortSignal): Promise<FactorPage> {
-  if (filters.kind) return api.factors(filters, signal);
-  const [expr, gru] = await Promise.all([
-    api.factors({ ...filters, kind: 'expr', offset: filters.offset - gruOffset }, signal),
-    api.factors({ ...filters, kind: 'gru', offset: gruOffset }, signal),
-  ]);
-  const items = [...expr.items, ...gru.items].sort((a, b) => {
-    const x = sortValue(a, filters.sort);
-    const y = sortValue(b, filters.sort);
-    if (x == null || y == null) return Number(x == null) - Number(y == null) || a.factor.id - b.factor.id;
-    if (x === y) return a.factor.id - b.factor.id;
-    return (x < y ? -1 : 1) * (filters.order === 'asc' ? 1 : -1);
-  }).slice(0, pageSize);
-  const status_counts = { ...expr.status_counts };
-  for (const key of statusFilters) status_counts[key] += gru.status_counts[key];
-  return { ...expr, items, status_counts, total: expr.total + gru.total };
-}
 
 export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, statusTab, onStatusTabChange, notify }: {
   study: StudyRecord;
@@ -75,11 +51,16 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
   const [selected, setSelected] = useState<number>();
   const [revision, setRevision] = useState(0);
   const [metadata, setMetadata] = useState<Pick<FactorPage, 'status_counts'>>();
-  const [gruOffsets, setGruOffsets] = useState([0]);
   const page = filters.offset / pageSize;
-  const gruOffset = gruOffsets[page] ?? 0;
-  const readFactors = useCallback((signal: AbortSignal) =>
-    researchFactors({ ...filters, study_id: study.id, limit: pageSize }, gruOffset, signal), [filters, gruOffset, study.id, study.current_segment_seq]);
+  const readFactors = useCallback(
+    (signal: AbortSignal) => api.factors({
+      ...filters,
+      kinds: filters.kind ? undefined : 'expr,gru',
+      study_id: study.id,
+      limit: pageSize,
+    }, signal),
+    [filters, study.id, study.current_segment_seq],
+  );
   const { data, error, loading, retry } = useQuery(readFactors, { refresh: revision + refreshKey });
 
   function changeFilters(changes: FactorQuery) {
@@ -119,10 +100,7 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
   ] : columns;
   const items = data?.items ?? [];
   function changePage(next: number) {
-    if (next > page && !filters.kind) {
-      setGruOffsets([...gruOffsets.slice(0, page + 1), gruOffset + items.filter(row => row.factor.kind === 'gru').length]);
-    }
-    setFilters(current => ({ ...current, offset: next * pageSize }));
+    setFilters((current) => ({ ...current, offset: next * pageSize }));
   }
 
   return (

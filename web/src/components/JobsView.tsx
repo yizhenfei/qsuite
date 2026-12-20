@@ -2,6 +2,8 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../api/client';
 import type { Job, JobSortField, JobSortOrder, ServiceStatus, JobStatus, StudyRecord } from '../api/types';
+import { AppLink } from './AppLink';
+import { statuses } from './taskLabels';
 import GruRunDrawer from './GruRunDrawer';
 import NewGruRunModal from './NewGruRunModal';
 import { runStates, runTab } from './gru';
@@ -18,8 +20,8 @@ const pageSize = 50;
 const filters = ['running', 'queued', 'ended'] as const;
 type Filter = typeof filters[number];
 const filterLabels: Record<Filter, string> = {
-  running: '进行中',
-  queued: '排队中',
+  running: statuses.running,
+  queued: statuses.queued,
   ended: '已结束',
 };
 
@@ -66,17 +68,6 @@ function savedColumns(): Column[] {
         }
         return [...result, ...defaults.filter((column) => !result.some(({ key }) => key === column.key))];
       }
-    }
-    const legacyRaw = localStorage.getItem('qsuite.jobs.columns.v4')
-      ?? localStorage.getItem('qsuite.jobs.columns.v3')
-      ?? localStorage.getItem('qsuite.jobs.columns.v2');
-    const legacy: unknown = JSON.parse(legacyRaw ?? 'null');
-    if (Array.isArray(legacy)) {
-      const vis = new Map<string, boolean>();
-      for (const item of legacy) {
-        if (item && typeof item.key === 'string' && typeof item.visible === 'boolean') vis.set(item.key, item.visible);
-      }
-      return defaults.map((col) => ({ key: col.key, visible: vis.get(col.key) ?? col.visible }));
     }
     return defaults;
   } catch {
@@ -459,7 +450,7 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
                     <ReasoningBadge effort={job.reasoning_effort} />
                   </button>
                   <div className="mono muted">
-                    <a className="text-button" href={'/tasks/' + job.id} onClick={e => e.stopPropagation()}>任务详情</a> ·{' '}
+                    <AppLink className="text-button" href={'/tasks/' + job.id} stopPropagation>任务详情</AppLink> ·{' '}
                     {job.title.trim() !== job.pricing_model.trim() && <>{job.pricing_model} · </>}
                     <time dateTime={job.created_at} title={job.created_at}>{dateLabel(job.created_at)}</time>
                     {job.active_secs > 0 && <> · {durationLabel(job.active_secs)}</>}

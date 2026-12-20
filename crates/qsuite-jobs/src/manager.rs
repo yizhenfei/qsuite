@@ -49,7 +49,11 @@ pub use gru::{GruLiveProgress, StartGruRun};
 mod background;
 mod backtests;
 mod control;
-pub use control::sanitize_public_text;
+pub use control::{
+    AutoscalerEventDto, AutoscalerEventPageDto, SystemAlertDto, SystemAlertPageDto, TaskAction,
+    TaskEventDto, TaskEventPageDto, TaskPageDto, TaskProgressDto, TaskStatusCountsDto, TaskViewDto,
+    WorkerMetricDto, WorkerMetricSeriesDto, sanitize_public_text,
+};
 mod monitor;
 mod strategies;
 pub(crate) mod tasks;
@@ -64,6 +68,12 @@ mod seed_runs;
 mod wave;
 
 use qsuite_storage::tasks::TaskKind;
+
+pub type StudyDetailSnapshot = (
+    qsuite_factor_store::StudyDetail,
+    BTreeMap<JobStatus, u64>,
+    BTreeMap<TaskKind, u64>,
+);
 
 /// Domain-level caller identity passed from HTTP/auth middleware into `JobManager`.
 /// Keeps RBAC ownership checks and `tasks.submitted_by` persistence decoupled from Axum.
@@ -153,8 +163,6 @@ pub struct SiteSettingsValues {
     pub idle_timeout_secs: u64,
     pub max_active_tasks: u32,
     pub local_enabled: bool,
-    pub max_concurrent_jobs: usize,
-    pub configured_max_concurrent_jobs: usize,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
 }
@@ -169,8 +177,6 @@ pub struct SiteSettings {
     pub idle_timeout_secs: u64,
     pub max_active_tasks: u32,
     pub local_enabled: bool,
-    pub max_concurrent_jobs: usize,
-    pub configured_max_concurrent_jobs: usize,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
     pub defaults: SiteSettingsValues,
@@ -202,28 +208,16 @@ pub struct UpdateSiteSettingsInput {
     pub idle_timeout_secs: Option<u64>,
     pub max_active_tasks: Option<u32>,
     pub local_enabled: Option<bool>,
-    pub max_concurrent_jobs: Option<usize>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub usd_to_cny: Option<Decimal>,
 }
 
 impl SiteSettingsValues {
     fn resolve(cfg: &JobsConfig, saved: &crate::store::SiteSettingsOverride) -> Self {
-        let configured = saved
-            .max_concurrent_jobs
-            .filter(|&n| n > 0)
-            .or_else(|| (cfg.max_concurrent_jobs > 0).then_some(cfg.max_concurrent_jobs))
-            .unwrap_or(1);
-        let enabled = saved
-            .local_enabled
-            .or_else(|| saved.max_concurrent_jobs.map(|limit| limit > 0))
-            .unwrap_or(cfg.worker.local_enabled && cfg.max_concurrent_jobs > 0);
         Self {
             state_version: saved.state_version.max(1),
             max_active_tasks: saved.max_active_tasks.unwrap_or(32),
-            local_enabled: enabled,
-            max_concurrent_jobs: if enabled { configured } else { 0 },
-            configured_max_concurrent_jobs: configured,
+            local_enabled: saved.local_enabled.unwrap_or(cfg.worker.local_enabled),
             compute_threads: saved.compute_threads.or(cfg.worker.compute_threads),
             memory_limit_mb: saved.memory_limit_mb.or(cfg.worker.memory_limit_mb),
             field_cache_mb: saved.field_cache_mb.or(cfg.worker.field_cache_mb),
@@ -290,8 +284,6 @@ impl SiteSettingsValues {
             field_cache_mb: self.field_cache_mb,
             dedup_panel_cache_mb: self.dedup_panel_cache_mb,
             idle_timeout_secs: self.idle_timeout_secs,
-            max_concurrent_jobs: self.max_concurrent_jobs,
-            configured_max_concurrent_jobs: self.configured_max_concurrent_jobs,
             usd_to_cny: self.usd_to_cny,
             defaults: Self::resolve(cfg, &Default::default()),
         }
@@ -318,9 +310,13 @@ pub struct ServiceStatus {
     pub version: &'static str,
     pub uptime_secs: u64,
     pub job_counts: BTreeMap<JobStatus, u64>,
-    pub max_concurrent_jobs: usize,
-    pub local_max_concurrent_jobs: usize,
-    pub cluster_max_concurrent_jobs: usize,
+    pub local_enabled: bool,
+    pub max_active_tasks: u32,
+    pub active_tasks: u64,
+    pub running_tasks: u64,
+    pub pausing_tasks: u64,
+    pub cancelling_tasks: u64,
+    pub queued_tasks: u64,
     pub online_remote_workers: usize,
     pub total_compute_threads: usize,
     pub running_jobs: u64,
@@ -445,13 +441,12 @@ impl JobManager {
                 "job_log_max_bytes must be positive".into(),
             ));
         }
-        if cfg.max_concurrent_jobs > 64
-            || cfg.worker.compute_threads == Some(0)
+        if cfg.worker.compute_threads == Some(0)
             || cfg.retry_backoff_secs.is_empty()
             || cfg.usd_to_cny <= Decimal::ZERO
         {
             return Err(JobsError::Invalid(
-                "scheduler needs a concurrency limit of 0..=64, positive worker threads and at least one retry delay".into(),
+                "scheduler needs positive worker threads and at least one retry delay".into(),
             ));
         }
         if cfg
@@ -477,6 +472,7 @@ impl JobManager {
             })
             .collect();
         store.backfill_efforts(efforts)?;
+        store.migrate_legacy_site_settings(cfg.worker.local_enabled)?;
         let saved = store.get_site_settings()?;
         let runtime = SiteSettingsValues::resolve(&cfg, &saved);
         runtime.validate()?;
@@ -484,12 +480,8 @@ impl JobManager {
         let wake = Arc::new(Notify::new());
         let mut effective = cfg.clone();
         effective.worker = runtime.worker();
-        let cluster = crate::cluster::WorkerCluster::new(
-            &effective,
-            store.pool().clone(),
-            runtime.max_concurrent_jobs,
-            wake.clone(),
-        )?;
+        let cluster =
+            crate::cluster::WorkerCluster::new(&effective, store.pool().clone(), wake.clone())?;
         let manager = Self {
             store: store.clone(),
             control: None,
@@ -623,9 +615,6 @@ impl JobManager {
             .collect())
     }
 
-    pub fn cluster_max_concurrent_jobs(&self) -> usize {
-        self.inner.cluster.capacity()
-    }
     pub fn scheduler_demand(&self) -> crate::SchedulerDemandSnapshot {
         self.inner.cluster.demand_snapshot()
     }
@@ -647,14 +636,6 @@ impl JobManager {
     pub fn active_workers(&self, job_id: i64) -> Vec<String> {
         self.inner.cluster.active_workers(job_id)
     }
-    pub fn max_concurrent_jobs(&self) -> usize {
-        self.inner
-            .runtime
-            .read()
-            .expect("site settings lock")
-            .max_concurrent_jobs
-    }
-
     pub fn usd_to_cny(&self) -> Decimal {
         self.inner
             .runtime
@@ -827,18 +808,6 @@ impl JobManager {
     }
 
     pub fn update_site_settings(&self, input: UpdateSiteSettingsInput) -> Result<SiteSettings> {
-        if let Some(limit) = input.max_concurrent_jobs
-            && limit > 64
-        {
-            return Err(JobsError::Invalid(
-                "max_concurrent_jobs must be between 0 and 64".into(),
-            ));
-        }
-        if input.local_enabled == Some(true) && input.max_concurrent_jobs == Some(0) {
-            return Err(JobsError::Invalid(
-                "max_concurrent_jobs must be between 1 and 64 when local_enabled is true".into(),
-            ));
-        }
         if let Some(rate) = input.usd_to_cny
             && rate <= Decimal::ZERO
         {
@@ -854,18 +823,7 @@ impl JobManager {
         let mut saved = self.store().get_site_settings()?;
         saved.state_version = runtime.state_version + 1;
         saved.max_active_tasks = input.max_active_tasks.or(saved.max_active_tasks);
-        match input.max_concurrent_jobs {
-            Some(0) => {
-                saved.local_enabled = Some(false);
-            }
-            Some(limit) => {
-                saved.max_concurrent_jobs = Some(limit);
-                saved.local_enabled = input.local_enabled.or(Some(true));
-            }
-            None => {
-                saved.local_enabled = input.local_enabled.or(saved.local_enabled);
-            }
-        }
+        saved.local_enabled = input.local_enabled.or(saved.local_enabled);
         if let Some(v) = input.compute_threads {
             saved.compute_threads = v;
         }
@@ -883,15 +841,34 @@ impl JobManager {
         let next = SiteSettingsValues::resolve(&self.inner.cfg, &saved);
         next.validate()?;
         self.store().set_site_settings(&saved)?;
-        self.inner
-            .cluster
-            .configure_local(next.worker(), next.max_concurrent_jobs);
+        self.inner.cluster.configure_local(next.worker());
         *runtime = next;
         Ok(runtime.view(&self.inner.cfg))
     }
 
     pub fn status(&self) -> Result<ServiceStatus> {
-        let job_counts = self.store().job_counts()?;
+        let (job_counts, running_tasks, pausing_tasks, cancelling_tasks, queued_tasks) = {
+            let conn = self.db_pool().read();
+            let tx = conn.unchecked_transaction()?;
+            let job_counts = Store::job_counts_in_study_in(&tx, None)?;
+            let mut running = 0u64;
+            let mut pausing = 0u64;
+            let mut cancelling = 0u64;
+            let mut queued = 0u64;
+            let mut stmt = tx.prepare("SELECT status, count(*) FROM tasks GROUP BY status")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+            for row in rows {
+                let (s, n) = row?;
+                match s.as_str() {
+                    "running" => running = n,
+                    "pausing" => pausing = n,
+                    "cancelling" => cancelling = n,
+                    "queued" => queued = n,
+                    _ => {}
+                }
+            }
+            (job_counts, running, pausing, cancelling, queued)
+        };
         let runtime = self
             .inner
             .runtime
@@ -915,15 +892,18 @@ impl JobManager {
             uptime_secs: self.inner.started.elapsed().as_secs(),
             running_jobs: job_counts[&JobStatus::Running],
             job_counts,
-            max_concurrent_jobs: cluster.cluster_max_concurrent_jobs,
-            local_max_concurrent_jobs: cluster.local_max_concurrent_jobs,
-            cluster_max_concurrent_jobs: cluster.cluster_max_concurrent_jobs,
+            local_enabled: cluster.local_enabled,
+            max_active_tasks: runtime.max_active_tasks,
+            active_tasks: running_tasks + pausing_tasks + cancelling_tasks,
+            running_tasks,
+            pausing_tasks,
+            cancelling_tasks,
+            queued_tasks,
             online_remote_workers,
             total_compute_threads,
             pending_maintenance_events: self.store().pending_count()?,
             pending_pricing_changes: self.store().pending_pricing_change_count()?,
-            qworker_available: (cluster.local_max_concurrent_jobs == 0
-                && online_remote_workers > 0)
+            qworker_available: (!cluster.local_enabled && online_remote_workers > 0)
                 || executable_available(&self.inner.cfg.qworker_bin),
             usd_to_cny: runtime.usd_to_cny,
         })
@@ -1103,16 +1083,83 @@ impl JobManager {
         self.store().job_counts_in_study(study_id)
     }
 
-    /// Reads study detail, mining job counts, and active backtest task counts
-    /// within a single read transaction snapshot and assembles ordered `advance_warnings`.
-    pub fn study_detail_snapshot(
+    /// Returns `(state_version, unconfirmed_llm_requests, allowed_reconcile_actions)`
+    /// for a mining job in a single read transaction without exposing request contents.
+    pub fn mining_job_reconcile_summary(
         &self,
-        target: &str,
-    ) -> Result<(qsuite_factor_store::StudyDetail, BTreeMap<JobStatus, u64>)> {
+        task_id: i64,
+    ) -> Result<(i64, u64, Vec<MiningLlmReconcileAction>)> {
+        use rusqlite::OptionalExtension;
+        let conn = self.db_pool().read();
+        let tx = conn.unchecked_transaction()?;
+        let row: Option<(String, String, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT kind, status, state_version, study_id FROM tasks WHERE task_id = ?1",
+                [task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((kind, status, state_version, study_id)) = row else {
+            return Err(JobsError::NotFound("job"));
+        };
+        if kind != "mining" {
+            return Err(JobsError::NotFound("job"));
+        }
+        let unconfirmed: u64 = tx.query_row(
+            "SELECT count(*) FROM mining_requests
+             WHERE task_id = ?1 AND response_json IS NULL AND reconcile_status = 'pending'",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        let actions = if unconfirmed > 0 && matches!(status.as_str(), "failed" | "paused") {
+            let can_resume = match study_id {
+                Some(sid) => {
+                    let study = FactorStore::resolve_study_in(&tx, Some(&sid.to_string()))?;
+                    study.status == StudyStatus::Active
+                        && study.is_phase_active(PhaseKind::FactorMining)
+                }
+                None => true,
+            };
+            if can_resume {
+                vec![
+                    MiningLlmReconcileAction::DiscardAndResume,
+                    MiningLlmReconcileAction::Abort,
+                ]
+            } else {
+                vec![MiningLlmReconcileAction::Abort]
+            }
+        } else {
+            Vec::new()
+        };
+        Ok((state_version, unconfirmed, actions))
+    }
+
+    /// Reads study detail, mining job counts, active task counts by kind, and active
+    /// backtest task counts within a single read transaction snapshot and assembles
+    /// ordered `advance_warnings`.
+    pub fn study_detail_snapshot(&self, target: &str) -> Result<StudyDetailSnapshot> {
         let conn = self.db_pool().read();
         let tx = conn.unchecked_transaction()?;
         let mut detail = FactorStore::get_study_detail_in(&tx, target)?;
         let job_counts = Store::job_counts_in_study_in(&tx, Some(detail.study.id))?;
+        let mut active_task_counts = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT kind, count(*) FROM tasks
+                 WHERE study_id = ?1 AND status IN ('queued','running','pausing','paused','cancelling')
+                 GROUP BY kind",
+            )?;
+            let rows = stmt.query_map([detail.study.id], |r| {
+                Ok((
+                    r.get::<_, qsuite_storage::tasks::TaskKind>(0)?,
+                    r.get::<_, u64>(1)?,
+                ))
+            })?;
+            for row in rows {
+                let (k, n) = row?;
+                active_task_counts.insert(k, n);
+            }
+        }
         let active_jobs = job_counts.get(&JobStatus::Queued).copied().unwrap_or(0)
             + job_counts.get(&JobStatus::Running).copied().unwrap_or(0);
         let active_bt =
@@ -1144,7 +1191,7 @@ impl JobManager {
                 ),
             });
         }
-        Ok((detail, job_counts))
+        Ok((detail, job_counts, active_task_counts))
     }
 
     pub fn list_job_conversations(&self, job_id: i64) -> Result<Vec<crate::RunConversationRecord>> {
@@ -1436,7 +1483,7 @@ impl JobManager {
             let delay = delays[failures.saturating_sub(1).min((delays.len() - 1) as u64) as usize];
             log.write(format!("[qsuited] {message}; retrying in {delay}s\n"))
                 .await?;
-            ctx.set_wait_reason(Some("backoff"))?;
+            ctx.set_wait_reason(Some(qsuite_storage::tasks::WaitReason::Backoff))?;
             tokio::select! {
                 _ = sleep(Duration::from_secs(delay)) => {}
                 _ = wait_retry(id, &mut retry_rx) => {

@@ -148,6 +148,7 @@ async fn submit_job(
 
 async fn get_job(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
     #[derive(serde::Serialize)]
@@ -155,14 +156,26 @@ async fn get_job(
         #[serde(flatten)]
         job: JobResponse,
         config_toml: Option<String>,
+        state_version: i64,
+        unconfirmed_llm_requests: u64,
+        reconcile_actions: Vec<qsuite_jobs::MiningLlmReconcileAction>,
     }
+    let is_admin = matches!(principal.task_actor(), qsuite_jobs::TaskActor::Admin);
     Ok(Json(
         blocking(move || -> qsuite_jobs::Result<_> {
             let job = manager.store().get_job(id)?;
             let config_toml = manager.public_mining_config(&job);
+            let (state_version, unconfirmed_llm_requests, mut reconcile_actions) =
+                manager.mining_job_reconcile_summary(id)?;
+            if !is_admin {
+                reconcile_actions.clear();
+            }
             Ok(Detail {
                 job: JobResponse::new(&manager, job),
                 config_toml,
+                state_version,
+                unconfirmed_llm_requests,
+                reconcile_actions,
             })
         })
         .await?,
@@ -241,7 +254,7 @@ async fn reconcile_llm_request(
     State(manager): State<JobManager>,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<ReconcileLlmRequestBody>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<qsuite_jobs::TaskViewDto>, ApiError> {
     Ok(Json(
         blocking(move || {
             manager.reconcile_mining_llm_request_view(id, body.expected_state_version, body.action)

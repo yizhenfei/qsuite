@@ -1609,7 +1609,7 @@ impl WorkerCluster {
     ) {
         let scheduler = self.scheduler.lock().unwrap();
         let nodes = self.nodes.lock().unwrap();
-        let local = self.local_limit() > 0;
+        let local = self.local_enabled();
         let demand = scheduler.snapshot(&nodes, local, Instant::now());
         let worker = *self.worker.lock().unwrap();
         let boot = (local
@@ -1638,7 +1638,7 @@ impl WorkerCluster {
     pub(crate) fn demand_snapshot(&self) -> SchedulerDemandSnapshot {
         self.scheduler.lock().unwrap().snapshot(
             &self.nodes.lock().unwrap(),
-            self.local_limit() > 0,
+            self.local_enabled(),
             Instant::now(),
         )
     }
@@ -1742,7 +1742,7 @@ impl WorkerCluster {
         let sec_hint = self.security_count_hint();
         let mut scheduler = self.scheduler.lock().unwrap();
         let mut nodes = self.nodes.lock().unwrap();
-        let local = self.local_limit() > 0;
+        let local = self.local_enabled();
         let now = Instant::now();
         scheduler.security_count_hint = sec_hint;
         scheduler.cloud_enabled = self.cloud_enabled.load(Ordering::Acquire);

@@ -1,10 +1,12 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api } from '../api/client';
+import { ApiRequestError, api } from '../api/client';
 import type { GruDevice, GruFeature, GruLoss, GruMiningRunRecord, StartGruRunRequest, StudyRecord } from '../api/types';
 import { features, losses } from './gru';
 import { execPriceLabel, neutralizeLabel, useStudyLabels } from './studyLabels';
-import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
+import { Dialog, Empty, ErrorText, Pagination, errorMessage, useQuery } from './ui';
+
+const SET_PAGE_SIZE = 6;
 
 const dimensions = [
   ['seq', '回看窗口（天）', '20', '20, 40, 60'],
@@ -32,26 +34,25 @@ function Choices({ name, options, multiple }: { name: string; options: Record<st
       defaultChecked={i === 0} /> {label}</label>)}</div>;
 }
 
-function request(form: FormData, mine: boolean): StartGruRunRequest {
+function buildRequest(form: FormData, mine: boolean, factorSetId: number | null): StartGruRunRequest {
   const value = (key: string) => String(form.get(key));
   const [seq, hidden, layers, dropout, horizon, rate] = dimensions.map(([key, label]) => numbers(value(key), key, label));
   const seeds = value('seeds').split(/[;；]/).map(group => numbers(group, 'seeds', '随机种子'));
   const featureSets = form.getAll('feature') as GruFeature[];
   const selectedLosses = form.getAll('loss') as GruLoss[];
-  const factor_set_id = Number(value('set')) || null;
   if (!featureSets.length || !selectedLosses.length) throw new Error('请选择内置特征和损失函数');
-  if (featureSets.includes('none') && !factor_set_id) throw new Error('仅使用附加因子时需选择公式因子集');
+  if (featureSets.includes('none') && !factorSetId) throw new Error('仅使用附加因子时需选择公式因子集');
   const device = value('device') as GruDevice;
   const common = { epochs: Number(value('epochs')), early_stopping_patience: Number(value('patience')), device };
   if (!mine) {
     if (seeds.length > 1) throw new Error('单次训练只能填写一组随机种子');
-    return { mode: 'train', factor_set_id, device, gru_config: {
+    return { mode: 'train', factor_set_id: factorSetId, device, gru_config: {
       feature_set: featureSets[0], seq_len: seq[0], label_horizon: horizon[0],
       gru: { ...common, hidden_size: hidden[0], num_layers: layers[0], dropout: dropout[0],
         loss: selectedLosses[0], learning_rate: rate[0], seeds: seeds[0] },
     } };
   }
-  return { mode: 'mine', factor_set_id, device, mine_config: {
+  return { mode: 'mine', factor_set_id: factorSetId, device, mine_config: {
     walk_forward: { window_mode: 'rolling', train_window: 240, valid_window: 40, retrain_every: 20,
       embargo_days: null, label_mode: 'cs_rank', preprocess: 'cs_zscore' },
     search: { ...common, strategy: 'random', search_seed: 42, days_per_batch: 4,
@@ -66,18 +67,51 @@ export default function NewGruRunModal({ study, onClose, onCreated }: {
 }) {
   const labels = useStudyLabels();
   const segment = study.segments.find(s => s.seq === study.current_segment_seq);
-  const sets = useQuery(useCallback((signal: AbortSignal) => api.studyFactorSets(study.id, signal), [study.id]));
+  const [searchInput, setSearchInput] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [setPage, setSetPage] = useState(0);
+  const [selectedSet, setSelectedSet] = useState<{ id: number; name: string } | null>(null);
   const [mine, setMine] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    const timer = window.setTimeout(() => {
+      setSearchQuery((prev) => {
+        if (prev !== trimmed) setSetPage(0);
+        return trimmed;
+      });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  const readSets = useCallback(
+    (signal: AbortSignal) => api.studyFactorSetsPage(study.id, {
+      status: 'ready',
+      q: searchQuery || undefined,
+      limit: SET_PAGE_SIZE,
+      offset: setPage * SET_PAGE_SIZE,
+    }, signal),
+    [study.id, searchQuery, setPage],
+  );
+  const sets = useQuery(readSets);
+  const setItems = sets.data?.items ?? [];
+  const totalSets = sets.data?.total ?? 0;
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
     setError(undefined);
     try {
-      onCreated(await api.startStudyGruRun(study.id, request(new FormData(event.currentTarget), mine)));
+      onCreated(await api.startStudyGruRun(study.id, buildRequest(new FormData(event.currentTarget), mine, selectedSet?.id ?? null)));
     } catch (e) {
-      setError(errorMessage(e));
+      if (e instanceof ApiRequestError && e.status === 409) {
+        sets.retry();
+        setError(`${e.message}。已刷新就绪因子集列表，请核对或重新选择后再提交。`);
+      } else {
+        setError(errorMessage(e));
+      }
     } finally {
       setBusy(false);
     }
@@ -96,16 +130,65 @@ export default function NewGruRunModal({ study, onClose, onCreated }: {
             {mode ? '批量搜索挖掘' : '单次定向训练'}
           </button>)}</div>
         <div className="field-grid two">
-          <label>附加公式因子集<select name="set" defaultValue="">
-            <option value="">不添加</option>
-            {sets.data?.map(s => <option value={s.id} key={s.id} disabled={!s.factor_count}>{s.name}（{s.factor_count}）</option>)}
-          </select></label>
+          <section className="surface job-section form-stack" aria-label="附加公式因子集">
+            <div className="toolbar">
+              <strong>附加公式因子集</strong>
+              <span className="muted" aria-live="polite">
+                {selectedSet ? `已选 #${selectedSet.id} ${selectedSet.name}` : '仅使用内置特征'}
+              </span>
+            </div>
+            <div className="toolbar-actions">
+              <input
+                type="search"
+                aria-label="搜索就绪因子集"
+                placeholder="搜索名称或编号"
+                value={searchInput}
+                disabled={busy}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.preventDefault(); }}
+                onChange={(e) => setSearchInput(e.target.value)}
+              />
+              {selectedSet && (
+                <button type="button" className="button muted" disabled={busy} onClick={() => setSelectedSet(null)}>
+                  清除选择
+                </button>
+              )}
+            </div>
+            <ErrorText message={sets.error} retry={sets.retry} />
+            <div role="radiogroup" aria-label="可选就绪因子集" className="form-stack">
+              {!setItems.length && (
+                <Empty>{sets.loading ? '正在加载就绪因子集…' : sets.error ? '就绪因子集暂不可用' : '没有匹配的就绪因子集'}</Empty>
+              )}
+              {setItems.map((s) => (
+                <label key={s.id} className="toolbar">
+                  <span>
+                    <input
+                      type="radio"
+                      name="factorSetChoice"
+                      value={s.id}
+                      disabled={busy || !s.factor_count}
+                      checked={selectedSet?.id === s.id}
+                      onChange={() => setSelectedSet({ id: s.id, name: s.name })}
+                    />{' '}
+                    {s.name} <span className="mono muted">#{s.id}</span>
+                  </span>
+                  <span className="mono muted">{s.factor_count} 项</span>
+                </label>
+              ))}
+            </div>
+            <div className="toolbar">
+              <span className="muted mono">共 {totalSets} 项</span>
+              <Pagination
+                page={setPage}
+                hasNext={(setPage + 1) * SET_PAGE_SIZE < totalSets}
+                onChange={setSetPage}
+              />
+            </div>
+          </section>
           <label>计算设备<select name="device">
             <option value="auto">自动优先 GPU</option><option value="cuda">CUDA</option>
             <option value="metal">Metal</option><option value="cpu">CPU</option>
           </select></label>
         </div>
-        <ErrorText message={sets.error} retry={sets.retry} />
         <div key={String(mine)} className="form-stack">
           <div>内置特征{mine && '（可多选）'}<Choices name="feature" options={features} multiple={mine} /></div>
           <div>损失函数<Choices name="loss" options={losses} multiple={mine} /></div>

@@ -521,6 +521,7 @@ pub struct ListFactorsQuery {
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
     pub kind: Option<FactorKind>,
+    pub kinds: Vec<FactorKind>,
     pub status: Option<FactorStatus>,
     pub universe: Option<String>,
     pub source: Option<FactorSource>,
@@ -537,6 +538,7 @@ impl Default for ListFactorsQuery {
             study_id: None,
             segment_seq: None,
             kind: None,
+            kinds: Vec::new(),
             status: None,
             universe: None,
             source: None,
@@ -1191,6 +1193,13 @@ pub struct StudyFactorSetRecord {
     pub mean_autocorr: Option<f64>,
     pub created_at: String,
     pub updated_at: String,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StudyFactorSetPage {
+    pub items: Vec<StudyFactorSetRecord>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StudyFactorSetDetail {

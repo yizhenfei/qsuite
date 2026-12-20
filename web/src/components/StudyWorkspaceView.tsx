@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { PhaseKind, ServiceStatus, StudyDetail, StudySegment } from '../api/types';
+import type { PhaseKind, ServiceStatus, StudyDetail, StudySegment, TaskKind } from '../api/types';
+import { taskKinds } from './taskLabels';
 import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
@@ -102,13 +103,26 @@ function AdvanceStudyDialog({ detail, action, current, next, onClose, onSuccess 
     }
   }
 
+  const activeKinds: TaskKind[] = ['mining', 'seed', 'factor_set', 'factor_eval', 'segment_eval', 'combine', 'gru', 'backtest'];
+  const affectedSummary = activeKinds
+    .map((k) => [k, detail.active_task_counts?.[k] ?? 0] as const)
+    .filter(([, count]) => count > 0)
+    .map(([k, count]) => `${taskKinds[k]} ${count}`)
+    .join('、');
+
   return <Dialog title={titles[action]} busy={busy} onClose={onClose}>
     <div className="dialog-body form-stack">
       {action === 'advance' && next && <>
         <p>「{current.name}」将定版，环节产出转为只读。推进后将开启「{next.name}」（{range(next)}）。此操作不可撤销。</p>
         {detail.advance_warnings.map((w) => <div key={w.code} className="study-warning amber">{w.message}</div>)}
       </>}
-      {action === 'voided' && <p>作废「{detail.study.name}」将取消所有排队和运行中的挖掘与合成任务。此操作不可撤销。</p>}
+      {action === 'voided' && (
+        <p>
+          作废「{detail.study.name}」将异步取消受影响的在途任务
+          {affectedSummary ? `（${affectedSummary}）` : '（当前无活跃任务）'}
+          。此操作不可撤销。
+        </p>
+      )}
       {action === 'completed' && <p>完成后「{current.name}」将定版，课题转为只读。</p>}
       <ErrorText message={error} />
     </div>

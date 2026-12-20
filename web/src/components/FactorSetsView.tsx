@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api, request } from '../api/client';
+import { api } from '../api/client';
 import type { FactorSetFilterSpec, StudyFactorSetDetail, StudyFactorSetRecord, StudyRecord, StudySeedRunRecord } from '../api/types';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
@@ -88,7 +88,7 @@ export default function FactorSetsView(props: Props) {
     }
     handledLinkedTask.current = linkedTaskId;
     const controller = new AbortController();
-    request<{ detail_route?: string }>(`/tasks/${linkedTaskId}`, { signal: controller.signal })
+    api.task(linkedTaskId, controller.signal)
       .then((task) => {
         if (controller.signal.aborted || !task.detail_route) return;
         const m = task.detail_route.match(/\/factor-sets\/(\d+)$/);

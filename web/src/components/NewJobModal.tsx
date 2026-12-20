@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
 import {
-  jobDefaults, MiningConfigBody, buildTomlFromForm, validateForm,
+  jobDefaults, MiningConfigBody, buildTomlFromForm, parseTomlToForm, validateForm,
 } from './JobConfigForm';
 import type { ConfigMode, MiningFormState } from './JobConfigForm';
 import { ModelOptions } from './LlmOptions';
@@ -10,6 +10,7 @@ import { phaseSeq } from './study';
 import type { Job, StudyRecord } from '../api/types';
 import { DEFAULT_USD_TO_CNY, Dialog, ErrorText, cnyToUsd, decimalInput, errorMessage, isUsd, useQuery } from './ui';
 import { loadMiningSettings } from './miningSettings';
+import type { MiningConfig } from './miningSettings';
 
 export default function NewJobModal({
   study,
@@ -34,6 +35,7 @@ export default function NewJobModal({
   const [maxTotalOutputTokens, setMaxTotalOutputTokens] = useState('');
   const [mode, setMode] = useState<ConfigMode>('ui');
   const [overrides, setOverrides] = useState<Partial<MiningFormState>>({});
+  const [parsedBaseConfig, setParsedBaseConfig] = useState<MiningConfig>();
   const [manualToml, setManualToml] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -47,10 +49,10 @@ export default function NewJobModal({
     </Dialog>
   );
 
-  const { config } = settings.data;
+  const activeConfig = parsedBaseConfig ?? settings.data.config;
   const minutes = customMinutes ?? settings.data.minutes;
   const selectedModel = chosenModel === undefined ? models.data?.[0] : models.data?.find((item) => item.id === chosenModel);
-  const defaults = jobDefaults(config, selectedModel);
+  const defaults = jobDefaults(activeConfig, selectedModel);
   const miningSeq = phaseSeq(study, 'factor_mining');
   const mining = (miningSeq ? study.segments.find((s) => s.seq === miningSeq) : undefined) ?? study.segments[0];
   const form = {
@@ -62,7 +64,7 @@ export default function NewJobModal({
   const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
   const currency = selectedModel?.schedule.currency;
   const usdModel = currency ? isUsd(currency) : false;
-  const toml = mode === 'toml' ? manualToml ?? buildTomlFromForm(form, config, selectedModel) : '';
+  const toml = mode === 'toml' ? manualToml ?? buildTomlFromForm(form, activeConfig, selectedModel) : '';
   const maxCostUsdHint = usdModel && decimalInput(maxCost, true) ? `≈ $${cnyToUsd(maxCost, usdToCny, 2)}` : undefined;
   const totalUsdHint = usdModel && total.trim() && decimalInput(total, true) ? `≈ $${cnyToUsd(total, usdToCny, 2)}` : undefined;
 
@@ -83,12 +85,23 @@ export default function NewJobModal({
 
   function switchMode(next: ConfigMode) {
     if (next === mode) return;
+    if (mode === 'toml' && next === 'ui' && manualToml !== undefined) {
+      const parsed = parseTomlToForm(manualToml, activeConfig);
+      if (parsed.error) {
+        setError(parsed.error);
+        return;
+      }
+      setParsedBaseConfig(parsed.config);
+      setOverrides(parsed.form);
+      setManualToml(undefined);
+    }
     setMode(next);
     setError(undefined);
   }
 
   function resetAll() {
     setMinutes(undefined);
+    setParsedBaseConfig(undefined);
     setOverrides({ extraPrompt: form.extraPrompt });
     setManualToml(undefined);
     setError(undefined);
@@ -114,9 +127,11 @@ export default function NewJobModal({
     if (mode === 'ui') {
       const validationError = validateForm(form, selectedModel);
       if (validationError) return setError(validationError);
-      configToml = buildTomlFromForm(form, config, selectedModel);
+      configToml = buildTomlFromForm(form, activeConfig, selectedModel);
     } else {
       if (!toml.trim()) return setError('请输入 TOML 配置');
+      const parsed = parseTomlToForm(toml, activeConfig);
+      if (parsed.error) return setError(parsed.error);
       configToml = toml;
     }
 

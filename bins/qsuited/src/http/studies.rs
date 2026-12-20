@@ -116,11 +116,16 @@ struct StudyDetailResponse {
     #[serde(flatten)]
     detail: StudyDetail,
     job_counts: BTreeMap<JobStatus, u64>,
+    active_task_counts: BTreeMap<qsuite_storage::tasks::TaskKind, u64>,
 }
 
 fn study_detail(manager: &JobManager, target: &str) -> Result<Json<StudyDetailResponse>, ApiError> {
-    let (detail, job_counts) = manager.study_detail_snapshot(target)?;
-    Ok(Json(StudyDetailResponse { detail, job_counts }))
+    let (detail, job_counts, active_task_counts) = manager.study_detail_snapshot(target)?;
+    Ok(Json(StudyDetailResponse {
+        detail,
+        job_counts,
+        active_task_counts,
+    }))
 }
 
 async fn get_study(

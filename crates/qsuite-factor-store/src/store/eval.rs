@@ -248,6 +248,26 @@ impl FactorStore {
         include_metadata: bool,
     ) -> Result<FactorPage> {
         query.research.validate()?;
+        if query.kind.is_some() && !query.kinds.is_empty() {
+            return Err(FactorStoreError::InvalidInput(
+                "cannot specify both kind and kinds".into(),
+            ));
+        }
+        let mut effective_kinds: Vec<FactorKind> = Vec::new();
+        if let Some(k) = query.kind {
+            effective_kinds.push(k);
+        } else {
+            for &k in &query.kinds {
+                if !effective_kinds.contains(&k) {
+                    effective_kinds.push(k);
+                }
+            }
+        }
+        let single_kind = if effective_kinds.len() == 1 {
+            Some(effective_kinds[0])
+        } else {
+            None
+        };
         let since = query.since.as_deref().map(normalize_since).transpose()?;
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(FactorPage::default());
@@ -274,6 +294,13 @@ impl FactorStore {
         };
         let mut conditions = FACTOR_LIST_FILTERS.to_owned();
         let mut values = Vec::new();
+        if effective_kinds.len() > 1 {
+            let placeholders = vec!["?"; effective_kinds.len()].join(",");
+            conditions.push_str(&format!(" AND f.kind IN ({placeholders})"));
+            for k in &effective_kinds {
+                values.push(rusqlite::types::Value::Text(k.to_string()));
+            }
+        }
         if let Some(after) = query.missing_research_after {
             if after < 0
                 || query.segment_seq != Some(study.current_segment_seq)
@@ -329,7 +356,7 @@ impl FactorStore {
             &query.status.map(|status| status.to_string()),
             &query.source.map(|source| source.to_string()),
             &since,
-            &query.kind.map(|kind| kind.to_string()),
+            &single_kind.map(|kind| kind.to_string()),
             &query.query.as_deref().and_then(like_pattern),
             &study.id,
             &study.current_segment_seq,
@@ -379,7 +406,7 @@ impl FactorStore {
                     |row| row.get(0),
                 )?
                 .collect::<rusqlite::Result<_>>()?;
-            page.status_counts = status_counts(&tx, study.id, query.kind)?;
+            page.status_counts = status_counts(&tx, study.id, &effective_kinds)?;
         }
         Ok(page)
     }
@@ -556,16 +583,36 @@ pub(super) fn like_pattern(keyword: &str) -> Option<String> {
 fn status_counts(
     conn: &Connection,
     study_id: i64,
-    kind: Option<FactorKind>,
+    kinds: &[FactorKind],
 ) -> Result<FactorStatusCounts> {
     let mut counts = FactorStatusCounts::default();
-    let mut stmt = conn.prepare(
-        "SELECT sf.status, count(*)
+    let (sql, args): (String, Vec<rusqlite::types::Value>) = if kinds.is_empty() {
+        (
+            "SELECT sf.status, count(*)
              FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-             WHERE sf.study_id=?1 AND (?2 IS NULL OR f.kind=?2)
-             GROUP BY sf.status",
-    )?;
-    let mut rows = stmt.query(params![study_id, kind.map(|k| k.to_string())])?;
+             WHERE sf.study_id=?1
+             GROUP BY sf.status"
+                .into(),
+            vec![rusqlite::types::Value::Integer(study_id)],
+        )
+    } else {
+        let placeholders = vec!["?"; kinds.len()].join(",");
+        let mut args = vec![rusqlite::types::Value::Integer(study_id)];
+        for k in kinds {
+            args.push(rusqlite::types::Value::Text(k.to_string()));
+        }
+        (
+            format!(
+                "SELECT sf.status, count(*)
+                 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+                 WHERE sf.study_id=?1 AND f.kind IN ({placeholders})
+                 GROUP BY sf.status"
+            ),
+            args,
+        )
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
     while let Some(row) = rows.next()? {
         let count = row.get::<_, usize>(1)?;
         match parse_stored(row.get(0)?)? {

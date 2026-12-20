@@ -8,7 +8,7 @@ import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 
 const outcomes = {
-  accepted: '已采纳', gate1_failed: 'Gate 1 未达标', gate2_dup: 'Gate 2 重复', hash_dup: '哈希重复', train_failed: '失败',
+  accepted: '已采纳', gate1_failed: '质量筛选未达标', gate2_dup: '相关性去重拦截', hash_dup: '哈希重复', train_failed: '失败',
 };
 function interval(run: GruMiningRunRecord) {
   return runTab(run) === 'ended' ? undefined : 3000;

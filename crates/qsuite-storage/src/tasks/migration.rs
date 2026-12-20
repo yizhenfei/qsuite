@@ -20,6 +20,17 @@ pub const TASK_MIGRATIONS: &[Migration] = &[
         name: "task_submitted_by",
         sql: "ALTER TABLE tasks ADD COLUMN submitted_by TEXT;",
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 3,
+        name: "normalize_wait_reason_and_curation_stage",
+        sql: "UPDATE tasks SET wait_reason='worker' WHERE wait_reason IN ('waiting_for_workers','capacity','data_fetch');
+UPDATE tasks SET wait_reason='memory' WHERE wait_reason='memory_pressure';
+UPDATE tasks SET wait_reason='provider' WHERE wait_reason='等待模型请求额度';
+UPDATE tasks SET wait_reason=NULL, wait_started_at=NULL WHERE status != 'running' AND (wait_reason IS NOT NULL OR wait_started_at IS NOT NULL);
+UPDATE tasks SET stage = (SELECT te.stage FROM task_events te WHERE te.task_id = tasks.task_id AND te.stage IS NOT NULL AND te.stage NOT IN ('', '等待算力节点接入') ORDER BY te.event_id DESC LIMIT 1) WHERE stage = '等待算力节点接入';",
+    },
 ];
 
 const LEGACY_TABLES: [&str; 6] = [

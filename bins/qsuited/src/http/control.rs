@@ -18,7 +18,7 @@ async fn tasks(
     State(m): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiQuery(q): Filters,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<qsuite_jobs::TaskPageDto>, ApiError> {
     let actor = principal.task_actor();
     blocking(move || m.task_page_for(&actor, &q))
         .await
@@ -28,7 +28,7 @@ async fn detail(
     State(m): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiPath(id): ApiPath<i64>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<qsuite_jobs::TaskViewDto>, ApiError> {
     let actor = principal.task_actor();
     blocking(move || m.task_view_for(&actor, id))
         .await
@@ -39,9 +39,9 @@ async fn events(
     Extension(principal): Extension<AuthPrincipal>,
     ApiPath(id): ApiPath<i64>,
     ApiQuery(q): Filters,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<qsuite_jobs::TaskEventPageDto>, ApiError> {
     let actor = principal.task_actor();
-    blocking(move || m.event_page_for(&actor, Some(id), &q))
+    blocking(move || m.task_event_page_for(&actor, id, &q))
         .await
         .map(Json)
 }
@@ -49,9 +49,9 @@ async fn history(
     State(m): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiQuery(q): Filters,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<qsuite_jobs::AutoscalerEventPageDto>, ApiError> {
     let actor = principal.task_actor();
-    blocking(move || m.event_page_for(&actor, None, &q))
+    blocking(move || m.autoscaler_event_page(&actor, &q))
         .await
         .map(Json)
 }
@@ -59,13 +59,13 @@ async fn metrics(
     State(m): State<JobManager>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): Filters,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<qsuite_jobs::WorkerMetricSeriesDto>, ApiError> {
     blocking(move || m.metric_series(&id, &q)).await.map(Json)
 }
 async fn alerts(
     State(m): State<JobManager>,
     ApiQuery(q): Filters,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<qsuite_jobs::SystemAlertPageDto>, ApiError> {
     blocking(move || m.alert_page(&q)).await.map(Json)
 }
 async fn command(

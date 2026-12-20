@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { statuses } from './taskLabels';
 import type { Job, JobStatus, PriceRates, TierRule, Weekday } from '../api/types';
 
 type IconName = 'columns' | 'grip' | 'up' | 'down';
@@ -162,7 +163,11 @@ export function Dialog({ title, children, onClose, busy, drawer, wide, closeOnBa
 }
 
 export const jobStatusLabels: Record<JobStatus, string> = {
-  running: '运行中', queued: '排队中', completed: '成本熔断', cancelled: '已取消', failed: '失败',
+  running: statuses.running,
+  queued: statuses.queued,
+  completed: '成本熔断',
+  cancelled: statuses.cancelled,
+  failed: statuses.failed,
 };
 
 const jobStatusTone: Record<JobStatus, string> = {

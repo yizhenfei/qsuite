@@ -2,7 +2,10 @@ use rusqlite::{
     ToSql,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     Mining,
     Curation,
@@ -45,7 +48,10 @@ impl FromSql for TaskKind {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Queued,
     Running,
@@ -83,6 +89,60 @@ impl FromSql for TaskStatus {
             "failed" => Ok(Self::Failed),
             _ => Err(FromSqlError::InvalidType),
         }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitReason {
+    Worker,
+    Memory,
+    Slot,
+    TemporaryDisk,
+    Provider,
+    Backoff,
+}
+impl WaitReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Memory => "memory",
+            Self::Slot => "slot",
+            Self::TemporaryDisk => "temporary_disk",
+            Self::Provider => "provider",
+            Self::Backoff => "backoff",
+        }
+    }
+    pub fn parse_legacy(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "worker" | "waiting_for_workers" | "capacity" | "data_fetch" => Some(Self::Worker),
+            "memory" | "memory_pressure" => Some(Self::Memory),
+            "slot" => Some(Self::Slot),
+            "temporary_disk" => Some(Self::TemporaryDisk),
+            "provider" | "等待模型请求额度" => Some(Self::Provider),
+            "backoff" => Some(Self::Backoff),
+            _ => None,
+        }
+    }
+}
+impl std::fmt::Display for WaitReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl std::str::FromStr for WaitReason {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_legacy(s).ok_or_else(|| format!("unknown wait reason: {s}"))
+    }
+}
+impl ToSql for WaitReason {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::from(self.as_str()))
+    }
+}
+impl FromSql for WaitReason {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        Self::parse_legacy(value.as_str()?).ok_or(FromSqlError::InvalidType)
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

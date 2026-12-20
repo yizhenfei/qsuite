@@ -33,6 +33,7 @@ export interface FactorQuery {
   segment_seq?: number;
   status?: FactorStatus;
   kind?: FactorKind;
+  kinds?: string;
   source?: FactorSource;
   universe?: string;
   q?: string;
@@ -297,6 +298,13 @@ export interface StudyFactorSetRecord {
   updated_at: string;
 }
 
+export interface StudyFactorSetPage {
+  items: StudyFactorSetRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
 export interface StudyFactorSetDetail extends StudyFactorSetRecord {
   factor_ids: number[];
   items: FactorSetItemSummary[];
@@ -459,13 +467,43 @@ export interface WorkerNode {
   warm_scopes_count: number;
 }
 
+export interface WorkerClusterNode extends Omit<WorkerNode, 'state' | 'kind'> {
+  session_id: string;
+  state_version: number;
+  state: 'active' | 'ready' | 'draining' | 'starting' | 'offline' | string;
+  kind: 'local' | 'remote' | 'fixed_remote' | 'elastic_cloud' | string;
+  effective_threads: number;
+  utilization: number | null;
+  inflight_chunks: number;
+  reserve_secs: number | null;
+  memory_used_mb: number;
+  memory_limit_mb: number;
+  cache_hit_ratio: number | null;
+  wait_reason: string | null;
+}
+
+export interface WorkerClusterSummary {
+  node_count: number;
+  nodes: WorkerClusterNode[];
+  connected_threads?: number;
+  effective_threads: number;
+  available_threads: number;
+  utilization: number | null;
+  remaining_core_secs: number;
+  eta_secs: number | null;
+}
+
 export interface ServiceStatus {
   version: string;
   uptime_secs: number;
   job_counts: Record<JobStatus, number>;
-  max_concurrent_jobs: number;
-  local_max_concurrent_jobs: number;
-  cluster_max_concurrent_jobs: number;
+  local_enabled: boolean;
+  max_active_tasks: number;
+  active_tasks: number;
+  running_tasks: number;
+  pausing_tasks: number;
+  cancelling_tasks: number;
+  queued_tasks: number;
   online_remote_workers: number;
   total_compute_threads: number;
   running_jobs: number;
@@ -534,8 +572,13 @@ export interface Job extends CostPolicy {
   };
 }
 
+export type MiningLlmReconcileAction = 'discard_and_resume' | 'abort';
+
 export interface JobDetail extends Job {
   config_toml: string | null;
+  state_version: number;
+  unconfirmed_llm_requests: number;
+  reconcile_actions: MiningLlmReconcileAction[];
 }
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
@@ -775,18 +818,13 @@ export interface SiteResources {
   idle_timeout_secs: number;
 }
 export interface SiteSettings extends SiteResources {
-  max_concurrent_jobs: number;
-  configured_max_concurrent_jobs: number;
   usd_to_cny: Decimal;
   defaults: SiteResources & {
-    max_concurrent_jobs: number;
-    configured_max_concurrent_jobs: number;
     usd_to_cny: Decimal;
   };
 }
 
 export interface UpdateSiteSettings extends Partial<SiteResources> {
-  max_concurrent_jobs?: number;
   usd_to_cny?: Decimal;
 }
 
@@ -965,6 +1003,7 @@ export interface StudyDetail extends StudyListItem {
   advance_warnings: AdvanceWarning[];
   is_draft: boolean;
   job_counts: Record<JobStatus, number>;
+  active_task_counts?: Partial<Record<TaskKind, number>>;
 }
 
 export interface CreateStudyInput {
@@ -1153,34 +1192,162 @@ export interface CurationTaskSummary {
   etf_anchor_range?: string | null;
 }
 
-export interface ManagedTask {
+export type WaitReason =
+  | 'worker'
+  | 'memory'
+  | 'slot'
+  | 'temporary_disk'
+  | 'provider'
+  | 'backoff'
+  | 'unknown';
+export type TaskAction = 'pause' | 'resume' | 'cancel' | 'retry';
+
+export interface TaskProgressDto {
+  done: number;
+  total: number | null;
+  unit: string | null;
+}
+
+export interface TaskStatusCountsDto {
+  queued: number;
+  running: number;
+  pausing: number;
+  paused: number;
+  cancelling: number;
+  cancelled: number;
+  completed: number;
+  failed: number;
+}
+
+export interface TaskViewDto {
   task_id: number;
-  study_id: number | null;
   kind: TaskKind;
   title: string;
-  status: TaskStatus;
-  stage: string;
-  progress: { done: number; total: number | null; unit: string };
-  wait_reason: string | null;
+  study_id: number | null;
+  source_task_id: number | null;
   priority: number;
+  status: TaskStatus;
+  stage: string | null;
+  wait_reason: WaitReason | null;
+  wait_started_at: string | null;
+  progress_done: number;
+  progress_total: number | null;
+  progress_unit: string | null;
+  progress: TaskProgressDto;
+  run_epoch: number;
   state_version: number;
-  allowed_actions: string[];
+  stop_reason: string | null;
   error_message: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
   updated_at: string;
+  total_core_secs: number;
+  stage_durations: Record<string, unknown>;
+  biz_counters: Record<string, unknown>;
+  llm_input_tokens?: number;
+  llm_output_tokens?: number;
+  llm_cost_usd?: string;
+  llm_cost?: string;
+  llm_currency?: string;
   curation_params?: { mode?: CurationRunMode; batch_size?: number } & Record<string, unknown>;
   curation_summary?: CurationTaskSummary & Record<string, unknown>;
   curation_active_ms?: number;
+  allowed_actions: TaskAction[];
+  detail_route: string;
 }
 
-export interface ManagedTaskPage {
-  items: ManagedTask[];
+export type ManagedTask = TaskViewDto;
+
+export interface TaskPageDto {
+  items: TaskViewDto[];
   total: number;
-  status_counts: Record<TaskStatus, number>;
+  status_counts: TaskStatusCountsDto;
   page: number;
   limit: number;
+}
+
+export type ManagedTaskPage = TaskPageDto;
+
+export interface TaskEventDto {
+  event_id: number;
+  task_id: number;
+  run_epoch: number;
+  event_kind: string;
+  actor: string | null;
+  from_status: string | null;
+  to_status: string | null;
+  stage: string | null;
+  wait_reason: WaitReason | null;
+  detail_json: string | null;
+  created_at: string;
+}
+
+export interface TaskEventPageDto {
+  items: TaskEventDto[];
+  next_before_event_id: number | null;
+}
+
+export interface AutoscalerEventDto {
+  event_id: number;
+  action: string;
+  reason: string;
+  demand_core_secs: number;
+  existing_capacity_core_secs: number;
+  gap_core_secs: number;
+  gap_duration_secs: number;
+  target_delta: number;
+  related_task_ids_json: string | null;
+  instance_ids_json: string | null;
+  created_at: string;
+}
+
+export interface AutoscalerEventPageDto {
+  items: AutoscalerEventDto[];
+  next_before_event_id: number | null;
+}
+
+export interface SystemAlertDto {
+  alert_id: number;
+  target_kind: 'task' | 'worker' | 'autoscaler';
+  target_id: string;
+  alert_reason: string;
+  severity: string;
+  status: 'active' | 'resolved';
+  occurrence_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  resolved_at: string | null;
+}
+
+export interface SystemAlertPageDto {
+  items: SystemAlertDto[];
+}
+
+export interface WorkerMetricDto {
+  granularity: string;
+  worker_id: string;
+  bucket_utc: string;
+  worker_kind: string;
+  sample_secs: number;
+  capacity_thread_secs: number;
+  busy_thread_secs: number;
+  remaining_core_secs_weighted: number;
+  inflight_chunks_peak: number;
+  memory_used_mb_peak: number;
+  memory_limit_mb: number;
+  cache_hits: number;
+  cache_requests: number;
+  memory_wait_ms: number;
+  completed_core_secs: number;
+  coverage_ratio: number | null;
+  utilization_weighted: number | null;
+  remaining_core_secs_avg: number | null;
+  cache_hit_ratio: number | null;
+}
+
+export interface WorkerMetricSeriesDto {
+  items: WorkerMetricDto[];
 }
 
 export type StudySeedRunStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';

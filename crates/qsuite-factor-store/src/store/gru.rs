@@ -496,7 +496,17 @@ impl FactorStore {
         study: &StudyRecord,
         set: i64,
     ) -> Result<Vec<GruExtraFactorSnapshot>> {
-        factor_sets::detail(tx, study, set)?
+        let detail = factor_sets::detail(tx, study, set)?;
+        if detail.set.status != FactorSetStatus::Ready {
+            return Err(FactorStoreError::Conflict(format!(
+                "factor set #{set} is not ready (status={})",
+                detail.set.status
+            )));
+        }
+        if detail.factor_ids.is_empty() {
+            return Err(InvalidInput(format!("factor set #{set} is empty")));
+        }
+        detail
             .factor_ids
             .into_iter()
             .map(|id| {

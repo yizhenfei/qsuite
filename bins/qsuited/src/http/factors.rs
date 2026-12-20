@@ -9,6 +9,10 @@ pub(super) fn routes() -> Router<JobManager> {
             get(list_factor_sets).post(create_factor_set),
         )
         .route(
+            "/studies/{target}/factor-sets/page",
+            get(list_factor_sets_page),
+        )
+        .route(
             "/studies/{target}/factor-sets/preview",
             post(preview_factor_set),
         )
@@ -39,6 +43,7 @@ struct ListFactorsParams {
     study_id: Option<i64>,
     segment_seq: Option<i32>,
     kind: Option<FactorKind>,
+    kinds: Option<String>,
     status: Option<FactorStatus>,
     source: Option<FactorSource>,
     universe: Option<String>,
@@ -54,6 +59,27 @@ async fn list_factors(
     ApiQuery(params): ApiQuery<ListFactorsParams>,
 ) -> Result<Json<FactorPage>, ApiError> {
     let limit = page_limit(params.limit)?;
+    let mut kinds = Vec::new();
+    if let Some(raw) = params.kinds.as_deref() {
+        if params.kind.is_some() {
+            return Err(JobsError::Invalid("cannot specify both kind and kinds".into()).into());
+        }
+        if raw.trim().is_empty() {
+            return Err(JobsError::Invalid("kinds filter cannot be empty".into()).into());
+        }
+        for part in raw.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                return Err(JobsError::Invalid("kinds filter contains empty item".into()).into());
+            }
+            let k: FactorKind = token
+                .parse()
+                .map_err(|_| JobsError::Invalid(format!("unknown factor kind: {token}")))?;
+            if !kinds.contains(&k) {
+                kinds.push(k);
+            }
+        }
+    }
     let query = ListFactorsQuery {
         missing_research_after: params.missing_research_after,
         research: params
@@ -66,6 +92,7 @@ async fn list_factors(
         study_id: params.study_id,
         segment_seq: params.segment_seq,
         kind: params.kind,
+        kinds,
         status: params.status,
         source: params.source,
         universe: params
@@ -158,6 +185,40 @@ async fn update_factor(
         })
         .await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct FactorSetsPageParams {
+    status: Option<FactorSetStatus>,
+    q: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_factor_sets_page(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(params): ApiQuery<FactorSetsPageParams>,
+) -> Result<Json<StudyFactorSetPage>, ApiError> {
+    let limit = page_limit(params.limit)?;
+    let offset = params.offset.unwrap_or(0);
+    let mut page = blocking(move || {
+        let store = factor_store(&manager);
+        let study = store.resolve_study(Some(&target))?;
+        store.list_study_factor_sets_page(
+            study.id,
+            params.status,
+            params.q.as_deref().and_then(non_blank),
+            limit,
+            offset,
+        )
+    })
+    .await?;
+    for item in &mut page.items {
+        sanitize_error_opt(&principal, &mut item.error_message);
+    }
+    Ok(Json(page))
 }
 
 async fn list_factor_sets(

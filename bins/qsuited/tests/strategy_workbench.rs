@@ -329,7 +329,7 @@ async fn strategy_workbench() {
     layout.ensure_dirs().unwrap();
     let dates = market_fixture(&layout, 10, false);
     let mut cfg = JobsConfig::new(layout);
-    cfg.max_concurrent_jobs = 0;
+    cfg.worker.local_enabled = false;
     cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         auth_token: Some("secret".into()),
@@ -403,7 +403,7 @@ async fn strategy_workbench() {
     let first = submit(&router, &tasks, costs).await;
     wait_task(&manager, first, true).await;
     assert!(manager.scheduler_demand().scalable_core_secs() > 0.);
-    assert_eq!(manager.cluster_status().local_max_concurrent_jobs, 0);
+    assert!(!manager.cluster_status().local_enabled);
     assert!(manager.cluster_status().workers.is_empty());
     assert_eq!(get(&router, &runs).await["total"], 0);
     let mut worker = remote(&manager, &worker_bin);
@@ -1057,7 +1057,7 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
     layout.ensure_dirs().unwrap();
     let dates = market_fixture(&layout, 10, false);
     let mut cfg = JobsConfig::new(layout);
-    cfg.max_concurrent_jobs = 0;
+    cfg.worker.local_enabled = false;
     cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         auth_token: Some("secret".into()),
@@ -1428,7 +1428,7 @@ async fn factor_score_export_isolation_bit_exact_and_cli() {
     layout.ensure_dirs().unwrap();
     let dates = market_fixture(&layout, 10, false);
     let mut cfg = JobsConfig::new(layout.clone());
-    cfg.max_concurrent_jobs = 0;
+    cfg.worker.local_enabled = false;
     cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         auth_token: Some("secret".into()),
@@ -1797,7 +1797,7 @@ async fn declarative_factor_set_and_exact_corr_cli_end_to_end() {
     layout.ensure_dirs().unwrap();
     let dates = market_fixture(&layout, 10, false);
     let mut cfg = JobsConfig::new(layout.clone());
-    cfg.max_concurrent_jobs = 0;
+    cfg.worker.local_enabled = false;
     cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         auth_token: Some("secret".into()),

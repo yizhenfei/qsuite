@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api } from '../api/client';
-import type { Job, JobDetail, MiningMessage } from '../api/types';
+import { ApiRequestError, api } from '../api/client';
+import type { Job, JobDetail, MiningLlmReconcileAction, MiningMessage } from '../api/types';
 import { MiningConfigBody, parseTomlToForm } from './JobConfigForm';
 import type { ConfigMode } from './JobConfigForm';
 import {
@@ -367,7 +367,7 @@ function JobConfigTab({
     setMaxTotalOutputTokens(initialTokenLimit);
   }, [initialMaxCost, initialMinutes, initialTotal, initialTokenLimit]);
 
-  const parsedForm = useMemo(() => parseTomlToForm(configToml), [configToml]);
+  const { form: parsedForm, error: configParseError } = useMemo(() => parseTomlToForm(configToml), [configToml]);
   const maxCostChanged = maxCost.trim() !== initialMaxCost;
   const minutesChanged = minutes.trim() !== initialMinutes;
   const totalChanged = total.trim() !== initialTotal;
@@ -506,6 +506,7 @@ function JobConfigTab({
       </div>
 
       <ErrorText message={error} />
+      <ErrorText message={configParseError} />
 
       <ErrorText message={universes.error} retry={universes.retry} />
       {configLoading && configToml === undefined ? (
@@ -536,10 +537,52 @@ export default function JobDrawer({ initialJob, usdToCny = DEFAULT_USD_TO_CNY, n
   const [tab, setTab] = useState<'rounds' | 'conversations' | 'logs' | 'config'>('rounds');
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string>();
+  const [reconcileOpen, setReconcileOpen] = useState(false);
+  const [reconcileAction, setReconcileAction] = useState<MiningLlmReconcileAction>();
+  const [reconciling, setReconciling] = useState(false);
+  const [reconcileError, setReconcileError] = useState<string>();
   const readJob = useCallback((signal: AbortSignal) => api.job(id, signal), [id]);
   const detail = useQuery(readJob, { interval: 3000 });
   const job: Job | JobDetail = detail.data ?? initialJob;
   const running = job.status === 'queued' || job.status === 'running';
+  const unconfirmedCount = detail.data?.unconfirmed_llm_requests ?? 0;
+  const reconcileActions = detail.data?.reconcile_actions ?? [];
+  const canReconcile = unconfirmedCount > 0 && reconcileActions.length > 0;
+  const canResumeFromReconcile = reconcileActions.includes('discard_and_resume');
+  const canAbortFromReconcile = reconcileActions.includes('abort');
+
+  async function submitReconcile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!reconcileAction || !detail.data || reconciling) return;
+    setReconciling(true);
+    setReconcileError(undefined);
+    try {
+      await api.reconcileJobLlmRequest(id, {
+        expected_state_version: detail.data.state_version,
+        action: reconcileAction,
+      });
+      setReconcileOpen(false);
+      setReconcileAction(undefined);
+      detail.retry();
+      onChanged?.();
+      notify?.(
+        reconcileAction === 'discard_and_resume'
+          ? `已丢弃任务 #${id} 的未确认请求并重新排队`
+          : `已对账并终止任务 #${id}`,
+        reconcileAction === 'discard_and_resume' ? 'green' : 'muted',
+      );
+    } catch (cause) {
+      if (cause instanceof ApiRequestError && cause.status === 409) {
+        detail.retry();
+        setReconcileAction(undefined);
+        setReconcileError('任务状态已变化，已刷新，请核对后重新决定。');
+      } else {
+        setReconcileError(errorMessage(cause));
+      }
+    } finally {
+      setReconciling(false);
+    }
+  }
 
   async function retryNow() {
     setRetrying(true);
@@ -583,6 +626,25 @@ export default function JobDrawer({ initialJob, usdToCny = DEFAULT_USD_TO_CNY, n
       <div className="drawer-body">
         <ErrorText message={retryError} />
         <ErrorText message={detail.error && `任务详情 · ${detail.error}`} retry={detail.retry} />
+        {canReconcile && (
+          <div className="surface settings-card toolbar" role="alert">
+            <span className="amber">
+              有 {unconfirmedCount} 笔模型请求未收到响应。请先核对服务商账单，确认是否已扣费。
+            </span>
+            <button
+              type="button"
+              className="button primary"
+              disabled={reconciling}
+              onClick={() => {
+                setReconcileAction(undefined);
+                setReconcileError(undefined);
+                setReconcileOpen(true);
+              }}
+            >
+              处理未确认请求
+            </button>
+          </div>
+        )}
         <ErrorText message={job.error_message ?? undefined}
           retry={isJobRetrying(job) && !retrying ? () => void retryNow() : undefined} />
         {tab === 'rounds' && <RoundDetails id={id} usdToCny={usdToCny} />}
@@ -602,6 +664,62 @@ export default function JobDrawer({ initialJob, usdToCny = DEFAULT_USD_TO_CNY, n
           />
         )}
       </div>
+      {reconcileOpen && (
+        <Dialog
+          title={`处理任务 #${job.id} 的 ${unconfirmedCount} 笔请求`}
+          busy={reconciling}
+          onClose={() => setReconcileOpen(false)}
+        >
+          <form className="dialog-form" onSubmit={submitReconcile}>
+            <div className="dialog-body form-stack">
+              <p>两种操作都会把这 {unconfirmedCount} 笔未确认请求标记为已丢弃。已发生的费用不会退回。</p>
+              {canResumeFromReconcile ? (
+                <label className="form-stack">
+                  <span>
+                    <input
+                      type="radio"
+                      name="reconcile_action"
+                      value="discard_and_resume"
+                      checked={reconcileAction === 'discard_and_resume'}
+                      disabled={reconciling}
+                      onChange={() => setReconcileAction('discard_and_resume')}
+                    />{' '}
+                    丢弃并重新排队
+                  </span>
+                  <span className="amber">任务恢复后可能再次请求模型并产生费用。</span>
+                </label>
+              ) : (
+                <p className="muted">当前课题已不在挖掘阶段，仅支持终止任务。</p>
+              )}
+              {canAbortFromReconcile && (
+                <label className="form-stack">
+                  <span>
+                    <input
+                      type="radio"
+                      name="reconcile_action"
+                      value="abort"
+                      checked={reconcileAction === 'abort'}
+                      disabled={reconciling}
+                      onChange={() => setReconcileAction('abort')}
+                    />{' '}
+                    终止任务
+                  </span>
+                  <span className="muted">保留已保存的研究结果，任务将无法继续。</span>
+                </label>
+              )}
+              <ErrorText message={reconcileError} />
+            </div>
+            <footer className="dialog-footer">
+              <button type="button" className="button muted" disabled={reconciling} onClick={() => setReconcileOpen(false)}>
+                返回
+              </button>
+              <button type="submit" className="button primary" disabled={!reconcileAction || reconciling}>
+                {reconciling ? '处理中…' : '确认处理'}
+              </button>
+            </footer>
+          </form>
+        </Dialog>
+      )}
     </Dialog>
   );
 }

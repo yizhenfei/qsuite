@@ -1,7 +1,8 @@
-import { useState } from 'react';
-import { api, write } from '../api/client';
-import type { AutoscalerSnapshot, WorkerNode } from '../api/types';
-import { Dialog, ErrorText, dateLabel, durationLabel } from './ui';
+import { useCallback, useState } from 'react';
+import { api } from '../api/client';
+import type { AutoscalerSnapshot, WorkerClusterNode } from '../api/types';
+import { AppLink } from './AppLink';
+import { Dialog, ErrorText, dateLabel, durationLabel, useQuery } from './ui';
 import {
   Events,
   Filter,
@@ -14,43 +15,9 @@ import {
   percent,
   size,
   useCommand,
-  useRead,
+  waitReasonLabel,
 } from './ConsoleUI';
 
-interface Node extends Omit<WorkerNode, 'state' | 'kind'> {
-  session_id: string;
-  state_version: number;
-  state: string;
-  kind: string;
-  effective_threads: number;
-  utilization: number | null;
-  inflight_chunks: number;
-  reserve_secs: number | null;
-  memory_used_mb: number;
-  memory_limit_mb: number;
-  cache_hit_ratio: number | null;
-  wait_reason: string | null;
-}
-interface Summary {
-  node_count: number;
-  nodes: Node[];
-  connected_threads?: number;
-  effective_threads: number;
-  utilization: number | null;
-  remaining_core_secs: number;
-  eta_secs: number | null;
-}
-interface Metric {
-  bucket_utc: string;
-  coverage_ratio: number | null;
-  utilization_weighted: number | null;
-  cache_hit_ratio: number | null;
-  remaining_core_secs_avg: number | null;
-  memory_used_mb_peak: number;
-  completed_core_secs: number;
-  sample_secs: number;
-  memory_wait_ms: number;
-}
 const states: Record<string, string> = {
   active: '就绪',
   ready: '就绪',
@@ -60,12 +27,11 @@ const states: Record<string, string> = {
 };
 const duration = (secs: number | null) => (secs == null ? '—' : durationLabel(Math.ceil(secs)));
 function Metrics({ id }: { id: string }) {
-  const [g, set] = useState('1m');
+  const [g, set] = useState<'1m' | '1h'>('1m');
   const [page, change] = useState(0);
-  const q = useRead<{ items: Metric[] }>(
-    '/workers/' + encodeURIComponent(id) + '/metrics?granularity=' + g,
-    0,
-    60000,
+  const q = useQuery(
+    useCallback((signal: AbortSignal) => api.workerMetrics(id, g, signal), [id, g]),
+    { interval: 60000 },
   );
   const items = q.data?.items.slice().reverse();
   return (
@@ -76,7 +42,7 @@ function Metrics({ id }: { id: string }) {
           aria-label="采样粒度"
           value={g}
           onChange={(e) => {
-            set(e.target.value);
+            set(e.target.value as '1m' | '1h');
             change(0);
           }}
         >
@@ -117,26 +83,26 @@ function Metrics({ id }: { id: string }) {
 }
 export function Cluster({ id, open }: { id?: string; open: (id?: string) => void }) {
   const command = useCommand();
-  const q = useRead<Summary>('/workers', command.revision, 5000);
-  const cloud = useRead<AutoscalerSnapshot>('/autoscaler', command.revision, 5000);
+  const q = useQuery(api.workers, { refresh: command.revision, interval: 5000 });
+  const cloud = useQuery(api.autoscaler, { refresh: command.revision, interval: 5000 });
   const [page, change] = useState(0);
   const [search, set] = useState('');
   const [role, select] = useState('');
   const s = q.data;
-  const managed = (n: Node) =>
+  const managed = (n: WorkerClusterNode) =>
     n.kind !== 'local' &&
     cloud.data?.instances.find(
       (i) => i.worker_id === n.worker_id && i.session_id === n.session_id && i.worker_connected,
     );
   const roles: Record<string, string> = { local: '本机', fixed_remote: '固定远程', elastic_cloud: '弹性云' };
-  const kind = (n: Node) =>
+  const kind = (n: WorkerClusterNode) =>
     n.kind === 'local' ? 'local' : managed(n) || n.kind === 'elastic_cloud' ? 'elastic_cloud' : 'fixed_remote';
   const rows = s?.nodes.filter(
     (n) =>
       (!role || role === kind(n)) && (n.name + ' ' + n.worker_id).toLowerCase().includes(search.toLowerCase()),
   );
   const node = s?.nodes.find((n) => String(n.worker_id) === id);
-  function stats(n: Node) {
+  function stats(n: WorkerClusterNode) {
     return {
       角色: roles[kind(n)],
       状态: states[n.state.toLowerCase()] ?? '—',
@@ -150,17 +116,17 @@ export function Cluster({ id, open }: { id?: string; open: (id?: string) => void
       储备窗口: duration(n.reserve_secs),
       '内存 MB': number(n.memory_used_mb) + ' / ' + number(n.memory_limit_mb),
       缓存命中: percent(n.cache_hit_ratio),
-      等待原因: label(n.wait_reason),
+      等待原因: waitReasonLabel(n.wait_reason),
     };
   }
-  function act(n: Node, action: string) {
+  function act(n: WorkerClusterNode, action: 'drain' | 'resume' | 'release') {
     if (
       action === 'release' &&
       !confirm('确认释放 ' + n.name + '？当前在途 ' + n.active_batches + ' 批，排空后释放。')
     )
       return;
     void command.run(async () => {
-      await write('/workers/' + n.worker_id + '/' + action, 'POST', {
+      await api.workerCommand(n.worker_id, action, {
         session_id: n.session_id,
         expected_state_version: n.state_version,
         op_id: operation(),
@@ -312,9 +278,9 @@ function Instances({ data }: { data: AutoscalerSnapshot }) {
                 ? '启动中'
                 : '离线',
           i.worker_id != null ? (
-            <a className="text-button" href={'/workers/' + i.worker_id}>
+            <AppLink className="text-button" href={'/workers/' + i.worker_id}>
               #{i.worker_id}
-            </a>
+            </AppLink>
           ) : (
             '—'
           ),
@@ -329,7 +295,7 @@ function Instances({ data }: { data: AutoscalerSnapshot }) {
 }
 export function Autoscaler() {
   const command = useCommand();
-  const q = useRead<AutoscalerSnapshot>('/autoscaler', command.revision, 5000);
+  const q = useQuery(api.autoscaler, { refresh: command.revision, interval: 5000 });
   const s = q.data,
     d = s?.decision;
   const [preview, show] = useState<AutoscalerSnapshot>();

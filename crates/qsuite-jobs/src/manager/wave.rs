@@ -396,7 +396,7 @@ fn guard(
 ) -> qsuite_llm_client::client::RequestGuard {
     Box::new(move || {
         let mut cancel = control.cancel.subscribe();
-        ctx.set_wait_reason(Some("provider"))
+        ctx.set_wait_reason(Some(qsuite_storage::tasks::WaitReason::Provider))
             .map_err(journal_error)?;
         let acquired = tokio::runtime::Handle::current().block_on(async {
             tokio::select! {

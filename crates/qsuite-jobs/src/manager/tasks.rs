@@ -6,7 +6,7 @@ use qsuite_storage::{
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MiningLlmReconcileAction {
     DiscardAndResume,
@@ -121,8 +121,9 @@ impl TaskContext {
             })
             .await
     }
-    pub fn set_wait_reason(&self, reason: Option<&str>) -> Result<()> {
+    pub fn set_wait_reason(&self, reason: Option<qsuite_storage::tasks::WaitReason>) -> Result<()> {
         let ts = now();
+        let reason_str = reason.map(qsuite_storage::tasks::WaitReason::as_str);
         self.manager.db_pool().write_tx(|tx| {
             tx.execute(
                 "UPDATE tasks
@@ -134,8 +135,8 @@ impl TaskContext {
                    AND status = 'running'
                    AND wait_reason IS NOT ?1",
                 params![
-                    reason,
-                    reason.map(|_| ts.as_str()),
+                    reason_str,
+                    reason_str.map(|_| ts.as_str()),
                     ts,
                     self.task.task_id,
                     self.task.run_epoch
@@ -144,7 +145,10 @@ impl TaskContext {
             Ok(())
         })
     }
-    pub async fn set_wait_reason_async(&self, reason: Option<&'static str>) -> Result<()> {
+    pub async fn set_wait_reason_async(
+        &self,
+        reason: Option<qsuite_storage::tasks::WaitReason>,
+    ) -> Result<()> {
         let ctx = self.clone();
         self.manager
             .blocking(move |_| ctx.set_wait_reason(reason))
@@ -392,7 +396,8 @@ impl TaskExecutor for SeedExecutor {
                     break;
                 };
                 resume = true;
-                ctx.set_wait_reason_async(Some("backoff")).await?;
+                ctx.set_wait_reason_async(Some(qsuite_storage::tasks::WaitReason::Backoff))
+                    .await?;
                 let interrupted = tokio::select! {
                     _ = sleep(delay) => false,
                     _ = stop.wait_for(|s| *s != ControlSignal::Run) => true,
@@ -457,7 +462,8 @@ impl TaskExecutor for CombineExecutor {
                 let Some(delay) = manager.combine_attempt(run, &mut shutdown).await? else {
                     break;
                 };
-                ctx.set_wait_reason_async(Some("backoff")).await?;
+                ctx.set_wait_reason_async(Some(qsuite_storage::tasks::WaitReason::Backoff))
+                    .await?;
                 let interrupted = tokio::select! {
                     _ = sleep(delay) => false,
                     _ = stop.wait_for(|s| *s != ControlSignal::Run) => true,
@@ -580,7 +586,8 @@ impl TaskExecutor for FactorSetExecutor {
                     break;
                 };
                 failures += 1;
-                ctx.set_wait_reason_async(Some("backoff")).await?;
+                ctx.set_wait_reason_async(Some(qsuite_storage::tasks::WaitReason::Backoff))
+                    .await?;
                 let interrupted = tokio::select! {
                     _ = sleep(delay) => false,
                     _ = stop.wait_for(|s| *s != ControlSignal::Run) => true,
@@ -745,7 +752,8 @@ impl TaskExecutor for SegmentEvalExecutor {
                     break;
                 };
                 failures += 1;
-                ctx.set_wait_reason_async(Some("backoff")).await?;
+                ctx.set_wait_reason_async(Some(qsuite_storage::tasks::WaitReason::Backoff))
+                    .await?;
                 let interrupted = tokio::select! {
                     _ = sleep(delay) => false,
                     _ = stop.wait_for(|s| *s != ControlSignal::Run) => true,
@@ -1482,7 +1490,7 @@ impl TaskManager {
         task_id: i64,
         expected_state_version: Option<i64>,
         action: MiningLlmReconcileAction,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<super::TaskViewDto> {
         self.reconcile_mining_llm_request_with_snapshot(
             task_id,
             expected_state_version,

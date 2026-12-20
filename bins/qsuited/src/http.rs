@@ -30,9 +30,9 @@ use qsuite_factor_store::{
     FactorSetStatus, FactorSortField, FactorSortOrder, FactorSource, FactorStatus, FactorStore,
     FactorStoreError, ListFactorsQuery, ListStudiesQuery, SingleFactorBenchmark,
     StudyCombineRunDetail, StudyCombineRunRecord, StudyDetail, StudyFactorSetDetail,
-    StudyFactorSetRecord, StudyPage, StudyPhaseBinding, StudyRecord, StudySeedOptions,
-    StudySeedRunRecord, StudySegmentInput, StudyStatus, StudyTemplateRecord, UpdateFactorInput,
-    UpdateStudyFactorSetInput, UpdateStudyInput,
+    StudyFactorSetPage, StudyFactorSetRecord, StudyPage, StudyPhaseBinding, StudyRecord,
+    StudySeedOptions, StudySeedRunRecord, StudySegmentInput, StudyStatus, StudyTemplateRecord,
+    UpdateFactorInput, UpdateStudyFactorSetInput, UpdateStudyInput,
 };
 use qsuite_jobs::{
     AutoscalerSnapshot, CombineRunListFilter, CostPolicy, JobManager, JobSortField, JobSortOrder,

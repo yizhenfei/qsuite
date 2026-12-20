@@ -816,6 +816,47 @@ impl FactorStore {
             .collect())
     }
 
+    pub fn list_study_factor_sets_page(
+        &self,
+        study_id: i64,
+        status: Option<FactorSetStatus>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<StudyFactorSetPage> {
+        let mut db = self.initialized_reader()?;
+        let tx = db.transaction()?;
+        let study = load_study(&tx, Some(study_id))?;
+        let needle = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let mut filtered: Vec<StudyFactorSetRecord> = records(&tx, &study, None)?
+            .into_iter()
+            .map(|d| d.set)
+            .filter(|s| status.is_none_or(|st| s.status == st))
+            .filter(|s| {
+                needle.as_deref().is_none_or(|q| {
+                    s.name.to_ascii_lowercase().contains(q) || s.id.to_string() == q
+                })
+            })
+            .collect();
+        let total = filtered.len();
+        let items = if offset >= total {
+            Vec::new()
+        } else {
+            filtered
+                .drain(offset..total.min(offset.saturating_add(limit)))
+                .collect()
+        };
+        Ok(StudyFactorSetPage {
+            items,
+            total,
+            limit,
+            offset,
+        })
+    }
+
     pub fn get_study_factor_set(
         &self,
         target: Option<&str>,

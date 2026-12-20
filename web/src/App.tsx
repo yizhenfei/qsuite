@@ -16,6 +16,7 @@ import { BrandMark, ErrorText, errorMessage, useQuery } from './components/ui';
 import type { Notify } from './components/ui';
 import { defaultRouteForView, parseRoute, routePath } from './routes';
 import type { AppRoute, View } from './routes';
+import { NavigationContext } from './components/AppLink';
 
 const views: Record<View, string> = {
   strategies: '策略库',
@@ -62,16 +63,26 @@ export default function App() {
 
   const navigate = useCallback((next: AppRoute, options?: { replace?: boolean }) => {
     const target = routePath(next);
-    if (window.location.pathname !== target) {
+    if (window.location.pathname !== target || window.location.search) {
       window.history[options?.replace ? 'replaceState' : 'pushState'](null, '', target);
     }
     setRoute(next);
   }, []);
 
+  const navigateHref = useCallback((href: string, options?: { replace?: boolean }) => {
+    const url = new URL(href, window.location.origin);
+    const target = `${url.pathname}${url.search}${url.hash}`;
+    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (current !== target) {
+      window.history[options?.replace ? 'replaceState' : 'pushState'](null, '', target);
+    }
+    setRoute(parseRoute(url.pathname));
+  }, []);
+
   useEffect(() => {
     const canonical = routePath(route);
     if (window.location.pathname !== canonical) {
-      window.history.replaceState(null, '', canonical);
+      window.history.replaceState(null, '', `${canonical}${window.location.search}`);
     }
     document.title = `${views[route.view]} · QSuite`;
   }, [route]);
@@ -178,7 +189,7 @@ export default function App() {
   }
 
   return (
-    <>
+    <NavigationContext.Provider value={navigateHref}>
       <header className="topbar">
         <div className="brand">
           <BrandMark size={20} />
@@ -274,6 +285,6 @@ export default function App() {
         {route.view === 'settings' && <SiteSettingsView status={status.data} notify={notify} refreshStatus={refreshStatus} />}
       </main>
       {toast && <div className="toast" role="status"><span className={`dot ${toast.tone}`} />{toast.message}</div>}
-    </>
+    </NavigationContext.Provider>
   );
 }

@@ -2246,36 +2246,49 @@ async fn submit(router: &Router) -> i64 {
 async fn site_settings_allow_control_plane_only() {
     let (_dir, _manager, router) = fixture(None);
     let uri = "/api/settings/site";
+    // Legacy max_concurrent_jobs key is rejected by strict deserialization.
+    for legacy in [
+        json!({"local_enabled":true,"max_concurrent_jobs":5}),
+        json!({"max_concurrent_jobs":0}),
+        json!({"max_concurrent_jobs":65}),
+    ] {
+        api(
+            &router,
+            Method::PUT,
+            uri,
+            Some(legacy),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    }
     api(
         &router,
         Method::PUT,
         uri,
-        Some(json!({"local_enabled":true,"max_concurrent_jobs":5})),
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 5);
-    api(
-        &router,
-        Method::PUT,
-        uri,
-        Some(json!({"local_enabled":true,"max_concurrent_jobs":0})),
-        StatusCode::BAD_REQUEST,
-    )
-    .await;
-    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 5);
-    api(
-        &router,
-        Method::PUT,
-        uri,
-        Some(json!({"local_enabled":false,"max_concurrent_jobs":0})),
+        Some(json!({"local_enabled":false})),
         StatusCode::OK,
     )
     .await;
     let disabled = get(&router, uri).await;
     assert_eq!(disabled["local_enabled"], false);
-    assert_eq!(disabled["max_concurrent_jobs"], 0);
-    assert_eq!(disabled["configured_max_concurrent_jobs"], 5);
+    assert!(disabled.get("max_concurrent_jobs").is_none());
+    assert!(disabled.get("configured_max_concurrent_jobs").is_none());
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["local_enabled"], false);
+    assert_eq!(status["max_active_tasks"], 32);
+    assert_eq!(
+        status["active_tasks"],
+        status["running_tasks"].as_u64().unwrap()
+            + status["pausing_tasks"].as_u64().unwrap()
+            + status["cancelling_tasks"].as_u64().unwrap()
+    );
+    assert!(status.get("local_max_concurrent_jobs").is_none());
+    assert!(status.get("cluster_max_concurrent_jobs").is_none());
+    assert!(status.get("max_concurrent_jobs").is_none());
+    assert_eq!(status["total_compute_threads"], 0);
+    let workers = get(&router, "/api/workers").await;
+    assert_eq!(workers["node_count"], 0);
+    assert_eq!(workers["nodes"], json!([]));
     api(
         &router,
         Method::PUT,
@@ -2286,33 +2299,6 @@ async fn site_settings_allow_control_plane_only() {
     .await;
     let restored = get(&router, uri).await;
     assert_eq!(restored["local_enabled"], true);
-    assert_eq!(restored["max_concurrent_jobs"], 5);
-    api(
-        &router,
-        Method::PUT,
-        uri,
-        Some(json!({"max_concurrent_jobs":0})),
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
-    assert_eq!(get(&router, uri).await["configured_max_concurrent_jobs"], 5);
-    let status = get(&router, "/api/status").await;
-    assert_eq!(status["local_max_concurrent_jobs"], 0);
-    assert_eq!(status["cluster_max_concurrent_jobs"], 0);
-    assert_eq!(status["total_compute_threads"], 0);
-    let workers = get(&router, "/api/workers").await;
-    assert_eq!(workers["node_count"], 0);
-    assert_eq!(workers["nodes"], json!([]));
-    api(
-        &router,
-        Method::PUT,
-        uri,
-        Some(json!({"max_concurrent_jobs":65})),
-        StatusCode::BAD_REQUEST,
-    )
-    .await;
-    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
 
     let saved_mem = api(
         &router,
@@ -2351,7 +2337,7 @@ async fn remote_worker_serves_job_between_model_requests() {
     let layout = config::resolve(Some(server.path.clone())).unwrap();
     mining::seed_study(&FactorStore::open_cli_default(layout.db_path()), "default");
     let mut cfg = JobsConfig::new(layout);
-    cfg.max_concurrent_jobs = 0;
+    cfg.worker.local_enabled = false;
     cfg.qworker_bin = server.dir.path().join("missing-local-worker");
     cfg.worker_server = Some(config::WorkerServerConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -2415,8 +2401,6 @@ async fn remote_worker_serves_job_between_model_requests() {
     assert!(node["active_task_ids"].is_array());
     let status = get(&router, "/api/status").await;
     assert_eq!(status["online_remote_workers"], 1);
-    assert_eq!(status["cluster_max_concurrent_jobs"], 1);
-    assert_eq!(status["max_concurrent_jobs"], 1);
     assert_eq!(status["total_compute_threads"], 2);
     assert_eq!(status["qworker_available"], true);
     let detail = format!("/api/jobs/{id}");
@@ -2528,7 +2512,8 @@ async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
     assert_eq!(status["running_jobs"], 1);
     assert_eq!(status["job_counts"]["cancelled"], 1);
     assert_eq!(status["qworker_available"], true);
-    assert_eq!(status["max_concurrent_jobs"], 5);
+    assert_eq!(status["local_enabled"], true);
+    assert_eq!(status["max_active_tasks"], 32);
     let log_url = format!("/api/jobs/{first}/logs");
     let head = get(&router, &format!("{log_url}?offset=0&limit=20")).await;
     assert_eq!(head["next_offset"], 20);
@@ -3834,11 +3819,9 @@ async fn factor_set_build_lifecycle_http() {
 async fn factor_set_cancel_retry_delete_and_advance_http() {
     let (dir, _, _) = fixture(None);
     let layout = config::resolve(Some(dir.path().join("qsuited.toml"))).unwrap();
-    let manager = JobManager::new(JobsConfig {
-        max_concurrent_jobs: 0,
-        ..JobsConfig::new(layout)
-    })
-    .unwrap();
+    let mut cfg = JobsConfig::new(layout);
+    cfg.worker.local_enabled = false;
+    let manager = JobManager::new(cfg).unwrap();
     let router = build_router(manager.clone(), dir.path().join("web"));
     let study = create_study(&router, "controls").await;
     factor_library(&manager);
@@ -3861,8 +3844,11 @@ async fn factor_set_cancel_retry_delete_and_advance_http() {
     )
     .await;
     assert_eq!(
-        manager.task_view(waiting.build_task_id.unwrap()).unwrap()["status"],
-        "cancelled"
+        manager
+            .task_view(waiting.build_task_id.unwrap())
+            .unwrap()
+            .status,
+        qsuite_storage::tasks::TaskStatus::Cancelled
     );
     let queued = api(
         &router,
@@ -3929,8 +3915,9 @@ async fn factor_set_cancel_retry_delete_and_advance_http() {
     assert_eq!(
         manager
             .task_view(retry["build_task_id"].as_i64().unwrap())
-            .unwrap()["status"],
-        "cancelled"
+            .unwrap()
+            .status,
+        qsuite_storage::tasks::TaskStatus::Cancelled
     );
     assert!(manager.retry(old, "deleted").is_err());
     let next = api(
@@ -4218,7 +4205,7 @@ async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_r
         .unwrap();
 
     let mut cfg = JobsConfig::new(layout);
-    cfg.max_concurrent_jobs = 0;
+    cfg.worker.local_enabled = false;
     cfg.qworker_bin = server.dir.path().join("missing-local-worker");
     cfg.worker_server = Some(config::WorkerServerConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -4903,4 +4890,227 @@ async fn capabilities_use_index_metadata_and_report_all_extensions() {
     ] {
         assert_eq!(data["tables"][table], false, "{table}");
     }
+}
+
+#[tokio::test]
+async fn issue93_factors_multi_kinds_pagination_factor_sets_page_and_reconcile_summary() {
+    let (_dir, manager, router) = study_fixture();
+    let study = create_study(&router, "cc93").await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/set-default"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+
+    // 1. Insert 203 mixed factors (68 expr + 68 gru + 67 lgbm) with NULL and tied fitness.
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            for i in 1..=203i64 {
+                let kind = match i % 3 {
+                    1 => "expr",
+                    2 => "gru",
+                    _ => "lgbm",
+                };
+                let hash = format!("h{i:04}");
+                tx.execute(
+                    "INSERT INTO factors(id,name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
+                     VALUES(?1,?2,'','[steps]\noutput=\"close\"',?3,?4,'manual','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    rusqlite::params![i, format!("f_{i}"), hash, kind],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id,factor_id,origin,status,added_at,updated_at)
+                     VALUES(?1,?2,'manual','evaluated','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    rusqlite::params![study, i],
+                )?;
+                if i % 5 != 0 {
+                    let fitness = ((i % 7) as f64) * 0.25;
+                    tx.execute(
+                        "INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,fitness,ir,rank_ic_ir,avg_long_count,avg_pool_count,two_sided_turnover,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                         VALUES(?1,?2,?3,'2024-12-31','2020-01-02','2024-12-31',240,'all-stock','000300.SH',60,'sector','open',0.05,0,1.0,1,'{}',240,0.1,0.1,0.1,0.1,0.1,10,0.5,?4,1.0,0.5,50.0,100.0,0.2,0,0.0,0,0,'{}','2026-01-01T00:00:00Z')",
+                        rusqlite::params![i, i, format!("eh{i:04}"), fitness],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?1,?2,1,?3)",
+                        rusqlite::params![study, i, i],
+                    )?;
+                }
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+
+    // Conflict and malformed kinds return 400.
+    for bad in [
+        format!("/api/factors?study_id={study}&kind=expr&kinds=gru"),
+        format!("/api/factors?study_id={study}&kinds="),
+        format!("/api/factors?study_id={study}&kinds=expr,"),
+        format!("/api/factors?study_id={study}&kinds=bad"),
+    ] {
+        api(&router, Method::GET, &bad, None, StatusCode::BAD_REQUEST).await;
+    }
+
+    // 3 pages over expr+gru = 50 + 50 + 36 = 136 unique IDs with NULLs last & id ASC ties.
+    let mut seen = Vec::new();
+    for (offset, expected_len) in [(0, 50), (50, 50), (100, 36)] {
+        let page = get(
+            &router,
+            &format!(
+                "/api/factors?study_id={study}&segment_seq=1&kinds=expr,gru,expr&sort=fitness&order=desc&limit=50&offset={offset}"
+            ),
+        )
+        .await;
+        assert_eq!(page["total"], 136);
+        assert_eq!(page["status_counts"]["total"], 136);
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), expected_len);
+        for item in items {
+            let kind = item["factor"]["kind"].as_str().unwrap();
+            assert!(matches!(kind, "expr" | "gru"), "{kind}");
+            seen.push((
+                item["factor"]["id"].as_i64().unwrap(),
+                item["eval"]["fitness"].as_f64(),
+            ));
+        }
+    }
+    let unique: std::collections::HashSet<_> = seen.iter().map(|(id, _)| *id).collect();
+    assert_eq!(unique.len(), 136);
+    for w in seen.windows(2) {
+        let (id_a, fa) = w[0];
+        let (id_b, fb) = w[1];
+        match (fa, fb) {
+            (Some(a), Some(b)) => assert!(a > b || (a.total_cmp(&b).is_eq() && id_a < id_b)),
+            (Some(_), None) => {}
+            (None, None) => assert!(id_a < id_b),
+            (None, Some(_)) => panic!("null preceded non-null"),
+        }
+    }
+
+    // 2. Paginated ready FactorSets endpoint & GRU submit rejects unready factor set.
+    let ready_a = manager
+        .factor_store()
+        .create_study_factor_set(
+            Some(&study.to_string()),
+            &serde_json::from_value(json!({"name":"量价精选","factor_ids":[1,4]})).unwrap(),
+        )
+        .unwrap()
+        .set;
+    let ready_b = manager
+        .factor_store()
+        .create_study_factor_set(
+            Some(&study.to_string()),
+            &serde_json::from_value(json!({"name":"量价突破","factor_ids":[1]})).unwrap(),
+        )
+        .unwrap()
+        .set;
+    let mut unready_id = 0i64;
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO study_factor_sets(study_id,name,description,source_kind,spec_json,created_at,updated_at)
+                 VALUES(?1,'量价构建中','','derived','{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                [study],
+            )?;
+            unready_id = tx.last_insert_rowid();
+            let tid = qsuite_storage::tasks::TaskStore::create_task_in(
+                tx,
+                qsuite_storage::tasks::TaskKind::FactorSet,
+                "量价构建中",
+                Some(study),
+                qsuite_storage::tasks::TaskPriority::Normal,
+                None,
+                "2026-01-01T00:00:00Z",
+            )?;
+            tx.execute(
+                "INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq) VALUES(?1,?2,?3,1)",
+                rusqlite::params![tid, study, unready_id],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let legacy_list = get(&router, &format!("/api/studies/{study}/factor-sets")).await;
+    assert!(legacy_list.is_array());
+    let filtered = get(
+        &router,
+        &format!("/api/studies/{study}/factor-sets/page?status=ready&q=量价&limit=1&offset=0"),
+    )
+    .await;
+    assert_eq!(filtered["total"], 2);
+    assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
+    let by_id = get(
+        &router,
+        &format!(
+            "/api/studies/{study}/factor-sets/page?status=ready&q={}",
+            ready_a.id
+        ),
+    )
+    .await;
+    assert_eq!(by_id["total"], 1);
+    assert_eq!(by_id["items"][0]["id"], ready_a.id);
+    assert_ne!(ready_a.id, ready_b.id);
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/gru-runs"),
+        Some(json!({"mode":"train","device":"cpu","factor_set_id":unready_id})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+
+    // 3. Mining job detail reconcile summary & study detail active_task_counts.
+    let job_id = submit(&router).await;
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='paused', state_version=3 WHERE task_id=?1",
+                [job_id],
+            )?;
+            tx.execute(
+                "INSERT INTO mining_requests(task_id,run_id,round_no,digest,response_json,reconcile_status,updated_at)
+                 VALUES(?1,1,1,'d1',NULL,'pending','2026-01-01T00:00:00Z')",
+                [job_id],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let job_detail = get(&router, &format!("/api/jobs/{job_id}")).await;
+    assert_eq!(job_detail["state_version"], 3);
+    assert_eq!(job_detail["unconfirmed_llm_requests"], 1);
+    assert_eq!(
+        job_detail["reconcile_actions"],
+        json!(["discard_and_resume", "abort"])
+    );
+    assert!(job_detail.get("request_json").is_none());
+    assert!(job_detail.get("digest").is_none());
+    assert!(job_detail.get("response_json").is_none());
+
+    let study_detail = get(&router, &format!("/api/studies/{study}")).await;
+    assert_eq!(study_detail["active_task_counts"]["mining"], 1);
+
+    // Move to failed so advance doesn't cancel it, then advance past mining -> only abort remains allowed.
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='failed' WHERE task_id=?1",
+                [job_id],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let job_detail_after = get(&router, &format!("/api/jobs/{job_id}")).await;
+    assert_eq!(job_detail_after["reconcile_actions"], json!(["abort"]));
 }

@@ -536,16 +536,19 @@ def task_literals() -> tuple[set[str], set[str]]:
             ):
                 continue
             source = path.read_text(encoding="utf-8")
-            stages.update(re.findall(r"\bstage\s*=\s*'([^']+)'", source))
+            sql_writes = re.sub(r"(?i)\bWHERE\b[^;\"\n]*", "", source)
+            stages.update(re.findall(r"\bstage\s*=\s*'([^']+)'", sql_writes))
             stages.update(
                 re.findall(
                     r'\b(?:stage\s*[:=]\s*|update_stage\s*\(\s*)"([^"]+)"', source
                 )
             )
-            waits.update(re.findall(r"\bwait_reason\s*=\s*'([^']+)'", source))
+            waits.update(re.findall(r"\bwait_reason\s*=\s*'([^']+)'", sql_writes))
             waits.update(
                 re.findall(r'\bset_wait_reason\s*\([^()]*\(\s*"([^"]+)"', source)
             )
+            for variant in re.findall(r"\bWaitReason::([A-Z]\w*)", source):
+                waits.add(re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower())
             if crate == "qsuite-jobs":
                 stages.update(
                     re.findall(r'TaskKind::\w+\s*=>\s*\(\s*"([^"]+)"\s*,\s*"', source)
@@ -563,6 +566,8 @@ def task_literals() -> tuple[set[str], set[str]]:
                         r"let reason = (.*?)state\.set\(reason\)", source, re.DOTALL
                     ):
                         waits.update(re.findall(r'Some\(\s*"([^"]+)"', block))
+                        for variant in re.findall(r"\bWaitReason::([A-Z]\w*)", block):
+                            waits.add(re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower())
             if crate == "qsuite-research":
                 stages.update(
                     re.findall(

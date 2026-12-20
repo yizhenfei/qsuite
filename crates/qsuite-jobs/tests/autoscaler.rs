@@ -207,7 +207,7 @@ async fn fixture(server: &Server) -> (JobsConfig, Mock) {
     let layout = config::resolve(Some(server.path.clone())).unwrap();
     common::seed_study(&FactorStore::open_cli_default(layout.db_path()), "default");
     let mut cfg = JobsConfig::new(layout);
-    cfg.max_concurrent_jobs = 0;
+    cfg.worker.local_enabled = false;
     cfg.shutdown_grace_secs = 1;
     cfg.worker_server = Some(WorkerServerConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -642,7 +642,7 @@ async fn lower_cap_keeps_connected_worker_and_manual_capacity_covers_demand() {
     s.wait(|v| v.instances.len() == 1 && v.instances[0].name == "b")
         .await;
     let _manual = s.connect("manual").await;
-    s.wait(|_| s.manager.cluster_max_concurrent_jobs() == 8)
+    s.wait(|_| s.manager.cluster_status().remote_capacity == 8)
         .await;
     let id = s.submit();
     s.supply(2400);
@@ -658,7 +658,7 @@ async fn lower_cap_keeps_connected_worker_and_manual_capacity_covers_demand() {
         .unwrap();
     assert!(matches!(next(&mut b).await, MasterToWorker::Drain { .. }));
     s.wait(|v| v.instances.is_empty()).await;
-    assert_eq!(s.manager.cluster_max_concurrent_jobs(), 4);
+    assert_eq!(s.manager.cluster_status().remote_capacity, 4);
     s.manager.cancel_job(id).unwrap();
     s.finish().await;
     let ecs = mock.lock().unwrap();

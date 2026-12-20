@@ -1,3 +1,5 @@
+import { parse } from 'smol-toml';
+import type { TomlTable } from 'smol-toml';
 import { UniverseSelect } from './UniverseSelect';
 import { useState } from 'react';
 import { applyEdits, serializeConfig } from './miningSettings';
@@ -187,114 +189,142 @@ export function validateForm(form: MiningFormState, model: LlmModel): string | u
   );
 }
 
-function unquoteTomlScalar(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
-    try {
-      return JSON.parse(trimmed) as string;
-    } catch {
-      return trimmed.slice(1, -1);
-    }
-  }
-  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
-    return trimmed.slice(1, -1);
-  }
-  const hashIndex = trimmed.indexOf('#');
-  return (hashIndex >= 0 ? trimmed.slice(0, hashIndex) : trimmed).trim();
+export interface ParsedTomlForm {
+  form: MiningFormState;
+  config?: MiningConfig;
+  error?: string;
 }
 
-export function parseTomlToForm(raw: string | null | undefined): MiningFormState {
-  if (!raw || !raw.trim()) return { ...LEGACY_SNAPSHOT_DEFAULTS };
+const LEGACY_TOML_SECTIONS = ['gate1', 'gate2', 'mining'] as const;
+
+function asPlainTable(value: unknown, name: string): TomlTable {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`配置节 [${name}] 必须为表结构`);
+  }
+  return value as TomlTable;
+}
+
+function readTomlString(table: TomlTable, section: string, key: string): string {
+  const value = table[key];
+  if (typeof value !== 'string') throw new Error(`[${section}].${key} 必须为字符串`);
+  return value;
+}
+
+function readTomlBool(table: TomlTable, section: string, key: string): boolean {
+  const value = table[key];
+  if (typeof value !== 'boolean') throw new Error(`[${section}].${key} 必须为布尔值`);
+  return value;
+}
+
+function readTomlInteger(table: TomlTable, section: string, key: string): string {
+  const value = table[key];
+  if (typeof value !== 'bigint') throw new Error(`[${section}].${key} 必须为整数`);
+  return value.toString();
+}
+
+function readTomlNumber(table: TomlTable, section: string, key: string): string {
+  const value = table[key];
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  throw new Error(`[${section}].${key} 必须为有限数值`);
+}
+
+function mergeTomlConfig(base: MiningConfig | undefined, incoming: TomlTable): MiningConfig {
+  const merged: MiningConfig = {};
+  if (base) {
+    for (const [k, v] of Object.entries(base)) {
+      merged[k] = v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {};
+    }
+  }
+  for (const [section, value] of Object.entries(incoming)) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      merged[section] = { ...(merged[section] ?? {}), ...(value as TomlTable) };
+    }
+  }
+  return merged;
+}
+
+export function parseTomlToForm(raw: string | null | undefined, base?: MiningConfig): ParsedTomlForm {
+  if (!raw || !raw.trim()) {
+    return { form: { ...LEGACY_SNAPSHOT_DEFAULTS }, config: base };
+  }
+  let doc: TomlTable;
+  try {
+    doc = parse(raw, { integersAsBigInt: true, unsafeKeyBehaviour: 'throw' }) as TomlTable;
+  } catch (cause) {
+    return {
+      form: { ...LEGACY_SNAPSHOT_DEFAULTS, maxOutputTokens: '', endDate: '' },
+      error: `TOML 解析失败：${cause instanceof Error ? cause.message : String(cause)}`,
+    };
+  }
+  for (const legacy of LEGACY_TOML_SECTIONS) {
+    if (legacy in doc) {
+      return {
+        form: { ...LEGACY_SNAPSHOT_DEFAULTS, maxOutputTokens: '', endDate: '' },
+        error: `检测到已废弃的配置节 [${legacy}]，请改用标准配置结构（[quality_gate] / [dedup_gate] / [budget]）。`,
+      };
+    }
+  }
   const parsed: MiningFormState = {
     ...LEGACY_SNAPSHOT_DEFAULTS,
     maxOutputTokens: '',
     endDate: '',
   };
-  const lines = raw.replace(/\r\n/g, '\n').split('\n');
-  let section = '';
-  let index = 0;
-
-  while (index < lines.length) {
-    const line = lines[index].trim();
-    index += 1;
-    if (!line || line.startsWith('#')) continue;
-    const header = /^\[([a-zA-Z0-9_.-]+)\]$/.exec(line);
-    if (header) {
-      section = header[1];
-      continue;
-    }
-    const eq = line.indexOf('=');
-    if (eq < 0) continue;
-    const key = line.slice(0, eq).trim();
-    let valueRaw = line.slice(eq + 1).trim();
-    let value: string;
-
-    if (valueRaw.startsWith('"""') || valueRaw.startsWith("'''")) {
-      const delimiter = valueRaw.slice(0, 3);
-      let rest = valueRaw.slice(3);
-      if (rest.startsWith('\n')) rest = rest.slice(1);
-      const collected: string[] = [];
-      let closed = false;
-      const sameLineClose = rest.indexOf(delimiter);
-      if (sameLineClose >= 0) {
-        value = rest.slice(0, sameLineClose);
-        closed = true;
-      } else {
-        if (rest.length > 0) collected.push(rest);
-        while (index < lines.length) {
-          const nextLine = lines[index];
-          index += 1;
-          const endIdx = nextLine.indexOf(delimiter);
-          if (endIdx >= 0) {
-            collected.push(nextLine.slice(0, endIdx));
-            closed = true;
-            break;
-          }
-          collected.push(nextLine);
+  try {
+    if ('llm' in doc) {
+      const llm = asPlainTable(doc.llm, 'llm');
+      for (const parameter of numericParameters) {
+        if (parameter.toml in llm) {
+          parsed[parameter.field] = parameter.field === 'temperature'
+            ? readTomlNumber(llm, 'llm', parameter.toml)
+            : readTomlInteger(llm, 'llm', parameter.toml);
         }
-        value = closed ? collected.join('\n').replace(/\n$/, '') : collected.join('\n');
       }
-      if (delimiter === '"""') {
-        value = value.replace(/\\"\\"\\"/g, '"""').replace(/\\\\/g, '\\');
-      }
-    } else {
-      value = unquoteTomlScalar(valueRaw);
+      if ('reasoning_effort' in llm) parsed.reasoningEffort = readTomlString(llm, 'llm', 'reasoning_effort');
+      if ('extra_prompt' in llm) parsed.extraPrompt = readTomlString(llm, 'llm', 'extra_prompt');
     }
-
-    if (section === 'llm') {
-      const parameter = numericParameters.find((item) => item.toml === key);
-      if (parameter) parsed[parameter.field] = value;
-      else if (key === 'reasoning_effort') parsed.reasoningEffort = value;
-      else if (key === 'extra_prompt') parsed.extraPrompt = value;
-    } else if (section === 'eval') {
-      if (key === 'start_date') parsed.startDate = value;
-      else if (key === 'end_date') parsed.endDate = value;
-      else if (key === 'universe') parsed.universe = value;
-      else if (key === 'neutralize') parsed.neutralize = value;
-      else if (key === 'exec_price') parsed.execPrice = value;
-      else if (key === 'min_list_days') parsed.minListDays = value;
-      else if (key === 'truncation') parsed.truncation = value;
-      else if (key === 'decay') parsed.decay = value;
-      else if (key === 'ic_horizon') parsed.icHorizon = value;
-    } else if (section === 'quality_gate' || section === 'gate1') {
-      if (key === 'min_ir') parsed.minIr = value;
-      else if (key === 'min_fitness') parsed.minFitness = value;
-      else if (key === 'min_rank_ic_mean') parsed.minRankIc = value;
-      else if (key === 'max_two_sided_turnover') parsed.maxTurnover = value;
-      else if (key === 'min_positive_year_ratio') parsed.posYear = value;
-      else if (key === 'auto_flip_sign') parsed.autoFlip = value === 'true';
-    } else if (section === 'window_probe') {
-      if (key === 'enabled') parsed.windowProbe = value === 'true';
-    } else if (section === 'dedup_gate' || section === 'gate2') {
-      if (key === 'max_abs_rank_corr') parsed.maxCorr = value;
-      else if (key === 'allow_replace') parsed.allowReplace = value === 'true';
-    } else if (section === 'budget' || section === 'mining') {
-      if (key === 'max_rounds') parsed.maxRounds = value;
-      else if (key === 'max_total_tokens') parsed.maxTokens = value;
+    if ('eval' in doc) {
+      const ev = asPlainTable(doc.eval, 'eval');
+      if ('start_date' in ev) parsed.startDate = readTomlString(ev, 'eval', 'start_date');
+      if ('end_date' in ev) parsed.endDate = readTomlString(ev, 'eval', 'end_date');
+      if ('universe' in ev) parsed.universe = readTomlString(ev, 'eval', 'universe');
+      if ('neutralize' in ev) parsed.neutralize = readTomlString(ev, 'eval', 'neutralize');
+      if ('exec_price' in ev) parsed.execPrice = readTomlString(ev, 'eval', 'exec_price');
+      if ('min_list_days' in ev) parsed.minListDays = readTomlInteger(ev, 'eval', 'min_list_days');
+      if ('truncation' in ev) parsed.truncation = readTomlNumber(ev, 'eval', 'truncation');
+      if ('decay' in ev) parsed.decay = readTomlInteger(ev, 'eval', 'decay');
+      if ('ic_horizon' in ev) parsed.icHorizon = readTomlInteger(ev, 'eval', 'ic_horizon');
     }
+    if ('quality_gate' in doc) {
+      const qg = asPlainTable(doc.quality_gate, 'quality_gate');
+      if ('min_ir' in qg) parsed.minIr = readTomlNumber(qg, 'quality_gate', 'min_ir');
+      if ('min_fitness' in qg) parsed.minFitness = readTomlNumber(qg, 'quality_gate', 'min_fitness');
+      if ('min_rank_ic_mean' in qg) parsed.minRankIc = readTomlNumber(qg, 'quality_gate', 'min_rank_ic_mean');
+      if ('max_two_sided_turnover' in qg) parsed.maxTurnover = readTomlNumber(qg, 'quality_gate', 'max_two_sided_turnover');
+      if ('min_positive_year_ratio' in qg) parsed.posYear = readTomlNumber(qg, 'quality_gate', 'min_positive_year_ratio');
+      if ('auto_flip_sign' in qg) parsed.autoFlip = readTomlBool(qg, 'quality_gate', 'auto_flip_sign');
+    }
+    if ('window_probe' in doc) {
+      const wp = asPlainTable(doc.window_probe, 'window_probe');
+      if ('enabled' in wp) parsed.windowProbe = readTomlBool(wp, 'window_probe', 'enabled');
+    }
+    if ('dedup_gate' in doc) {
+      const dg = asPlainTable(doc.dedup_gate, 'dedup_gate');
+      if ('max_abs_rank_corr' in dg) parsed.maxCorr = readTomlNumber(dg, 'dedup_gate', 'max_abs_rank_corr');
+      if ('allow_replace' in dg) parsed.allowReplace = readTomlBool(dg, 'dedup_gate', 'allow_replace');
+    }
+    if ('budget' in doc) {
+      const bg = asPlainTable(doc.budget, 'budget');
+      if ('max_rounds' in bg) parsed.maxRounds = readTomlInteger(bg, 'budget', 'max_rounds');
+      if ('max_total_tokens' in bg) parsed.maxTokens = readTomlInteger(bg, 'budget', 'max_total_tokens');
+    }
+  } catch (cause) {
+    return {
+      form: parsed,
+      error: `TOML 字段校验失败：${cause instanceof Error ? cause.message : String(cause)}`,
+    };
   }
-
-  return parsed;
+  return { form: parsed, config: mergeTomlConfig(base, doc) };
 }
 
 export function MiningConfigBody({

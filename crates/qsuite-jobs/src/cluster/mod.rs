@@ -25,7 +25,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -57,9 +57,8 @@ pub struct WorkerNodeSnapshot {
 #[derive(Clone, Debug, Serialize)]
 pub struct ClusterStatusSnapshot {
     pub workers: Vec<WorkerNodeSnapshot>,
-    pub local_max_concurrent_jobs: usize,
+    pub local_enabled: bool,
     pub remote_capacity: usize,
-    pub cluster_max_concurrent_jobs: usize,
     pub worker_server_addr: Option<SocketAddr>,
 }
 type Reply = (Result<ComputeResponse, ComputeErrorWire>, ChunkExecStats);
@@ -321,7 +320,7 @@ pub(crate) struct WorkerCluster {
     nodes: Mutex<BTreeMap<u64, Node>>,
     registry: Mutex<WorkerRegistry>,
     seq: AtomicU64,
-    limit: AtomicUsize,
+    local_enabled: AtomicBool,
     wake: Arc<Notify>,
     updates: watch::Sender<()>,
     local_addr: Mutex<Option<SocketAddr>>,
@@ -345,7 +344,6 @@ impl WorkerCluster {
     pub(crate) fn new(
         cfg: &JobsConfig,
         pool: SqlitePool,
-        limit: usize,
         wake: Arc<Notify>,
     ) -> crate::Result<Arc<Self>> {
         let server = cfg.worker_server.clone().unwrap_or_default();
@@ -400,7 +398,7 @@ impl WorkerCluster {
             screen_revisions: Mutex::default(),
             registry: Mutex::new(registry),
             seq: AtomicU64::new(1),
-            limit: AtomicUsize::new(if cfg.worker.local_enabled { limit } else { 0 }),
+            local_enabled: AtomicBool::new(cfg.worker.local_enabled),
             wake,
             updates: watch::channel(()).0,
             server,
@@ -540,7 +538,7 @@ impl WorkerCluster {
     }
     pub(super) fn resource_snapshot_summary(&self) -> String {
         let nodes = self.nodes.lock().unwrap();
-        let local = self.local_limit() > 0;
+        let local = self.local_enabled();
         let parts: Vec<String> = nodes
             .iter()
             .filter(|(_, n)| n.usable(local))
@@ -607,7 +605,7 @@ impl WorkerCluster {
         let identity = format!("{kind:?}:{}", node.hello.worker_id.trim());
         let mut nodes = self.nodes.lock().unwrap();
         if kind == WorkerKind::Local
-            && (self.local_limit() == 0 || self.stale_child.load(Ordering::Acquire))
+            && (!self.local_enabled() || self.stale_child.load(Ordering::Acquire))
         {
             node.drain(self.grace);
         }
@@ -639,18 +637,18 @@ impl WorkerCluster {
         self.updates.send_replace(());
         self.wake.notify_one()
     }
-    fn local_limit(&self) -> usize {
-        self.limit.load(Ordering::Acquire)
+    pub(crate) fn local_enabled(&self) -> bool {
+        self.local_enabled.load(Ordering::Acquire)
     }
     #[cfg(test)]
-    pub(crate) fn set_limit(self: &Arc<Self>, limit: usize) {
-        let worker = *self.worker.lock().unwrap();
-        self.configure_local(worker, limit);
+    pub(crate) fn set_local_enabled(self: &Arc<Self>, enabled: bool) {
+        let mut worker = *self.worker.lock().unwrap();
+        worker.local_enabled = enabled;
+        self.configure_local(worker);
     }
-    pub(crate) fn configure_local(self: &Arc<Self>, worker: WorkerConfig, limit: usize) {
+    pub(crate) fn configure_local(self: &Arc<Self>, worker: WorkerConfig) {
         let mut nodes = self.nodes.lock().unwrap();
         let mut current = self.worker.lock().unwrap();
-        let limit = if worker.local_enabled { limit } else { 0 };
         let rebuild = current.compute_threads != worker.compute_threads
             || current.memory_limit_mb != worker.memory_limit_mb
             || current.field_cache_mb != worker.field_cache_mb
@@ -658,10 +656,11 @@ impl WorkerCluster {
             || current.idle_timeout_secs != worker.idle_timeout_secs
             || current.max_combine_slots != worker.max_combine_slots
             || current.scratch_reserve_mb != worker.scratch_reserve_mb;
+        let enabled = worker.local_enabled;
         *current = worker;
         self.local_failed.store(false, Ordering::Release);
-        self.limit.store(limit, Ordering::Release);
-        if rebuild || limit == 0 {
+        self.local_enabled.store(enabled, Ordering::Release);
+        if rebuild || !enabled {
             self.stale_child.store(true, Ordering::Release);
             for node in nodes.values_mut().filter(|n| !n.remote()) {
                 node.retire(self.grace);
@@ -757,7 +756,7 @@ impl WorkerCluster {
         let n = nodes.get_mut(&id).ok_or(JobsError::NotFound("worker"))?;
         if session.is_some_and(|s| s != n.hello.session_id)
             || (!n.active() && !n.manual)
-            || (!n.remote() && self.local_limit() == 0)
+            || (!n.remote() && !self.local_enabled())
         {
             return Err(JobsError::Conflict("worker session unavailable".into()));
         }
@@ -826,10 +825,6 @@ impl WorkerCluster {
             .fold(0usize, |total, n| {
                 total.saturating_add((n.hello.compute_threads / 4).max(1))
             })
-    }
-    pub(crate) fn capacity(&self) -> usize {
-        self.local_limit()
-            .saturating_add(Self::remote_capacity(&self.nodes.lock().unwrap()))
     }
     pub(crate) fn track_wave(&self, job: i64) -> WaveWorkers<'_> {
         self.last_job_workers
@@ -923,17 +918,15 @@ impl WorkerCluster {
             }
         }
         let remote_capacity = Self::remote_capacity(nodes);
-        let local_max_concurrent_jobs = self.local_limit();
         ClusterStatusSnapshot {
             workers: workers.into_values().collect(),
             remote_capacity,
-            local_max_concurrent_jobs,
-            cluster_max_concurrent_jobs: local_max_concurrent_jobs.saturating_add(remote_capacity),
+            local_enabled: self.local_enabled(),
             worker_server_addr: *self.remote_addr.lock().unwrap(),
         }
     }
     pub(crate) async fn shutdown(&self) {
-        let limit = self.limit.swap(0, Ordering::AcqRel);
+        let was_enabled = self.local_enabled.swap(false, Ordering::AcqRel);
         self.serving.store(false, Ordering::Release);
         self.drain_local();
         self.changed();
@@ -949,7 +942,7 @@ impl WorkerCluster {
         self.nodes.lock().unwrap().clear();
         *self.local_addr.lock().unwrap() = None;
         *self.remote_addr.lock().unwrap() = None;
-        self.limit.store(limit, Ordering::Release);
+        self.local_enabled.store(was_enabled, Ordering::Release);
         self.changed()
     }
     fn spawn(&self) -> Result<Child, ProtoError> {
@@ -1027,7 +1020,7 @@ impl WorkerCluster {
         target_abi: &WorkerTargetAbi,
         sdk_fp: &str,
     ) -> Option<u64> {
-        let local = self.local_limit() > 0;
+        let local = self.local_enabled();
         let nodes = self.nodes.lock().unwrap();
         nodes
             .iter()
@@ -1059,7 +1052,7 @@ impl WorkerCluster {
         requires_lightgbm: bool,
     ) -> bool {
         let normalized = plugin_sha256.to_ascii_lowercase();
-        let local = self.local_limit() > 0;
+        let local = self.local_enabled();
         self.nodes.lock().unwrap().values().any(|n| {
             n.usable(local)
                 && n.hello
@@ -1084,7 +1077,7 @@ impl WorkerCluster {
     ) -> crate::Result<WorkerTargetAbi> {
         let host = WorkerTargetAbi::current();
         let sdk_fp = qsuite_worker_proto::strategy_sdk_fingerprint();
-        let local = self.local_limit() > 0;
+        let local = self.local_enabled();
         let online_abis: Vec<WorkerTargetAbi> = {
             let nodes = self.nodes.lock().unwrap();
             let mut abis = Vec::new();
@@ -1207,7 +1200,7 @@ impl WorkerCluster {
     }
     pub(crate) fn start_forecast_local(self: &Arc<Self>) {
         if !self.serving.load(Ordering::Acquire)
-            || self.local_limit() == 0
+            || !self.local_enabled()
             || self.local_failed.load(Ordering::Acquire)
             || self.demand_snapshot().forecast_core_secs <= 0.
             || self
@@ -1227,7 +1220,7 @@ impl WorkerCluster {
         });
     }
     fn respawn_if_stale(self: &Arc<Self>) {
-        if !self.stale_child.load(Ordering::Acquire) || self.local_limit() == 0 {
+        if !self.stale_child.load(Ordering::Acquire) || !self.local_enabled() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -1238,7 +1231,7 @@ impl WorkerCluster {
             let drain = AtomicBool::new(false);
             for _ in 0..2 {
                 if !cluster.stale_child.load(Ordering::Acquire)
-                    || cluster.local_limit() == 0
+                    || !cluster.local_enabled()
                     || *cluster.closing.borrow()
                 {
                     break;
@@ -1265,7 +1258,7 @@ impl WorkerCluster {
         if *self.closing.borrow() || !self.serving.load(Ordering::Acquire) {
             return Err(ProtoError::Cancelled);
         }
-        if self.local_limit() == 0
+        if !self.local_enabled()
             || self
                 .nodes
                 .lock()
@@ -1285,7 +1278,7 @@ impl WorkerCluster {
             if *self.closing.borrow() || !self.serving.load(Ordering::Acquire) {
                 return Err(ProtoError::Cancelled);
             }
-            if self.local_limit() == 0 {
+            if !self.local_enabled() {
                 return Ok(());
             }
             let _ = updates.changed().await;
@@ -1304,7 +1297,7 @@ impl WorkerCluster {
                 if *self.closing.borrow() || (!finishing_round && drain.load(Ordering::Acquire)) {
                     return Err(ProtoError::Cancelled);
                 }
-                if self.local_limit() == 0
+                if !self.local_enabled()
                     || self
                         .nodes
                         .lock()

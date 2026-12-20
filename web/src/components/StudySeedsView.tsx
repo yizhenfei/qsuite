@@ -1,6 +1,7 @@
 import { api } from '../api/client';
 import type { StudyRecord, StudySeedRunRecord } from '../api/types';
-import { seedPhases } from './ConsoleUI';
+import { AppLink } from './AppLink';
+import { seedPhases, statuses } from './ConsoleUI';
 import { Empty, ErrorText, dateLabel, durationLabel, errorMessage } from './ui';
 import type { Notify } from './ui';
 import { useEffect, useState } from 'react';
@@ -48,7 +49,7 @@ function RunState({ run }: { run: StudySeedRunRecord }) {
     );
   }
   if (run.status === 'running') {
-    const label = run.phase === 'queued' ? '启动中' : `运行中 · ${seedPhases[run.phase]}`;
+    const label = run.phase === 'queued' ? '启动中' : `${statuses.running} · ${seedPhases[run.phase]}`;
     return (
       <span className="job-state green">
         <span className="dot live" aria-hidden="true" />
@@ -57,17 +58,17 @@ function RunState({ run }: { run: StudySeedRunRecord }) {
     );
   }
   if (run.status === 'queued') {
-    return <span className="job-state muted">排队中</span>;
+    return <span className="job-state muted">{statuses.queued}</span>;
   }
   if (run.status === 'completed') {
-    return <span className="job-state green">已完成</span>;
+    return <span className="job-state green">{statuses.completed}</span>;
   }
   if (run.status === 'cancelled') {
-    return <span className="job-state muted">已取消</span>;
+    return <span className="job-state muted">{statuses.cancelled}</span>;
   }
   return (
     <span className="job-state red" title={run.error_message ?? undefined}>
-      失败
+      {statuses.failed}
     </span>
   );
 }
@@ -193,7 +194,7 @@ export default function StudySeedsView({
                 <tr key={run.id} id={'seed-' + run.id} className={String(run.id) === new URLSearchParams(location.search).get('task') ? 'linked-task' : ''}>
                   <td>
                     <div className="mono">
-                      <span className="muted"><a className="text-button" onClick={e => e.stopPropagation()} href={'/tasks/' + run.id}>#{run.id}</a></span>
+                      <span className="muted"><AppLink className="text-button" stopPropagation href={'/tasks/' + run.id}>#{run.id}</AppLink></span>
                       {run.resume_count > 0 && (
                         <span className="seed-resume-tag" title="已自动或手动从检查点恢复执行">
                           断点恢复 {run.resume_count} 次

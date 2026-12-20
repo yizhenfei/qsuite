@@ -115,12 +115,12 @@ struct WorkerWait {
     cluster: Arc<WorkerCluster>,
     task: Option<(i64, i64)>,
     on_waiting: Option<Arc<dyn Fn(bool) + Send + Sync>>,
-    reason: Option<&'static str>,
+    reason: Option<qsuite_storage::tasks::WaitReason>,
     startup_failed: bool,
 }
 
 impl WorkerWait {
-    fn set(&mut self, next: Option<&'static str>) {
+    fn set(&mut self, next: Option<qsuite_storage::tasks::WaitReason>) {
         if self.reason == next {
             return;
         }
@@ -135,7 +135,11 @@ impl WorkerWait {
         self.persist(prev, next);
     }
 
-    fn persist(&self, prev: Option<&'static str>, next: Option<&'static str>) {
+    fn persist(
+        &self,
+        prev: Option<qsuite_storage::tasks::WaitReason>,
+        next: Option<qsuite_storage::tasks::WaitReason>,
+    ) {
         let Some((task_id, run_epoch)) = self.task else {
             return;
         };
@@ -144,7 +148,7 @@ impl WorkerWait {
             .cluster
             .pool
             .write_tx(|tx| -> qsuite_storage::Result<()> {
-                match next {
+                match next.map(qsuite_storage::tasks::WaitReason::as_str) {
                     Some(reason) => {
                         tx.execute(
                             "UPDATE tasks
@@ -168,7 +172,12 @@ impl WorkerWait {
                                AND run_epoch = ?3
                                AND status = 'running'
                                AND (?4 IS NULL OR wait_reason = ?4)",
-                            rusqlite::params![now, task_id, run_epoch, prev],
+                            rusqlite::params![
+                                now,
+                                task_id,
+                                run_epoch,
+                                prev.map(qsuite_storage::tasks::WaitReason::as_str)
+                            ],
                         )?;
                     }
                 }
@@ -419,7 +428,7 @@ impl Dispatch {
                 .lock()
                 .unwrap()
                 .get(&id)
-                .is_some_and(|n| n.usable(self.cluster.local_limit() > 0))
+                .is_some_and(|n| n.usable(self.cluster.local_enabled()))
         {
             return Err(ProtoError::Storage(format!(
                 "pinned worker {id} unavailable"
@@ -577,7 +586,7 @@ impl Dispatch {
         if c.memory_retry || matches!(error, ProtoError::TooLarge) {
             let mid = batch.input.split_point(&c.range);
             let try_larger = c.memory_retry && c.failures == 1 && mid.is_some() && {
-                let local = self.cluster.local_limit() > 0;
+                let local = self.cluster.local_enabled();
                 self.cluster.nodes.lock().unwrap().values().any(|n| {
                     n.usable(local)
                         && n.hello.memory_limit_mb > a.memory
@@ -728,7 +737,7 @@ impl Dispatch {
             self.check_drain()?;
             let (local, online, capable) = {
                 let nodes = cluster.nodes.lock().unwrap();
-                let local_enabled = cluster.local_limit() > 0;
+                let local_enabled = cluster.local_enabled();
                 let screen = (pinned_worker.is_some()
                     && matches!(payload, Some(ComputeRequest::CurateScreen(_))))
                 .then(|| dedup_workers(&nodes, local_enabled, ComputeKind::CurateScreen));
@@ -761,10 +770,7 @@ impl Dispatch {
                     "pinned worker {id} unavailable"
                 )));
             }
-            if pinned_worker.is_none()
-                && !local
-                && cluster.local_limit() > 0
-                && !state.startup_failed
+            if pinned_worker.is_none() && !local && cluster.local_enabled() && !state.startup_failed
             {
                 if let Err(e) = cluster.ensure_local(&self.drain).await {
                     if !capable && !cluster.cloud_enabled.load(Ordering::Acquire) {
@@ -784,7 +790,7 @@ impl Dispatch {
                 && !can_scale
                 && (online
                     || (cluster.cloud_enabled.load(Ordering::Acquire)
-                        && (cluster.local_limit() == 0 || state.startup_failed)))
+                        && (!cluster.local_enabled() || state.startup_failed)))
             {
                 if let Some(payload) = payload {
                     if let ComputeRequest::RunBacktest(r) = payload {
@@ -814,15 +820,15 @@ impl Dispatch {
                 return Err(ProtoError::Cancelled);
             }
             let reason = if !online || !capable {
-                Some("worker")
+                Some(qsuite_storage::tasks::WaitReason::Worker)
             } else if blocked == Some(scheduler::BlockedReason::Slot) {
-                Some("slot")
+                Some(qsuite_storage::tasks::WaitReason::Slot)
             } else if blocked == Some(scheduler::BlockedReason::TemporaryDisk) {
-                Some("temporary_disk")
+                Some(qsuite_storage::tasks::WaitReason::TemporaryDisk)
             } else if blocked == Some(scheduler::BlockedReason::Memory) || waiting_for_memory {
-                Some("memory")
+                Some(qsuite_storage::tasks::WaitReason::Memory)
             } else if waiting_for_backoff {
-                Some("backoff")
+                Some(qsuite_storage::tasks::WaitReason::Backoff)
             } else {
                 None
             };
@@ -922,7 +928,10 @@ impl Dispatch {
                     waiting_for_backoff,
                 )
                 .await?;
-                wait_tracker.update(state.reason, now)?;
+                wait_tracker.update(
+                    state.reason.map(qsuite_storage::tasks::WaitReason::as_str),
+                    now,
+                )?;
                 if let Some((a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
                     state.set(None);
                     let _ = wait_tracker.update(None, Instant::now());
@@ -979,7 +988,7 @@ impl Dispatch {
         let mut active_attempts = HashMap::<usize, u64>::new();
         let lookahead_want = {
             let nodes = cluster.nodes.lock().unwrap();
-            let local = cluster.local_limit() > 0;
+            let local = cluster.local_enabled();
             nodes
                 .values()
                 .filter(|n| n.usable(local))
@@ -1092,7 +1101,7 @@ impl Dispatch {
             if !producer_closed && requested_up_to < total {
                 let dynamic_want = {
                     let nodes = cluster.nodes.lock().unwrap();
-                    let local = cluster.local_limit() > 0;
+                    let local = cluster.local_enabled();
                     let slots = nodes
                         .values()
                         .filter(|n| n.usable(local))
@@ -1149,7 +1158,10 @@ impl Dispatch {
                     waiting_for_backoff,
                 )
                 .await?;
-                wait_tracker.update(state.reason, now)?;
+                wait_tracker.update(
+                    state.reason.map(qsuite_storage::tasks::WaitReason::as_str),
+                    now,
+                )?;
                 let (ptx, mut prx) = mpsc::unbounded_channel();
                 if let Some((a, rx)) = cluster.allocate(ticket.1, Some(ptx))? {
                     state.set(None);
@@ -1381,7 +1393,7 @@ impl ClusterComputeBackend {
             let mut nodes = cluster.nodes.lock().unwrap();
             let Some(n) = nodes
                 .get_mut(&id)
-                .filter(|n| pinned_worker.is_none() || n.usable(cluster.local_limit() > 0))
+                .filter(|n| pinned_worker.is_none() || n.usable(cluster.local_enabled()))
                 .filter(|n| n.control.send((0, WsMessage::Binary(frame))).is_ok())
             else {
                 if pinned_worker.is_some() {
@@ -2010,7 +2022,7 @@ impl KernelBackend for ClusterComputeBackend {
                     .lock()
                     .unwrap()
                     .values()
-                    .filter(|n| n.usable(self.dispatch.cluster.local_limit() > 0))
+                    .filter(|n| n.usable(self.dispatch.cluster.local_enabled()))
                     .map(Node::effective_threads)
                     .sum::<usize>();
                 let depth = threads.div_ceil(16).clamp(2, scheduler::MAX_EXACT_WAVES);
@@ -2059,7 +2071,7 @@ impl KernelBackend for ClusterComputeBackend {
         let cand_ranges =
             slice_screen_candidates(&req.candidates, &req.candidate_blobs, SCREEN_BLOB_BUDGET)?;
         let cluster = self.dispatch.cluster.clone();
-        let local = cluster.local_limit() > 0;
+        let local = cluster.local_enabled();
         let handle = self
             .runtime
             .clone()

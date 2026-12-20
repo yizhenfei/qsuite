@@ -100,7 +100,7 @@ fn exact_dedup_every_split_preserves_priority_endpoints_and_replacements() {
 #[tokio::test]
 async fn exact_dedup_fans_out_with_reversed_replies_even_when_scale_down_is_pending() {
     let (_dir, c) = cluster();
-    c.set_limit(0);
+    c.set_local_enabled(false);
     let mut receivers = Vec::new();
     for id in 2..6 {
         receivers.push((id, attach(&c, id)));
@@ -506,7 +506,7 @@ fn cluster() -> (tempfile::TempDir, Arc<WorkerCluster>) {
         qsuite_storage::tasks::migrate_task_schema,
     )
     .unwrap();
-    let cluster = WorkerCluster::new(&cfg, pool, 1, Arc::default()).unwrap();
+    let cluster = WorkerCluster::new(&cfg, pool, Arc::default()).unwrap();
     cluster.set_retry_backoff_base(Duration::from_millis(100));
     (dir, cluster)
 }
@@ -585,10 +585,10 @@ fn resource_update_waits_for_last_batch_and_cannot_be_resumed() {
             },
         );
     let mut cfg = *cluster.worker.lock().unwrap();
-    cluster.configure_local(cfg, 2);
+    cluster.configure_local(cfg);
     assert_eq!(cluster.snapshot().workers[0].state, WorkerState::Active);
     cfg.compute_threads = Some(3);
-    cluster.configure_local(cfg, 2);
+    cluster.configure_local(cfg);
     assert!(!cluster.manual_drain(1, false));
     assert_eq!(cluster.snapshot().workers[0].state, WorkerState::Draining);
     assert!(local.try_recv().is_err());
@@ -742,7 +742,7 @@ async fn logical_screen_stream_avoids_training_worker_and_fails_over_on_drain() 
     }
 
     let (_dir, c) = cluster();
-    c.set_limit(0);
+    c.set_local_enabled(false);
     let mut target = attach(&c, 2);
     let mut sibling = attach(&c, 3);
     {
@@ -918,7 +918,7 @@ async fn logical_screen_rebuilds_only_missed_shard_and_absorbs_new_worker() {
     }
 
     let (_dir, c) = cluster();
-    c.set_limit(0);
+    c.set_local_enabled(false);
     let mut w1 = attach(&c, 2);
     let mut backend = backend(&c);
     let c2 = c.clone();
@@ -1211,7 +1211,7 @@ async fn unified_pool_out_of_order_replay_preserves_siblings_and_cost() {
         assert_eq!(c.demand_snapshot().worker_queued, 4.);
         reply(&c, 2, r, &right, None);
         c.nodes.lock().unwrap().remove(&1);
-        c.set_limit(0);
+        c.set_local_enabled(false);
         let (retry, range) = request(&mut remote).await;
         assert_eq!(left, range);
         {
@@ -1272,7 +1272,7 @@ async fn memory_failure_escalates_once_and_drain_is_reversible() {
 #[tokio::test]
 async fn equal_memory_cloud_workers_split_rejected_prefix_without_stalling() {
     let (_dir, c) = cluster();
-    c.set_limit(0);
+    c.set_local_enabled(false);
     c.cloud_enabled.store(true, Ordering::Release);
     let (id, mut backend) = task_backend(&c);
     let mut receivers = Vec::new();
@@ -1659,7 +1659,7 @@ fn caps_grouping_and_response_identity() {
 fn scale_down_and_dispatch_use_different_horizons() {
     for (units, retained, dispatch) in [(8000, 1, 4), (12000, 2, 4), (200, 1, 1)] {
         let (dir, c) = cluster();
-        c.set_limit(0);
+        c.set_local_enabled(false);
         let cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
         let mut receivers = vec![];
         for id in 2..=5 {
@@ -2046,7 +2046,7 @@ fn many_concurrent_factor_evals_share_one_wfq_flow_and_do_not_starve_high_task()
 #[tokio::test]
 async fn cuda_gru_fails_fast_when_only_cpu_cloud_specs_configured() {
     let (_d, c) = cluster();
-    c.set_limit(0);
+    c.set_local_enabled(false);
     c.cloud_enabled.store(true, Ordering::Release);
     let _cpu = attach(&c, 2);
     let mut backend = backend(&c);
@@ -2150,7 +2150,7 @@ async fn screen_passthrough_respects_zero_and_tight_dedup_cache_budget() {
     }
 
     let (_dir, c) = cluster();
-    c.set_limit(0);
+    c.set_local_enabled(false);
     let mut w = attach(&c, 2);
     {
         let mut nodes = c.nodes.lock().unwrap();
@@ -2286,7 +2286,7 @@ fn run_backtest_cost_version_v3_ignores_legacy_v2_and_cold_starts_from_0_05() {
     .unwrap();
 
     let cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
-    let cluster = WorkerCluster::new(&cfg, pool.clone(), 1, Arc::default()).unwrap();
+    let cluster = WorkerCluster::new(&cfg, pool.clone(), Arc::default()).unwrap();
     {
         let s = cluster.scheduler.lock().unwrap();
         assert!((s.unit(ComputeKind::RunBacktest) - 0.05).abs() < 1e-12);
@@ -2399,7 +2399,7 @@ async fn ordered_gru_stream_runs_12_concurrent_trials_and_delivers_in_order_with
     }
 
     let (_dir, c) = cluster();
-    c.set_limit(0);
+    c.set_local_enabled(false);
     let mut workers: Vec<(u64, mpsc::UnboundedReceiver<(u64, WsMessage)>)> =
         (2..=13).map(|id| (id, attach(&c, id))).collect();
     let (task_id, mut backend) = task_backend(&c);
@@ -2603,7 +2603,7 @@ async fn ordered_gru_stream_uses_effective_threads_for_multi_thread_workers() {
     }
 
     let (_dir, c) = cluster();
-    c.set_limit(0);
+    c.set_local_enabled(false);
     // 3 remote workers x 4 effective threads = 12 slots.
     let mut workers = Vec::new();
     for id in 2..=4 {
@@ -2735,7 +2735,7 @@ async fn logical_screen_runs_multiple_shards_in_parallel_across_workers() {
     }
 
     let (_dir, c) = cluster();
-    c.set_limit(0);
+    c.set_local_enabled(false);
     let mut w2 = attach(&c, 2);
     let mut w3 = attach(&c, 3);
     let mut backend = backend(&c);

@@ -732,7 +732,8 @@ async fn historical_cas_manifest_endpoint_serves_archived_snapshot_and_pin_regis
         qsuite_storage::tasks::migrate_task_schema,
     )
     .unwrap();
-    let cluster = WorkerCluster::new(&cfg, pool, 0, Arc::new(Notify::new())).unwrap();
+    cfg.worker.local_enabled = false;
+    let cluster = WorkerCluster::new(&cfg, pool, Arc::new(Notify::new())).unwrap();
 
     // Pin v1 before v2 is published.
     let pin_v1 = cluster.pin_current_manifest().unwrap().unwrap();
