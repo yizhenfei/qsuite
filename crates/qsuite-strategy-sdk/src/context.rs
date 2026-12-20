@@ -17,7 +17,9 @@ macro_rules! callback_doc {
     (on_bar_close) => {
         "收盘委托排队至下一交易日撮合。目标仓位在调用时换算为固定股数，隔夜委托不会随除权自动扩量。需要按除权后持仓清仓时，在 on_before_trading 下单。"
     };
-    ($other:ident) => { "" };
+    (on_bar_open) => { "开盘阶段可读取前收盘价和当日开盘价。" };
+    (on_after_trading) => { "当日交易结束后调用，用于盘后处理。" };
+    (on_finish) => { "回测结束时调用，用于策略收尾。" };
 }
 
 macro_rules! lifecycle {
