@@ -21,7 +21,7 @@ pub mod store;
 pub use mining_defaults::MiningDefaults;
 
 pub use config::JobsConfig;
-pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs};
+pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs, preview_job_logs_in};
 pub use manager::{
     CombineRunListFilter, FactorEvalJobRecord, FactorEvalOverrides, JobManager, LogChunk,
     ProviderKeyStatus, ServiceStatus, SiteSettings, SiteSettingsValues, StartGruRun,
