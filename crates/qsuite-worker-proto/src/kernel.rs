@@ -411,16 +411,56 @@ impl ComputeKernel {
                 grid.saturating_add(autograd)
             }
             ComputeRequest::RunBacktest(r) => {
-                let days =
-                    trading_days(r.start_date, r.end_date).saturating_add(r.lookback_days as u64);
-                let market_view = days.saturating_mul(sec).saturating_mul(96);
-                let mounted = (r.mounted_factors.len() as u64)
-                    .saturating_mul(days)
+                let eval_days = trading_days(r.start_date, r.end_date);
+                let days = eval_days.saturating_add(r.lookback_days as u64);
+                // MarketView stores Vec<DailyBar> (~144B) + Vec<HistoryBar> (~80B) plus Vec slack
+                // and industry/share-capital metadata (~256B/security-day total).
+                let market_view = days.saturating_mul(sec).saturating_mul(256);
+                let total_slots: u64 = r
+                    .mounted_factors
+                    .iter()
+                    .map(|f| f.slots.len().max(1) as u64)
+                    .sum();
+                let retained_signals = total_slots
+                    .saturating_mul(eval_days)
                     .saturating_mul(sec)
-                    .saturating_mul(16);
+                    .saturating_mul(24);
+                let signal_gen: u64 = r
+                    .mounted_factors
+                    .iter()
+                    .map(|f| match &f.source {
+                        WireBacktestFactorSource::Lgbm { input_exprs, .. } => eval_days
+                            .saturating_mul(sec)
+                            .saturating_mul(input_exprs.len().max(1) as u64)
+                            .saturating_mul(4)
+                            .min(SPILL_CAP_BYTES),
+                        WireBacktestFactorSource::Gru {
+                            gru_config,
+                            extra_factors,
+                            ..
+                        } => {
+                            let builtin = match gru_config.feature_set {
+                                qsuite_factor_types::gru::BuiltinFeatureSet::None => 0u64,
+                                qsuite_factor_types::gru::BuiltinFeatureSet::OhlcvBasic => 8,
+                                qsuite_factor_types::gru::BuiltinFeatureSet::PriceVolumeStd => 16,
+                            };
+                            let features =
+                                builtin.saturating_add(extra_factors.len() as u64).max(1);
+                            eval_days
+                                .saturating_add(gru_config.required_history_days() as u64)
+                                .saturating_mul(sec)
+                                .saturating_mul(features)
+                                .saturating_mul(4)
+                                .min(SPILL_CAP_BYTES)
+                        }
+                        WireBacktestFactorSource::Expr { .. } => {
+                            eval_days.saturating_mul(sec).saturating_mul(16)
+                        }
+                    })
+                    .fold(0u64, u64::saturating_add);
                 (r.blobs.len() as u64)
-                    .saturating_add(market_view)
-                    .saturating_add(mounted)
+                    .saturating_add(retained_signals)
+                    .saturating_add(market_view.max(signal_gen))
             }
             _ => 0,
         })
@@ -481,7 +521,6 @@ impl ComputeKernel {
         on_progress: Option<&mut dyn FnMut(KernelProgress)>,
         mut data: DataEngine,
     ) -> Result<ComputeResponse, ProtoError> {
-        let finalize = matches!(request, ComputeRequest::FinalizeRound(_));
         let mut session = KernelSession {
             lgbm_library_path: self.lgbm_library_path.as_deref(),
             data: &mut data,
@@ -492,21 +531,15 @@ impl ComputeKernel {
             curation: &self.curation,
             memory: Some(&self.memory),
         };
-        #[cfg(feature = "backtest")]
-        if let ComputeRequest::RunBacktest(req) = request {
-            return session.run_backtest(*req, stop, self.lgbm_library_path.as_deref());
-        }
-        let release = finalize
-            || matches!(
-                request,
-                ComputeRequest::RunCombine(_)
-                    | ComputeRequest::EvalLgbm(_)
-                    | ComputeRequest::EvalSingleFactor(_)
-                    | ComputeRequest::RunGruTrain(_)
-                    | ComputeRequest::EvalGru(_)
-            );
+        let release = should_release_idle_data(&request);
         let is_curate_inspect = matches!(request, ComputeRequest::CurateInspect(_));
-        let result = session.execute_with_progress(request, stop, on_progress);
+        let result = match request {
+            #[cfg(feature = "backtest")]
+            ComputeRequest::RunBacktest(req) => {
+                session.run_backtest(*req, stop, self.lgbm_library_path.as_deref())
+            }
+            other => session.execute_with_progress(other, stop, on_progress),
+        };
         if release || is_curate_inspect {
             let pressure = self.memory.snapshot().pressure > 0;
             if release || pressure {
@@ -522,6 +555,19 @@ impl ComputeKernel {
         stats.dedup_cache_entries += entries;
         stats
     }
+}
+
+fn should_release_idle_data(request: &ComputeRequest) -> bool {
+    matches!(
+        request,
+        ComputeRequest::FinalizeRound(_)
+            | ComputeRequest::RunCombine(_)
+            | ComputeRequest::EvalLgbm(_)
+            | ComputeRequest::EvalSingleFactor(_)
+            | ComputeRequest::RunGruTrain(_)
+            | ComputeRequest::EvalGru(_)
+            | ComputeRequest::RunBacktest(_)
+    )
 }
 
 fn compute_chunk_core_secs(
@@ -1695,5 +1741,91 @@ mod broker_tests {
             Duration::ZERO,
         );
         assert!((outside - 65.0).abs() < 1e-6, "got {outside}");
+    }
+
+    #[test]
+    fn backtest_private_memory_estimate_and_idle_release() {
+        use qsuite_core::{Board, SecurityId, SecurityInfo, TradingCalendar};
+        let dir = tempfile::tempdir().unwrap();
+        let store = qsuite_store::DataStore::new(dir.path());
+        let listed: qsuite_core::TradeDate = "2018-01-01".parse().unwrap();
+        store
+            .publish_trading_calendar(
+                &TradingCalendar::new(vec![
+                    "1990-12-19".parse().unwrap(),
+                    "2024-12-31".parse().unwrap(),
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+        let securities: Vec<_> = (1..=100)
+            .map(|i| {
+                let sec: SecurityId = format!("{:06}.SH", 600000 + i).parse().unwrap();
+                SecurityInfo::stock(sec, Board::Main, format!("S{i}"), listed, None).unwrap()
+            })
+            .collect();
+        store.publish_security_info(&securities).unwrap();
+        let shared = Arc::new(SharedDataEngine::new(store));
+        let kernel = ComputeKernel::new(
+            shared,
+            Arc::new(ComputePool::new(2)),
+            Arc::new(DedupPanelCache::new(0)),
+        );
+        let start: qsuite_core::TradeDate = "2020-01-01".parse().unwrap();
+        let end: qsuite_core::TradeDate = "2024-12-31".parse().unwrap();
+        let make_req = |mounted_factors: Vec<WireBacktestFactor>| {
+            ComputeRequest::RunBacktest(Box::new(RunBacktestRequest {
+                plugin_sha256: "0".repeat(64),
+                plugin_target_abi: WorkerTargetAbi::current(),
+                plugin_blob: BlobRef { offset: 0, len: 0 },
+                blobs: vec![],
+                start_date: start,
+                end_date: Some(end),
+                lookback_days: 250,
+                study_universe: qsuite_eval::UniverseSpec::AllStock,
+                study_benchmark: None,
+                study_min_list_days: 0,
+                benchmark: None,
+                stamp_duty: "historical".into(),
+                dividend_tax: "statutory".into(),
+                initial_cash: rust_decimal::Decimal::from(1_000_000),
+                commission_rate: rust_decimal::Decimal::ZERO,
+                min_commission: rust_decimal::Decimal::ZERO,
+                etf_min_commission: rust_decimal::Decimal::ZERO,
+                transfer_fee_rate: rust_decimal::Decimal::ZERO,
+                slippage_bps: rust_decimal::Decimal::ZERO,
+                max_volume_ratio: rust_decimal::Decimal::ONE,
+                mounted_factors,
+                params: BTreeMap::new(),
+            }))
+        };
+        let plain = make_req(vec![]);
+        let plain_bytes = kernel.estimate_private_bytes(&plain).unwrap();
+        assert!(should_release_idle_data(&plain));
+        // 100 securities * ~1554 days * 256B/cell ≈ 37.9 MiB (~2.67x old 96B/cell estimate).
+        assert!(
+            plain_bytes >= 37 * 1024 * 1024,
+            "expected >= 37 MiB for 100-stock 5y MarketView, got {} MiB",
+            plain_bytes / (1024 * 1024)
+        );
+
+        let with_lgbm = |inputs: usize| {
+            make_req(vec![WireBacktestFactor {
+                slots: vec!["alpha".into()],
+                source: WireBacktestFactorSource::Lgbm {
+                    preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
+                    train_universe: qsuite_eval::UniverseSpec::AllStock,
+                    train_benchmark: "000300.SH".parse().unwrap(),
+                    train_min_list_days: 0,
+                    input_exprs: (0..inputs).map(|i| format!("close + {i}")).collect(),
+                    fold_models: vec![],
+                },
+            }])
+        };
+        let lgbm_58 = kernel.estimate_private_bytes(&with_lgbm(58)).unwrap();
+        let lgbm_120 = kernel.estimate_private_bytes(&with_lgbm(120)).unwrap();
+        assert!(lgbm_58 > plain_bytes);
+        // Heavy feature matrix (> MarketView) lifts Phase-1 peak reservation above Phase-2.
+        assert!(lgbm_120 > lgbm_58);
     }
 }
