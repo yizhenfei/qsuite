@@ -797,3 +797,327 @@ fn rolling_feature_window_matches_feature_grid_bit_exact_with_recursive_and_orig
         }
     }
 }
+
+#[test]
+fn combine_and_gru_share_strict_walk_forward_fold_boundaries() {
+    let (_dir, store, dates) = fixture();
+    let eval = eval_config(&dates);
+    let inputs = [
+        qsuite_combine::CombineInputFactor {
+            id: Some(1),
+            name: "f1".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap(),
+        },
+        qsuite_combine::CombineInputFactor {
+            id: Some(2),
+            name: "f2".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'ts_ret(close, 3)'").unwrap(),
+        },
+    ];
+    for window_mode in [WindowMode::Rolling, WindowMode::Expanding] {
+        for valid_window in [0, 3] {
+            let gru_cfg = GruTrainConfig {
+                feature_set: BuiltinFeatureSet::OhlcvBasic,
+                window_mode,
+                train_window: 8,
+                valid_window,
+                retrain_every: 4,
+                label_horizon: 2,
+                embargo_days: Some(3),
+                seq_len: 2,
+                gru: GruHyperParams {
+                    hidden_size: 4,
+                    epochs: 1,
+                    early_stopping_patience: 1,
+                    days_per_batch: 2,
+                    seeds: vec![7],
+                    device: DevicePreference::Cpu,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut combine_cfg = gru_cfg.walk_forward();
+            combine_cfg.lgbm.num_boost_round = 2;
+            combine_cfg.lgbm.min_data_in_leaf = 2;
+            combine_cfg.lgbm.num_threads = 1;
+
+            let gru_out =
+                run_gru_train(&mut DataEngine::new(store.clone()), &[], &eval, &gru_cfg).unwrap();
+            let lgbm_out = qsuite_combine::run_combine(
+                &mut DataEngine::new(store.clone()),
+                &inputs,
+                &eval,
+                &combine_cfg,
+            )
+            .unwrap();
+            assert_eq!(gru_out.folds.len(), lgbm_out.folds.len());
+            for (g, l) in gru_out.folds.iter().zip(&lgbm_out.folds) {
+                assert_eq!(g.train_start, l.train_start);
+                assert_eq!(g.train_end, l.train_end);
+                assert_eq!(g.valid_start, l.valid_start);
+                assert_eq!(g.valid_end, l.valid_end);
+                assert_eq!(g.pred_start, l.pred_start);
+                assert_eq!(g.pred_end, l.pred_end);
+            }
+        }
+    }
+}
+
+#[test]
+fn base_investable_and_sample_filter_match_across_combine_and_gru() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let first = TradeDate::from_ymd(1990, 12, 19)
+        .unwrap()
+        .days_since_epoch();
+    let dates: Vec<_> = (0..12)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
+        .collect();
+    let target_day = 8;
+    let index = "000300.SH".parse().unwrap();
+    let mut securities = vec![SecurityInfo::index(index, "Benchmark", dates[0], None).unwrap()];
+    let index_bars: Vec<_> = dates
+        .iter()
+        .map(|&date| {
+            let p = Decimal::from(1000);
+            IndexDailyBar::new(index, date, p, p, p, p, p, 100, p).unwrap()
+        })
+        .collect();
+    let mut members = Vec::new();
+    let mut bars = BTreeMap::<_, Vec<_>>::new();
+    // 0: normal investable
+    // 1: ST on target_day
+    // 2: Suspended on target_day
+    // 3: zero volume while Trading on target_day
+    // 4: delisted on target_day
+    // 5: outside index constituent mask
+    for col in 0..6u32 {
+        let id = format!("6000{col:02}.SH").parse().unwrap();
+        let delist = (col == 4).then_some(dates[target_day]);
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], delist).unwrap());
+        if col != 5 {
+            members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        }
+        for (row, &date) in dates.iter().enumerate() {
+            if col == 4 && row >= target_day {
+                continue;
+            }
+            let suspended = row == target_day && col == 2;
+            let open = 10 + col;
+            let close = if suspended { open } else { open + 1 };
+            let volume = if row == target_day && (col == 2 || col == 3) {
+                0
+            } else {
+                100
+            };
+            bars.entry(date.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: date,
+                open: open.into(),
+                high: close.into(),
+                low: open.into(),
+                close: close.into(),
+                pre_close: open.into(),
+                volume,
+                amount: ((open + close) * volume as u32 / 2).into(),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: if suspended {
+                    TradeStatus::Suspended
+                } else {
+                    TradeStatus::Trading
+                },
+                risk_status: if row == target_day && col == 1 {
+                    RiskStatus::St
+                } else {
+                    RiskStatus::Normal
+                },
+            });
+        }
+    }
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    store.publish_security_info(&securities).unwrap();
+    store.publish_index_tables(&index_bars, &members).unwrap();
+    store.publish_market_tables(&[], &bars, true).unwrap();
+
+    let mut eval = EvalConfig::new(dates[target_day]);
+    eval.end = Some(dates[target_day + 1]);
+    eval.universe = UniverseSpec::Index(index);
+    eval.benchmark = Some(index);
+    eval.min_list_days = 0;
+
+    let mut engine = DataEngine::new(store);
+    let view = engine
+        .prepare(&qsuite_data_engine::DataRequest {
+            eval_start: eval.start,
+            eval_end: eval.end,
+            warmup_days: 2,
+            universe: eval.universe.clone(),
+            benchmark: eval.benchmark,
+            min_list_days: 0,
+            fields: features::feature_fields(BuiltinFeatureSet::OhlcvBasic, &[]),
+            sim_context: None,
+        })
+        .unwrap();
+    let panel = view.panel_view();
+    let mask = view.mask();
+    let row = panel.dates.binary_search(&dates[target_day]).unwrap();
+    let mut base = vec![false; panel.securities.len()];
+    qsuite_factor::fill_base_investable_row(panel, mask, row, &mut base);
+    let base_ids: Vec<_> = base
+        .iter()
+        .enumerate()
+        .filter_map(|(c, &ok)| ok.then_some(panel.securities[c].security_id.to_string()))
+        .collect();
+    assert_eq!(base_ids, ["600000.SH"]);
+
+    // Even when sample_filter sets exclude_suspended=false and exclude_st=false, base investable is never relaxed
+    let relaxed = qsuite_combine::Sampling {
+        filter: Box::new(qsuite_combine::SampleFilter {
+            exclude_suspended: false,
+            exclude_st: false,
+            ..Default::default()
+        }),
+        rank_within_filtered: true,
+        predict_scope: qsuite_combine::PredictScope::Filtered,
+    };
+    let pool = view.sample_pool(Some(relaxed), false).unwrap().unwrap();
+    let n = panel.securities.len();
+    let pool_ids: Vec<_> = (0..n)
+        .filter_map(|c| {
+            pool.members[row * n + c].then_some(panel.securities[c].security_id.to_string())
+        })
+        .collect();
+    assert_eq!(pool_ids, ["600000.SH"]);
+
+    // GRU FeatureGrid and RollingFeatureWindow agree with the exact same base set
+    let cfg = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        seq_len: 2,
+        min_valid_steps_ratio: 1.0,
+        ..Default::default()
+    };
+    let grid = FeatureGrid::build(panel, mask, &[], &cfg).unwrap();
+    let mut rolling = features::RollingFeatureWindow::new(panel, mask, &[], &cfg, 0, None).unwrap();
+    rolling
+        .advance_to(row + 1, 1, &AtomicBool::new(false))
+        .unwrap();
+    let grid_ids: Vec<_> = grid
+        .sequence_members(row)
+        .map(|c| panel.securities[c].security_id.to_string())
+        .collect();
+    let roll_ids: Vec<_> = rolling
+        .sequence_members(row)
+        .map(|c| panel.securities[c].security_id.to_string())
+        .collect();
+    assert_eq!(grid_ids, ["600000.SH"]);
+    assert_eq!(roll_ids, ["600000.SH"]);
+
+    // Also verify base row with pool=Some(relaxed) matches base_ids
+    let grid_filtered = FeatureGrid::build_with_pool(
+        panel,
+        mask,
+        &[],
+        &GruTrainConfig {
+            sample_filter: Some(Box::new(qsuite_combine::SampleFilter {
+                exclude_suspended: false,
+                exclude_st: false,
+                ..Default::default()
+            })),
+            ..cfg
+        },
+        0,
+        Some(1),
+        Some(&pool),
+    )
+    .unwrap();
+    let grid_filtered_ids: Vec<_> = grid_filtered
+        .sequence_members(row)
+        .map(|c| panel.securities[c].security_id.to_string())
+        .collect();
+    assert_eq!(grid_filtered_ids, ["600000.SH"]);
+}
+
+#[test]
+fn dsl_operators_and_model_preprocess_follow_unified_semantics() {
+    let d0 = TradeDate::from_ymd(2024, 1, 2).unwrap();
+    let cols = 5usize;
+    let securities: Vec<_> = (0..cols as u32)
+        .map(|i| {
+            SecurityInfo::stock(
+                format!("6000{i:02}.SH").parse().unwrap(),
+                Board::Main,
+                "S",
+                d0,
+                None,
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut numeric = std::collections::HashMap::new();
+    numeric.insert(
+        AdjClose,
+        ColumnBuffer::contiguous(vec![1.0, 1.0, 1.0, 1.0, 10.0], cols),
+    );
+    let panel = qsuite_factor::MarketPanel {
+        calendar_offset: 0,
+        loaded: qsuite_factor::LoadedColumns {
+            numeric,
+            boolean: std::collections::HashMap::new(),
+        },
+        dates: vec![d0],
+        eval_start_idx: 0,
+        latest_trade_date: d0,
+        securities,
+        adj_factor: ColumnBuffer::contiguous(vec![1.0; cols], cols),
+        trade_status: ColumnBuffer::contiguous(vec![Some(TradeStatus::Trading); cols], cols),
+        risk_status: ColumnBuffer::contiguous(vec![Some(RiskStatus::Normal); cols], cols),
+        sector_group: ColumnBuffer::contiguous(vec![0; cols], cols),
+        industry_group: ColumnBuffer::contiguous(vec![0; cols], cols),
+        subindustry_group: ColumnBuffer::contiguous(vec![0; cols], cols),
+    };
+    let mask = UniverseMask::new(1, cols, vec![true; cols]).unwrap();
+
+    // cs_zscore matches qsuite_combine::zscore bit-for-bit on zero-MAD input
+    let z_spec =
+        check_factor(&FactorSpec::parse_toml("[steps]\noutput = 'cs_zscore(close)'").unwrap())
+            .unwrap();
+    let dsl_z = qsuite_factor::evaluate_on_panel(&z_spec, &panel, &mask)
+        .unwrap()
+        .values;
+    let mut model_z: Vec<_> = [1.0, 1.0, 1.0, 1.0, 10.0].into_iter().enumerate().collect();
+    qsuite_combine::preprocess_section(&mut model_z, FeaturePreprocess::CsZscore, None);
+    for (i, &actual) in dsl_z.iter().enumerate() {
+        assert_eq!(actual.to_bits(), model_z[i].1.to_bits());
+    }
+    assert!((dsl_z[4] - 2.0).abs() < 1e-12);
+
+    // cs_rank DSL is [0, 1], model preprocess CsRank is [-0.5, 0.5] via unit_rank - 0.5
+    let r_spec =
+        check_factor(&FactorSpec::parse_toml("[steps]\noutput = 'cs_rank(close)'").unwrap())
+            .unwrap();
+    let dsl_r = qsuite_factor::evaluate_on_panel(&r_spec, &panel, &mask)
+        .unwrap()
+        .values;
+    let mut model_r: Vec<_> = [1.0, 1.0, 1.0, 1.0, 10.0].into_iter().enumerate().collect();
+    qsuite_combine::preprocess_section(&mut model_r, FeaturePreprocess::CsRank, None);
+    for (i, &actual) in dsl_r.iter().enumerate() {
+        assert_eq!((actual - 0.5).to_bits(), model_r[i].1.to_bits());
+    }
+    assert_eq!(dsl_r[4], 1.0);
+    assert_eq!(model_r[4].1, 0.5);
+
+    // Singleton: DSL cs_rank is NaN, model preprocess CsRank is 0.0
+    let single_mask = UniverseMask::new(1, cols, vec![false, false, false, false, true]).unwrap();
+    let dsl_single = qsuite_factor::evaluate_on_panel(&r_spec, &panel, &single_mask)
+        .unwrap()
+        .values;
+    assert!(dsl_single[4].is_nan());
+    let mut model_single = vec![(4, 10.0)];
+    qsuite_combine::preprocess_section(&mut model_single, FeaturePreprocess::CsRank, None);
+    assert_eq!(model_single[0].1, 0.0);
+}

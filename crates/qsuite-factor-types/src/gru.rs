@@ -260,7 +260,7 @@ impl GruTrainConfig {
             .expect("serialized GRU hyperparameters")
             .remove("device");
         let bytes = serde_json::to_vec(&(
-            "gru_v2",
+            "gru_v3",
             manifest_id,
             config,
             extra_hashes,

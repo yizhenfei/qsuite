@@ -22,9 +22,6 @@ fn ranks(x: &[f64]) -> Vec<f64> {
     result
 }
 
-pub(crate) fn rank_fraction(start: usize, end: usize, len: usize) -> f64 {
-    (start + end - 1) as f64 / (2.0 * (len - 1) as f64)
-}
 #[derive(Default)]
 pub(crate) struct RankWorkspace {
     sorter: qsuite_factor::RankSorter,
@@ -63,18 +60,7 @@ impl RankWorkspace {
         let order = &self.order;
         debug_assert_eq!(order.len(), x.len());
         result.resize(x.len(), 0.0);
-        let mut start = 0;
-        while start < x.len() {
-            let mut end = start + 1;
-            while end < x.len() && x[order[end]] == x[order[start]] {
-                end += 1;
-            }
-            let rank = rank_fraction(start, end, x.len());
-            for &i in &order[start..end] {
-                result[i] = rank;
-            }
-            start = end;
-        }
+        qsuite_factor::stats::rank_unit_sorted(x, order, |i, rank| result[i] = rank);
     }
 }
 #[derive(Default, Clone, Copy)]
@@ -111,7 +97,7 @@ impl RankCorrelation {
             self.workspace.rank_into(x, &mut self.x_ranks);
         }
         let order = &self.workspace.order;
-        let median = (x[order[(n - 1) / 2]] + x[order[n / 2]]) / 2.0;
+        let median = qsuite_factor::stats::median_sorted(n, |k| x[order[k]]);
         if let Some((_, order)) = preordered.returns {
             self.workspace.rank_subset(
                 y,
@@ -143,17 +129,6 @@ pub(crate) fn pearson(x: &[f64], y: &[f64]) -> f64 {
         (xy / denom).clamp(-1.0, 1.0)
     }
 }
-fn median(x: &mut [f64]) -> f64 {
-    let n = x.len();
-    let (lower, mid, _) = x.select_nth_unstable_by(n / 2, f64::total_cmp);
-    let left = if n.is_multiple_of(2) {
-        *lower.iter().max_by(|a, b| a.total_cmp(b)).unwrap()
-    } else {
-        *mid
-    };
-    (left + *mid) / 2.0
-}
-
 #[derive(Default)]
 pub(crate) struct IcWorkspace {
     x: Vec<f64>,
@@ -267,9 +242,10 @@ impl IcWorkspace {
         let mid = rank.median;
         deviations.clear();
         deviations.extend(x.iter().map(|v| (v - mid).abs()));
-        let bound = 3.0 * 1.4826 * median(deviations);
-        for v in x.iter_mut() {
-            *v = v.clamp(mid - bound, mid + bound);
+        if let Some((lo, hi)) = qsuite_factor::stats::mad_bounds_from_deviations(mid, deviations) {
+            for v in x.iter_mut() {
+                *v = v.clamp(lo, hi);
+            }
         }
         IcPeriodRow {
             obs_date: obs.date,
@@ -397,8 +373,11 @@ mod tests {
             order.sort_by(|&i, &j| x[i].total_cmp(&x[j]));
             let left = x[order[(n - 1) / 2]];
             let right = x[order[n / 2]];
-            let expected = ((left + right) / 2.0).to_bits();
-            assert_eq!(median(&mut x.clone()).to_bits(), expected);
+            let expected = left.midpoint(right).to_bits();
+            assert_eq!(
+                qsuite_factor::stats::median_in_place(&mut x.clone()).to_bits(),
+                expected
+            );
             let y: Vec<_> = (0..n).map(|i| i as f64).collect();
             let (_, mid) = correlation.correlation_and_x_median(&x, &y);
             assert_eq!(mid.to_bits(), expected);
@@ -412,7 +391,7 @@ mod tests {
                     .iter()
                     .take_while(|&&j| x[i] == x[j])
                     .count();
-                let rank = (pos - lo + pos + hi) as f64 / (2.0 * (n - 1) as f64);
+                let rank = ((pos - lo) as f64).midpoint((pos + hi) as f64) / (n - 1) as f64;
                 assert_eq!(correlation.x_ranks[i].to_bits(), rank.to_bits());
             }
         }

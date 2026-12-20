@@ -867,6 +867,7 @@ impl EvalContext<'_> {
 
     pub fn panel_cache_scope(&self, config: &EvalConfig) -> String {
         let bytes = serde_json::to_vec(&(
+            "panel_v2",
             self.manifest_id.as_str(),
             self.latest.to_string(),
             config.start.to_string(),
@@ -889,6 +890,7 @@ impl EvalContext<'_> {
         fp_config: &FingerprintConfig,
     ) -> String {
         let bytes = serde_json::to_vec(&(
+            "fp_v2",
             self.manifest_id.as_str(),
             self.latest.to_string(),
             config.start.to_string(),
@@ -2193,6 +2195,7 @@ mod tests {
         let fp_config = FingerprintConfig::default();
         let hash = ctx.fingerprint_config_hash(&config, &fp_config);
         let scope = serde_json::to_vec(&(
+            "fp_v2",
             view.manifest_id.as_str(),
             "2024-01-06",
             "2024-01-04",

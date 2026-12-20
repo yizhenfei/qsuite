@@ -127,7 +127,8 @@ fn dedup_panel_and_fp(
                 .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
                 .collect::<Result<Vec<_>, _>>()?;
             let warmup = checked.iter().map(|e| e.warmup_days).max().unwrap_or(0);
-            let ctx = EvalContext::prepare(data, eval, warmup, FieldSet::from_batch(&checked))?;
+            let ctx =
+                EvalContext::prepare(data, eval, warmup, qsuite_combine::combine_fields(&checked))?;
             let signals = predict_on_view_with_runtime(
                 ctx.0,
                 qsuite_combine::Projection {

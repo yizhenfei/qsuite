@@ -13,6 +13,7 @@ pub use rank::RankSorter;
 mod shared;
 pub use shared::{FactorInputs, SharedExpressions};
 mod spec;
+pub mod stats;
 #[cfg(test)]
 mod tests;
 mod ts_ops;
@@ -29,7 +30,7 @@ pub use error::FactorError;
 
 pub use panel::{
     BoolVal, ColumnBuffer, DEFAULT_BENCHMARK_INDEX, LoadedColumns, MISSING_GROUP, MarketPanel,
-    PanelView, RowTableView, UniverseMask,
+    PanelView, RowTableView, UniverseMask, fill_base_investable_row, is_base_investable,
 };
 pub use parser::{SYNTAX_OPERATORS, SyntaxOperatorSpec, parse_expr};
 pub use spec::{AstComplexity, FactorSpec, StepDef, measure_complexity};

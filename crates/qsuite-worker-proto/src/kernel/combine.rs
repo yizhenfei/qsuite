@@ -150,7 +150,12 @@ impl KernelSession<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
         check_stop(stop)?;
-        let ctx = EvalContext::prepare(self.data, &eval, warmup, FieldSet::from_batch(&checked))?;
+        let ctx = EvalContext::prepare(
+            self.data,
+            &eval,
+            warmup,
+            qsuite_combine::combine_fields(&checked),
+        )?;
         let lease = self
             .broker
             .map(|broker| broker.lease_external(self.pool.num_threads(), stop))

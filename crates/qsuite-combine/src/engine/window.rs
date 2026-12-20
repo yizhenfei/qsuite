@@ -1,7 +1,9 @@
-use super::{Fold, check_stop, finite_f32, investable};
+use super::{Fold, check_stop, finite_f32};
 use crate::{CombineError, FeaturePreprocess, preprocess};
 use qsuite_data_engine::SamplePool;
-use qsuite_factor::{CheckedFactor, FactorStream, MarketPanel, UniverseMask};
+use qsuite_factor::{
+    BuiltinField, CheckedFactor, FactorStream, MarketPanel, UniverseMask, fill_base_investable_row,
+};
 use std::{fs::File, io, ops::Range, path::Path};
 
 mod spill;
@@ -25,31 +27,38 @@ pub(super) struct Samples {
 }
 
 impl Samples {
-    fn new(panel: &MarketPanel, mask: &UniverseMask, start: usize, filtered: bool) -> Self {
+    fn new(panel: &MarketPanel, mask: &UniverseMask, start: usize) -> Result<Self, CombineError> {
         let securities = panel.securities.len();
         let rows = panel.dates.len() - start;
+        if !panel
+            .loaded
+            .numeric
+            .get(&BuiltinField::AdjVolume)
+            .is_some_and(|v| v.rows() == panel.dates.len() && v.cols() == securities)
+        {
+            return Err(CombineError::Data(
+                "market panel missing adj_volume column".into(),
+            ));
+        }
         let mut row_offsets = Vec::with_capacity(rows + 1);
         let mut sample_cells = Vec::new();
+        let mut row_flags = vec![false; securities];
         row_offsets.push(0);
         for row in 0..rows {
-            for col in 0..securities {
-                let included = if filtered {
-                    mask.get(start + row, col)
-                } else {
-                    investable(panel, mask, start + row, col)
-                };
+            fill_base_investable_row(panel, mask, start + row, &mut row_flags);
+            for (col, &included) in row_flags.iter().enumerate() {
                 if included {
                     sample_cells.push(row * securities + col);
                 }
             }
             row_offsets.push(sample_cells.len());
         }
-        Self {
+        Ok(Self {
             rows,
             securities,
             row_offsets,
             sample_cells,
-        }
+        })
     }
 
     pub fn samples(&self, rows: Range<usize>) -> Range<usize> {
@@ -152,7 +161,7 @@ impl<'a> Features<'a> {
             streams.push(stream);
         }
         Ok(Self {
-            layout: Samples::new(panel, mask, origin, pool.is_some()),
+            layout: Samples::new(panel, mask, origin)?,
             reference: pool
                 .filter(|p| p.policy.rank_within_filtered)
                 .map(|p| &p.members[origin * panel.securities.len()..]),

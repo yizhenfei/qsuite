@@ -41,3 +41,5 @@ qsuite backtest run --help
 ```
 
 回测时选择已编译的策略，按该策略声明的槽位传入 `--factor 槽位名=因子编号`。在相同样本段、成交价与费用下比较单因子基线和组合模型，保留样本外验收段。权重由服务端以 `model_blob_sha256` 引用 [CAS 对象](../design/storage-architecture.md)，客户端无需下载模型文件。
+
+截面统计、严格 `embargo` 折边界与基础可投资池（含 `cs_rank` 模型特征与标签保留 `[-0.5, 0.5]` 零中心）见[截面统计与滚动样本语义](../design/quantitative-sample-semantics.md)。

@@ -408,7 +408,7 @@ impl KernelSession<'_> {
                                     universe: train_universe,
                                     benchmark: Some(train_benchmark),
                                     min_list_days: train_min_list_days,
-                                    fields: FieldSet::from_batch(&checked),
+                                    fields: qsuite_combine::combine_fields(&checked),
                                     sim_context: None,
                                 })?;
                                 check_stop(stop)?;

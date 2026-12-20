@@ -372,7 +372,7 @@ fn archived_replay_with_inference_warmup_matches_training_eval_for_rolling_and_s
         SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
     };
     use qsuite_eval::{EvalConfig, NeutralizeMode, UniverseSpec};
-    use qsuite_factor::{FactorSpec, FieldSet, check_factor};
+    use qsuite_factor::{FactorSpec, check_factor};
     use qsuite_factor_types::combine::{CombineConfig, CombineInputFactor, TrainParams};
     use qsuite_store::DataStore;
 
@@ -523,7 +523,7 @@ fn archived_replay_with_inference_warmup_matches_training_eval_for_rolling_and_s
             &mut replay_engine,
             &eval,
             inference_warmup,
-            FieldSet::from_batch(&checked),
+            qsuite_combine::combine_fields(&checked),
         )
         .unwrap();
         let signals = predict_on_view(

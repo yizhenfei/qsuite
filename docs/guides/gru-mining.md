@@ -34,4 +34,4 @@ qsuite factor show "$FACTOR_ID" --json
 qsuite backtest run --help
 ```
 
-`FACTOR_ID` 使用已采纳条目的因子编号。选择已编译的策略，核对其因子槽位后按 `--factor 槽位名=因子编号` 绑定。比较相同样本段和交易成本下的回测结果。参见[研究指标](factor-research-metrics.md)与[快照隔离和数值等价性](../design/snapshot-isolation-and-equivalence.md)。
+`FACTOR_ID` 使用已采纳条目的因子编号。选择已编译的策略，核对其因子槽位后按 `--factor 槽位名=因子编号` 绑定。比较相同样本段和交易成本下的回测结果。参见[研究指标](factor-research-metrics.md)、[截面统计与滚动样本语义](../design/quantitative-sample-semantics.md)与[快照隔离和数值等价性](../design/snapshot-isolation-and-equivalence.md)。

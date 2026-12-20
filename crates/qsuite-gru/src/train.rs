@@ -10,12 +10,11 @@ fn check_stop(stop: &AtomicBool) -> Result<(), GruError> {
 }
 use candle_core::{Device, Tensor};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW};
-use qsuite_combine::{schedule_strict, select_fold_index, standardize};
-use qsuite_core::RiskStatus;
+use qsuite_combine::{fill_forward_label_row, schedule, select_fold_index, standardize};
 use qsuite_data_engine::DataEngine;
 use qsuite_eval::EvalConfigExt;
 use qsuite_eval::{EvalConfig, EvalContext, FactorEvalReport, FingerprintConfig};
-use qsuite_factor::{CheckedFactor, FactorSpec, check_factor};
+use qsuite_factor::{CheckedFactor, FactorSpec, check_factor, fill_base_investable_row};
 use rand::{SeedableRng, seq::SliceRandom};
 use rand_chacha::ChaCha8Rng;
 use std::{
@@ -94,7 +93,7 @@ impl<'a> ProgressEmitter<'a> {
 
 use crate::{
     GruError, GruFoldSummary, GruHyperParams, GruLoss, GruModel, GruModelEntry, GruSeedSummary,
-    GruTrainConfig, LabelMode, SequenceBatch,
+    GruTrainConfig, SequenceBatch,
     features::{RollingFeatureWindow, feature_fields},
     model::clip_gradients,
     required_warmup_days, resolve_device,
@@ -308,18 +307,15 @@ fn train_checked(
 
     let filtered = pool.is_some();
     let label_rows = panel.dates.len() - feature_start;
-    let members: Vec<_> = (feature_start..panel.dates.len())
-        .flat_map(|day| {
-            ctx.mask()
-                .row(day)
-                .iter()
-                .enumerate()
-                .map(move |(col, &member)| {
-                    member
-                        && (filtered || panel.risk_status.row(day)[col] == Some(RiskStatus::Normal))
-                })
-        })
-        .collect();
+    let mut members = vec![false; label_rows * n];
+    for row in 0..label_rows {
+        fill_base_investable_row(
+            panel,
+            ctx.mask(),
+            feature_start + row,
+            &mut members[row * n..(row + 1) * n],
+        );
+    }
     let mut labels = vec![f32::NAN; members.len()];
     let mut usable = if filtered {
         vec![0usize; label_rows]
@@ -335,8 +331,7 @@ fn train_checked(
     let mut folds = Vec::new();
     let mut fold_models = Vec::new();
     let common = config.walk_forward();
-    let schedule: Vec<_> =
-        schedule_strict(history..history + ctx.obs_dates().len(), &common).collect();
+    let schedule: Vec<_> = schedule(history..history + ctx.obs_dates().len(), &common).collect();
     let folds_total = schedule.len();
     let seeds_total = config.gru.seeds.len();
     let total_fold_seeds = folds_total.saturating_mul(seeds_total);
@@ -361,21 +356,25 @@ fn train_checked(
                     break;
                 }
                 let day = feature_start + row;
-                let eligible = pool.as_ref().map(|pool| {
+                let has_eligible = if let Some(pool) = &pool {
                     eligible_buf.fill(false);
                     for col in train_window.sequence_members(day) {
                         eligible_buf[col] = pool.label(day * n + col);
                     }
-                    eligible_buf.as_slice()
-                });
+                    true
+                } else {
+                    false
+                };
+                let eligible_fn = |col: usize| eligible_buf[col];
+                let row_members = &members[row * n..(row + 1) * n];
                 fill_forward_label_row(
-                    &members[row * n..(row + 1) * n],
+                    (0..n).filter(|&col| row_members[col]).map(|col| (col, col)),
                     n,
                     &ctx.price_history,
                     row,
                     config.label_horizon,
                     config.label_mode,
-                    eligible,
+                    has_eligible.then_some(&eligible_fn as &dyn Fn(usize) -> bool),
                     config.rank_within_filtered.unwrap_or(true),
                     &mut label_section,
                     &mut labels[row * n..(row + 1) * n],
@@ -1101,61 +1100,4 @@ pub fn predict_gru_signals_on_view_with_threads(
         }
     }
     Ok(signals)
-}
-#[expect(clippy::too_many_arguments)]
-fn fill_forward_label_row(
-    members_row: &[bool],
-    n: usize,
-    prices: &[f64],
-    row: usize,
-    horizon: usize,
-    mode: LabelMode,
-    eligible_row: Option<&[bool]>,
-    within: bool,
-    section: &mut Vec<(usize, f64)>,
-    out_row: &mut [f32],
-) {
-    section.clear();
-    for col in 0..n {
-        if members_row[col] {
-            let start = prices[(row + 1) * n + col];
-            let end = prices[(row + 1 + horizon) * n + col];
-            if start.is_finite() && start > 0.0 && end.is_finite() && end > 0.0 {
-                let ret = end / start - 1.0;
-                if ret.is_finite() {
-                    section.push((col, ret));
-                }
-            }
-        }
-    }
-    if let Some(eligible) = eligible_row {
-        if within {
-            section.retain(|&(col, _)| eligible[col]);
-        }
-        if section
-            .iter()
-            .filter(|&&(col, _)| eligible[col])
-            .take(50)
-            .count()
-            < 50
-        {
-            return;
-        }
-    }
-    match mode {
-        LabelMode::ExcessReturn if !section.is_empty() => {
-            let count = section.len() as f64;
-            let mean = section.iter().map(|&(_, ret)| ret / count).sum::<f64>();
-            for (_, ret) in section.iter_mut() {
-                *ret -= mean;
-            }
-        }
-        LabelMode::CsRank if section.len() >= 2 => qsuite_combine::rank(section),
-        _ => return,
-    }
-    for &(col, value) in section.iter() {
-        if eligible_row.is_none_or(|e| e[col]) {
-            out_row[col] = value as f32;
-        }
-    }
 }

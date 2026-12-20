@@ -1,67 +1,27 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
-const EPSILON: f64 = 1e-12;
-
-fn median(len: usize, value_at: impl Fn(usize) -> f64) -> f64 {
-    let mid = len / 2;
-    if len.is_multiple_of(2) {
-        value_at(mid - 1).midpoint(value_at(mid))
-    } else {
-        value_at(mid)
-    }
-}
-
-fn winsorize(values: &mut [(usize, f64)]) -> Option<(f64, f64)> {
-    values.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-    let center = median(values.len(), |i| values[i].1);
-    let mut deviations: Vec<_> = values.iter().map(|&(_, x)| (x - center).abs()).collect();
-    deviations.sort_unstable_by(f64::total_cmp);
-    let mad = median(deviations.len(), |i| deviations[i]);
-    if mad > EPSILON {
-        let width = 3.0 * 1.4826 * mad;
-        for (_, value) in values {
-            *value = value.clamp(center - width, center + width);
-        }
-        Some((center - width, center + width))
-    } else {
-        None
-    }
-}
+use qsuite_factor::{RankSorter, stats};
 
 pub fn zscore(values: &mut [(usize, f64)]) {
     if values.is_empty() {
         return;
     }
-    let _ = winsorize(values);
-    standardize(values);
+    let raw: Vec<f64> = values.iter().map(|&(_, x)| x).collect();
+    let mut scratch = Vec::with_capacity(raw.len());
+    if let Some(params) = stats::fit_zscore(&raw, &mut scratch) {
+        for (_, v) in values {
+            *v = params.apply(*v);
+        }
+    }
 }
 
 pub fn standardize(values: &mut [(usize, f64)]) {
     if values.is_empty() {
         return;
     }
-    let (scale, mean, std) = moments(values);
+    let (scale, mean, std) = stats::standardize_moments(values.iter().map(|&(_, x)| x));
     for (_, v) in values {
-        *v = normalized(*v, scale, mean, std);
-    }
-}
-fn moments(values: &[(usize, f64)]) -> (f64, f64, f64) {
-    let scale = values.iter().map(|&(_, x)| x.abs()).fold(EPSILON, f64::max);
-    let n = values.len() as f64;
-    let mean = values.iter().map(|&(_, x)| x / scale).sum::<f64>() / n;
-    let std = (values
-        .iter()
-        .map(|&(_, x)| (x / scale - mean).powi(2))
-        .sum::<f64>()
-        / n)
-        .sqrt();
-    (scale, mean, std)
-}
-fn normalized(x: f64, scale: f64, mean: f64, std: f64) -> f64 {
-    if std * scale <= EPSILON {
-        0.0
-    } else {
-        (x / scale - mean) / std
+        *v = stats::apply_standardize(*v, scale, mean, std);
     }
 }
 
@@ -83,38 +43,30 @@ pub fn preprocess_section(
         }
         return;
     };
-    let mut reference: Vec<_> = values.iter().copied().filter(|&(i, _)| keep(i)).collect();
-    if reference.is_empty() {
+    let ref_vals: Vec<f64> = values
+        .iter()
+        .filter_map(|&(i, x)| keep(i).then_some(x))
+        .collect();
+    if ref_vals.is_empty() {
         for (_, x) in values {
             *x = f64::NAN;
         }
         return;
     }
     if mode == CsZscore {
-        let bounds = winsorize(&mut reference);
-        let (scale, mean, std) = moments(&reference);
-        for (_, x) in values {
-            if let Some((lo, hi)) = bounds {
-                *x = x.clamp(lo, hi);
+        let mut scratch = Vec::with_capacity(ref_vals.len());
+        if let Some(params) = stats::fit_zscore(&ref_vals, &mut scratch) {
+            for (_, x) in values {
+                *x = params.apply(*x);
             }
-            *x = normalized(*x, scale, mean, std);
         }
     } else {
-        reference.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        let last = reference.len() - 1;
+        let mut sorter = RankSorter::default();
+        let mut order: Vec<usize> = (0..ref_vals.len()).collect();
+        sorter.sort(&ref_vals, &mut order);
+        let sorted_ref: Vec<f64> = order.into_iter().map(|i| ref_vals[i]).collect();
         for (_, x) in values {
-            let left = reference.partition_point(|v| v.1 < *x);
-            let right = reference.partition_point(|v| v.1 <= *x);
-            let mid = if left == right {
-                (left as f64 - 0.5).clamp(0., last as f64)
-            } else {
-                (left as f64).midpoint((right - 1) as f64)
-            };
-            *x = if last == 0 {
-                0.
-            } else {
-                mid / last as f64 - 0.5
-            };
+            *x = stats::rank_empirical_unit(&sorted_ref, *x) - 0.5;
         }
     }
 }
@@ -126,25 +78,18 @@ pub fn rank(values: &mut [(usize, f64)]) {
         }
         return;
     }
-    values.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-    let width = (values.len() - 1) as f64;
-    let mut start = 0;
-    while start < values.len() {
-        let mut end = start + 1;
-        while end < values.len() && values[end].1 == values[start].1 {
-            end += 1;
-        }
-        let percentile = (start as f64).midpoint((end - 1) as f64) / width - 0.5;
-        for (_, value) in &mut values[start..end] {
-            *value = percentile;
-        }
-        start = end;
-    }
+    let raw: Vec<f64> = values.iter().map(|&(_, x)| x).collect();
+    let mut sorter = RankSorter::default();
+    let mut order = Vec::with_capacity(raw.len());
+    stats::rank_values_with_sorter(&mut sorter, &raw, &mut order, |pos, unit_rank| {
+        values[pos].1 = unit_rank - 0.5;
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qsuite_factor::stats::STAT_EPSILON;
 
     #[test]
     fn zscore_clips_mad_and_standardizes() {
@@ -155,13 +100,24 @@ mod tests {
         let mean = clipped.iter().sum::<f64>() / 5.0;
         let variance = clipped.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 5.0;
         for (idx, value) in &values {
-            assert!((value - (clipped[*idx] - mean) / variance.sqrt()).abs() < EPSILON);
+            assert!((value - (clipped[*idx] - mean) / variance.sqrt()).abs() < STAT_EPSILON);
         }
-        assert!(values.iter().map(|x| x.1).sum::<f64>().abs() < EPSILON);
-        assert!((values.iter().map(|x| x.1.powi(2)).sum::<f64>() / 5.0 - 1.0).abs() < EPSILON);
+        assert!(values.iter().map(|x| x.1).sum::<f64>().abs() < STAT_EPSILON);
+        assert!((values.iter().map(|x| x.1.powi(2)).sum::<f64>() / 5.0 - 1.0).abs() < STAT_EPSILON);
         let mut constant = [(0, 5.0), (1, 5.0)];
         zscore(&mut constant);
         assert_eq!(constant, [(0, 0.0), (1, 0.0)]);
+    }
+
+    #[test]
+    fn zscore_matches_zero_mad_and_singleton_contract() {
+        let mut zero_mad = [(0, 1.0), (1, 1.0), (2, 1.0), (3, 10.0)];
+        zscore(&mut zero_mad);
+        let expected_last = 3.0_f64.sqrt();
+        assert!((zero_mad[3].1 - expected_last).abs() < STAT_EPSILON);
+        let mut singleton = [(0, 9.0)];
+        zscore(&mut singleton);
+        assert_eq!(singleton, [(0, 0.0)]);
     }
 
     #[test]
@@ -173,6 +129,9 @@ mod tests {
             values,
             [(0, 0.5), (1, -0.125), (2, -0.5), (3, -0.125), (4, 0.25)]
         );
+        let mut signed_zero = [(0, -0.0), (1, 0.0), (2, 2.0)];
+        rank(&mut signed_zero);
+        assert_eq!(signed_zero, [(0, -0.25), (1, -0.25), (2, 0.5)]);
         let mut singleton = [(0, 3.0)];
         rank(&mut singleton);
         assert_eq!(singleton, [(0, 0.0)]);

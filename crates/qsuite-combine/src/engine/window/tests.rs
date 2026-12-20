@@ -2,11 +2,11 @@
 mod faults;
 
 use super::*;
-use crate::engine::{common, schedule};
+use crate::engine::{combine_fields, common, schedule};
 use crate::{CombineConfig, WindowMode};
 use qsuite_data_engine::DataEngine;
 use qsuite_eval::EvalContext;
-use qsuite_factor::{FactorSpec, FieldSet, check_factor, evaluate_on_panel_from};
+use qsuite_factor::{FactorSpec, check_factor, evaluate_on_panel_from};
 
 fn checked(text: &str) -> CheckedFactor {
     check_factor(&FactorSpec::parse_toml(&format!("[steps]\n{text}")).unwrap()).unwrap()
@@ -23,7 +23,7 @@ fn reference(
     checked: &[CheckedFactor],
     mode: FeaturePreprocess,
 ) -> Vec<Vec<f32>> {
-    let layout = Samples::new(panel, mask, first, false);
+    let layout = Samples::new(panel, mask, first).unwrap();
     checked
         .iter()
         .map(|f| {
@@ -46,7 +46,7 @@ fn spill_threshold_and_sparse_selection_across_feature_waves() {
     factors[32] = checked("unused='ts_sma(close, 5, 1)'\noutput='ts_ret(close, 3)'");
     factors[34] = checked("output='ts_sma(ts_mean(close, 3), 3, 1)'");
     let mut data = DataEngine::new(store);
-    let ctx = EvalContext::prepare(&mut data, &eval, 60, FieldSet::from_batch(&factors)).unwrap();
+    let ctx = EvalContext::prepare(&mut data, &eval, 60, combine_fields(&factors)).unwrap();
     let panel = ctx.panel();
     for (mode, window_mode, valid_window, step) in [
         (FeaturePreprocess::None, WindowMode::Rolling, 3, 5),
@@ -67,7 +67,7 @@ fn spill_threshold_and_sparse_selection_across_feature_waves() {
         let folds: Vec<_> = schedule(history..history + ctx.obs_dates().len(), &cfg).collect();
         let training = reference(panel, ctx.mask(), first, &factors, mode);
         let prediction = reference(panel, ctx.mask(), panel.eval_start_idx, &factors, mode);
-        let layout = Samples::new(panel, ctx.mask(), first, false);
+        let layout = Samples::new(panel, ctx.mask(), first).unwrap();
         let prefix = layout.row_offsets[history];
         assert!(layout.sample_cells.len() < layout.rows * layout.securities);
         if mode == FeaturePreprocess::None {
@@ -182,8 +182,8 @@ fn rolling_cache_size_is_independent_of_the_evaluation_horizon() {
         let folds = Vec::from_iter(schedule(history..history + horizon, &cfg));
         let labels = vec![1.; rows];
         let cache = TrainingWindow::new(&layout, &labels, &folds, 2363, 0).unwrap();
-        assert_eq!(cache.capacity, 300);
-        assert_eq!(cache.bytes(), 300 * 2363 * size_of::<f32>());
+        assert_eq!(cache.capacity, 302);
+        assert_eq!(cache.bytes(), 302 * 2363 * size_of::<f32>());
         assert!(cache.source.len() > cache.capacity);
         assert!(cache.on_disk());
     }
@@ -199,13 +199,8 @@ fn cancelled_and_empty_windows_leave_no_readable_partial_dataset() {
     ];
     let mut data = DataEngine::new(store);
     let history = cfg.required_history_days();
-    let ctx = EvalContext::prepare(
-        &mut data,
-        &eval,
-        history + 15,
-        FieldSet::from_batch(&factors),
-    )
-    .unwrap();
+    let ctx =
+        EvalContext::prepare(&mut data, &eval, history + 15, combine_fields(&factors)).unwrap();
     let mut b = Features::new(
         ctx.panel(),
         ctx.mask(),

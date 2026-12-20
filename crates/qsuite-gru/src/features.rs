@@ -1,11 +1,10 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
 use qsuite_combine::preprocess_section;
-use qsuite_core::{RiskStatus, TradeStatus};
 use qsuite_data_engine::SamplePool;
 use qsuite_factor::{
     BuiltinField::*, CheckedFactor, FactorStream, FieldSet, MarketPanel, UniverseMask,
-    evaluate_on_panel_from,
+    evaluate_on_panel_from, fill_base_investable_row,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -182,13 +181,20 @@ impl FeatureGrid {
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
+        let mut members = vec![false; cells];
+        for row in 0..rows {
+            fill_base_investable_row(
+                panel,
+                mask,
+                row,
+                &mut members[row * securities..(row + 1) * securities],
+            );
+        }
         let mut grid = Self {
             features,
             securities,
             rows,
-            members: (0..rows)
-                .flat_map(|row| mask.row(row).iter().copied())
-                .collect(),
+            members,
             valid: vec![false; cells],
             values: vec![0.0; size],
             seq_len: config.seq_len,
@@ -196,12 +202,8 @@ impl FeatureGrid {
         };
         let mut daily = vec![f64::NAN; securities * features];
         let mut section = Vec::with_capacity(securities);
-        let volume = &panel.loaded.numeric[&AdjVolume];
         for day in eval_start_row..rows {
             let extra_row = (day - eval_start_row) * securities;
-            let vol_row = volume.row(day);
-            let trade_row = panel.trade_status.row(day);
-            let risk_row = panel.risk_status.row(day);
             let out_row =
                 &mut grid.values[day * securities * features..(day + 1) * securities * features];
             let valid_row = &mut grid.valid[day * securities..(day + 1) * securities];
@@ -215,9 +217,6 @@ impl FeatureGrid {
                 features,
                 pool,
                 member_row,
-                vol_row,
-                trade_row,
-                risk_row,
                 |f, col| extra_values[f][extra_row + col],
                 &mut daily,
                 &mut section,
@@ -418,10 +417,10 @@ impl<'a> RollingFeatureWindow<'a> {
                     .map(|stream| stream.advance(chunk_end))
                     .collect::<Result<Vec<_>, _>>()?
             };
-            let volume = &self.panel.loaded.numeric[&AdjVolume];
             for day in chunk_start..chunk_end {
                 let extra_row = (day - chunk_start) * self.securities;
-                let mut members = self.mask.row(day).to_vec();
+                let mut members = vec![false; self.securities];
+                fill_base_investable_row(self.panel, self.mask, day, &mut members);
                 let mut valid = vec![false; self.securities];
                 let mut values = vec![0.0_f32; self.securities * self.features];
                 fill_day_features(
@@ -433,9 +432,6 @@ impl<'a> RollingFeatureWindow<'a> {
                     self.features,
                     self.pool,
                     &members,
-                    volume.row(day),
-                    self.panel.trade_status.row(day),
-                    self.panel.risk_status.row(day),
                     |f, col| extra_chunks[f][extra_row + col],
                     &mut self.daily,
                     &mut self.section,
@@ -542,9 +538,6 @@ fn fill_day_features(
     features: usize,
     pool: Option<&SamplePool>,
     member_row: &[bool],
-    vol_row: &[f64],
-    trade_row: &[Option<TradeStatus>],
-    risk_row: &[Option<RiskStatus>],
     extra_at: impl Fn(usize, usize) -> f64,
     daily: &mut [f64],
     section: &mut Vec<(usize, f64)>,
@@ -553,16 +546,8 @@ fn fill_day_features(
 ) {
     let securities = panel.securities.len();
     daily.fill(f64::NAN);
-    for (col, security) in panel.securities.iter().enumerate() {
-        if !member_row[col]
-            || (pool.is_none() && risk_row[col] != Some(RiskStatus::Normal))
-            || trade_row[col] != Some(TradeStatus::Trading)
-            || !vol_row[col].is_finite()
-            || vol_row[col] <= 0.0
-            || security
-                .delist_date
-                .is_some_and(|date| panel.dates[day] >= date)
-        {
+    for col in 0..securities {
+        if !member_row[col] {
             continue;
         }
         let raw = &mut daily[col * features..(col + 1) * features];

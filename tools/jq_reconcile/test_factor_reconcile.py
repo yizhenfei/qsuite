@@ -133,8 +133,24 @@ output = """
         np.testing.assert_allclose(cross(x, universe, 'cs_rank'),
                                    [[0., .375, .375, .75, 1., np.nan, np.nan]])
         clipped = np.array([1, 2, 2, 4, 2 + 3 * 1.4826])
-        expected = (clipped - clipped.mean()) / clipped.std(ddof=1)
+        expected = (clipped - clipped.mean()) / clipped.std(ddof=0)
         np.testing.assert_allclose(cross(x, universe, 'cs_zscore')[0, :5], expected)
+        np.testing.assert_allclose(
+            cross(np.array([[1., 1., 1., 10.]]), np.array([[True] * 4]), 'cs_zscore')[0, 3],
+            math.sqrt(3.0),
+        )
+        np.testing.assert_array_equal(
+            cross(np.array([[5., 5.]]), np.array([[True, True]]), 'cs_zscore'),
+            [[0., 0.]],
+        )
+        np.testing.assert_array_equal(
+            cross(np.array([[3.]]), np.array([[True]]), 'cs_zscore'),
+            [[0.]],
+        )
+        np.testing.assert_allclose(
+            cross(np.array([[1e200, 2e200]]), np.array([[True, True]]), 'cs_zscore'),
+            [[-1., 1.]],
+        )
         self.assertAlmostEqual(cross(x, universe, 'cs_scale')[0, 4], 1000 / 1009)
 
     def test_repository_factors(self):

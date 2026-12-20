@@ -71,7 +71,7 @@ impl BacktestSignalKey {
         study_min_list_days: i32,
     ) -> Self {
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"expr:v1");
+        feed_bytes(&mut h, b"expr:v2");
         feed_bytes(&mut h, checked.expr_hash.as_bytes());
         feed_bytes(&mut h, expr_toml.as_bytes());
         feed_json(&mut h, study_universe);
@@ -105,7 +105,7 @@ impl BacktestSignalKey {
         model_sha256: &str,
     ) -> Self {
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"lgbm:v2");
+        feed_bytes(&mut h, b"lgbm:v3");
         feed_json(&mut h, &preprocess);
         if let Some(s) = sampling {
             feed_json(&mut h, s);
@@ -149,7 +149,7 @@ impl BacktestSignalKey {
             GruBackendCapability::Cuda => DevicePreference::Cuda,
         };
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"gru:v2");
+        feed_bytes(&mut h, b"gru:v3");
         feed_bytes(&mut h, spec_hash.as_bytes());
         feed_json(&mut h, train_universe);
         feed_bytes(&mut h, train_benchmark.to_string().as_bytes());

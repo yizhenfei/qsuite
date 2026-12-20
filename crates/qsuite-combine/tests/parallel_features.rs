@@ -8,7 +8,7 @@ use qsuite_factor::FactorSpec;
 #[test]
 fn parallel_features_match_serial_reports_models_and_predictions_bit_for_bit() {
     use qsuite_combine::{predict_on_view_with_runtime, run_combine_with_runtime};
-    use qsuite_factor::{FieldSet, check_factor};
+    use qsuite_factor::check_factor;
     let (_dir, store, dates) = fixture(false);
     let (eval, mut config) = configs(&dates);
     let mut inputs = inputs().to_vec();
@@ -42,8 +42,13 @@ fn parallel_features_match_serial_reports_models_and_predictions_bit_for_bit() {
                 None,
             )
             .unwrap();
-            let ctx =
-                EvalContext::prepare(&mut data, &eval, 4, FieldSet::from_batch(&checked)).unwrap();
+            let ctx = EvalContext::prepare(
+                &mut data,
+                &eval,
+                4,
+                qsuite_combine::combine_fields(&checked),
+            )
+            .unwrap();
             let signals = predict_on_view_with_runtime(
                 ctx.0,
                 mode,

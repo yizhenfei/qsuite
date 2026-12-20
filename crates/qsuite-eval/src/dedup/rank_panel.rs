@@ -336,7 +336,7 @@ impl Ranks {
         for (rank, &count) in self.lookup.iter_mut().zip(&self.counts) {
             if count != 0 {
                 let end = start + usize::from(count);
-                *rank = crate::metrics::rank_fraction(start, end, n);
+                *rank = qsuite_factor::stats::rank_unit_value(start, end, n);
                 start = end;
             }
         }

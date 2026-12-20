@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, ops::Range, path::Path};
 use window::{Features, Samples, TrainingWindow};
 
-use qsuite_core::{RiskStatus, SecurityId, TradeDate};
+use qsuite_core::{SecurityId, TradeDate};
 use qsuite_data_engine::{DataEngine, DataRequest, DataView};
 use qsuite_eval::{EvalConfig, EvalConfigExt, EvalContext, NeutralizeMode, UniverseSpec};
-use qsuite_factor::{CheckedFactor, FieldSet};
-use qsuite_factor::{FactorSpec, MarketPanel, UniverseMask, check_factor, evaluate_on_panel_from};
+use qsuite_factor::{BuiltinField, CheckedFactor, FieldSet};
+use qsuite_factor::{FactorSpec, check_factor, evaluate_on_panel_from};
 use qsuite_lgbm::{Booster, ImportanceType, LgbmLibrary};
 use sha2::{Digest, Sha256};
 
@@ -40,17 +40,14 @@ pub struct Fold {
     pub pred: Range<usize>,
 }
 
-fn schedule(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
-    schedule_with_gap(oos, config, config.resolved_embargo() - 1)
+pub fn combine_fields(checked: &[CheckedFactor]) -> FieldSet {
+    let mut fields = FieldSet::from_batch(checked);
+    fields.insert(BuiltinField::AdjVolume);
+    fields
 }
-pub fn schedule_strict(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
-    schedule_with_gap(oos, config, config.resolved_embargo())
-}
-fn schedule_with_gap(
-    oos: Range<usize>,
-    config: &CombineConfig,
-    gap: usize,
-) -> impl Iterator<Item = Fold> {
+
+pub fn schedule(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
+    let gap = config.resolved_embargo();
     (oos.clone())
         .step_by(config.retrain_every)
         .map(move |start| {
@@ -72,11 +69,6 @@ fn schedule_with_gap(
         })
 }
 
-fn investable(panel: &MarketPanel, mask: &UniverseMask, row: usize, col: usize) -> bool {
-    mask.get(row, col)
-        && panel.risk_status[row * panel.securities.len() + col] == Some(RiskStatus::Normal)
-}
-
 const IN_MEMORY_GRID_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 
 fn check_stop(stopped: &impl Fn() -> bool) -> Result<(), CombineError> {
@@ -92,6 +84,62 @@ fn finite_f32(value: f64) -> f32 {
     if value.is_finite() { value } else { f32::NAN }
 }
 
+#[expect(clippy::too_many_arguments)]
+pub fn fill_forward_label_row(
+    candidates: impl IntoIterator<Item = (usize, usize)>,
+    n: usize,
+    prices: &[f64],
+    row: usize,
+    horizon: usize,
+    mode: LabelMode,
+    eligible: Option<&dyn Fn(usize) -> bool>,
+    rank_within_filtered: bool,
+    section: &mut Vec<(usize, f64)>,
+    out: &mut [f32],
+) {
+    section.clear();
+    for (out_idx, col) in candidates {
+        let start = prices[(row + 1) * n + col];
+        let end = prices[(row + 1 + horizon) * n + col];
+        if start.is_finite() && start > 0.0 && end.is_finite() && end > 0.0 {
+            let ret = end / start - 1.0;
+            if ret.is_finite() {
+                section.push((out_idx, ret));
+            }
+        }
+    }
+    if let Some(check) = eligible {
+        if rank_within_filtered {
+            section.retain(|&(out_idx, _)| check(out_idx));
+        }
+        if section
+            .iter()
+            .filter(|&&(out_idx, _)| check(out_idx))
+            .take(50)
+            .count()
+            < 50
+        {
+            return;
+        }
+    }
+    match mode {
+        LabelMode::ExcessReturn if !section.is_empty() => {
+            let count = section.len() as f64;
+            let mean = section.iter().map(|&(_, ret)| ret / count).sum::<f64>();
+            for (_, ret) in &mut *section {
+                *ret -= mean;
+            }
+        }
+        LabelMode::CsRank if section.len() >= 2 => preprocess::rank(section),
+        _ => return,
+    }
+    for &(out_idx, value) in section.iter() {
+        if eligible.is_none_or(|check| check(out_idx)) {
+            out[out_idx] = finite_f32(value);
+        }
+    }
+}
+
 fn forward_labels(
     grid: &Samples,
     prices: &[f64],
@@ -103,53 +151,25 @@ fn forward_labels(
     let n = grid.securities;
     let mut labels = vec![f32::NAN; grid.sample_cells.len()];
     let mut section = Vec::with_capacity(n);
+    let rank_within = pool.is_some_and(|p| p.policy.rank_within_filtered);
     for row in 0..grid.rows.saturating_sub(1 + horizon) {
-        section.clear();
-        for sample in grid.samples(row..row + 1) {
-            let cell = grid.sample_cells[sample];
-            let row = cell / n;
-            let col = cell % n;
-            let start = prices[(row + 1) * n + col];
-            let end = prices[(row + 1 + horizon) * n + col];
-            if start.is_finite() && start > 0.0 && end.is_finite() && end > 0.0 {
-                let ret = end / start - 1.0;
-                if ret.is_finite() {
-                    section.push((sample, ret));
-                }
-            }
-        }
-        let eligible =
+        let eligible_fn =
             |sample: usize| pool.is_none_or(|p| p.label(origin * n + grid.sample_cells[sample]));
-        if let Some(p) = pool {
-            if p.policy.rank_within_filtered {
-                section.retain(|&(i, _)| eligible(i));
-            }
-            if section
-                .iter()
-                .filter(|&&(i, _)| eligible(i))
-                .take(50)
-                .count()
-                < 50
-            {
-                continue;
-            }
-        }
-        match mode {
-            LabelMode::ExcessReturn if !section.is_empty() => {
-                let n = section.len() as f64;
-                let mean = section.iter().map(|&(_, ret)| ret / n).sum::<f64>();
-                for (_, ret) in &mut section {
-                    *ret -= mean;
-                }
-            }
-            LabelMode::CsRank if section.len() >= 2 => preprocess::rank(&mut section),
-            _ => continue,
-        }
-        for &(sample, value) in &section {
-            if eligible(sample) {
-                labels[sample] = finite_f32(value);
-            }
-        }
+        let candidates = grid
+            .samples(row..row + 1)
+            .map(|sample| (sample, grid.sample_cells[sample] % n));
+        fill_forward_label_row(
+            candidates,
+            n,
+            prices,
+            row,
+            horizon,
+            mode,
+            pool.map(|_| &eligible_fn as &dyn Fn(usize) -> bool),
+            rank_within,
+            &mut section,
+            &mut labels,
+        );
     }
     labels
 }
@@ -179,7 +199,7 @@ fn combo_hash(
         eval_config.quantiles,
     );
     let bytes = serde_json::to_vec(&(
-        "combine_v2",
+        "combine_v3",
         ctx.0.manifest_id.as_str(),
         hashes,
         combine_config,
@@ -396,7 +416,7 @@ fn run_inner<L>(
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
         CombineError::InvalidConfig("total warmup exceeds the supported range".into())
     })?;
-    let mut request = eval_config.data_request(total_warmup, FieldSet::from_batch(&checked))?;
+    let mut request = eval_config.data_request(total_warmup, combine_fields(&checked))?;
     request
         .sim_context
         .as_mut()
@@ -845,7 +865,7 @@ fn predict_combo_signals_impl(
         universe: universe.clone(),
         benchmark,
         min_list_days,
-        fields: FieldSet::from_batch(&checked),
+        fields: combine_fields(&checked),
         sim_context: None,
     })?;
     predict_on_view_with_runtime(
@@ -1074,7 +1094,7 @@ pub fn compute_factor_signals_cancellable(
         universe: universe.clone(),
         benchmark,
         min_list_days,
-        fields: FieldSet::from_checked(&factor),
+        fields: combine_fields(std::slice::from_ref(&factor)),
         sim_context: None,
     })?;
     let panel = view.panel_view();
@@ -1100,7 +1120,8 @@ pub fn compute_factor_signals_cancellable(
                 .zip(values)
                 .enumerate()
                 .filter(|&(col, (_, score))| {
-                    score.is_finite() && investable(panel, mask, first + row, col)
+                    score.is_finite()
+                        && qsuite_factor::is_base_investable(panel, mask, first + row, col)
                 })
                 .map(|(_, (security, &score))| (security.security_id, score))
                 .collect();
@@ -1252,6 +1273,7 @@ mod tests {
                 };
                 config.validate().unwrap();
                 let horizon = config.label_horizon;
+                let gap = config.resolved_embargo();
                 let start = config.required_history_days();
                 let end = start + 13;
                 let folds: Vec<_> = schedule(start..end, &config).collect();
@@ -1269,16 +1291,46 @@ mod tests {
                     let train_end = fold.train.end - 1;
                     let last_in_sample_obs = if let Some(valid) = &fold.valid {
                         assert_eq!(valid.len(), valid_window);
-                        assert_eq!(train_end + 1 + horizon, valid.start);
+                        assert_eq!(fold.train.end + gap, valid.start);
+                        assert!(train_end + 1 + horizon < valid.start);
                         valid.end - 1
                     } else {
                         assert_eq!(valid_window, 0);
                         train_end
                     };
-                    assert_eq!(last_in_sample_obs + 1 + horizon, fold.pred.start);
+                    assert_eq!(last_in_sample_obs + 1 + gap, fold.pred.start);
+                    assert!(last_in_sample_obs + 1 + horizon < fold.pred.start);
                 }
             }
         }
+        // Concrete boundary check: H=5, E=6, W=480, V=60, p=552 -> train [0,480), valid [486,546), last label 551
+        let concrete = CombineConfig {
+            window_mode: WindowMode::Rolling,
+            train_window: 480,
+            valid_window: 60,
+            retrain_every: 20,
+            label_horizon: 5,
+            embargo_days: Some(6),
+            ..CombineConfig::default()
+        };
+        let p = concrete.required_history_days();
+        assert_eq!(p, 552);
+        let first = schedule(p..p + 20, &concrete).next().unwrap();
+        assert_eq!(first.train, 0..480);
+        assert_eq!(first.valid, Some(486..546));
+        assert_eq!(first.pred, 552..572);
+        assert_eq!(545 + 1 + 5, 551);
+
+        let no_valid = CombineConfig {
+            valid_window: 0,
+            ..concrete
+        };
+        let p_nv = no_valid.required_history_days();
+        assert_eq!(p_nv, 486);
+        let first_nv = schedule(p_nv..p_nv + 20, &no_valid).next().unwrap();
+        assert_eq!(first_nv.train, 0..480);
+        assert_eq!(first_nv.valid, None);
+        assert_eq!(first_nv.pred, 486..506);
         let invalid = CombineConfig {
             embargo_days: Some(3),
             label_horizon: 3,
@@ -1411,7 +1463,7 @@ mod tests {
                     universe: eval.universe.clone(),
                     benchmark: eval.benchmark,
                     min_list_days: eval.min_list_days,
-                    fields: FieldSet::from_batch(&checked),
+                    fields: combine_fields(&checked),
                     sim_context: None,
                 })
                 .unwrap();

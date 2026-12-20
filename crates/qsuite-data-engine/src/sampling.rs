@@ -4,6 +4,7 @@ use super::{
 };
 use arrow_array::StringArray;
 use qsuite_core::{Board, Decimal, RiskStatus, TradeStatus};
+use qsuite_factor::{BuiltinField, fill_base_investable_row};
 use qsuite_factor_types::combine::{PoolSummary, PredictScope, Sampling, Threshold};
 use std::{collections::VecDeque, ops::Range};
 
@@ -112,6 +113,16 @@ impl DataView {
         let snap = source.snapshot_for(Some(self.manifest_id.as_str()))?;
         let panel = &self.panel;
         let n = panel.securities.len();
+        if !panel
+            .loaded
+            .numeric
+            .get(&BuiltinField::AdjVolume)
+            .is_some_and(|v| v.rows() == panel.dates.len() && v.cols() == n)
+        {
+            return Err(DataEngineError::DataError(
+                "sample_pool requires adj_volume column in market panel".into(),
+            ));
+        }
         let cells = n * panel.dates.len();
         let amount = f.min_avg_amount_20d_wan.is_some() || f.min_avg_amount_pct.is_some();
         let capital = f.min_circ_cap_yi.is_some() || f.min_circ_cap_pct.is_some();
@@ -219,8 +230,10 @@ impl DataView {
                 )?;
             }
             let mut candidates = Vec::with_capacity(n);
+            let mut base_row = vec![false; n];
             for row in start..end {
                 let date = panel.dates[row];
+                fill_base_investable_row(panel, &self.mask, row, &mut base_row);
                 candidates.clear();
                 let mut before = 0;
                 for (col, s) in panel.securities.iter().enumerate() {
@@ -230,7 +243,7 @@ impl DataView {
                     if amount && trading {
                         windows[col].add(turnover);
                     }
-                    if !self.mask.get(row, col) {
+                    if !base_row[col] {
                         continue;
                     }
                     before += 1;

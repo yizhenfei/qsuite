@@ -62,32 +62,24 @@ pub(crate) fn logic(op: Op, x: BoolVal, y: BoolVal) -> BoolVal {
     .into()
 }
 
-fn median(values: &mut [f64]) -> f64 {
-    let n = values.len();
-    let (lower, mid, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
-    if n.is_multiple_of(2) {
-        lower
-            .iter()
-            .max_by(|a, b| a.total_cmp(b))
-            .unwrap()
-            .midpoint(*mid)
-    } else {
-        mid.midpoint(*mid)
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct CrossScratch {
     sorter: crate::RankSorter,
     valid: Vec<usize>,
     values: Vec<f64>,
+    work: Vec<f64>,
     totals: Vec<(f64, usize)>,
 }
 
 impl CrossScratch {
     pub(crate) fn cross(&mut self, op: Op, input: &[f64], mask: &[bool], out: &mut [f64]) {
         debug_assert!(out.iter().all(|v| v.is_nan()));
-        let Self { valid, values, .. } = self;
+        let Self {
+            valid,
+            values,
+            work,
+            ..
+        } = self;
         if op == Op::CsRank {
             self.sorter
                 .sort_masked(&input[..out.len()], &mask[..out.len()], valid);
@@ -104,25 +96,7 @@ impl CrossScratch {
         }
         match op {
             Op::CsRank => {
-                let denominator = (n - 1) as f64;
-                let mut start = 0;
-                while start < n {
-                    let i = valid[start];
-                    if start + 1 == n || input[valid[start + 1]] != input[i] {
-                        out[i] = start as f64 / denominator;
-                        start += 1;
-                        continue;
-                    }
-                    let mut end = start + 2;
-                    while end < n && input[valid[end]] == input[i] {
-                        end += 1;
-                    }
-                    let rank = (start as f64).midpoint((end - 1) as f64) / denominator;
-                    for &i in &valid[start..end] {
-                        out[i] = rank;
-                    }
-                    start = end;
-                }
+                crate::stats::rank_unit_sorted(input, valid, |i, rank| out[i] = rank);
             }
             Op::CsScale => {
                 let denom = valid.iter().map(|&i| input[i].abs()).sum::<f64>();
@@ -135,24 +109,10 @@ impl CrossScratch {
             Op::CsZscore => {
                 values.clear();
                 values.extend(valid.iter().map(|&i| input[i]));
-                let med = median(values);
-                for x in values.iter_mut() {
-                    *x = (*x - med).abs();
-                }
-                let radius = 3.0 * 1.4826 * median(values);
-                for &i in valid.iter() {
-                    out[i] = input[i].clamp(med - radius, med + radius);
-                }
-                let mean = valid.iter().map(|&i| out[i]).sum::<f64>() / n as f64;
-                let std = (valid.iter().map(|&i| (out[i] - mean).powi(2)).sum::<f64>()
-                    / (n - 1) as f64)
-                    .sqrt();
-                for &i in valid.iter() {
-                    out[i] = if std <= 1e-12 {
-                        0.0
-                    } else {
-                        (out[i] - mean) / std
-                    };
+                if let Some(params) = crate::stats::fit_zscore(values, work) {
+                    for &i in valid.iter() {
+                        out[i] = params.apply(input[i]);
+                    }
                 }
             }
             _ => unreachable!(),
@@ -279,7 +239,7 @@ pub(crate) mod tests {
         cross(Op::CsZscore, &input, &mask, &mut out);
         let clipped = [1., 2., 2., 4., 2. + 3. * 1.4826];
         let mean = clipped.iter().sum::<f64>() / 5.;
-        let std = (clipped.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 4.).sqrt();
+        let std = (clipped.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 5.).sqrt();
         for i in 0..5 {
             assert!((out[i] - (clipped[i] - mean) / std).abs() < 1e-12);
         }
@@ -309,7 +269,10 @@ pub(crate) mod tests {
             sorted.sort_unstable_by(f64::total_cmp);
             let n = row.len();
             let expected = sorted[(n - 1) / 2].midpoint(sorted[n / 2]);
-            assert_eq!(median(&mut row).to_bits(), expected.to_bits());
+            assert_eq!(
+                crate::stats::median_in_place(&mut row).to_bits(),
+                expected.to_bits()
+            );
         }
     }
 

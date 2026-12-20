@@ -683,7 +683,10 @@ def ranks(x):
 
 def mad_clip(x):
     mid = np.median(x)
-    radius = 3.0 * 1.4826 * np.median(np.abs(x - mid))
+    mad = np.median(np.abs(x - mid))
+    if mad <= 1e-12:
+        return np.array(x, dtype=float, copy=True)
+    radius = 3.0 * 1.4826 * mad
     return np.clip(x, mid - radius, mid + radius)
 
 
@@ -711,9 +714,11 @@ def cross(x, mask, op, group=None):
                 row[valid] = sample / norm
         else:
             clipped = mad_clip(sample)
-            centered = clipped - ordered_sum(clipped) / len(clipped)
-            std = sqrt(ordered_sum(centered * centered) / (len(clipped) - 1))
-            row[valid] = centered / std if std > 1e-12 else 0.0
+            scale = max(float(np.max(np.abs(clipped))), 1e-12)
+            scaled = clipped / scale
+            centered = scaled - ordered_sum(scaled) / len(scaled)
+            std = sqrt(ordered_sum(centered * centered) / len(scaled))
+            row[valid] = centered / std if std * scale > 1e-12 else 0.0
     return out
 
 

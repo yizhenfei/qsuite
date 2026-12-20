@@ -151,3 +151,68 @@ pub struct MarketPanel {
     pub industry_group: ColumnBuffer<u16>,
     pub subindustry_group: ColumnBuffer<u16>,
 }
+
+pub fn is_base_investable(
+    panel: &MarketPanel,
+    mask: &UniverseMask,
+    row: usize,
+    col: usize,
+) -> bool {
+    if row >= panel.dates.len()
+        || col >= panel.securities.len()
+        || row >= mask.rows()
+        || col >= mask.cols()
+    {
+        return false;
+    }
+    if !mask.get(row, col)
+        || *panel.risk_status.get(row, col) != Some(RiskStatus::Normal)
+        || *panel.trade_status.get(row, col) != Some(TradeStatus::Trading)
+    {
+        return false;
+    }
+    let Some(volumes) = panel.loaded.numeric.get(&BuiltinField::AdjVolume) else {
+        return false;
+    };
+    if row >= volumes.rows() || col >= volumes.cols() {
+        return false;
+    }
+    let vol = *volumes.get(row, col);
+    vol.is_finite()
+        && vol > 0.0
+        && panel.securities[col]
+            .delist_date
+            .is_none_or(|delist| panel.dates[row] < delist)
+}
+
+pub fn fill_base_investable_row(
+    panel: &MarketPanel,
+    mask: &UniverseMask,
+    row: usize,
+    out: &mut [bool],
+) {
+    out.fill(false);
+    if row >= panel.dates.len() || row >= mask.rows() || out.len() != panel.securities.len() {
+        return;
+    }
+    let Some(volumes) = panel.loaded.numeric.get(&BuiltinField::AdjVolume) else {
+        return;
+    };
+    if row >= volumes.rows() || volumes.cols() != panel.securities.len() {
+        return;
+    }
+    let date = panel.dates[row];
+    let mask_row = mask.row(row);
+    let risk_row = panel.risk_status.row(row);
+    let trade_row = panel.trade_status.row(row);
+    let vol_row = volumes.row(row);
+    for (col, security) in panel.securities.iter().enumerate() {
+        let vol = vol_row[col];
+        out[col] = mask_row[col]
+            && risk_row[col] == Some(RiskStatus::Normal)
+            && trade_row[col] == Some(TradeStatus::Trading)
+            && vol.is_finite()
+            && vol > 0.0
+            && security.delist_date.is_none_or(|delist| date < delist);
+    }
+}
