@@ -1204,6 +1204,210 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
         let _ = api(&router, Method::GET, &bad, None, StatusCode::BAD_REQUEST).await;
     }
 
+    // #76: /backtests/summaries ordering + validation, and sweep-pinned expected_segment_seq conflict
+    let summaries = get(
+        &router,
+        &format!("{study_path}/backtests/summaries?ids={run2},{run1}"),
+    )
+    .await;
+    let sum_arr = summaries.as_array().unwrap();
+    assert_eq!(sum_arr.len(), 2);
+    assert_eq!(sum_arr[0]["id"], run2);
+    assert_eq!(sum_arr[1]["id"], run1);
+    assert_eq!(sum_arr[0]["task_id"], second);
+    assert_eq!(sum_arr[1]["task_id"], first);
+    for bad_sum in [
+        format!("{study_path}/backtests/summaries?ids="),
+        format!("{study_path}/backtests/summaries?ids={run1},{run1}"),
+        format!("{study_path}/backtests/summaries?ids=notanid"),
+    ] {
+        let _ = api(
+            &router,
+            Method::GET,
+            &bad_sum,
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let before_tasks = get(&router, &tasks).await.as_array().unwrap().len();
+    // Missing strategy_build_id rejected for sweep-pinned submission
+    let _ = api(
+        &router,
+        Method::POST,
+        &tasks,
+        Some(json!({
+            "name": "sweep-no-build",
+            "strategy": {"strategy_id": strategy, "expected_segment_seq": 1},
+            "factor_bindings": [binding]
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    // Segment mismatch rejected with 409 and inserts 0 rows
+    let _ = api(
+        &router,
+        Method::POST,
+        &tasks,
+        Some(json!({
+            "name": "sweep-stale-seg",
+            "strategy": {"strategy_id": strategy, "expected_segment_seq": 99},
+            "strategy_build_id": _build,
+            "factor_bindings": [binding]
+        })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let after_tasks = get(&router, &tasks).await.as_array().unwrap().len();
+    assert_eq!(after_tasks, before_tasks);
+
+    // Live CLI `qsuite backtest compare` (N-way with --baseline and --sort) and `sweep --dry-run`
+    let qsuite_bin = build_bin("qsuite");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let router = router.clone();
+        async move { axum::serve(listener, router).await.unwrap() }
+    });
+    let url = format!("http://{addr}");
+    let cmp_out = tokio::task::spawn_blocking({
+        let bin = qsuite_bin.clone();
+        let url = url.clone();
+        move || {
+            std::process::Command::new(bin)
+                .args([
+                    "--url",
+                    &url,
+                    "--study",
+                    &study_id.to_string(),
+                    "--json",
+                    "backtest",
+                    "compare",
+                    &run1.to_string(),
+                    &run2.to_string(),
+                    "--baseline",
+                    &run2.to_string(),
+                    "--sort",
+                    "sharpe_ratio",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        cmp_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&cmp_out.stderr)
+    );
+    let cmp_json: Value = serde_json::from_slice(&cmp_out.stdout).unwrap();
+    assert_eq!(cmp_json["baseline_id"], run2);
+    assert_eq!(cmp_json["rows"].as_array().unwrap().len(), 2);
+
+    let dry_out = tokio::task::spawn_blocking({
+        let bin = qsuite_bin.clone();
+        let url = url.clone();
+        let fid = factor.id.to_string();
+        let bid = _build.to_string();
+        move || {
+            std::process::Command::new(bin)
+                .args([
+                    "--url",
+                    &url,
+                    "--study",
+                    &study_id.to_string(),
+                    "--json",
+                    "backtest",
+                    "sweep",
+                    "--strategy",
+                    &strategy.to_string(),
+                    "--build-id",
+                    &bid,
+                    "--factor",
+                    &format!("signal={fid}"),
+                    "--grid",
+                    "x=1,2",
+                    "--baseline",
+                    &run1.to_string(),
+                    "--dry-run",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["cases"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        get(&router, &tasks).await.as_array().unwrap().len(),
+        before_tasks
+    );
+
+    // Live CLI sweep executing 2 cases with --max-concurrency 2 and --baseline
+    let sweep_out = tokio::task::spawn_blocking({
+        let bin = qsuite_bin.clone();
+        let url = url.clone();
+        let fid = factor.id.to_string();
+        let bid = _build.to_string();
+        move || {
+            std::process::Command::new(bin)
+                .args([
+                    "--url",
+                    &url,
+                    "--study",
+                    &study_id.to_string(),
+                    "--poll-ms",
+                    "100",
+                    "--json",
+                    "backtest",
+                    "sweep",
+                    "--strategy",
+                    &strategy.to_string(),
+                    "--build-id",
+                    &bid,
+                    "--factor",
+                    &format!("signal={fid}"),
+                    "--name",
+                    "plateau",
+                    "--grid",
+                    "k=1,2",
+                    "--max-concurrency",
+                    "2",
+                    "--baseline",
+                    &run1.to_string(),
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        sweep_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&sweep_out.stdout),
+        String::from_utf8_lossy(&sweep_out.stderr)
+    );
+    let sweep_json: Value = serde_json::from_slice(&sweep_out.stdout).unwrap();
+    assert_eq!(sweep_json["ok"], true);
+    assert_eq!(sweep_json["cases"].as_array().unwrap().len(), 2);
+    assert!(sweep_json["cases"][0]["run_id"].is_i64());
+    assert!(sweep_json["cases"][1]["run_id"].is_i64());
+    assert_eq!(sweep_json["comparison"]["baseline_id"], run1);
+    assert_eq!(
+        sweep_json["comparison"]["rows"].as_array().unwrap().len(),
+        3
+    );
+    server.abort();
+
     let _ = worker.kill().await;
     let _ = worker.wait().await;
     stop.send_replace(true);

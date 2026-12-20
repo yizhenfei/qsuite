@@ -73,8 +73,17 @@ impl Client {
             limit: limit.map(Duration::from_secs),
         }
     }
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+    pub fn limit(&self) -> Option<Duration> {
+        self.limit
+    }
     pub fn get(&self, path: &str) -> Result<Value> {
         self.request("GET", path, None, None)
+    }
+    pub fn get_with_limit(&self, path: &str, remaining: Option<Duration>) -> Result<Value> {
+        self.request("GET", path, None, remaining)
     }
     pub fn post(&self, path: &str, body: Value) -> Result<Value> {
         self.request("POST", path, Some(body), None)

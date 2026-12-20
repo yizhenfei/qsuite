@@ -765,3 +765,44 @@ fn task_summary_filters_redaction_and_run_lineage_index() {
         Err(BacktestStoreError::Conflict(_))
     ));
 }
+
+#[test]
+fn list_run_summaries_by_ids_preserves_order_and_checks_bounds() {
+    let (_tmp, db, build) = seeded();
+    let r1 = save(&db, &build, 1, 1);
+    let r2 = save(&db, &build, 1, 1);
+    let r3 = save(&db, &build, 1, 1);
+    let other = save(&db, &build, 2, 1);
+    let locked = save(&db, &build, 1, 2);
+
+    let ordered = db
+        .list_run_summaries_by_ids_in_study(1, 1, &[r3, r1, r2])
+        .unwrap();
+    let ids: Vec<i64> = ordered.iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![r3, r1, r2]);
+    let single = db.list_run_summaries_by_ids_in_study(1, 1, &[r2]).unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].id, r2);
+
+    assert!(matches!(
+        db.list_run_summaries_by_ids_in_study(1, 1, &[]),
+        Err(BacktestStoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        db.list_run_summaries_by_ids_in_study(1, 1, &[r1, r1]),
+        Err(BacktestStoreError::InvalidInput(_))
+    ));
+    let too_many: Vec<i64> = (1..=258).collect();
+    assert!(matches!(
+        db.list_run_summaries_by_ids_in_study(1, 1, &too_many),
+        Err(BacktestStoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        db.list_run_summaries_by_ids_in_study(1, 1, &[r1, other]),
+        Err(BacktestStoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        db.list_run_summaries_by_ids_in_study(1, 1, &[r1, locked]),
+        Err(BacktestStoreError::NotFound(_))
+    ));
+}

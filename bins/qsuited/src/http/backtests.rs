@@ -28,6 +28,7 @@ pub(super) fn routes() -> Router<JobManager> {
             get(run_summary),
         )
         .route("/studies/{target}/backtests/compare", get(compare))
+        .route("/studies/{target}/backtests/summaries", get(summaries))
         .route(
             "/studies/{target}/backtests/{run_id}",
             get(detail).delete(delete),
@@ -148,10 +149,18 @@ async fn tasks(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SweepStrategy {
+    strategy_id: i64,
+    expected_segment_seq: i32,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum StrategyTarget {
     Id(i64),
     Name(String),
+    Sweep(SweepStrategy),
 }
 
 #[derive(Deserialize)]
@@ -189,18 +198,37 @@ async fn submit(
             experiment,
         } => (experiment, Some(phase_sweep)),
     };
-    let strategy = match body.strategy {
-        StrategyTarget::Id(id) => id.to_string(),
-        StrategyTarget::Name(name) => name,
+    let (strategy, expected_segment_seq) = match body.strategy {
+        StrategyTarget::Id(id) => (id.to_string(), None),
+        StrategyTarget::Name(name) => (name, None),
+        StrategyTarget::Sweep(sweep) => {
+            if body.strategy_build_id.is_none() {
+                return Err(JobsError::Invalid(
+                    "sweep submission requires strategy_build_id".into(),
+                )
+                .into());
+            }
+            if count.is_some() {
+                return Err(JobsError::Invalid(
+                    "sweep submission cannot combine with phase_sweep".into(),
+                )
+                .into());
+            }
+            (
+                sweep.strategy_id.to_string(),
+                Some(sweep.expected_segment_seq),
+            )
+        }
     };
     let task = manager
-        .submit_backtest_tasks(
+        .submit_backtest_tasks_checked(
             target,
             body.name,
             strategy,
             body.strategy_build_id,
             body.request.unwrap_or(body.fields),
             count,
+            expected_segment_seq,
         )
         .await?;
     Ok((
@@ -288,6 +316,35 @@ async fn runs(
 #[derive(Deserialize)]
 struct CompareParams {
     ids: String,
+}
+
+async fn summaries(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<CompareParams>,
+) -> Result<Json<Vec<qsuite_backtest_store::BacktestRunSummary>>, ApiError> {
+    if query.ids.trim().is_empty() {
+        return Err(JobsError::Invalid("invalid run IDs".into()).into());
+    }
+    let ids = query
+        .ids
+        .split(',')
+        .map(|s| s.trim().parse::<i64>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| JobsError::Invalid("invalid run IDs".into()))?;
+    if !(1..=257).contains(&ids.len()) {
+        return Err(
+            JobsError::Invalid("summary query requires 1 to 257 distinct run IDs".into()).into(),
+        );
+    }
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    if ids.iter().any(|id| !seen.insert(*id)) {
+        return Err(JobsError::Invalid("summary query requires distinct run IDs".into()).into());
+    }
+    in_study(manager, target, move |store, study| {
+        Ok(store.list_run_summaries_by_ids_in_study(study.id, study.current_segment_seq, &ids)?)
+    })
+    .await
 }
 
 async fn compare(

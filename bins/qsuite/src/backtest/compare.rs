@@ -1,7 +1,7 @@
 use super::{Result, Value, decimal_parts, json};
 use std::fmt::Write;
 
-const METRICS: [&str; 9] = [
+pub(super) const METRICS: [&str; 9] = [
     "annualized_return",
     "sharpe_ratio",
     "max_drawdown",
@@ -116,6 +116,155 @@ pub fn table(report: &Value) -> String {
     out
 }
 
+fn multi_warnings(base: &Value, cand: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for field in ["segment_seq", "start_date", "end_date"] {
+        let (left, right) = (&base[field], &cand[field]);
+        if left.is_null() || right.is_null() {
+            out.push(format!("{field} unknown (baseline={left}, run={right})"));
+        } else if left != right {
+            out.push(format!("{field} differs (baseline={left}, run={right})"));
+        }
+    }
+    out.extend(warnings(&base["config"], &cand["config"]));
+    out
+}
+
+pub(super) fn multi_comparison(
+    summaries: Value,
+    run_ids: &[i64],
+    baseline_id: i64,
+    sort_metric: Option<&str>,
+) -> Result<Value> {
+    use std::collections::{HashMap, HashSet};
+    if !(2..=257).contains(&run_ids.len()) {
+        return Err("multi-run comparison requires 2 to 257 distinct run IDs".into());
+    }
+    let unique: HashSet<i64> = run_ids.iter().copied().collect();
+    if unique.len() != run_ids.len() {
+        return Err("multi-run comparison requires distinct run IDs".into());
+    }
+    if !unique.contains(&baseline_id) {
+        return Err(format!("baseline run {baseline_id} must be included in run IDs").into());
+    }
+    if let Some(metric) = sort_metric
+        && !METRICS.contains(&metric)
+    {
+        return Err(format!("unknown sort metric: {metric}").into());
+    }
+    let arr = summaries
+        .as_array()
+        .ok_or("expected JSON array from backtest summaries endpoint")?;
+    let mut by_id = HashMap::with_capacity(arr.len());
+    for item in arr {
+        let id = item["id"].as_i64().ok_or("summary item missing id")?;
+        by_id.insert(id, item);
+    }
+    let base = by_id
+        .get(&baseline_id)
+        .copied()
+        .ok_or_else(|| format!("missing baseline summary for run {baseline_id}"))?;
+    let base_study = &base["study_id"];
+    let mut rows = Vec::with_capacity(run_ids.len());
+    let mut all_warnings = Vec::new();
+    for &id in run_ids {
+        let item = by_id
+            .get(&id)
+            .copied()
+            .ok_or_else(|| format!("missing summary for run {id}"))?;
+        if &item["study_id"] != base_study {
+            return Err("cannot compare runs from different studies".into());
+        }
+        let mut differences = json!({});
+        for key in METRICS {
+            differences[key] = json!(delta(&base["metrics"][key], &item["metrics"][key]));
+        }
+        let row_warnings = if id == baseline_id {
+            Vec::new()
+        } else {
+            let w = multi_warnings(base, item);
+            for msg in &w {
+                all_warnings.push(format!("run {id}: {msg}"));
+            }
+            w
+        };
+        rows.push(json!({
+            "run_id": id,
+            "task_id": item["task_id"],
+            "name": item["name"],
+            "strategy_name": item["strategy_name"],
+            "segment_seq": item["segment_seq"],
+            "start_date": item["start_date"],
+            "end_date": item["end_date"],
+            "is_baseline": id == baseline_id,
+            "metrics": item["metrics"],
+            "delta": differences,
+            "warnings": row_warnings,
+        }));
+    }
+    if let Some(metric) = sort_metric {
+        rows.sort_by(|a, b| {
+            let va = a["metrics"][metric].as_f64().filter(|n| n.is_finite());
+            let vb = b["metrics"][metric].as_f64().filter(|n| n.is_finite());
+            match (va, vb) {
+                (Some(x), Some(y)) => y.total_cmp(&x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        });
+    }
+    Ok(json!({
+        "baseline_id": baseline_id,
+        "rows": rows,
+        "warnings": all_warnings,
+    }))
+}
+
+pub fn multi_table(report: &Value) -> String {
+    let baseline_id = report["baseline_id"].as_i64().unwrap_or_default();
+    let mut out = format!(
+        "baseline: {baseline_id}\n{:<8} {:<18} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12}\n",
+        "RUN", "NAME", "ANN_RET", "d_RET", "SHARPE", "d_SHARPE", "MAX_DD", "d_MAX_DD"
+    );
+    let fmt_num = |v: &Value| {
+        v.as_f64()
+            .map_or_else(|| "—".to_owned(), |n| format!("{n:.6}"))
+    };
+    let fmt_name = |v: &Value| {
+        v.as_str()
+            .map_or_else(|| "—".to_owned(), |s| s.chars().take(18).collect())
+    };
+    for row in report["rows"].as_array().into_iter().flatten() {
+        let marker = if row["is_baseline"].as_bool() == Some(true) {
+            "*"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{:<8} {:<18} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12}",
+            format!("{}{marker}", row["run_id"]),
+            fmt_name(&row["name"]),
+            fmt_num(&row["metrics"]["annualized_return"]),
+            fmt_num(&row["delta"]["annualized_return"]),
+            fmt_num(&row["metrics"]["sharpe_ratio"]),
+            fmt_num(&row["delta"]["sharpe_ratio"]),
+            fmt_num(&row["metrics"]["max_drawdown"]),
+            fmt_num(&row["delta"]["max_drawdown"]),
+        );
+    }
+    for warning in report["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let _ = writeln!(out, "warning: {warning}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +328,61 @@ mod tests {
         assert!(comparison(rows.clone(), 5, 5).is_err());
         rows[0]["summary"]["study_id"] = json!(4);
         assert!(comparison(rows, 9, 5).is_err());
+    }
+
+    #[test]
+    fn multi_comparison_computes_deltas_warnings_and_stable_desc_sort() {
+        let cfg = json!({"slippage_bps":"10","slippage_ticks":0,"risk_free_rate":"0.02",
+            "slippage_limit_policy":"clamp","risk_free_daily_method":"simple_252"});
+        let mut cfg_diff = cfg.clone();
+        cfg_diff["slippage_bps"] = json!("20");
+        let summaries = json!([
+            {"id":1,"study_id":3,"task_id":11,"name":"base","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{"annualized_return":0.10,"sharpe_ratio":1.0}},
+            {"id":2,"study_id":3,"task_id":12,"name":"null_ret","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{}},
+            {"id":3,"study_id":3,"task_id":13,"name":"best","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg_diff,"metrics":{"annualized_return":0.30,"sharpe_ratio":1.5}},
+            {"id":4,"study_id":3,"task_id":14,"name":"tie_a","strategy_name":"s","segment_seq":2,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{"annualized_return":0.20,"sharpe_ratio":1.2}},
+            {"id":5,"study_id":3,"task_id":15,"name":"tie_b","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{"annualized_return":0.20,"sharpe_ratio":1.1}},
+        ]);
+        let report = multi_comparison(
+            summaries.clone(),
+            &[1, 2, 3, 4, 5],
+            1,
+            Some("annualized_return"),
+        )
+        .unwrap();
+        let order: Vec<i64> = report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["run_id"].as_i64().unwrap())
+            .collect();
+        // Best first, stable ties preserve input order (4 before 5), base next, null last.
+        assert_eq!(order, vec![3, 4, 5, 1, 2]);
+        assert_eq!(report["baseline_id"], 1);
+        let r3 = &report["rows"][0];
+        assert!((r3["delta"]["annualized_return"].as_f64().unwrap() - 0.20).abs() < 1e-12);
+        assert!(
+            r3["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("slippage_bps differs"))
+        );
+        let r4 = &report["rows"][1];
+        assert!(
+            r4["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("segment_seq differs"))
+        );
+        let text = multi_table(&report);
+        assert!(text.contains("baseline: 1"), "{text}");
+        assert!(text.contains("1*"), "{text}");
+        assert!(text.contains("slippage_bps differs"), "{text}");
+
+        assert!(multi_comparison(summaries.clone(), &[1, 2], 99, None).is_err());
+        assert!(multi_comparison(summaries.clone(), &[1, 1], 1, None).is_err());
+        assert!(multi_comparison(summaries, &[1, 2], 1, Some("bad_metric")).is_err());
     }
 }

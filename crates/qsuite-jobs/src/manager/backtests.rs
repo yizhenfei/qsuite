@@ -278,12 +278,38 @@ impl JobManager {
         name: Option<String>,
         strategy_target: String,
         strategy_build_id: Option<i64>,
+        request: BacktestTaskRequest,
+        phase_count: Option<u8>,
+    ) -> Result<Vec<BacktestTaskRecord>> {
+        self.submit_backtest_tasks_checked(
+            study_target,
+            name,
+            strategy_target,
+            strategy_build_id,
+            request,
+            phase_count,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_backtest_tasks_checked(
+        &self,
+        study_target: String,
+        name: Option<String>,
+        strategy_target: String,
+        strategy_build_id: Option<i64>,
         mut request: BacktestTaskRequest,
         phase_count: Option<u8>,
+        expected_segment_seq: Option<i32>,
     ) -> Result<Vec<BacktestTaskRecord>> {
         self.blocking(move |manager| {
             let factors = manager.factor_store();
             let study = factors.resolve_study(Some(&study_target))?;
+            if expected_segment_seq.is_some_and(|seq| seq != study.current_segment_seq) {
+                return Err(JobsError::Conflict("课题阶段已推进，停止批量派发".into()));
+            }
             validate_window(&study, &mut request)?;
             if request.safe_haven_guard || request.safe_haven_manifest.is_some() {
                 return Err(JobsError::Invalid(
@@ -305,6 +331,7 @@ impl JobManager {
             let task = manager.db_pool().write_tx(|tx| {
                 let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
                 if current.current_segment_seq != study.current_segment_seq
+                    || expected_segment_seq.is_some_and(|seq| seq != current.current_segment_seq)
                     || current.status != StudyStatus::Active
                 {
                     return Err(JobsError::Conflict("课题阶段或状态已变更".into()));

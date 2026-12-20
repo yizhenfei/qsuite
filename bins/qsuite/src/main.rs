@@ -100,8 +100,23 @@ fn run() -> Result<()> {
         &cli.command,
         Command::Backtest(backtest::Backtest::Compare {
             legacy_array: false,
-            ..
-        })
+            run_ids,
+            baseline: None,
+            sort: None,
+        }) if run_ids.len() == 2
+    );
+    let multi_compare_table = matches!(
+        &cli.command,
+        Command::Backtest(backtest::Backtest::Compare {
+            legacy_array: false,
+            run_ids,
+            baseline,
+            sort,
+        }) if run_ids.len() > 2 || baseline.is_some() || sort.is_some()
+    );
+    let sweep_cmd = matches!(
+        &cli.command,
+        Command::Backtest(backtest::Backtest::Sweep { .. })
     );
     let tasks_table = matches!(
         &cli.command,
@@ -124,10 +139,17 @@ fn run() -> Result<()> {
         println!("{v}")
     } else if compare_table {
         print!("{}", backtest::table(&v))
+    } else if multi_compare_table {
+        print!("{}", backtest::multi_table(&v))
+    } else if sweep_cmd {
+        print!("{}", backtest::sweep_table(&v))
     } else if tasks_table {
         print!("{}", backtest::tasks_table(&v))
     } else {
         println!("{v:#}")
+    }
+    if sweep_cmd && v["ok"].as_bool() == Some(false) {
+        std::process::exit(1);
     }
     Ok(())
 }

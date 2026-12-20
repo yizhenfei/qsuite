@@ -111,6 +111,62 @@ impl BacktestStore {
     ) -> Result<BacktestRunSummary> {
         visible(&self.pool.read(), study, max, id)
     }
+
+    pub fn list_run_summaries_by_ids_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        ids: &[i64],
+    ) -> Result<Vec<BacktestRunSummary>> {
+        if !(1..=257).contains(&ids.len()) {
+            return Err(Error::InvalidInput(
+                "summary query requires 1 to 257 distinct run IDs".into(),
+            ));
+        }
+        let unique: HashSet<i64> = ids.iter().copied().collect();
+        if unique.len() != ids.len() {
+            return Err(Error::InvalidInput(
+                "summary query requires distinct run IDs".into(),
+            ));
+        }
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
+        let mut params_vec: Vec<rusqlite::types::Value> = vec![study.into(), max.into()];
+        let mut placeholders = Vec::with_capacity(ids.len());
+        for &id in ids {
+            params_vec.push(id.into());
+            placeholders.push(format!("?{}", params_vec.len()));
+        }
+        let sql = format!(
+            "SELECT r.*, {RUN_TASK_SUBQUERY}
+             FROM backtest_runs r
+             WHERE r.study_id = ?1
+               AND r.segment_seq <= ?2
+               AND r.id IN ({})",
+            placeholders.join(",")
+        );
+        let rows = tx
+            .prepare(&sql)?
+            .query_map(rusqlite::params_from_iter(params_vec), |r| {
+                Ok((
+                    BacktestRunSummary::from_row(r)?,
+                    r.get::<_, Option<i64>>("resolved_task_id")?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut by_id = std::collections::HashMap::with_capacity(rows.len());
+        for (summary, resolved) in rows {
+            let summary = decode_summary_pair(summary, resolved)?;
+            by_id.insert(summary.id, summary);
+        }
+        ids.iter()
+            .map(|id| {
+                by_id
+                    .remove(id)
+                    .ok_or_else(|| Error::NotFound(format!("run {id}")))
+            })
+            .collect()
+    }
     pub fn get_run_detail_in_study(
         &self,
         study: i64,

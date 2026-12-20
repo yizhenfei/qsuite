@@ -1,7 +1,9 @@
 use crate::*;
 mod compare;
 mod phase;
-pub use compare::table;
+mod sweep;
+pub use compare::{multi_table, table};
+pub use sweep::table as sweep_table;
 mod export;
 
 pub fn tasks_table(v: &Value) -> String {
@@ -160,11 +162,59 @@ pub enum Backtest {
         run_id: i64,
     },
     Compare {
-        run_a: i64,
-        run_b: i64,
+        #[arg(required = true, num_args = 2..=257)]
+        run_ids: Vec<i64>,
+        #[arg(long)]
+        baseline: Option<i64>,
+        #[arg(long)]
+        sort: Option<String>,
         /// Return the original HTTP array without deltas or warnings
         #[arg(long)]
         legacy_array: bool,
+    },
+    Sweep {
+        #[arg(long)]
+        strategy: String,
+        #[arg(long)]
+        build_id: Option<i64>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        factor: Vec<String>,
+        #[arg(long)]
+        param: Vec<String>,
+        #[arg(long)]
+        start: Option<String>,
+        #[arg(long)]
+        end: Option<String>,
+        #[arg(long)]
+        cash: Option<String>,
+        #[arg(long, value_parser = slippage)]
+        slippage_bps: Option<String>,
+        #[arg(long)]
+        slippage_ticks: Option<u32>,
+        #[arg(long, allow_hyphen_values = true, value_parser = annual_rate)]
+        risk_free_rate: Option<String>,
+        #[arg(long)]
+        holdings_attribution: bool,
+        /// Parameter grid dimension KEY=V1,V2,... (repeatable; Cartesian product)
+        #[arg(long, conflicts_with = "cases")]
+        grid: Vec<String>,
+        /// Explicit cases file (.json or .toml, max 1 MiB)
+        #[arg(long, conflicts_with = "grid")]
+        cases: Option<PathBuf>,
+        /// Validate and print expanded cases without submitting tasks
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm execution when sweep exceeds 32 cases
+        #[arg(long)]
+        yes: bool,
+        /// Maximum in-flight tasks (1..=8)
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
+        max_concurrency: u8,
+        /// Existing baseline run ID in the current segment for N-way comparison
+        #[arg(long)]
+        baseline: Option<i64>,
     },
     Trades {
         run_id: i64,
@@ -292,17 +342,75 @@ impl Backtest {
             }
             Self::Show { run_id } => detail(run_id),
             Self::Compare {
-                run_a,
-                run_b,
+                run_ids,
+                baseline,
+                sort,
                 legacy_array,
             } => {
-                let response = c.get(&format!("{runs}/compare?ids={run_a},{run_b}"))?;
-                if legacy_array {
-                    Ok(response)
+                if run_ids.len() == 2 && baseline.is_none() && sort.is_none() {
+                    let (run_a, run_b) = (run_ids[0], run_ids[1]);
+                    let response = c.get(&format!("{runs}/compare?ids={run_a},{run_b}"))?;
+                    if legacy_array {
+                        Ok(response)
+                    } else {
+                        compare::comparison(response, run_a, run_b)
+                    }
                 } else {
-                    compare::comparison(response, run_a, run_b)
+                    if legacy_array {
+                        return Err("--legacy-array is only supported for two-run compare without --baseline or --sort".into());
+                    }
+                    let baseline_id = baseline.unwrap_or(run_ids[0]);
+                    let joined = run_ids
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let summaries = c.get(&format!("{runs}/summaries?ids={joined}"))?;
+                    compare::multi_comparison(summaries, &run_ids, baseline_id, sort.as_deref())
                 }
             }
+            Self::Sweep {
+                strategy,
+                build_id,
+                name,
+                factor,
+                param,
+                start,
+                end,
+                cash,
+                slippage_bps,
+                slippage_ticks,
+                risk_free_rate,
+                holdings_attribution,
+                grid,
+                cases,
+                dry_run,
+                yes,
+                max_concurrency,
+                baseline,
+            } => sweep::run_sweep(
+                c,
+                sweep::SweepSpec {
+                    strategy,
+                    build_id,
+                    name,
+                    factor,
+                    param,
+                    start,
+                    end,
+                    cash,
+                    slippage_bps,
+                    slippage_ticks,
+                    risk_free_rate,
+                    holdings_attribution,
+                    grid,
+                    cases_file: cases,
+                    dry_run,
+                    yes,
+                    max_concurrency,
+                    baseline,
+                },
+            ),
             Self::Trades {
                 run_id,
                 q,
