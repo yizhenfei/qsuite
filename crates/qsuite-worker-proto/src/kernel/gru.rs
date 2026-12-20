@@ -2,9 +2,28 @@ use super::*;
 use qsuite_combine::{predict_on_view_with_runtime, signal_matrix};
 use qsuite_eval::{NeutralizedPanel, coarse_screen, exact_rank_corr};
 use qsuite_gru::{
-    DevicePreference, GruError, decode_gru_models_blob, encode_gru_models_blob,
-    gru_inference_warmup, predict_gru_signals_cancellable, run_gru_train_cancellable,
+    DevicePreference, GruError, GruTrainPhase, decode_gru_models_blob, encode_gru_models_blob,
+    gru_inference_warmup, predict_gru_signals_cancellable, run_gru_train_cancellable_with_progress,
 };
+
+fn emit_progress(
+    on_progress: &mut Option<&mut dyn FnMut(KernelProgress)>,
+    stage: &str,
+    done: usize,
+    total: usize,
+    line: String,
+    fraction: Option<f64>,
+) {
+    if let Some(cb) = on_progress.as_deref_mut() {
+        cb(KernelProgress {
+            stage: Some(stage.to_owned()),
+            done,
+            total,
+            line,
+            fraction,
+        });
+    }
+}
 
 impl From<GruError> for ProtoError {
     fn from(error: GruError) -> Self {
@@ -129,16 +148,73 @@ impl KernelSession<'_> {
         &mut self,
         mut req: RunGruTrainRequest,
         stop: &AtomicBool,
+        mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<RunGruTrainResponse, ProtoError> {
         req.gru_config.gru.device = req.device_preference;
         let _lease = self.lease_external(1, stop)?;
-        let out = run_gru_train_cancellable(
+        let mut forward = |p: qsuite_gru::GruTrainProgress| match p.phase {
+            GruTrainPhase::Preparing => {
+                emit_progress(
+                    &mut on_progress,
+                    "gru_preparing",
+                    p.completed_fold_seeds,
+                    p.total_fold_seeds,
+                    format!("准备特征 (种子数 {})", p.seeds_total),
+                    Some(p.fraction),
+                );
+            }
+            GruTrainPhase::Training => {
+                emit_progress(
+                    &mut on_progress,
+                    "gru_training",
+                    p.completed_fold_seeds,
+                    p.total_fold_seeds,
+                    format!(
+                        "折 {}/{} · 种子 {}/{} ({}) · epoch {}/{}",
+                        p.fold_index + 1,
+                        p.folds_total.max(1),
+                        (p.seed_index + 1).min(p.seeds_total.max(1)),
+                        p.seeds_total.max(1),
+                        p.seed,
+                        p.epoch,
+                        p.epochs_total
+                    ),
+                    Some(p.fraction),
+                );
+            }
+            GruTrainPhase::Predicting => {
+                emit_progress(
+                    &mut on_progress,
+                    "gru_predicting",
+                    p.completed_fold_seeds,
+                    p.total_fold_seeds,
+                    format!(
+                        "样本外推理 折 {}/{}",
+                        p.fold_index + 1,
+                        p.folds_total.max(1)
+                    ),
+                    Some(p.fraction),
+                );
+            }
+            GruTrainPhase::Evaluating => {
+                emit_progress(
+                    &mut on_progress,
+                    "gru_evaluating",
+                    p.completed_fold_seeds,
+                    p.total_fold_seeds,
+                    "指标评估".into(),
+                    Some(p.fraction),
+                );
+            }
+        };
+        let out = run_gru_train_cancellable_with_progress(
             self.data,
             &parse_inputs(&req.extra_factors)?,
             &req.eval,
             &req.gru_config,
             None,
             stop,
+            Some(&mut forward),
         )?;
         check_stop(stop)?;
         let mut blobs = encode_gru_models_blob(&out.fold_models).map_err(GruError::from)?;

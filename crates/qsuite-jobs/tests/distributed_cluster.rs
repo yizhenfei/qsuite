@@ -9,7 +9,7 @@ use qsuite_jobs::{
     CostPolicy, Job, JobManager, JobStatus, JobsConfig, SubmitMiningJobRequest,
     UpdateSiteSettingsInput,
 };
-use qsuite_research::FactorResearchExt;
+use qsuite_research::{FactorResearchExt, test_support::FactorResearchTestExt};
 use qsuite_storage::config::WorkerServerConfig;
 use qsuite_worker_proto::{ws::*, *};
 use rust_decimal::Decimal;
@@ -1629,6 +1629,7 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
             done: 1,
             total: 99,
             line: "interrupted fold\n".into(),
+            fraction: None,
         }
         .encode()
         .unwrap(),

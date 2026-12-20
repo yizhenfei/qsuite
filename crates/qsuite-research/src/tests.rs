@@ -1,4 +1,4 @@
-use crate::FactorResearchExt;
+use crate::{FactorResearchExt, test_support::FactorResearchTestExt};
 mod distributed_curation;
 use qsuite_eval::*;
 use qsuite_factor_store::*;
@@ -868,7 +868,7 @@ fn curation_defers_collisions_and_resyncs_after_worker_change() {
         session: &'a mut KernelSession<'b>,
         batches: Vec<Vec<i64>>,
         screens: Vec<(u64, usize)>,
-        missed: bool,
+        miss_idx: Option<usize>,
     }
     impl KernelBackend for Failover<'_, '_> {
         fn execute_request(
@@ -886,7 +886,7 @@ fn curation_defers_collisions_and_resyncs_after_worker_change() {
                 }
                 ComputeRequest::CurateScreen(b) => {
                     self.screens.push((b.base_revision, b.added_reps.len()));
-                    if b.base_revision != 0 && !self.missed {
+                    if b.base_revision != 0 && self.miss_idx.is_none() {
                         let out = KernelSession::with_local_cache(
                             self.session.data,
                             self.session.pool,
@@ -896,7 +896,7 @@ fn curation_defers_collisions_and_resyncs_after_worker_change() {
                             out,
                             ComputeResponse::CurationScreened(CurateScreenOutput::NeedsFullSync)
                         ));
-                        self.missed = true;
+                        self.miss_idx = Some(self.screens.len() - 1);
                         return Ok(out);
                     }
                 }
@@ -940,16 +940,24 @@ fn curation_defers_collisions_and_resyncs_after_worker_change() {
             session,
             batches: vec![],
             screens: vec![],
-            missed: false,
+            miss_idx: None,
         };
         opts.batch_size = Some(3);
         s.curate_factors_with_backend(&mut backend, &opts, None)
             .unwrap();
         assert_eq!(backend.batches[0].len(), 3);
         assert!(!backend.batches[0].contains(&ids[1]));
-        assert!(backend.missed, "{:?}", backend.screens);
-        assert_eq!(backend.screens[2].0, 0);
-        assert!(backend.screens[2].1 > 0);
+        assert_eq!(snapshot(), expected);
+        // Now trigger a warm probe on the already-committed logical shards and inject a cold-worker miss.
+        let _extra = expression(s, "open", FactorSource::Manual);
+        opts.mode = CurationRunMode::Incremental;
+        s.curate_factors_with_backend(&mut backend, &opts, None)
+            .unwrap();
+        let idx = backend
+            .miss_idx
+            .unwrap_or_else(|| panic!("expected cache miss: {:?}", backend.screens));
+        assert_eq!(backend.screens[idx + 1].0, 0);
+        assert!(backend.screens[idx + 1].1 > 0);
         assert_eq!(snapshot(), expected);
     });
 }
@@ -1135,7 +1143,7 @@ fn factor_set_backfills_and_resolves_greedy_waves() {
             .unwrap()
             .unwrap();
         assert_eq!(backend.sizes, [128, 64, 64, 128, 64, 64, 2]);
-        assert_eq!(backend.screens, [256, 2]);
+        assert_eq!(backend.screens, [256, 2, 2]);
         assert_eq!(backend.exact, [(255 * 254 / 2, 0), (1, 1)]);
         assert_eq!(result.factor_ids, [1, 2, 3]);
         assert_eq!(

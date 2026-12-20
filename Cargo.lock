@@ -2513,6 +2513,7 @@ dependencies = [
  "qsuite-factor-store",
  "qsuite-factor-types",
  "qsuite-llm-client",
+ "qsuite-mining",
  "qsuite-storage",
  "qsuite-store",
  "qsuite-worker-proto",

@@ -666,3 +666,59 @@ fn sample_filter_uses_only_history_for_gru_replay() {
     config.predict_scope = Some(qsuite_combine::PredictScope::All);
     assert!(score(store, &config)[..100].iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn gru_train_progress_is_monotonic_and_preserves_outputs() {
+    let (_dir, store, dates) = sized_market(100, false);
+    let eval = eval_config(&dates);
+    let config = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        train_window: 10,
+        valid_window: 4,
+        retrain_every: 10,
+        label_horizon: 1,
+        seq_len: 3,
+        gru: GruHyperParams {
+            hidden_size: 4,
+            num_layers: 1,
+            dropout: 0.0,
+            epochs: 5,
+            early_stopping_patience: 1,
+            days_per_batch: 4,
+            seeds: vec![7, 11],
+            device: DevicePreference::Cpu,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let baseline = run_gru_train(&mut DataEngine::new(store.clone()), &[], &eval, &config).unwrap();
+    let mut events = Vec::new();
+    let with_progress = run_gru_train_cancellable_with_progress(
+        &mut DataEngine::new(store),
+        &[],
+        &eval,
+        &config,
+        Some(&qsuite_eval::FingerprintConfig::default()),
+        &AtomicBool::new(false),
+        Some(&mut |p| events.push(p)),
+    )
+    .unwrap();
+    assert_eq!(with_progress.oos_signals.len(), baseline.oos_signals.len());
+    for (a, b) in with_progress.oos_signals.iter().zip(&baseline.oos_signals) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    assert_eq!(events.first().unwrap().phase, GruTrainPhase::Preparing);
+    assert_eq!(events.last().unwrap().phase, GruTrainPhase::Evaluating);
+    assert_eq!(events.last().unwrap().fraction, 1.0);
+    assert!(events.windows(2).all(|w| w[1].fraction >= w[0].fraction));
+    assert!(events.iter().any(|e| e.phase == GruTrainPhase::Training));
+    assert!(events.iter().any(|e| e.phase == GruTrainPhase::Predicting));
+    let total_fs = with_progress.folds.len() * config.gru.seeds.len();
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.phase == GruTrainPhase::Training && e.completed_fold_seeds == total_fs)
+            .count()
+            >= 1
+    );
+}

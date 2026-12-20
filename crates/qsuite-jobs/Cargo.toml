@@ -42,5 +42,9 @@ toml = { workspace = true, features = ["display"] }
 tracing = "0.1"
 ureq.workspace = true
 
+[dev-dependencies]
+qsuite-mining = { workspace = true, features = ["test-support"] }
+qsuite-research = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

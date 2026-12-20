@@ -882,7 +882,7 @@ impl KernelSession<'_> {
         }
         Ok(match request {
             ComputeRequest::RunGruTrain(req) => {
-                RunGruTrain(Box::new(self.run_gru_train(req, stop)?))
+                RunGruTrain(Box::new(self.run_gru_train(req, stop, on_progress)?))
             }
             ComputeRequest::EvalGru(req) => EvalGru(Box::new(self.eval_gru(req, stop)?)),
             ComputeRequest::RunCombine(req) => {
@@ -977,41 +977,52 @@ impl KernelSession<'_> {
             PreparePhase::Sync,
         )?;
         let meta = meta(&view, &eval, &fp);
-        let (results, _) =
-            self.pool
-                .evaluate(jobs, move |(id, s, raw_toml)| -> Result<_, ProtoError> {
-                    let ctx = EvalContext(&view);
-                    if refresh {
-                        let panel = ctx.extract_neutralized_panel(&s, &eval)?;
-                        let fingerprint = ctx.fingerprint_from_panel(&panel, &eval, &fp);
-                        let source =
-                            RecomputedPanelSource::new(view.manifest_id(), &view, &raw_toml);
-                        Ok((
-                            id,
-                            fingerprint,
-                            Some((
-                                check_factor(&s)?.expr_hash,
-                                DedupRankPanel::new(Arc::new(panel)),
-                                source,
-                            )),
-                        ))
-                    } else {
-                        Ok((id, ctx.extract_fingerprint(&s, &eval, &fp)?, None))
-                    }
-                });
+        let (results, _) = self.pool.evaluate_cancellable(
+            jobs,
+            stop,
+            move |(id, s, raw_toml), stop| -> Result<_, ProtoError> {
+                check_stop(stop)?;
+                let ctx = EvalContext(&view);
+                if refresh {
+                    let panel = ctx.extract_neutralized_panel(&s, &eval)?;
+                    check_stop(stop)?;
+                    let fingerprint = ctx.fingerprint_from_panel(&panel, &eval, &fp);
+                    check_stop(stop)?;
+                    let source = RecomputedPanelSource::new(view.manifest_id(), &view, &raw_toml);
+                    Ok((
+                        id,
+                        fingerprint,
+                        Some((
+                            check_factor(&s)?.expr_hash,
+                            DedupRankPanel::new(Arc::new(panel)),
+                            source,
+                        )),
+                    ))
+                } else {
+                    let fingerprint = ctx.extract_fingerprint(&s, &eval, &fp)?;
+                    check_stop(stop)?;
+                    Ok((id, fingerprint, None))
+                }
+            },
+        );
+        check_stop(stop)?;
         let mut blobs = Vec::new();
         let mut fingerprints = Vec::new();
+        let mut stashed = Vec::new();
         for result in results {
             check_stop(stop)?;
             let (id, fp, panel) = result?;
             if let Some((hash, p, source)) = panel {
-                self.stash.lock().put(
-                    (meta.panel_scope.clone(), warmup_days, hash),
-                    p,
-                    Some(source),
-                );
+                stashed.push(((meta.panel_scope.clone(), warmup_days, hash), p, source));
             }
             fingerprints.push((id, WireFingerprint::attach(fp, &mut blobs)?));
+        }
+        check_stop(stop)?;
+        if !stashed.is_empty() {
+            let mut stash = self.stash.lock();
+            for (key, p, source) in stashed {
+                stash.put(key, p, Some(source));
+            }
         }
         Ok(ComputeFingerprintsOutput {
             meta,
@@ -1020,6 +1031,7 @@ impl KernelSession<'_> {
             blobs,
         })
     }
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_candidate(
         pending: &mut PendingCandidate,
         batch: &EvalBatch,
@@ -1028,7 +1040,9 @@ impl KernelSession<'_> {
         universe_avg: f64,
         timing: &mut CandidateTiming,
         probe: bool,
+        stop: &AtomicBool,
     ) -> Result<Option<QualityEvaluation>, ProtoError> {
+        check_stop(stop)?;
         let ctx = batch.context();
         let eval = batch.config();
         let passes = |ic: &qsuite_eval::IcSummary, pool| {
@@ -1048,6 +1062,7 @@ impl KernelSession<'_> {
             pending.raw_rank_ic_mean = report.rank_ic.mean;
             (Some(report), signal)
         };
+        check_stop(stop)?;
         if gate::should_flip_mean(pending.raw_rank_ic_mean, quality_gate) {
             let flipped_toml = negate_factor_toml(&pending.expr_toml)?;
             pending.unflipped_toml = Some(std::mem::replace(&mut pending.expr_toml, flipped_toml));
@@ -1068,6 +1083,7 @@ impl KernelSession<'_> {
                 report = Some(flipped);
                 timing.flipped = Some(run);
             }
+            check_stop(stop)?;
         }
         let Some(report) = report else {
             pending.probe_screened_out = true;
@@ -1077,6 +1093,7 @@ impl KernelSession<'_> {
         timing.probe_simulated = probe;
         let verdict = evaluate_quality_gate(&report, universe_avg, quality_gate);
         let panel_and_fp = if verdict.passed {
+            check_stop(stop)?;
             let start = Instant::now();
             let (ranked, fingerprint) =
                 ctx.dedup_panel_and_fingerprint(&signal, report.config.warmup_days, eval, fp)?;
@@ -1085,6 +1102,7 @@ impl KernelSession<'_> {
         } else {
             None
         };
+        check_stop(stop)?;
         let health = ctx.inspect_signal_health(
             &signal,
             report.config.warmup_days,
@@ -1160,9 +1178,10 @@ impl KernelSession<'_> {
         }
         let peak_reserved_bytes = batch.reserved_bytes();
         check_stop(stop)?;
-        let (results, stats) = self
-            .pool
-            .evaluate(jobs, move |(key_id, candidate_index, mut p)| {
+        let (results, stats) = self.pool.evaluate_cancellable(
+            jobs,
+            stop,
+            move |(key_id, candidate_index, mut p), stop| {
                 let start = Instant::now();
                 let mut timing = CandidateTiming {
                     candidate_index,
@@ -1176,13 +1195,17 @@ impl KernelSession<'_> {
                     universe_avg,
                     &mut timing,
                     probe,
+                    stop,
                 );
                 timing.total_ms = elapsed_ms(start);
                 (key_id, p, timing, result)
-            });
+            },
+        );
+        check_stop(stop)?;
         let mut items = Vec::new();
         let mut blobs = Vec::new();
         let mut timings = Vec::new();
+        let mut stashed = Vec::new();
         for (key_id, p, timing, result) in results {
             check_stop(stop)?;
             timings.push(timing);
@@ -1194,11 +1217,11 @@ impl KernelSession<'_> {
                             &view_for_source,
                             &p.expr_toml,
                         );
-                        self.stash.lock().put(
+                        stashed.push((
                             (meta.panel_scope.clone(), warmup_days, p.checked.expr_hash),
                             panel,
-                            Some(source),
-                        );
+                            source,
+                        ));
                         Some(WireFingerprint::attach(fp, &mut blobs)?)
                     } else {
                         None
@@ -1221,6 +1244,13 @@ impl KernelSession<'_> {
                 raw_rank_ic_mean: p.raw_rank_ic_mean,
                 evaluation,
             });
+        }
+        check_stop(stop)?;
+        if !stashed.is_empty() {
+            let mut stash = self.stash.lock();
+            for (key, panel, source) in stashed {
+                stash.put(key, panel, Some(source));
+            }
         }
         Ok(EvalCandidatesOutput {
             meta,
@@ -1284,25 +1314,37 @@ impl KernelSession<'_> {
                 return Err(ProtoError::Invalid("panel scope"));
             }
             let eval = req.eval.clone();
-            for (pos, key, raw_toml, result) in self
-                .pool
-                .evaluate(missing, move |(pos, key, s, raw_toml)| {
-                    (
-                        pos,
-                        key,
-                        raw_toml,
-                        EvalContext(&ctx).extract_dedup_panel(&s, &eval),
-                    )
-                })
-                .0
-            {
+            let (rows, _) = self.pool.evaluate_cancellable(
+                missing,
+                stop,
+                move |(pos, key, s, raw_toml), stop| {
+                    if let Err(e) = check_stop(stop) {
+                        return (pos, key, raw_toml, Err(e));
+                    }
+                    let res = EvalContext(&ctx)
+                        .extract_dedup_panel(&s, &eval)
+                        .map_err(ProtoError::from);
+                    (pos, key, raw_toml, res)
+                },
+            );
+            check_stop(stop)?;
+            let mut stashed = Vec::new();
+            for (pos, key, raw_toml, result) in rows {
+                check_stop(stop)?;
                 let p = result?;
                 let source = self
                     .data
                     .resident_view()
                     .map(|v| RecomputedPanelSource::new(v.manifest_id(), v, &raw_toml));
-                self.stash.lock().put(key, p.clone(), source);
+                stashed.push((key, p.clone(), source));
                 panels.insert(pos, p);
+            }
+            check_stop(stop)?;
+            if !stashed.is_empty() {
+                let mut stash = self.stash.lock();
+                for (key, p, source) in stashed {
+                    stash.put(key, p, source);
+                }
             }
         }
         if panels.len() != req.candidates.len() {
@@ -1367,13 +1409,24 @@ impl KernelSession<'_> {
                     PreparePhase::Replacement,
                 )?;
                 let eval = req.eval.clone();
-                for (id, r) in self
-                    .pool
-                    .evaluate(jobs, move |(id, s)| {
-                        (id, EvalContext(&view).evaluate(&s, &eval))
-                    })
-                    .0
-                {
+                let (rows, _) = self.pool.evaluate_cancellable(
+                    jobs,
+                    stop,
+                    move |(id, s), stop| -> (i64, Result<FactorEvalReport, ProtoError>) {
+                        if let Err(e) = check_stop(stop) {
+                            return (id, Err(e));
+                        }
+                        (
+                            id,
+                            EvalContext(&view)
+                                .evaluate(&s, &eval)
+                                .map_err(ProtoError::from),
+                        )
+                    },
+                );
+                check_stop(stop)?;
+                for (id, r) in rows {
+                    check_stop(stop)?;
                     let p = r?.portfolio;
                     out.replacement_portfolios
                         .insert(id, (p.fitness, p.two_sided_turnover));
@@ -2074,5 +2127,130 @@ mod broker_tests {
         let lgbm_120 = estimate_factor_signal_bytes(&lgbm_source(120), eval_days, 100);
         assert!(lgbm_58 > 0);
         assert!(lgbm_120 > lgbm_58);
+    }
+
+    #[test]
+    fn cancelling_fingerprints_and_candidates_returns_cancelled_without_partial_stash() {
+        use qsuite_core::{
+            Board, DailyBar, RiskStatus, SecurityId, SecurityInfo, TradeDate, TradeStatus,
+            TradingCalendar,
+        };
+        use qsuite_store::DataStore;
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::new(dir.path());
+        let mut dates: Vec<TradeDate> = vec!["1990-12-19".parse().unwrap()];
+        dates.extend((0..10).map(|d| {
+            format!("2024-01-{:02}", 2 + d)
+                .parse::<TradeDate>()
+                .unwrap()
+        }));
+        let securities: Vec<_> = (1..=4)
+            .map(|i| {
+                let sec: SecurityId = format!("{:06}.SH", 600000 + i).parse().unwrap();
+                SecurityInfo::stock(sec, Board::Main, format!("S{i}"), dates[1], None).unwrap()
+            })
+            .collect();
+        let mut bars = Vec::new();
+        for s in &securities {
+            for &date in &dates[1..] {
+                let open = rust_decimal::Decimal::from(10);
+                let close = rust_decimal::Decimal::from(11);
+                bars.push(DailyBar {
+                    security_id: s.security_id,
+                    trade_date: date,
+                    open,
+                    high: close,
+                    low: open,
+                    close,
+                    pre_close: open,
+                    volume: 1000,
+                    amount: rust_decimal::Decimal::from(100_000),
+                    has_price_limit: false,
+                    limit_up: rust_decimal::Decimal::ZERO,
+                    limit_down: rust_decimal::Decimal::ZERO,
+                    trade_status: TradeStatus::Trading,
+                    risk_status: RiskStatus::Normal,
+                });
+            }
+        }
+        store
+            .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+            .unwrap();
+        store.publish_security_info(&securities).unwrap();
+        store
+            .publish_market_tables(&[], &BTreeMap::from([(2024, bars)]), true)
+            .unwrap();
+        let shared = Arc::new(SharedDataEngine::new(store));
+        let pool = Arc::new(ComputePool::new(1));
+        let kernel = ComputeKernel::new(shared, pool, Arc::new(DedupPanelCache::new(0)));
+        let mut eval = EvalConfig::new(dates[3]);
+        eval.end = Some(*dates.last().unwrap());
+        eval.universe = qsuite_eval::UniverseSpec::AllStock;
+        eval.min_list_days = 0;
+        let stop = AtomicBool::new(true);
+        let fp_req = ComputeRequest::RefreshFingerprints(RefreshFingerprintsBatch {
+            eval: eval.clone(),
+            fp: FingerprintConfig::default(),
+            warmup_days: 0,
+            items: vec![
+                (1, "name = \"f1\"\nexpr = \"close\"\n".into()),
+                (2, "name = \"f2\"\nexpr = \"open\"\n".into()),
+            ],
+        });
+        assert!(matches!(
+            kernel.execute(fp_req, &stop),
+            Err(ProtoError::Cancelled)
+        ));
+        assert!(kernel.stash.lock().entries.is_empty());
+        let cand_req = ComputeRequest::EvalCandidates(EvalCandidatesBatch {
+            eval,
+            fp: FingerprintConfig::default(),
+            quality_gate: QualityGateConfig::default(),
+            warmup_days: 0,
+            probe: false,
+            extra_fields: vec![],
+            items: vec![
+                EvalCandidateItem {
+                    key_id: 1,
+                    candidate_index: 0,
+                    expr_toml: "name = \"c1\"\nexpr = \"close\"\n".into(),
+                    unflipped_toml: None,
+                },
+                EvalCandidateItem {
+                    key_id: 2,
+                    candidate_index: 1,
+                    expr_toml: "name = \"c2\"\nexpr = \"open\"\n".into(),
+                    unflipped_toml: None,
+                },
+            ],
+        });
+        assert!(matches!(
+            kernel.execute(cand_req, &stop),
+            Err(ProtoError::Cancelled)
+        ));
+        assert!(kernel.stash.lock().entries.is_empty());
+
+        // Verify mid-batch early abort: item 0 flips stop=true so remaining items never run.
+        let mid_stop = AtomicBool::new(false);
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ran_cb = ran.clone();
+        let (results, _) = ComputePool::new(1).evaluate_cancellable(
+            vec![1usize, 2, 3, 4],
+            &mid_stop,
+            move |i, s| {
+                check_stop(s)?;
+                ran_cb.fetch_add(1, Ordering::AcqRel);
+                if i == 1 {
+                    s.store(true, Ordering::Release);
+                }
+                Ok::<_, ProtoError>(i)
+            },
+        );
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r, Err(ProtoError::Cancelled)))
+        );
+        assert_eq!(ran.load(Ordering::Acquire), 1);
     }
 }

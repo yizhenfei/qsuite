@@ -71,11 +71,16 @@ impl KernelSession<'_> {
             || stop.load(Ordering::Acquire),
             Some(&mut |event| {
                 if let Some(callback) = &mut progress {
+                    #[allow(clippy::float_arithmetic, reason = "progress fraction ratio")]
+                    let fraction = (event.total_folds > 0).then(|| {
+                        (event.done_folds as f64 / event.total_folds as f64).clamp(0.0, 1.0)
+                    });
                     callback(KernelProgress {
                         stage: None,
                         done: event.done_folds,
                         total: event.total_folds,
                         line: event.line,
+                        fraction,
                     });
                 }
             }),

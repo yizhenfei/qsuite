@@ -59,6 +59,8 @@ pub struct WorkerTelemetry {
     pub cas_disk_used_mb: u64,
     pub warm_scopes: Vec<String>,
     #[serde(default)]
+    pub request_progress: BTreeMap<u64, f64>,
+    #[serde(default)]
     pub cached_plugins: Vec<String>,
     #[serde(default)]
     pub plugin_cache_hits: u64,
@@ -225,6 +227,18 @@ impl WorkerCapabilities {
             self.strategy_sdk_fingerprint = None;
         }
         self
+    }
+    pub fn supports_ordered_item(&self, item: &crate::OrderedItemSpec) -> bool {
+        self.compute_kinds.contains(&item.kind)
+            && match item.required_gru_backend {
+                Some(req_gpu) => self.gru_backend == req_gpu,
+                None => true,
+            }
+            && match &item.required_target_abi {
+                Some(abi) => self.target_abi == *abi,
+                None => true,
+            }
+            && (!item.requires_lightgbm || self.lightgbm_available)
     }
     pub fn supports(&self, req: &ComputeRequest) -> bool {
         self.compute_kinds.contains(&req.kind())
@@ -419,6 +433,8 @@ pub enum WorkerToMaster {
         done: usize,
         total: usize,
         line: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fraction: Option<f64>,
     },
     Draining,
 }
@@ -429,6 +445,8 @@ pub struct KernelProgress {
     pub done: usize,
     pub total: usize,
     pub line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

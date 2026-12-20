@@ -1,6 +1,6 @@
 use super::*;
 use super::{
-    batch::{Input, result_size},
+    batch::{Input, OrderedStreamInput, result_size},
     scheduler::{Attempt, ComputeBatch, CostBucket},
 };
 use qsuite_mining::ComputeBackend;
@@ -14,6 +14,7 @@ struct ChunkLease {
     cluster: Arc<WorkerCluster>,
     batch_id: u64,
     bytes: usize,
+    ordered_end: Option<usize>,
 }
 impl Drop for ChunkLease {
     fn drop(&mut self) {
@@ -21,6 +22,10 @@ impl Drop for ChunkLease {
         if let Some(b) = scheduler.batches.get_mut(&self.batch_id) {
             b.bytes = b.bytes.saturating_sub(self.bytes);
             b.buffered_result_bytes = b.buffered_result_bytes.saturating_sub(self.bytes);
+            if let Some(end) = self.ordered_end {
+                b.buffered_result_count = b.buffered_result_count.saturating_sub(1);
+                b.delivered = b.delivered.max(end);
+            }
         }
         self.cluster.updates.send_replace(());
     }
@@ -28,6 +33,29 @@ impl Drop for ChunkLease {
 
 type StreamChunk = Result<(Range<usize>, u64, ComputeResponse, ChunkLease), ProtoError>;
 type ReadyChunks = BTreeMap<usize, (usize, u64, usize, ComputeResponse)>;
+
+struct TaggedProgress {
+    idx: usize,
+    progress: KernelProgress,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum OrderedEvent {
+    Progress(TaggedProgress),
+    Chunk(StreamChunk),
+    NeedMore(usize),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ProducerMsg {
+    Item {
+        idx: usize,
+        req: ComputeRequest,
+        bytes: usize,
+    },
+    Error(ProtoError),
+    Done,
+}
 
 struct Ticket(Arc<WorkerCluster>, u64);
 impl Drop for Ticket {
@@ -271,6 +299,7 @@ impl Dispatch {
         input: Arc<Input>,
         pinned_worker: Option<u64>,
         streaming: bool,
+        screen_group: Option<u64>,
     ) -> Result<Ticket, ProtoError> {
         if input.bytes > 4 * MAX_MESSAGE_BYTES {
             return Err(ProtoError::TooLarge);
@@ -285,7 +314,18 @@ impl Dispatch {
             self.check_pinned(pinned_worker)?;
             {
                 let mut scheduler = cluster.scheduler.lock().unwrap();
-                if scheduler.fits(self.workload, input.bytes, true) {
+                let mut fits_bytes = input.bytes;
+                let mut count_new = true;
+                if let Some(group) = screen_group
+                    && scheduler
+                        .batches
+                        .values()
+                        .any(|b| b.task_id == self.workload && b.screen_group == Some(group))
+                {
+                    count_new = false;
+                    fits_bytes = input.bytes;
+                }
+                if scheduler.fits(self.workload, fits_bytes, count_new) {
                     scheduler.submit(
                         ComputeBatch {
                             task_id: self.workload,
@@ -302,6 +342,9 @@ impl Dispatch {
                             streaming,
                             backpressure_paused: false,
                             buffered_result_bytes: 0,
+                            buffered_result_count: 0,
+                            delivered: 0,
+                            screen_group,
                             input,
                         },
                         priority,
@@ -382,11 +425,15 @@ impl Dispatch {
                     n.usable(local)
                         && n.hello.memory_limit_mb > a.memory
                         && !n.telemetry.memory_pressure
-                        && n.hello.capabilities.supports(&batch.input.payload)
+                        && if let Some(spec) = batch.input.ordered_spec(c.range.start) {
+                            n.hello.capabilities.supports_ordered_item(&spec)
+                        } else {
+                            n.hello.capabilities.supports(&batch.input.payload)
+                        }
                 })
             };
             tracing::warn!(task_id = ?self.workload.task_id(), worker = a.worker,
-                kind = ?batch.input.payload.kind(), range = ?c.range, attempt = c.failures,
+                kind = ?batch.input.kind(), range = ?c.range, attempt = c.failures,
                 split = mid.is_some() && !try_larger, %error, "worker rejected chunk");
             if !try_larger && let Some(mid) = mid {
                 batch.retry_smaller(c, mid);
@@ -466,10 +513,18 @@ impl Dispatch {
         {
             return Err(ProtoError::TooLarge);
         }
+        let freed_input = if input.is_ordered() {
+            input.release_ordered_item(a.chunk.range.start)
+        } else {
+            0
+        };
         let b = scheduler.batches.get_mut(&a.batch_id).unwrap();
-        b.bytes += bytes;
+        b.bytes = b.bytes.saturating_sub(freed_input).saturating_add(bytes);
         if b.streaming {
             b.buffered_result_bytes += bytes;
+            if input.is_ordered() {
+                b.buffered_result_count += 1;
+            }
         }
         if stats.completed_units > 0
             && stats.completed_units == response.completed_units(input.work_units)
@@ -494,7 +549,9 @@ impl Dispatch {
         state: &mut WorkerWait,
         pinned_worker: Option<u64>,
         payload: Option<&ComputeRequest>,
+        ordered_spec: Option<&OrderedItemSpec>,
         waiting_for_memory: bool,
+        waiting_for_backoff: bool,
     ) -> Result<bool, ProtoError> {
         let cluster = &self.cluster;
         loop {
@@ -515,7 +572,12 @@ impl Dispatch {
                         && screen.as_ref().is_none_or(|eligible| eligible(n))
                     {
                         online = true;
-                        if payload.is_none_or(|req| n.hello.capabilities.supports(req)) {
+                        let ok = if let Some(spec) = ordered_spec {
+                            n.hello.capabilities.supports_ordered_item(spec)
+                        } else {
+                            payload.is_none_or(|req| n.hello.capabilities.supports(req))
+                        };
+                        if ok {
                             capable = true;
                         }
                     }
@@ -553,23 +615,30 @@ impl Dispatch {
                 && (online
                     || (cluster.cloud_enabled.load(Ordering::Acquire)
                         && (cluster.local_limit() == 0 || state.startup_failed)))
-                && let Some(payload) = payload
             {
-                if let ComputeRequest::RunBacktest(r) = payload {
-                    return Err(ProtoError::AbiMismatch(format!(
-                        "no qworker matches backtest plugin ABI {}",
-                        r.plugin_target_abi
+                if let Some(payload) = payload {
+                    if let ComputeRequest::RunBacktest(r) = payload {
+                        return Err(ProtoError::AbiMismatch(format!(
+                            "no qworker matches backtest plugin ABI {}",
+                            r.plugin_target_abi
+                        )));
+                    }
+                    return Err(ProtoError::CapabilityUnavailable(format!(
+                        "no qworker supports {:?}{}",
+                        payload.kind(),
+                        if payload.requires_lightgbm() {
+                            " with LightGBM"
+                        } else {
+                            ""
+                        }
                     )));
                 }
-                return Err(ProtoError::CapabilityUnavailable(format!(
-                    "no qworker supports {:?}{}",
-                    payload.kind(),
-                    if payload.requires_lightgbm() {
-                        " with LightGBM"
-                    } else {
-                        ""
-                    }
-                )));
+                if let Some(spec) = ordered_spec {
+                    return Err(ProtoError::CapabilityUnavailable(format!(
+                        "no qworker supports {:?}",
+                        spec.kind
+                    )));
+                }
             }
             if !online && self.drain.load(Ordering::Acquire) {
                 return Err(ProtoError::Cancelled);
@@ -578,6 +647,8 @@ impl Dispatch {
                 Some("worker")
             } else if waiting_for_memory {
                 Some("memory")
+            } else if waiting_for_backoff {
+                Some("backoff")
             } else {
                 None
             };
@@ -586,66 +657,16 @@ impl Dispatch {
         }
     }
 
-    async fn screen_nodes(
-        &mut self,
-        stop: &AtomicBool,
-    ) -> Result<Vec<ScreenShardNode>, ProtoError> {
-        let mut updates = self.cluster.updates();
-        self.epoch = Some(self.context()?.0);
-        let mut state = self.worker_wait();
-        loop {
-            if stop.load(Ordering::Acquire) {
-                return Err(ProtoError::Cancelled);
-            }
-            self.epoch = Some(self.context()?.0);
-            if self.workers_ready(&mut state, None, None, false).await? {
-                let nodes = self.cluster.nodes.lock().unwrap();
-                let local = self.cluster.local_limit() > 0;
-                let eligible = dedup_workers(&nodes, local, ComputeKind::CurateScreen);
-                let shards: Vec<_> = nodes
-                    .iter()
-                    .filter(|(_, n)| eligible(n))
-                    .map(|(&worker_id, n)| {
-                        let memory_limit_mb = n.hello.memory_limit_mb.max(512);
-                        let safe_limit_mb = if n.telemetry.memory_safe_limit_mb > 0 {
-                            n.telemetry.memory_safe_limit_mb
-                        } else {
-                            memory_limit_mb
-                        };
-                        let dedup_cache_budget_bytes = screen_cache_budget_bytes(
-                            n.hello.dedup_cache_limit_mb.saturating_mul(1024 * 1024),
-                            safe_limit_mb,
-                            n.telemetry.memory_pressure,
-                        );
-                        ScreenShardNode {
-                            worker_id,
-                            memory_limit_mb,
-                            dedup_cache_budget_bytes,
-                        }
-                    })
-                    .collect();
-                if !shards.is_empty() {
-                    return Ok(shards);
-                }
-                if nodes.values().any(|n| n.usable(local)) {
-                    return Err(ProtoError::CapabilityUnavailable(
-                        "no qworker supports CurateScreen".into(),
-                    ));
-                }
-            }
-            let _ = timeout(Duration::from_millis(100), updates.changed()).await;
-        }
-    }
-
     async fn run(
         &mut self,
         input: Arc<Input>,
         pinned_worker: Option<u64>,
+        screen_group: Option<u64>,
         stream: Option<&mpsc::Sender<StreamChunk>>,
         progress: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<(Ticket, Vec<(u64, ComputeResponse)>), ProtoError> {
         let ticket = self
-            .admit(input.clone(), pinned_worker, stream.is_some())
+            .admit(input.clone(), pinned_worker, stream.is_some(), screen_group)
             .await?;
         let mut delivered = 0;
         let mut ordered = Vec::new();
@@ -674,6 +695,7 @@ impl Dispatch {
                         cluster: cluster.clone(),
                         batch_id: ticket.1,
                         bytes,
+                        ordered_end: None,
                     };
                     accounting.flush();
                     let _bp = BackpressureGuard::enter(cluster, ticket.1);
@@ -684,10 +706,15 @@ impl Dispatch {
                     ordered.push((worker, response));
                 }
             }
-            let (pending, waiting_for_memory) = {
+            let now = Instant::now();
+            let (pending, waiting_for_memory, waiting_for_backoff) = {
                 let s = cluster.scheduler.lock().unwrap();
                 let b = &s.batches[&ticket.1];
-                (b.pending(), b.waiting_for_memory())
+                (
+                    b.pending(),
+                    b.waiting_for_memory(),
+                    b.waiting_for_backoff(now),
+                )
             };
             if !pending && tasks.is_empty() {
                 self.context()?;
@@ -704,7 +731,9 @@ impl Dispatch {
                     &mut state,
                     pinned_worker,
                     Some(&input.payload),
+                    None,
                     waiting_for_memory,
+                    waiting_for_backoff,
                 )
                 .await?;
                 if let Some((a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
@@ -733,6 +762,305 @@ impl Dispatch {
                 Some(done)=tasks.join_next()=>self.complete(done.map_err(std::io::Error::other)?,&input,&mut output,&mut accounting)?,
                 _=updates.changed()=>{},
                 _=tokio::time::sleep(Duration::from_millis(100)),if pending=>{},
+            }
+        }
+    }
+
+    async fn run_ordered(
+        &mut self,
+        input: Arc<Input>,
+        mut producer_rx: mpsc::Receiver<ProducerMsg>,
+        events_tx: mpsc::Sender<OrderedEvent>,
+    ) -> Result<(), ProtoError> {
+        let total = input.len();
+        let kind = input.kind();
+        let ticket = self.admit(input.clone(), None, true, None).await?;
+        let mut delivered = 0usize;
+        let cluster = &self.cluster;
+        let mut updates = cluster.updates();
+        let mut tasks = JoinSet::<AttemptResult>::new();
+        let mut progress_tasks = JoinSet::<()>::new();
+        let mut output = BTreeMap::new();
+        let mut accounting = self.accounting(kind);
+        let mut state = self.worker_wait();
+        let mut producer_closed = false;
+        let mut requested_up_to = 0usize;
+        let mut item_errors = BTreeMap::<usize, ProtoError>::new();
+        let mut active_attempts = HashMap::<usize, u64>::new();
+        let lookahead_want = {
+            let nodes = cluster.nodes.lock().unwrap();
+            let local = cluster.local_limit() > 0;
+            nodes
+                .values()
+                .filter(|n| n.usable(local))
+                .map(Node::effective_threads)
+                .sum::<usize>()
+                .saturating_mul(2)
+                .clamp(2, 64)
+        };
+        if total > 0 {
+            let first_want = lookahead_want.min(total);
+            requested_up_to = first_want;
+            let _ = events_tx.send(OrderedEvent::NeedMore(first_want)).await;
+        }
+        loop {
+            while let Ok(msg) = producer_rx.try_recv() {
+                match msg {
+                    ProducerMsg::Item { idx, req, bytes } => {
+                        let work_units = req.estimated_units().max(1);
+                        let mut scheduler = cluster.scheduler.lock().unwrap();
+                        if let Some(ordered) = &input.ordered {
+                            let mut guard = ordered.lock().unwrap();
+                            guard.ready.insert(idx, (req, bytes));
+                            if idx + 1 > guard.enqueued {
+                                guard.enqueued = idx + 1;
+                            }
+                        }
+                        if let Some(b) = scheduler.batches.get_mut(&ticket.1) {
+                            b.bytes = b.bytes.saturating_add(bytes);
+                        }
+                        scheduler.debit_forecast_item(
+                            self.workload,
+                            self.epoch.unwrap_or(0),
+                            kind,
+                            work_units,
+                            1,
+                        );
+                        cluster.updates.send_replace(());
+                    }
+                    ProducerMsg::Error(e) => {
+                        return Err(e);
+                    }
+                    ProducerMsg::Done => {
+                        producer_closed = true;
+                        if let Some(ordered) = &input.ordered {
+                            ordered.lock().unwrap().closed = true;
+                        }
+                    }
+                }
+            }
+            while let Some(done) = tasks.try_join_next() {
+                let done = done.map_err(std::io::Error::other)?;
+                let idx = done.0.chunk.range.start;
+                let attempt_id = done.0.attempt_id;
+                let is_fatal_cancel = matches!(
+                    &done.1,
+                    Ok(Ok((Err(e), _))) if e.kind == ErrorKind::Cancelled
+                );
+                if active_attempts.get(&idx) == Some(&attempt_id) {
+                    active_attempts.remove(&idx);
+                }
+                if let Err(err) = self.complete(done, &input, &mut output, &mut accounting) {
+                    if matches!(err, ProtoError::Cancelled) || is_fatal_cancel {
+                        return Err(ProtoError::Cancelled);
+                    }
+                    let freed = input.release_ordered_item(idx);
+                    if let Some(b) = cluster.scheduler.lock().unwrap().batches.get_mut(&ticket.1) {
+                        b.bytes = b.bytes.saturating_sub(freed);
+                    }
+                    item_errors.insert(idx, err);
+                }
+            }
+            while progress_tasks.try_join_next().is_some() {}
+
+            loop {
+                if let Some((end, worker, bytes, response)) = output.remove(&delivered) {
+                    let start = std::mem::replace(&mut delivered, end);
+                    let lease = ChunkLease {
+                        cluster: cluster.clone(),
+                        batch_id: ticket.1,
+                        bytes,
+                        ordered_end: Some(end),
+                    };
+                    accounting.flush();
+                    let _bp = BackpressureGuard::enter(cluster, ticket.1);
+                    events_tx
+                        .send(OrderedEvent::Chunk(Ok((
+                            start..end,
+                            worker,
+                            response,
+                            lease,
+                        ))))
+                        .await
+                        .map_err(|_| ProtoError::Cancelled)?;
+                } else if let Some(err) = item_errors.remove(&delivered) {
+                    let start = delivered;
+                    delivered += 1;
+                    if let Some(b) = cluster.scheduler.lock().unwrap().batches.get_mut(&ticket.1) {
+                        b.delivered = b.delivered.max(delivered);
+                    }
+                    events_tx
+                        .send(OrderedEvent::Chunk(Err(err)))
+                        .await
+                        .map_err(|_| ProtoError::Cancelled)?;
+                    let _ = start;
+                } else {
+                    break;
+                }
+            }
+
+            if !producer_closed && requested_up_to < total {
+                let dynamic_want = {
+                    let nodes = cluster.nodes.lock().unwrap();
+                    let local = cluster.local_limit() > 0;
+                    let slots = nodes
+                        .values()
+                        .filter(|n| n.usable(local))
+                        .map(Node::effective_threads)
+                        .sum::<usize>();
+                    delivered
+                        .saturating_add(slots.saturating_mul(2).clamp(2, 64))
+                        .min(total)
+                };
+                if dynamic_want > requested_up_to {
+                    requested_up_to = dynamic_want;
+                    let _ = events_tx.send(OrderedEvent::NeedMore(dynamic_want)).await;
+                }
+            }
+
+            let now = Instant::now();
+            let (pending, waiting_for_memory, waiting_for_backoff, next_spec) = {
+                let s = cluster.scheduler.lock().unwrap();
+                let b = &s.batches[&ticket.1];
+                let idx = b
+                    .retries
+                    .iter()
+                    .min_by_key(|c| c.range.start)
+                    .map_or(b.cursor, |c| c.range.start);
+                (
+                    b.pending(),
+                    b.waiting_for_memory(),
+                    b.waiting_for_backoff(now),
+                    b.input.ordered_spec(idx),
+                )
+            };
+            if delivered >= total || (!pending && tasks.is_empty() && producer_closed) {
+                self.context()?;
+                if delivered != total {
+                    return Err(ProtoError::Invalid("incomplete ordered stream"));
+                }
+                return Ok(());
+            }
+            if *cluster.closing.borrow() {
+                return Err(ProtoError::Cancelled);
+            }
+            if pending {
+                self.workers_ready(
+                    &mut state,
+                    None,
+                    None,
+                    next_spec.as_ref(),
+                    waiting_for_memory,
+                    waiting_for_backoff,
+                )
+                .await?;
+                let (ptx, mut prx) = mpsc::unbounded_channel();
+                if let Some((a, rx)) = cluster.allocate(ticket.1, Some(ptx))? {
+                    state.set(None);
+                    let idx = a.chunk.range.start;
+                    let attempt_id = a.attempt_id;
+                    active_attempts.insert(idx, attempt_id);
+                    if let Err(e) = self.send(&input, &a) {
+                        active_attempts.remove(&idx);
+                        if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
+                            n.complete(a.req_id, cluster.grace);
+                            cluster.updates.send_replace(());
+                        }
+                        return Err(e);
+                    }
+                    let tx_prog = events_tx.clone();
+                    let sched_cluster = cluster.clone();
+                    let batch_id = ticket.1;
+                    progress_tasks.spawn(async move {
+                        while let Some(progress) = prx.recv().await {
+                            let still_active = sched_cluster
+                                .scheduler
+                                .lock()
+                                .unwrap()
+                                .batches
+                                .get(&batch_id)
+                                .is_some_and(|b| b.active.contains_key(&attempt_id));
+                            if !still_active {
+                                break;
+                            }
+                            if tx_prog
+                                .send(OrderedEvent::Progress(TaggedProgress { idx, progress }))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    let deadline = a.deadline;
+                    #[cfg(test)]
+                    let deadline = self.timeout.take().map_or(deadline, |d| Instant::now() + d);
+                    tasks.spawn(async move {
+                        let reply = tokio::time::timeout_at(deadline.into(), rx).await;
+                        (a, reply)
+                    });
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+            }
+            tokio::select! {
+                Some(msg) = producer_rx.recv(), if !producer_closed => {
+                    match msg {
+                        ProducerMsg::Item { idx, req, bytes } => {
+                            let work_units = req.estimated_units().max(1);
+                            let mut scheduler = cluster.scheduler.lock().unwrap();
+                            if let Some(ordered) = &input.ordered {
+                                let mut guard = ordered.lock().unwrap();
+                                guard.ready.insert(idx, (req, bytes));
+                                if idx + 1 > guard.enqueued {
+                                    guard.enqueued = idx + 1;
+                                }
+                            }
+                            if let Some(b) = scheduler.batches.get_mut(&ticket.1) {
+                                b.bytes = b.bytes.saturating_add(bytes);
+                            }
+                            scheduler.debit_forecast_item(
+                                self.workload,
+                                self.epoch.unwrap_or(0),
+                                kind,
+                                work_units,
+                                1,
+                            );
+                            cluster.updates.send_replace(());
+                        }
+                        ProducerMsg::Error(e) => return Err(e),
+                        ProducerMsg::Done => {
+                            producer_closed = true;
+                            if let Some(ordered) = &input.ordered {
+                                ordered.lock().unwrap().closed = true;
+                            }
+                        }
+                    }
+                }
+                Some(done) = tasks.join_next() => {
+                    let done = done.map_err(std::io::Error::other)?;
+                    let idx = done.0.chunk.range.start;
+                    let attempt_id = done.0.attempt_id;
+                    let is_fatal_cancel = matches!(
+                        &done.1,
+                        Ok(Ok((Err(e), _))) if e.kind == ErrorKind::Cancelled
+                    );
+                    if active_attempts.get(&idx) == Some(&attempt_id) {
+                        active_attempts.remove(&idx);
+                    }
+                    if let Err(err) = self.complete(done, &input, &mut output, &mut accounting) {
+                        if matches!(err, ProtoError::Cancelled) || is_fatal_cancel {
+                            return Err(ProtoError::Cancelled);
+                        }
+                        let freed = input.release_ordered_item(idx);
+                        if let Some(b) = cluster.scheduler.lock().unwrap().batches.get_mut(&ticket.1) {
+                            b.bytes = b.bytes.saturating_sub(freed);
+                        }
+                        item_errors.insert(idx, err);
+                    }
+                }
+                _ = updates.changed() => {},
+                _ = tokio::time::sleep(Duration::from_millis(100)), if pending => {},
             }
         }
     }
@@ -936,7 +1264,7 @@ impl ClusterComputeBackend {
         let input = Arc::new(Input::new(req, self.dispatch.manifest.clone())?);
         let (_ticket, results) = self
             .dispatch
-            .run(input.clone(), pinned_worker, None, progress_tx)
+            .run(input.clone(), pinned_worker, None, None, progress_tx)
             .await?;
         let mut best = 0;
         let mut responses = Vec::new();
@@ -1093,7 +1421,7 @@ impl ClusterComputeBackend {
         &mut self,
         input: Input,
         stop: &AtomicBool,
-        on_chunk: &mut ChunkCallback<'_>,
+        on_chunk: &mut StreamChunkCallback<'_>,
     ) -> Result<(), ProtoError> {
         if self.finalized {
             self.finalized = false;
@@ -1115,7 +1443,10 @@ impl ClusterComputeBackend {
             let mut cancel = self.cancel.clone();
             handle.spawn(async move {
                 let work = async {
-                    if let Err(error) = dispatch.run(Arc::new(input), None, Some(&tx), None).await {
+                    if let Err(error) = dispatch
+                        .run(Arc::new(input), None, None, Some(&tx), None)
+                        .await
+                    {
                         let _ = tx.send(Err(error)).await;
                     }
                 };
@@ -1129,9 +1460,9 @@ impl ClusterComputeBackend {
                 };
                 tokio::select! {
                     biased;
-                    _=aborted=>{},
-                    Ok(_)=cancel.wait_for(|v|*v)=>{},
-                    _=work=>{}
+                    _ = aborted => {},
+                    Ok(_) = cancel.wait_for(|v| *v) => {},
+                    _ = work => {}
                 }
             })
         };
@@ -1139,12 +1470,14 @@ impl ClusterComputeBackend {
         let mut best = 0;
         let mut delivered = 0;
         let result = loop {
-            let next=handle.block_on(async{
-                tokio::select!{
+            if stop.load(Ordering::Acquire) {
+                break Err(ProtoError::Cancelled);
+            }
+            let next = handle.block_on(async {
+                tokio::select! {
                     biased;
-                    Ok(_)=cancel.wait_for(|v|*v)=>Err(ProtoError::Cancelled),
-                    _=async{while !stop.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err(ProtoError::Cancelled),
-                    chunk=rx.recv()=>chunk.transpose(),
+                    Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                    chunk = rx.recv() => chunk.transpose(),
                 }
             });
             match next {
@@ -1157,10 +1490,12 @@ impl ClusterComputeBackend {
                 Ok(Some((range, worker, out, lease))) => {
                     self.observe_response(worker, &out, &mut best);
                     delivered = range.end;
-                    if let Err(e) = on_chunk(self, range, out) {
-                        break Err(e);
-                    }
                     drop(lease);
+                    match on_chunk(self, range, Ok(out)) {
+                        Ok(StreamDecision::Continue) => {}
+                        Ok(StreamDecision::Stop) => break Ok(()),
+                        Err(e) => break Err(e),
+                    }
                 }
             }
         };
@@ -1168,6 +1503,181 @@ impl ClusterComputeBackend {
         notify.notify_waiters();
         drop(rx);
         let joined = handle.block_on(producer);
+        result.and_then(|()| joined.map_err(|e| ProtoError::Io(std::io::Error::other(e))))
+    }
+
+    fn execute_ordered_stream(
+        &mut self,
+        source: &mut dyn OrderedRequestSource,
+        mut on_progress: Option<&mut OrderedProgressCallback<'_>>,
+        stop: &AtomicBool,
+        on_chunk: &mut StreamChunkCallback<'_>,
+    ) -> Result<(), ProtoError> {
+        let total = source.len();
+        if total == 0 {
+            return Ok(());
+        }
+        if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+            return Err(ProtoError::Cancelled);
+        }
+        self.ensure_manifest_pinned()?;
+        if self.finalized {
+            self.finalized = false;
+            self.touched.clear();
+        }
+        self.dispatch.epoch = Some(self.dispatch.context()?.0);
+        let specs: Vec<OrderedItemSpec> = (0..total).map(|i| source.item_spec(i)).collect();
+        let input = Arc::new(Input::ordered(
+            source.kind(),
+            specs,
+            self.dispatch.manifest.clone(),
+        ));
+        let mut dispatch = self.dispatch.clone();
+        let handle = self
+            .runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current);
+        let (prod_tx, prod_rx) = mpsc::channel::<ProducerMsg>(64);
+        let (ev_tx, mut ev_rx) = mpsc::channel::<OrderedEvent>(64);
+        let abort = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let coordinator = {
+            let abort = abort.clone();
+            let notify = notify.clone();
+            let mut cancel = self.cancel.clone();
+            let ev_tx = ev_tx.clone();
+            handle.spawn(async move {
+                let work = async {
+                    if let Err(err) = dispatch.run_ordered(input, prod_rx, ev_tx.clone()).await {
+                        let _ = ev_tx.send(OrderedEvent::Chunk(Err(err))).await;
+                    }
+                };
+                let aborted = async {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !abort.load(Ordering::Acquire) {
+                        notified.await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = aborted => {},
+                    Ok(_) = cancel.wait_for(|v| *v) => {},
+                    _ = work => {}
+                }
+            })
+        };
+        drop(ev_tx);
+
+        let mut next_build = 0usize;
+        let mut want_build = 0usize;
+        let mut produced_bytes_window = 0usize;
+        let mut delivered = 0usize;
+        let mut best = 0usize;
+        let mut cancel = self.cancel.clone();
+        let mut producer_done = false;
+        let result = loop {
+            if stop.load(Ordering::Acquire) {
+                break Err(ProtoError::Cancelled);
+            }
+            while !producer_done
+                && next_build < want_build
+                && next_build < total
+                && (next_build == delivered || produced_bytes_window < 4 * MAX_MESSAGE_BYTES)
+            {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = next_build;
+                match source.build_request(idx) {
+                    Ok(req) => match OrderedStreamInput::payload_bytes(&req) {
+                        Ok(bytes) => {
+                            if prod_tx
+                                .try_send(ProducerMsg::Item { idx, req, bytes })
+                                .is_ok()
+                            {
+                                next_build += 1;
+                                produced_bytes_window = produced_bytes_window.saturating_add(bytes);
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = prod_tx.try_send(ProducerMsg::Error(e));
+                            producer_done = true;
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        let _ = prod_tx.try_send(ProducerMsg::Error(e));
+                        producer_done = true;
+                        break;
+                    }
+                }
+            }
+            if !producer_done && next_build == total && prod_tx.try_send(ProducerMsg::Done).is_ok()
+            {
+                producer_done = true;
+            }
+            let event = handle.block_on(async {
+                tokio::select! {
+                    biased;
+                    Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                    ev = ev_rx.recv() => Ok(ev),
+                }
+            });
+            let ev = match event {
+                Err(e) => break Err(e),
+                Ok(None) if *cancel.borrow() || stop.load(Ordering::Acquire) => {
+                    break Err(ProtoError::Cancelled);
+                }
+                Ok(None) if delivered == total => break Ok(()),
+                Ok(None) => break Err(ProtoError::Invalid("incomplete ordered stream")),
+                Ok(Some(ev)) => ev,
+            };
+            match ev {
+                OrderedEvent::NeedMore(want) => {
+                    want_build = want_build.max(want.min(total));
+                }
+                OrderedEvent::Progress(tagged) => {
+                    if let Some(cb) = on_progress.as_deref_mut() {
+                        cb(tagged.idx, tagged.progress);
+                    }
+                }
+                OrderedEvent::Chunk(Err(e)) => {
+                    if matches!(e, ProtoError::Cancelled) {
+                        break Err(ProtoError::Cancelled);
+                    }
+                    let range = delivered..delivered + 1;
+                    delivered += 1;
+                    produced_bytes_window = 0;
+                    match on_chunk(self, range, Err(e)) {
+                        Ok(StreamDecision::Continue) => {}
+                        Ok(StreamDecision::Stop) => break Ok(()),
+                        Err(e) => break Err(e),
+                    }
+                }
+                OrderedEvent::Chunk(Ok((range, worker, out, lease))) => {
+                    self.observe_response(worker, &out, &mut best);
+                    delivered = range.end;
+                    produced_bytes_window = 0;
+                    // Release trial ChunkLease BEFORE invoking callback so nested EvalGru
+                    // never contends with its own trial's memory/result reservation.
+                    drop(lease);
+                    match on_chunk(self, range, Ok(out)) {
+                        Ok(StreamDecision::Continue) => {}
+                        Ok(StreamDecision::Stop) => break Ok(()),
+                        Err(e) => break Err(e),
+                    }
+                }
+            }
+        };
+        abort.store(true, Ordering::Release);
+        notify.notify_waiters();
+        drop(prod_tx);
+        drop(ev_rx);
+        let joined = handle.block_on(coordinator);
         result.and_then(|()| joined.map_err(|e| ProtoError::Io(std::io::Error::other(e))))
     }
 
@@ -1186,26 +1696,10 @@ impl ClusterComputeBackend {
         }
         let runtime = self.runtime.clone();
         let _enter = runtime.as_ref().map(|h| h.enter());
-        let prefetch = runtime.is_some()
-            && matches!(
-                &req,
-                ComputeRequest::CurateInspect(_) | ComputeRequest::RunGruTrain(_)
-            );
         let cancel = self.cancel.clone();
         let execute = async {
             let Some(callback) = on_progress else {
-                let compute = self.compute_on(req, pinned_worker, None);
-                if !prefetch {
-                    return compute.await;
-                }
-                return tokio::select! {
-                    result = compute => result,
-                    _ = async {
-                        while !stop.load(Ordering::Acquire) {
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                        }
-                    } => Err(ProtoError::Cancelled),
-                };
+                return self.compute_on(req, pinned_worker, None).await;
             };
             let (tx, mut rx) = mpsc::unbounded_channel();
             let compute = self.compute_on(req, pinned_worker, Some(tx));
@@ -1326,12 +1820,11 @@ impl KernelBackend for ClusterComputeBackend {
                         Err(_) => return Err(ProtoError::Invalid("exact stream closed")),
                     }
                 } else {
-                    completed=Some(handle.block_on(async {
-                        tokio::select!{
+                    completed = Some(handle.block_on(async {
+                        tokio::select! {
                             biased;
-                            Ok(_)=cancel.wait_for(|v|*v)=>Err(ProtoError::Cancelled),
-                            _=async {while !stop.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err(ProtoError::Cancelled),
-                            out=first=>out.map_err(|_|ProtoError::Invalid("exact stream closed"))?,
+                            Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                            out = first => out.map_err(|_| ProtoError::Invalid("exact stream closed"))?,
                         }
                     })?);
                 }
@@ -1342,38 +1835,867 @@ impl KernelBackend for ClusterComputeBackend {
         handle.block_on(tasks.shutdown());
         result
     }
-    fn execute_request_stream(
+    fn execute_screen_stream(
         &mut self,
-        req: ComputeRequest,
-        max_chunk_items: Option<usize>,
+        req: LogicalScreenRequest,
+        provider: &dyn ScreenShardProvider,
         stop: &AtomicBool,
-        on_chunk: &mut ChunkCallback<'_>,
+        on_chunk: &mut ScreenChunkCallback<'_>,
     ) -> Result<(), ProtoError> {
         if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
             return Err(ProtoError::Cancelled);
         }
-        let len = request_stream_len(&req);
-        let Some(total @ 1..) = len else {
-            let out = self.execute_request(req, stop)?;
-            return on_chunk(self, 0..len.unwrap_or(1), out);
-        };
         self.ensure_manifest_pinned()?;
-        let input =
-            Input::with_max_chunk_items(req, self.dispatch.manifest.clone(), max_chunk_items)?;
-        if input.bytes <= 4 * MAX_MESSAGE_BYTES && input.check_frame_budget().is_ok() {
-            return self.stream_input(input, stop, on_chunk);
+        if self.finalized {
+            self.finalized = false;
+            self.touched.clear();
         }
-        if total == 1 {
-            return Err(ProtoError::TooLarge);
+        let run_epoch = self.dispatch.context()?.0;
+        self.dispatch.epoch = Some(run_epoch);
+        let group_id = self.dispatch.cluster.next_id();
+        let cand_ranges =
+            slice_screen_candidates(&req.candidates, &req.candidate_blobs, SCREEN_BLOB_BUDGET)?;
+        let cluster = self.dispatch.cluster.clone();
+        let local = cluster.local_limit() > 0;
+        let handle = self
+            .runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current);
+        let mut state = self.dispatch.worker_wait();
+        let mut seen_chunks = HashSet::<(i64, u32, usize, usize, u64, u64)>::new();
+
+        struct ShardState {
+            shard: LogicalScreenShard,
+            key: String,
+            rep_budget: usize,
+            force_passthrough: bool,
+            retries: usize,
+            tried_workers: HashSet<u64>,
+            // Active full-sync frame state when streaming frames on one worker.
+            active_worker: Option<(u64, String, bool, u64)>,
+            ids: Option<Vec<i64>>,
+            offset: usize,
+            frame_base: u64,
+            frame_intra: bool,
+            frame_chunks: Vec<LogicalScreenChunk>,
+            done: bool,
         }
-        let mid = total / 2;
-        let left = input.slice(0..mid);
-        let right = input.slice(mid..total);
-        drop(input);
-        self.execute_request_stream(left, max_chunk_items, stop, on_chunk)?;
-        self.execute_request_stream(right, max_chunk_items, stop, &mut |backend, range, out| {
-            on_chunk(backend, range.start + mid..range.end + mid, out)
-        })
+
+        struct ScreenTaskResult {
+            shard_idx: usize,
+            worker_id: u64,
+            session_id: String,
+            cacheable: bool,
+            attempt_id: u64,
+            was_delta: bool,
+            next_offset: usize,
+            next_rev: u64,
+            is_final: bool,
+            result: Result<Vec<(u64, ComputeResponse)>, ProtoError>,
+        }
+
+        for cand_range in cand_ranges {
+            if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+                return Err(ProtoError::Cancelled);
+            }
+            if req.shards.is_empty() {
+                continue;
+            }
+            let cand_slice = &req.candidates[cand_range.clone()];
+            let cand_bytes = cand_slice.iter().try_fold(0usize, |acc, item| {
+                let len = item
+                    .fingerprint
+                    .data
+                    .bytes(&req.candidate_blobs)?
+                    .len()
+                    .max(item.fingerprint.expanded_len()?);
+                acc.checked_add(len).ok_or(ProtoError::TooLarge)
+            })?;
+            let base_rep_budget = SCREEN_BLOB_BUDGET.saturating_sub(cand_bytes);
+            if base_rep_budget == 0 {
+                return Err(ProtoError::TooLarge);
+            }
+
+            // Track cumulative cache bytes assigned per worker within this wave so
+            // tight/zero-budget nodes run Frame passthrough (new_revision: 0) cleanly.
+            let mut worker_cache_used = HashMap::<u64, u64>::new();
+            let mut intra_owner_shard =
+                req.include_intra_candidates.then(|| req.shards[0].shard_id);
+            let mut shards: Vec<ShardState> = req
+                .shards
+                .iter()
+                .map(|shard| {
+                    let key = screen_bucket_key(
+                        &req.domain,
+                        &req.fp_config_hash,
+                        shard.shard_id,
+                        shard.total_shards,
+                    );
+                    ShardState {
+                        shard: shard.clone(),
+                        key,
+                        rep_budget: base_rep_budget,
+                        force_passthrough: false,
+                        retries: 0,
+                        tried_workers: HashSet::new(),
+                        active_worker: None,
+                        ids: None,
+                        offset: 0,
+                        frame_base: 0,
+                        frame_intra: false,
+                        frame_chunks: Vec::new(),
+                        done: false,
+                    }
+                })
+                .collect();
+            let mut inflight = HashSet::<usize>::new();
+            let mut busy_workers = HashSet::<u64>::new();
+            let mut tasks = JoinSet::<ScreenTaskResult>::new();
+
+            let dispatch_frame = |this: &Self,
+                                  tasks: &mut JoinSet<ScreenTaskResult>,
+                                  shard_idx: usize,
+                                  worker_id: u64,
+                                  session_id: String,
+                                  cacheable: bool,
+                                  attempt_id: u64,
+                                  was_delta: bool,
+                                  next_offset: usize,
+                                  next_rev: u64,
+                                  is_final: bool,
+                                  batch: CurateScreenBatch|
+             -> Result<(), ProtoError> {
+                let input = Arc::new(Input::new(
+                    ComputeRequest::CurateScreen(batch),
+                    this.dispatch.manifest.clone(),
+                )?);
+                let mut dispatch = this.dispatch.clone();
+                let mut cancel = this.cancel.clone();
+                tasks.spawn_on(
+                    async move {
+                        let res = tokio::select! {
+                            biased;
+                            Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                            out = dispatch.run(input, Some(worker_id), Some(group_id), None, None) => {
+                                out.map(|(_, results)| results)
+                            }
+                        };
+                        ScreenTaskResult {
+                            shard_idx,
+                            worker_id,
+                            session_id,
+                            cacheable,
+                            attempt_id,
+                            was_delta,
+                            next_offset,
+                            next_rev,
+                            is_final,
+                            result: res,
+                        }
+                    },
+                    &handle,
+                );
+                Ok(())
+            };
+
+            let wave_result: Result<(), ProtoError> = (|| {
+                loop {
+                    if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+                        return Err(ProtoError::Cancelled);
+                    }
+                    if shards.iter().all(|s| s.done) {
+                        return Ok(());
+                    }
+
+                    // Assign pending shards that are not yet in flight to idle eligible workers.
+                    let mut dispatched_any = false;
+                    while let Some(pending_idx) =
+                        (0..shards.len()).find(|&i| !shards[i].done && !inflight.contains(&i))
+                    {
+                        let shard_info = &shards[pending_idx];
+                        let pick = {
+                            let nodes = cluster.nodes.lock().unwrap();
+                            let eligible = dedup_workers(&nodes, local, ComputeKind::CurateScreen);
+                            let revs = cluster.screen_revisions.lock().unwrap();
+                            let mut ranked = Vec::new();
+                            for (&wid, n) in nodes.iter() {
+                                if !eligible(n) || busy_workers.contains(&wid) {
+                                    continue;
+                                }
+                                let rev_key = (
+                                    wid,
+                                    n.hello.session_id.clone(),
+                                    req.domain.clone(),
+                                    shard_info.key.clone(),
+                                );
+                                let cached_rev = revs.get(&rev_key).copied();
+                                let warm_exact =
+                                    cached_rev == Some(shard_info.shard.target_revision);
+                                let warm_delta = cached_rev.is_some_and(|r| {
+                                    provider.delta_for(shard_info.shard.shard_id, r).is_some()
+                                });
+                                let safe_mb = if n.telemetry.memory_safe_limit_mb > 0 {
+                                    n.telemetry.memory_safe_limit_mb
+                                } else {
+                                    n.hello.memory_limit_mb.max(512)
+                                };
+                                let budget = screen_cache_budget_bytes(
+                                    n.hello.dedup_cache_limit_mb.saturating_mul(1024 * 1024),
+                                    safe_mb,
+                                    n.telemetry.memory_pressure,
+                                );
+                                let used = worker_cache_used.get(&wid).copied().unwrap_or(0);
+                                let fits_cache = budget > 0
+                                    && used.saturating_add(shard_info.shard.estimated_bytes)
+                                        <= budget;
+                                let untried = !shard_info.tried_workers.contains(&wid);
+                                let pending_load = n.pending.len();
+                                ranked.push((
+                                    wid,
+                                    n.hello.session_id.clone(),
+                                    cached_rev,
+                                    fits_cache,
+                                    (
+                                        warm_exact && fits_cache,
+                                        warm_delta && fits_cache,
+                                        untried,
+                                        fits_cache,
+                                        std::cmp::Reverse(pending_load),
+                                        std::cmp::Reverse(wid),
+                                    ),
+                                ));
+                            }
+                            if let Some((wid, session_id, cached_rev, fits_cache, _)) =
+                                ranked.into_iter().max_by_key(|x| x.4)
+                            {
+                                Ok(Some((wid, session_id, cached_rev, fits_cache)))
+                            } else if busy_workers.is_empty()
+                                && nodes.values().any(|n| n.usable(local))
+                            {
+                                Err(ProtoError::CapabilityUnavailable(
+                                    "no qworker supports CurateScreen".into(),
+                                ))
+                            } else {
+                                Ok(None)
+                            }
+                        }?;
+
+                        let Some((worker_id, session_id, known_rev, fits_cache)) = pick else {
+                            break;
+                        };
+                        state.set(None);
+                        let cacheable = !shards[pending_idx].force_passthrough && fits_cache;
+                        let attempt_id = cluster.next_id();
+                        let s = &mut shards[pending_idx];
+                        let is_intra_owner = intra_owner_shard == Some(s.shard.shard_id);
+
+                        // 1. Try warm bucket probe or single-frame delta when cacheable.
+                        let candidate_base = known_rev.or(s.shard.probe_base_revision);
+                        let mut launched = false;
+                        if cacheable
+                            && let Some(base_rev) = candidate_base.filter(|&r| r != 0)
+                            && let Some(delta) = if base_rev == s.shard.target_revision {
+                                Some(ScreenShardDelta {
+                                    base_revision: base_rev,
+                                    added_ids: Vec::new(),
+                                    removed_ids: Vec::new(),
+                                })
+                            } else {
+                                provider.delta_for(s.shard.shard_id, base_rev)
+                            }
+                        {
+                            let delta_chunk = if delta.added_ids.is_empty() {
+                                Some(ScreenRepChunk::default())
+                            } else {
+                                match provider.load_reps(
+                                    &delta.added_ids,
+                                    s.rep_budget,
+                                    s.rep_budget,
+                                    stop,
+                                ) {
+                                    Ok((consumed, chunk)) if consumed == delta.added_ids.len() => {
+                                        Some(chunk)
+                                    }
+                                    Ok(_) | Err(ProtoError::TooLarge) => None,
+                                    Err(e) => return Err(e),
+                                }
+                            };
+                            if let Some(mut chunk) = delta_chunk {
+                                let candidates = append_candidate_slice(
+                                    cand_slice,
+                                    &req.candidate_blobs,
+                                    &mut chunk.blobs,
+                                )?;
+                                let batch = CurateScreenBatch {
+                                    bucket_key: Some(s.key.clone()),
+                                    include_intra_candidates: is_intra_owner,
+                                    scope: ScreenScope::Bucket,
+                                    fp_config_hash: req.fp_config_hash.clone(),
+                                    threshold: req.threshold,
+                                    fp: req.fp.clone(),
+                                    base_revision: base_rev,
+                                    new_revision: s.shard.target_revision,
+                                    representative_count: s.shard.representative_count,
+                                    added_reps: chunk.reps,
+                                    removed_rep_ids: delta.removed_ids,
+                                    candidates,
+                                    blobs: chunk.blobs,
+                                };
+                                dispatch_frame(
+                                    self,
+                                    &mut tasks,
+                                    pending_idx,
+                                    worker_id,
+                                    session_id.clone(),
+                                    cacheable,
+                                    attempt_id,
+                                    true,
+                                    0,
+                                    s.shard.target_revision,
+                                    true,
+                                    batch,
+                                )?;
+                                inflight.insert(pending_idx);
+                                busy_workers.insert(worker_id);
+                                dispatched_any = true;
+                                launched = true;
+                            }
+                        }
+
+                        if launched {
+                            continue;
+                        }
+
+                        // 2. Otherwise start full-sync Frame stream on this worker.
+                        let ids =
+                            provider.full_ids(s.shard.shard_id, 0..s.shard.representative_count)?;
+                        if ids.is_empty() {
+                            let mut blobs = Vec::new();
+                            let candidates = append_candidate_slice(
+                                cand_slice,
+                                &req.candidate_blobs,
+                                &mut blobs,
+                            )?;
+                            let new_rev = if cacheable {
+                                s.shard.target_revision
+                            } else {
+                                0
+                            };
+                            let batch = CurateScreenBatch {
+                                bucket_key: Some(s.key.clone()),
+                                include_intra_candidates: is_intra_owner,
+                                scope: ScreenScope::Frame,
+                                fp_config_hash: req.fp_config_hash.clone(),
+                                threshold: req.threshold,
+                                fp: req.fp.clone(),
+                                base_revision: 0,
+                                new_revision: new_rev,
+                                representative_count: 0,
+                                added_reps: Vec::new(),
+                                removed_rep_ids: Vec::new(),
+                                candidates,
+                                blobs,
+                            };
+                            dispatch_frame(
+                                self,
+                                &mut tasks,
+                                pending_idx,
+                                worker_id,
+                                session_id,
+                                cacheable,
+                                attempt_id,
+                                false,
+                                0,
+                                new_rev,
+                                true,
+                                batch,
+                            )?;
+                            inflight.insert(pending_idx);
+                            busy_workers.insert(worker_id);
+                            dispatched_any = true;
+                        } else {
+                            let (consumed, mut chunk) =
+                                provider.load_reps(&ids, s.rep_budget, s.rep_budget, stop)?;
+                            if consumed == 0 {
+                                return Err(ProtoError::TooLarge);
+                            }
+                            let last = consumed >= ids.len();
+                            let new_rev = if !cacheable {
+                                0
+                            } else if last {
+                                s.shard.target_revision
+                            } else {
+                                partial_screen_revision(0, s.shard.target_revision, &chunk.reps)
+                            };
+                            let candidates = append_candidate_slice(
+                                cand_slice,
+                                &req.candidate_blobs,
+                                &mut chunk.blobs,
+                            )?;
+                            let batch = CurateScreenBatch {
+                                bucket_key: Some(s.key.clone()),
+                                include_intra_candidates: is_intra_owner,
+                                scope: ScreenScope::Frame,
+                                fp_config_hash: req.fp_config_hash.clone(),
+                                threshold: req.threshold,
+                                fp: req.fp.clone(),
+                                base_revision: 0,
+                                new_revision: new_rev,
+                                representative_count: consumed,
+                                added_reps: chunk.reps,
+                                removed_rep_ids: Vec::new(),
+                                candidates,
+                                blobs: chunk.blobs,
+                            };
+                            s.active_worker =
+                                Some((worker_id, session_id.clone(), cacheable, attempt_id));
+                            s.ids = Some(ids);
+                            s.offset = 0;
+                            s.frame_base = 0;
+                            s.frame_intra = is_intra_owner;
+                            s.frame_chunks.clear();
+                            dispatch_frame(
+                                self,
+                                &mut tasks,
+                                pending_idx,
+                                worker_id,
+                                session_id,
+                                cacheable,
+                                attempt_id,
+                                false,
+                                consumed,
+                                new_rev,
+                                last,
+                                batch,
+                            )?;
+                            inflight.insert(pending_idx);
+                            busy_workers.insert(worker_id);
+                            dispatched_any = true;
+                        }
+                    }
+
+                    if !dispatched_any && tasks.is_empty() {
+                        let online = handle.block_on(
+                            self.dispatch
+                                .workers_ready(&mut state, None, None, None, false, false),
+                        )?;
+                        if online {
+                            continue;
+                        }
+                        let mut updates = cluster.updates();
+                        let mut cancel = self.cancel.clone();
+                        handle.block_on(async {
+                            tokio::select! {
+                                biased;
+                                Ok(_) = cancel.wait_for(|v| *v) => {},
+                                _ = timeout(Duration::from_millis(100), updates.changed()) => {},
+                            }
+                        });
+                        if *self.cancel.borrow() || stop.load(Ordering::Acquire) {
+                            return Err(ProtoError::Cancelled);
+                        }
+                        continue;
+                    }
+
+                    // Wait for either an in-flight shard to complete, cancellation, or a new worker event.
+                    let mut cancel = self.cancel.clone();
+                    let mut updates = cluster.updates();
+                    let next_event = handle.block_on(async {
+                        tokio::select! {
+                            biased;
+                            Ok(_) = cancel.wait_for(|v| *v) => None,
+                            Some(joined) = tasks.join_next() => Some(Some(joined)),
+                            _ = updates.changed(), if inflight.len() < shards.len() => Some(None),
+                        }
+                    });
+                    let Some(maybe_joined) = next_event else {
+                        return Err(ProtoError::Cancelled);
+                    };
+                    let Some(joined) = maybe_joined else {
+                        continue;
+                    };
+                    let res = joined.map_err(|e| ProtoError::Io(std::io::Error::other(e)))?;
+                    let shard_idx = res.shard_idx;
+                    let worker_id = res.worker_id;
+                    let session_id = res.session_id;
+                    let cacheable = res.cacheable;
+                    let attempt_id = res.attempt_id;
+                    inflight.remove(&shard_idx);
+                    busy_workers.remove(&worker_id);
+
+                    let out = match res.result {
+                        Ok(mut results) => {
+                            let Some((id, resp)) = results.pop() else {
+                                return Err(ProtoError::Invalid("missing screen response"));
+                            };
+                            let mut best = 0;
+                            self.observe_response(id, &resp, &mut best);
+                            match resp {
+                                ComputeResponse::CurationScreened(out) => Ok(out),
+                                _ => Err(ProtoError::Invalid("curation screen response")),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+
+                    let s = &mut shards[shard_idx];
+                    match out {
+                        Ok(CurateScreenOutput::Screened {
+                            comparisons,
+                            matches,
+                        }) if matches.len() == cand_slice.len() => {
+                            let chunk = LogicalScreenChunk {
+                                shard_id: s.shard.shard_id,
+                                target_revision: s.shard.target_revision,
+                                candidate_range: cand_range.clone(),
+                                comparisons,
+                                matches,
+                            };
+                            if res.is_final {
+                                if intra_owner_shard == Some(s.shard.shard_id) {
+                                    intra_owner_shard = None;
+                                }
+                                let dedup_key = (
+                                    run_epoch,
+                                    s.shard.shard_id,
+                                    cand_range.start,
+                                    cand_range.end,
+                                    s.shard.target_revision,
+                                    attempt_id,
+                                );
+                                let mut to_emit = std::mem::take(&mut s.frame_chunks);
+                                to_emit.push(chunk);
+                                s.active_worker = None;
+                                s.ids = None;
+                                s.offset = 0;
+                                s.frame_base = 0;
+                                s.frame_intra = false;
+                                if seen_chunks.insert(dedup_key) {
+                                    for c in to_emit {
+                                        if on_chunk(c)? == StreamDecision::Stop {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                                if cacheable {
+                                    cluster.screen_revisions.lock().unwrap().insert(
+                                        (worker_id, session_id, req.domain.clone(), s.key.clone()),
+                                        s.shard.target_revision,
+                                    );
+                                    *worker_cache_used.entry(worker_id).or_default() +=
+                                        s.shard.estimated_bytes;
+                                }
+                                s.done = true;
+                            } else {
+                                // Intermediate full-sync frame succeeded: send the next frame on the same worker.
+                                s.frame_intra = false;
+                                s.frame_base = res.next_rev;
+                                s.offset = res.next_offset;
+                                s.frame_chunks.push(chunk);
+                                let Some(ids) = s.ids.as_ref() else {
+                                    return Err(ProtoError::Invalid("missing shard frame ids"));
+                                };
+                                let (consumed, mut next_chunk) = match provider.load_reps(
+                                    &ids[s.offset..],
+                                    s.rep_budget,
+                                    s.rep_budget,
+                                    stop,
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(ProtoError::Cancelled) => {
+                                        return Err(ProtoError::Cancelled);
+                                    }
+                                    Err(e) if s.retries < 4 => {
+                                        s.retries += 1;
+                                        s.active_worker = None;
+                                        s.ids = None;
+                                        s.offset = 0;
+                                        s.frame_base = 0;
+                                        s.frame_chunks.clear();
+                                        s.tried_workers.insert(worker_id);
+                                        if matches!(e, ProtoError::InsufficientMemory(_)) {
+                                            s.force_passthrough = true;
+                                            s.rep_budget = (s.rep_budget / 2).max(1);
+                                            if s.rep_budget == 1 {
+                                                return Err(e);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                                if consumed == 0 {
+                                    return Err(ProtoError::TooLarge);
+                                }
+                                let last = s.offset + consumed >= ids.len();
+                                let new_rev = if !cacheable {
+                                    0
+                                } else if last {
+                                    s.shard.target_revision
+                                } else {
+                                    partial_screen_revision(
+                                        s.frame_base,
+                                        s.shard.target_revision,
+                                        &next_chunk.reps,
+                                    )
+                                };
+                                let candidates = append_candidate_slice(
+                                    cand_slice,
+                                    &req.candidate_blobs,
+                                    &mut next_chunk.blobs,
+                                )?;
+                                let batch = CurateScreenBatch {
+                                    bucket_key: Some(s.key.clone()),
+                                    include_intra_candidates: false,
+                                    scope: ScreenScope::Frame,
+                                    fp_config_hash: req.fp_config_hash.clone(),
+                                    threshold: req.threshold,
+                                    fp: req.fp.clone(),
+                                    base_revision: if cacheable { s.frame_base } else { 0 },
+                                    new_revision: new_rev,
+                                    representative_count: consumed,
+                                    added_reps: next_chunk.reps,
+                                    removed_rep_ids: Vec::new(),
+                                    candidates,
+                                    blobs: next_chunk.blobs,
+                                };
+                                dispatch_frame(
+                                    self,
+                                    &mut tasks,
+                                    shard_idx,
+                                    worker_id,
+                                    session_id,
+                                    cacheable,
+                                    attempt_id,
+                                    false,
+                                    s.offset + consumed,
+                                    new_rev,
+                                    last,
+                                    batch,
+                                )?;
+                                inflight.insert(shard_idx);
+                                busy_workers.insert(worker_id);
+                            }
+                        }
+                        Ok(CurateScreenOutput::NeedsFullSync) if res.was_delta => {
+                            cluster.screen_revisions.lock().unwrap().remove(&(
+                                worker_id,
+                                session_id.clone(),
+                                req.domain.clone(),
+                                s.key.clone(),
+                            ));
+                            s.active_worker = None;
+                            s.ids = None;
+                            s.offset = 0;
+                            s.frame_base = 0;
+                            s.frame_chunks.clear();
+                            // Immediately fall back to full sync for this shard on an eligible worker.
+                            let ids = provider
+                                .full_ids(s.shard.shard_id, 0..s.shard.representative_count)?;
+                            let is_intra_owner = intra_owner_shard == Some(s.shard.shard_id);
+                            if ids.is_empty() {
+                                let mut blobs = Vec::new();
+                                let candidates = append_candidate_slice(
+                                    cand_slice,
+                                    &req.candidate_blobs,
+                                    &mut blobs,
+                                )?;
+                                let new_rev = if cacheable {
+                                    s.shard.target_revision
+                                } else {
+                                    0
+                                };
+                                let batch = CurateScreenBatch {
+                                    bucket_key: Some(s.key.clone()),
+                                    include_intra_candidates: is_intra_owner,
+                                    scope: ScreenScope::Frame,
+                                    fp_config_hash: req.fp_config_hash.clone(),
+                                    threshold: req.threshold,
+                                    fp: req.fp.clone(),
+                                    base_revision: 0,
+                                    new_revision: new_rev,
+                                    representative_count: 0,
+                                    added_reps: Vec::new(),
+                                    removed_rep_ids: Vec::new(),
+                                    candidates,
+                                    blobs,
+                                };
+                                dispatch_frame(
+                                    self, &mut tasks, shard_idx, worker_id, session_id, cacheable,
+                                    attempt_id, false, 0, new_rev, true, batch,
+                                )?;
+                                inflight.insert(shard_idx);
+                                busy_workers.insert(worker_id);
+                            } else {
+                                let (consumed, mut chunk) =
+                                    provider.load_reps(&ids, s.rep_budget, s.rep_budget, stop)?;
+                                if consumed == 0 {
+                                    return Err(ProtoError::TooLarge);
+                                }
+                                let last = consumed >= ids.len();
+                                let new_rev = if !cacheable {
+                                    0
+                                } else if last {
+                                    s.shard.target_revision
+                                } else {
+                                    partial_screen_revision(0, s.shard.target_revision, &chunk.reps)
+                                };
+                                let candidates = append_candidate_slice(
+                                    cand_slice,
+                                    &req.candidate_blobs,
+                                    &mut chunk.blobs,
+                                )?;
+                                let batch = CurateScreenBatch {
+                                    bucket_key: Some(s.key.clone()),
+                                    include_intra_candidates: is_intra_owner,
+                                    scope: ScreenScope::Frame,
+                                    fp_config_hash: req.fp_config_hash.clone(),
+                                    threshold: req.threshold,
+                                    fp: req.fp.clone(),
+                                    base_revision: 0,
+                                    new_revision: new_rev,
+                                    representative_count: consumed,
+                                    added_reps: chunk.reps,
+                                    removed_rep_ids: Vec::new(),
+                                    candidates,
+                                    blobs: chunk.blobs,
+                                };
+                                s.active_worker =
+                                    Some((worker_id, session_id.clone(), cacheable, attempt_id));
+                                s.ids = Some(ids);
+                                s.offset = 0;
+                                s.frame_base = 0;
+                                s.frame_intra = is_intra_owner;
+                                dispatch_frame(
+                                    self, &mut tasks, shard_idx, worker_id, session_id, cacheable,
+                                    attempt_id, false, consumed, new_rev, last, batch,
+                                )?;
+                                inflight.insert(shard_idx);
+                                busy_workers.insert(worker_id);
+                            }
+                        }
+                        Ok(_) => {
+                            return Err(ProtoError::Invalid("curation screen response"));
+                        }
+                        Err(ProtoError::Cancelled) => return Err(ProtoError::Cancelled),
+                        Err(ProtoError::InsufficientMemory(msg)) if s.retries < 4 => {
+                            s.retries += 1;
+                            s.force_passthrough = true;
+                            s.rep_budget = (s.rep_budget / 2).max(1);
+                            s.tried_workers.insert(worker_id);
+                            s.active_worker = None;
+                            s.ids = None;
+                            s.offset = 0;
+                            s.frame_base = 0;
+                            s.frame_chunks.clear();
+                            if s.rep_budget == 1 {
+                                return Err(ProtoError::InsufficientMemory(msg));
+                            }
+                        }
+                        Err(ProtoError::Storage(_) | ProtoError::DrainingRejected)
+                            if s.retries < 4 =>
+                        {
+                            s.retries += 1;
+                            s.tried_workers.insert(worker_id);
+                            s.active_worker = None;
+                            s.ids = None;
+                            s.offset = 0;
+                            s.frame_base = 0;
+                            s.frame_chunks.clear();
+                            cluster.screen_revisions.lock().unwrap().remove(&(
+                                worker_id,
+                                session_id,
+                                req.domain.clone(),
+                                s.key.clone(),
+                            ));
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
+            })();
+
+            handle.block_on(tasks.shutdown());
+            wave_result?;
+            if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+                return Err(ProtoError::Cancelled);
+            }
+            if shards.iter().any(|s| !s.done) {
+                // Early StreamDecision::Stop from on_chunk.
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+    fn execute_request_stream(
+        &mut self,
+        stream: RequestStream<'_>,
+        stop: &AtomicBool,
+        on_chunk: &mut StreamChunkCallback<'_>,
+    ) -> Result<(), ProtoError> {
+        if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+            return Err(ProtoError::Cancelled);
+        }
+        match stream {
+            RequestStream::Ordered {
+                source,
+                on_progress,
+            } => self.execute_ordered_stream(source, on_progress, stop, on_chunk),
+            RequestStream::Request {
+                req,
+                max_chunk_items,
+            } => {
+                let len = request_stream_len(&req);
+                let Some(total @ 1..) = len else {
+                    let out = self.execute_request(req, stop);
+                    let _ = on_chunk(self, 0..len.unwrap_or(1), out)?;
+                    return Ok(());
+                };
+                self.ensure_manifest_pinned()?;
+                let input = Input::with_max_chunk_items(
+                    req,
+                    self.dispatch.manifest.clone(),
+                    max_chunk_items,
+                )?;
+                if input.bytes <= 4 * MAX_MESSAGE_BYTES && input.check_frame_budget().is_ok() {
+                    return self.stream_input(input, stop, on_chunk);
+                }
+                if total == 1 {
+                    return Err(ProtoError::TooLarge);
+                }
+                let mid = total / 2;
+                let left = input.slice(0..mid);
+                let right = input.slice(mid..total);
+                drop(input);
+                let mut stopped = false;
+                self.execute_request_stream(
+                    RequestStream::Request {
+                        req: left,
+                        max_chunk_items,
+                    },
+                    stop,
+                    &mut |backend, range, out| {
+                        let d = on_chunk(backend, range, out)?;
+                        if d == StreamDecision::Stop {
+                            stopped = true;
+                        }
+                        Ok(d)
+                    },
+                )?;
+                if stopped {
+                    return Ok(());
+                }
+                self.execute_request_stream(
+                    RequestStream::Request {
+                        req: right,
+                        max_chunk_items,
+                    },
+                    stop,
+                    &mut |backend, range, out| {
+                        on_chunk(backend, range.start + mid..range.end + mid, out)
+                    },
+                )
+            }
+        }
     }
 
     fn report_supply(&mut self, kind: ComputeKind, units: usize, max_parallelism: usize) {
@@ -1396,21 +2718,6 @@ impl KernelBackend for ClusterComputeBackend {
             max_parallelism: max_parallelism.min(units),
             expires_at: Instant::now() + Duration::from_secs(600),
         });
-    }
-    fn fork(&self) -> Option<Box<dyn KernelBackend + Send>> {
-        Some(Box::new(self.fork_backend()))
-    }
-    fn screen_nodes(&mut self, stop: &AtomicBool) -> Result<Vec<ScreenShardNode>, ProtoError> {
-        let _enter = self.runtime.as_ref().map(|h| h.enter());
-        run_until_cancelled(self.cancel.clone(), stop, self.dispatch.screen_nodes(stop))
-    }
-    fn execute_on_worker(
-        &mut self,
-        worker_id: u64,
-        req: ComputeRequest,
-        stop: &AtomicBool,
-    ) -> Result<ComputeResponse, ProtoError> {
-        self.execute_on(req, Some(worker_id), stop, None)
     }
     fn execute_request(
         &mut self,
@@ -1436,6 +2743,14 @@ impl ComputeBackend for ClusterComputeBackend {
         on_chunk: &mut dyn FnMut(ComputeFingerprintsOutput) -> Result<(), qsuite_mining::LlmError>,
     ) -> Result<(), qsuite_mining::LlmError> {
         qsuite_mining::stream_kernel_fingerprints(self, req, stop, on_chunk)
+    }
+    fn refresh_fingerprints_stream(
+        &mut self,
+        req: RefreshFingerprintsBatch,
+        stop: &AtomicBool,
+        on_chunk: &mut dyn FnMut(RefreshFingerprintsOutput) -> Result<(), qsuite_mining::LlmError>,
+    ) -> Result<(), qsuite_mining::LlmError> {
+        qsuite_mining::stream_kernel_refresh_fingerprints(self, req, stop, on_chunk)
     }
     fn execute(
         &mut self,

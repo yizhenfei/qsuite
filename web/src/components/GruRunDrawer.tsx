@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import { api } from '../api/client';
 import type { GruMiningAttemptRecord, GruMiningRunRecord, GruTrainConfig } from '../api/types';
+import { label } from './ConsoleUI';
 import FactorDrawer from './FactorDrawer';
 import { features, losses, runStates, runTab } from './gru';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
@@ -56,6 +57,12 @@ export default function GruRunDrawer({ studyId, id, onClose, onChanged, notify, 
           {runTab(data) !== 'ended' && <button className="button red" disabled={busy} onClick={stop}>
             {busy ? '停止中…' : '停止任务'}</button>}
         </div>
+        {runTab(data) !== 'ended' && data.live_progress && (
+          <div className="surface gru-contract">
+            <span>{label(data.live_progress.stage)}</span>
+            <span className="muted">试验 #{data.live_progress.trial_index + 1} · {data.live_progress.detail}</span>
+          </div>
+        )}
         <div className="surface gru-contract">{Object.entries(outcomes).map(([key, label]) =>
           <span className="muted" key={key}>{label}　<strong className={key === 'accepted' ? 'green mono' : 'mono'}>
             {key === 'accepted' ? data.total_accepted : data.attempts.filter(a => a.outcome === key).length}

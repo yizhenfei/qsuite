@@ -21,17 +21,49 @@ pub fn stream_kernel_fingerprints(
 ) -> Result<(), LlmError> {
     let mut error = None;
     let result = backend.execute_request_stream(
-        ComputeRequest::ComputeFingerprints(req),
-        None,
+        RequestStream::Request {
+            req: ComputeRequest::ComputeFingerprints(req),
+            max_chunk_items: None,
+        },
         stop,
         &mut |_, _, resp| {
-            let ComputeResponse::FingerprintsComputed(out) = resp else {
+            let ComputeResponse::FingerprintsComputed(out) = resp? else {
                 return Err(ProtoError::Parse("unexpected compute response".into()));
             };
             on_chunk(out).map_err(|e| {
                 error = Some(e);
                 ProtoError::Cancelled
-            })
+            })?;
+            Ok(StreamDecision::Continue)
+        },
+    );
+    if let Some(e) = error {
+        return Err(e);
+    }
+    Ok(result?)
+}
+pub fn stream_kernel_refresh_fingerprints(
+    backend: &mut dyn KernelBackend,
+    req: RefreshFingerprintsBatch,
+    stop: &AtomicBool,
+    on_chunk: &mut dyn FnMut(RefreshFingerprintsOutput) -> Result<(), LlmError>,
+) -> Result<(), LlmError> {
+    let mut error = None;
+    let result = backend.execute_request_stream(
+        RequestStream::Request {
+            req: ComputeRequest::RefreshFingerprints(req),
+            max_chunk_items: None,
+        },
+        stop,
+        &mut |_, _, resp| {
+            let ComputeResponse::FingerprintsRefreshed(out) = resp? else {
+                return Err(ProtoError::Parse("unexpected compute response".into()));
+            };
+            on_chunk(out).map_err(|e| {
+                error = Some(e);
+                ProtoError::Cancelled
+            })?;
+            Ok(StreamDecision::Continue)
         },
     );
     if let Some(e) = error {
@@ -49,6 +81,14 @@ macro_rules! kernel_stream {
         ) -> Result<(), LlmError> {
             stream_kernel_fingerprints(self, req, stop, on_chunk)
         }
+        fn refresh_fingerprints_stream(
+            &mut self,
+            req: RefreshFingerprintsBatch,
+            stop: &AtomicBool,
+            on_chunk: &mut dyn FnMut(RefreshFingerprintsOutput) -> Result<(), LlmError>,
+        ) -> Result<(), LlmError> {
+            stream_kernel_refresh_fingerprints(self, req, stop, on_chunk)
+        }
     };
 }
 pub trait ComputeBackend {
@@ -60,14 +100,19 @@ pub trait ComputeBackend {
     ) -> Result<(), LlmError> {
         on_chunk(self.compute_fingerprints(req, stop)?)
     }
+    fn refresh_fingerprints_stream(
+        &mut self,
+        req: RefreshFingerprintsBatch,
+        stop: &AtomicBool,
+        on_chunk: &mut dyn FnMut(RefreshFingerprintsOutput) -> Result<(), LlmError>,
+    ) -> Result<(), LlmError> {
+        on_chunk(self.refresh_fingerprints(req, stop)?)
+    }
     fn execute(
         &mut self,
         req: ComputeRequest,
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, LlmError>;
-    fn max_sub_batches(&self, _scope_hint: &str) -> Vec<usize> {
-        vec![1]
-    }
     fn telemetry(&self) -> WorkerTelemetry {
         WorkerTelemetry::default()
     }
@@ -159,9 +204,11 @@ impl ComputeBackend for KernelSession<'_> {
         telemetry(self.data, self.panel_cache)
     }
 }
+#[cfg(any(test, feature = "test-support"))]
 pub struct ShardedComputeBackend {
     workers: Vec<(usize, ComputeKernel)>,
 }
+#[cfg(any(test, feature = "test-support"))]
 impl ShardedComputeBackend {
     pub fn new(workers: Vec<(usize, ComputeKernel)>) -> Self {
         assert!(!workers.is_empty() && workers.iter().all(|(weight, _)| *weight > 0));
@@ -189,11 +236,9 @@ impl ShardedComputeBackend {
         })
     }
 }
+#[cfg(any(test, feature = "test-support"))]
 impl ComputeBackend for ShardedComputeBackend {
     kernel_stream!();
-    fn max_sub_batches(&self, _: &str) -> Vec<usize> {
-        self.workers.iter().map(|w| w.0).collect()
-    }
     fn telemetry(&self) -> WorkerTelemetry {
         self.workers[0].1.telemetry()
     }
@@ -205,6 +250,7 @@ impl ComputeBackend for ShardedComputeBackend {
         Ok(self.execute_request(req, stop)?)
     }
 }
+#[cfg(any(test, feature = "test-support"))]
 impl KernelBackend for ShardedComputeBackend {
     fn execute_request(
         &mut self,
@@ -213,8 +259,13 @@ impl KernelBackend for ShardedComputeBackend {
     ) -> Result<ComputeResponse, ProtoError> {
         use ComputeRequest::*;
         match req {
-            EvalCandidates(_) | ComputeFingerprints(_) | CurateInspect(_) | EvalSeeds(_) => {
-                let requests = split_compute_request(req, &self.max_sub_batches(""));
+            EvalCandidates(_)
+            | ComputeFingerprints(_)
+            | RefreshFingerprints(_)
+            | CurateInspect(_)
+            | EvalSeeds(_) => {
+                let weights: Vec<usize> = self.workers.iter().map(|w| w.0).collect();
+                let requests = split_compute_request(req, &weights);
                 merge_compute_responses(self.dispatch(requests, stop)?)
             }
             FinalizeRound(mut r) => {

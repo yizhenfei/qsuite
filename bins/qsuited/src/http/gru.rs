@@ -29,13 +29,20 @@ pub(super) struct Detail {
     #[serde(flatten)]
     run: Run,
     attempts: Vec<GruMiningAttemptRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_progress: Option<qsuite_jobs::GruLiveProgress>,
 }
 pub(super) async fn detail(
     State(m): State<JobManager>,
     ApiPath((target, id)): ApiPath<(String, i64)>,
 ) -> Result<Json<Detail>, ApiError> {
+    let live_progress = m.gru_live_progress(id);
     let (run, attempts) = blocking(move || factor_store(&m).gru_run_detail(&target, id)).await?;
-    Ok(Json(Detail { run, attempts }))
+    Ok(Json(Detail {
+        run,
+        attempts,
+        live_progress,
+    }))
 }
 pub(super) async fn cancel(
     State(m): State<JobManager>,

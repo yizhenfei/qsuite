@@ -592,7 +592,8 @@ impl KernelSession<'_> {
         check_stop(stop)?;
         let matches: Vec<Vec<CoarseMatchWire>> = rows.into_iter().collect::<Result<_>>()?;
         // Phase 3: Commit new revision atomically only after screening completes cleanly.
-        {
+        // Passthrough frames (`Frame` with `new_revision == 0`) intentionally bypass the cache.
+        if !(scope == ScreenScope::Frame && new_revision == 0) {
             let mut cache = self.curation.0.lock().unwrap();
             let bucket = if base_revision == 0 {
                 let entry = cache.entry(cache_key).or_default();

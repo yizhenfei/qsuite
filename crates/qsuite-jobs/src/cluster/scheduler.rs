@@ -195,6 +195,9 @@ pub(super) struct ComputeBatch {
     pub streaming: bool,
     pub backpressure_paused: bool,
     pub buffered_result_bytes: usize,
+    pub buffered_result_count: usize,
+    pub delivered: usize,
+    pub screen_group: Option<u64>,
     pub task_id: WorkloadId,
     pub run_epoch: i64,
     pub batch_id: u64,
@@ -210,7 +213,7 @@ pub(super) struct ComputeBatch {
 }
 impl ComputeBatch {
     pub fn pending(&self) -> bool {
-        self.cursor < self.input.len() || !self.retries.is_empty()
+        self.cursor < self.input.ordered_enqueued() || !self.retries.is_empty()
     }
     fn retry(&self, now: Instant) -> Option<usize> {
         self.retries
@@ -220,11 +223,17 @@ impl ComputeBatch {
             .min_by_key(|(_, c)| c.range.start)
             .map(|(i, _)| i)
     }
+    pub fn waiting_for_backoff(&self, now: Instant) -> bool {
+        self.active.is_empty()
+            && !self.retries.is_empty()
+            && self.retries.iter().all(|c| c.retry_at > now)
+            && self.cursor >= self.input.ordered_enqueued()
+    }
     pub fn waiting_for_memory(&self) -> bool {
         self.active.is_empty()
             && !self.retries.is_empty()
             && self.retries.iter().all(|c| c.memory_retry)
-            && (self.cursor == self.input.len()
+            && (self.cursor == self.input.ordered_enqueued()
                 || (self.streaming && self.buffered_result_bytes >= STREAM_BUFFER_WATERMARK))
     }
     pub fn retry_smaller(&mut self, mut chunk: Chunk, mid: usize) {
@@ -288,11 +297,17 @@ impl Load {
             .filter(|id| !t.memory_waiters.contains(id))
             .count();
         let share = (n.effective_threads() as f64 / active.max(1) as f64).min(self.threads as f64);
-        (
-            (self.estimate - ms as f64 * share / 1000.).max(self.estimate.min(0.001)),
-            true,
-            false,
-        )
+        let floor = self.estimate.min(0.001);
+        let time_remaining = (self.estimate - ms as f64 * share / 1000.).max(floor);
+        let progress_remaining = t
+            .request_progress
+            .get(&req)
+            .copied()
+            .filter(|f| f.is_finite())
+            .map_or(time_remaining, |f| {
+                (self.estimate * (1.0 - f.clamp(0.0, 1.0))).max(floor)
+            });
+        (time_remaining.min(progress_remaining), true, false)
     }
     fn reserve(self, remaining: f64) -> f64 {
         remaining.min(self.threads as f64 * WINDOW)
@@ -422,19 +437,45 @@ impl ComputeScheduler {
         let mut total = bytes;
         let mut own = bytes;
         let mut count = 0;
+        let mut screen_groups = HashSet::new();
         for b in self.batches.values() {
             total += b.bytes;
             if b.task_id == task {
                 own += b.bytes;
-                count += 1
+                if let Some(g) = b.screen_group {
+                    if screen_groups.insert(g) {
+                        count += 1;
+                    }
+                } else {
+                    count += 1;
+                }
             }
         }
         total <= GLOBAL_BYTES
             && own <= TASK_BYTES
             && (!new || (count < PER_TASK && self.batches.len() < GLOBAL))
     }
+    pub fn debit_forecast_item(
+        &mut self,
+        task_id: WorkloadId,
+        run_epoch: i64,
+        kind: ComputeKind,
+        units: usize,
+        parallelism_delta: usize,
+    ) {
+        if let Some(id) = task_id.task_id()
+            && let Some(f) = self.forecasts.get_mut(&(id, kind))
+            && f.run_epoch == run_epoch
+        {
+            f.units = f.units.saturating_sub(units);
+            if f.kind == ComputeKind::RunGruTrain {
+                f.max_parallelism = f.max_parallelism.saturating_sub(parallelism_delta);
+            }
+        }
+    }
     pub fn submit(&mut self, b: ComputeBatch, priority: TaskPriority) {
-        if let Some(id) = b.task_id.task_id()
+        if !b.input.is_ordered()
+            && let Some(id) = b.task_id.task_id()
             && let Some(f) = self.forecasts.get_mut(&(id, b.input.payload.kind()))
             && f.run_epoch == b.run_epoch
         {
@@ -472,19 +513,37 @@ impl ComputeScheduler {
                 continue;
             }
             let retry = b.retry(now);
-            if retry.is_none()
-                && (b.cursor == b.input.len()
-                    || (b.streaming && b.buffered_result_bytes >= STREAM_BUFFER_WATERMARK))
-            {
-                continue;
+            let is_ordered = b.input.is_ordered();
+            let enqueued = b.input.ordered_enqueued();
+            if retry.is_none() {
+                if b.cursor >= enqueued {
+                    continue;
+                }
+                let at_head = is_ordered && b.cursor == b.delivered;
+                if !at_head && b.streaming && b.buffered_result_bytes >= STREAM_BUFFER_WATERMARK {
+                    continue;
+                }
             }
             let c = retry.map(|i| &b.retries[i]);
+            let ordered_spec = is_ordered
+                .then(|| {
+                    let idx = c.map_or(b.cursor, |chunk| chunk.range.start);
+                    b.input.ordered_spec(idx)
+                })
+                .flatten();
+            if is_ordered && ordered_spec.is_none() {
+                continue;
+            }
             let eligible = |id: u64, n: &Node| {
                 b.pinned_worker.is_none_or(|target| id == target)
-                    && n.hello.capabilities.supports(&b.input.payload)
+                    && if let Some(spec) = &ordered_spec {
+                        n.hello.capabilities.supports_ordered_item(spec)
+                    } else {
+                        n.hello.capabilities.supports(&b.input.payload)
+                    }
             };
             let memory_retry = c.is_some_and(|c| c.memory_retry);
-            let exact = matches!(b.input.payload, ComputeRequest::ExactDedup(_));
+            let exact = !is_ordered && matches!(b.input.payload, ComputeRequest::ExactDedup(_));
             let retained_capable = !memory_retry
                 && !exact
                 && !self.surplus.is_empty()
@@ -497,6 +556,21 @@ impl ComputeScheduler {
                     (!retained_capable || !self.surplus.contains(id)) && eligible(**id, &nodes[id])
                 })
                 .collect();
+            if is_ordered && retry.is_none() && b.cursor > b.delivered {
+                let eligible_slots = nodes
+                    .iter()
+                    .filter(|(id, n)| {
+                        (!retained_capable || !self.surplus.contains(id))
+                            && n.usable(local)
+                            && eligible(**id, n)
+                    })
+                    .map(|(_, n)| n.effective_threads())
+                    .sum::<usize>();
+                let lookahead_cap = eligible_slots.saturating_mul(2).max(2);
+                if b.active.len().saturating_add(b.buffered_result_count) >= lookahead_cap {
+                    continue;
+                }
+            }
             if exact && b.pinned_worker.is_none() && !memory_retry {
                 let available = dedup_workers(nodes, local, ComputeKind::ExactDedup);
                 candidates.retain(|(id, _)| available(&nodes[id]));
@@ -535,9 +609,16 @@ impl ComputeScheduler {
                 }
             }
             use qsuite_factor_types::gru::{DevicePreference, GruBackendCapability};
-            if let ComputeRequest::RunGruTrain(req) = &b.input.payload
-                && req.device_preference == DevicePreference::Auto
-            {
+            let device_pref = if let Some(spec) = &ordered_spec {
+                (spec.kind == ComputeKind::RunGruTrain)
+                    .then_some(spec.device_preference)
+                    .flatten()
+            } else if let ComputeRequest::RunGruTrain(req) = &b.input.payload {
+                Some(req.device_preference)
+            } else {
+                None
+            };
+            if device_pref == Some(DevicePreference::Auto) {
                 let rank = |id: &u64, queue: f64| {
                     if queue > 0. || c.is_some_and(|retry| retry.avoid == Some(*id)) {
                         return 0;
@@ -557,12 +638,19 @@ impl ComputeScheduler {
                 .filter(|(_, (_, queue))| *queue == 0.)
                 .count();
             let mut best: Option<Choice> = None;
-            let unit = self.unit(&b.input.payload);
+            let unit = if let Some(spec) = &ordered_spec {
+                self.unit(spec.kind)
+            } else {
+                self.unit(&b.input.payload)
+            };
             for (&id, &(gap, queue)) in candidates {
                 let n = &nodes[&id];
                 let threads = n.effective_threads();
                 let (end, estimate) = if let Some(c) = c {
                     (c.range.end, c.estimate)
+                } else if is_ordered {
+                    let end = b.cursor + 1;
+                    (end, b.input.units(b.cursor..end) as f64 * unit)
                 } else {
                     let left = b.input.len() - b.cursor;
                     let target = ((gap / unit).floor() as usize).max(1);
@@ -575,15 +663,14 @@ impl ComputeScheduler {
                     let end = b.input.end(b.cursor, target.min(share))?;
                     (end, b.input.units(b.cursor..end) as f64 * unit)
                 };
-                let parallel = b
-                    .input
-                    .max_parallelism
-                    .min(threads)
-                    .min(if b.input.len() > 1 {
-                        c.map_or_else(|| end - b.cursor, |x| x.range.len())
-                    } else {
-                        usize::MAX
-                    });
+                let item_max_par = ordered_spec
+                    .as_ref()
+                    .map_or(b.input.max_parallelism, |s| s.max_parallelism);
+                let parallel = item_max_par.min(threads).min(if b.input.len() > 1 {
+                    c.map_or_else(|| end - b.cursor, |x| x.range.len())
+                } else {
+                    usize::MAX
+                });
                 let warm = b.affinity == Some(id) || n.telemetry.warm_scopes.contains(&b.scope);
                 let fetch = if warm {
                     0.
@@ -675,33 +762,48 @@ impl ComputeScheduler {
         };
         let flow = self.flows.get_mut(&b.task_id.flow_key()).unwrap();
         flow.service += chunk.estimate / flow.weight;
-        let threads =
-            b.input
-                .max_parallelism
-                .min(n.effective_threads())
-                .min(if b.input.len() > 1 {
-                    chunk.range.len()
-                } else {
-                    usize::MAX
-                });
-        let serial = matches!(
-            b.input.payload,
-            ComputeRequest::RunBacktest(_)
-                | ComputeRequest::RunGruTrain(_)
-                | ComputeRequest::EvalSingleFactor(_)
-                | ComputeRequest::CompileStrategy(_)
-        ) || matches!(
-            &b.input.payload,
-            ComputeRequest::EvalGru(r)
-                if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_))
-        );
+        let item_spec = b.input.ordered_spec(chunk.range.start);
+        let item_kind = item_spec
+            .as_ref()
+            .map_or_else(|| b.input.payload.kind(), |s| s.kind);
+        let max_par = item_spec
+            .as_ref()
+            .map_or(b.input.max_parallelism, |s| s.max_parallelism);
+        let threads = max_par
+            .min(n.effective_threads())
+            .min(if b.input.len() > 1 {
+                chunk.range.len()
+            } else {
+                usize::MAX
+            });
+        let serial = if b.input.is_ordered() {
+            matches!(
+                item_kind,
+                ComputeKind::RunBacktest
+                    | ComputeKind::RunGruTrain
+                    | ComputeKind::EvalSingleFactor
+                    | ComputeKind::CompileStrategy
+            )
+        } else {
+            matches!(
+                b.input.payload,
+                ComputeRequest::RunBacktest(_)
+                    | ComputeRequest::RunGruTrain(_)
+                    | ComputeRequest::EvalSingleFactor(_)
+                    | ComputeRequest::CompileStrategy(_)
+            ) || matches!(
+                &b.input.payload,
+                ComputeRequest::EvalGru(r)
+                    if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_))
+            )
+        };
         let load = Load {
             estimate: chunk.estimate,
             threads,
             serial,
             report_seq: n.telemetry.report_seq,
         };
-        let min_deadline = match b.input.payload.kind() {
+        let min_deadline = match item_kind {
             ComputeKind::RunGruTrain => 7200.,
             ComputeKind::RunCombine | ComputeKind::RunBacktest => 3600.,
             _ => 300.,
@@ -796,38 +898,54 @@ impl ComputeScheduler {
             s.available_threads += n.effective_threads().saturating_sub(reserved);
         }
         for b in self.batches.values() {
-            let required_gru_backend = match &b.input.payload {
-                ComputeRequest::RunGruTrain(r) => match r.device_preference {
-                    qsuite_factor_types::gru::DevicePreference::Cuda => {
-                        Some(GruBackendCapability::Cuda)
-                    }
-                    qsuite_factor_types::gru::DevicePreference::Metal => {
-                        Some(GruBackendCapability::Metal)
-                    }
+            let is_ordered = b.input.is_ordered();
+            let batch_kind = b.input.kind();
+            let ordered_first = is_ordered.then(|| b.input.ordered_spec(b.cursor)).flatten();
+            let required_gru_backend = if let Some(spec) = &ordered_first {
+                spec.required_gru_backend
+            } else {
+                match &b.input.payload {
+                    ComputeRequest::RunGruTrain(r) => match r.device_preference {
+                        qsuite_factor_types::gru::DevicePreference::Cuda => {
+                            Some(GruBackendCapability::Cuda)
+                        }
+                        qsuite_factor_types::gru::DevicePreference::Metal => {
+                            Some(GruBackendCapability::Metal)
+                        }
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
+                }
             };
-            let required_target_abi = match &b.input.payload {
-                ComputeRequest::RunBacktest(r) => Some(r.plugin_target_abi.clone()),
-                ComputeRequest::CompileStrategy(r) => Some(r.target_abi.clone()),
-                _ => None,
+            let required_target_abi = if let Some(spec) = &ordered_first {
+                spec.required_target_abi.clone()
+            } else {
+                match &b.input.payload {
+                    ComputeRequest::RunBacktest(r) => Some(r.plugin_target_abi.clone()),
+                    ComputeRequest::CompileStrategy(r) => Some(r.target_abi.clone()),
+                    _ => None,
+                }
             };
+            let requires_lightgbm = ordered_first.as_ref().map_or_else(
+                || b.input.payload.requires_lightgbm(),
+                |s| s.requires_lightgbm,
+            );
             let slice = |core_secs, parallelism: usize, min_memory_mb: u64| DemandSlice {
                 task_id: b.task_id.task_id(),
-                kind: b.input.payload.kind(),
-                lightgbm: b.input.payload.requires_lightgbm(),
+                kind: batch_kind,
+                lightgbm: requires_lightgbm,
                 required_gru_backend,
                 required_target_abi: required_target_abi.clone(),
                 min_memory_mb,
                 core_secs,
                 parallelism: parallelism.max(1),
             };
-            if b.cursor < b.input.len() {
-                let w = b.input.units(b.cursor..b.input.len()) as f64 * self.unit(&b.input.payload);
+            let enqueued = b.input.ordered_enqueued();
+            if b.cursor < enqueued {
+                let w = b.input.units(b.cursor..enqueued) as f64 * self.unit(batch_kind);
                 s.unassigned += w;
                 let limit = if b.input.len() > 1 {
-                    b.input.len() - b.cursor
+                    enqueued - b.cursor
                 } else {
                     b.input.work_units
                 };

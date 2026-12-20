@@ -5,6 +5,9 @@ version.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 qsuite-factor-types = { workspace = true, features = ["mining-config"] }
 qsuite-worker-proto.workspace = true
@@ -25,6 +28,7 @@ toml = { workspace = true, features = ["display"] }
 sha2.workspace = true
 
 [dev-dependencies]
+qsuite-mining = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 qsuite-storage.workspace = true
 qsuite-store.workspace = true

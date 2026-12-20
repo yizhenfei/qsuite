@@ -18,7 +18,79 @@ use qsuite_eval::{EvalConfig, EvalContext, FactorEvalReport, FingerprintConfig};
 use qsuite_factor::{CheckedFactor, FactorSpec, check_factor};
 use rand::{SeedableRng, seq::SliceRandom};
 use rand_chacha::ChaCha8Rng;
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GruTrainPhase {
+    Preparing,
+    Training,
+    Predicting,
+    Evaluating,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GruTrainProgress {
+    pub phase: GruTrainPhase,
+    pub fold_index: usize,
+    pub folds_total: usize,
+    pub seed_index: usize,
+    pub seeds_total: usize,
+    pub seed: u64,
+    pub epoch: usize,
+    pub epochs_total: usize,
+    pub completed_fold_seeds: usize,
+    pub total_fold_seeds: usize,
+    pub fraction: f64,
+}
+
+const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
+
+struct ProgressEmitter<'a> {
+    callback: Option<&'a mut dyn FnMut(GruTrainProgress)>,
+    last_emit: Option<Instant>,
+    max_fraction: f64,
+    emitted_any: bool,
+}
+
+impl<'a> ProgressEmitter<'a> {
+    fn new(callback: Option<&'a mut dyn FnMut(GruTrainProgress)>) -> Self {
+        Self {
+            callback,
+            last_emit: None,
+            max_fraction: 0.0,
+            emitted_any: false,
+        }
+    }
+
+    fn emit(&mut self, mut progress: GruTrainProgress, force: bool) {
+        let Some(cb) = self.callback.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let due = !self.emitted_any
+            || force
+            || self
+                .last_emit
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= PROGRESS_THROTTLE);
+        if !due {
+            return;
+        }
+        let clamped = if progress.fraction.is_finite() {
+            progress.fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.max_fraction = self.max_fraction.max(clamped);
+        progress.fraction = self.max_fraction;
+        self.emitted_any = true;
+        self.last_emit = Some(now);
+        cb(progress);
+    }
+}
 
 use crate::{
     FeatureGrid, GruError, GruFoldSummary, GruHyperParams, GruLoss, GruModel, GruModelEntry,
@@ -105,9 +177,46 @@ pub fn run_gru_train_cancellable(
     fingerprint: Option<&FingerprintConfig>,
     stop: &AtomicBool,
 ) -> Result<GruTrainOutput, GruError> {
+    run_gru_train_cancellable_with_progress(
+        engine,
+        extra_factors,
+        eval_config,
+        config,
+        fingerprint,
+        stop,
+        None,
+    )
+}
+
+pub fn run_gru_train_cancellable_with_progress(
+    engine: &mut DataEngine,
+    extra_factors: &[FactorSpec],
+    eval_config: &EvalConfig,
+    config: &GruTrainConfig,
+    fingerprint: Option<&FingerprintConfig>,
+    stop: &AtomicBool,
+    on_progress: Option<&mut dyn FnMut(GruTrainProgress)>,
+) -> Result<GruTrainOutput, GruError> {
     check_stop(stop)?;
     let extras = check_extras(extra_factors)?;
     let warmup = total_warmup(config, &extras)?;
+    let mut emitter = ProgressEmitter::new(on_progress);
+    emitter.emit(
+        GruTrainProgress {
+            phase: GruTrainPhase::Preparing,
+            fold_index: 0,
+            folds_total: 0,
+            seed_index: 0,
+            seeds_total: config.gru.seeds.len(),
+            seed: config.gru.seeds.first().copied().unwrap_or(0),
+            epoch: 0,
+            epochs_total: config.gru.epochs,
+            completed_fold_seeds: 0,
+            total_fold_seeds: 0,
+            fraction: 0.0,
+        },
+        true,
+    );
     let mut request =
         eval_config.data_request(warmup, feature_fields(config.feature_set, &extras))?;
     request
@@ -124,9 +233,11 @@ pub fn run_gru_train_cancellable(
         warmup,
         fingerprint,
         stop,
+        &mut emitter,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn train_checked(
     ctx: &EvalContext,
     extras: &[CheckedFactor],
@@ -135,6 +246,7 @@ fn train_checked(
     warmup: usize,
     fingerprint: Option<&FingerprintConfig>,
     stop: &AtomicBool,
+    emitter: &mut ProgressEmitter<'_>,
 ) -> Result<GruTrainOutput, GruError> {
     let panel = ctx.panel();
     let oos_start = panel.eval_start_idx;
@@ -244,9 +356,14 @@ fn train_checked(
     let mut folds = Vec::new();
     let mut fold_models = Vec::new();
     let common = config.walk_forward();
-    for (fold_index, fold) in
-        schedule_strict(history..history + ctx.obs_dates().len(), &common).enumerate()
-    {
+    let schedule: Vec<_> =
+        schedule_strict(history..history + ctx.obs_dates().len(), &common).collect();
+    let folds_total = schedule.len();
+    let seeds_total = config.gru.seeds.len();
+    let total_fold_seeds = folds_total.saturating_mul(seeds_total);
+    let mut completed_fold_seeds = 0usize;
+    let denom = total_fold_seeds.max(1) as f64;
+    for (fold_index, fold) in schedule.into_iter().enumerate() {
         let (train_days, train_samples) = labeled.usable_days(fold.train.clone(), config.gru.loss);
         let (valid_days, valid_samples) = fold.valid.clone().map_or((Vec::new(), 0), |days| {
             labeled.usable_days(days, config.gru.loss)
@@ -260,8 +377,24 @@ fn train_checked(
         let pred_end = dates[fold.pred.end - 1];
         let mut models = Vec::new();
         let mut seeds = Vec::new();
-        for &seed in &config.gru.seeds {
+        for (seed_index, &seed) in config.gru.seeds.iter().enumerate() {
             check_stop(stop)?;
+            emitter.emit(
+                GruTrainProgress {
+                    phase: GruTrainPhase::Training,
+                    fold_index,
+                    folds_total,
+                    seed_index,
+                    seeds_total,
+                    seed,
+                    epoch: 0,
+                    epochs_total: config.gru.epochs,
+                    completed_fold_seeds,
+                    total_fold_seeds,
+                    fraction: completed_fold_seeds as f64 / denom,
+                },
+                true,
+            );
             let model = GruModel::new(grid.feature_count(), &config.gru, seed, &device)?;
             let summary = fit_seed(
                 &model,
@@ -272,7 +405,31 @@ fn train_checked(
                 seed,
                 &device,
                 stop,
+                emitter,
+                fold_index,
+                folds_total,
+                seed_index,
+                seeds_total,
+                completed_fold_seeds,
+                total_fold_seeds,
             )?;
+            completed_fold_seeds += 1;
+            emitter.emit(
+                GruTrainProgress {
+                    phase: GruTrainPhase::Training,
+                    fold_index,
+                    folds_total,
+                    seed_index,
+                    seeds_total,
+                    seed,
+                    epoch: summary.epochs_run,
+                    epochs_total: config.gru.epochs,
+                    completed_fold_seeds,
+                    total_fold_seeds,
+                    fraction: completed_fold_seeds as f64 / denom,
+                },
+                true,
+            );
             let bytes = model.to_bytes()?;
             fold_models.push(GruModelEntry {
                 fold_index,
@@ -285,6 +442,22 @@ fn train_checked(
             seeds.push(summary);
             models.push(model);
         }
+        emitter.emit(
+            GruTrainProgress {
+                phase: GruTrainPhase::Predicting,
+                fold_index,
+                folds_total,
+                seed_index: seeds_total,
+                seeds_total,
+                seed: config.gru.seeds.last().copied().unwrap_or(0),
+                epoch: 0,
+                epochs_total: config.gru.epochs,
+                completed_fold_seeds,
+                total_fold_seeds,
+                fraction: completed_fold_seeds as f64 / denom,
+            },
+            true,
+        );
         let mut pred_samples = 0;
         let pred_grid = oos_grid.as_ref().unwrap_or(&grid);
         for day in fold.pred {
@@ -319,6 +492,22 @@ fn train_checked(
             seeds,
         });
     }
+    emitter.emit(
+        GruTrainProgress {
+            phase: GruTrainPhase::Evaluating,
+            fold_index: folds_total,
+            folds_total,
+            seed_index: seeds_total,
+            seeds_total,
+            seed: config.gru.seeds.last().copied().unwrap_or(0),
+            epoch: 0,
+            epochs_total: config.gru.epochs,
+            completed_fold_seeds: total_fold_seeds,
+            total_fold_seeds,
+            fraction: 1.0,
+        },
+        true,
+    );
     let eval =
         ctx.evaluate_signal_matrix(&oos_signals, &spec_hash, inference_warmup, eval_config)?;
     Ok(GruTrainOutput {
@@ -396,6 +585,13 @@ fn fit_seed(
     seed: u64,
     device: &Device,
     stop: &AtomicBool,
+    emitter: &mut ProgressEmitter<'_>,
+    fold_index: usize,
+    folds_total: usize,
+    seed_index: usize,
+    seeds_total: usize,
+    completed_fold_seeds: usize,
+    total_fold_seeds: usize,
 ) -> Result<GruSeedSummary, GruError> {
     let vars = model.variables();
     let mut optimizer = AdamW::new(
@@ -415,9 +611,12 @@ fn fit_seed(
         best_valid_loss: None,
     };
     let mut best_weights = None;
+    let total_batches = days.len().div_ceil(config.days_per_batch.max(1)).max(1);
+    let epochs_denom = config.epochs.max(1) as f64;
+    let fs_denom = total_fold_seeds.max(1) as f64;
     for epoch in 1..=config.epochs {
         days.shuffle(&mut rng);
-        for days in days.chunks(config.days_per_batch) {
+        for (batch_idx, days) in days.chunks(config.days_per_batch).enumerate() {
             check_stop(stop)?;
             let losses = days
                 .iter()
@@ -435,8 +634,43 @@ fn fit_seed(
             let mut gradients = loss.backward()?;
             clip_gradients(&vars, &mut gradients, config.grad_clip)?;
             optimizer.step(&gradients)?;
+            let sub =
+                ((epoch - 1) as f64 + (batch_idx + 1) as f64 / total_batches as f64) / epochs_denom;
+            emitter.emit(
+                GruTrainProgress {
+                    phase: GruTrainPhase::Training,
+                    fold_index,
+                    folds_total,
+                    seed_index,
+                    seeds_total,
+                    seed,
+                    epoch,
+                    epochs_total: config.epochs,
+                    completed_fold_seeds,
+                    total_fold_seeds,
+                    fraction: (completed_fold_seeds as f64 + sub) / fs_denom,
+                },
+                false,
+            );
         }
         summary.epochs_run = epoch;
+        let epoch_sub = epoch as f64 / epochs_denom;
+        emitter.emit(
+            GruTrainProgress {
+                phase: GruTrainPhase::Training,
+                fold_index,
+                folds_total,
+                seed_index,
+                seeds_total,
+                seed,
+                epoch,
+                epochs_total: config.epochs,
+                completed_fold_seeds,
+                total_fold_seeds,
+                fraction: (completed_fold_seeds as f64 + epoch_sub) / fs_denom,
+            },
+            false,
+        );
         if valid_days.is_empty() {
             continue;
         }

@@ -314,6 +314,7 @@ pub(crate) struct WorkerCluster {
     cost_writer: Mutex<()>,
     pub(crate) observations: Mutex<Observations>,
     last_job_workers: Mutex<HashMap<i64, JobWorkers>>,
+    pub(super) screen_revisions: Mutex<HashMap<(u64, String, String, String), u64>>,
     nodes: Mutex<BTreeMap<u64, Node>>,
     registry: Mutex<WorkerRegistry>,
     seq: AtomicU64,
@@ -387,6 +388,7 @@ impl WorkerCluster {
             starting: AtomicBool::new(false),
             nodes: Mutex::default(),
             last_job_workers: Mutex::default(),
+            screen_revisions: Mutex::default(),
             registry: Mutex::new(registry),
             seq: AtomicU64::new(1),
             limit: AtomicUsize::new(if cfg.worker.local_enabled { limit } else { 0 }),
@@ -531,22 +533,39 @@ impl WorkerCluster {
         caps.iter().any(|c| c.supports(req))
     }
 
+    pub(super) fn clear_screen_revisions(&self, worker_id: u64) {
+        self.screen_revisions
+            .lock()
+            .unwrap()
+            .retain(|(id, _, _, _), _| *id != worker_id);
+    }
+
     pub(crate) fn drain_worker(&self, worker_id: u64) {
+        let mut drained = false;
         if let Some(node) = self.nodes.lock().unwrap().get_mut(&worker_id)
             && node.remote()
             && (node.active() || node.manual || !node.drain_requested)
         {
             node.drain(self.grace);
+            drained = true;
+        }
+        if drained {
+            self.clear_screen_revisions(worker_id);
             self.changed();
         }
     }
 
     pub(crate) fn retire_worker(&self, worker_id: u64) {
+        let mut retired = false;
         if let Some(node) = self.nodes.lock().unwrap().get_mut(&worker_id)
             && node.remote()
             && (node.active() || node.manual)
         {
             node.retire(self.grace);
+            retired = true;
+        }
+        if retired {
+            self.clear_screen_revisions(worker_id);
             self.changed();
         }
     }

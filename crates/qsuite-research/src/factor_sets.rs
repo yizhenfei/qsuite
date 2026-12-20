@@ -448,11 +448,13 @@ pub(super) fn execute(
         }
         let wave = &compiled[submitted..submitted + width];
         let (wires, blobs) = pack(store, hash, wave, stop)?;
+        let domain = format!("factor_set:{}:{}", plan.study.id, plan.set_id);
         let rows = reps
             .library
             .screen(
                 store,
                 backend,
+                &domain,
                 hash,
                 &wires,
                 &blobs,

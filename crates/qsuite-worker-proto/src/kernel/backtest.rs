@@ -46,11 +46,14 @@ fn emit_progress(
     line: String,
 ) {
     if let Some(cb) = on_progress.as_deref_mut() {
+        #[allow(clippy::float_arithmetic, reason = "progress fraction ratio")]
+        let fraction = (total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0));
         cb(KernelProgress {
             stage: Some(stage.to_owned()),
             done,
             total,
             line,
+            fraction,
         });
     }
 }

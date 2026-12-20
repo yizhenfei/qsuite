@@ -2301,26 +2301,33 @@ impl MiningSession<'_> {
             }
         }
         if !mismatched.is_empty() {
-            let out = self.backend.refresh_fingerprints(
-                self.fingerprint_request(meta.warmup_days, mismatched),
-                self.stop,
-            )?;
-            if out.meta != meta {
-                return Err(LlmError::Config("refresh context changed".into()));
-            }
-            self.perf.engine.merge(out.perf);
-            for (i, wire) in out.fingerprints {
-                let p = &mut pending
-                    .get_mut(i as usize)
-                    .ok_or_else(|| LlmError::Parse("invalid refresh position".into()))?
-                    .1;
-                self.cleanup
-                    .entry((meta.panel_scope.clone(), meta.warmup_days))
-                    .or_default()
-                    .push(p.checked.expr_hash.clone());
-                if let Some(Ok(q)) = &mut p.evaluation {
-                    q.fingerprint = Some(wire.unpack(&out.blobs)?);
-                }
+            let expected = mismatched.len();
+            let mut seen = 0usize;
+            let req = self.fingerprint_request(meta.warmup_days, mismatched);
+            self.backend
+                .refresh_fingerprints_stream(req, self.stop, &mut |out| {
+                    if out.meta != meta {
+                        return Err(LlmError::Config("refresh context changed".into()));
+                    }
+                    self.perf.engine.merge(out.perf);
+                    for (i, wire) in out.fingerprints {
+                        let p = &mut pending
+                            .get_mut(i as usize)
+                            .ok_or_else(|| LlmError::Parse("invalid refresh position".into()))?
+                            .1;
+                        self.cleanup
+                            .entry((meta.panel_scope.clone(), meta.warmup_days))
+                            .or_default()
+                            .push(p.checked.expr_hash.clone());
+                        if let Some(Ok(q)) = &mut p.evaluation {
+                            q.fingerprint = Some(wire.unpack(&out.blobs)?);
+                        }
+                        seen += 1;
+                    }
+                    Ok(())
+                })?;
+            if seen != expected {
+                return Err(LlmError::Parse("incomplete fingerprint refresh".into()));
             }
         }
         Ok(())

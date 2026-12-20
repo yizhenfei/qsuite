@@ -82,6 +82,13 @@ export const reasons = {
   backoff: '等待重试',
   ownership_mismatch: '实例归属不匹配',
 };
+export type GruStage = 'gru_preparing' | 'gru_training' | 'gru_predicting' | 'gru_evaluating';
+export const gruStages: Record<GruStage, string> = {
+  gru_preparing: '准备特征',
+  gru_training: '模型训练',
+  gru_predicting: '样本外推理',
+  gru_evaluating: '指标评估',
+};
 export const seedPhases: Record<StudySeedRunPhase, string> = {
   queued: statuses.queued,
   curating: '全局治理',
@@ -96,6 +103,7 @@ export const seedPhases: Record<StudySeedRunPhase, string> = {
 const words: Record<string, string> = {
   ...taskKinds,
   ...statuses,
+  ...gruStages,
   ...seedPhases,
   ...reasons,
   ...waitReasons,

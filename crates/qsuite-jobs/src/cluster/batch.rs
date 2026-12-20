@@ -33,8 +33,48 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
         })
 }
 
+pub(super) struct OrderedStreamInput {
+    pub specs: Vec<OrderedItemSpec>,
+    pub ready: BTreeMap<usize, (ComputeRequest, usize)>,
+    pub inflight_reqs: HashMap<usize, ComputeRequest>,
+    pub enqueued: usize,
+    pub closed: bool,
+}
+
+impl OrderedStreamInput {
+    pub fn new(specs: Vec<OrderedItemSpec>) -> Self {
+        Self {
+            specs,
+            ready: BTreeMap::new(),
+            inflight_reqs: HashMap::new(),
+            enqueued: 0,
+            closed: false,
+        }
+    }
+
+    pub fn request_for(&self, idx: usize) -> Option<&ComputeRequest> {
+        self.ready
+            .get(&idx)
+            .map(|(r, _)| r)
+            .or_else(|| self.inflight_reqs.get(&idx))
+    }
+
+    pub fn payload_bytes(req: &ComputeRequest) -> Result<usize, ProtoError> {
+        Ok(size(req)?
+            + match req {
+                ComputeRequest::RunBacktest(b) => b.blobs.len(),
+                ComputeRequest::EvalGru(b) => b.blobs.len(),
+                ComputeRequest::CurateScreen(b) => b.blobs.len(),
+                _ => 0,
+            })
+    }
+}
+
 pub(super) struct Input {
     pub payload: ComputeRequest,
+    pub ordered: Option<Mutex<OrderedStreamInput>>,
+    pub ordered_kind: Option<ComputeKind>,
+    pub ordered_len: usize,
     pub work_units: usize,
     pub max_parallelism: usize,
     pub bytes: usize,
@@ -56,6 +96,45 @@ fn offsets<T: Serialize>(items: &[T]) -> Result<Vec<usize>, ProtoError> {
     Ok(offsets)
 }
 impl Input {
+    pub fn ordered(
+        kind: ComputeKind,
+        specs: Vec<OrderedItemSpec>,
+        manifest_id: Option<String>,
+    ) -> Self {
+        let len = specs.len();
+        let placeholder = ComputeRequest::FinalizeRound(FinalizeRoundBatch::default());
+        Self {
+            payload: placeholder,
+            ordered: Some(Mutex::new(OrderedStreamInput::new(specs))),
+            ordered_kind: Some(kind),
+            ordered_len: len,
+            work_units: 1,
+            max_parallelism: len.max(1),
+            bytes: 0,
+            manifest_id,
+            ends: Vec::new(),
+            offsets: Vec::new(),
+            frame_budget: 0,
+            max_chunk_items: Some(1),
+            exact: None,
+        }
+    }
+    pub fn is_ordered(&self) -> bool {
+        self.ordered.is_some()
+    }
+    pub fn kind(&self) -> ComputeKind {
+        self.ordered_kind.unwrap_or_else(|| self.payload.kind())
+    }
+    pub fn ordered_enqueued(&self) -> usize {
+        self.ordered
+            .as_ref()
+            .map_or(self.len(), |o| o.lock().unwrap().enqueued)
+    }
+    pub fn ordered_spec(&self, idx: usize) -> Option<OrderedItemSpec> {
+        self.ordered
+            .as_ref()
+            .and_then(|o| o.lock().unwrap().specs.get(idx).cloned())
+    }
     pub fn new(payload: ComputeRequest, manifest_id: Option<String>) -> Result<Self, ProtoError> {
         let input = Self::with_max_chunk_items(payload, manifest_id, None)?;
         input.check_frame_budget()?;
@@ -73,7 +152,7 @@ impl Input {
         let mut max_parallelism = usize::MAX;
         let offsets = match &payload {
             CurateInspect(b) => offsets(&b.items)?,
-            ComputeFingerprints(b) => offsets(&b.items)?,
+            ComputeFingerprints(b) | RefreshFingerprints(b) => offsets(&b.items)?,
             EvalSeeds(b) => offsets(&b.items)?,
             EvalCandidates(b) => {
                 if b.probe {
@@ -147,7 +226,7 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
-            EvalLgbm(_) | RefreshFingerprints(_) => Vec::new(),
+            EvalLgbm(_) => Vec::new(),
             FinalizeRound(_) => {
                 return Err(ProtoError::Invalid("control message in compute queue"));
             }
@@ -161,6 +240,9 @@ impl Input {
             };
         let mut input = Self {
             payload,
+            ordered: None,
+            ordered_kind: None,
+            ordered_len: 0,
             work_units,
             max_parallelism,
             manifest_id,
@@ -202,13 +284,22 @@ impl Input {
         Ok(())
     }
     pub fn len(&self) -> usize {
-        if self.exact.is_some() {
+        if self.is_ordered() {
+            self.ordered_len
+        } else if self.exact.is_some() {
             self.work_units
         } else {
             self.ends.last().copied().unwrap_or(1)
         }
     }
     pub fn units(&self, range: Range<usize>) -> usize {
+        if let Some(ordered) = &self.ordered {
+            let guard = ordered.lock().unwrap();
+            return range
+                .filter_map(|i| guard.specs.get(i).map(|s| s.work_units.max(1)))
+                .sum::<usize>()
+                .max(1);
+        }
         if self.ends.is_empty() && self.exact.is_none() {
             self.work_units
         } else {
@@ -216,6 +307,9 @@ impl Input {
         }
     }
     pub fn split_point(&self, range: &Range<usize>) -> Option<usize> {
+        if self.is_ordered() {
+            return None;
+        }
         if self.exact.is_some() {
             return (range.len() > 1).then(|| range.start + range.len() / 2);
         }
@@ -224,6 +318,9 @@ impl Input {
         (first < last).then(|| self.ends[first + (last - first - 1) / 2])
     }
     pub fn end(&self, start: usize, target: usize) -> Result<usize, ProtoError> {
+        if self.is_ordered() {
+            return Ok(start.saturating_add(1).min(self.ordered_len));
+        }
         if let Some(plan) = &self.exact {
             return Ok(plan.end(start, target));
         }
@@ -243,6 +340,22 @@ impl Input {
         Ok(end)
     }
     pub fn slice(&self, range: Range<usize>) -> ComputeRequest {
+        if let Some(ordered) = &self.ordered {
+            let mut guard = ordered.lock().unwrap();
+            let idx = range.start;
+            let req = if let Some((req, _)) = guard.ready.get(&idx) {
+                req.clone()
+            } else if let Some(req) = guard.inflight_reqs.get(&idx) {
+                req.clone()
+            } else {
+                panic!("missing ordered request for index {idx}");
+            };
+            guard
+                .inflight_reqs
+                .entry(idx)
+                .or_insert_with(|| req.clone());
+            return req;
+        }
         if let (Some(plan), ComputeRequest::ExactDedup(b)) = (&self.exact, &self.payload) {
             return ComputeRequest::ExactDedup(plan.slice(b, range));
         }
@@ -258,122 +371,157 @@ impl Input {
         }
     }
     pub fn validate(&self, range: Range<usize>, out: &ComputeResponse) -> Result<(), ProtoError> {
-        use ComputeRequest::*;
-        use ComputeResponse::*;
-        let range = if self.offsets.len() == 1 { 0..0 } else { range };
-        let range = match &self.payload {
-            ComputeRequest::RefreshFingerprints(b) => 0..b.items.len(),
-            _ => range,
-        };
-        let valid = match (&self.payload, out) {
-            (EvalSeeds(b), SeedsEvaluated(o)) => {
-                check_blobs(
-                    &o.meta,
-                    &o.blobs,
-                    o.items.iter().filter_map(|i| i.fingerprint.as_ref()),
-                )?;
-                o.panel_scope == o.meta.panel_scope
-                    && b.items[range]
-                        .iter()
-                        .map(|i| (i.factor_id, i.need_eval, i.need_fingerprint))
-                        .eq(o
-                            .items
-                            .iter()
-                            .map(|i| (i.factor_id, i.report.is_some(), i.fingerprint.is_some())))
-            }
-            (CurateInspect(b), CurationInspected(o)) => {
-                check_blobs(
-                    &o.meta,
-                    &o.blobs,
-                    o.items.iter().filter_map(|i| i.fingerprint.as_ref()),
-                )?;
-                b.items[range]
-                    .iter()
-                    .map(|i| i.factor_id)
-                    .eq(o.items.iter().map(|i| i.factor_id))
-            }
-            (EvalCandidates(b), CandidatesEvaluated(o)) => {
-                check_blobs(
-                    &o.meta,
-                    &o.blobs,
-                    o.items
-                        .iter()
-                        .filter_map(|i| i.evaluation.as_ref().ok()?.as_ref()?.fingerprint.as_ref()),
-                )?;
-                let items = &b.items[range];
-                items.len() == o.items.len()
-                    && items.iter().zip(&o.items).all(|(i, r)| {
-                        i.key_id == r.key_id
-                            && ((r.expr_toml == i.expr_toml
-                                && r.unflipped_toml == i.unflipped_toml)
-                                || (b.quality_gate.auto_flip_sign
-                                    && r.unflipped_toml.as_deref() == Some(i.expr_toml.as_str())
-                                    && qsuite_worker_proto::gate::negate_factor_toml(&i.expr_toml)
-                                        .is_ok_and(|flipped| flipped == r.expr_toml)))
-                    })
-            }
-            (ComputeFingerprints(b), FingerprintsComputed(o))
-            | (RefreshFingerprints(b), FingerprintsRefreshed(o)) => {
-                check_blobs(&o.meta, &o.blobs, o.fingerprints.iter().map(|i| &i.1))?;
-                b.items[range]
-                    .iter()
-                    .map(|i| i.0)
-                    .eq(o.fingerprints.iter().map(|i| i.0))
-            }
-            (CurateScreen(b), CurationScreened(CurateScreenOutput::Screened { matches, .. })) => {
-                matches.len() == b.candidates.len()
-            }
-            (CurateScreen(b), CurationScreened(CurateScreenOutput::NeedsFullSync)) => {
-                b.scope == ScreenScope::Bucket && b.base_revision != 0
-            }
-            (ComputeRequest::RunGruTrain(b), ComputeResponse::RunGruTrain(o)) => {
-                let model = o.model_blob.bytes(&o.blobs)?;
-                if let Some(fp) = &o.fingerprint {
-                    fp.data.bytes(&o.blobs)?;
-                }
-                !model.is_empty() && b.fingerprint.is_some() == o.fingerprint.is_some()
-            }
-            (ComputeRequest::EvalGru(b), ComputeResponse::EvalGru(o)) => matches!(
-                (&b.task, o.as_ref()),
-                (GruEvalTask::Prepare, EvalGruResponse::Prepared { .. })
-                    | (GruEvalTask::Evaluate(_), EvalGruResponse::Evaluated(_))
-                    | (GruEvalTask::Screen { .. }, EvalGruResponse::Screened(_))
-                    | (GruEvalTask::Exact { .. }, EvalGruResponse::Exact(_))
-            ),
-            (RunCombine(_), CombineCompleted(o)) => {
-                o.fold_models
-                    .windows(2)
-                    .all(|p| p[0].fold_index < p[1].fold_index)
-                    && o.fold_models
-                        .iter()
-                        .map(|m| (m.fold_index, m.pred_start, m.pred_end))
-                        .eq(o
-                            .report
-                            .folds
-                            .iter()
-                            .map(|m| (m.fold_index, m.pred_start, m.pred_end)))
-            }
-            (ExactDedup(b), DedupCompleted(o)) => self
-                .exact
-                .as_ref()
-                .is_some_and(|plan| plan.valid(b, range, o)),
-            (PrepareSeedEval(_), SeedEvalPrepared(_))
-            | (PrepareCuration(_), CurationPrepared(_))
-            | (RunBacktest(_), BacktestCompleted(_))
-            | (EvalSingleFactor(_), SingleFactorEvaluated(_))
-            | (EvalLgbm(_), LgbmEvaluated(_)) => true,
-            (CompileStrategy(req), StrategyCompiled(out)) => {
-                out.request_id == req.request_id
-                    && out.target_abi == req.target_abi
-                    && out.sdk_fingerprint == req.sdk_fingerprint
-                    && out.source_sha256.eq_ignore_ascii_case(&req.source_sha256)
-            }
-            _ => false,
-        };
-        valid
-            .then_some(())
-            .ok_or(ProtoError::Invalid("chunk result does not match input"))
+        if let Some(ordered) = &self.ordered {
+            let idx = range.start;
+            let guard = ordered.lock().unwrap();
+            let req = guard
+                .request_for(idx)
+                .ok_or(ProtoError::Invalid("missing ordered request for validate"))?;
+            return validate_pair(None, req, 0..1, out);
+        }
+        validate_pair(self.exact.as_ref(), &self.payload, range, out)
     }
+    pub fn release_ordered_item(&self, idx: usize) -> usize {
+        let Some(ordered) = &self.ordered else {
+            return 0;
+        };
+        let mut guard = ordered.lock().unwrap();
+        guard.inflight_reqs.remove(&idx);
+        guard.ready.remove(&idx).map_or(0, |(_, b)| b)
+    }
+}
+
+fn validate_pair(
+    exact: Option<&ExactPlan>,
+    payload: &ComputeRequest,
+    range: Range<usize>,
+    out: &ComputeResponse,
+) -> Result<(), ProtoError> {
+    use ComputeRequest::*;
+    use ComputeResponse::*;
+    let range = if matches!(
+        payload,
+        EvalSeeds(b) if b.items.is_empty()
+    ) || matches!(
+        payload,
+        CurateInspect(b) if b.items.is_empty()
+    ) || matches!(
+        payload,
+        ComputeFingerprints(b) | RefreshFingerprints(b) if b.items.is_empty()
+    ) || matches!(
+        payload,
+        EvalCandidates(b) if b.items.is_empty()
+    ) {
+        0..0
+    } else {
+        range
+    };
+    let valid = match (payload, out) {
+        (EvalSeeds(b), SeedsEvaluated(o)) => {
+            check_blobs(
+                &o.meta,
+                &o.blobs,
+                o.items.iter().filter_map(|i| i.fingerprint.as_ref()),
+            )?;
+            o.panel_scope == o.meta.panel_scope
+                && b.items[range]
+                    .iter()
+                    .map(|i| (i.factor_id, i.need_eval, i.need_fingerprint))
+                    .eq(o
+                        .items
+                        .iter()
+                        .map(|i| (i.factor_id, i.report.is_some(), i.fingerprint.is_some())))
+        }
+        (CurateInspect(b), CurationInspected(o)) => {
+            check_blobs(
+                &o.meta,
+                &o.blobs,
+                o.items.iter().filter_map(|i| i.fingerprint.as_ref()),
+            )?;
+            b.items[range]
+                .iter()
+                .map(|i| i.factor_id)
+                .eq(o.items.iter().map(|i| i.factor_id))
+        }
+        (EvalCandidates(b), CandidatesEvaluated(o)) => {
+            check_blobs(
+                &o.meta,
+                &o.blobs,
+                o.items
+                    .iter()
+                    .filter_map(|i| i.evaluation.as_ref().ok()?.as_ref()?.fingerprint.as_ref()),
+            )?;
+            let items = &b.items[range];
+            items.len() == o.items.len()
+                && items.iter().zip(&o.items).all(|(i, r)| {
+                    i.key_id == r.key_id
+                        && ((r.expr_toml == i.expr_toml && r.unflipped_toml == i.unflipped_toml)
+                            || (b.quality_gate.auto_flip_sign
+                                && r.unflipped_toml.as_deref() == Some(i.expr_toml.as_str())
+                                && qsuite_worker_proto::gate::negate_factor_toml(&i.expr_toml)
+                                    .is_ok_and(|flipped| flipped == r.expr_toml)))
+                })
+        }
+        (ComputeFingerprints(b), FingerprintsComputed(o))
+        | (RefreshFingerprints(b), FingerprintsRefreshed(o)) => {
+            check_blobs(&o.meta, &o.blobs, o.fingerprints.iter().map(|i| &i.1))?;
+            b.items[range]
+                .iter()
+                .map(|i| i.0)
+                .eq(o.fingerprints.iter().map(|i| i.0))
+        }
+        (CurateScreen(b), CurationScreened(CurateScreenOutput::Screened { matches, .. })) => {
+            matches.len() == b.candidates.len()
+        }
+        (CurateScreen(b), CurationScreened(CurateScreenOutput::NeedsFullSync)) => {
+            b.scope == ScreenScope::Bucket && b.base_revision != 0
+        }
+        (ComputeRequest::RunGruTrain(b), ComputeResponse::RunGruTrain(o)) => {
+            let model = o.model_blob.bytes(&o.blobs)?;
+            if let Some(fp) = &o.fingerprint {
+                fp.data.bytes(&o.blobs)?;
+            }
+            !model.is_empty() && b.fingerprint.is_some() == o.fingerprint.is_some()
+        }
+        (ComputeRequest::EvalGru(b), ComputeResponse::EvalGru(o)) => matches!(
+            (&b.task, o.as_ref()),
+            (GruEvalTask::Prepare, EvalGruResponse::Prepared { .. })
+                | (GruEvalTask::Evaluate(_), EvalGruResponse::Evaluated(_))
+                | (GruEvalTask::Screen { .. }, EvalGruResponse::Screened(_))
+                | (GruEvalTask::Exact { .. }, EvalGruResponse::Exact(_))
+        ),
+        (RunCombine(_), CombineCompleted(o)) => {
+            o.fold_models
+                .windows(2)
+                .all(|p| p[0].fold_index < p[1].fold_index)
+                && o.fold_models
+                    .iter()
+                    .map(|m| (m.fold_index, m.pred_start, m.pred_end))
+                    .eq(o
+                        .report
+                        .folds
+                        .iter()
+                        .map(|m| (m.fold_index, m.pred_start, m.pred_end)))
+        }
+        (ExactDedup(b), DedupCompleted(o)) => {
+            exact.as_ref().is_some_and(|plan| plan.valid(b, range, o))
+        }
+        (PrepareSeedEval(_), SeedEvalPrepared(_))
+        | (PrepareCuration(_), CurationPrepared(_))
+        | (RunBacktest(_), BacktestCompleted(_))
+        | (EvalSingleFactor(_), SingleFactorEvaluated(_))
+        | (EvalLgbm(_), LgbmEvaluated(_)) => true,
+        (CompileStrategy(req), StrategyCompiled(out)) => {
+            out.request_id == req.request_id
+                && out.target_abi == req.target_abi
+                && out.sdk_fingerprint == req.sdk_fingerprint
+                && out.source_sha256.eq_ignore_ascii_case(&req.source_sha256)
+        }
+        _ => false,
+    };
+    valid
+        .then_some(())
+        .ok_or(ProtoError::Invalid("chunk result does not match input"))
 }
 
 fn check_blobs<'a>(

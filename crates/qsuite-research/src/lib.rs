@@ -1,7 +1,6 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 use CurationVerdict::*;
 use qsuite_core::TradeDate;
-use qsuite_data_engine::DataEngine;
 use qsuite_eval::*;
 use qsuite_factor_store::{curation::*, *};
 use qsuite_factor_types::eval::FactorFingerprint;
@@ -66,13 +65,6 @@ pub trait FactorResearchExt {
         stop: Option<&AtomicBool>,
         on_progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
     ) -> Result<Option<StudyFactorSetDetail>>;
-    fn execute_study_factor_set_build(
-        &self,
-        task_id: i64,
-        data: &mut DataEngine,
-        pool: Option<&ComputePool>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<Option<StudyFactorSetDetail>>;
     fn archive_lgbm_factor_in_study(
         &self,
         study_id: i64,
@@ -103,15 +95,6 @@ pub trait FactorResearchExt {
             &qsuite_factor_types::eval::FactorEvalReport,
         ) -> Result<bool>,
     ) -> Result<usize>;
-    fn evaluate_accepted_lgbm_on_segment(
-        &self,
-        study_id: i64,
-        segment_seq: i32,
-        market: &mut DataEngine,
-        blobs_dir: &Path,
-        library_path: Option<&Path>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<usize>;
     fn execute_study_combine_run_with_backend(
         &self,
         run_id: i64,
@@ -119,42 +102,6 @@ pub trait FactorResearchExt {
         blobs_dir: &Path,
         stop: Option<&AtomicBool>,
     ) -> Result<StudyCombineRunRecord>;
-    fn execute_study_combine_run(
-        &self,
-        run_id: i64,
-        market: &mut DataEngine,
-        blobs_dir: &Path,
-        library_path: Option<&Path>,
-        compute_threads: Option<usize>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<StudyCombineRunRecord>;
-    fn curate_factors(
-        &self,
-        data: &mut DataEngine,
-        pool: Option<&ComputePool>,
-        opts: &CurateOptions,
-    ) -> Result<CurationRunRecord>;
-    fn curate_factors_with_progress(
-        &self,
-        data: &mut DataEngine,
-        pool: Option<&ComputePool>,
-        opts: &CurateOptions,
-        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
-    ) -> Result<CurationRunRecord>;
-    fn seed_study(
-        &self,
-        study_target: Option<&str>,
-        data: &mut DataEngine,
-        pool: Option<&ComputePool>,
-        opts: &StudySeedOptions,
-    ) -> Result<StudySeedReport>;
-    fn execute_study_seed_run(
-        &self,
-        run_id: i64,
-        data: &mut DataEngine,
-        pool: Option<&ComputePool>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<StudySeedExecutionOutcome>;
     fn curate_factors_with_backend(
         &self,
         backend: &mut dyn KernelBackend,
@@ -178,23 +125,6 @@ impl FactorResearchExt for FactorStore {
     ) -> Result<Option<StudyFactorSetDetail>> {
         factor_sets::execute(self, task_id, backend, stop, on_progress)
     }
-    fn execute_study_factor_set_build(
-        &self,
-        task_id: i64,
-        data: &mut DataEngine,
-        pool: Option<&ComputePool>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<Option<StudyFactorSetDetail>> {
-        let owned = temp_pool(pool, None);
-        KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
-            self.execute_study_factor_set_build_with_backend(
-                task_id,
-                backend,
-                stop,
-                &mut |_, _, _| Ok(()),
-            )
-        })
-    }
     fn archive_lgbm_factor_in_study(
         &self,
         study_id: i64,
@@ -202,26 +132,6 @@ impl FactorResearchExt for FactorStore {
         input: CreateLgbmFactorInput<'_>,
     ) -> Result<(FactorRecord, i64)> {
         combine::archive_lgbm_factor_in_study(self, study_id, blobs_dir, input)
-    }
-    fn evaluate_accepted_lgbm_on_segment(
-        &self,
-        study_id: i64,
-        segment_seq: i32,
-        market: &mut DataEngine,
-        blobs_dir: &Path,
-        library_path: Option<&Path>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<usize> {
-        let pool = ComputePool::new(default_compute_threads());
-        KernelSession::with_local_cache_and_lgbm(market, &pool, library_path, |backend| {
-            self.evaluate_accepted_lgbm_on_segment_with_backend(
-                study_id,
-                segment_seq,
-                backend,
-                blobs_dir,
-                stop,
-            )
-        })
     }
     fn evaluate_accepted_lgbm_on_segment_with_backend(
         &self,
@@ -266,24 +176,6 @@ impl FactorResearchExt for FactorStore {
             on_model,
         )
     }
-    fn execute_study_combine_run(
-        &self,
-        run_id: i64,
-        market: &mut DataEngine,
-        blobs_dir: &Path,
-        library_path: Option<&Path>,
-        compute_threads: Option<usize>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<StudyCombineRunRecord> {
-        let pool = ComputePool::new(
-            compute_threads
-                .unwrap_or_else(default_compute_threads)
-                .max(1),
-        );
-        KernelSession::with_local_cache_and_lgbm(market, &pool, library_path, |backend| {
-            self.execute_study_combine_run_with_backend(run_id, backend, blobs_dir, stop)
-        })
-    }
     fn execute_study_combine_run_with_backend(
         &self,
         run_id: i64,
@@ -292,41 +184,6 @@ impl FactorResearchExt for FactorStore {
         stop: Option<&AtomicBool>,
     ) -> Result<StudyCombineRunRecord> {
         combine::execute_study_combine_run_with_backend(self, run_id, backend, blobs_dir, stop)
-    }
-    fn curate_factors(
-        &self,
-        data: &mut DataEngine,
-        pool: Option<&ComputePool>,
-        opts: &CurateOptions,
-    ) -> Result<CurationRunRecord> {
-        curate_factors(self, data, pool, opts)
-    }
-    fn curate_factors_with_progress(
-        &self,
-        data: &mut DataEngine,
-        pool: Option<&ComputePool>,
-        opts: &CurateOptions,
-        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
-    ) -> Result<CurationRunRecord> {
-        curate_factors_with_progress(self, data, pool, opts, on_progress)
-    }
-    fn seed_study(
-        &self,
-        study_target: Option<&str>,
-        data: &mut DataEngine,
-        pool: Option<&ComputePool>,
-        opts: &StudySeedOptions,
-    ) -> Result<StudySeedReport> {
-        seed_study(self, study_target, data, pool, opts)
-    }
-    fn execute_study_seed_run(
-        &self,
-        run_id: i64,
-        data: &mut DataEngine,
-        pool: Option<&ComputePool>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<StudySeedExecutionOutcome> {
-        execute_study_seed_run(self, run_id, data, pool, stop)
     }
     fn curate_factors_with_backend(
         &self,
@@ -343,6 +200,186 @@ impl FactorResearchExt for FactorStore {
         stop: Option<&AtomicBool>,
     ) -> Result<StudySeedExecutionOutcome> {
         execute_study_seed_run_with_backend(self, run_id, backend, stop)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::*;
+    use qsuite_data_engine::DataEngine;
+
+    fn temp_pool(pool: Option<&ComputePool>, threads: Option<usize>) -> Option<ComputePool> {
+        pool.is_none()
+            .then(|| ComputePool::new(threads.unwrap_or_else(default_compute_threads).max(1)))
+    }
+
+    pub trait FactorResearchTestExt {
+        fn execute_study_factor_set_build(
+            &self,
+            task_id: i64,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            stop: Option<&AtomicBool>,
+        ) -> Result<Option<StudyFactorSetDetail>>;
+        fn evaluate_accepted_lgbm_on_segment(
+            &self,
+            study_id: i64,
+            segment_seq: i32,
+            market: &mut DataEngine,
+            blobs_dir: &Path,
+            library_path: Option<&Path>,
+            stop: Option<&AtomicBool>,
+        ) -> Result<usize>;
+        fn execute_study_combine_run(
+            &self,
+            run_id: i64,
+            market: &mut DataEngine,
+            blobs_dir: &Path,
+            library_path: Option<&Path>,
+            compute_threads: Option<usize>,
+            stop: Option<&AtomicBool>,
+        ) -> Result<StudyCombineRunRecord>;
+        fn curate_factors(
+            &self,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            opts: &CurateOptions,
+        ) -> Result<CurationRunRecord>;
+        fn curate_factors_with_progress(
+            &self,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            opts: &CurateOptions,
+            on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+        ) -> Result<CurationRunRecord>;
+        fn seed_study(
+            &self,
+            study_target: Option<&str>,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            opts: &StudySeedOptions,
+        ) -> Result<StudySeedReport>;
+        fn execute_study_seed_run(
+            &self,
+            run_id: i64,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            stop: Option<&AtomicBool>,
+        ) -> Result<StudySeedExecutionOutcome>;
+    }
+
+    impl FactorResearchTestExt for FactorStore {
+        fn execute_study_factor_set_build(
+            &self,
+            task_id: i64,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            stop: Option<&AtomicBool>,
+        ) -> Result<Option<StudyFactorSetDetail>> {
+            let owned = temp_pool(pool, None);
+            KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
+                self.execute_study_factor_set_build_with_backend(
+                    task_id,
+                    backend,
+                    stop,
+                    &mut |_, _, _| Ok(()),
+                )
+            })
+        }
+        fn evaluate_accepted_lgbm_on_segment(
+            &self,
+            study_id: i64,
+            segment_seq: i32,
+            market: &mut DataEngine,
+            blobs_dir: &Path,
+            library_path: Option<&Path>,
+            stop: Option<&AtomicBool>,
+        ) -> Result<usize> {
+            let pool = ComputePool::new(default_compute_threads());
+            KernelSession::with_local_cache_and_lgbm(market, &pool, library_path, |backend| {
+                self.evaluate_accepted_lgbm_on_segment_with_backend(
+                    study_id,
+                    segment_seq,
+                    backend,
+                    blobs_dir,
+                    stop,
+                )
+            })
+        }
+        fn execute_study_combine_run(
+            &self,
+            run_id: i64,
+            market: &mut DataEngine,
+            blobs_dir: &Path,
+            library_path: Option<&Path>,
+            compute_threads: Option<usize>,
+            stop: Option<&AtomicBool>,
+        ) -> Result<StudyCombineRunRecord> {
+            let pool = ComputePool::new(
+                compute_threads
+                    .unwrap_or_else(default_compute_threads)
+                    .max(1),
+            );
+            KernelSession::with_local_cache_and_lgbm(market, &pool, library_path, |backend| {
+                self.execute_study_combine_run_with_backend(run_id, backend, blobs_dir, stop)
+            })
+        }
+        fn curate_factors(
+            &self,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            opts: &CurateOptions,
+        ) -> Result<CurationRunRecord> {
+            self.curate_factors_with_progress(data, pool, opts, None)
+        }
+        fn curate_factors_with_progress(
+            &self,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            opts: &CurateOptions,
+            on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+        ) -> Result<CurationRunRecord> {
+            let owned = temp_pool(pool, opts.compute_threads);
+            KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
+                curate_factors_with_backend(self, backend, opts, on_progress)
+            })
+        }
+        fn seed_study(
+            &self,
+            study_target: Option<&str>,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            opts: &StudySeedOptions,
+        ) -> Result<StudySeedReport> {
+            let run = self.create_study_seed_run(study_target, opts)?;
+            match self.execute_study_seed_run(run.id, data, pool, None) {
+                Ok(StudySeedExecutionOutcome::Completed(run)) => {
+                    run.report.ok_or_else(|| invalid("missing seed report"))
+                }
+                Ok(StudySeedExecutionOutcome::Interrupted) => {
+                    Err(FactorStoreError::Conflict("study seed interrupted".into()))
+                }
+                Err(err) => {
+                    self.record_study_seed_run_failure(run.id, &err.to_string(), true)?;
+                    Err(err)
+                }
+            }
+        }
+        fn execute_study_seed_run(
+            &self,
+            run_id: i64,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            stop: Option<&AtomicBool>,
+        ) -> Result<StudySeedExecutionOutcome> {
+            let owned = temp_pool(
+                pool,
+                self.get_study_seed_run(run_id)?.options.compute_threads,
+            );
+            KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
+                execute_study_seed_run_with_backend(self, run_id, backend, stop)
+            })
+        }
     }
 }
 #[cfg(test)]
@@ -697,32 +734,6 @@ impl Checkpoints<'_, '_, '_> {
     }
 }
 
-fn temp_pool(pool: Option<&ComputePool>, threads: Option<usize>) -> Option<ComputePool> {
-    pool.is_none()
-        .then(|| ComputePool::new(threads.unwrap_or_else(default_compute_threads).max(1)))
-}
-pub fn curate_factors(
-    store: &FactorStore,
-    data: &mut DataEngine,
-    pool: Option<&ComputePool>,
-    opts: &CurateOptions,
-) -> Result<CurationRunRecord> {
-    curate_factors_with_progress(store, data, pool, opts, None)
-}
-
-pub fn curate_factors_with_progress(
-    store: &FactorStore,
-    data: &mut DataEngine,
-    pool: Option<&ComputePool>,
-    opts: &CurateOptions,
-    on_progress: Option<&mut dyn FnMut(CurationProgress)>,
-) -> Result<CurationRunRecord> {
-    let owned = temp_pool(pool, opts.compute_threads);
-    KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
-        curate_factors_with_backend(store, backend, opts, on_progress)
-    })
-}
-
 pub fn curate_factors_with_backend(
     store: &FactorStore,
     backend: &mut dyn KernelBackend,
@@ -862,10 +873,13 @@ fn stream_compute(
     let total = request_stream_len(&req).unwrap_or(1);
     let mut cursor = 0;
     let result = backend.execute_request_stream(
-        req,
-        cap,
+        RequestStream::Request {
+            req,
+            max_chunk_items: cap,
+        },
         stop.unwrap_or(&AtomicBool::new(false)),
         &mut |backend, range, out| {
+            let out = out?;
             if range.start != cursor || range.is_empty() || range.end > total {
                 return Err(ProtoError::Invalid("invalid stream range"));
             }
@@ -873,7 +887,8 @@ fn stream_compute(
             consume(backend, range, out).map_err(|e| {
                 error = Some(e);
                 ProtoError::Cancelled
-            })
+            })?;
+            Ok(StreamDecision::Continue)
         },
     );
     if let Some(e) = error {
@@ -884,44 +899,6 @@ fn stream_compute(
         return Err(invalid("incomplete compute stream"));
     }
     Ok(())
-}
-
-pub fn seed_study(
-    store: &FactorStore,
-    study_target: Option<&str>,
-    data: &mut DataEngine,
-    pool: Option<&ComputePool>,
-    opts: &StudySeedOptions,
-) -> Result<StudySeedReport> {
-    let run = store.create_study_seed_run(study_target, opts)?;
-    match store.execute_study_seed_run(run.id, data, pool, None) {
-        Ok(StudySeedExecutionOutcome::Completed(run)) => {
-            run.report.ok_or_else(|| invalid("missing seed report"))
-        }
-        Ok(StudySeedExecutionOutcome::Interrupted) => {
-            Err(FactorStoreError::Conflict("study seed interrupted".into()))
-        }
-        Err(err) => {
-            store.record_study_seed_run_failure(run.id, &err.to_string(), true)?;
-            Err(err)
-        }
-    }
-}
-
-pub fn execute_study_seed_run(
-    store: &FactorStore,
-    run_id: i64,
-    data: &mut DataEngine,
-    pool: Option<&ComputePool>,
-    stop: Option<&AtomicBool>,
-) -> Result<StudySeedExecutionOutcome> {
-    let owned = temp_pool(
-        pool,
-        store.get_study_seed_run(run_id)?.options.compute_threads,
-    );
-    KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
-        execute_study_seed_run_with_backend(store, run_id, backend, stop)
-    })
 }
 
 pub fn execute_study_seed_run_with_backend(

@@ -41,7 +41,7 @@ mod factor_evals;
 mod gru;
 pub use combine_runs::CombineRunListFilter;
 pub use factor_evals::*;
-pub use gru::StartGruRun;
+pub use gru::{GruLiveProgress, StartGruRun};
 mod background;
 mod backtests;
 mod control;
@@ -89,6 +89,7 @@ struct Inner {
     codex_probe_cache: Mutex<HashMap<String, (std::time::Instant, CodexLoginProbe)>>,
     market_data: DataStore,
     calendar: Mutex<CalendarCache>,
+    gru_live_progress: Mutex<HashMap<i64, GruLiveProgress>>,
     started: Instant,
 }
 
@@ -480,6 +481,7 @@ impl JobManager {
                 sync_lock: Mutex::new(()),
                 market_data,
                 calendar: Mutex::new(CalendarCache::default()),
+                gru_live_progress: Mutex::default(),
                 started: Instant::now(),
             }),
         };

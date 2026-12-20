@@ -1597,8 +1597,19 @@ export interface GruMiningAttemptRecord {
   created_at: string;
 }
 
+export interface GruLiveProgress {
+  trial_index: number;
+  stage: string;
+  done: number;
+  total: number;
+  detail: string;
+  fraction?: number;
+  updated_at: string;
+}
+
 export interface GruMiningRunDetail extends GruMiningRunRecord {
   attempts: GruMiningAttemptRecord[];
+  live_progress?: GruLiveProgress;
 }
 
 interface GruMineInput {

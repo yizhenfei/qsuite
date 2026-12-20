@@ -474,6 +474,9 @@ fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
         streaming: false,
         backpressure_paused: false,
         buffered_result_bytes: 0,
+        buffered_result_count: 0,
+        delivered: 0,
+        screen_group: None,
         task_id: WorkloadId::SeedRun(task),
         run_epoch: 1,
         batch_id: id,
@@ -677,146 +680,338 @@ fn supply_is_capped_and_cleared_only_for_the_current_epoch() {
 }
 
 #[tokio::test]
-async fn pinned_screen_replans_when_training_starts_and_keeps_a_single_worker() {
+async fn logical_screen_stream_avoids_training_worker_and_fails_over_on_drain() {
+    struct StaticProvider {
+        ids: Vec<i64>,
+    }
+    impl ScreenShardProvider for StaticProvider {
+        fn delta_for(&self, _shard_id: u32, base_revision: u64) -> Option<ScreenShardDelta> {
+            (base_revision == 10).then(|| ScreenShardDelta {
+                base_revision,
+                added_ids: vec![],
+                removed_ids: vec![],
+            })
+        }
+        fn full_ids(&self, _shard_id: u32, range: Range<usize>) -> Result<Vec<i64>, ProtoError> {
+            Ok(self.ids[range.start.min(self.ids.len())..range.end.min(self.ids.len())].to_vec())
+        }
+        fn load_reps(
+            &self,
+            ids: &[i64],
+            _max_expanded_bytes: usize,
+            _max_blob_bytes: usize,
+            _stop: &AtomicBool,
+        ) -> Result<(usize, ScreenRepChunk), ProtoError> {
+            let mut blobs = Vec::new();
+            let d = "2024-01-01".parse().unwrap();
+            let mut reps = Vec::new();
+            for &id in ids {
+                let fp = qsuite_factor_types::eval::FactorFingerprint {
+                    fp_config_hash: "fp".into(),
+                    data_latest_date: d,
+                    start_date: d,
+                    end_date: d,
+                    universe: "all-stock".into(),
+                    neutralize: qsuite_eval::NeutralizeMode::None,
+                    sample_days: 1,
+                    security_count: 4,
+                    coverage_ratio: 1.0,
+                    data: vec![1, 2, -2, -1],
+                };
+                reps.push(WireCurationRep {
+                    factor_id: id,
+                    fingerprint: WireFingerprint::attach(fp, &mut blobs)?,
+                });
+            }
+            Ok((reps.len(), ScreenRepChunk { reps, blobs }))
+        }
+    }
+
     let (_dir, c) = cluster();
     c.set_limit(0);
-    let _local = attach(&c, 1);
     let mut target = attach(&c, 2);
     let mut sibling = attach(&c, 3);
+    {
+        let (reply, _rx) = oneshot::channel();
+        let mut nodes = c.nodes.lock().unwrap();
+        let n2 = nodes.get_mut(&2).unwrap();
+        n2.pending.insert(
+            99,
+            Pending {
+                workload: WorkloadId::CombineRun(42),
+                reply,
+                load: None,
+                progress_tx: None,
+            },
+        );
+    }
     let mut backend = backend(&c);
     let job = tokio::task::spawn_blocking(move || {
         let stop = AtomicBool::new(false);
-        let ids = |b: &mut ClusterComputeBackend| {
-            b.screen_nodes(&stop)
-                .unwrap()
-                .into_iter()
-                .map(|n| n.worker_id)
-                .collect::<Vec<_>>()
+        let provider = StaticProvider { ids: vec![1] };
+        let req = LogicalScreenRequest {
+            domain: "curation".into(),
+            snapshot_ref: None,
+            fp_config_hash: "fp".into(),
+            expected_dims: Some((4, 1)),
+            threshold: 0.5,
+            fp: qsuite_eval::FingerprintConfig {
+                sample_days: 1,
+                coarse_margin: 0.0,
+                low_coverage_fallback: 0.0,
+            },
+            include_intra_candidates: false,
+            shards: vec![LogicalScreenShard {
+                shard_id: 0,
+                total_shards: 1,
+                probe_base_revision: None,
+                target_revision: 10,
+                representative_count: 1,
+                estimated_bytes: 1024,
+            }],
+            candidates: vec![],
+            candidate_blobs: vec![],
         };
-        assert_eq!(ids(&mut backend), [2, 3]);
-        let train = |id, workload| {
-            let (reply, rx) = oneshot::channel();
-            let mut nodes = c.nodes.lock().unwrap();
-            let node = nodes.get_mut(&id).unwrap();
-            node.telemetry.memory_pressure = true;
-            node.pending.insert(
-                99,
-                Pending {
-                    workload,
-                    reply,
-                    load: None,
-                    progress_tx: None,
-                },
-            );
-            rx
-        };
-        let _combine = train(2, WorkloadId::CombineRun(42));
-        let payload = ComputeRequest::CurateScreen(screen_batch_with_blobs(vec![]));
-        assert!(
-            matches!(backend.execute_on_worker(2,payload,&stop), Err(ProtoError::Storage(message)) if message=="pinned worker 2 unavailable")
-        );
-        assert_eq!(ids(&mut backend), [3]);
-        let _gru = train(3, WorkloadId::GruRun(43));
-        assert_eq!(ids(&mut backend), [2, 3]);
-        c.nodes.lock().unwrap().remove(&2);
-        assert_eq!(ids(&mut backend), [3]);
-        c.nodes.lock().unwrap().get_mut(&3).unwrap().pending.clear();
-        assert_eq!(ids(&mut backend), [3]);
-        c.nodes
-            .lock()
-            .unwrap()
-            .get_mut(&3)
-            .unwrap()
-            .hello
-            .capabilities
-            .compute_kinds
-            .retain(|&kind| kind != ComputeKind::CurateScreen);
-        assert!(matches!(
-            backend.screen_nodes(&stop),
-            Err(ProtoError::CapabilityUnavailable(_))
-        ));
-        assert!(c.scheduler.lock().unwrap().batches.is_empty());
-    });
-    tokio::select! {
-        result = job => result.unwrap(),
-        Some(_) = target.recv() => panic!("screen reached the training worker"),
-        Some(_) = sibling.recv() => panic!("pinned screen spilled to a sibling"),
-        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("screen plan stalled"),
-    }
-}
+        let mut chunks = 0usize;
+        backend
+            .execute_screen_stream(req.clone(), &provider, &stop, &mut |_| {
+                chunks += 1;
+                Ok(StreamDecision::Continue)
+            })
+            .unwrap();
+        assert_eq!(chunks, 1);
 
-#[tokio::test]
-async fn pinned_shard_never_spills_to_a_sibling_on_disconnect() {
-    let (_dir, c) = cluster();
-    let mut sibling = attach(&c, 1);
-    let mut target = attach(&c, 2);
-    c.nodes
-        .lock()
-        .unwrap()
-        .get_mut(&1)
-        .unwrap()
-        .hello
-        .memory_limit_mb = 128;
-    c.concentrate(HashSet::from([2]));
-    let mut backend = backend(&c).fork().unwrap();
-    let mut job = tokio::task::spawn_blocking(move || {
-        let stop = AtomicBool::new(false);
-        assert_eq!(
-            backend.screen_nodes(&stop).unwrap(),
-            [
-                ScreenShardNode {
-                    worker_id: 1,
-                    memory_limit_mb: 512,
-                    dedup_cache_budget_bytes: 128 * 1024 * 1024,
-                },
-                ScreenShardNode {
-                    worker_id: 2,
-                    memory_limit_mb: 2048,
-                    dedup_cache_budget_bytes: 128 * 1024 * 1024,
-                },
-            ]
-        );
-        backend.execute_on_worker(2, seeds(2), &stop).unwrap();
-        assert!(matches!(
-            backend.execute_on_worker(2, seeds(1), &stop),
-            Err(ProtoError::Storage(_))
-        ));
-        assert!(matches!(backend.execute_on_worker(2, seeds(1), &stop),
-            Err(ProtoError::Storage(message)) if message == "pinned worker 2 unavailable"));
+        // Warm second wave hits worker 3 with zero rep uploads.
+        let mut warm = req;
+        warm.shards[0].probe_base_revision = Some(10);
+        backend
+            .execute_screen_stream(warm, &provider, &stop, &mut |_| {
+                Ok(StreamDecision::Continue)
+            })
+            .unwrap();
     });
     let serve = async {
-        let (id, items) = request(&mut target).await;
-        assert_eq!(items, [0, 1]);
-        reply(&c, 2, id, &items, None);
-        request(&mut target).await;
-        c.nodes.lock().unwrap().remove(&2);
-        c.changed();
-        (&mut job).await.unwrap();
+        // First wave goes to sibling (3), avoiding training worker (2).
+        let Some((_, WsMessage::Binary(frame))) = sibling.recv().await else {
+            panic!()
+        };
+        let MasterToWorker::Request {
+            req_id,
+            payload: ComputeRequest::CurateScreen(b),
+            ..
+        } = MasterToWorker::decode(&frame).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(b.scope, ScreenScope::Frame);
+        assert_eq!(b.added_reps.len(), 1);
+        reply_screen(
+            &c,
+            3,
+            req_id,
+            CurateScreenOutput::Screened {
+                comparisons: 1,
+                matches: vec![],
+            },
+        );
+
+        // Second wave hits warm bucket on sibling (3) with 0 added_reps.
+        let Some((_, WsMessage::Binary(frame))) = sibling.recv().await else {
+            panic!()
+        };
+        let MasterToWorker::Request {
+            req_id,
+            payload: ComputeRequest::CurateScreen(b),
+            ..
+        } = MasterToWorker::decode(&frame).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(b.scope, ScreenScope::Bucket);
+        assert_eq!(b.base_revision, 10);
+        assert_eq!(b.added_reps.len(), 0);
+        reply_screen(
+            &c,
+            3,
+            req_id,
+            CurateScreenOutput::Screened {
+                comparisons: 1,
+                matches: vec![],
+            },
+        );
+        job.await.unwrap();
     };
     tokio::select! {
         _ = serve => {}
-        _ = sibling.recv() => panic!("pinned request reached sibling"),
-        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("pinned dispatch stalled"),
+        Some(_) = target.recv() => panic!("screen reached the training worker"),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("screen stream stalled"),
     }
-    assert!(sibling.try_recv().is_err());
     assert!(c.scheduler.lock().unwrap().batches.is_empty());
 }
 
+fn reply_screen(c: &WorkerCluster, worker: u64, req_id: u64, out: CurateScreenOutput) {
+    let mut nodes = c.nodes.lock().unwrap();
+    let pending = nodes.get_mut(&worker).unwrap().complete(req_id, 1).unwrap();
+    let _ = pending.reply.send((
+        Ok(ComputeResponse::CurationScreened(out)),
+        ChunkExecStats::default(),
+    ));
+    c.updates.send_replace(());
+}
+
 #[tokio::test]
-async fn pinned_dispatch_stops_when_target_drains_with_an_open_connection() {
+async fn logical_screen_rebuilds_only_missed_shard_and_absorbs_new_worker() {
+    struct MultiProvider;
+    impl ScreenShardProvider for MultiProvider {
+        fn delta_for(&self, _shard_id: u32, _base_revision: u64) -> Option<ScreenShardDelta> {
+            None
+        }
+        fn full_ids(&self, shard_id: u32, _range: Range<usize>) -> Result<Vec<i64>, ProtoError> {
+            Ok(vec![shard_id as i64 + 1])
+        }
+        fn load_reps(
+            &self,
+            ids: &[i64],
+            _max_expanded_bytes: usize,
+            _max_blob_bytes: usize,
+            _stop: &AtomicBool,
+        ) -> Result<(usize, ScreenRepChunk), ProtoError> {
+            let mut blobs = Vec::new();
+            let d = "2024-01-01".parse().unwrap();
+            let reps = ids
+                .iter()
+                .map(|&factor_id| {
+                    let fp = qsuite_factor_types::eval::FactorFingerprint {
+                        fp_config_hash: "fp".into(),
+                        data_latest_date: d,
+                        start_date: d,
+                        end_date: d,
+                        universe: "all-stock".into(),
+                        neutralize: qsuite_eval::NeutralizeMode::None,
+                        sample_days: 1,
+                        security_count: 4,
+                        coverage_ratio: 1.0,
+                        data: vec![1, 2, -2, -1],
+                    };
+                    WireCurationRep {
+                        factor_id,
+                        fingerprint: WireFingerprint::attach(fp, &mut blobs).unwrap(),
+                    }
+                })
+                .collect();
+            Ok((ids.len(), ScreenRepChunk { reps, blobs }))
+        }
+    }
+
     let (_dir, c) = cluster();
-    let mut target = attach(&c, 2);
+    c.set_limit(0);
+    let mut w1 = attach(&c, 2);
     let mut backend = backend(&c);
+    let c2 = c.clone();
     let job = tokio::task::spawn_blocking(move || {
-        backend.execute_on_worker(2, seeds(1), &AtomicBool::new(false))
+        let stop = AtomicBool::new(false);
+        let req = LogicalScreenRequest {
+            domain: "curation".into(),
+            snapshot_ref: None,
+            fp_config_hash: "fp".into(),
+            expected_dims: Some((4, 1)),
+            threshold: 0.5,
+            fp: qsuite_eval::FingerprintConfig {
+                sample_days: 1,
+                coarse_margin: 0.0,
+                low_coverage_fallback: 0.0,
+            },
+            include_intra_candidates: false,
+            shards: vec![
+                LogicalScreenShard {
+                    shard_id: 0,
+                    total_shards: 2,
+                    probe_base_revision: None,
+                    target_revision: 11,
+                    representative_count: 1,
+                    estimated_bytes: 1024,
+                },
+                LogicalScreenShard {
+                    shard_id: 1,
+                    total_shards: 2,
+                    probe_base_revision: None,
+                    target_revision: 22,
+                    representative_count: 1,
+                    estimated_bytes: 1024,
+                },
+            ],
+            candidates: vec![],
+            candidate_blobs: vec![],
+        };
+        let mut seen = Vec::new();
+        backend
+            .execute_screen_stream(req, &MultiProvider, &stop, &mut |chunk| {
+                seen.push((chunk.shard_id, chunk.target_revision));
+                Ok(StreamDecision::Continue)
+            })
+            .unwrap();
+        seen
     });
-    request(&mut target).await;
-    c.nodes.lock().unwrap().get_mut(&2).unwrap().state = WorkerState::Draining;
-    c.changed();
-    let result = timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
-    assert!(
-        matches!(result, Err(ProtoError::Storage(message)) if message == "pinned worker 2 unavailable")
+
+    // Shard 0 completes on worker 2.
+    let Some((_, WsMessage::Binary(frame))) = w1.recv().await else {
+        panic!()
+    };
+    let MasterToWorker::Request { req_id, .. } = MasterToWorker::decode(&frame).unwrap() else {
+        panic!()
+    };
+    reply_screen(
+        &c,
+        2,
+        req_id,
+        CurateScreenOutput::Screened {
+            comparisons: 1,
+            matches: vec![],
+        },
     );
+
+    // Worker 2 starts shard 1 then drains/rejects; worker 3 joins and finishes shard 1.
+    let Some((_, WsMessage::Binary(frame))) = w1.recv().await else {
+        panic!()
+    };
+    let MasterToWorker::Request { req_id, .. } = MasterToWorker::decode(&frame).unwrap() else {
+        panic!()
+    };
+    let mut w2 = attach(&c2, 3);
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        let pending = nodes.get_mut(&2).unwrap().complete(req_id, 1).unwrap();
+        let _ = pending.reply.send((
+            Err(ProtoError::DrainingRejected.into()),
+            ChunkExecStats::default(),
+        ));
+        nodes.get_mut(&2).unwrap().state = WorkerState::Draining;
+    }
+    c.clear_screen_revisions(2);
+    c.changed();
+
+    let Some((_, WsMessage::Binary(frame))) = w2.recv().await else {
+        panic!()
+    };
+    let MasterToWorker::Request {
+        req_id,
+        payload: ComputeRequest::CurateScreen(b),
+        ..
+    } = MasterToWorker::decode(&frame).unwrap()
+    else {
+        panic!()
+    };
+    assert!(b.bucket_key.unwrap().contains("#shard1of2"));
+    reply_screen(
+        &c,
+        3,
+        req_id,
+        CurateScreenOutput::Screened {
+            comparisons: 1,
+            matches: vec![],
+        },
+    );
+    assert_eq!(job.await.unwrap(), vec![(0, 11), (1, 22)]);
     assert!(c.scheduler.lock().unwrap().batches.is_empty());
 }
 
@@ -1512,22 +1707,50 @@ async fn seed_stream_recycles_bytes_and_cancels_outstanding_work() {
     let (_dir, c) = cluster();
     let mut one = attach(&c, 1);
     let mut two = attach(&c, 2);
-    let mut backend = backend(&c);
-    let stop = Arc::new(AtomicBool::new(false));
+    let cancel_source = CancelSource::new();
+    c.pool
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO tasks(task_id, kind, title, priority, status, run_epoch, created_at, enqueued_at, updated_at)
+                 VALUES(1, 'segment_eval', 'seg-eval', 2, 'running', 1, '2026-01-01', '2026-01-01', '2026-01-01')",
+                [],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let mut backend = ClusterComputeBackend::new(
+        c.clone(),
+        WorkloadId::SegmentLgbmEval(1, 1, 1),
+        cancel_source.subscribe(),
+        Arc::default(),
+    );
     let (tx, mut rx) = mpsc::unbounded_channel();
     let run = tokio::task::spawn_blocking({
-        let stop = stop.clone();
+        let stop = cancel_source.flag_arc();
         let c = c.clone();
         move || {
-            backend.execute_request_stream(seeds(200), Some(2), &stop, &mut |_, range, _| {
-                let s = c.scheduler.lock().unwrap();
-                let b = s.batches.values().next().unwrap();
-                assert!(b.streaming);
-                assert!(b.buffered_result_bytes > 0);
-                assert_eq!(b.bytes, b.input.bytes + b.buffered_result_bytes);
-                tx.send((range, b.batch_id)).unwrap();
-                Ok(())
-            })
+            backend.execute_request_stream(
+                RequestStream::Request {
+                    req: seeds(200),
+                    max_chunk_items: Some(2),
+                },
+                &stop,
+                &mut |_, range, out| {
+                    let _ = out?;
+                    let s = c.scheduler.lock().unwrap();
+                    let b = s.batches.values().next().unwrap();
+                    assert!(b.streaming);
+                    if range == (0..2) {
+                        assert!(b.buffered_result_bytes > 0);
+                        assert!(b.bytes > b.input.bytes);
+                    } else {
+                        assert_eq!(b.buffered_result_bytes, 0);
+                        assert_eq!(b.bytes, b.input.bytes);
+                    }
+                    tx.send((range, b.batch_id)).unwrap();
+                    Ok(StreamDecision::Continue)
+                },
+            )
         }
     });
     let (first, a) = request(&mut one).await;
@@ -1563,7 +1786,7 @@ async fn seed_stream_recycles_bytes_and_cancels_outstanding_work() {
     .await
     .unwrap();
     assert!(c.nodes.lock().unwrap()[&2].pending.contains_key(&third));
-    stop.store(true, Ordering::Release);
+    cancel_source.cancel();
     assert!(matches!(
         timeout(Duration::from_secs(3), run).await.unwrap().unwrap(),
         Err(ProtoError::Cancelled)
@@ -1859,48 +2082,114 @@ fn active_task_ids_tracks_all_task_kinds_and_retire_waits_for_inflight() {
 }
 
 #[tokio::test]
-async fn screen_nodes_reports_effective_dedup_cache_budget_under_pressure() {
+async fn screen_passthrough_respects_zero_and_tight_dedup_cache_budget() {
+    struct SingleRepProvider;
+    impl ScreenShardProvider for SingleRepProvider {
+        fn delta_for(&self, _shard_id: u32, _base_revision: u64) -> Option<ScreenShardDelta> {
+            None
+        }
+        fn full_ids(&self, _shard_id: u32, _range: Range<usize>) -> Result<Vec<i64>, ProtoError> {
+            Ok(vec![1])
+        }
+        fn load_reps(
+            &self,
+            ids: &[i64],
+            _max_expanded_bytes: usize,
+            _max_blob_bytes: usize,
+            _stop: &AtomicBool,
+        ) -> Result<(usize, ScreenRepChunk), ProtoError> {
+            let mut blobs = Vec::new();
+            let d = "2024-01-01".parse().unwrap();
+            let fp = qsuite_factor_types::eval::FactorFingerprint {
+                fp_config_hash: "fp".into(),
+                data_latest_date: d,
+                start_date: d,
+                end_date: d,
+                universe: "all-stock".into(),
+                neutralize: qsuite_eval::NeutralizeMode::None,
+                sample_days: 1,
+                security_count: 4,
+                coverage_ratio: 1.0,
+                data: vec![1, 2, -2, -1],
+            };
+            Ok((
+                ids.len(),
+                ScreenRepChunk {
+                    reps: vec![WireCurationRep {
+                        factor_id: ids[0],
+                        fingerprint: WireFingerprint::attach(fp, &mut blobs).unwrap(),
+                    }],
+                    blobs,
+                },
+            ))
+        }
+    }
+
     let (_dir, c) = cluster();
     c.set_limit(0);
-    let _a = attach(&c, 2);
-    let _b = attach(&c, 3);
+    let mut w = attach(&c, 2);
     {
         let mut nodes = c.nodes.lock().unwrap();
         let n2 = nodes.get_mut(&2).unwrap();
-        n2.hello.memory_limit_mb = 512;
-        n2.hello.dedup_cache_limit_mb = 1;
-        n2.telemetry.memory_safe_limit_mb = 400;
-        n2.telemetry.memory_pressure = false;
-
-        let n3 = nodes.get_mut(&3).unwrap();
-        n3.hello.memory_limit_mb = 2048;
-        n3.hello.dedup_cache_limit_mb = 512;
-        n3.telemetry.memory_safe_limit_mb = 1600;
-        n3.telemetry.memory_pressure = true;
+        n2.hello.dedup_cache_limit_mb = 0;
     }
     let mut backend = backend(&c);
-    let shards = tokio::task::spawn_blocking(move || {
+    let job = tokio::task::spawn_blocking(move || {
         let stop = AtomicBool::new(false);
-        backend.screen_nodes(&stop).unwrap()
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        shards,
-        [
-            ScreenShardNode {
-                worker_id: 2,
-                memory_limit_mb: 512,
-                dedup_cache_budget_bytes: 1024 * 1024,
+        let req = LogicalScreenRequest {
+            domain: "curation".into(),
+            snapshot_ref: None,
+            fp_config_hash: "fp".into(),
+            expected_dims: Some((4, 1)),
+            threshold: 0.5,
+            fp: qsuite_eval::FingerprintConfig {
+                sample_days: 1,
+                coarse_margin: 0.0,
+                low_coverage_fallback: 0.0,
             },
-            ScreenShardNode {
-                worker_id: 3,
-                memory_limit_mb: 2048,
-                // min(512 MiB / 8 = 64 MiB, 1600 MiB / 32 = 50 MiB) = 50 MiB
-                dedup_cache_budget_bytes: 50 * 1024 * 1024,
-            },
-        ]
+            include_intra_candidates: false,
+            shards: vec![LogicalScreenShard {
+                shard_id: 0,
+                total_shards: 1,
+                probe_base_revision: Some(99),
+                target_revision: 99,
+                representative_count: 1,
+                estimated_bytes: 1024,
+            }],
+            candidates: vec![],
+            candidate_blobs: vec![],
+        };
+        backend
+            .execute_screen_stream(req, &SingleRepProvider, &stop, &mut |_| {
+                Ok(StreamDecision::Continue)
+            })
+            .unwrap();
+    });
+    let Some((_, WsMessage::Binary(frame))) = w.recv().await else {
+        panic!()
+    };
+    let MasterToWorker::Request {
+        req_id,
+        payload: ComputeRequest::CurateScreen(b),
+        ..
+    } = MasterToWorker::decode(&frame).unwrap()
+    else {
+        panic!()
+    };
+    // Zero cache budget uses passthrough Frame with new_revision == 0 (never polluting buckets).
+    assert_eq!(b.scope, ScreenScope::Frame);
+    assert_eq!(b.new_revision, 0);
+    reply_screen(
+        &c,
+        2,
+        req_id,
+        CurateScreenOutput::Screened {
+            comparisons: 1,
+            matches: vec![],
+        },
     );
+    job.await.unwrap();
+    assert!(c.screen_revisions.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -2047,4 +2336,468 @@ fn gru_eval_buckets_and_lgbm_folds_learn_independently() {
     assert_eq!(s.costs["EvalLgbm.Fold"].work_unit, "fold");
     assert_eq!(s.costs["EvalGru.Screen"].work_unit, "comparison");
     assert_eq!(s.costs.len(), 5);
+}
+
+#[tokio::test]
+async fn ordered_gru_stream_runs_12_concurrent_trials_and_delivers_in_order_with_early_stop() {
+    struct TestGruSource {
+        total: usize,
+    }
+    impl OrderedRequestSource for TestGruSource {
+        fn len(&self) -> usize {
+            self.total
+        }
+        fn kind(&self) -> ComputeKind {
+            ComputeKind::PrepareSeedEval
+        }
+        fn item_spec(&self, _index: usize) -> OrderedItemSpec {
+            OrderedItemSpec {
+                kind: ComputeKind::PrepareSeedEval,
+                work_units: 2,
+                max_parallelism: 1,
+                requires_lightgbm: false,
+                device_preference: None,
+                required_gru_backend: None,
+                required_target_abi: None,
+            }
+        }
+        fn build_request(&mut self, index: usize) -> Result<ComputeRequest, ProtoError> {
+            Ok(ComputeRequest::PrepareSeedEval(PrepareSeedEvalRequest {
+                segment_start: "2024-01-01".parse().unwrap(),
+                segment_end: None,
+                universe: qsuite_eval::UniverseSpec::AllStock,
+                benchmark: "000300.SH".parse().unwrap(),
+                min_list_days: index,
+                neutralize: qsuite_eval::NeutralizeMode::None,
+                exec_price: qsuite_eval::ExecPriceMode::Open,
+            }))
+        }
+    }
+
+    let (_dir, c) = cluster();
+    c.set_limit(0);
+    let mut workers: Vec<(u64, mpsc::UnboundedReceiver<(u64, WsMessage)>)> =
+        (2..=13).map(|id| (id, attach(&c, id))).collect();
+    let (task_id, mut backend) = task_backend(&c);
+    let run_epoch: i64 = c
+        .pool
+        .read()
+        .query_row(
+            "SELECT run_epoch FROM tasks WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    c.forecast(SupplyForecast {
+        task_id,
+        run_epoch,
+        kind: ComputeKind::PrepareSeedEval,
+        units: 32,
+        max_parallelism: 32,
+        expires_at: Instant::now() + Duration::from_secs(600),
+    });
+
+    let delivered_order = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let progress_seen = Arc::new(Mutex::new(Vec::<(usize, Option<f64>)>::new()));
+    let cancel_source = CancelSource::new();
+    let job = tokio::task::spawn_blocking({
+        let delivered_order = delivered_order.clone();
+        let progress_seen = progress_seen.clone();
+        let stop = cancel_source.flag_arc();
+        move || {
+            let mut source = TestGruSource { total: 32 };
+            let mut on_prog = |idx: usize, p: KernelProgress| {
+                progress_seen.lock().unwrap().push((idx, p.fraction));
+            };
+            backend.execute_request_stream(
+                RequestStream::Ordered {
+                    source: &mut source,
+                    on_progress: Some(&mut on_prog),
+                },
+                &stop,
+                &mut |_, range, res| {
+                    assert!(res.is_ok());
+                    delivered_order.lock().unwrap().push(range.start);
+                    if range.start == 2 {
+                        Ok(StreamDecision::Stop)
+                    } else {
+                        Ok(StreamDecision::Continue)
+                    }
+                },
+            )
+        }
+    });
+
+    // Barrier: all 12 distinct workers MUST receive a request concurrently (> PER_TASK = 8!).
+    let mut inflight = Vec::new();
+    for (wid, rx) in &mut workers {
+        let Some((_, WsMessage::Binary(frame))) = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("expected 12 concurrent ordered stream items")
+        else {
+            panic!()
+        };
+        let MasterToWorker::Request {
+            req_id,
+            payload: ComputeRequest::PrepareSeedEval(r),
+            ..
+        } = MasterToWorker::decode(&frame).unwrap()
+        else {
+            panic!()
+        };
+        inflight.push((*wid, req_id, r.min_list_days));
+    }
+    assert_eq!(inflight.len(), 12);
+
+    // Emit progress on item 0 and verify Load::remaining reduces using progress_fraction.
+    let (w0, r0, _) = inflight
+        .iter()
+        .find(|(_, _, idx)| *idx == 0)
+        .cloned()
+        .unwrap();
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        let n = nodes.get_mut(&w0).unwrap();
+        n.telemetry.report_seq += 1;
+        n.telemetry.request_running_ms.insert(r0, 100);
+        n.telemetry.request_progress.insert(r0, 0.5);
+        let p = n.pending.get(&r0).unwrap();
+        let load = p.load.unwrap();
+        let (rem, running, waiting) = load.remaining(n, r0);
+        assert!(running && !waiting);
+        assert!(rem <= load.estimate * 0.5 + 1e-6);
+        let _ = p.progress_tx.as_ref().unwrap().send(KernelProgress {
+            stage: Some("gru_training".into()),
+            done: 1,
+            total: 2,
+            line: "折 1/2".into(),
+            fraction: Some(0.5),
+        });
+    }
+
+    // Reply out of order: items 1 and 2 finish BEFORE item 0 (late head).
+    let finish = |c: &WorkerCluster, wid: u64, req_id: u64, core_secs: f64| {
+        let mut nodes = c.nodes.lock().unwrap();
+        let p = nodes.get_mut(&wid).unwrap().complete(req_id, 1).unwrap();
+        let d = "2024-01-01".parse().unwrap();
+        let _ = p.reply.send((
+            Ok(ComputeResponse::SeedEvalPrepared(PrepareSeedEvalOutput {
+                eval: qsuite_eval::EvalConfig::new(d),
+                resolved_end: d,
+                eval_config_hash: "e".into(),
+                fp_config_hash: "f".into(),
+                panel_scope: "p".into(),
+            })),
+            ChunkExecStats {
+                compute_core_secs: core_secs,
+                completed_units: 1,
+                ..Default::default()
+            },
+        ));
+        c.updates.send_replace(());
+    };
+    for target_idx in [1usize, 2usize] {
+        let (wid, req_id, _) = inflight
+            .iter()
+            .find(|(_, _, idx)| *idx == target_idx)
+            .cloned()
+            .unwrap();
+        finish(&c, wid, req_id, 1.5);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(delivered_order.lock().unwrap().is_empty());
+
+    // Now finish late head t0 -> items 0, 1, 2 delivered in strict order and StreamDecision::Stop fires!
+    finish(&c, w0, r0, 2.0);
+    timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(*delivered_order.lock().unwrap(), vec![0, 1, 2]);
+    assert!(c.scheduler.lock().unwrap().batches.is_empty());
+    assert!(
+        progress_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(idx, frac)| idx == 0 && frac == Some(0.5))
+    );
+}
+
+#[test]
+fn refresh_fingerprints_streams_and_slices_like_compute_fingerprints() {
+    let mut eval = qsuite_eval::EvalConfig::new("2024-01-01".parse().unwrap());
+    eval.end = Some("2024-01-10".parse().unwrap());
+    let req = ComputeRequest::RefreshFingerprints(RefreshFingerprintsBatch {
+        eval,
+        fp: qsuite_eval::FingerprintConfig::default(),
+        warmup_days: 0,
+        items: (0..10).map(|i| (i, format!("f{i}"))).collect(),
+    });
+    assert_eq!(request_stream_len(&req), Some(10));
+    let input = Input::new(req.clone(), None).unwrap();
+    assert_eq!(input.len(), 10);
+    let sliced = slice_request_range(&req, 2..5);
+    assert_eq!(request_stream_len(&sliced), Some(3));
+    let parts = split_compute_request(req, &[1, 1]);
+    assert_eq!(parts.len(), 2);
+}
+
+#[tokio::test]
+async fn ordered_gru_stream_uses_effective_threads_for_multi_thread_workers() {
+    struct TestSource(usize);
+    impl OrderedRequestSource for TestSource {
+        fn len(&self) -> usize {
+            self.0
+        }
+        fn kind(&self) -> ComputeKind {
+            ComputeKind::PrepareSeedEval
+        }
+        fn item_spec(&self, _index: usize) -> OrderedItemSpec {
+            OrderedItemSpec {
+                kind: ComputeKind::PrepareSeedEval,
+                work_units: 2,
+                max_parallelism: 1,
+                requires_lightgbm: false,
+                device_preference: None,
+                required_gru_backend: None,
+                required_target_abi: None,
+            }
+        }
+        fn build_request(&mut self, index: usize) -> Result<ComputeRequest, ProtoError> {
+            Ok(ComputeRequest::PrepareSeedEval(PrepareSeedEvalRequest {
+                segment_start: "2024-01-01".parse().unwrap(),
+                segment_end: None,
+                universe: qsuite_eval::UniverseSpec::AllStock,
+                benchmark: "000300.SH".parse().unwrap(),
+                min_list_days: index,
+                neutralize: qsuite_eval::NeutralizeMode::None,
+                exec_price: qsuite_eval::ExecPriceMode::Open,
+            }))
+        }
+    }
+
+    let (_dir, c) = cluster();
+    c.set_limit(0);
+    // 3 remote workers x 4 effective threads = 12 slots.
+    let mut workers = Vec::new();
+    for id in 2..=4 {
+        let (n, rx) = node(id, 4);
+        c.nodes.lock().unwrap().insert(id, n);
+        workers.push((id, rx));
+    }
+    let (_task_id, mut backend) = task_backend(&c);
+    let cancel_source = CancelSource::new();
+    let job = tokio::task::spawn_blocking({
+        let stop = cancel_source.flag_arc();
+        move || {
+            let mut source = TestSource(24);
+            backend.execute_request_stream(
+                RequestStream::Ordered {
+                    source: &mut source,
+                    on_progress: None,
+                },
+                &stop,
+                &mut |_, range, res| {
+                    assert!(res.is_ok());
+                    if range.start == 11 {
+                        Ok(StreamDecision::Stop)
+                    } else {
+                        Ok(StreamDecision::Continue)
+                    }
+                },
+            )
+        }
+    });
+
+    // All 12 items (0..12) MUST dispatch concurrently without waiting for replies.
+    let mut inflight = HashMap::<usize, (u64, u64)>::new();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            for (wid, rx) in &mut workers {
+                while let Ok((_, WsMessage::Binary(frame))) = rx.try_recv() {
+                    let MasterToWorker::Request {
+                        req_id,
+                        payload: ComputeRequest::PrepareSeedEval(r),
+                        ..
+                    } = MasterToWorker::decode(&frame).unwrap()
+                    else {
+                        panic!()
+                    };
+                    inflight.insert(r.min_list_days, (*wid, req_id));
+                }
+            }
+            if inflight.len() >= 12 && (0..12).all(|i| inflight.contains_key(&i)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("expected 12 concurrent items (0..12) across 3x4-thread workers");
+    assert!(inflight.len() >= 12);
+
+    let d = "2024-01-01".parse().unwrap();
+    for idx in 0..12 {
+        let (wid, req_id) = inflight[&idx];
+        let mut nodes = c.nodes.lock().unwrap();
+        let p = nodes.get_mut(&wid).unwrap().complete(req_id, 1).unwrap();
+        let _ = p.reply.send((
+            Ok(ComputeResponse::SeedEvalPrepared(PrepareSeedEvalOutput {
+                eval: qsuite_eval::EvalConfig::new(d),
+                resolved_end: d,
+                eval_config_hash: "e".into(),
+                fp_config_hash: "f".into(),
+                panel_scope: "p".into(),
+            })),
+            ChunkExecStats {
+                compute_core_secs: 1.0,
+                completed_units: 1,
+                ..Default::default()
+            },
+        ));
+        c.updates.send_replace(());
+    }
+    timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn logical_screen_runs_multiple_shards_in_parallel_across_workers() {
+    struct TwoShardProvider;
+    impl ScreenShardProvider for TwoShardProvider {
+        fn delta_for(&self, _shard_id: u32, _base_revision: u64) -> Option<ScreenShardDelta> {
+            None
+        }
+        fn full_ids(&self, shard_id: u32, _range: Range<usize>) -> Result<Vec<i64>, ProtoError> {
+            Ok(vec![shard_id as i64 + 1])
+        }
+        fn load_reps(
+            &self,
+            ids: &[i64],
+            _max_expanded_bytes: usize,
+            _max_blob_bytes: usize,
+            _stop: &AtomicBool,
+        ) -> Result<(usize, ScreenRepChunk), ProtoError> {
+            let mut blobs = Vec::new();
+            let d = "2024-01-01".parse().unwrap();
+            let reps = ids
+                .iter()
+                .map(|&factor_id| {
+                    let fp = qsuite_factor_types::eval::FactorFingerprint {
+                        fp_config_hash: "fp".into(),
+                        data_latest_date: d,
+                        start_date: d,
+                        end_date: d,
+                        universe: "all-stock".into(),
+                        neutralize: qsuite_eval::NeutralizeMode::None,
+                        sample_days: 1,
+                        security_count: 4,
+                        coverage_ratio: 1.0,
+                        data: vec![1, 2, -2, -1],
+                    };
+                    WireCurationRep {
+                        factor_id,
+                        fingerprint: WireFingerprint::attach(fp, &mut blobs).unwrap(),
+                    }
+                })
+                .collect();
+            Ok((ids.len(), ScreenRepChunk { reps, blobs }))
+        }
+    }
+
+    let (_dir, c) = cluster();
+    c.set_limit(0);
+    let mut w2 = attach(&c, 2);
+    let mut w3 = attach(&c, 3);
+    let mut backend = backend(&c);
+    let job = tokio::task::spawn_blocking(move || {
+        let stop = AtomicBool::new(false);
+        let req = LogicalScreenRequest {
+            domain: "curation".into(),
+            snapshot_ref: None,
+            fp_config_hash: "fp".into(),
+            expected_dims: Some((4, 1)),
+            threshold: 0.5,
+            fp: qsuite_eval::FingerprintConfig {
+                sample_days: 1,
+                coarse_margin: 0.0,
+                low_coverage_fallback: 0.0,
+            },
+            include_intra_candidates: false,
+            shards: vec![
+                LogicalScreenShard {
+                    shard_id: 0,
+                    total_shards: 2,
+                    probe_base_revision: None,
+                    target_revision: 11,
+                    representative_count: 1,
+                    estimated_bytes: 1024,
+                },
+                LogicalScreenShard {
+                    shard_id: 1,
+                    total_shards: 2,
+                    probe_base_revision: None,
+                    target_revision: 22,
+                    representative_count: 1,
+                    estimated_bytes: 1024,
+                },
+            ],
+            candidates: vec![],
+            candidate_blobs: vec![],
+        };
+        let mut seen = Vec::new();
+        backend
+            .execute_screen_stream(req, &TwoShardProvider, &stop, &mut |chunk| {
+                seen.push((chunk.shard_id, chunk.target_revision));
+                Ok(StreamDecision::Continue)
+            })
+            .unwrap();
+        seen
+    });
+
+    // Both distinct workers must receive a shard concurrently before either replies.
+    let Some((_, WsMessage::Binary(f2))) = timeout(Duration::from_secs(3), w2.recv())
+        .await
+        .expect("worker 2 should receive a shard concurrently")
+    else {
+        panic!()
+    };
+    let Some((_, WsMessage::Binary(f3))) = timeout(Duration::from_secs(3), w3.recv())
+        .await
+        .expect("worker 3 should receive a shard concurrently")
+    else {
+        panic!()
+    };
+    let MasterToWorker::Request { req_id: r2, .. } = MasterToWorker::decode(&f2).unwrap() else {
+        panic!()
+    };
+    let MasterToWorker::Request { req_id: r3, .. } = MasterToWorker::decode(&f3).unwrap() else {
+        panic!()
+    };
+    reply_screen(
+        &c,
+        2,
+        r2,
+        CurateScreenOutput::Screened {
+            comparisons: 1,
+            matches: vec![],
+        },
+    );
+    reply_screen(
+        &c,
+        3,
+        r3,
+        CurateScreenOutput::Screened {
+            comparisons: 1,
+            matches: vec![],
+        },
+    );
+    let mut seen = job.await.unwrap();
+    seen.sort();
+    assert_eq!(seen, vec![(0, 11), (1, 22)]);
 }

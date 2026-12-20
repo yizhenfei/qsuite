@@ -263,6 +263,7 @@ async fn upgrade(
 struct Registration(Arc<WorkerCluster>, u64);
 impl Drop for Registration {
     fn drop(&mut self) {
+        self.0.clear_screen_revisions(self.1);
         if let Some(n) = self.0.nodes.lock().unwrap().remove(&self.1)
             && n.state == WorkerState::Active
             && (n.hello.kind == WorkerKind::Remote || !n.pending.is_empty())
@@ -399,6 +400,8 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             node.state = WorkerState::Draining;
                             node.drain_requested = true;
                             node.drain_acknowledged = true;
+                            drop(nodes);
+                            cluster.clear_screen_revisions(id);
                             cluster.changed();
                         }
                         WorkerToMaster::Telemetry(t) => {
@@ -440,7 +443,18 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             done,
                             total,
                             line,
+                            fraction,
                         } => {
+                            if let Some(frac) = fraction.filter(|f| f.is_finite())
+                                && !node.telemetry.memory_waiters.contains(&req_id)
+                            {
+                                let clamped = frac.clamp(0.0, 1.0);
+                                node.telemetry
+                                    .request_progress
+                                    .entry(req_id)
+                                    .and_modify(|p| *p = p.max(clamped))
+                                    .or_insert(clamped);
+                            }
                             if let Some(tx) = node
                                 .pending
                                 .get(&req_id)
@@ -451,6 +465,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                                     done,
                                     total,
                                     line,
+                                    fraction,
                                 });
                             }
                         }

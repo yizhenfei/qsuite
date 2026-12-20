@@ -48,7 +48,10 @@ enum Command {
 struct InflightEstimate {
     active_time: Duration,
     last_update: Option<Instant>,
+    initial_est_core_secs: f64,
+    time_remaining_core_secs: f64,
     est_core_secs: f64,
+    progress_fraction: Option<f64>,
     parallelism: usize,
 }
 
@@ -67,9 +70,13 @@ fn update_remaining(
         .count()
         .max(1);
     let share = telemetry.effective_threads.max(1) as f64 / active as f64;
+    telemetry.request_progress.clear();
     telemetry.remaining_core_secs = estimates
         .iter_mut()
         .map(|(id, est)| {
+            if let Some(frac) = est.progress_fraction {
+                telemetry.request_progress.insert(*id, frac);
+            }
             if let Some(previous) = est.last_update {
                 est.last_update = Some(now);
                 if !telemetry.memory_waiters.contains(id) {
@@ -77,8 +84,16 @@ fn update_remaining(
                     est.active_time += interval;
                     let elapsed = interval.as_secs_f64();
                     let threads = share.min(est.parallelism.max(1) as f64);
-                    est.est_core_secs =
-                        (est.est_core_secs - elapsed * threads).max(est.est_core_secs.min(0.001));
+                    let floor = est.initial_est_core_secs.min(0.001);
+                    est.time_remaining_core_secs =
+                        (est.time_remaining_core_secs - elapsed * threads).max(floor);
+                    let progress_remaining =
+                        est.progress_fraction
+                            .map_or(est.time_remaining_core_secs, |frac| {
+                                (est.initial_est_core_secs * (1.0 - frac.clamp(0.0, 1.0)))
+                                    .max(floor)
+                            });
+                    est.est_core_secs = est.time_remaining_core_secs.min(progress_remaining);
                 }
                 telemetry
                     .request_running_ms
@@ -97,7 +112,10 @@ fn one_waiting_request_does_not_freeze_its_peer() {
             InflightEstimate {
                 active_time: Duration::ZERO,
                 last_update: Some(Instant::now() - Duration::from_secs(2)),
+                initial_est_core_secs: 10.,
+                time_remaining_core_secs: 10.,
                 est_core_secs: 10.,
+                progress_fraction: None,
                 parallelism: 1,
             },
         )
@@ -115,6 +133,50 @@ fn one_waiting_request_does_not_freeze_its_peer() {
     estimates.remove(&2);
     update_remaining(&mut estimates, &mut t);
     assert_eq!(t.remaining_core_secs, 10.);
+}
+
+#[test]
+fn remaining_core_secs_uses_min_of_time_and_progress_and_freezes_on_memory_wait() {
+    let mut estimates = HashMap::from([(
+        7,
+        InflightEstimate {
+            active_time: Duration::ZERO,
+            last_update: Some(Instant::now() - Duration::from_secs(1)),
+            initial_est_core_secs: 100.,
+            time_remaining_core_secs: 100.,
+            est_core_secs: 100.,
+            progress_fraction: Some(0.6),
+            parallelism: 1,
+        },
+    )]);
+    let mut t = WorkerTelemetry {
+        effective_threads: 4,
+        ..Default::default()
+    };
+    update_remaining(&mut estimates, &mut t);
+    // Progress implies 40s remaining, time implies ~99s remaining -> min is 40s.
+    assert!((t.remaining_core_secs - 40.0).abs() < 1e-6);
+    assert_eq!(t.request_progress.get(&7), Some(&0.6));
+
+    // Memory wait freezes remaining_core_secs and active_time even with elapsed time.
+    estimates.get_mut(&7).unwrap().last_update = Some(Instant::now() - Duration::from_secs(5));
+    let active_before = estimates[&7].active_time;
+    t.wait_reason = Some("memory".into());
+    t.memory_waiters = vec![7];
+    update_remaining(&mut estimates, &mut t);
+    assert!((t.remaining_core_secs - 40.0).abs() < 1e-6);
+    assert_eq!(estimates[&7].active_time, active_before);
+
+    // Early stop jumps fraction to 1.0 -> drops to floor when active again, 0 on removal.
+    t.wait_reason = None;
+    t.memory_waiters.clear();
+    estimates.get_mut(&7).unwrap().progress_fraction = Some(1.0);
+    update_remaining(&mut estimates, &mut t);
+    assert!((t.remaining_core_secs - 0.001).abs() < 1e-6);
+    estimates.remove(&7);
+    update_remaining(&mut estimates, &mut t);
+    assert_eq!(t.remaining_core_secs, 0.0);
+    assert!(t.request_progress.is_empty());
 }
 struct SessionReports {
     session_id: String,
@@ -335,13 +397,22 @@ impl Worker {
                                done,
                                total,
                                line,
+                               fraction,
                            }| {
+                    if let Some(frac) = fraction.filter(|f| f.is_finite()) {
+                        let clamped = frac.clamp(0.0, 1.0);
+                        if let Some(entry) = reports.estimates.lock().unwrap().get_mut(&req_id) {
+                            entry.progress_fraction =
+                                Some(entry.progress_fraction.map_or(clamped, |p| p.max(clamped)));
+                        }
+                    }
                     let frame = WorkerToMaster::Progress {
                         req_id,
                         stage,
                         done,
                         total,
                         line,
+                        fraction,
                     }
                     .encode();
                     if !frame.is_ok_and(|data| reports.output.send(WsMessage::Binary(data)).is_ok())
@@ -547,7 +618,10 @@ async fn session(
                                 InflightEstimate {
                                     active_time: Duration::ZERO,
                                     last_update: None,
+                                    initial_est_core_secs: est_core_secs,
+                                    time_remaining_core_secs: est_core_secs,
                                     est_core_secs,
+                                    progress_fraction: None,
                                     parallelism,
                                 },
                             );

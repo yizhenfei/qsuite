@@ -143,6 +143,7 @@ impl Checkpoints<'_, '_, '_> {
                             .screen(
                                 self.store,
                                 backend,
+                                "curation",
                                 &hash,
                                 remaining,
                                 &result.blobs,
@@ -277,8 +278,18 @@ impl Checkpoints<'_, '_, '_> {
         if !self.opts.dry_run && check_drain(self.opts).is_ok() {
             for (hash, lib) in &mut self.reps.libraries {
                 if lib.needs_flush() {
-                    lib.screen(self.store, backend, hash, &[], &[], 0.88, FP, stop)
-                        .map_err(proto_error)?;
+                    lib.screen(
+                        self.store,
+                        backend,
+                        "curation",
+                        hash,
+                        &[],
+                        &[],
+                        0.88,
+                        FP,
+                        stop,
+                    )
+                    .map_err(proto_error)?;
                 }
             }
         }

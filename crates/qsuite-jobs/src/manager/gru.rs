@@ -11,6 +11,34 @@ use qsuite_research::gru::{self, RunConfig};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[derive(Debug, Clone, Serialize)]
+pub struct GruLiveProgress {
+    pub trial_index: usize,
+    pub stage: String,
+    pub done: usize,
+    pub total: usize,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<f64>,
+    pub updated_at: String,
+}
+
+struct LiveProgressClear<'a> {
+    manager: &'a JobManager,
+    task_id: i64,
+}
+
+impl Drop for LiveProgressClear<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .inner
+            .gru_live_progress
+            .lock()
+            .unwrap()
+            .remove(&self.task_id);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
@@ -175,6 +203,14 @@ impl StartGruRun {
 }
 
 impl JobManager {
+    pub fn gru_live_progress(&self, task_id: i64) -> Option<GruLiveProgress> {
+        self.inner
+            .gru_live_progress
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .cloned()
+    }
     pub async fn start_gru_run(&self, target: String, input: StartGruRun) -> Result<Run> {
         let run = self.blocking(move |m| input.create(&m, &target)).await?;
         self.wake_tasks();
@@ -203,52 +239,88 @@ impl JobManager {
         ctx: &TaskContext,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let stop = Arc::new(AtomicBool::new(false));
+        let cancel_source = qsuite_worker_proto::CancelSource::new();
+        let stop = cancel_source.flag_arc();
         let drain = Arc::new(AtomicBool::new(false));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let (cancel, rx) = watch::channel(false);
+        let rx = cancel_source.subscribe();
+        let _clear = LiveProgressClear {
+            manager: self,
+            task_id: id,
+        };
         let mut control = ctx.control_signal();
         let work = self.blocking({
             let stop = stop.clone();
             let drain = drain.clone();
             let shutdown_flag = shutdown_flag.clone();
-            let ctx = ctx.clone();
+            let run_epoch = ctx.task.run_epoch;
+            let db_pool = self.db_pool().clone();
             move |m| {
-                m.with_backend(
-                    WorkloadId::GruRun(id),
-                    rx,
-                    drain,
-                    Some(Box::new(move |waiting_for_workers| {
-                        let _ = ctx
-                            .set_wait_reason(waiting_for_workers.then_some("waiting_for_workers"));
-                    })),
-                    |backend| {
-                        gru::execute_with_shutdown(
-                            &m.factor_store(),
-                            id,
-                            backend,
-                            &m.layout().blobs_dir(),
-                            &stop,
-                            Some(&shutdown_flag),
-                        )?;
-                        Ok(())
-                    },
-                )
+                let mut last_stage: Option<String> = None;
+                let mut last_write: Option<std::time::Instant> = None;
+                let mut on_progress = |ev: gru::GruProgressEvent| {
+                    let stage_changed = last_stage.as_deref() != Some(ev.stage.as_str());
+                    let throttle_due =
+                        last_write.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+                    m.inner.gru_live_progress.lock().unwrap().insert(
+                        id,
+                        GruLiveProgress {
+                            trial_index: ev.trial_index,
+                            stage: ev.stage.clone(),
+                            done: ev.done,
+                            total: ev.total,
+                            detail: ev.detail,
+                            fraction: ev.fraction,
+                            updated_at: super::timestamp(chrono::Utc::now()),
+                        },
+                    );
+                    if stage_changed || throttle_due {
+                        let _ = db_pool.write_tx(|tx| {
+                            tx.execute(
+                                "UPDATE tasks
+                                 SET stage = ?1, updated_at = ?2
+                                 WHERE task_id = ?3
+                                   AND run_epoch = ?4
+                                   AND status = 'running'",
+                                rusqlite::params![
+                                    ev.stage,
+                                    super::timestamp(chrono::Utc::now()),
+                                    id,
+                                    run_epoch
+                                ],
+                            )?;
+                            Ok::<_, rusqlite::Error>(())
+                        });
+                        last_stage = Some(ev.stage);
+                        last_write = Some(std::time::Instant::now());
+                    }
+                };
+                m.with_backend(WorkloadId::GruRun(id), rx, drain, None, |backend| {
+                    gru::execute_with_progress(
+                        &m.factor_store(),
+                        id,
+                        backend,
+                        &m.layout().blobs_dir(),
+                        &stop,
+                        Some(&shutdown_flag),
+                        Some(&mut on_progress),
+                    )?;
+                    Ok(())
+                })
             }
         });
         tokio::pin!(work);
         tokio::select! {
             result = &mut work => result,
             _ = control_requested(&mut control) => {
-                stop.store(true, Ordering::Release);
-                cancel.send_replace(true);
+                cancel_source.cancel();
                 let _ = work.await;
                 Ok(())
             }
             _ = shutdown_requested(shutdown) => {
                 shutdown_flag.store(true, Ordering::Release);
                 drain.store(true, Ordering::Release);
-                stop.store(true, Ordering::Release);
+                cancel_source.cancel();
                 self.inner.cluster.changed();
                 let _ = work.await;
                 Ok(())
