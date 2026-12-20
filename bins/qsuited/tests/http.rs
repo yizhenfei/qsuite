@@ -289,6 +289,31 @@ Ok(tx.last_insert_rowid())
     let retried_combo_id = retried_combo["task_id"].as_i64().unwrap();
     assert_eq!(retried_combo["title"], "web_combo_retry_2");
     assert_eq!(
+        api(
+            &r,
+            Method::POST,
+            &format!("/api/tasks/{named_combo_task_id}/retry"),
+            Some(json!({"expected_state_version": combo_ver, "op_id": "retry-combo-1"})),
+            StatusCode::OK,
+        )
+        .await["task_id"],
+        retried_combo_id
+    );
+    let reserved = api(
+        &r,
+        Method::POST,
+        &format!("/api/tasks/{named_combo_task_id}/retry"),
+        Some(json!({"expected_state_version": combo_ver, "op_id": "retry-combo-2"})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert!(
+        reserved["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("combine run #{retried_combo_id}"))
+    );
+    assert_eq!(
         get(
             &r,
             &format!("/api/studies/{study_id}/combine-runs/{retried_combo_id}")
@@ -872,6 +897,7 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
         body["factor_set_id"] = set["id"].clone();
         if window == 5 {
             body["base_factor_id"] = json!(models[0]);
+            body["target_name"] = json!("nine");
         }
         let run = timeout(
             Duration::from_secs(20),
@@ -890,6 +916,34 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
         assert!(detail["log_text"].as_str().unwrap().contains("Fold 1/"));
         assert_eq!(detail["done_folds"], detail["total_folds"]);
         let model = run["result_factor_id"].as_i64().unwrap();
+        let task = format!("/api/tasks/{}", run["id"]);
+        let version = get(&router, &task).await["state_version"].clone();
+        let duplicate = api(
+            &router,
+            Method::POST,
+            &format!("{task}/retry"),
+            Some(json!({"expected_state_version": version, "op_id": "retry-archived"})),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert_eq!(duplicate["task"]["task_id"], run["id"]);
+        assert_eq!(duplicate["task"]["status"], "completed");
+        assert!(
+            duplicate["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("model #{model}"))
+        );
+        assert_eq!(get(&router, &format!("{runs}/{}", run["id"])).await, detail);
+        assert!(
+            !manager
+                .db_pool()
+                .read()
+                .prepare("SELECT 1 FROM tasks WHERE source_task_id=?")
+                .unwrap()
+                .exists([run["id"].as_i64().unwrap()])
+                .unwrap()
+        );
         let model_url = format!("/api/factors/{model}?study_id={study}");
         let spec = get(&router, &model_url).await["lgbm_spec"].clone();
         for value in [&run, &spec] {
