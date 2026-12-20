@@ -602,9 +602,23 @@ impl Dispatch {
                 let shards: Vec<_> = nodes
                     .iter()
                     .filter(|(_, n)| eligible(n))
-                    .map(|(&worker_id, n)| ScreenShardNode {
-                        worker_id,
-                        memory_limit_mb: n.hello.memory_limit_mb.max(512),
+                    .map(|(&worker_id, n)| {
+                        let memory_limit_mb = n.hello.memory_limit_mb.max(512);
+                        let safe_limit_mb = if n.telemetry.memory_safe_limit_mb > 0 {
+                            n.telemetry.memory_safe_limit_mb
+                        } else {
+                            memory_limit_mb
+                        };
+                        let dedup_cache_budget_bytes = screen_cache_budget_bytes(
+                            n.hello.dedup_cache_limit_mb.saturating_mul(1024 * 1024),
+                            safe_limit_mb,
+                            n.telemetry.memory_pressure,
+                        );
+                        ScreenShardNode {
+                            worker_id,
+                            memory_limit_mb,
+                            dedup_cache_budget_bytes,
+                        }
                     })
                     .collect();
                 if !shards.is_empty() {

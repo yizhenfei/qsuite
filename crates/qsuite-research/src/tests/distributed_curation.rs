@@ -83,6 +83,7 @@ impl KernelBackend for Backend {
             .map(|worker_id| ScreenShardNode {
                 worker_id,
                 memory_limit_mb: 512,
+                dedup_cache_budget_bytes: 128 * 1024 * 1024,
             })
             .collect())
     }

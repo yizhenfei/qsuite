@@ -279,11 +279,11 @@ impl ComputeKernel {
         self.engine
             .set_field_cache_target(self.engine.field_cache_max_bytes() / divisor);
         let budget = self.panel_cache.max_bytes() / divisor;
-        let screen_limit = if t.memory_pressure {
-            (budget / 4).min((t.memory_safe_limit_mb as usize).saturating_mul(1024 * 1024) / 32)
-        } else {
-            budget
-        };
+        let screen_limit = screen_cache_budget_bytes(
+            self.panel_cache.max_bytes() as u64,
+            t.memory_safe_limit_mb,
+            t.memory_pressure,
+        ) as usize;
         let screen_bytes = self.curation.trim_idle(screen_limit);
         self.panel_cache
             .set_resident_target(budget.saturating_sub(screen_bytes));

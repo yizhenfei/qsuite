@@ -103,16 +103,24 @@ impl RepLibrary {
     }
 
     fn passes(&self, nodes: &[ScreenShardNode]) -> usize {
-        let limit = nodes
-            .iter()
-            .map(|n| n.memory_limit_mb)
-            .min()
-            .unwrap_or(u64::MAX);
-        if limit == u64::MAX {
+        let mut budget = u64::MAX;
+        for node in nodes {
+            if node.memory_limit_mb != u64::MAX {
+                let mem = (node
+                    .memory_limit_mb
+                    .saturating_mul(1024 * 1024)
+                    .saturating_mul(45)
+                    / 100)
+                    .max(64 * 1024 * 1024);
+                budget = budget.min(mem);
+            }
+            if node.dedup_cache_budget_bytes != u64::MAX && node.dedup_cache_budget_bytes > 0 {
+                budget = budget.min(node.dedup_cache_budget_bytes);
+            }
+        }
+        if budget == u64::MAX {
             return self.min_sub_shards_override;
         }
-        let budget =
-            (limit.saturating_mul(1024 * 1024).saturating_mul(45) / 100).max(64 * 1024 * 1024);
         let bytes = (self.active_ids.len() as u64)
             .saturating_mul(self.sample_fp_bytes.saturating_add(4096) as u64);
         let passes = bytes.div_ceil(nodes.len() as u64).div_ceil(budget);
@@ -121,6 +129,10 @@ impl RepLibrary {
 
     pub(super) fn needs_flush(&self) -> bool {
         self.shards.len() == self.plan_nodes.len()
+            && self
+                .plan_nodes
+                .iter()
+                .any(|n| n.dedup_cache_budget_bytes > 0)
             && self
                 .shards
                 .iter()
@@ -184,10 +196,16 @@ impl RepLibrary {
             nodes.sort_by_key(|n| n.worker_id);
             let passes = self.passes(&nodes);
             let total = passes * nodes.len();
-            if nodes != self.plan_nodes || self.shards.len() != total {
+            let same_workers = self.plan_nodes.len() == nodes.len()
+                && self
+                    .plan_nodes
+                    .iter()
+                    .zip(&nodes)
+                    .all(|(a, b)| a.worker_id == b.worker_id);
+            if !same_workers || self.shards.len() != total {
                 self.shards = (0..total).map(|_| Shard::default()).collect();
-                self.plan_nodes = nodes;
             }
+            self.plan_nodes = nodes;
             match self.run(backend, &screen, passes) {
                 Err(e @ (ProtoError::Storage(_) | ProtoError::InsufficientMemory(_)))
                     if retry < 3 =>
@@ -230,7 +248,7 @@ impl RepLibrary {
                     ids.iter().copied(),
                     &self.fingerprints,
                 );
-                let base = if passes > 1 {
+                let base = if passes > 1 || node.dedup_cache_budget_bytes == 0 {
                     0
                 } else {
                     shard.revision.unwrap_or_else(|| {
