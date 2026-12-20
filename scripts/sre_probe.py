@@ -58,6 +58,8 @@ UNITS = {"轮", "因子", "试验", "折", "交易日", "天", "模型", "rounds
 WAITS = {
     "worker",
     "memory",
+    "slot",
+    "temporary_disk",
     "provider",
     "backoff",
     "waiting_for_workers",

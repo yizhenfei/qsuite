@@ -96,6 +96,10 @@ pub struct WorkerConfig {
     pub dedup_panel_cache_mb: Option<u64>,
     pub compute_threads: Option<usize>,
     pub idle_timeout_secs: u64,
+    pub max_combine_slots: Option<usize>,
+    pub scratch_reserve_mb: Option<u64>,
+    #[serde(skip_serializing)]
+    pub resource_wait_timeout_secs: u64,
 }
 impl Default for WorkerConfig {
     fn default() -> Self {
@@ -106,6 +110,9 @@ impl Default for WorkerConfig {
             dedup_panel_cache_mb: None,
             field_cache_mb: None,
             idle_timeout_secs: 300,
+            max_combine_slots: None,
+            scratch_reserve_mb: None,
+            resource_wait_timeout_secs: 1800,
         }
     }
 }

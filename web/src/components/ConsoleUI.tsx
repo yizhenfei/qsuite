@@ -47,6 +47,8 @@ export const statuses: Record<TaskStatus, string> = {
 export const waitReasons: Record<string, string> = {
   worker: '等待节点',
   memory: '等待内存',
+  slot: '等待训练槽位',
+  temporary_disk: '等待临时盘空间',
   provider: '等待模型服务',
   backoff: '等待重试',
   waiting_for_workers: '等待算力节点接入',

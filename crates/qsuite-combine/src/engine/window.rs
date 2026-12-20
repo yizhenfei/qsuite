@@ -5,6 +5,11 @@ use qsuite_factor::{CheckedFactor, FactorStream, MarketPanel, UniverseMask};
 use std::{fs::File, io, ops::Range, path::Path};
 
 mod spill;
+pub use spill::{
+    ScratchAdmission, ScratchLease, ScratchVolumeStats, combine_scratch_required_bytes,
+    default_scratch_dir, estimate_combine_window_bytes, probe_scratch_volume,
+    scratch_reserve_bytes,
+};
 use spill::{Spill, WindowFile};
 
 const MAX_FEATURE_THREADS: usize = 16;
@@ -250,6 +255,7 @@ pub(super) struct TrainingWindow<F = File> {
 }
 
 impl TrainingWindow {
+    #[cfg(test)]
     pub fn new(
         layout: &Samples,
         labels: &[f32],
@@ -257,19 +263,49 @@ impl TrainingWindow {
         features: usize,
         memory_limit: usize,
     ) -> Result<Self, CombineError> {
-        Self::with_file(layout, labels, folds, features, memory_limit, |dir| {
-            tempfile::tempfile_in(dir)
-        })
+        Self::new_with_admission(layout, labels, folds, features, memory_limit, None)
+    }
+
+    pub fn new_with_admission(
+        layout: &Samples,
+        labels: &[f32],
+        folds: &[Fold],
+        features: usize,
+        memory_limit: usize,
+        admission: Option<&dyn ScratchAdmission>,
+    ) -> Result<Self, CombineError> {
+        Self::with_file_and_admission(
+            layout,
+            labels,
+            folds,
+            features,
+            memory_limit,
+            admission,
+            |dir| tempfile::tempfile_in(dir),
+        )
     }
 }
 
 impl<F: WindowFile> TrainingWindow<F> {
+    #[cfg(test)]
     fn with_file(
         layout: &Samples,
         labels: &[f32],
         folds: &[Fold],
         features: usize,
         memory_limit: usize,
+        create: impl FnOnce(&Path) -> io::Result<F>,
+    ) -> Result<Self, CombineError> {
+        Self::with_file_and_admission(layout, labels, folds, features, memory_limit, None, create)
+    }
+
+    fn with_file_and_admission(
+        layout: &Samples,
+        labels: &[f32],
+        folds: &[Fold],
+        features: usize,
+        memory_limit: usize,
+        admission: Option<&dyn ScratchAdmission>,
         create: impl FnOnce(&Path) -> io::Result<F>,
     ) -> Result<Self, CombineError> {
         let mut used = vec![false; layout.rows];
@@ -306,7 +342,7 @@ impl<F: WindowFile> TrainingWindow<F> {
         let storage = if bytes <= memory_limit {
             Storage::Memory(vec![0.; capacity * features])
         } else {
-            Storage::Disk(Spill::new(bytes, create)?)
+            Storage::Disk(Spill::new(bytes, admission, create)?)
         };
         Ok(Self {
             offsets,

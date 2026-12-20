@@ -144,6 +144,21 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
                  llm_output_tokens=llm_output_tokens+NEW.output_tokens,updated_at=NEW.recorded_at WHERE task_id=NEW.job_id;
          END;",
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 17,
+        name: "task_resource_waits",
+        sql: "CREATE TABLE IF NOT EXISTS task_resource_waits (
+             task_id         INTEGER NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+             run_epoch       INTEGER NOT NULL,
+             chunk_key       TEXT    NOT NULL,
+             elapsed_wait_ms INTEGER NOT NULL DEFAULT 0,
+             last_reason     TEXT,
+             updated_at      TEXT    NOT NULL,
+             PRIMARY KEY (task_id, run_epoch, chunk_key)
+         );",
+    },
 ];
 
 const JOB_SELECT: &str = "SELECT

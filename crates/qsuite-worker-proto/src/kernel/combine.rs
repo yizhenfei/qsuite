@@ -1,6 +1,7 @@
 use super::*;
 use qsuite_combine::{
-    CombineInputFactor, predict_on_view_with_runtime, run_combine_with_lease, signal_matrix,
+    CombineInputFactor, predict_on_view_with_runtime, run_combine_with_lease_and_scratch,
+    signal_matrix,
 };
 use qsuite_core::TradeDate;
 
@@ -50,7 +51,8 @@ impl KernelSession<'_> {
                 })
             })
             .collect::<Result<Vec<_>, ProtoError>>()?;
-        let (panel_scope, mut report) = run_combine_with_lease(
+        let scratch_ref = self.scratch.as_deref();
+        let (panel_scope, mut report) = run_combine_with_lease_and_scratch(
             self.data,
             &inputs,
             &eval,
@@ -84,6 +86,7 @@ impl KernelSession<'_> {
                     });
                 }
             }),
+            scratch_ref,
         )?;
         check_stop(stop)?;
         let fold_models = std::mem::take(&mut report.fold_models);

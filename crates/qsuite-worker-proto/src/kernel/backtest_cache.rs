@@ -1412,6 +1412,10 @@ mod tests {
             field_cache_limit_mb: 0,
             dedup_cache_limit_mb: 0,
             cas_disk_limit_mb: 0,
+            combine_slots: 1,
+            scratch_volume_id: None,
+            scratch_total_bytes: 0,
+            scratch_reserve_bytes: 0,
         };
         let guard = kernel.memory_guard(&hello);
         // Trigger normal evict via low sample headroom? Directly verify the two closures.

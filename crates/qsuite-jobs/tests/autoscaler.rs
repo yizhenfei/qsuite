@@ -335,6 +335,10 @@ impl Scheduler {
             field_cache_limit_mb: 128,
             dedup_cache_limit_mb: 128,
             cas_disk_limit_mb: 1024,
+            combine_slots: 1,
+            scratch_volume_id: None,
+            scratch_total_bytes: 0,
+            scratch_reserve_bytes: 0,
         };
         ws.send(WsMessage::Binary(
             WorkerToMaster::Hello(hello).encode().unwrap(),

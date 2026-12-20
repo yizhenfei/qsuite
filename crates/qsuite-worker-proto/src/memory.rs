@@ -292,6 +292,182 @@ impl AdmissionState {
             .sum()
     }
 }
+pub(crate) struct CombineSlotGuard {
+    total: usize,
+    used: std::sync::atomic::AtomicUsize,
+}
+impl CombineSlotGuard {
+    pub(crate) fn new(total: usize) -> Self {
+        Self {
+            total: total.max(1),
+            used: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<CombineSlotLease> {
+        loop {
+            let current = self.used.load(Ordering::Acquire);
+            if current >= self.total {
+                return None;
+            }
+            if self
+                .used
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(CombineSlotLease(self.clone()));
+            }
+        }
+    }
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+pub(crate) struct CombineSlotLease(Arc<CombineSlotGuard>);
+impl Drop for CombineSlotLease {
+    fn drop(&mut self) {
+        self.0.used.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Default)]
+struct ScratchState {
+    next_id: u64,
+    active_leases: HashMap<u64, (u64, u64)>,
+}
+impl ScratchState {
+    fn totals(&self) -> (u64, u64) {
+        let mut reserved = 0u64;
+        let mut written = 0u64;
+        for &(r, w) in self.active_leases.values() {
+            reserved = reserved.saturating_add(r);
+            written = written.saturating_add(w.min(r));
+        }
+        (reserved, written)
+    }
+}
+type ScratchProbeFn =
+    Box<dyn Fn(&Path) -> Option<qsuite_combine::ScratchVolumeStats> + Send + Sync>;
+
+pub(crate) struct ScratchDiskGuard {
+    dir: std::path::PathBuf,
+    configured_reserve_bytes: Option<u64>,
+    state: Arc<Mutex<ScratchState>>,
+    probe: ScratchProbeFn,
+}
+impl ScratchDiskGuard {
+    pub(crate) fn new(dir: std::path::PathBuf, configured_reserve_bytes: Option<u64>) -> Self {
+        Self {
+            dir,
+            configured_reserve_bytes,
+            state: Arc::default(),
+            probe: Box::new(qsuite_combine::probe_scratch_volume),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_probe(
+        configured_reserve_bytes: Option<u64>,
+        probe: impl Fn(&Path) -> Option<qsuite_combine::ScratchVolumeStats> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            dir: qsuite_combine::default_scratch_dir(),
+            configured_reserve_bytes,
+            state: Arc::default(),
+            probe: Box::new(probe),
+        }
+    }
+    pub(crate) fn report(&self, t: &mut WorkerTelemetry) {
+        let (reserved, written) = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .totals();
+        t.scratch_reserved_bytes = reserved;
+        t.scratch_written_bytes = written;
+        if let Some(stats) = (self.probe)(&self.dir) {
+            t.scratch_volume_id = Some(stats.volume_id);
+            t.scratch_total_bytes = stats.total_bytes;
+            t.scratch_available_bytes = stats.available_bytes;
+            t.scratch_reserve_bytes = qsuite_combine::scratch_reserve_bytes(
+                stats.total_bytes,
+                self.configured_reserve_bytes,
+            );
+            t.scratch_probe_ok = true;
+        } else {
+            t.scratch_probe_ok = false;
+        }
+    }
+}
+struct WorkerScratchLease {
+    id: u64,
+    state: Arc<Mutex<ScratchState>>,
+}
+impl qsuite_combine::ScratchLease for WorkerScratchLease {
+    fn record_high_water(&self, bytes: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((reserved, written)) = st.active_leases.get_mut(&self.id) {
+            *written = (*written).max(bytes).min(*reserved);
+        }
+    }
+}
+impl Drop for WorkerScratchLease {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.active_leases.remove(&self.id);
+    }
+}
+impl qsuite_combine::ScratchAdmission for ScratchDiskGuard {
+    fn reserve(
+        &self,
+        logical_bytes: u64,
+        required_bytes: u64,
+    ) -> Result<Box<dyn qsuite_combine::ScratchLease>, qsuite_combine::CombineError> {
+        let Some(stats) = (self.probe)(&self.dir) else {
+            return Err(qsuite_combine::CombineError::Data(
+                "scratch volume probe failed".into(),
+            ));
+        };
+        let reserve =
+            qsuite_combine::scratch_reserve_bytes(stats.total_bytes, self.configured_reserve_bytes);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (total_reserved, total_written) = st.totals();
+        let unwritten = total_reserved.saturating_sub(total_written);
+        let current_budget = stats
+            .available_bytes
+            .saturating_sub(reserve)
+            .saturating_sub(unwritten);
+        let idle_budget = stats
+            .available_bytes
+            .saturating_add(total_written)
+            .saturating_sub(reserve)
+            .min(stats.total_bytes.saturating_sub(reserve));
+        if required_bytes <= current_budget {
+            st.next_id = st.next_id.wrapping_add(1);
+            let id = st.next_id;
+            st.active_leases.insert(id, (required_bytes, 0));
+            return Ok(Box::new(WorkerScratchLease {
+                id,
+                state: self.state.clone(),
+            }));
+        }
+        if required_bytes <= idle_budget && !st.active_leases.is_empty() {
+            return Err(qsuite_combine::CombineError::ScratchBusy(format!(
+                "logical_bytes={logical_bytes} required_bytes={required_bytes} \
+                 current_budget_bytes={current_budget} idle_budget_bytes={idle_budget} \
+                 reserve_bytes={reserve} active_leases={}",
+                st.active_leases.len()
+            )));
+        }
+        Err(qsuite_combine::CombineError::InsufficientScratch(format!(
+            "logical_bytes={logical_bytes} required_bytes={required_bytes} \
+             available_bytes={} idle_budget_bytes={idle_budget} total_bytes={} reserve_bytes={reserve}",
+            stats.available_bytes, stats.total_bytes
+        )))
+    }
+}
+
 pub struct IncrementalMemoryGuard {
     state: Mutex<AdmissionState>,
     wake: Condvar,
@@ -300,6 +476,8 @@ pub struct IncrementalMemoryGuard {
     sample: Box<dyn Fn() -> (u64, u64) + Send + Sync>,
     evict: Box<dyn Fn() + Send + Sync>,
     last_resort: Option<Box<dyn Fn() + Send + Sync>>,
+    combine_slots: Arc<CombineSlotGuard>,
+    scratch: Arc<ScratchDiskGuard>,
 }
 struct Reservation {
     owner_bytes: Arc<AtomicU64>,
@@ -340,6 +518,8 @@ impl Drop for ChunkAdmission {
 impl IncrementalMemoryGuard {
     pub fn new(hello: &WorkerHello, evict: impl Fn() + Send + Sync + 'static) -> Self {
         let scratch = (hello.memory_limit_mb / 32).clamp(64, 1024);
+        let configured_reserve =
+            (hello.scratch_reserve_bytes > 0).then_some(hello.scratch_reserve_bytes);
         Self {
             state: Mutex::default(),
             wake: Condvar::new(),
@@ -353,7 +533,18 @@ impl IncrementalMemoryGuard {
             }),
             evict: Box::new(evict),
             last_resort: None,
+            combine_slots: Arc::new(CombineSlotGuard::new(hello.combine_slots)),
+            scratch: Arc::new(ScratchDiskGuard::new(
+                qsuite_combine::default_scratch_dir(),
+                configured_reserve,
+            )),
         }
+    }
+    pub(crate) fn try_acquire_combine_slot(&self) -> Option<CombineSlotLease> {
+        self.combine_slots.try_acquire()
+    }
+    pub(crate) fn scratch_admission(&self) -> Arc<ScratchDiskGuard> {
+        self.scratch.clone()
     }
     pub(crate) fn with_last_resort(mut self, evict: impl Fn() + Send + Sync + 'static) -> Self {
         self.last_resort = Some(Box::new(evict));
@@ -369,6 +560,11 @@ impl IncrementalMemoryGuard {
             sample: Box::new(|| (43 * MIB, 512 * MIB)),
             evict: Box::new(|| {}),
             last_resort: None,
+            combine_slots: Arc::new(CombineSlotGuard::new(1)),
+            scratch: Arc::new(ScratchDiskGuard::new(
+                qsuite_combine::default_scratch_dir(),
+                None,
+            )),
         })
     }
     #[cfg(all(test, feature = "backtest"))]
@@ -434,9 +630,19 @@ impl IncrementalMemoryGuard {
             t.memory_waiters.extend(state.memory_waiters.keys());
         }
         t.inflight_chunks = state.executing + state.waiting + state.flight_waiting;
+        t.combine_slots_total = self.combine_slots.total();
+        t.combine_slots_used = self.combine_slots.used();
+        t.non_reclaimable_baseline_mb = t
+            .memory_used_mb
+            .saturating_sub(t.reclaimable_cache_mb)
+            .saturating_sub(t.memory_reserved_mb);
+        self.scratch.report(t);
     }
 }
 impl ChunkAdmission {
+    pub(crate) fn guard(&self) -> &Arc<IncrementalMemoryGuard> {
+        &self.guard
+    }
     pub(crate) fn memory_pressure(&self) -> bool {
         let (rss, safe) = self.guard.limits();
         self.guard
@@ -497,12 +703,16 @@ impl ChunkAdmission {
                         state = g.lock_state();
                         continue;
                     }
-                    return Err(ProtoError::InsufficientMemory(format!(
+                    let msg = format!(
                         "rss={} MiB, missing peak={} MiB, safe={} MiB",
                         rss / MIB,
                         pending.peak_bytes.div_ceil(MIB),
                         safe / MIB
-                    )));
+                    );
+                    if peers > 0 {
+                        return Err(ProtoError::ResourceBusy(msg));
+                    }
+                    return Err(ProtoError::InsufficientMemory(msg));
                 }
             }
             if self.drain.load(Ordering::Acquire) {
@@ -673,6 +883,11 @@ mod admission_tests {
                 evictions.fetch_add(1, Ordering::Relaxed);
             }),
             last_resort: None,
+            combine_slots: Arc::new(CombineSlotGuard::new(1)),
+            scratch: Arc::new(ScratchDiskGuard::new(
+                qsuite_combine::default_scratch_dir(),
+                None,
+            )),
         })
     }
     fn chunk(g: &Arc<IncrementalMemoryGuard>) -> Arc<ChunkAdmission> {
@@ -903,6 +1118,11 @@ mod admission_tests {
             sample: Box::new(|| (512 * MIB, 1024 * MIB)),
             evict: Box::new(|| {}),
             last_resort: None,
+            combine_slots: Arc::new(CombineSlotGuard::new(1)),
+            scratch: Arc::new(ScratchDiskGuard::new(
+                qsuite_combine::default_scratch_dir(),
+                None,
+            )),
         });
         let held = chunk(&g).reserve_private(448 * MIB).unwrap();
         let requests = [2, 3].map(|id| g.enter(id, Arc::default(), Arc::default(), None));
@@ -991,7 +1211,7 @@ mod admission_tests {
             assert_eq!(
                 results
                     .iter()
-                    .filter(|r| matches!(r, Ok(Err(ProtoError::InsufficientMemory(_)))))
+                    .filter(|r| matches!(r, Ok(Err(ProtoError::ResourceBusy(_)))))
                     .count(),
                 1
             );
@@ -1160,5 +1380,121 @@ mod tests {
         });
         assert_eq!(guard.snapshot().active_rounds, 0);
         assert!(guard.acquire(&stop).is_some());
+    }
+
+    #[test]
+    fn combine_slot_guard_enforces_limit_and_releases_on_drop() {
+        let g1 = Arc::new(CombineSlotGuard::new(1));
+        let l1 = g1.try_acquire().expect("first slot");
+        assert!(g1.try_acquire().is_none());
+        assert_eq!((g1.total(), g1.used()), (1, 1));
+        drop(l1);
+        assert_eq!(g1.used(), 0);
+        assert!(g1.try_acquire().is_some());
+
+        let g3 = Arc::new(CombineSlotGuard::new(3));
+        let a = g3.try_acquire().unwrap();
+        let b = g3.try_acquire().unwrap();
+        let c = g3.try_acquire().unwrap();
+        assert!(g3.try_acquire().is_none());
+        assert_eq!((g3.total(), g3.used()), (3, 3));
+        drop(b);
+        assert_eq!(g3.used(), 2);
+        let _d = g3.try_acquire().unwrap();
+        drop((a, c, _d));
+        assert_eq!(g3.used(), 0);
+    }
+
+    #[test]
+    fn scratch_disk_guard_accounts_unwritten_margin_busy_and_insufficient() {
+        use qsuite_combine::{ScratchAdmission, ScratchVolumeStats};
+        let avail = Arc::new(AtomicU64::new(1000));
+        let guard = ScratchDiskGuard::with_probe(Some(100), {
+            let avail = avail.clone();
+            move |_| {
+                Some(ScratchVolumeStats {
+                    volume_id: "vol:test".into(),
+                    total_bytes: 2000,
+                    available_bytes: avail.load(Ordering::Acquire),
+                })
+            }
+        });
+        // current_budget = 1000 - 100 = 900.
+        let l1 = guard.reserve(600, 600).unwrap();
+        // Remaining budget = 1000 - 100 - (600 - 0) = 300.
+        assert!(matches!(
+            guard.reserve(500, 500),
+            Err(qsuite_combine::CombineError::ScratchBusy(_))
+        ));
+        // Even idle budget (1900) cannot fit 2500 -> InsufficientScratch.
+        assert!(matches!(
+            guard.reserve(2500, 2500),
+            Err(qsuite_combine::CombineError::InsufficientScratch(_))
+        ));
+        // Simulate 400 bytes written to disk (filesystem free drops to 600).
+        l1.record_high_water(400);
+        avail.store(600, Ordering::Release);
+        // unwritten = 600 - 400 = 200; current_budget = 600 - 100 - 200 = 300.
+        let mut t = WorkerTelemetry::default();
+        guard.report(&mut t);
+        assert!(t.scratch_probe_ok);
+        assert_eq!(t.scratch_reserved_bytes, 600);
+        assert_eq!(t.scratch_written_bytes, 400);
+        let l2 = guard.reserve(300, 300).unwrap();
+        assert!(matches!(
+            guard.reserve(100, 100),
+            Err(qsuite_combine::CombineError::ScratchBusy(_))
+        ));
+        drop(l2);
+        drop(l1);
+        avail.store(1000, Ordering::Release);
+        guard.report(&mut t);
+        assert_eq!((t.scratch_reserved_bytes, t.scratch_written_bytes), (0, 0));
+        assert!(guard.reserve(900, 900).is_ok());
+    }
+
+    #[test]
+    fn chunk_admission_returns_busy_when_peer_squeezes_and_insufficient_when_solo() {
+        let g = Arc::new(IncrementalMemoryGuard {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            safe_static: 1000 * MIB,
+            headroom: 0,
+            sample: Box::new(|| (0, 1000 * MIB)),
+            evict: Box::new(|| {}),
+            last_resort: None,
+            combine_slots: Arc::new(CombineSlotGuard::new(1)),
+            scratch: Arc::new(ScratchDiskGuard::with_probe(Some(0), |_| None)),
+        });
+        let solo = g.enter(1, Arc::default(), Arc::default(), None);
+        assert!(matches!(
+            solo.reserve_private(1200 * MIB),
+            Err(ProtoError::InsufficientMemory(_))
+        ));
+        let peer = g.enter(2, Arc::default(), Arc::default(), None);
+        let h1 = solo.reserve_private(500 * MIB).unwrap();
+        let h2 = peer.reserve_private(500 * MIB).unwrap();
+        let solo_ref = solo.clone();
+        std::thread::scope(|scope| {
+            let t1 = scope.spawn(move || {
+                let res = solo_ref.reserve_private(400 * MIB).map(drop);
+                drop(h1);
+                res
+            });
+            let t2 = scope.spawn(move || {
+                let res = peer.reserve_private(400 * MIB).map(drop);
+                drop(h2);
+                res
+            });
+            let r1 = t1.join().unwrap();
+            let r2 = t2.join().unwrap();
+            let busy = [&r1, &r2]
+                .iter()
+                .filter(|r| matches!(r, Err(ProtoError::ResourceBusy(_))))
+                .count();
+            let ok = [&r1, &r2].iter().filter(|r| r.is_ok()).count();
+            assert_eq!((busy, ok), (1, 1), "r1={r1:?} r2={r2:?}");
+        });
+        assert!(solo.reserve_private(600 * MIB).is_ok());
     }
 }

@@ -488,6 +488,10 @@ fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
         affinity: None,
         pinned_worker: None,
         bytes: input.bytes,
+        blocked_reason: None,
+        wait_started_at: None,
+        hard_error: None,
+        explicit_demand: None,
         input,
     }
 }
@@ -503,6 +507,7 @@ fn cluster() -> (tempfile::TempDir, Arc<WorkerCluster>) {
     )
     .unwrap();
     let cluster = WorkerCluster::new(&cfg, pool, 1, Arc::default()).unwrap();
+    cluster.set_retry_backoff_base(Duration::from_millis(100));
     (dir, cluster)
 }
 fn node(id: u64, threads: usize) -> (Node, mpsc::UnboundedReceiver<(u64, WsMessage)>) {
@@ -527,6 +532,10 @@ fn node(id: u64, threads: usize) -> (Node, mpsc::UnboundedReceiver<(u64, WsMessa
         field_cache_limit_mb: 128,
         dedup_cache_limit_mb: 128,
         cas_disk_limit_mb: 0,
+        combine_slots: 1,
+        scratch_volume_id: None,
+        scratch_total_bytes: 0,
+        scratch_reserve_bytes: 0,
     };
     (
         Node {
@@ -1205,7 +1214,7 @@ async fn unified_pool_out_of_order_replay_preserves_siblings_and_cost() {
             let active = s.batches[&first.batch_id].active.values().next().unwrap();
             assert_ne!(active.attempt_id, first.attempt_id);
             assert_eq!(active.chunk.chunk_id, first.chunk.chunk_id);
-            assert!(!s.settle(&first, Default::default(), true));
+            assert!(!s.settle(&first, Default::default(), true, true));
         }
         reply(&c, 2, retry, &range, None);
     };
@@ -1497,9 +1506,10 @@ fn wfq_sustained_service_is_per_task_and_corrected_by_actual_cost() {
                 compute_core_secs: 8.,
                 ..Default::default()
             },
+            true,
             true
         ));
-        assert!(!s.settle(&a, Default::default(), true));
+        assert!(!s.settle(&a, Default::default(), true, true));
     }
     assert_eq!(counts, [200, 200, 400, 100]);
     assert_eq!(
@@ -1691,6 +1701,9 @@ fn stream_watermark_allows_gap_retries() {
         retry_at: now,
         memory_retry: false,
         min_memory_mb: 0,
+        min_scratch_bytes: 0,
+        busy_retries: 0,
+        busy_retry: false,
         avoid: None,
     });
     assert_eq!(
@@ -2011,6 +2024,7 @@ fn many_concurrent_factor_evals_share_one_wfq_flow_and_do_not_starve_high_task()
                 compute_core_secs: 4.,
                 ..Default::default()
             },
+            true,
             true
         ));
     }
@@ -2891,4 +2905,436 @@ async fn mining_job_supply_forecast_and_core_secs_accounting() {
     assert!(total > 0.0, "expected positive core_secs for mining job");
     c.end_epoch(task_id, task.run_epoch);
     assert_eq!(c.demand_snapshot().forecast_core_secs, 0.0);
+}
+
+#[test]
+fn joint_multinode_hard_rejection_and_scratch_only_error() {
+    const MIB: u64 = 1024 * 1024;
+    let (_dir, c) = cluster();
+    let (mut na, _rxa) = node(2, 4);
+    na.hello.memory_limit_mb = 4096;
+    na.hello.combine_slots = 1;
+    na.hello.scratch_volume_id = Some("vol:a".into());
+    na.hello.scratch_total_bytes = 200 * MIB;
+    na.telemetry.report_seq = 1;
+    na.telemetry.memory_safe_limit_mb = 4096;
+    na.telemetry.scratch_probe_ok = true;
+    na.telemetry.scratch_volume_id = Some("vol:a".into());
+    na.telemetry.scratch_total_bytes = 200 * MIB;
+    na.telemetry.scratch_available_bytes = 100 * MIB;
+
+    let (mut nb, _rxb) = node(3, 4);
+    nb.hello.memory_limit_mb = 512;
+    nb.hello.combine_slots = 1;
+    nb.hello.scratch_volume_id = Some("vol:b".into());
+    nb.hello.scratch_total_bytes = 10 * 1024 * MIB;
+    nb.telemetry.report_seq = 1;
+    nb.telemetry.memory_safe_limit_mb = 512;
+    nb.telemetry.scratch_probe_ok = true;
+    nb.telemetry.scratch_volume_id = Some("vol:b".into());
+    nb.telemetry.scratch_total_bytes = 10 * 1024 * MIB;
+    nb.telemetry.scratch_available_bytes = 10 * 1024 * MIB;
+
+    c.nodes.lock().unwrap().insert(2, na);
+    c.nodes.lock().unwrap().insert(3, nb);
+
+    let mut b = batch(1, 1, Arc::new(Input::new(seeds(1), None).unwrap()));
+    b.explicit_demand = Some(ResourceDemand {
+        memory_mb: 2048,
+        scratch_bytes: 512 * MIB,
+        combine_slots: 1,
+        exact: true,
+    });
+    c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
+    assert!(matches!(
+        c.allocate(1, None),
+        Err(ProtoError::ResourceLimitExceeded(_))
+    ));
+
+    // Single node with enough memory & slots but insufficient scratch -> InsufficientTemporaryDisk.
+    c.nodes.lock().unwrap().remove(&3);
+    let mut b2 = batch(2, 2, Arc::new(Input::new(seeds(1), None).unwrap()));
+    b2.explicit_demand = Some(ResourceDemand {
+        memory_mb: 512,
+        scratch_bytes: 512 * MIB,
+        combine_slots: 1,
+        exact: true,
+    });
+    c.scheduler.lock().unwrap().submit(b2, TaskPriority::Normal);
+    assert!(matches!(
+        c.allocate(2, None),
+        Err(ProtoError::InsufficientTemporaryDisk(_))
+    ));
+}
+
+#[test]
+fn incomplete_telemetry_never_falsely_hard_rejects() {
+    const MIB: u64 = 1024 * 1024;
+    for (report_seq, scratch_probe_ok) in [(0, true), (1, false)] {
+        let (_dir, c) = cluster();
+        let (mut n, _rx) = node(2, 4);
+        n.hello.memory_limit_mb = 512;
+        n.hello.combine_slots = 1;
+        n.telemetry.report_seq = report_seq;
+        n.telemetry.memory_safe_limit_mb = 512;
+        n.telemetry.scratch_probe_ok = scratch_probe_ok;
+        n.telemetry.scratch_total_bytes = 200 * MIB;
+        n.telemetry.scratch_available_bytes = 100 * MIB;
+        c.nodes.lock().unwrap().insert(2, n);
+
+        let mut b = batch(1, 1, Arc::new(Input::new(seeds(1), None).unwrap()));
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 2048,
+            scratch_bytes: 512 * MIB,
+            combine_slots: 1,
+            exact: true,
+        });
+        c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
+        assert!(c.allocate(1, None).unwrap().is_none());
+        assert!(c.scheduler.lock().unwrap().batches[&1].hard_error.is_none());
+    }
+}
+
+#[test]
+fn shared_scratch_volume_blocks_second_node_until_first_settles() {
+    const MIB: u64 = 1024 * 1024;
+    let (_dir, c) = cluster();
+    for id in [2u64, 3] {
+        let (mut n, _rx) = node(id, 4);
+        n.hello.memory_limit_mb = 4096;
+        n.hello.combine_slots = 2;
+        n.hello.scratch_volume_id = Some("vol:shared".into());
+        n.hello.scratch_total_bytes = 1024 * MIB;
+        n.hello.scratch_reserve_bytes = 0;
+        n.telemetry.report_seq = 1;
+        n.telemetry.memory_safe_limit_mb = 4096;
+        n.telemetry.scratch_probe_ok = true;
+        n.telemetry.scratch_volume_id = Some("vol:shared".into());
+        n.telemetry.scratch_total_bytes = 1024 * MIB;
+        n.telemetry.scratch_available_bytes = 1024 * MIB;
+        n.telemetry.scratch_reserve_bytes = 0;
+        c.nodes.lock().unwrap().insert(id, n);
+    }
+    for (task, id) in [(1, 1), (2, 2)] {
+        let mut b = batch(task, id, Arc::new(Input::new(seeds(1), None).unwrap()));
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 256,
+            scratch_bytes: 700 * MIB,
+            combine_slots: 1,
+            exact: true,
+        });
+        c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
+    }
+    let (a1, _rx1) = c.allocate(1, None).unwrap().expect("first fits shared vol");
+    assert!(c.allocate(2, None).unwrap().is_none());
+    assert_eq!(
+        c.scheduler.lock().unwrap().batches[&2].blocked_reason,
+        Some(BlockedReason::TemporaryDisk)
+    );
+    assert!(
+        c.scheduler
+            .lock()
+            .unwrap()
+            .settle(&a1, Default::default(), true, true)
+    );
+    let (a2, _rx2) = c
+        .allocate(2, None)
+        .unwrap()
+        .expect("second fits after settle");
+    assert!(
+        c.scheduler
+            .lock()
+            .unwrap()
+            .settle(&a2, Default::default(), true, true)
+    );
+    assert!(c.scheduler.lock().unwrap().leases.is_empty());
+}
+
+#[test]
+fn single_slot_combine_serializes_with_slot_wait_reason() {
+    let (_dir, c) = cluster();
+    let (mut n, _rx) = node(2, 4);
+    n.hello.memory_limit_mb = 4096;
+    n.hello.combine_slots = 1;
+    n.telemetry.report_seq = 1;
+    n.telemetry.memory_safe_limit_mb = 4096;
+    n.telemetry.scratch_probe_ok = true;
+    c.nodes.lock().unwrap().insert(2, n);
+
+    for (task, id) in [(1, 1), (2, 2)] {
+        let mut b = batch(task, id, Arc::new(Input::new(seeds(1), None).unwrap()));
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 128,
+            scratch_bytes: 0,
+            combine_slots: 1,
+            exact: true,
+        });
+        c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
+    }
+    let (a1, _rx1) = c.allocate(1, None).unwrap().expect("first takes slot");
+    assert!(c.allocate(2, None).unwrap().is_none());
+    assert_eq!(
+        c.scheduler.lock().unwrap().batches[&2].blocked_reason,
+        Some(BlockedReason::Slot)
+    );
+    assert!(
+        c.scheduler
+            .lock()
+            .unwrap()
+            .settle(&a1, Default::default(), true, true)
+    );
+    let (a2, _rx2) = c.allocate(2, None).unwrap().expect("second takes slot");
+    assert!(
+        c.scheduler
+            .lock()
+            .unwrap()
+            .settle(&a2, Default::default(), true, true)
+    );
+    assert!(c.scheduler.lock().unwrap().leases.is_empty());
+}
+
+#[test]
+fn starvation_protection_reserves_node_for_waiting_large_batch() {
+    let (_dir, c) = cluster();
+    c.set_starvation_threshold(Duration::from_millis(5));
+    let (mut n, _rx) = node(2, 4);
+    n.hello.memory_limit_mb = 1024;
+    n.hello.combine_slots = 1;
+    n.telemetry.report_seq = 1;
+    n.telemetry.memory_safe_limit_mb = 1024;
+    n.telemetry.scratch_probe_ok = true;
+    c.nodes.lock().unwrap().insert(2, n);
+
+    // Holder occupies 400 MiB, leaving 624 MiB free.
+    let mut holder = batch(1, 1, Arc::new(Input::new(seeds(1), None).unwrap()));
+    holder.explicit_demand = Some(ResourceDemand {
+        memory_mb: 400,
+        scratch_bytes: 0,
+        combine_slots: 0,
+        exact: true,
+    });
+    let mut large = batch(2, 2, Arc::new(Input::new(seeds(1), None).unwrap()));
+    large.explicit_demand = Some(ResourceDemand {
+        memory_mb: 800,
+        scratch_bytes: 0,
+        combine_slots: 0,
+        exact: true,
+    });
+    let mut small = batch(3, 3, Arc::new(Input::new(seeds(1), None).unwrap()));
+    small.explicit_demand = Some(ResourceDemand {
+        memory_mb: 100,
+        scratch_bytes: 0,
+        combine_slots: 0,
+        exact: true,
+    });
+    {
+        let mut s = c.scheduler.lock().unwrap();
+        s.submit(holder, TaskPriority::Normal);
+        s.submit(large, TaskPriority::Normal);
+    }
+    let (ah, _rxh) = c.allocate(1, None).unwrap().unwrap();
+    assert!(c.allocate(2, None).unwrap().is_none());
+    {
+        let mut s = c.scheduler.lock().unwrap();
+        s.batches.get_mut(&2).unwrap().wait_started_at =
+            Some(Instant::now() - Duration::from_secs(1));
+        s.submit(small, TaskPriority::Normal);
+    }
+    // Small batch fits in remaining 624 MiB, but node 2 is reserved for the starving large batch.
+    assert!(c.allocate(3, None).unwrap().is_none());
+    assert!(
+        c.scheduler
+            .lock()
+            .unwrap()
+            .settle(&ah, Default::default(), true, true)
+    );
+    let (al, _rxl) = c
+        .allocate(2, None)
+        .unwrap()
+        .expect("starving large batch dispatches first");
+    assert_eq!(al.batch_id, 2);
+}
+
+#[test]
+fn cancel_and_timeout_hold_lease_until_reply_or_disconnect() {
+    let (_dir, c) = cluster();
+    let (mut n, _rx) = node(2, 4);
+    n.hello.memory_limit_mb = 1024;
+    n.hello.combine_slots = 1;
+    n.telemetry.report_seq = 1;
+    n.telemetry.memory_safe_limit_mb = 1024;
+    n.telemetry.scratch_probe_ok = true;
+    c.nodes.lock().unwrap().insert(2, n);
+
+    let mut b1 = batch(1, 1, Arc::new(Input::new(seeds(1), None).unwrap()));
+    b1.explicit_demand = Some(ResourceDemand {
+        memory_mb: 800,
+        scratch_bytes: 0,
+        combine_slots: 1,
+        exact: true,
+    });
+    c.scheduler.lock().unwrap().submit(b1, TaskPriority::Normal);
+    let (a1, _rx1) = c.allocate(1, None).unwrap().unwrap();
+    // Cancel holds lease while pending on the worker.
+    c.release_batch(1);
+    {
+        let s = c.scheduler.lock().unwrap();
+        let lease = s
+            .leases
+            .get(&a1.attempt_id)
+            .expect("lease retained on cancel");
+        assert!(lease.cancelled);
+        let nodes = c.nodes.lock().unwrap();
+        let bg = node_budget(
+            2,
+            &nodes[&2],
+            &nodes,
+            &s.leases,
+            ResourceDemand {
+                memory_mb: 800,
+                scratch_bytes: 0,
+                combine_slots: 1,
+                exact: true,
+            },
+        );
+        assert_eq!(bg.current_mem_avail_mb, 224);
+        assert_eq!(bg.slots_avail, 0);
+    }
+    // Late reply settle returns false (no double-accounting).
+    assert!(
+        !c.scheduler
+            .lock()
+            .unwrap()
+            .settle(&a1, Default::default(), true, true)
+    );
+    // Worker reply clears the cancelled lease.
+    c.release_lease_by_req(a1.worker, &a1.session_id, a1.req_id);
+    assert!(c.scheduler.lock().unwrap().leases.is_empty());
+
+    // Timeout (release_lease = false) also retains cancelled lease until worker disconnect.
+    let mut b2 = batch(2, 2, Arc::new(Input::new(seeds(1), None).unwrap()));
+    b2.explicit_demand = Some(ResourceDemand {
+        memory_mb: 800,
+        scratch_bytes: 0,
+        combine_slots: 1,
+        exact: true,
+    });
+    c.scheduler.lock().unwrap().submit(b2, TaskPriority::Normal);
+    let (a2, _rx2) = c.allocate(2, None).unwrap().unwrap();
+    assert!(
+        c.scheduler
+            .lock()
+            .unwrap()
+            .settle(&a2, Default::default(), false, false)
+    );
+    assert!(
+        c.scheduler
+            .lock()
+            .unwrap()
+            .leases
+            .get(&a2.attempt_id)
+            .is_some_and(|l| l.cancelled)
+    );
+    c.release_worker_session(a2.worker, &a2.session_id);
+    assert!(c.scheduler.lock().unwrap().leases.is_empty());
+}
+
+#[test]
+fn resource_wait_tracker_persists_timeout_and_resumes_after_restart() {
+    let (_dir, c) = cluster();
+    c.pool
+        .write_tx(|tx| -> qsuite_storage::Result<()> {
+            tx.execute_batch(crate::store::JOBS_MIGRATIONS[16].sql)?;
+            tx.execute(
+                "INSERT INTO tasks(task_id, kind, title, priority, status, run_epoch, created_at, enqueued_at, updated_at)
+                 VALUES(1, 'combine', 'combo', 2, 'running', 1, '2026-01-01', '2026-01-01', '2026-01-01')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    c.set_resource_wait_timeout(Duration::from_millis(120));
+    c.save_resource_wait_ms(1, 1, "chunk:0", 80, Some("slot"));
+
+    let mut tracker =
+        super::super::backend::ResourceWaitTracker::new(c.clone(), Some((1, 1)), "chunk:0".into());
+    let start = Instant::now();
+    assert!(tracker.update(Some("slot"), start).is_ok());
+    let err = tracker
+        .update(Some("slot"), start + Duration::from_millis(50))
+        .unwrap_err();
+    assert!(matches!(err, ProtoError::ResourceLimitExceeded(_)));
+    assert!(
+        tracker
+            .update(None, start + Duration::from_millis(60))
+            .is_ok()
+    );
+    assert_eq!(c.load_resource_wait_ms(1, 1, "chunk:0"), 0);
+}
+
+#[tokio::test]
+async fn resource_busy_retries_with_bounded_backoff_without_consuming_failure_budget() {
+    // Verify monotonic exponential backoff + deterministic jitter bounded at 30s.
+    let base = Duration::from_secs(1);
+    let d1 = super::super::backend::resource_backoff(base, 1, 7);
+    let d2 = super::super::backend::resource_backoff(base, 2, 7);
+    let d3 = super::super::backend::resource_backoff(base, 3, 7);
+    let d9 = super::super::backend::resource_backoff(base, 9, 7);
+    assert!(d1 >= Duration::from_secs(1) && d1 < Duration::from_millis(1200));
+    assert!(d2 >= Duration::from_secs(2) && d2 > d1);
+    assert!(d3 >= Duration::from_secs(4) && d3 > d2);
+    assert_eq!(d9, Duration::from_secs(30));
+
+    let (_dir, c) = cluster();
+    c.set_retry_backoff_base(Duration::from_millis(5));
+    let mut rx = attach(&c, 2);
+    let mut b = backend(&c);
+    let serve = async {
+        for _attempt in 0..5 {
+            let Some((_, WsMessage::Binary(bytes))) =
+                timeout(Duration::from_secs(2), rx.recv()).await.unwrap()
+            else {
+                panic!()
+            };
+            let MasterToWorker::Request { req_id, .. } = MasterToWorker::decode(&bytes).unwrap()
+            else {
+                panic!()
+            };
+            let p = c
+                .nodes
+                .lock()
+                .unwrap()
+                .get_mut(&2)
+                .unwrap()
+                .pending
+                .remove(&req_id)
+                .unwrap();
+            let res = Err(ComputeErrorWire {
+                kind: ErrorKind::ResourceBusy,
+                message: "slot busy".into(),
+                retryable: true,
+                cancelled: false,
+            });
+            p.reply.send((res, Default::default())).unwrap();
+            c.changed();
+        }
+        let Some((_, WsMessage::Binary(bytes))) =
+            timeout(Duration::from_secs(2), rx.recv()).await.unwrap()
+        else {
+            panic!()
+        };
+        let MasterToWorker::Request { req_id, .. } = MasterToWorker::decode(&bytes).unwrap() else {
+            panic!()
+        };
+        reply(&c, 2, req_id, &[0, 1], None);
+    };
+    let (out, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(b.compute(seeds(2), None), serve)
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.is_ok(),
+        "ResourceBusy must not hit the 4-failure cap: {out:?}"
+    );
 }

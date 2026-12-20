@@ -264,16 +264,24 @@ struct Registration(Arc<WorkerCluster>, u64);
 impl Drop for Registration {
     fn drop(&mut self) {
         self.0.clear_screen_revisions(self.1);
-        if let Some(n) = self.0.nodes.lock().unwrap().remove(&self.1)
-            && n.state == WorkerState::Active
-            && (n.hello.kind == WorkerKind::Remote || !n.pending.is_empty())
-        {
-            self.0
-                .observations
-                .lock()
-                .unwrap()
-                .offline
-                .insert(self.1, n.hello.name);
+        let session_id = {
+            let mut nodes = self.0.nodes.lock().unwrap();
+            nodes.remove(&self.1).map(|n| {
+                if n.state == WorkerState::Active
+                    && (n.hello.kind == WorkerKind::Remote || !n.pending.is_empty())
+                {
+                    self.0
+                        .observations
+                        .lock()
+                        .unwrap()
+                        .offline
+                        .insert(self.1, n.hello.name);
+                }
+                n.hello.session_id
+            })
+        };
+        if let Some(session_id) = session_id {
+            self.0.release_worker_session(self.1, &session_id);
         }
         self.0.changed();
     }
@@ -341,10 +349,19 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 biased;
                 Some((tag, frame)) = controls.recv() => (tag, frame),
                 Some((req, frame)) = rx.recv() => {
-                    let mut nodes = cluster.nodes.lock().unwrap();
-                    let Some(n) = nodes.get_mut(&id) else { return Ok(()) };
-                    if n.pending.get(&req).is_none_or(|p| p.reply.is_closed()) {
-                        n.complete(req, cluster.grace);
+                    let closed_session = {
+                        let mut nodes = cluster.nodes.lock().unwrap();
+                        let Some(n) = nodes.get_mut(&id) else { return Ok(()) };
+                        if n.pending.get(&req).is_none_or(|p| p.reply.is_closed()) {
+                            let sid = n.hello.session_id.clone();
+                            n.complete(req, cluster.grace);
+                            Some(sid)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(sid) = closed_session {
+                        cluster.release_lease_by_req(id, &sid, req);
                         cluster.updates.send_replace(());
                         continue;
                     }
@@ -420,19 +437,23 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                                 continue;
                             }
                             accept_report(&node.hello, &mut node.telemetry, telemetry);
-                            if let Some(pending) = node.complete(req_id, cluster.grace) {
+                            let sid = node.hello.session_id.clone();
+                            let completed = node.complete(req_id, cluster.grace);
+                            if completed.is_some() {
                                 #[allow(clippy::float_arithmetic)]
                                 {
                                     let mut observations = cluster.observations.lock().unwrap();
-                                    let sums = observations
-                                        .completed
-                                        .entry(node.hello.session_id.clone())
-                                        .or_default();
+                                    let sums =
+                                        observations.completed.entry(sid.clone()).or_default();
                                     sums.0 = sums.0.saturating_add(stats.memory_wait_ms);
                                     if result.is_ok() {
                                         sums.1 += stats.compute_core_secs.max(0.0);
                                     }
                                 }
+                            }
+                            drop(nodes);
+                            cluster.release_lease_by_req(id, &sid, req_id);
+                            if let Some(pending) = completed {
                                 let _ = pending.reply.send((result, stats));
                                 cluster.updates.send_replace(());
                             }
@@ -507,6 +528,7 @@ fn validate_hello(
     }
     if h.compute_threads == 0
         || h.cpu_cores == 0
+        || h.combine_slots == 0
         || h.memory_limit_mb < 512
         || h.memory_limit_mb > h.total_memory_mb
         || h.field_cache_limit_mb
@@ -574,6 +596,10 @@ fn handshake_and_session_reports() {
         field_cache_limit_mb: 128,
         dedup_cache_limit_mb: 128,
         cas_disk_limit_mb: 0,
+        combine_slots: 1,
+        scratch_volume_id: None,
+        scratch_total_bytes: 0,
+        scratch_reserve_bytes: 0,
     };
     let validate = |h| validate_hello(h, WorkerKind::Remote, &[]);
     validate(hello.clone()).unwrap();

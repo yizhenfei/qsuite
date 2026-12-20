@@ -188,11 +188,144 @@ impl Drop for WorkerWait {
     }
 }
 
+pub(super) fn resource_backoff(base: Duration, attempt: u32, seed: u64) -> Duration {
+    let shift = attempt.saturating_sub(1).min(5);
+    let exp = base
+        .saturating_mul(1u32 << shift)
+        .min(Duration::from_secs(30));
+    let jitter_max_ms = (exp.as_millis() as u64 / 5).max(1);
+    let jitter_ms =
+        (seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1) >> 32) % jitter_max_ms;
+    exp.saturating_add(Duration::from_millis(jitter_ms))
+        .min(Duration::from_secs(30))
+}
+
+pub(super) struct ResourceWaitTracker {
+    cluster: Arc<WorkerCluster>,
+    task: Option<(i64, i64)>,
+    chunk_key: String,
+    elapsed_ms: u64,
+    active_since: Option<Instant>,
+    last_saved: Option<Instant>,
+    last_reason: Option<&'static str>,
+}
+
+impl ResourceWaitTracker {
+    pub(super) fn new(
+        cluster: Arc<WorkerCluster>,
+        task: Option<(i64, i64)>,
+        chunk_key: String,
+    ) -> Self {
+        let elapsed_ms = task
+            .map(|(tid, ep)| cluster.load_resource_wait_ms(tid, ep, &chunk_key))
+            .unwrap_or(0);
+        Self {
+            cluster,
+            task,
+            chunk_key,
+            elapsed_ms,
+            active_since: None,
+            last_saved: None,
+            last_reason: None,
+        }
+    }
+    pub(super) fn update(
+        &mut self,
+        waiting_reason: Option<&'static str>,
+        now: Instant,
+    ) -> Result<(), ProtoError> {
+        let is_resource_wait = matches!(
+            waiting_reason,
+            Some("slot" | "temporary_disk" | "memory" | "backoff")
+        );
+        if !is_resource_wait {
+            if self.active_since.is_some() || self.elapsed_ms > 0 {
+                self.active_since = None;
+                self.last_saved = None;
+                self.last_reason = None;
+                self.elapsed_ms = 0;
+                if let Some((tid, ep)) = self.task {
+                    self.cluster.clear_resource_wait(tid, ep, &self.chunk_key);
+                }
+            }
+            return Ok(());
+        }
+        let since = *self.active_since.get_or_insert(now);
+        let total_ms = self
+            .elapsed_ms
+            .saturating_add(now.saturating_duration_since(since).as_millis() as u64);
+        let reason_changed = self.last_reason != waiting_reason;
+        self.last_reason = waiting_reason;
+        if let Some((tid, ep)) = self.task
+            && (reason_changed
+                || self
+                    .last_saved
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5)))
+        {
+            self.cluster
+                .save_resource_wait_ms(tid, ep, &self.chunk_key, total_ms, waiting_reason);
+            self.last_saved = Some(now);
+        }
+        let timeout = self.cluster.resource_wait_timeout();
+        if total_ms >= timeout.as_millis() as u64 {
+            let reason = waiting_reason.unwrap_or("memory");
+            let snapshot = self.cluster.resource_snapshot_summary();
+            return Err(ProtoError::ResourceLimitExceeded(format!(
+                "resource wait timeout after {}ms (limit={}ms, reason={reason}, chunk={}): {snapshot}",
+                total_ms,
+                timeout.as_millis(),
+                self.chunk_key
+            )));
+        }
+        Ok(())
+    }
+    fn reset_chunk(&mut self, next_chunk_key: String) {
+        if self.chunk_key != next_chunk_key {
+            self.flush();
+            self.chunk_key = next_chunk_key;
+            self.elapsed_ms = self
+                .task
+                .map(|(tid, ep)| self.cluster.load_resource_wait_ms(tid, ep, &self.chunk_key))
+                .unwrap_or(0);
+            self.active_since = None;
+            self.last_saved = None;
+            self.last_reason = None;
+        }
+    }
+    fn flush(&mut self) {
+        if let Some(since) = self.active_since.take() {
+            let now = Instant::now();
+            self.elapsed_ms = self
+                .elapsed_ms
+                .saturating_add(now.saturating_duration_since(since).as_millis() as u64);
+            if let Some((tid, ep)) = self.task {
+                self.cluster.save_resource_wait_ms(
+                    tid,
+                    ep,
+                    &self.chunk_key,
+                    self.elapsed_ms,
+                    self.last_reason,
+                );
+            }
+            self.last_saved = Some(now);
+        }
+    }
+}
+
+impl Drop for ResourceWaitTracker {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 fn wire_error(e: ComputeErrorWire) -> ProtoError {
     match e.kind {
         ErrorKind::Cancelled => ProtoError::Cancelled,
         ErrorKind::DrainingRejected => ProtoError::DrainingRejected,
         ErrorKind::InsufficientMemory => ProtoError::InsufficientMemory(e.message),
+        ErrorKind::ResourceBusy => ProtoError::ResourceBusy(e.message),
+        ErrorKind::ResourceLimitExceeded => ProtoError::ResourceLimitExceeded(e.message),
+        ErrorKind::InsufficientTemporaryDisk => ProtoError::InsufficientTemporaryDisk(e.message),
         ErrorKind::CapabilityUnavailable => ProtoError::CapabilityUnavailable(e.message),
         ErrorKind::AbiMismatch => ProtoError::AbiMismatch(e.message),
         ErrorKind::PluginCacheMiss => ProtoError::PluginCacheMiss(e.message),
@@ -345,6 +478,10 @@ impl Dispatch {
                             buffered_result_count: 0,
                             delivered: 0,
                             screen_group,
+                            blocked_reason: None,
+                            wait_started_at: None,
+                            hard_error: None,
+                            explicit_demand: None,
                             input,
                         },
                         priority,
@@ -393,9 +530,10 @@ impl Dispatch {
         a: Attempt,
         error: ProtoError,
         stats: ChunkExecStats,
+        release_lease: bool,
     ) -> Result<(), ProtoError> {
         let mut s = self.cluster.scheduler.lock().unwrap();
-        if !s.settle(&a, stats, false) {
+        if !s.settle(&a, stats, false, release_lease) {
             return Ok(());
         }
         let batch = s.batches.get_mut(&a.batch_id).unwrap();
@@ -410,6 +548,25 @@ impl Dispatch {
             self.cluster.updates.send_replace(());
             return Ok(());
         }
+        if matches!(
+            error,
+            ProtoError::ResourceLimitExceeded(_) | ProtoError::InsufficientTemporaryDisk(_)
+        ) {
+            return Err(error);
+        }
+        if matches!(error, ProtoError::ResourceBusy(_)) {
+            c.busy_retries = c.busy_retries.saturating_add(1);
+            c.busy_retry = true;
+            c.memory_retry = false;
+            c.avoid = Some(a.worker);
+            let base = self.cluster.retry_backoff_base();
+            c.retry_at =
+                Instant::now() + resource_backoff(base, c.busy_retries, a.attempt_id ^ c.chunk_id);
+            batch.retries.push(c);
+            self.cluster.updates.send_replace(());
+            return Ok(());
+        }
+        c.busy_retry = false;
         c.failures += 1;
         c.avoid = Some(a.worker);
         c.memory_retry = matches!(error, ProtoError::InsufficientMemory(_));
@@ -454,7 +611,13 @@ impl Dispatch {
         if c.failures >= 4 {
             return Err(error);
         }
-        c.retry_at = Instant::now() + Duration::from_millis(100 << (c.failures - 1));
+        let base = self.cluster.retry_backoff_base();
+        c.retry_at = Instant::now()
+            + resource_backoff(
+                base,
+                c.failures.saturating_sub(1).max(1),
+                a.attempt_id ^ c.chunk_id,
+            );
         match error {
             ProtoError::InsufficientMemory(_) if c.failures == 1 => c.retry_at = Instant::now(),
             ProtoError::InsufficientMemory(_)
@@ -486,6 +649,7 @@ impl Dispatch {
                     a,
                     ProtoError::Storage("worker chunk timeout".into()),
                     Default::default(),
+                    false,
                 );
             }
             Ok(Err(_)) => {
@@ -493,6 +657,7 @@ impl Dispatch {
                     a,
                     ProtoError::Storage("worker disconnected".into()),
                     Default::default(),
+                    true,
                 );
             }
             Ok(Ok(reply)) => reply,
@@ -500,13 +665,13 @@ impl Dispatch {
         accounting.add(stats);
         let response = match response {
             Ok(o) => o,
-            Err(e) => return self.retry(a, wire_error(e), stats),
+            Err(e) => return self.retry(a, wire_error(e), stats, true),
         };
         self.context()?;
         input.validate(a.chunk.range.clone(), &response)?;
         let bytes = result_size(&response)?;
         let mut scheduler = self.cluster.scheduler.lock().unwrap();
-        if !scheduler.settle(&a, stats, true) {
+        if !scheduler.settle(&a, stats, true, true) {
             return Ok(());
         }
         if !scheduler.batches[&a.batch_id].streaming && !scheduler.fits(self.workload, bytes, false)
@@ -544,12 +709,17 @@ impl Dispatch {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "checks readiness across pinned worker, capability, memory, slot, disk and backoff state"
+    )]
     async fn workers_ready(
         &self,
         state: &mut WorkerWait,
         pinned_worker: Option<u64>,
         payload: Option<&ComputeRequest>,
         ordered_spec: Option<&OrderedItemSpec>,
+        blocked: Option<scheduler::BlockedReason>,
         waiting_for_memory: bool,
         waiting_for_backoff: bool,
     ) -> Result<bool, ProtoError> {
@@ -645,7 +815,11 @@ impl Dispatch {
             }
             let reason = if !online || !capable {
                 Some("worker")
-            } else if waiting_for_memory {
+            } else if blocked == Some(scheduler::BlockedReason::Slot) {
+                Some("slot")
+            } else if blocked == Some(scheduler::BlockedReason::TemporaryDisk) {
+                Some("temporary_disk")
+            } else if blocked == Some(scheduler::BlockedReason::Memory) || waiting_for_memory {
                 Some("memory")
             } else if waiting_for_backoff {
                 Some("backoff")
@@ -676,6 +850,8 @@ impl Dispatch {
         let mut output = BTreeMap::new();
         let mut accounting = self.accounting(&input.payload);
         let mut state = self.worker_wait();
+        let mut wait_tracker =
+            ResourceWaitTracker::new(cluster.clone(), state.task, format!("{:?}:0", input.kind()));
         loop {
             while let Some(done) = tasks.try_join_next() {
                 self.complete(
@@ -707,13 +883,20 @@ impl Dispatch {
                 }
             }
             let now = Instant::now();
-            let (pending, waiting_for_memory, waiting_for_backoff) = {
+            let (pending, blocked, waiting_for_memory, waiting_for_backoff, chunk_idx) = {
                 let s = cluster.scheduler.lock().unwrap();
                 let b = &s.batches[&ticket.1];
+                let idx = b
+                    .retries
+                    .iter()
+                    .min_by_key(|c| c.range.start)
+                    .map_or(b.cursor, |c| c.range.start);
                 (
                     b.pending(),
+                    b.blocked_reason(),
                     b.waiting_for_memory(),
                     b.waiting_for_backoff(now),
+                    idx,
                 )
             };
             if !pending && tasks.is_empty() {
@@ -721,23 +904,28 @@ impl Dispatch {
                 if delivered != input.len() || !output.is_empty() {
                     return Err(ProtoError::Invalid("incomplete batch"));
                 }
+                let _ = wait_tracker.update(None, now);
                 return Ok((ticket, ordered));
             }
             if *cluster.closing.borrow() {
                 return Err(ProtoError::Cancelled);
             }
             if pending {
+                wait_tracker.reset_chunk(format!("{:?}:{chunk_idx}", input.kind()));
                 self.workers_ready(
                     &mut state,
                     pinned_worker,
                     Some(&input.payload),
                     None,
+                    blocked,
                     waiting_for_memory,
                     waiting_for_backoff,
                 )
                 .await?;
+                wait_tracker.update(state.reason, now)?;
                 if let Some((a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
                     state.set(None);
+                    let _ = wait_tracker.update(None, Instant::now());
                     if let Err(e) = self.send(&input, &a) {
                         if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
                             n.complete(a.req_id, cluster.grace);
@@ -783,6 +971,8 @@ impl Dispatch {
         let mut output = BTreeMap::new();
         let mut accounting = self.accounting(kind);
         let mut state = self.worker_wait();
+        let mut wait_tracker =
+            ResourceWaitTracker::new(cluster.clone(), state.task, format!("{kind:?}:0"));
         let mut producer_closed = false;
         let mut requested_up_to = 0usize;
         let mut item_errors = BTreeMap::<usize, ProtoError>::new();
@@ -919,7 +1109,7 @@ impl Dispatch {
             }
 
             let now = Instant::now();
-            let (pending, waiting_for_memory, waiting_for_backoff, next_spec) = {
+            let (pending, blocked, waiting_for_memory, waiting_for_backoff, next_spec, chunk_idx) = {
                 let s = cluster.scheduler.lock().unwrap();
                 let b = &s.batches[&ticket.1];
                 let idx = b
@@ -929,9 +1119,11 @@ impl Dispatch {
                     .map_or(b.cursor, |c| c.range.start);
                 (
                     b.pending(),
+                    b.blocked_reason(),
                     b.waiting_for_memory(),
                     b.waiting_for_backoff(now),
                     b.input.ordered_spec(idx),
+                    idx,
                 )
             };
             if delivered >= total || (!pending && tasks.is_empty() && producer_closed) {
@@ -939,24 +1131,29 @@ impl Dispatch {
                 if delivered != total {
                     return Err(ProtoError::Invalid("incomplete ordered stream"));
                 }
+                let _ = wait_tracker.update(None, now);
                 return Ok(());
             }
             if *cluster.closing.borrow() {
                 return Err(ProtoError::Cancelled);
             }
             if pending {
+                wait_tracker.reset_chunk(format!("{kind:?}:{chunk_idx}"));
                 self.workers_ready(
                     &mut state,
                     None,
                     None,
                     next_spec.as_ref(),
+                    blocked,
                     waiting_for_memory,
                     waiting_for_backoff,
                 )
                 .await?;
+                wait_tracker.update(state.reason, now)?;
                 let (ptx, mut prx) = mpsc::unbounded_channel();
                 if let Some((a, rx)) = cluster.allocate(ticket.1, Some(ptx))? {
                     state.set(None);
+                    let _ = wait_tracker.update(None, Instant::now());
                     let idx = a.chunk.range.start;
                     let attempt_id = a.attempt_id;
                     active_attempts.insert(idx, attempt_id);
@@ -2279,7 +2476,7 @@ impl KernelBackend for ClusterComputeBackend {
                     if !dispatched_any && tasks.is_empty() {
                         let online = handle.block_on(
                             self.dispatch
-                                .workers_ready(&mut state, None, None, None, false, false),
+                                .workers_ready(&mut state, None, None, None, None, false, false),
                         )?;
                         if online {
                             continue;

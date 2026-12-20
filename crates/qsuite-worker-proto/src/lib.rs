@@ -12,10 +12,14 @@ pub use frame::*;
 pub use hw::*;
 pub use kernel::*;
 pub use protocol::*;
+pub use qsuite_combine::{
+    ScratchVolumeStats, combine_scratch_required_bytes, default_scratch_dir,
+    estimate_combine_window_bytes, probe_scratch_volume, scratch_reserve_bytes,
+};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 pub const QSUITE_BUILD_ID: &str = env!("QSUITE_RESOLVED_BUILD_ID");
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 pub const EXIT_UPGRADE_REQUIRED: i32 = 75;
 pub fn verify_auth_token(expected: &str, provided: &str) -> bool {
     !expected.trim().is_empty()
@@ -49,6 +53,12 @@ pub enum ProtoError {
     Storage(String),
     #[error("InsufficientMemory: {0}")]
     InsufficientMemory(String),
+    #[error("ResourceBusy: {0}")]
+    ResourceBusy(String),
+    #[error("ResourceLimitExceeded: {0}")]
+    ResourceLimitExceeded(String),
+    #[error("InsufficientTemporaryDisk: {0}")]
+    InsufficientTemporaryDisk(String),
     #[error("CapabilityUnavailable: {0}")]
     CapabilityUnavailable(String),
     #[error("AbiMismatch: {0}")]
@@ -77,6 +87,8 @@ impl From<qsuite_combine::CombineError> for ProtoError {
         match error {
             Cancelled | Lgbm(LgbmError::Cancelled) => Self::Cancelled,
             Lgbm(LgbmError::LibraryLoad(_)) => Self::CapabilityUnavailable(error.to_string()),
+            ScratchBusy(msg) => Self::ResourceBusy(msg),
+            InsufficientScratch(msg) => Self::InsufficientTemporaryDisk(msg),
             Eval(e) => Self::Eval(e),
             Factor(e) => Self::Factor(e),
             _ => Self::Parse(error.to_string()),

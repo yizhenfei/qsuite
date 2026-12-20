@@ -15,6 +15,10 @@ pub enum WorkerKind {
     Local,
     Remote,
 }
+fn default_combine_slots() -> usize {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerHello {
     pub worker_id: String,
@@ -32,6 +36,14 @@ pub struct WorkerHello {
     pub field_cache_limit_mb: u64,
     pub dedup_cache_limit_mb: u64,
     pub cas_disk_limit_mb: u64,
+    #[serde(default = "default_combine_slots")]
+    pub combine_slots: usize,
+    #[serde(default)]
+    pub scratch_volume_id: Option<String>,
+    #[serde(default)]
+    pub scratch_total_bytes: u64,
+    #[serde(default)]
+    pub scratch_reserve_bytes: u64,
 }
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerTelemetry {
@@ -74,6 +86,28 @@ pub struct WorkerTelemetry {
     pub plugin_cache_handles: usize,
     #[serde(default)]
     pub plugin_cache_mapped_libraries: usize,
+    #[serde(default)]
+    pub reclaimable_cache_mb: u64,
+    #[serde(default)]
+    pub non_reclaimable_baseline_mb: u64,
+    #[serde(default)]
+    pub combine_slots_total: usize,
+    #[serde(default)]
+    pub combine_slots_used: usize,
+    #[serde(default)]
+    pub scratch_volume_id: Option<String>,
+    #[serde(default)]
+    pub scratch_total_bytes: u64,
+    #[serde(default)]
+    pub scratch_available_bytes: u64,
+    #[serde(default)]
+    pub scratch_reserved_bytes: u64,
+    #[serde(default)]
+    pub scratch_written_bytes: u64,
+    #[serde(default)]
+    pub scratch_reserve_bytes: u64,
+    #[serde(default)]
+    pub scratch_probe_ok: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeErrorWire {
@@ -92,6 +126,9 @@ impl From<ProtoError> for ComputeErrorWire {
             ProtoError::AbiMismatch(_) => ErrorKind::AbiMismatch,
             ProtoError::PluginCacheMiss(_) => ErrorKind::PluginCacheMiss,
             ProtoError::InsufficientMemory(_) => ErrorKind::InsufficientMemory,
+            ProtoError::ResourceBusy(_) => ErrorKind::ResourceBusy,
+            ProtoError::ResourceLimitExceeded(_) => ErrorKind::ResourceLimitExceeded,
+            ProtoError::InsufficientTemporaryDisk(_) => ErrorKind::InsufficientTemporaryDisk,
             ProtoError::ManifestMismatch(_) => ErrorKind::ManifestMismatch,
             ProtoError::Storage(_)
             | ProtoError::Io(_)
@@ -104,6 +141,9 @@ impl From<ProtoError> for ComputeErrorWire {
                 ProtoError::Config(message)
                 | ProtoError::Parse(message)
                 | ProtoError::InsufficientMemory(message)
+                | ProtoError::ResourceBusy(message)
+                | ProtoError::ResourceLimitExceeded(message)
+                | ProtoError::InsufficientTemporaryDisk(message)
                 | ProtoError::CapabilityUnavailable(message)
                 | ProtoError::AbiMismatch(message)
                 | ProtoError::PluginCacheMiss(message)
@@ -112,7 +152,10 @@ impl From<ProtoError> for ComputeErrorWire {
             },
             retryable: matches!(
                 kind,
-                ErrorKind::Transient | ErrorKind::DrainingRejected | ErrorKind::PluginCacheMiss
+                ErrorKind::Transient
+                    | ErrorKind::DrainingRejected
+                    | ErrorKind::PluginCacheMiss
+                    | ErrorKind::ResourceBusy
             ),
             cancelled: kind == ErrorKind::Cancelled,
         }
@@ -121,6 +164,9 @@ impl From<ProtoError> for ComputeErrorWire {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ErrorKind {
     InsufficientMemory,
+    ResourceBusy,
+    ResourceLimitExceeded,
+    InsufficientTemporaryDisk,
     ManifestMismatch,
     CapabilityUnavailable,
     AbiMismatch,

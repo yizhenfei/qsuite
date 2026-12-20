@@ -47,6 +47,8 @@ struct Settings {
     plugin_cache_max_handles: Option<usize>,
     plugin_cache_max_mb: Option<u64>,
     plugin_cache_disk_mb: Option<u64>,
+    max_combine_slots: Option<usize>,
+    scratch_reserve_mb: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -139,6 +141,7 @@ impl Config {
             || node.auth_token.trim().is_empty()
             || node.auth_token.bytes().any(|b| b.is_ascii_control())
             || worker.compute_threads == Some(0)
+            || worker.max_combine_slots == Some(0)
             || worker.memory_limit_mb.is_some_and(|mb| mb < 512)
             || root.as_os_str().is_empty()
         {
@@ -224,6 +227,18 @@ impl Config {
         } else {
             None
         };
+        let scratch_stats = probe_scratch_volume(&default_scratch_dir());
+        let configured_reserve = worker
+            .scratch_reserve_mb
+            .map(|mb| mb.saturating_mul(1024 * 1024));
+        let (scratch_volume_id, scratch_total_bytes, scratch_reserve_bytes) = match scratch_stats {
+            Some(s) => (
+                Some(s.volume_id),
+                s.total_bytes,
+                scratch_reserve_bytes(s.total_bytes, configured_reserve),
+            ),
+            None => (None, 0, configured_reserve.unwrap_or(0)),
+        };
         let hello = WorkerHello {
             worker_id: node
                 .worker_id
@@ -248,6 +263,10 @@ impl Config {
             field_cache_limit_mb,
             dedup_cache_limit_mb,
             cas_disk_limit_mb: limit,
+            combine_slots: worker.max_combine_slots.unwrap_or(1),
+            scratch_volume_id,
+            scratch_total_bytes,
+            scratch_reserve_bytes,
         };
         Ok(Self {
             master: master.into(),

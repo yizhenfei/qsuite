@@ -312,6 +312,9 @@ pub(crate) struct WorkerCluster {
     starting: AtomicBool,
     pool: SqlitePool,
     cost_writer: Mutex<()>,
+    retry_backoff_base: Mutex<Duration>,
+    resource_wait_timeout: Mutex<Duration>,
+    security_count_hint: Mutex<Option<(std::time::Instant, usize)>>,
     pub(crate) observations: Mutex<Observations>,
     last_job_workers: Mutex<HashMap<i64, JobWorkers>>,
     pub(super) screen_revisions: Mutex<HashMap<(u64, String, String, String), u64>>,
@@ -365,6 +368,11 @@ impl WorkerCluster {
             pinned_manifests: Mutex::default(),
             pool,
             cost_writer: Mutex::default(),
+            retry_backoff_base: Mutex::new(Duration::from_secs(1)),
+            resource_wait_timeout: Mutex::new(Duration::from_secs(
+                cfg.worker.resource_wait_timeout_secs.max(1),
+            )),
+            security_count_hint: Mutex::default(),
             observations: Mutex::default(),
             scale_wake: Notify::new(),
             cloud_enabled: AtomicBool::new(
@@ -414,6 +422,151 @@ impl WorkerCluster {
     #[cfg(test)]
     pub(crate) fn is_serving(&self) -> bool {
         self.serving.load(Ordering::Acquire)
+    }
+    pub(super) fn retry_backoff_base(&self) -> Duration {
+        *self.retry_backoff_base.lock().unwrap()
+    }
+    pub(super) fn resource_wait_timeout(&self) -> Duration {
+        *self.resource_wait_timeout.lock().unwrap()
+    }
+    #[cfg(test)]
+    pub(super) fn set_retry_backoff_base(&self, d: Duration) {
+        *self.retry_backoff_base.lock().unwrap() = d;
+    }
+    #[cfg(test)]
+    pub(super) fn set_resource_wait_timeout(&self, d: Duration) {
+        *self.resource_wait_timeout.lock().unwrap() = d;
+    }
+    #[cfg(test)]
+    pub(super) fn set_starvation_threshold(&self, d: Duration) {
+        self.scheduler.lock().unwrap().starvation_threshold = d;
+    }
+    pub(super) fn security_count_hint(&self) -> usize {
+        let now = std::time::Instant::now();
+        {
+            let cache = self.security_count_hint.lock().unwrap();
+            if let Some((cached_at, count)) = cache.as_ref()
+                && now.saturating_duration_since(*cached_at) < Duration::from_secs(5)
+            {
+                return *count;
+            }
+        }
+        let store = qsuite_store::DataStore::new(&self.root);
+        let count = store
+            .read_manifest()
+            .ok()
+            .and_then(|manifest| manifest.tables.security_info)
+            .map_or(0, |s| s.row_count as usize);
+        *self.security_count_hint.lock().unwrap() = Some((now, count));
+        count
+    }
+    pub(super) fn load_resource_wait_ms(
+        &self,
+        task_id: i64,
+        run_epoch: i64,
+        chunk_key: &str,
+    ) -> u64 {
+        self.pool
+            .read()
+            .query_row(
+                "SELECT elapsed_wait_ms FROM task_resource_waits WHERE task_id=?1 AND run_epoch=?2 AND chunk_key=?3",
+                params![task_id, run_epoch, chunk_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map_or(0, |v| v.max(0) as u64)
+    }
+    pub(super) fn save_resource_wait_ms(
+        &self,
+        task_id: i64,
+        run_epoch: i64,
+        chunk_key: &str,
+        elapsed_ms: u64,
+        reason: Option<&str>,
+    ) {
+        let now = crate::store::timestamp(Utc::now());
+        if let Err(error) = self.pool.write_tx(|tx| -> qsuite_storage::Result<()> {
+            tx.execute(
+                "INSERT INTO task_resource_waits(task_id,run_epoch,chunk_key,elapsed_wait_ms,last_reason,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(task_id,run_epoch,chunk_key) DO UPDATE SET
+                     elapsed_wait_ms=excluded.elapsed_wait_ms,
+                     last_reason=excluded.last_reason,
+                     updated_at=excluded.updated_at",
+                params![task_id, run_epoch, chunk_key, elapsed_ms.min(i64::MAX as u64) as i64, reason, now],
+            )?;
+            Ok(())
+        }) {
+            tracing::debug!(%error, task_id, chunk_key, "skipping resource wait persistence");
+        }
+    }
+    pub(super) fn clear_resource_wait(&self, task_id: i64, run_epoch: i64, chunk_key: &str) {
+        let _ = self.pool.write_tx(|tx| -> qsuite_storage::Result<()> {
+            tx.execute(
+                "DELETE FROM task_resource_waits WHERE task_id=?1 AND run_epoch=?2 AND chunk_key=?3",
+                params![task_id, run_epoch, chunk_key],
+            )?;
+            Ok(())
+        });
+    }
+    pub(super) fn release_lease_by_req(&self, worker_id: u64, session_id: &str, req_id: u64) {
+        let removed = {
+            let mut s = self.scheduler.lock().unwrap();
+            let before = s.leases.len();
+            s.leases.retain(|_, l| {
+                !(l.worker_id == worker_id && l.session_id == session_id && l.req_id == req_id)
+            });
+            s.leases.len() != before
+        };
+        if removed {
+            self.updates.send_replace(());
+        }
+    }
+    pub(super) fn release_worker_session(&self, worker_id: u64, session_id: &str) {
+        let removed = {
+            let mut s = self.scheduler.lock().unwrap();
+            let before = s.leases.len();
+            s.leases
+                .retain(|_, l| !(l.worker_id == worker_id && l.session_id == session_id));
+            s.leases.len() != before
+        };
+        if removed {
+            self.updates.send_replace(());
+        }
+    }
+    pub(super) fn resource_snapshot_summary(&self) -> String {
+        let nodes = self.nodes.lock().unwrap();
+        let local = self.local_limit() > 0;
+        let parts: Vec<String> = nodes
+            .iter()
+            .filter(|(_, n)| n.usable(local))
+            .map(|(id, n)| {
+                let t = &n.telemetry;
+                format!(
+                    "worker={id} mem={}MiB/{}MiB(res={}MiB) slots={}/{} scratch_avail={}B/total={}B(res={}B,ok={})",
+                    t.memory_used_mb,
+                    if t.memory_safe_limit_mb > 0 {
+                        t.memory_safe_limit_mb.min(n.hello.memory_limit_mb)
+                    } else {
+                        n.hello.memory_limit_mb
+                    },
+                    t.memory_reserved_mb,
+                    t.combine_slots_used,
+                    n.hello.combine_slots.max(1),
+                    t.scratch_available_bytes,
+                    t.scratch_total_bytes.max(n.hello.scratch_total_bytes),
+                    t.scratch_reserved_bytes,
+                    t.scratch_probe_ok
+                )
+            })
+            .collect();
+        if parts.is_empty() {
+            "no usable workers".into()
+        } else {
+            parts.join("; ")
+        }
     }
     pub(crate) fn pin_manifest(self: &Arc<Self>, manifest_id: String) -> ManifestPin {
         let normalized = manifest_id.to_ascii_lowercase();
@@ -500,7 +653,9 @@ impl WorkerCluster {
             || current.memory_limit_mb != worker.memory_limit_mb
             || current.field_cache_mb != worker.field_cache_mb
             || current.dedup_panel_cache_mb != worker.dedup_panel_cache_mb
-            || current.idle_timeout_secs != worker.idle_timeout_secs;
+            || current.idle_timeout_secs != worker.idle_timeout_secs
+            || current.max_combine_slots != worker.max_combine_slots
+            || current.scratch_reserve_mb != worker.scratch_reserve_mb;
         *current = worker;
         self.local_failed.store(false, Ordering::Release);
         self.limit.store(limit, Ordering::Release);

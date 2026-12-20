@@ -146,9 +146,33 @@ impl Cluster {
             .unwrap()
     }
     async fn remote(&self, name: &str, threads: usize) -> Child {
+        self.remote_with_limits(name, threads, None, None).await
+    }
+    async fn remote_with_limits(
+        &self,
+        name: &str,
+        threads: usize,
+        memory_limit_mb: Option<u64>,
+        max_combine_slots: Option<usize>,
+    ) -> Child {
         let root = self.manager.layout().home_dir.join(name);
         let path = root.with_extension("toml");
-        qsuite_storage::fs::atomic_write_str(&path,&format!("[node]\nmaster='{}'\nname='{name}'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads={threads}\n",self.addr,root.display())).unwrap();
+        let mut worker_cfg = format!("[worker]\ncompute_threads={threads}\n");
+        if let Some(mb) = memory_limit_mb {
+            worker_cfg.push_str(&format!("memory_limit_mb={mb}\n"));
+        }
+        if let Some(slots) = max_combine_slots {
+            worker_cfg.push_str(&format!("max_combine_slots={slots}\n"));
+        }
+        qsuite_storage::fs::atomic_write_str(
+            &path,
+            &format!(
+                "[node]\nmaster='{}'\nname='{name}'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n{worker_cfg}",
+                self.addr,
+                root.display()
+            ),
+        )
+        .unwrap();
         let child = Command::new(binary())
             .arg("--config")
             .arg(path)
@@ -407,6 +431,10 @@ async fn named_mock_worker(cluster: &Cluster, name: &str) -> WebSocket<TcpStream
         field_cache_limit_mb: 128,
         dedup_cache_limit_mb: 128,
         cas_disk_limit_mb: 1024,
+        combine_slots: 1,
+        scratch_volume_id: None,
+        scratch_total_bytes: 0,
+        scratch_reserve_bytes: 0,
     };
     spot.send(WsMessage::Binary(
         WorkerToMaster::Hello(hello).encode().unwrap(),
@@ -2098,5 +2126,174 @@ async fn auto_flip_sign_negative_rank_ic_completes_over_worker_cluster() {
         ),
         (1, 1, 0)
     );
+    cluster.finish().await;
+}
+
+#[tokio::test]
+async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
+    use qsuite_factor_store::*;
+    // Offline distributed_cluster.rs has no compiled strategy cdylib fixture, so this
+    // exercises 8 concurrent RunCombine tasks through the full JobManager + WorkerCluster
+    // + real 512 MiB / 1-slot qworker admission path and checks bit-exact parity.
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let worker = cluster
+        .remote_with_limits("tight512", 2, Some(512), Some(1))
+        .await;
+    let m = &cluster.manager;
+    let store = m.factor_store();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+
+    let make_study = |name: &str| {
+        let study = store
+            .create_study(CreateStudyInput {
+                name,
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "market",
+                exec_price: "open",
+                set_default: false,
+                segments: &[StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-11".into(),
+                    end_date: Some("2024-01-17".into()),
+                }],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorMining,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorCombine,
+                        segment_seq: 1,
+                    },
+                ],
+            })
+            .unwrap();
+        for expr in ["close", "ts_ret(close, 2)"] {
+            store
+                .create_factor_in_study(
+                    study.id,
+                    CreateFactorInput {
+                        name: None,
+                        description: None,
+                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                        parents: &[],
+                        source: FactorSource::Manual,
+                        source_model: None,
+                    },
+                )
+                .unwrap();
+        }
+        db.execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+        study
+    };
+
+    let mut input = CreateStudyCombineRunInput::default();
+    input.combine_config.train_window = 4;
+    input.combine_config.valid_window = 0;
+    input.combine_config.label_horizon = 1;
+    input.combine_config.retrain_every = 2;
+    input.combine_config.lgbm.num_boost_round = 4;
+    input.combine_config.lgbm.min_data_in_leaf = 2;
+
+    let metrics = |run_id: i64| -> (usize, usize, Vec<Option<u64>>) {
+        let detail = store.get_study_combine_run(run_id).unwrap();
+        assert_eq!(
+            detail.run.status,
+            StudyCombineRunStatus::Completed,
+            "{}",
+            detail.log_text
+        );
+        assert!(
+            !detail.log_text.contains("InsufficientMemory"),
+            "unexpected InsufficientMemory: {}",
+            detail.log_text
+        );
+        let fid = detail.run.result_factor_id.expect("result factor id");
+        let row = db
+            .query_row(
+                "SELECT ic_mean, rank_ic_mean, rank_ic_ir, excess_pnl, total_excess_return, ann_excess_return, ann_raw_return
+                 FROM factor_evals WHERE factor_id=? LIMIT 1",
+                [fid],
+                |r| {
+                    Ok(vec![
+                        r.get::<_, Option<f64>>(0)?.map(f64::to_bits),
+                        r.get::<_, Option<f64>>(1)?.map(f64::to_bits),
+                        r.get::<_, Option<f64>>(2)?.map(f64::to_bits),
+                        Some(r.get::<_, f64>(3)?.to_bits()),
+                        Some(r.get::<_, f64>(4)?.to_bits()),
+                        Some(r.get::<_, f64>(5)?.to_bits()),
+                        Some(r.get::<_, f64>(6)?.to_bits()),
+                    ])
+                },
+            )
+            .unwrap();
+        (detail.run.done_folds, detail.run.total_folds, row)
+    };
+
+    // Serial baseline.
+    let base_study = make_study("serial-base");
+    let base_run = m
+        .start_study_combine(base_study.name.clone(), input.clone(), false)
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(30),
+        wait(|| {
+            !matches!(
+                store.get_study_combine_run(base_run.id).unwrap().run.status,
+                StudyCombineRunStatus::Queued | StudyCombineRunStatus::Running
+            )
+        }),
+    )
+    .await
+    .unwrap();
+    let expected = metrics(base_run.id);
+
+    // 8 concurrent runs queued through the single 512 MiB / 1-slot qworker.
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        let s = make_study(&format!("conc-{i}"));
+        let r = m
+            .start_study_combine(s.name.clone(), input.clone(), false)
+            .await
+            .unwrap();
+        ids.push(r.id);
+    }
+    timeout(
+        Duration::from_secs(90),
+        wait(|| {
+            ids.iter().all(|&id| {
+                !matches!(
+                    store.get_study_combine_run(id).unwrap().run.status,
+                    StudyCombineRunStatus::Queued | StudyCombineRunStatus::Running
+                )
+            })
+        }),
+    )
+    .await
+    .unwrap();
+    for id in ids {
+        assert_eq!(
+            metrics(id),
+            expected,
+            "combine run {id} diverged from serial baseline"
+        );
+    }
+    wait(|| {
+        let workers = m.cluster_status().workers;
+        workers.len() == 1
+            && workers[0].telemetry.memory_reserved_mb == 0
+            && workers[0].telemetry.combine_slots_used == 0
+    })
+    .await;
+    drop(worker);
     cluster.finish().await;
 }

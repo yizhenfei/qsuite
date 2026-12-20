@@ -193,6 +193,7 @@ impl SiteSettingsValues {
             field_cache_mb: self.field_cache_mb,
             dedup_panel_cache_mb: self.dedup_panel_cache_mb,
             idle_timeout_secs: self.idle_timeout_secs,
+            ..Default::default()
         }
     }
 

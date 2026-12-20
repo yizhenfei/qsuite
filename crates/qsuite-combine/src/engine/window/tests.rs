@@ -242,3 +242,118 @@ fn cancelled_and_empty_windows_leave_no_readable_partial_dataset() {
         Err(CombineError::Cancelled)
     ));
 }
+
+#[test]
+fn scratch_size_estimation_and_volume_probe() {
+    assert_eq!(estimate_combine_window_bytes(10, 100, 4), Some(16_000));
+    assert_eq!(estimate_combine_window_bytes(usize::MAX, 2, 2), None);
+    assert_eq!(combine_scratch_required_bytes(1024, 1024), Some(0));
+    assert_eq!(
+        combine_scratch_required_bytes(1025, 1024),
+        Some(4096 + 4 * 1024 * 1024)
+    );
+    let large = 200 * 1024 * 1024u64;
+    assert_eq!(
+        combine_scratch_required_bytes(large + 1, 0),
+        Some(large + 4096 + large / 20)
+    );
+    assert_eq!(combine_scratch_required_bytes(u64::MAX, 0), None);
+    let dir = default_scratch_dir();
+    if let Some(stats) = probe_scratch_volume(&dir) {
+        assert!(stats.volume_id.starts_with("vol:"));
+        assert!(!stats.volume_id.contains('/'));
+        assert!(stats.total_bytes > 0);
+        assert_eq!(
+            scratch_reserve_bytes(stats.total_bytes, None),
+            (stats.total_bytes / 20).min(1024 * 1024 * 1024)
+        );
+        assert_eq!(scratch_reserve_bytes(stats.total_bytes, Some(1234)), 1234);
+    }
+}
+
+#[test]
+fn spill_respects_scratch_admission_and_tracks_high_water() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+    struct MockLease {
+        active: Arc<AtomicBool>,
+        high_water: Arc<AtomicU64>,
+    }
+    impl ScratchLease for MockLease {
+        fn record_high_water(&self, bytes: u64) {
+            self.high_water.fetch_max(bytes, Ordering::AcqRel);
+        }
+    }
+    impl Drop for MockLease {
+        fn drop(&mut self) {
+            self.active.store(false, Ordering::Release);
+        }
+    }
+    struct MockAdmission {
+        reject: bool,
+        active: Arc<AtomicBool>,
+        high_water: Arc<AtomicU64>,
+        seen_required: Arc<AtomicU64>,
+    }
+    impl ScratchAdmission for MockAdmission {
+        fn reserve(
+            &self,
+            _logical_bytes: u64,
+            required_bytes: u64,
+        ) -> Result<Box<dyn ScratchLease>, CombineError> {
+            self.seen_required.store(required_bytes, Ordering::Release);
+            if self.reject {
+                return Err(CombineError::InsufficientScratch("full".into()));
+            }
+            self.active.store(true, Ordering::Release);
+            Ok(Box::new(MockLease {
+                active: self.active.clone(),
+                high_water: self.high_water.clone(),
+            }))
+        }
+    }
+
+    let active = Arc::new(AtomicBool::new(false));
+    let high_water = Arc::new(AtomicU64::new(0));
+    let seen_required = Arc::new(AtomicU64::new(0));
+    let deny = MockAdmission {
+        reject: true,
+        active: active.clone(),
+        high_water: high_water.clone(),
+        seen_required: seen_required.clone(),
+    };
+    let created = AtomicBool::new(false);
+    let err = spill::Spill::new(1024, Some(&deny), |_| -> std::io::Result<std::fs::File> {
+        created.store(true, Ordering::Release);
+        tempfile::tempfile()
+    });
+    assert!(matches!(err, Err(CombineError::InsufficientScratch(_))));
+    assert!(!created.load(Ordering::Acquire));
+    assert_eq!(
+        seen_required.load(Ordering::Acquire),
+        combine_scratch_required_bytes(1024, 0).unwrap()
+    );
+
+    let allow = MockAdmission {
+        reject: false,
+        active: active.clone(),
+        high_water: high_water.clone(),
+        seen_required: seen_required.clone(),
+    };
+    let mut sp = spill::Spill::new(64, Some(&allow), |_| tempfile::tempfile()).unwrap();
+    assert!(active.load(Ordering::Acquire));
+    sp.write_page(0, &[1u8; 40]).unwrap();
+    sp.write_page(0, &[2u8; 40]).unwrap();
+    assert_eq!(high_water.load(Ordering::Acquire), 64);
+    drop(sp);
+    assert!(!active.load(Ordering::Acquire));
+
+    // Create failure releases lease cleanly on drop.
+    let err = spill::Spill::new(64, Some(&allow), |_| -> std::io::Result<std::fs::File> {
+        Err(std::io::Error::other("boom"))
+    });
+    assert!(err.is_err());
+    assert!(!active.load(Ordering::Acquire));
+}

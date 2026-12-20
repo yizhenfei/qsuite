@@ -277,6 +277,7 @@ pub fn run_combine_with_runtime(
         on_fold,
         None,
         IN_MEMORY_GRID_LIMIT_BYTES,
+        None,
     )
     .map(|(_, report, _)| report)
 }
@@ -303,6 +304,12 @@ pub fn run_combine_with_progress(
     )
 }
 
+pub use window::{
+    ScratchAdmission, ScratchLease, ScratchVolumeStats, combine_scratch_required_bytes,
+    default_scratch_dir, estimate_combine_window_bytes, probe_scratch_volume,
+    scratch_reserve_bytes,
+};
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_combine_with_lease<L>(
     store: &mut DataEngine,
@@ -313,6 +320,31 @@ pub fn run_combine_with_lease<L>(
     acquire: impl FnOnce() -> Result<(Option<usize>, L), CombineError>,
     stopped: impl Fn() -> bool + Sync,
     on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+) -> Result<(String, CombineReport), CombineError> {
+    run_combine_with_lease_and_scratch(
+        store,
+        inputs,
+        eval_config,
+        combine_config,
+        library_path,
+        acquire,
+        stopped,
+        on_progress,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_combine_with_lease_and_scratch<L>(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    acquire: impl FnOnce() -> Result<(Option<usize>, L), CombineError>,
+    stopped: impl Fn() -> bool + Sync,
+    on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+    scratch: Option<&dyn ScratchAdmission>,
 ) -> Result<(String, CombineReport), CombineError> {
     run_inner(
         store,
@@ -325,6 +357,7 @@ pub fn run_combine_with_lease<L>(
         None,
         on_progress,
         IN_MEMORY_GRID_LIMIT_BYTES,
+        scratch,
     )
     .map(|(scope, report, _)| (scope, report))
 }
@@ -340,6 +373,7 @@ fn run_inner<L>(
     mut on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
     mut on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
     max_in_memory_bytes: usize,
+    scratch: Option<&dyn ScratchAdmission>,
 ) -> Result<(String, CombineReport, Vec<f64>), CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
@@ -463,12 +497,13 @@ fn run_inner<L>(
         Vec::new()
     };
     check_stop()?;
-    let mut window = TrainingWindow::new(
+    let mut window = TrainingWindow::new_with_admission(
         &features.layout,
         &labels,
         &scheduled,
         inputs.len(),
         max_in_memory_bytes,
+        scratch,
     )?;
     drop(labels);
     if window.on_disk()
@@ -1132,6 +1167,7 @@ mod tests {
                     None,
                     Some(&mut |event| progress.push(event)),
                     limit,
+                    None,
                 )
                 .unwrap();
                 let planned = progress

@@ -1,13 +1,102 @@
 use crate::CombineError;
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+const SCRATCH_BLOCK_BYTES: u64 = 4096;
+const SCRATCH_MIN_MARGIN_BYTES: u64 = 4 * 1024 * 1024;
+const SCRATCH_MAX_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScratchVolumeStats {
+    pub volume_id: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+pub trait ScratchLease: Send + Sync {
+    fn record_high_water(&self, bytes: u64);
+}
+
+pub trait ScratchAdmission: Send + Sync {
+    fn reserve(
+        &self,
+        logical_bytes: u64,
+        required_bytes: u64,
+    ) -> Result<Box<dyn ScratchLease>, CombineError>;
+}
+
+pub fn default_scratch_dir() -> PathBuf {
+    tempfile::env::temp_dir()
+}
+
+pub fn scratch_reserve_bytes(total_bytes: u64, configured_reserve: Option<u64>) -> u64 {
+    configured_reserve.unwrap_or_else(|| (total_bytes / 20).min(SCRATCH_MAX_RESERVE_BYTES))
+}
+
+pub fn estimate_combine_window_bytes(
+    max_fold_days: usize,
+    securities_hint: usize,
+    features: usize,
+) -> Option<u64> {
+    (max_fold_days as u64)
+        .checked_mul(securities_hint as u64)?
+        .checked_mul(features as u64)?
+        .checked_mul(size_of::<f32>() as u64)
+}
+
+pub fn combine_scratch_required_bytes(
+    logical_window_bytes: u64,
+    memory_limit_bytes: u64,
+) -> Option<u64> {
+    if logical_window_bytes <= memory_limit_bytes {
+        return Some(0);
+    }
+    let rounded = logical_window_bytes
+        .checked_add(SCRATCH_BLOCK_BYTES - 1)?
+        .checked_div(SCRATCH_BLOCK_BYTES)?
+        .checked_mul(SCRATCH_BLOCK_BYTES)?;
+    let margin = (logical_window_bytes / 20).max(SCRATCH_MIN_MARGIN_BYTES);
+    rounded.checked_add(margin)
+}
+
+pub fn probe_scratch_volume(dir: &Path) -> Option<ScratchVolumeStats> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let stats = rustix::fs::statvfs(dir).ok()?;
+        let total_bytes = available(stats.f_blocks, stats.f_frsize)?;
+        let available_bytes = available(stats.f_bavail, stats.f_frsize)?;
+        let dev = std::fs::metadata(dir).ok()?.dev();
+        let digest = Sha256::digest(dev.to_le_bytes());
+        let mut hex = String::with_capacity(20);
+        hex.push_str("vol:");
+        for b in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Some(ScratchVolumeStats {
+            volume_id: hex,
+            total_bytes,
+            available_bytes,
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = dir;
+        None
+    }
+}
 
 pub(in crate::engine) trait WindowFile: Read + Write + Seek {
     fn available_bytes(&self) -> Option<u64>;
+    fn preallocate(&mut self, _bytes: u64) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -27,6 +116,25 @@ impl WindowFile for File {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         None
+    }
+    fn preallocate(&mut self, bytes: u64) -> io::Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match rustix::fs::fallocate(self, rustix::fs::FallocateFlags::empty(), 0, bytes) {
+                Ok(()) => return Ok(()),
+                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => {}
+                Err(err) => return Err(io::Error::from_raw_os_error(err.raw_os_error())),
+            }
+        }
+        if let Some(free) = self.available_bytes()
+            && free < bytes
+        {
+            return Err(io::Error::from(ErrorKind::StorageFull));
+        }
+        Ok(())
     }
 }
 
@@ -83,22 +191,36 @@ impl Progress {
 pub(super) struct Spill<F> {
     pub(super) file: F,
     progress: Progress,
+    lease: Option<Box<dyn ScratchLease>>,
 }
 
 impl<F: WindowFile> Spill<F> {
     pub(super) fn new(
         bytes: usize,
+        admission: Option<&dyn ScratchAdmission>,
         create: impl FnOnce(&Path) -> io::Result<F>,
     ) -> Result<Self, CombineError> {
+        let required = combine_scratch_required_bytes(bytes as u64, 0)
+            .ok_or_else(|| CombineError::Data("feature window size overflow".into()))?;
+        let lease = admission
+            .map(|a| a.reserve(bytes as u64, required))
+            .transpose()?;
         let progress = Progress {
             planned: bytes,
             written: 0,
             page: 0..0,
         };
-        let dir = tempfile::env::temp_dir();
-        let file =
+        let dir = default_scratch_dir();
+        let mut file =
             create(&dir).map_err(|e| progress.failure("create", e, directory_available(&dir)))?;
-        Ok(Self { file, progress })
+        if let Err(e) = file.preallocate(bytes as u64) {
+            return Err(progress.failure("preallocate", e, file.available_bytes()));
+        }
+        Ok(Self {
+            file,
+            progress,
+            lease,
+        })
     }
 
     fn failure(&self, operation: &'static str, error: io::Error) -> CombineError {
@@ -117,6 +239,11 @@ impl<F: WindowFile> Spill<F> {
                 Ok(count) => {
                     self.progress.page.end += count;
                     self.progress.written += count as u128;
+                    if let Some(lease) = &self.lease {
+                        lease.record_high_water(
+                            self.progress.written.min(self.progress.planned as u128) as u64,
+                        );
+                    }
                     data = &data[count..];
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,

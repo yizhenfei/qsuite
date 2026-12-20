@@ -585,6 +585,15 @@ impl ComputeKernel {
             manifest,
         } = context;
         let admission = guard.enter(req_id, stop.clone(), drain, manifest);
+        let _combine_slot = if matches!(request, ComputeRequest::RunCombine(_)) {
+            Some(
+                guard
+                    .try_acquire_combine_slot()
+                    .ok_or_else(|| ProtoError::ResourceBusy("combine training slot busy".into()))?,
+            )
+        } else {
+            None
+        };
         let bytes = self.estimate_private_bytes(&request)?;
         let held = admission.reserve_entry(bytes);
         stats.memory_wait_ms = admission.wait.lock().unwrap().as_millis() as u64;
@@ -648,6 +657,9 @@ impl ComputeKernel {
         mut data: DataEngine,
         admission: Option<Arc<ChunkAdmission>>,
     ) -> Result<ComputeResponse, ProtoError> {
+        let scratch = admission
+            .as_ref()
+            .map(|a| a.guard().scratch_admission() as Arc<dyn qsuite_combine::ScratchAdmission>);
         let mut session = KernelSession {
             lgbm_library_path: self.lgbm_library_path.as_deref(),
             data: &mut data,
@@ -657,6 +669,7 @@ impl ComputeKernel {
             stash: &self.stash,
             curation: &self.curation,
             memory: Some(&self.memory),
+            scratch,
         };
         let release = should_release_idle_data(&request);
         let is_curate_inspect = matches!(request, ComputeRequest::CurateInspect(_));
@@ -691,6 +704,9 @@ impl ComputeKernel {
         let (bytes, entries) = self.curation.usage();
         stats.dedup_cache_used_mb = (self.panel_cache.used_bytes() + bytes) as u64 / 1048576;
         stats.dedup_cache_entries += entries;
+        let field_bytes = self.engine.field_cache_used_bytes() as u64;
+        let dedup_bytes = (self.panel_cache.used_bytes() + bytes) as u64;
+        stats.reclaimable_cache_mb = field_bytes.saturating_add(dedup_bytes) / 1048576;
         #[cfg(feature = "backtest")]
         {
             let pm = self.plugin_cache.metrics();
@@ -748,6 +764,7 @@ pub struct KernelSession<'a> {
     pub stash: &'a EphemeralPanelStash,
     pub curation: &'a CurationRepCache,
     pub memory: Option<&'a MiningMemory>,
+    pub scratch: Option<Arc<dyn qsuite_combine::ScratchAdmission>>,
 }
 fn check_stop(stop: &AtomicBool) -> Result<(), ProtoError> {
     if stop.load(Ordering::Relaxed) {
@@ -860,6 +877,7 @@ impl KernelSession<'_> {
             stash: &EphemeralPanelStash::new(LIMIT, Duration::from_secs(180)),
             curation: &CurationRepCache::default(),
             memory: None,
+            scratch: None,
         })
     }
 
@@ -1801,6 +1819,10 @@ mod broker_tests {
             field_cache_limit_mb: 128,
             dedup_cache_limit_mb: 128,
             cas_disk_limit_mb: 0,
+            combine_slots: 1,
+            scratch_volume_id: None,
+            scratch_total_bytes: 0,
+            scratch_reserve_bytes: 0,
         };
         let guard = kernel.memory_guard(&hello);
         let stop = AtomicBool::new(false);
@@ -1925,6 +1947,10 @@ mod broker_tests {
             field_cache_limit_mb: 128,
             dedup_cache_limit_mb: 128,
             cas_disk_limit_mb: 0,
+            combine_slots: 1,
+            scratch_volume_id: None,
+            scratch_total_bytes: 0,
+            scratch_reserve_bytes: 0,
         };
         let guard = kernel.memory_guard(&hello);
         let stale_manifest = "0".repeat(64);
