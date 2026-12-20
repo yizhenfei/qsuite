@@ -11,6 +11,7 @@ type Matches = Vec<Vec<CoarseMatchWire>>;
 #[derive(Default)]
 struct Shard {
     revision: Option<u64>,
+    evicted: bool,
     added: BTreeSet<i64>,
     removed: BTreeSet<i64>,
 }
@@ -103,24 +104,16 @@ impl RepLibrary {
     }
 
     fn passes(&self, nodes: &[ScreenShardNode]) -> usize {
-        let mut budget = u64::MAX;
-        for node in nodes {
-            if node.memory_limit_mb != u64::MAX {
-                let mem = (node
-                    .memory_limit_mb
-                    .saturating_mul(1024 * 1024)
-                    .saturating_mul(45)
-                    / 100)
-                    .max(64 * 1024 * 1024);
-                budget = budget.min(mem);
-            }
-            if node.dedup_cache_budget_bytes != u64::MAX && node.dedup_cache_budget_bytes > 0 {
-                budget = budget.min(node.dedup_cache_budget_bytes);
-            }
-        }
-        if budget == u64::MAX {
+        let limit = nodes
+            .iter()
+            .map(|n| n.memory_limit_mb)
+            .min()
+            .unwrap_or(u64::MAX);
+        if limit == u64::MAX {
             return self.min_sub_shards_override;
         }
+        let budget =
+            (limit.saturating_mul(1024 * 1024).saturating_mul(45) / 100).max(64 * 1024 * 1024);
         let bytes = (self.active_ids.len() as u64)
             .saturating_mul(self.sample_fp_bytes.saturating_add(4096) as u64);
         let passes = bytes.div_ceil(nodes.len() as u64).div_ceil(budget);
@@ -129,14 +122,11 @@ impl RepLibrary {
 
     pub(super) fn needs_flush(&self) -> bool {
         self.shards.len() == self.plan_nodes.len()
-            && self
-                .plan_nodes
-                .iter()
-                .any(|n| n.dedup_cache_budget_bytes > 0)
-            && self
-                .shards
-                .iter()
-                .any(|s| !s.added.is_empty() || !s.removed.is_empty())
+            && self.shards.iter().zip(&self.plan_nodes).any(|(s, n)| {
+                n.dedup_cache_budget_bytes > 0
+                    && !s.evicted
+                    && (!s.added.is_empty() || !s.removed.is_empty())
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -248,11 +238,18 @@ impl RepLibrary {
                     ids.iter().copied(),
                     &self.fingerprints,
                 );
-                let base = if passes > 1 || node.dedup_cache_budget_bytes == 0 {
+                let shard_bytes = (ids.len() as u64)
+                    .saturating_mul(self.sample_fp_bytes.saturating_add(4096) as u64);
+                let cacheable = passes == 1
+                    && node.dedup_cache_budget_bytes > 0
+                    && shard_bytes <= node.dedup_cache_budget_bytes;
+                let base = if !cacheable {
                     0
                 } else {
                     shard.revision.unwrap_or_else(|| {
-                        if ids.is_empty() || ids.iter().any(|id| self.unpersisted.contains_key(id))
+                        if shard.evicted
+                            || ids.is_empty()
+                            || ids.iter().any(|id| self.unpersisted.contains_key(id))
                         {
                             0
                         } else {
@@ -261,8 +258,7 @@ impl RepLibrary {
                     })
                 };
                 if screen.candidates.is_empty()
-                    && shard.added.is_empty()
-                    && shard.removed.is_empty()
+                    && (!cacheable || (shard.added.is_empty() && shard.removed.is_empty()))
                 {
                     continue;
                 }
@@ -275,6 +271,7 @@ impl RepLibrary {
                 };
                 jobs.push(Job {
                     idx,
+                    cacheable,
                     representative_count: ids.len(),
                     worker: node.worker_id,
                     key,
@@ -304,7 +301,8 @@ impl RepLibrary {
                             dest.extend(hits);
                         }
                         self.shards[job.idx] = Shard {
-                            revision: Some(job.revision),
+                            revision: job.cacheable.then_some(job.revision),
+                            evicted: !job.cacheable,
                             ..Default::default()
                         };
                     } else {
@@ -456,6 +454,7 @@ enum Row<'a> {
 
 struct Job {
     idx: usize,
+    cacheable: bool,
     representative_count: usize,
     worker: u64,
     key: Option<String>,

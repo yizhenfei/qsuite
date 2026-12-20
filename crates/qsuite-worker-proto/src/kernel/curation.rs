@@ -394,11 +394,11 @@ impl CurationRepCache {
         let mut idle: Vec<_> = cache
             .iter()
             .filter(|(_, b)| b.reps.values().all(|r| Arc::strong_count(r) == 1))
-            .map(|(key, b)| (b.last_used, key.clone()))
+            .map(|(key, b)| (b.bytes <= target, b.last_used, key.clone()))
             .collect();
         idle.sort_unstable();
         let mut retired = Vec::new();
-        for (_, key) in idle {
+        for (_, _, key) in idle {
             if target > 0 && used <= target {
                 break;
             }
@@ -1096,4 +1096,37 @@ fn curate_health_rejects_nan_metrics() {
         classify_curate_health(false, false, 200, &nan_t),
         EmpiricalDeadwood
     );
+}
+
+#[test]
+fn trim_idle_evicts_oversized_bucket_before_smaller_warm_buckets() {
+    let cache = CurationRepCache::default();
+    let older = Instant::now() - Duration::from_secs(10);
+    let newer = Instant::now();
+    {
+        let mut map = cache.0.lock().unwrap();
+        map.insert(
+            "small-warm".into(),
+            RepBucket {
+                revision: 1,
+                reps: HashMap::new(),
+                bytes: 400_000,
+                last_used: Some(older),
+            },
+        );
+        map.insert(
+            "oversized-frame".into(),
+            RepBucket {
+                revision: 2,
+                reps: HashMap::new(),
+                bytes: 5_000_000,
+                last_used: Some(newer),
+            },
+        );
+    }
+    let remaining = cache.trim_idle(1_048_576);
+    assert_eq!(remaining, 400_000);
+    let map = cache.0.lock().unwrap();
+    assert!(map.contains_key("small-warm"));
+    assert!(!map.contains_key("oversized-frame"));
 }

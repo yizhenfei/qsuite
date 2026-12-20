@@ -195,44 +195,60 @@ fn multipart_screen_survives_eviction_and_keeps_warm_incremental_cache() {
 }
 
 #[test]
-fn screen_passes_respects_dedup_cache_budget_and_avoids_eviction_thrashing() {
-    struct BudgetProbe {
-        kernel: ComputeKernel,
-        node: ScreenShardNode,
+fn screen_respects_per_node_dedup_cache_budget_without_candidate_amplification() {
+    #[derive(Default)]
+    struct NodeStats {
         misses: usize,
-        min_retained_entries: usize,
-        max_used_mb: u64,
         bucket_scopes: usize,
         frame_scopes: usize,
+        last_entries: usize,
+        last_used_mb: u64,
     }
-    impl KernelBackend for BudgetProbe {
+    struct MultiProbe {
+        nodes: Vec<(ScreenShardNode, ComputeKernel, NodeStats)>,
+    }
+    impl KernelBackend for MultiProbe {
         fn screen_nodes(&mut self, _: &AtomicBool) -> ScreenResult<Vec<ScreenShardNode>> {
-            Ok(vec![self.node])
+            Ok(self.nodes.iter().map(|(n, _, _)| *n).collect())
+        }
+        fn execute_on_worker(
+            &mut self,
+            worker_id: u64,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> ScreenResult<ComputeResponse> {
+            let (_, kernel, stats) = self
+                .nodes
+                .iter_mut()
+                .find(|(n, _, _)| n.worker_id == worker_id)
+                .expect("known worker");
+            let ComputeRequest::CurateScreen(b) = &req else {
+                panic!("expected CurateScreen")
+            };
+            match b.scope {
+                ScreenScope::Bucket => stats.bucket_scopes += 1,
+                ScreenScope::Frame => stats.frame_scopes += 1,
+            }
+            let out = kernel.execute(req, stop)?;
+            if matches!(
+                out,
+                ComputeResponse::CurationScreened(CurateScreenOutput::NeedsFullSync)
+            ) {
+                stats.misses += 1;
+            }
+            // Invoke real rebalance_caches via telemetry(), matching qworker after every response.
+            let t = kernel.telemetry();
+            stats.last_entries = t.dedup_cache_entries;
+            stats.last_used_mb = t.dedup_cache_used_mb;
+            Ok(out)
         }
         fn execute_request(
             &mut self,
             req: ComputeRequest,
             stop: &AtomicBool,
         ) -> ScreenResult<ComputeResponse> {
-            let ComputeRequest::CurateScreen(b) = &req else {
-                panic!("expected CurateScreen")
-            };
-            match b.scope {
-                ScreenScope::Bucket => self.bucket_scopes += 1,
-                ScreenScope::Frame => self.frame_scopes += 1,
-            }
-            let out = self.kernel.execute(req, stop)?;
-            if matches!(
-                out,
-                ComputeResponse::CurationScreened(CurateScreenOutput::NeedsFullSync)
-            ) {
-                self.misses += 1;
-            }
-            // Invoke real rebalance_caches via telemetry(), just like qworker after every response.
-            let t = self.kernel.telemetry();
-            self.min_retained_entries = self.min_retained_entries.min(t.dedup_cache_entries);
-            self.max_used_mb = self.max_used_mb.max(t.dedup_cache_used_mb);
-            Ok(out)
+            let id = self.nodes[0].0.worker_id;
+            self.execute_on_worker(id, req, stop)
         }
     }
 
@@ -289,23 +305,21 @@ fn screen_passes_respects_dedup_cache_budget_and_avoids_eviction_thrashing() {
             .collect::<Vec<_>>()
     };
 
-    // Control group: 32 MiB dedup cache keeps all 256 reps (~4.9 MiB) in 1 warm bucket.
+    // 1. Control group: 32 MiB dedup cache keeps all 256 reps (~4.9 MiB) in 1 warm bucket.
     let mut control_lib = RepLibrary::default();
     for id in 1..=256 {
         control_lib.add(id, make_fp(id));
     }
-    let mut control = BudgetProbe {
-        kernel: make_kernel(32 * 1024 * 1024),
-        node: ScreenShardNode {
-            worker_id: 1,
-            memory_limit_mb: 512,
-            dedup_cache_budget_bytes: 32 * 1024 * 1024,
-        },
-        misses: 0,
-        min_retained_entries: usize::MAX,
-        max_used_mb: 0,
-        bucket_scopes: 0,
-        frame_scopes: 0,
+    let mut control = MultiProbe {
+        nodes: vec![(
+            ScreenShardNode {
+                worker_id: 1,
+                memory_limit_mb: 512,
+                dedup_cache_budget_bytes: 32 * 1024 * 1024,
+            },
+            make_kernel(32 * 1024 * 1024),
+            NodeStats::default(),
+        )],
     };
     let expected = bits(
         control_lib
@@ -322,9 +336,10 @@ fn screen_passes_respects_dedup_cache_budget_and_avoids_eviction_thrashing() {
             .unwrap(),
     );
     assert_eq!(control_lib.shards.len(), 1);
-    assert_eq!(control.misses, 0);
-    // Second wave with same node under mild pressure (still fits in 1 pass) must stay warm.
-    control.node.dedup_cache_budget_bytes = 16 * 1024 * 1024;
+    assert_eq!(control.nodes[0].2.misses, 0);
+    assert_eq!(control.nodes[0].2.last_entries, 256);
+    // Second wave under mild pressure (still fits in 1 pass) stays warm in Bucket mode.
+    control.nodes[0].0.dedup_cache_budget_bytes = 16 * 1024 * 1024;
     let second = bits(
         control_lib
             .screen(
@@ -340,26 +355,25 @@ fn screen_passes_respects_dedup_cache_budget_and_avoids_eviction_thrashing() {
             .unwrap(),
     );
     assert_eq!(second, expected);
-    assert_eq!(control.misses, 0);
-    assert_eq!(control.bucket_scopes, 1);
+    assert_eq!(control.nodes[0].2.misses, 0);
+    assert_eq!(control.nodes[0].2.bucket_scopes, 1);
 
-    // Trigger group (#52): memory_limit_mb = 512, dedup_panel_cache_mb = 1 (~1 MiB < 4.9 MiB).
+    // 2. Trigger group (#52): 1 MiB dedup cache (< 4.9 MiB) stays single-pass (1x candidates,
+    // zero NeedsFullSync misses), then re-enters warm Bucket mode once reps shrink under 1 MiB.
     let mut tight_lib = RepLibrary::default();
     for id in 1..=256 {
         tight_lib.add(id, make_fp(id));
     }
-    let mut tight = BudgetProbe {
-        kernel: make_kernel(1024 * 1024),
-        node: ScreenShardNode {
-            worker_id: 1,
-            memory_limit_mb: 512,
-            dedup_cache_budget_bytes: 1024 * 1024,
-        },
-        misses: 0,
-        min_retained_entries: usize::MAX,
-        max_used_mb: 0,
-        bucket_scopes: 0,
-        frame_scopes: 0,
+    let mut tight = MultiProbe {
+        nodes: vec![(
+            ScreenShardNode {
+                worker_id: 1,
+                memory_limit_mb: 512,
+                dedup_cache_budget_bytes: 1024 * 1024,
+            },
+            make_kernel(1024 * 1024),
+            NodeStats::default(),
+        )],
     };
     for _ in 0..2 {
         let got = bits(
@@ -378,29 +392,59 @@ fn screen_passes_respects_dedup_cache_budget_and_avoids_eviction_thrashing() {
         );
         assert_eq!(got, expected);
     }
-    assert!(tight_lib.shards.len() > 1);
-    assert_eq!(tight.misses, 0);
-    assert_eq!(tight.bucket_scopes, 0);
-    assert!(tight.min_retained_entries > 0);
-    assert!(tight.max_used_mb <= 1);
+    assert_eq!(tight_lib.shards.len(), 1);
+    assert_eq!(tight.nodes[0].2.misses, 0);
+    assert_eq!(tight.nodes[0].2.bucket_scopes, 0);
+    assert_eq!(tight.nodes[0].2.frame_scopes, 2);
+    assert!(!tight_lib.needs_flush());
+    // Fold reps down to 20 (~390 KiB <= 1 MiB): wave warms bucket without a miss, next wave hits Bucket.
+    for id in 21..=256 {
+        tight_lib.remove(id);
+    }
+    tight_lib
+        .screen(
+            &store,
+            &mut tight,
+            "fp",
+            &candidates,
+            &blobs,
+            0.5,
+            fp_cfg.clone(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(tight.nodes[0].2.misses, 0);
+    assert_eq!(tight.nodes[0].2.last_entries, 20);
+    tight_lib
+        .screen(
+            &store,
+            &mut tight,
+            "fp",
+            &candidates,
+            &blobs,
+            0.5,
+            fp_cfg.clone(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(tight.nodes[0].2.misses, 0);
+    assert_eq!(tight.nodes[0].2.bucket_scopes, 1);
 
-    // Zero dedup cache budget (dedup_panel_cache_mb = 0): stateless base=0 with zero misses.
+    // 3. Zero dedup cache (dedup_panel_cache_mb = 0): single-pass Frame, zero misses.
     let mut zero_lib = RepLibrary::default();
     for id in 1..=16 {
         zero_lib.add(id, make_fp(id));
     }
-    let mut zero = BudgetProbe {
-        kernel: make_kernel(0),
-        node: ScreenShardNode {
-            worker_id: 1,
-            memory_limit_mb: 512,
-            dedup_cache_budget_bytes: 0,
-        },
-        misses: 0,
-        min_retained_entries: usize::MAX,
-        max_used_mb: 0,
-        bucket_scopes: 0,
-        frame_scopes: 0,
+    let mut zero = MultiProbe {
+        nodes: vec![(
+            ScreenShardNode {
+                worker_id: 1,
+                memory_limit_mb: 512,
+                dedup_cache_budget_bytes: 0,
+            },
+            make_kernel(0),
+            NodeStats::default(),
+        )],
     };
     for _ in 0..2 {
         zero_lib
@@ -417,7 +461,64 @@ fn screen_passes_respects_dedup_cache_budget_and_avoids_eviction_thrashing() {
             .unwrap();
     }
     assert_eq!(zero_lib.shards.len(), 1);
-    assert_eq!(zero.misses, 0);
-    assert_eq!(zero.bucket_scopes, 0);
+    assert_eq!(zero.nodes[0].2.misses, 0);
+    assert_eq!(zero.nodes[0].2.bucket_scopes, 0);
+    assert_eq!(zero.nodes[0].2.frame_scopes, 2);
     assert!(!zero_lib.needs_flush());
+
+    // 4. Heterogeneous cluster (32 MiB + 1 MiB): stays single-pass (2 shards), 32 MiB node keeps
+    // warm incremental Bucket cache while 1 MiB node runs single-pass Frame with zero misses.
+    let mut hetero_lib = RepLibrary::default();
+    for id in 1..=256 {
+        hetero_lib.add(id, make_fp(id));
+    }
+    let mut hetero = MultiProbe {
+        nodes: vec![
+            (
+                ScreenShardNode {
+                    worker_id: 1,
+                    memory_limit_mb: 512,
+                    dedup_cache_budget_bytes: 32 * 1024 * 1024,
+                },
+                make_kernel(32 * 1024 * 1024),
+                NodeStats::default(),
+            ),
+            (
+                ScreenShardNode {
+                    worker_id: 2,
+                    memory_limit_mb: 512,
+                    dedup_cache_budget_bytes: 1024 * 1024,
+                },
+                make_kernel(1024 * 1024),
+                NodeStats::default(),
+            ),
+        ],
+    };
+    for _ in 0..2 {
+        let got = bits(
+            hetero_lib
+                .screen(
+                    &store,
+                    &mut hetero,
+                    "fp",
+                    &candidates,
+                    &blobs,
+                    0.5,
+                    fp_cfg.clone(),
+                    None,
+                )
+                .unwrap(),
+        );
+        assert_eq!(got, expected);
+    }
+    assert_eq!(hetero_lib.shards.len(), 2);
+    // 32 MiB node stays warm in Bucket mode across waves.
+    assert_eq!(hetero.nodes[0].2.misses, 0);
+    assert_eq!(hetero.nodes[0].2.frame_scopes, 1);
+    assert_eq!(hetero.nodes[0].2.bucket_scopes, 1);
+    assert_eq!(hetero.nodes[0].2.last_entries, 128);
+    // 1 MiB node uses 1 Frame per wave with zero misses and zero candidate amplification.
+    assert_eq!(hetero.nodes[1].2.misses, 0);
+    assert_eq!(hetero.nodes[1].2.bucket_scopes, 0);
+    assert_eq!(hetero.nodes[1].2.frame_scopes, 2);
 }
