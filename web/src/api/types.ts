@@ -1235,6 +1235,8 @@ export interface BacktestTradePage {
 }
 
 export interface BacktestTaskRequest {
+  holdings_attribution?: boolean;
+  phase?: { group_id: string; manifest_id: string; offset: number; count: number };
   start_date?: string | null;
   end_date?: string | null;
   initial_cash?: string | null;
@@ -1400,7 +1402,28 @@ export interface DailyEquityRow {
   turnover_amount: Decimal;
 }
 
+export interface HoldingsAttribution {
+  invested_days: number;
+  cap_coverage: number | null;
+  mean_circ_cap_yi: Decimal | null;
+  median_circ_cap_yi: Decimal | null;
+  cap_weights: [number, number, number, number] | null;
+  sector_coverage: number | null;
+  mean_top3_sector_weight: number | null;
+  peak_sector_weight: number | null;
+  mean_sector_count: number | null;
+  amount_coverage: number | null;
+  mean_amount_20d_wan: Decimal | null;
+  p10_amount_20d_wan: Decimal | null;
+  capacity_wan: Decimal | null;
+  capacity_limit_date: string | null;
+  capacity_limit_symbol: string | null;
+  capacity_unavailable: string | null;
+  index_exposures: Record<string, { pairs: number; correlation: number | null; beta: number | null }>;
+}
+
 export interface BacktestRunSummary {
+  holdings_attribution?: HoldingsAttribution;
   id: number;
   study_id: number | null;
   segment_seq: number | null;

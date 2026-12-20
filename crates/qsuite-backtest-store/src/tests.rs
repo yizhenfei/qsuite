@@ -104,6 +104,7 @@ fn result() -> BacktestRunInput {
         },
     ];
     BacktestRunInput {
+        holdings_attribution: None,
         strategy_name: "strategy".into(),
         strategy_version: "1.2.3".into(),
         strategy_description: "demo".into(),
