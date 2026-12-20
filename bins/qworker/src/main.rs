@@ -423,117 +423,117 @@ async fn session(
             return Ok(());
         }
         let grace = tokio::select! {
-                    done = &mut writer => return done,
-                    _ = shutdown.changed(), if deadline.is_none() => 300,
-                    _ = sleep_until(idle + Duration::from_secs(cfg.idle.min(u32::MAX.into()))),
-                        if deadline.is_none() && active.0.is_empty() && cfg.idle > 0 => 0,
-                    _ = sleep_until(deadline.unwrap_or(idle)), if deadline.is_some() => continue,
-                    _ = refresh.tick(), if !active.0.is_empty() => {
-                        let reports=reports.clone();
-                        let worker=worker.clone();
-                        tokio::task::spawn_blocking(move||{let _=reports.send(&worker,None);});
+            done = &mut writer => return done,
+            _ = shutdown.changed(), if deadline.is_none() => 300,
+            _ = sleep_until(idle + Duration::from_secs(cfg.idle.min(u32::MAX.into()))),
+                if deadline.is_none() && active.0.is_empty() && cfg.idle > 0 => 0,
+            _ = sleep_until(deadline.unwrap_or(idle)), if deadline.is_some() => continue,
+            _ = refresh.tick(), if !active.0.is_empty() => {
+                let reports=reports.clone();
+                let worker=worker.clone();
+                tokio::task::spawn_blocking(move||{let _=reports.send(&worker,None);});
+                continue;
+            }
+            _ = recovery_refresh.tick(), if active.0.is_empty() && reports.needs_recovery_report() => {
+                let reports=reports.clone();
+                let worker=worker.clone();
+                tokio::task::spawn_blocking(move||{let _=reports.send(&worker,None);});
+                continue;
+            }
+            Some((id, result)) = rx.recv() => {
+                active.0.remove(&id);
+                result?;
+                if active.0.is_empty() { idle = Instant::now() }
+                continue;
+            }
+            msg = &mut incoming => {
+                drop(incoming);
+                incoming = Box::pin(read.recv());
+                let bytes = match msg? {
+                    WsMessage::Ping(data) => {
+                        let _ = output.send(WsMessage::Pong(data));
                         continue;
                     }
-                    _ = recovery_refresh.tick(), if active.0.is_empty() && reports.needs_recovery_report() => {
-                        let reports=reports.clone();
-                        let worker=worker.clone();
-                        tokio::task::spawn_blocking(move||{let _=reports.send(&worker,None);});
-                        continue;
-                    }
-                    Some((id, result)) = rx.recv() => {
-                        active.0.remove(&id);
-                        result?;
-                        if active.0.is_empty() { idle = Instant::now() }
-                        continue;
-                    }
-                    msg = &mut incoming => {
-                        drop(incoming);
-                        incoming = Box::pin(read.recv());
-                        let bytes = match msg? {
-                            WsMessage::Ping(data) => {
-                                let _ = output.send(WsMessage::Pong(data));
-                                continue;
-                            }
-                            WsMessage::Close(Some((1008,body)))=>return Err(ProtoError::UpgradeRequired{status:426,body}),
-                            WsMessage::Close(_) => return Err(ProtoError::Invalid("master closed connection")),
-                            WsMessage::Binary(bytes) => bytes,
-                            _ => continue,
-                        };
-                        match MasterToWorker::decode(&bytes)? {
-                            MasterToWorker::Request { req_id, payload, manifest_id, estimated_core_secs } => {
-                                if deadline.is_some() {
-                                    let reports = reports.clone();
-                                    let worker = worker.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        let _ = reports.send(
-                                            &worker,
-                                            Some((
-                                                req_id,
-                                                Err(ProtoError::DrainingRejected.into()),
-                                                ChunkExecStats::default(),
-                                            )),
-                                        );
-                                    });
-                                    continue;
-                                }
-                                if active.0.contains_key(&req_id) {
-                                    return Err(ProtoError::Invalid("duplicate request"));
-                                }
-                                let flag = Arc::new(AtomicBool::new(false));
-                                active.0.insert(req_id, flag.clone());
-                                let worker = worker.clone();
-                                let tx = tx.clone();
-                                let reports=reports.clone();
-                                let queued=Instant::now();
-                                if !matches!(payload,ComputeRequest::FinalizeRound(_)) {
-                                    #[allow(
-                                        clippy::float_arithmetic,
-                                        reason = "Fallback estimated core-seconds from work units"
-                                    )]
-                                    let est_core_secs = estimated_core_secs
-                                        .filter(|v| v.is_finite() && *v > 0.0)
-                                        .unwrap_or_else(|| (payload.estimated_units().max(1) as f64) * 0.1);
-                                    let parallelism = match &payload {
-                                        ComputeRequest::RunGruTrain(_)
-                                        | ComputeRequest::RunBacktest(_)
-                                        | ComputeRequest::EvalSingleFactor(_)
-                                        | ComputeRequest::PrepareCuration(_)
-                                        | ComputeRequest::PrepareSeedEval(_) => 1,
-                                        ComputeRequest::EvalGru(r)
-                                            if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_)) => 1,
-                                        _ => worker.kernel.num_threads().max(1),
-                                    };
-                                    reports.estimates.lock().unwrap().insert(
-                                        req_id,
-                                        InflightEstimate {
-                                            active_time: Duration::ZERO,
-        last_update: None,
-                                            est_core_secs,
-                                            parallelism,
-                                        },
-                                    );
-                                }
-                                tokio::task::spawn_blocking(move || {
-                                    let result = worker.execute(req_id, manifest_id, payload, flag,&reports,queued);
-                                    let _ = tx.send((req_id, result));
-                                });
-                                continue;
-                            }
-                            MasterToWorker::Cancel { req_id } => {
-                                if let Some(flag) = active.0.get(&req_id) {
-                                    flag.store(true, Ordering::Release);
-                                    worker.guard.wake_waiters();
-                                }
-                                continue;
-                            }
-                            MasterToWorker::InvalidateFactors { factor_ids } => {
-                                worker.kernel.invalidate_factors(&factor_ids);
-                                continue;
-                            }
-                            MasterToWorker::Drain { grace_secs } => grace_secs,
-                        }
-                    }
+                    WsMessage::Close(Some((1008,body)))=>return Err(ProtoError::UpgradeRequired{status:426,body}),
+                    WsMessage::Close(_) => return Err(ProtoError::Invalid("master closed connection")),
+                    WsMessage::Binary(bytes) => bytes,
+                    _ => continue,
                 };
+                match MasterToWorker::decode(&bytes)? {
+                    MasterToWorker::Request { req_id, payload, manifest_id, estimated_core_secs } => {
+                        if deadline.is_some() {
+                            let reports = reports.clone();
+                            let worker = worker.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _ = reports.send(
+                                    &worker,
+                                    Some((
+                                        req_id,
+                                        Err(ProtoError::DrainingRejected.into()),
+                                        ChunkExecStats::default(),
+                                    )),
+                                );
+                            });
+                            continue;
+                        }
+                        if active.0.contains_key(&req_id) {
+                            return Err(ProtoError::Invalid("duplicate request"));
+                        }
+                        let flag = Arc::new(AtomicBool::new(false));
+                        active.0.insert(req_id, flag.clone());
+                        let worker = worker.clone();
+                        let tx = tx.clone();
+                        let reports=reports.clone();
+                        let queued=Instant::now();
+                        if !matches!(payload,ComputeRequest::FinalizeRound(_)) {
+                            #[allow(
+                                clippy::float_arithmetic,
+                                reason = "Fallback estimated core-seconds from work units"
+                            )]
+                            let est_core_secs = estimated_core_secs
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or_else(|| (payload.estimated_units().max(1) as f64) * 0.1);
+                            let parallelism = match &payload {
+                                ComputeRequest::RunGruTrain(_)
+                                | ComputeRequest::RunBacktest(_)
+                                | ComputeRequest::EvalSingleFactor(_)
+                                | ComputeRequest::PrepareCuration(_)
+                                | ComputeRequest::PrepareSeedEval(_) => 1,
+                                ComputeRequest::EvalGru(r)
+                                    if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_)) => 1,
+                                _ => worker.kernel.num_threads().max(1),
+                            };
+                            reports.estimates.lock().unwrap().insert(
+                                req_id,
+                                InflightEstimate {
+                                    active_time: Duration::ZERO,
+                                    last_update: None,
+                                    est_core_secs,
+                                    parallelism,
+                                },
+                            );
+                        }
+                        tokio::task::spawn_blocking(move || {
+                            let result = worker.execute(req_id, manifest_id, payload, flag,&reports,queued);
+                            let _ = tx.send((req_id, result));
+                        });
+                        continue;
+                    }
+                    MasterToWorker::Cancel { req_id } => {
+                        if let Some(flag) = active.0.get(&req_id) {
+                            flag.store(true, Ordering::Release);
+                            worker.guard.wake_waiters();
+                        }
+                        continue;
+                    }
+                    MasterToWorker::InvalidateFactors { factor_ids } => {
+                        worker.kernel.invalidate_factors(&factor_ids);
+                        continue;
+                    }
+                    MasterToWorker::Drain { grace_secs } => grace_secs,
+                }
+            }
+        };
         if deadline.is_none() {
             reports.drain.store(true, Ordering::Release);
             worker.guard.wake_waiters();

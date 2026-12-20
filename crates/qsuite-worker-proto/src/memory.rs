@@ -667,16 +667,14 @@ mod admission_tests {
             ))),
             Arc::new(ComputePool::new(4)),
             Arc::new(DedupPanelCache::new(0)),
-        );
+        )
+        .with_shared_cache_budget(8192);
         Arc::get_mut(&mut g).unwrap().sample = Box::new(|| (20 * GB, 2 * GB));
         let pressured = kernel.report(&g);
         assert!(pressured.memory_pressure);
         assert!(kernel.cache_pressure(Some(&chunk(&g))));
         #[cfg(feature = "backtest")]
-        assert_eq!(
-            kernel.backtest_budget(Some(&chunk(&g))),
-            kernel.backtest_budget(None) / 2
-        );
+        assert_eq!(kernel.backtest_budget(Some(&chunk(&g))), 4096);
         let mut released = None;
         kernel.release_after_session(Some(&chunk(&g)), false, |pressure| {
             released = Some(pressure)
@@ -687,6 +685,8 @@ mod admission_tests {
         Arc::get_mut(&mut g).unwrap().sample = Box::new(|| (20 * GB, 15 * GB));
         let normal = kernel.report(&g);
         assert!(!normal.memory_pressure);
+        #[cfg(feature = "backtest")]
+        assert_eq!(kernel.backtest_budget(Some(&chunk(&g))), 8192);
         assert!(!kernel.cache_pressure(Some(&chunk(&g))));
         kernel.release_after_session(Some(&chunk(&g)), false, |_| {
             panic!("inspect retains idle data")

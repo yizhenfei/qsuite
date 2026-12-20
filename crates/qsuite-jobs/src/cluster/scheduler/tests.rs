@@ -2030,7 +2030,7 @@ fn gru_eval_buckets_and_lgbm_folds_learn_independently() {
             }
         ));
         for (j, b) in buckets.iter().copied().enumerate() {
-            assert_eq!(previous[j] != s.unit(b), i == j);
+            assert_eq!((previous[j] - s.unit(b)).abs() > 1e-10, i == j);
         }
         assert!((s.unit(bucket) - (0.9 * previous[i] + 1.)).abs() < 1e-10);
     }
