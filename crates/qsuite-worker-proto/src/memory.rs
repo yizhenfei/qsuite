@@ -288,6 +288,7 @@ pub struct IncrementalMemoryGuard {
     last_resort: Option<Box<dyn Fn() + Send + Sync>>,
 }
 struct Reservation {
+    owner_bytes: Arc<AtomicU64>,
     guard: Arc<IncrementalMemoryGuard>,
     plan: LoadPlan,
 }
@@ -295,6 +296,8 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         let mut state = self.guard.lock_state();
         state.reserved -= self.plan.peak_bytes;
+        self.owner_bytes
+            .fetch_sub(self.plan.peak_bytes, Ordering::Relaxed);
         for key in &self.plan.missing {
             state.flights.remove(key);
         }
@@ -307,6 +310,8 @@ pub(crate) struct ChunkAdmission {
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
     manifest: Option<String>,
+    // Includes entry, data loads and private scratch. Updated under the guard mutex.
+    owned: Arc<AtomicU64>,
     entry_reserved: AtomicU64,
     pub(crate) failure: Mutex<Option<ProtoError>>,
     pub(crate) wait: Mutex<Duration>,
@@ -390,11 +395,16 @@ impl IncrementalMemoryGuard {
             stop,
             drain,
             manifest,
+            owned: Arc::default(),
             entry_reserved: AtomicU64::new(0),
             failure: Mutex::default(),
             wait: Mutex::default(),
             prepare: Mutex::default(),
         })
+    }
+    fn pressured(&self, rss: u64, safe: u64, reserved: u64) -> bool {
+        rss.saturating_add(reserved) >= safe.saturating_sub(safe / 10)
+            || safe.saturating_sub(rss) < self.safe_static / 32
     }
     pub(crate) fn report(&self, t: &mut WorkerTelemetry) {
         let (rss, safe) = self.limits();
@@ -404,8 +414,7 @@ impl IncrementalMemoryGuard {
         t.memory_reserved_mb = state.reserved.div_ceil(MIB);
         t.cache_hits = state.hits;
         t.cache_requests = state.requests;
-        t.memory_pressure = rss.saturating_add(state.reserved) >= safe.saturating_sub(safe / 10)
-            || safe.saturating_sub(rss) < self.safe_static / 32;
+        t.memory_pressure = self.pressured(rss, safe, state.reserved);
         if state.waiting > 0 {
             t.wait_reason = Some("memory".into());
             t.memory_waiters.extend(&state.memory_waiters);
@@ -414,6 +423,11 @@ impl IncrementalMemoryGuard {
     }
 }
 impl ChunkAdmission {
+    pub(crate) fn memory_pressure(&self) -> bool {
+        let (rss, safe) = self.guard.limits();
+        self.guard
+            .pressured(rss, safe, self.guard.lock_state().reserved)
+    }
     fn acquire(&self, plan: &mut dyn FnMut() -> LoadPlan) -> Result<Reservation, ProtoError> {
         let g = &self.guard;
         let mut state = g.lock_state();
@@ -437,10 +451,12 @@ impl ChunkAdmission {
                     <= safe
                 {
                     state.reserved += pending.peak_bytes;
+                    self.owned.fetch_add(pending.peak_bytes, Ordering::Relaxed);
                     state.flights.extend(pending.missing.iter().cloned());
                     state.requests += pending.requests as u64;
                     state.hits += pending.requests.saturating_sub(pending.missing.len()) as u64;
                     return Ok(Reservation {
+                        owner_bytes: self.owned.clone(),
                         guard: g.clone(),
                         plan: pending,
                     });
@@ -452,8 +468,16 @@ impl ChunkAdmission {
                     evicted = true;
                     continue;
                 }
-                if state.executing == 1 && (state.waiting == 0 || waited) {
-                    if let Some(evict) = last_resort.take() {
+                let peers = state
+                    .reserved
+                    .saturating_sub(self.owned.load(Ordering::Relaxed));
+                // A detached reservation may still be released. Only break a cycle
+                // of blocked admissions after giving each peer a chance to run.
+                let stalled = waited && state.waiting > 0;
+                if state.executing == 1 && ((state.waiting == 0 && peers == 0) || stalled) {
+                    if peers == 0
+                        && let Some(evict) = last_resort.take()
+                    {
                         drop(state);
                         evict();
                         state = g.lock_state();
@@ -492,6 +516,7 @@ impl ChunkAdmission {
         let mut state = self.guard.lock_state();
         let yielded = self.entry_reserved.swap(0, Ordering::Relaxed);
         state.reserved = state.reserved.saturating_sub(yielded);
+        self.owned.fetch_sub(yielded, Ordering::Relaxed);
         state.executing -= 1;
         state.flight_waiting += 1;
         self.guard.wake.notify_all();
@@ -540,6 +565,7 @@ impl Drop for EntryReservation {
         let mut state = self.admission.guard.lock_state();
         let held = self.admission.entry_reserved.swap(0, Ordering::Relaxed);
         state.reserved = state.reserved.saturating_sub(held);
+        self.admission.owned.fetch_sub(held, Ordering::Relaxed);
         self.admission.guard.wake.notify_all();
     }
 }
@@ -645,11 +671,26 @@ mod admission_tests {
         Arc::get_mut(&mut g).unwrap().sample = Box::new(|| (20 * GB, 2 * GB));
         let pressured = kernel.report(&g);
         assert!(pressured.memory_pressure);
+        assert!(kernel.cache_pressure(Some(&chunk(&g))));
+        #[cfg(feature = "backtest")]
+        assert_eq!(
+            kernel.backtest_budget(Some(&chunk(&g))),
+            kernel.backtest_budget(None) / 2
+        );
+        let mut released = None;
+        kernel.release_after_session(Some(&chunk(&g)), false, |pressure| {
+            released = Some(pressure)
+        });
+        assert_eq!(released, Some(true));
         assert_eq!(pressured.effective_threads, 2);
         assert_eq!(kernel.pool.effective_threads(), 2);
         Arc::get_mut(&mut g).unwrap().sample = Box::new(|| (20 * GB, 15 * GB));
         let normal = kernel.report(&g);
         assert!(!normal.memory_pressure);
+        assert!(!kernel.cache_pressure(Some(&chunk(&g))));
+        kernel.release_after_session(Some(&chunk(&g)), false, |_| {
+            panic!("inspect retains idle data")
+        });
         assert_eq!(normal.memory_safe_limit_mb, 28 * 1024);
         assert_eq!(normal.effective_threads, 4);
     }
@@ -815,6 +856,24 @@ mod admission_tests {
         assert_eq!(g.lock_state().executing, 4);
     }
 
+    #[test]
+    fn detached_reservation_releases_before_last_resort() {
+        let g = guard(Arc::default());
+        let held = chunk(&g).reserve_private(4 * GB).unwrap();
+        let other = g.enter(1, Arc::default(), Arc::default(), None);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| other.reserve_private(4 * GB));
+            let start = Instant::now();
+            while !waiter.is_finished()
+                && g.lock_state().waiting == 0
+                && start.elapsed() < Duration::from_secs(1)
+            {
+                std::thread::yield_now();
+            }
+            drop(held);
+            assert!(waiter.join().unwrap().is_ok());
+        });
+    }
     #[test]
     fn concurrent_reservations_release_cancel_and_drain() {
         for action in 0..3 {

@@ -1674,12 +1674,29 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
         device_preference: qsuite_factor_types::gru::DevicePreference::Cpu,
         fingerprint: None,
     });
+    let expected_units = gru_req.estimated_units();
     let gru_in = Arc::new(Input::new(gru_req, None).unwrap());
+    assert_eq!(gru_in.work_units, expected_units);
     assert_eq!(gru_in.max_parallelism, 1);
     assert!(gru_in.work_units > 1);
+    let units = gru_in.work_units;
     let mut gru_b = batch(10, 10, gru_in);
+    s.forecasts.insert(
+        (10, ComputeKind::RunGruTrain),
+        SupplyForecast {
+            task_id: 10,
+            run_epoch: gru_b.run_epoch,
+            kind: ComputeKind::RunGruTrain,
+            units: 2 * units,
+            max_parallelism: 2,
+            expires_at: Instant::now() + Duration::from_secs(60),
+        },
+    );
     gru_b.task_id = WorkloadId::GruRun(10);
     s.submit(gru_b, TaskPriority::Normal);
+    let remaining = s.forecasts[&(10, ComputeKind::RunGruTrain)];
+    assert_eq!(remaining.units, units);
+    assert_eq!(remaining.max_parallelism, 1);
 
     let now = Instant::now();
     let c = s.next(&mut nodes, true, now).unwrap().unwrap();
@@ -1990,4 +2007,34 @@ fn run_backtest_cost_version_v3_ignores_legacy_v2_and_cold_starts_from_0_05() {
     assert!((reloaded.unit(ComputeKind::RunBacktest) - rows[1].2).abs() < 1e-12);
     assert_eq!(reloaded.costs["RunBacktest"].cost_version, 3);
     assert_eq!(reloaded.costs["RunBacktest"].sample_count, 1);
+}
+
+#[test]
+fn gru_eval_buckets_and_lgbm_folds_learn_independently() {
+    let mut s = ComputeScheduler::default();
+    let buckets = [
+        CostBucket::GruPrepare,
+        CostBucket::GruEvaluate,
+        CostBucket::GruScreen,
+        CostBucket::GruExact,
+        CostBucket::LgbmFold,
+    ];
+    for (i, bucket) in buckets.iter().copied().enumerate() {
+        let previous = buckets.map(|b| s.unit(b));
+        assert!(s.sample(
+            bucket,
+            ChunkExecStats {
+                completed_units: 20,
+                compute_core_secs: 200.,
+                ..Default::default()
+            }
+        ));
+        for (j, b) in buckets.iter().copied().enumerate() {
+            assert_eq!(previous[j] != s.unit(b), i == j);
+        }
+        assert!((s.unit(bucket) - (0.9 * previous[i] + 1.)).abs() < 1e-10);
+    }
+    assert_eq!(s.costs["EvalLgbm.Fold"].work_unit, "fold");
+    assert_eq!(s.costs["EvalGru.Screen"].work_unit, "comparison");
+    assert_eq!(s.costs.len(), 5);
 }
