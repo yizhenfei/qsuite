@@ -102,6 +102,9 @@ fn weight(p: TaskPriority) -> f64 {
         TaskPriority::High => 4.,
     }
 }
+const MIN_BACKTEST_EMA_DAYS: u64 = 60;
+const BACKTEST_OUTLIER_FACTOR: f64 = 4.0;
+
 fn cold(kind: ComputeKind) -> (&'static str, f64) {
     use ComputeKind::*;
     match kind {
@@ -320,10 +323,13 @@ impl ComputeScheduler {
             .get(&format!("{kind:?}"))
             .map_or_else(|| cold(kind).1, |r| r.ema_core_secs_per_unit)
     }
-    fn sample(&mut self, kind: ComputeKind, stats: ChunkExecStats) {
+    fn sample(&mut self, kind: ComputeKind, stats: ChunkExecStats) -> bool {
         let actual = stats.compute_core_secs;
         if stats.completed_units == 0 || !actual.is_finite() || actual <= 0. {
-            return;
+            return false;
+        }
+        if kind == ComputeKind::RunBacktest && stats.completed_units < MIN_BACKTEST_EMA_DAYS {
+            return false;
         }
         let key = format!("{kind:?}");
         let (unit, initial) = cold(kind);
@@ -338,10 +344,16 @@ impl ComputeScheduler {
                 ema_core_secs_per_unit: initial,
                 updated_at: String::new(),
             });
-        r.ema_core_secs_per_unit =
-            0.9 * r.ema_core_secs_per_unit + 0.1 * actual / stats.completed_units as f64;
+        let mut observed = actual / stats.completed_units as f64;
+        if kind == ComputeKind::RunBacktest && r.sample_count > 0 {
+            let lo = r.ema_core_secs_per_unit / BACKTEST_OUTLIER_FACTOR;
+            let hi = r.ema_core_secs_per_unit * BACKTEST_OUTLIER_FACTOR;
+            observed = observed.clamp(lo, hi);
+        }
+        r.ema_core_secs_per_unit = 0.9 * r.ema_core_secs_per_unit + 0.1 * observed;
         r.updated_at = Utc::now().to_rfc3339();
         r.sample_count += 1;
+        true
     }
     pub fn fits(&self, task: WorkloadId, bytes: usize, new: bool) -> bool {
         let mut total = bytes;
@@ -911,10 +923,13 @@ impl WorkerCluster {
             None
         } else {
             let mut scheduler = self.scheduler.lock().unwrap();
+            let mut updated = false;
             for &stats in samples {
-                scheduler.sample(kind, stats);
+                updated |= scheduler.sample(kind, stats);
             }
-            scheduler.costs.get(&format!("{kind:?}")).cloned()
+            updated
+                .then(|| scheduler.costs.get(&format!("{kind:?}")).cloned())
+                .flatten()
         };
         if let Err(e) = self.pool.write_tx(|tx| -> qsuite_storage::Result<()> {
             if let Some(row) = row {

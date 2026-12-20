@@ -1875,3 +1875,52 @@ async fn screen_nodes_reports_effective_dedup_cache_budget_under_pressure() {
         ]
     );
 }
+
+#[test]
+fn short_window_backtest_samples_do_not_skew_ema() {
+    let mut s = ComputeScheduler::default();
+    // 1. Cold full-range backtest (1212 trading days, 69.27s -> 0.05715 s/day) updates EMA cleanly.
+    assert!(s.sample(
+        ComputeKind::RunBacktest,
+        ChunkExecStats {
+            compute_core_secs: 69.27,
+            completed_units: 1212,
+            ..Default::default()
+        },
+    ));
+    let baseline = s.unit(ComputeKind::RunBacktest);
+    assert_eq!(s.costs["RunBacktest"].sample_count, 1);
+    assert!((baseline - (0.9 * 0.05 + 0.1 * (69.27 / 1212.0))).abs() < 1e-9);
+
+    // 2. Repeated 5-day and 30-day smoke probes with high fixed warmup/lookback cost are ignored.
+    for (days, secs) in [(5, 4.71), (5, 5.20), (20, 6.0), (59, 9.0)] {
+        assert!(!s.sample(
+            ComputeKind::RunBacktest,
+            ChunkExecStats {
+                compute_core_secs: secs,
+                completed_units: days,
+                ..Default::default()
+            },
+        ));
+    }
+    assert_eq!(s.costs["RunBacktest"].sample_count, 1);
+    assert!((s.unit(ComputeKind::RunBacktest) - baseline).abs() < 1e-12);
+    let demand_1212 = 1212.0 * s.unit(ComputeKind::RunBacktest);
+    assert!(
+        (55.0..75.0).contains(&demand_1212),
+        "unexpected demand forecast {demand_1212}"
+    );
+
+    // 3. Even an extreme >= 60-day outlier (20x baseline) is clamped to 4x EMA so EMA moves <= +30%.
+    assert!(s.sample(
+        ComputeKind::RunBacktest,
+        ChunkExecStats {
+            compute_core_secs: 60.0 * baseline * 20.0,
+            completed_units: 60,
+            ..Default::default()
+        },
+    ));
+    let after_outlier = s.unit(ComputeKind::RunBacktest);
+    assert_eq!(s.costs["RunBacktest"].sample_count, 2);
+    assert!((after_outlier - baseline * 1.3).abs() < 1e-9);
+}
