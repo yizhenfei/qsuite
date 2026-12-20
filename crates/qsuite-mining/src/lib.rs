@@ -22,5 +22,4 @@ pub use qsuite_llm_client::*;
 #[cfg(test)]
 mod tests;
 
-mod index;
-pub use index::FingerprintIndex;
+mod screen;

@@ -263,6 +263,7 @@ pub struct RawFingerprintRow {
     pub sample_days: usize,
     pub security_count: usize,
     pub coverage_ratio: f64,
+    pub blob_sha256: String,
     pub compressed_blob: Vec<u8>,
 }
 
@@ -312,6 +313,7 @@ impl FingerprintMetadata {
             security_count: self.security_count,
             coverage_ratio: self.coverage_ratio,
             compressed_blob: qsuite_storage::blobs::read_blob(blobs_dir, &self.blob_sha256)?,
+            blob_sha256: self.blob_sha256,
         })
     }
 }
@@ -329,6 +331,7 @@ impl RawFingerprintRow {
             sample_days,
             security_count,
             coverage_ratio,
+            blob_sha256: _,
             compressed_blob,
         } = self;
         let expected = sample_days.checked_mul(security_count).ok_or_else(|| {
@@ -362,7 +365,156 @@ impl RawFingerprintRow {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedExprFpMeta {
+    pub factor_id: i64,
+    pub expr_hash: String,
+    pub fp: Option<(String, usize)>,
+}
+
+pub struct PreparedRawFingerprint<'a> {
+    pub factor_id: i64,
+    pub fp_config_hash: &'a str,
+    pub data_latest_date: &'a str,
+    pub start_date: &'a str,
+    pub end_date: &'a str,
+    pub universe: &'a str,
+    pub neutralize: &'a str,
+    pub sample_days: usize,
+    pub security_count: usize,
+    pub coverage_ratio: f64,
+    pub blob_sha256: &'a str,
+}
+
 impl FactorStore {
+    pub fn prepare_raw_fingerprint_blob(
+        &self,
+        bytes: &[u8],
+        is_zlib: bool,
+        expected_expanded: usize,
+    ) -> Result<String> {
+        let blobs_dir = self.blobs_dir();
+        if is_zlib {
+            Ok(qsuite_storage::blobs::put_blob(&blobs_dir, bytes)?)
+        } else {
+            if bytes.len() != expected_expanded {
+                return Err(FactorStoreError::InvalidInput(
+                    "fingerprint dimensions do not match its data length".into(),
+                ));
+            }
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(bytes)?;
+            let blob = encoder.finish()?;
+            Ok(qsuite_storage::blobs::put_blob(&blobs_dir, &blob)?)
+        }
+    }
+
+    pub fn write_raw_fingerprints_in(
+        tx: &Connection,
+        batch: &[PreparedRawFingerprint<'_>],
+    ) -> Result<()> {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO factor_fingerprints (
+                factor_id, fp_config_hash, data_latest_date, start_date, end_date, universe,
+                neutralize, sample_days, security_count, coverage_ratio, blob_sha256, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(factor_id, fp_config_hash) DO UPDATE SET
+                data_latest_date = excluded.data_latest_date,
+                start_date = excluded.start_date,
+                end_date = excluded.end_date,
+                universe = excluded.universe,
+                neutralize = excluded.neutralize,
+                sample_days = excluded.sample_days,
+                security_count = excluded.security_count,
+                coverage_ratio = excluded.coverage_ratio,
+                blob_sha256 = excluded.blob_sha256",
+        )?;
+        for item in batch {
+            if item.sample_days.checked_mul(item.security_count).is_none() {
+                return Err(FactorStoreError::InvalidInput(
+                    "fingerprint dimensions overflow".into(),
+                ));
+            }
+            stmt.execute(params![
+                item.factor_id,
+                item.fp_config_hash,
+                item.data_latest_date,
+                item.start_date,
+                item.end_date,
+                item.universe,
+                item.neutralize,
+                item.sample_days,
+                item.security_count,
+                item.coverage_ratio,
+                item.blob_sha256,
+                now(),
+            ])?;
+        }
+        Ok(())
+    }
+
+    pub fn list_accepted_expr_fingerprint_meta_page(
+        &self,
+        study_id: i64,
+        fp_config_hash: &str,
+        (security_count, sample_days): (usize, usize),
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<AcceptedExprFpMeta>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.id, f.expr_hash, fp.blob_sha256, fp.sample_days, fp.security_count
+             FROM study_factors sf
+             JOIN factors f ON f.id = sf.factor_id
+             LEFT JOIN factor_fingerprints fp
+               ON fp.factor_id = f.id
+              AND fp.fp_config_hash = ?2
+              AND fp.security_count = ?3
+              AND fp.sample_days = ?4
+              AND fp.blob_sha256 != ''
+             WHERE sf.study_id = ?1 AND sf.status = 'accepted' AND f.kind = 'expr'
+               AND f.id > ?5
+             ORDER BY f.id ASC
+             LIMIT ?6",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    study_id,
+                    fp_config_hash,
+                    security_count,
+                    sample_days,
+                    after_id,
+                    limit as i64
+                ],
+                |row| {
+                    let factor_id: i64 = row.get(0)?;
+                    let expr_hash: String = row.get(1)?;
+                    let blob_sha: Option<String> = row.get(2)?;
+                    let fp = match blob_sha {
+                        Some(sha) => {
+                            let sd: usize = row.get(3)?;
+                            let sc: usize = row.get(4)?;
+                            Some((sha, sd.saturating_mul(sc)))
+                        }
+                        None => None,
+                    };
+                    Ok(AcceptedExprFpMeta {
+                        factor_id,
+                        expr_hash,
+                        fp,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn load_raw_fingerprint_rows(
         &self,
         fp_config_hash: &str,

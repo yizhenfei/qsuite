@@ -1103,7 +1103,7 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
     let rejected = "[steps]\noutput = '-to_raw_number(volume)'";
     let first_provider = mining_provider(&config, &[&[rejected]]);
     let second_provider = mining_provider(&config, &[&[rejected]]);
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(fixture.data.clone()),
         &fixture.store,
         config,

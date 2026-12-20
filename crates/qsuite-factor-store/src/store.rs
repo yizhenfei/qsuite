@@ -16,8 +16,10 @@ mod eval;
 pub(crate) mod factor_sets;
 mod fingerprint;
 pub use fingerprint::{
-    RawFingerprintRow, active_blob_hashes_in, active_fingerprint_blob_hashes_in,
+    AcceptedExprFpMeta, PreparedRawFingerprint, RawFingerprintRow, active_blob_hashes_in,
+    active_fingerprint_blob_hashes_in,
 };
+pub const EXPR_ANALYSIS_VERSION: i64 = 1;
 mod gru;
 mod lgbm;
 pub use lgbm::SegmentEvalTaskRecord;
@@ -191,6 +193,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 18,
         name: "converge_factor_tasks",
         sql: include_str!("schema_v18.sql"),
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 19,
+        name: "study_accepted_expr_generation",
+        sql: include_str!("schema_v19.sql"),
     },
 ];
 
@@ -813,6 +822,12 @@ impl FactorStore {
             }
             id
         };
+        tx.execute(
+            "INSERT INTO factor_expr_analysis(expr_hash, analysis_version, warmup_days)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(expr_hash, analysis_version) DO UPDATE SET warmup_days = excluded.warmup_days",
+            params![hash, EXPR_ANALYSIS_VERSION, checked.warmup_days as i64],
+        )?;
         attach(
             tx,
             study_id,
@@ -828,6 +843,169 @@ impl FactorStore {
             },
         )?;
         record(tx, study_id, id)
+    }
+
+    pub fn study_accepted_generation(&self, study_id: i64) -> Result<i64> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(0);
+        };
+        Self::study_accepted_generation_in(&conn, study_id)
+    }
+
+    pub fn study_accepted_generation_in(tx: &Connection, study_id: i64) -> Result<i64> {
+        Ok(tx
+            .query_row(
+                "SELECT accepted_expr_generation FROM studies WHERE id = ?1",
+                [study_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn is_factor_accepted_in(tx: &Connection, study_id: i64, factor_id: i64) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(
+                     SELECT 1 FROM study_factors sf
+                     JOIN factors f ON f.id = sf.factor_id
+                     WHERE sf.study_id = ?1 AND sf.factor_id = ?2
+                       AND sf.status = 'accepted' AND f.kind = 'expr'
+                 )",
+            params![study_id, factor_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0)
+    }
+
+    pub fn scan_accepted_expr_page(
+        &self,
+        study_id: i64,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.id, f.expr_toml
+             FROM study_factors sf
+             JOIN factors f ON f.id = sf.factor_id
+             WHERE sf.study_id = ?1 AND sf.status = 'accepted' AND f.kind = 'expr'
+               AND f.id > ?2
+             ORDER BY f.id ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![study_id, after_id, limit as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn load_factor_exprs_by_ids(
+        &self,
+        study_id: i64,
+        ids: &[i64],
+    ) -> Result<std::collections::BTreeMap<i64, String>> {
+        let mut out = std::collections::BTreeMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(out);
+        };
+        let mut unique: Vec<i64> = ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        unique.sort_unstable();
+        for chunk in unique.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT f.id, f.expr_toml
+                 FROM study_factors sf
+                 JOIN factors f ON f.id = sf.factor_id
+                 WHERE sf.study_id = ?1 AND f.kind = 'expr' AND f.id IN ({placeholders})"
+            ))?;
+            stmt.raw_bind_parameter(1, study_id)?;
+            for (idx, id) in chunk.iter().enumerate() {
+                stmt.raw_bind_parameter(idx + 2, id)?;
+            }
+            let mut rows = stmt.raw_query();
+            while let Some(row) = rows.next()? {
+                out.insert(row.get(0)?, row.get(1)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn max_accepted_expr_warmup_in_study(&self, study_id: i64) -> Result<usize> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(0);
+        };
+        let mut after_id = i64::MIN;
+        let mut missing_to_write: Vec<(String, i64)> = Vec::new();
+        loop {
+            let page: Vec<(i64, String, String)> = {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT f.id, f.expr_hash, f.expr_toml
+                     FROM study_factors sf
+                     JOIN factors f ON f.id = sf.factor_id
+                     LEFT JOIN factor_expr_analysis a
+                       ON a.expr_hash = f.expr_hash AND a.analysis_version = ?2
+                     WHERE sf.study_id = ?1 AND sf.status = 'accepted' AND f.kind = 'expr'
+                       AND f.id > ?3 AND a.warmup_days IS NULL
+                     ORDER BY f.id ASC
+                     LIMIT 256",
+                )?;
+                stmt.query_map(params![study_id, EXPR_ANALYSIS_VERSION, after_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if page.is_empty() {
+                break;
+            }
+            for (id, expr_hash, expr_toml) in page {
+                after_id = id;
+                let spec = FactorSpec::parse_toml(&expr_toml).map_err(FactorStoreError::Factor)?;
+                let checked = check_factor(&spec).map_err(FactorStoreError::Factor)?;
+                missing_to_write.push((expr_hash, checked.warmup_days as i64));
+            }
+        }
+        drop(conn);
+        if !missing_to_write.is_empty() {
+            self.write_tx(|tx| {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO factor_expr_analysis(expr_hash, analysis_version, warmup_days)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(expr_hash, analysis_version) DO UPDATE SET warmup_days = excluded.warmup_days",
+                )?;
+                for (expr_hash, warmup_days) in &missing_to_write {
+                    stmt.execute(params![expr_hash, EXPR_ANALYSIS_VERSION, warmup_days])?;
+                }
+                Ok(())
+            })?;
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(0);
+        };
+        let max_warmup: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(a.warmup_days), 0)
+             FROM study_factors sf
+             JOIN factors f ON f.id = sf.factor_id
+             JOIN factor_expr_analysis a
+               ON a.expr_hash = f.expr_hash AND a.analysis_version = ?2
+             WHERE sf.study_id = ?1 AND sf.status = 'accepted' AND f.kind = 'expr'",
+            params![study_id, EXPR_ANALYSIS_VERSION],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(max_warmup.max(0)).unwrap_or(0))
     }
     pub fn get_factor(&self, target: &str) -> Result<FactorRecord> {
         self.get_factor_in_study(None, target)

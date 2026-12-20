@@ -247,6 +247,315 @@ pub fn screen_bucket_key(
     format!("{domain}:{fp_config_hash}#shard{shard_id}of{total_shards}")
 }
 
+pub const DEFAULT_SCREEN_SHARDS: usize = 16;
+
+pub fn screen_shard_index(id: i64, total: usize) -> usize {
+    id.rem_euclid(total.max(1) as i64) as usize
+}
+
+pub fn compute_screen_shard_revision<'a>(
+    fp_config_hash: &str,
+    shard_idx: usize,
+    total_shards: usize,
+    entries: impl IntoIterator<Item = (i64, Option<&'a str>)>,
+) -> u64 {
+    let mut digest = Sha256::new();
+    digest.update(fp_config_hash.as_bytes());
+    digest.update((shard_idx as u64).to_le_bytes());
+    digest.update((total_shards as u64).to_le_bytes());
+    for (id, blob_sha256) in entries {
+        digest.update(id.to_le_bytes());
+        if let Some(sha) = blob_sha256 {
+            digest.update(sha.as_bytes());
+        }
+    }
+    u64::from_le_bytes(digest.finalize()[..8].try_into().unwrap()).max(1)
+}
+
+pub fn execute_screen_stream_via<F>(
+    mut exec: F,
+    req: LogicalScreenRequest,
+    provider: &dyn ScreenShardProvider,
+    stop: &AtomicBool,
+    on_chunk: &mut ScreenChunkCallback<'_>,
+) -> Result<(), ProtoError>
+where
+    F: FnMut(ComputeRequest, &AtomicBool) -> Result<ComputeResponse, ProtoError>,
+{
+    let cand_ranges =
+        slice_screen_candidates(&req.candidates, &req.candidate_blobs, SCREEN_BLOB_BUDGET)?;
+    for (range_idx, cand_range) in cand_ranges.iter().cloned().enumerate() {
+        let cand_slice = &req.candidates[cand_range.clone()];
+        let cand_bytes = cand_slice.iter().try_fold(0usize, |acc, item| {
+            let len = item
+                .fingerprint
+                .data
+                .bytes(&req.candidate_blobs)?
+                .len()
+                .max(item.fingerprint.expanded_len()?);
+            acc.checked_add(len).ok_or(ProtoError::TooLarge)
+        })?;
+        let rep_budget = SCREEN_BLOB_BUDGET.saturating_sub(cand_bytes);
+        if rep_budget == 0 {
+            return Err(ProtoError::TooLarge);
+        }
+        for (shard_pos, shard) in req.shards.iter().enumerate() {
+            if stop.load(Ordering::Acquire) {
+                return Err(ProtoError::Cancelled);
+            }
+            let key = screen_bucket_key(
+                &req.domain,
+                &req.fp_config_hash,
+                shard.shard_id,
+                shard.total_shards,
+            );
+            let mut intra_owner = req.include_intra_candidates && shard_pos == 0;
+            // Attempt warm bucket probe or single-frame delta when a credible base revision exists.
+            let mut sent_bucket = false;
+            if let Some(base_rev) = shard.probe_base_revision.filter(|&r| r != 0)
+                && let Some(delta) = if base_rev == shard.target_revision {
+                    Some(ScreenShardDelta {
+                        base_revision: base_rev,
+                        added_ids: Vec::new(),
+                        removed_ids: Vec::new(),
+                    })
+                } else {
+                    provider.delta_for(shard.shard_id, base_rev)
+                }
+            {
+                let delta_ok = if delta.added_ids.is_empty() {
+                    Some(ScreenRepChunk::default())
+                } else {
+                    match provider.load_reps(&delta.added_ids, rep_budget, rep_budget, stop) {
+                        Ok((consumed, chunk)) if consumed == delta.added_ids.len() => Some(chunk),
+                        Ok(_) | Err(ProtoError::TooLarge) => None,
+                        Err(e) => return Err(e),
+                    }
+                };
+                if let Some(mut chunk) = delta_ok {
+                    let candidates =
+                        append_candidate_slice(cand_slice, &req.candidate_blobs, &mut chunk.blobs)?;
+                    let batch = CurateScreenBatch {
+                        bucket_key: Some(key.clone()),
+                        include_intra_candidates: intra_owner,
+                        scope: ScreenScope::Bucket,
+                        fp_config_hash: req.fp_config_hash.clone(),
+                        threshold: req.threshold,
+                        fp: req.fp.clone(),
+                        base_revision: base_rev,
+                        new_revision: shard.target_revision,
+                        representative_count: shard.representative_count,
+                        added_reps: chunk.reps,
+                        removed_rep_ids: delta.removed_ids,
+                        candidates,
+                        blobs: chunk.blobs,
+                    };
+                    match exec(ComputeRequest::CurateScreen(batch), stop)? {
+                        ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
+                            comparisons,
+                            matches,
+                        }) => {
+                            if matches.len() != cand_slice.len() {
+                                return Err(ProtoError::Invalid("curation screen response"));
+                            }
+                            if on_chunk(LogicalScreenChunk {
+                                shard_id: shard.shard_id,
+                                target_revision: shard.target_revision,
+                                candidate_range: cand_range.clone(),
+                                comparisons,
+                                matches,
+                            })? == StreamDecision::Stop
+                            {
+                                return Ok(());
+                            }
+                            sent_bucket = true;
+                        }
+                        ComputeResponse::CurationScreened(CurateScreenOutput::NeedsFullSync) => {}
+                        _ => return Err(ProtoError::Invalid("curation screen response")),
+                    }
+                }
+            }
+            if sent_bucket {
+                continue;
+            }
+            let ids = provider.full_ids(shard.shard_id, 0..shard.representative_count)?;
+            let mut offset = 0usize;
+            let mut base_rev = 0u64;
+            if ids.is_empty() {
+                let mut blobs = Vec::new();
+                let candidates =
+                    append_candidate_slice(cand_slice, &req.candidate_blobs, &mut blobs)?;
+                let batch = CurateScreenBatch {
+                    bucket_key: Some(key),
+                    include_intra_candidates: intra_owner,
+                    scope: ScreenScope::Frame,
+                    fp_config_hash: req.fp_config_hash.clone(),
+                    threshold: req.threshold,
+                    fp: req.fp.clone(),
+                    base_revision: 0,
+                    new_revision: shard.target_revision,
+                    representative_count: 0,
+                    added_reps: Vec::new(),
+                    removed_rep_ids: Vec::new(),
+                    candidates,
+                    blobs,
+                };
+                match exec(ComputeRequest::CurateScreen(batch), stop)? {
+                    ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
+                        comparisons,
+                        matches,
+                    }) if matches.len() == cand_slice.len() => {
+                        if on_chunk(LogicalScreenChunk {
+                            shard_id: shard.shard_id,
+                            target_revision: shard.target_revision,
+                            candidate_range: cand_range.clone(),
+                            comparisons,
+                            matches,
+                        })? == StreamDecision::Stop
+                        {
+                            return Ok(());
+                        }
+                    }
+                    _ => return Err(ProtoError::Invalid("curation screen response")),
+                }
+                continue;
+            }
+            while offset < ids.len() {
+                if stop.load(Ordering::Acquire) {
+                    return Err(ProtoError::Cancelled);
+                }
+                let (consumed, mut chunk) =
+                    provider.load_reps(&ids[offset..], rep_budget, rep_budget, stop)?;
+                if consumed == 0 {
+                    return Err(ProtoError::TooLarge);
+                }
+                let last = offset + consumed >= ids.len();
+                let new_rev = if shard.target_revision == 0 {
+                    0
+                } else if last {
+                    shard.target_revision
+                } else {
+                    partial_screen_revision(base_rev, shard.target_revision, &chunk.reps)
+                };
+                let candidates =
+                    append_candidate_slice(cand_slice, &req.candidate_blobs, &mut chunk.blobs)?;
+                let batch = CurateScreenBatch {
+                    bucket_key: Some(key.clone()),
+                    include_intra_candidates: intra_owner,
+                    scope: ScreenScope::Frame,
+                    fp_config_hash: req.fp_config_hash.clone(),
+                    threshold: req.threshold,
+                    fp: req.fp.clone(),
+                    base_revision: if shard.target_revision == 0 {
+                        0
+                    } else {
+                        base_rev
+                    },
+                    new_revision: new_rev,
+                    representative_count: consumed,
+                    added_reps: chunk.reps,
+                    removed_rep_ids: Vec::new(),
+                    candidates,
+                    blobs: chunk.blobs,
+                };
+                intra_owner = false;
+                match exec(ComputeRequest::CurateScreen(batch), stop)? {
+                    ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
+                        comparisons,
+                        matches,
+                    }) if matches.len() == cand_slice.len() => {
+                        base_rev = new_rev;
+                        offset += consumed;
+                        if on_chunk(LogicalScreenChunk {
+                            shard_id: shard.shard_id,
+                            target_revision: shard.target_revision,
+                            candidate_range: cand_range.clone(),
+                            comparisons,
+                            matches,
+                        })? == StreamDecision::Stop
+                        {
+                            return Ok(());
+                        }
+                    }
+                    _ => return Err(ProtoError::Invalid("curation screen response")),
+                }
+            }
+        }
+        if req.include_intra_candidates && range_idx > 0 {
+            let prev_end = cand_range.start;
+            let mut prev_offset = 0usize;
+            while prev_offset < prev_end {
+                if stop.load(Ordering::Acquire) {
+                    return Err(ProtoError::Cancelled);
+                }
+                let mut used = 0usize;
+                let mut chunk_end = prev_offset;
+                while chunk_end < prev_end {
+                    let item = &req.candidates[chunk_end];
+                    let len = item
+                        .fingerprint
+                        .data
+                        .bytes(&req.candidate_blobs)?
+                        .len()
+                        .max(item.fingerprint.expanded_len()?);
+                    if chunk_end > prev_offset && used.saturating_add(len) > rep_budget {
+                        break;
+                    }
+                    if len > rep_budget {
+                        return Err(ProtoError::TooLarge);
+                    }
+                    used = used.saturating_add(len);
+                    chunk_end += 1;
+                }
+                let mut blobs = Vec::new();
+                let added_reps = append_candidate_slice(
+                    &req.candidates[prev_offset..chunk_end],
+                    &req.candidate_blobs,
+                    &mut blobs,
+                )?;
+                let candidates =
+                    append_candidate_slice(cand_slice, &req.candidate_blobs, &mut blobs)?;
+                let rep_count = chunk_end - prev_offset;
+                let batch = CurateScreenBatch {
+                    bucket_key: None,
+                    include_intra_candidates: false,
+                    scope: ScreenScope::Frame,
+                    fp_config_hash: req.fp_config_hash.clone(),
+                    threshold: req.threshold,
+                    fp: req.fp.clone(),
+                    base_revision: 0,
+                    new_revision: 0,
+                    representative_count: rep_count,
+                    added_reps,
+                    removed_rep_ids: Vec::new(),
+                    candidates,
+                    blobs,
+                };
+                match exec(ComputeRequest::CurateScreen(batch), stop)? {
+                    ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
+                        comparisons,
+                        matches,
+                    }) if matches.len() == cand_slice.len() => {
+                        if on_chunk(LogicalScreenChunk {
+                            shard_id: 0,
+                            target_revision: 0,
+                            candidate_range: cand_range.clone(),
+                            comparisons,
+                            matches,
+                        })? == StreamDecision::Stop
+                        {
+                            return Ok(());
+                        }
+                    }
+                    _ => return Err(ProtoError::Invalid("curation screen response")),
+                }
+                prev_offset = chunk_end;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn partial_screen_revision(base: u64, target: u64, reps: &[WireCurationRep]) -> u64 {
     let mut digest = Sha256::new();
     digest.update(b"curation-partial");
@@ -409,208 +718,13 @@ pub trait KernelBackend: AsKernelBackend {
         stop: &AtomicBool,
         on_chunk: &mut ScreenChunkCallback<'_>,
     ) -> Result<(), ProtoError> {
-        let cand_ranges =
-            slice_screen_candidates(&req.candidates, &req.candidate_blobs, SCREEN_BLOB_BUDGET)?;
-        for cand_range in cand_ranges {
-            let cand_slice = &req.candidates[cand_range.clone()];
-            let cand_bytes = cand_slice.iter().try_fold(0usize, |acc, item| {
-                let len = item
-                    .fingerprint
-                    .data
-                    .bytes(&req.candidate_blobs)?
-                    .len()
-                    .max(item.fingerprint.expanded_len()?);
-                acc.checked_add(len).ok_or(ProtoError::TooLarge)
-            })?;
-            let rep_budget = SCREEN_BLOB_BUDGET.saturating_sub(cand_bytes);
-            if rep_budget == 0 {
-                return Err(ProtoError::TooLarge);
-            }
-            for (shard_pos, shard) in req.shards.iter().enumerate() {
-                if stop.load(Ordering::Acquire) {
-                    return Err(ProtoError::Cancelled);
-                }
-                let key = screen_bucket_key(
-                    &req.domain,
-                    &req.fp_config_hash,
-                    shard.shard_id,
-                    shard.total_shards,
-                );
-                let mut intra_owner = req.include_intra_candidates && shard_pos == 0;
-                // Attempt warm bucket probe or single-frame delta when a credible base revision exists.
-                let mut sent_bucket = false;
-                if let Some(base_rev) = shard.probe_base_revision.filter(|&r| r != 0)
-                    && let Some(delta) = if base_rev == shard.target_revision {
-                        Some(ScreenShardDelta {
-                            base_revision: base_rev,
-                            added_ids: Vec::new(),
-                            removed_ids: Vec::new(),
-                        })
-                    } else {
-                        provider.delta_for(shard.shard_id, base_rev)
-                    }
-                {
-                    let delta_ok = if delta.added_ids.is_empty() {
-                        Some(ScreenRepChunk::default())
-                    } else {
-                        match provider.load_reps(&delta.added_ids, rep_budget, rep_budget, stop) {
-                            Ok((consumed, chunk)) if consumed == delta.added_ids.len() => {
-                                Some(chunk)
-                            }
-                            Ok(_) | Err(ProtoError::TooLarge) => None,
-                            Err(e) => return Err(e),
-                        }
-                    };
-                    if let Some(mut chunk) = delta_ok {
-                        let candidates = append_candidate_slice(
-                            cand_slice,
-                            &req.candidate_blobs,
-                            &mut chunk.blobs,
-                        )?;
-                        let batch = CurateScreenBatch {
-                            bucket_key: Some(key.clone()),
-                            include_intra_candidates: intra_owner,
-                            scope: ScreenScope::Bucket,
-                            fp_config_hash: req.fp_config_hash.clone(),
-                            threshold: req.threshold,
-                            fp: req.fp.clone(),
-                            base_revision: base_rev,
-                            new_revision: shard.target_revision,
-                            representative_count: shard.representative_count,
-                            added_reps: chunk.reps,
-                            removed_rep_ids: delta.removed_ids,
-                            candidates,
-                            blobs: chunk.blobs,
-                        };
-                        match self.execute_request(ComputeRequest::CurateScreen(batch), stop)? {
-                            ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
-                                comparisons,
-                                matches,
-                            }) => {
-                                if matches.len() != cand_slice.len() {
-                                    return Err(ProtoError::Invalid("curation screen response"));
-                                }
-                                if on_chunk(LogicalScreenChunk {
-                                    shard_id: shard.shard_id,
-                                    target_revision: shard.target_revision,
-                                    candidate_range: cand_range.clone(),
-                                    comparisons,
-                                    matches,
-                                })? == StreamDecision::Stop
-                                {
-                                    return Ok(());
-                                }
-                                sent_bucket = true;
-                            }
-                            ComputeResponse::CurationScreened(
-                                CurateScreenOutput::NeedsFullSync,
-                            ) => {}
-                            _ => return Err(ProtoError::Invalid("curation screen response")),
-                        }
-                    }
-                }
-                if sent_bucket {
-                    continue;
-                }
-                let ids = provider.full_ids(shard.shard_id, 0..shard.representative_count)?;
-                let mut offset = 0usize;
-                let mut base_rev = 0u64;
-                if ids.is_empty() {
-                    let mut blobs = Vec::new();
-                    let candidates =
-                        append_candidate_slice(cand_slice, &req.candidate_blobs, &mut blobs)?;
-                    let batch = CurateScreenBatch {
-                        bucket_key: Some(key),
-                        include_intra_candidates: intra_owner,
-                        scope: ScreenScope::Frame,
-                        fp_config_hash: req.fp_config_hash.clone(),
-                        threshold: req.threshold,
-                        fp: req.fp.clone(),
-                        base_revision: 0,
-                        new_revision: shard.target_revision,
-                        representative_count: 0,
-                        added_reps: Vec::new(),
-                        removed_rep_ids: Vec::new(),
-                        candidates,
-                        blobs,
-                    };
-                    match self.execute_request(ComputeRequest::CurateScreen(batch), stop)? {
-                        ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
-                            comparisons,
-                            matches,
-                        }) if matches.len() == cand_slice.len() => {
-                            if on_chunk(LogicalScreenChunk {
-                                shard_id: shard.shard_id,
-                                target_revision: shard.target_revision,
-                                candidate_range: cand_range.clone(),
-                                comparisons,
-                                matches,
-                            })? == StreamDecision::Stop
-                            {
-                                return Ok(());
-                            }
-                        }
-                        _ => return Err(ProtoError::Invalid("curation screen response")),
-                    }
-                    continue;
-                }
-                while offset < ids.len() {
-                    if stop.load(Ordering::Acquire) {
-                        return Err(ProtoError::Cancelled);
-                    }
-                    let (consumed, mut chunk) =
-                        provider.load_reps(&ids[offset..], rep_budget, rep_budget, stop)?;
-                    if consumed == 0 {
-                        return Err(ProtoError::TooLarge);
-                    }
-                    let last = offset + consumed >= ids.len();
-                    let new_rev = if last {
-                        shard.target_revision
-                    } else {
-                        partial_screen_revision(base_rev, shard.target_revision, &chunk.reps)
-                    };
-                    let candidates =
-                        append_candidate_slice(cand_slice, &req.candidate_blobs, &mut chunk.blobs)?;
-                    let batch = CurateScreenBatch {
-                        bucket_key: Some(key.clone()),
-                        include_intra_candidates: intra_owner,
-                        scope: ScreenScope::Frame,
-                        fp_config_hash: req.fp_config_hash.clone(),
-                        threshold: req.threshold,
-                        fp: req.fp.clone(),
-                        base_revision: base_rev,
-                        new_revision: new_rev,
-                        representative_count: consumed,
-                        added_reps: chunk.reps,
-                        removed_rep_ids: Vec::new(),
-                        candidates,
-                        blobs: chunk.blobs,
-                    };
-                    intra_owner = false;
-                    match self.execute_request(ComputeRequest::CurateScreen(batch), stop)? {
-                        ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
-                            comparisons,
-                            matches,
-                        }) if matches.len() == cand_slice.len() => {
-                            base_rev = new_rev;
-                            offset += consumed;
-                            if on_chunk(LogicalScreenChunk {
-                                shard_id: shard.shard_id,
-                                target_revision: shard.target_revision,
-                                candidate_range: cand_range.clone(),
-                                comparisons,
-                                matches,
-                            })? == StreamDecision::Stop
-                            {
-                                return Ok(());
-                            }
-                        }
-                        _ => return Err(ProtoError::Invalid("curation screen response")),
-                    }
-                }
-            }
-        }
-        Ok(())
+        execute_screen_stream_via(
+            |r, s| self.execute_request(r, s),
+            req,
+            provider,
+            stop,
+            on_chunk,
+        )
     }
 
     fn execute_exact_stream(

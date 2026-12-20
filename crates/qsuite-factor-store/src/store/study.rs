@@ -312,6 +312,9 @@ impl FactorStore {
     pub fn resolve_study_in(tx: &Connection, target: Option<&str>) -> Result<StudyRecord> {
         load_study(tx, Some(resolve_id(tx, target)?))
     }
+    pub fn get_study_in(tx: &Connection, id: i64) -> Result<StudyRecord> {
+        load_study(tx, Some(id))
+    }
 
     pub fn list_study_templates(&self) -> Result<Vec<StudyTemplateRecord>> {
         let mut conn = self.initialized_reader()?;

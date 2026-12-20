@@ -41,12 +41,8 @@ impl LibraryCoverageStats {
         Self::build_for_universe(records, exclude_market_specific_fields, "all-stock")
     }
 
-    pub fn build_for_universe(
-        records: &[FactorRecord],
-        exclude_market_specific_fields: bool,
-        universe: &str,
-    ) -> Self {
-        let mut stats = Self {
+    pub fn empty_for_universe(exclude_market_specific_fields: bool, universe: &str) -> Self {
+        Self {
             accepted_count: 0,
             field_usage: allowed_fields(exclude_market_specific_fields, is_etf_universe(universe))
                 .map(|field| (field.as_str().to_owned(), 0))
@@ -56,16 +52,28 @@ impl LibraryCoverageStats {
                 .filter(|&&op| op != Op::Pos)
                 .map(|op| (op.func_name().to_owned(), 0))
                 .collect(),
-        };
+        }
+    }
+
+    pub fn record_expr_toml(&mut self, expr_toml: &str) {
+        self.accepted_count += 1;
+        if let Ok(spec) = FactorSpec::parse_toml(expr_toml) {
+            self.count_spec(&spec);
+        }
+    }
+
+    pub fn build_for_universe(
+        records: &[FactorRecord],
+        exclude_market_specific_fields: bool,
+        universe: &str,
+    ) -> Self {
+        let mut stats = Self::empty_for_universe(exclude_market_specific_fields, universe);
         let mut seen_ids = HashSet::new();
         for record in records {
             if record.status != FactorStatus::Accepted || !seen_ids.insert(record.id) {
                 continue;
             }
-            stats.accepted_count += 1;
-            if let Ok(spec) = FactorSpec::parse_toml(&record.expr_toml) {
-                stats.count_spec(&spec);
-            }
+            stats.record_expr_toml(&record.expr_toml);
         }
         stats
     }

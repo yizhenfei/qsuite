@@ -1894,7 +1894,7 @@ impl KernelBackend for ClusterComputeBackend {
             result: Result<Vec<(u64, ComputeResponse)>, ProtoError>,
         }
 
-        for cand_range in cand_ranges {
+        for (range_idx, cand_range) in cand_ranges.iter().cloned().enumerate() {
             if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
                 return Err(ProtoError::Cancelled);
             }
@@ -2084,7 +2084,9 @@ impl KernelBackend for ClusterComputeBackend {
                             break;
                         };
                         state.set(None);
-                        let cacheable = !shards[pending_idx].force_passthrough && fits_cache;
+                        let cacheable = shards[pending_idx].shard.target_revision != 0
+                            && !shards[pending_idx].force_passthrough
+                            && fits_cache;
                         let attempt_id = cluster.next_id();
                         let s = &mut shards[pending_idx];
                         let is_intra_owner = intra_owner_shard == Some(s.shard.shard_id);
@@ -2623,6 +2625,95 @@ impl KernelBackend for ClusterComputeBackend {
                 // Early StreamDecision::Stop from on_chunk.
                 return Ok(());
             }
+            if req.include_intra_candidates && range_idx > 0 {
+                let prev_end = cand_range.start;
+                let mut prev_offset = 0usize;
+                while prev_offset < prev_end {
+                    if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+                        return Err(ProtoError::Cancelled);
+                    }
+                    let mut used = 0usize;
+                    let mut chunk_end = prev_offset;
+                    while chunk_end < prev_end {
+                        let item = &req.candidates[chunk_end];
+                        let len = item
+                            .fingerprint
+                            .data
+                            .bytes(&req.candidate_blobs)?
+                            .len()
+                            .max(item.fingerprint.expanded_len()?);
+                        if chunk_end > prev_offset && used.saturating_add(len) > base_rep_budget {
+                            break;
+                        }
+                        if len > base_rep_budget {
+                            return Err(ProtoError::TooLarge);
+                        }
+                        used = used.saturating_add(len);
+                        chunk_end += 1;
+                    }
+                    let mut blobs = Vec::new();
+                    let added_reps = append_candidate_slice(
+                        &req.candidates[prev_offset..chunk_end],
+                        &req.candidate_blobs,
+                        &mut blobs,
+                    )?;
+                    let candidates =
+                        append_candidate_slice(cand_slice, &req.candidate_blobs, &mut blobs)?;
+                    let rep_count = chunk_end - prev_offset;
+                    let batch = CurateScreenBatch {
+                        bucket_key: None,
+                        include_intra_candidates: false,
+                        scope: ScreenScope::Frame,
+                        fp_config_hash: req.fp_config_hash.clone(),
+                        threshold: req.threshold,
+                        fp: req.fp.clone(),
+                        base_revision: 0,
+                        new_revision: 0,
+                        representative_count: rep_count,
+                        added_reps,
+                        removed_rep_ids: Vec::new(),
+                        candidates,
+                        blobs,
+                    };
+                    let input = Arc::new(Input::new(
+                        ComputeRequest::CurateScreen(batch),
+                        self.dispatch.manifest.clone(),
+                    )?);
+                    let mut dispatch = self.dispatch.clone();
+                    let mut cancel = self.cancel.clone();
+                    let (_, mut results) = handle.block_on(async {
+                        tokio::select! {
+                            biased;
+                            Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                            out = dispatch.run(input, None, Some(group_id), None, None) => out,
+                        }
+                    })?;
+                    let Some((id, resp)) = results.pop() else {
+                        return Err(ProtoError::Invalid("missing screen response"));
+                    };
+                    let mut best = 0;
+                    self.observe_response(id, &resp, &mut best);
+                    match resp {
+                        ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
+                            comparisons,
+                            matches,
+                        }) if matches.len() == cand_slice.len() => {
+                            if on_chunk(LogicalScreenChunk {
+                                shard_id: 0,
+                                target_revision: 0,
+                                candidate_range: cand_range.clone(),
+                                comparisons,
+                                matches,
+                            })? == StreamDecision::Stop
+                            {
+                                return Ok(());
+                            }
+                        }
+                        _ => return Err(ProtoError::Invalid("curation screen response")),
+                    }
+                    prev_offset = chunk_end;
+                }
+            }
         }
         Ok(())
     }
@@ -2751,6 +2842,17 @@ impl ComputeBackend for ClusterComputeBackend {
         on_chunk: &mut dyn FnMut(RefreshFingerprintsOutput) -> Result<(), qsuite_mining::LlmError>,
     ) -> Result<(), qsuite_mining::LlmError> {
         qsuite_mining::stream_kernel_refresh_fingerprints(self, req, stop, on_chunk)
+    }
+    fn execute_screen_stream(
+        &mut self,
+        req: LogicalScreenRequest,
+        provider: &dyn ScreenShardProvider,
+        stop: &AtomicBool,
+        on_chunk: &mut ScreenChunkCallback<'_>,
+    ) -> Result<(), qsuite_mining::LlmError> {
+        Ok(<Self as KernelBackend>::execute_screen_stream(
+            self, req, provider, stop, on_chunk,
+        )?)
     }
     fn execute(
         &mut self,

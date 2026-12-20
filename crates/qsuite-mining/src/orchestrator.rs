@@ -1,31 +1,37 @@
-use crate::index::StudyIndex;
+use crate::screen::{
+    MiningScreenLibrary, MiningShardProvider, RawCandidateFingerprint, RecheckShardProvider,
+    SupplyGuard,
+};
 use crate::*;
+#[cfg(any(test, feature = "test-support"))]
 use qsuite_data_engine::DataEngine;
 #[cfg(test)]
 use qsuite_eval::FactorEvalRunTiming;
-use qsuite_eval::{
-    BatchPoolStats, ComputePool, DedupPanelCache, EvalConfig, FactorEvalReport, FactorFingerprint,
-    FingerprintConfig, PreparedFingerprint, default_compute_threads, screen_prepared,
-    screen_prepared_batch,
-};
+use qsuite_eval::{BatchPoolStats, EvalConfig, FactorEvalReport, FingerprintConfig};
+#[cfg(any(test, feature = "test-support"))]
+use qsuite_eval::{ComputePool, DedupPanelCache, default_compute_threads};
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
 use qsuite_worker_proto::{
-    CandidateTiming, ComputeFingerprintsBatch, ContextMeta, DedupCandidateSpec,
-    EphemeralPanelStash, EvalCandidateItem, EvalCandidatesBatch, ExactDedupBatch, ExactDedupOutput,
-    FinalizeRoundBatch, KernelSession, PortfolioPair, WorkerTelemetry,
+    CandidateTiming, ComputeFingerprintsBatch, ComputeKind, ContextMeta, DedupCandidateSpec,
+    EvalCandidateItem, EvalCandidatesBatch, ExactDedupBatch, ExactDedupOutput, FinalizeRoundBatch,
+    LogicalScreenRequest, PortfolioPair, StreamDecision, WireCurationRep, WorkerTelemetry,
 };
 pub use qsuite_worker_proto::{
     DataEnginePerf, DedupBreakdownPerf, EvalBreakdownPerf, OpPerf, SlowCandidatePerf,
 };
+#[cfg(any(test, feature = "test-support"))]
+use qsuite_worker_proto::{EphemeralPanelStash, KernelSession};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_CONSECUTIVE_PARSE_ERRORS: usize = 3;
+const ACCEPTED_SCAN_PAGE: usize = 256;
+const MAX_GENERATION_RETRIES: usize = 8;
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryPerf {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,35 +76,6 @@ impl RoundTiming {
         self.dedup_ms = self.dedup_ms.saturating_add(other.dedup_ms);
         self.repairs = self.repairs.saturating_add(other.repairs);
     }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_proc_status_memory(text: &str) -> Option<MemoryPerf> {
-    let mib = |key: &str| {
-        let mut parts = text
-            .lines()
-            .find_map(|line| line.strip_prefix(key))?
-            .split_whitespace();
-        let kb = parts.next()?.parse::<u64>().ok()?;
-        (parts.next() == Some("kB")).then_some(kb / 1024)
-    };
-    Some(MemoryPerf {
-        field_cache_mb: None,
-        rss_mb: mib("VmRSS:")?,
-        hwm_mb: mib("VmHWM:"),
-        dedup_panel_cache_mb: None,
-        dedup_panel_cache_entries: None,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn sample_process_memory() -> Option<MemoryPerf> {
-    parse_proc_status_memory(&std::fs::read_to_string("/proc/self/status").ok()?)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn sample_process_memory() -> Option<MemoryPerf> {
-    None
 }
 
 #[derive(Default)]
@@ -257,19 +234,23 @@ pub struct MineRunSummary {
 
 pub struct MineOrchestrator<'a> {
     study_id: Option<i64>,
-    engine: RefCell<DataEngine>,
     backend: RefCell<Option<Box<dyn ComputeBackend + 'a>>>,
-    index: Arc<FingerprintIndex>,
     factor_store: &'a FactorStore,
     config: MineConfig,
     raw_config_toml: String,
     stop_flag: Arc<AtomicBool>,
     drain_flag: Arc<AtomicBool>,
-    max_eval_concurrency: usize,
-    memory_budget: Option<&'a MiningMemory>,
-    pool: Option<&'a ComputePool>,
-    panel_cache: Option<&'a DedupPanelCache>,
     log: Option<&'a dyn Fn(String)>,
+    #[cfg(any(test, feature = "test-support"))]
+    local_engine: RefCell<Option<DataEngine>>,
+    #[cfg(any(test, feature = "test-support"))]
+    max_eval_concurrency: usize,
+    #[cfg(any(test, feature = "test-support"))]
+    memory_budget: Option<&'a MiningMemory>,
+    #[cfg(any(test, feature = "test-support"))]
+    pool: Option<&'a ComputePool>,
+    #[cfg(any(test, feature = "test-support"))]
+    panel_cache: Option<&'a DedupPanelCache>,
 }
 
 #[derive(Default)]
@@ -302,12 +283,8 @@ impl RoundPerf {
         timing.data_engine = Some(self.engine);
         timing.eval_breakdown = Some(self.eval.finish());
         timing.dedup_breakdown = Some(self.dedup);
-        timing.memory = sample_process_memory().map(|mut mem| {
-            mem.field_cache_mb = Some(field_cache_mb);
-            mem.dedup_panel_cache_mb = Some(cache_mb);
-            mem.dedup_panel_cache_entries = Some(cache_entries);
-            mem
-        });
+        let _ = (field_cache_mb, cache_mb, cache_entries);
+        timing.memory = None;
     }
 }
 fn dedup_key(checked: &CheckedFactor, auto_flip_sign: bool) -> &str {
@@ -360,8 +337,9 @@ struct MiningSession<'a> {
     perf: RoundPerf,
     backend: &'a mut dyn ComputeBackend,
     stop: &'a AtomicBool,
-    index: Arc<Mutex<StudyIndex>>,
-    seen_epoch: u64,
+    seen_generation: i64,
+    accepted_meta: BTreeMap<i64, (String, usize)>,
+    screen_lib: MiningScreenLibrary,
     portfolios: BTreeMap<i64, PortfolioPair>,
     corrs: HashMap<(usize, usize), f64>,
     invalidated: Vec<i64>,
@@ -369,10 +347,8 @@ struct MiningSession<'a> {
     eval: EvalConfig,
     fp: FingerprintConfig,
     context: Option<ContextMeta>,
-    fingerprints: Vec<(i64, Arc<PreparedFingerprint>)>,
     round_accepted: HashMap<usize, (String, i64)>,
     round_fields: FieldSet,
-    accepted: Vec<FactorRecord>,
     hashes: HistoryMatches,
 }
 
@@ -430,7 +406,7 @@ struct QualityEvaluation {
     verdict: QualityVerdict,
     health: qsuite_eval::SignalHealthSummary,
     universe_avg: f64,
-    fingerprint: Option<FactorFingerprint>,
+    fingerprint: Option<RawCandidateFingerprint>,
 }
 
 struct PendingCandidate {
@@ -523,6 +499,63 @@ fn legacy_feedback(
 
 impl<'a> MineOrchestrator<'a> {
     pub fn new(
+        factor_store: &'a FactorStore,
+        config: MineConfig,
+        raw_config_toml: String,
+        stop_flag: Arc<AtomicBool>,
+        backend: impl ComputeBackend + 'a,
+    ) -> Self {
+        Self {
+            study_id: None,
+            backend: RefCell::new(Some(Box::new(backend))),
+            factor_store,
+            config,
+            raw_config_toml,
+            stop_flag,
+            drain_flag: Arc::new(AtomicBool::new(false)),
+            log: None,
+            #[cfg(any(test, feature = "test-support"))]
+            local_engine: RefCell::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            max_eval_concurrency: default_compute_threads(),
+            #[cfg(any(test, feature = "test-support"))]
+            memory_budget: None,
+            #[cfg(any(test, feature = "test-support"))]
+            pool: None,
+            #[cfg(any(test, feature = "test-support"))]
+            panel_cache: None,
+        }
+    }
+
+    pub fn for_dry_run(
+        factor_store: &'a FactorStore,
+        config: MineConfig,
+        raw_config_toml: String,
+    ) -> Self {
+        Self {
+            study_id: None,
+            backend: RefCell::new(None),
+            factor_store,
+            config,
+            raw_config_toml,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            drain_flag: Arc::new(AtomicBool::new(false)),
+            log: None,
+            #[cfg(any(test, feature = "test-support"))]
+            local_engine: RefCell::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            max_eval_concurrency: default_compute_threads(),
+            #[cfg(any(test, feature = "test-support"))]
+            memory_budget: None,
+            #[cfg(any(test, feature = "test-support"))]
+            pool: None,
+            #[cfg(any(test, feature = "test-support"))]
+            panel_cache: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_local_engine(
         engine: impl Into<DataEngine>,
         factor_store: &'a FactorStore,
         config: MineConfig,
@@ -531,31 +564,24 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             study_id: None,
-            engine: RefCell::new(engine.into()),
             backend: RefCell::new(None),
-            index: Arc::new(FingerprintIndex::default()),
             factor_store,
             config,
             raw_config_toml,
             stop_flag,
             drain_flag: Arc::new(AtomicBool::new(false)),
+            log: None,
+            local_engine: RefCell::new(Some(engine.into())),
             max_eval_concurrency: default_compute_threads(),
             memory_budget: None,
             pool: None,
             panel_cache: None,
-            log: None,
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_compute_backend(mut self, backend: impl ComputeBackend + 'a) -> Self {
         self.backend = RefCell::new(Some(Box::new(backend)));
-        self
-    }
-    pub fn with_shared_fingerprint_index(self, index: &Arc<FingerprintIndex>) -> Self {
-        self.with_fingerprint_index(index.clone())
-    }
-    pub fn with_fingerprint_index(mut self, index: Arc<FingerprintIndex>) -> Self {
-        self.index = index;
         self
     }
     pub fn with_study_id(self, study_id: i64) -> Self {
@@ -567,16 +593,19 @@ impl<'a> MineOrchestrator<'a> {
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_dedup_panel_cache(mut self, cache: &'a DedupPanelCache) -> Self {
         self.panel_cache = Some(cache);
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_memory_budget(mut self, memory: &'a MiningMemory) -> Self {
         self.memory_budget = Some(memory);
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_compute_pool(mut self, pool: &'a ComputePool) -> Self {
         self.pool = Some(pool);
         self
@@ -591,6 +620,7 @@ impl<'a> MineOrchestrator<'a> {
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_max_eval_concurrency(mut self, n: usize) -> Self {
         self.max_eval_concurrency = n.max(1);
         self
@@ -613,11 +643,6 @@ impl<'a> MineOrchestrator<'a> {
         self.raw_config_toml.clone()
     }
 
-    fn accepted(&self, study_id: i64) -> Result<Vec<FactorRecord>, LlmError> {
-        Ok(self
-            .factor_store
-            .list_accepted_expressions_in_study(study_id)?)
-    }
     fn crowded_list(&self, study_id: i64) -> Result<Vec<SanitizedCrowdedEntry>, LlmError> {
         Ok(self
             .factor_store
@@ -649,13 +674,27 @@ impl<'a> MineOrchestrator<'a> {
             .collect())
     }
 
-    fn opening_prompt(&self, study_id: i64, accepted: &[FactorRecord]) -> Result<String, LlmError> {
+    fn opening_prompt(&self, study_id: i64) -> Result<String, LlmError> {
         let llm = &self.config.llm;
-        let coverage = LibraryCoverageStats::build_for_universe(
-            accepted,
+        let mut coverage = LibraryCoverageStats::empty_for_universe(
             llm.exclude_market_specific_fields,
             &self.config.eval.universe,
         );
+        let mut after_id = i64::MIN;
+        loop {
+            let page = self.factor_store.scan_accepted_expr_page(
+                study_id,
+                after_id,
+                ACCEPTED_SCAN_PAGE,
+            )?;
+            if page.is_empty() {
+                break;
+            }
+            for (id, expr_toml) in page {
+                after_id = id;
+                coverage.record_expr_toml(&expr_toml);
+            }
+        }
         Ok(build_opening_user_prompt(
             llm.batch_size,
             llm.extra_prompt.as_deref(),
@@ -676,7 +715,7 @@ impl<'a> MineOrchestrator<'a> {
                 &self.config.window_probe,
                 &self.config.eval.universe,
             ),
-            self.opening_prompt(study.id, &self.accepted(study.id)?)?,
+            self.opening_prompt(study.id)?,
         ))
     }
 
@@ -737,7 +776,9 @@ impl<'a> MineOrchestrator<'a> {
         }
         self.config.validate()?;
         let mut backend = self.backend.borrow_mut();
-        let mut data = self.engine.borrow_mut();
+        #[cfg(any(test, feature = "test-support"))]
+        let mut local_data = self.local_engine.borrow_mut();
+        #[cfg(any(test, feature = "test-support"))]
         let stash = EphemeralPanelStash::default();
         let config_hash = self.config.config_hash();
         let mut run = match existing {
@@ -770,39 +811,55 @@ impl<'a> MineOrchestrator<'a> {
         let result: Result<&str, LlmError> = (|| {
             save_run(store, &run, usage)?;
             let dedup_gate = &self.config.dedup_gate;
+            #[cfg(any(test, feature = "test-support"))]
             let local_pool;
+            #[cfg(any(test, feature = "test-support"))]
             let local_cache;
+            #[cfg(any(test, feature = "test-support"))]
             let curation;
+            #[cfg(any(test, feature = "test-support"))]
             let mut local;
             let compute: &mut dyn ComputeBackend = match &mut *backend {
                 Some(b) => b.as_mut(),
                 None => {
-                    let pool = match self.pool {
-                        Some(pool) => pool,
-                        None => {
-                            local_pool = ComputePool::new(self.max_eval_concurrency);
-                            &local_pool
-                        }
-                    };
-                    let panel_cache = match self.panel_cache {
-                        Some(cache) => cache,
-                        None => {
-                            local_cache = DedupPanelCache::default();
-                            &local_cache
-                        }
-                    };
-                    curation = Default::default();
-                    local = KernelSession {
-                        lgbm_library_path: None,
-                        data: &mut data,
-                        pool,
-                        broker: None,
-                        panel_cache,
-                        stash: &stash,
-                        curation: &curation,
-                        memory: self.memory_budget,
-                    };
-                    &mut local
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        let data = local_data.as_mut().ok_or_else(|| {
+                            LlmError::Config("mining orchestrator missing compute backend".into())
+                        })?;
+                        let pool = match self.pool {
+                            Some(pool) => pool,
+                            None => {
+                                local_pool = ComputePool::new(self.max_eval_concurrency);
+                                &local_pool
+                            }
+                        };
+                        let panel_cache = match self.panel_cache {
+                            Some(cache) => cache,
+                            None => {
+                                local_cache = DedupPanelCache::default();
+                                &local_cache
+                            }
+                        };
+                        curation = Default::default();
+                        local = KernelSession {
+                            lgbm_library_path: None,
+                            data,
+                            pool,
+                            broker: None,
+                            panel_cache,
+                            stash: &stash,
+                            curation: &curation,
+                            memory: self.memory_budget,
+                        };
+                        &mut local
+                    }
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    {
+                        return Err(LlmError::Config(
+                            "mining orchestrator missing compute backend".into(),
+                        ));
+                    }
                 }
             };
             let mut session = MiningSession {
@@ -811,8 +868,9 @@ impl<'a> MineOrchestrator<'a> {
                 perf: RoundPerf::default(),
                 backend: compute,
                 stop: &self.stop_flag,
-                index: self.index.study(study.id),
-                seen_epoch: 0,
+                seen_generation: store.study_accepted_generation(study.id)?,
+                accepted_meta: BTreeMap::new(),
+                screen_lib: MiningScreenLibrary::default(),
                 portfolios: Default::default(),
                 corrs: Default::default(),
                 cleanup: Default::default(),
@@ -824,8 +882,6 @@ impl<'a> MineOrchestrator<'a> {
                     low_coverage_fallback: dedup_gate.low_coverage_fallback,
                 },
                 context: None,
-                fingerprints: Vec::new(),
-                accepted: self.accepted(study.id)?,
                 round_accepted: HashMap::new(),
                 round_fields: FieldSet::new(),
                 hashes: HashMap::new(),
@@ -872,7 +928,7 @@ impl<'a> MineOrchestrator<'a> {
             let mut save_opening = persisted_opening.is_none();
             let opening = match persisted_opening {
                 Some(opening) => opening,
-                None => self.opening_prompt(study.id, &session.accepted)?,
+                None => self.opening_prompt(study.id)?,
             };
             let batch_size = llm.batch_size;
             let system = build_system_prompt(
@@ -1019,7 +1075,7 @@ impl<'a> MineOrchestrator<'a> {
                             Err(error) => {
                                 consecutive_parse_errors += 1;
                                 let line = format!(
-                                    "[qworker] round {} parse error ({}/{}): {error}",
+                                    "[mining] round {} parse error ({}/{}): {error}",
                                     round.round_no,
                                     consecutive_parse_errors,
                                     MAX_CONSECUTIVE_PARSE_ERRORS
@@ -1116,6 +1172,7 @@ impl<'a> MineOrchestrator<'a> {
                     })
                     .max();
                 let admission = Instant::now();
+                #[cfg(any(test, feature = "test-support"))]
                 let permit = if let (Some(_), Some(budget)) = (warmup, self.memory_budget) {
                     let Some(permit) = budget.acquire(&self.stop_flag) else {
                         return Ok("stop_requested");
@@ -1124,20 +1181,48 @@ impl<'a> MineOrchestrator<'a> {
                 } else {
                     None
                 };
+                #[cfg(not(any(test, feature = "test-support")))]
+                let permit: Option<()> = None;
                 let wait_ms = elapsed_ms(admission);
-                let mut context_error = warmup.and_then(|days| {
-                    timed(&mut round.timing.ctx_ms, || session.prepare(store, days)).err()
-                });
-                if warmup.is_some() && context_error.is_none() {
-                    context_error = timed(&mut round.timing.eval_ms, || {
-                        session.evaluate_candidates(&mut staged, offset, &self.config.quality_gate)
-                    })
-                    .err();
-                }
+                let mut context_error = if let Some(days) = warmup {
+                    let max_accepted_warmup = timed(&mut round.timing.ctx_ms, || {
+                        store.max_accepted_expr_warmup_in_study(session.study_id)
+                    });
+                    match max_accepted_warmup {
+                        Ok(hist_days) => {
+                            let target_warmup = days
+                                .max(hist_days)
+                                .max(session.context.as_ref().map_or(0, |m| m.warmup_days));
+                            if session
+                                .context
+                                .as_ref()
+                                .is_some_and(|m| target_warmup > m.warmup_days)
+                            {
+                                session.context = None;
+                                session.screen_lib.reset();
+                            }
+                            timed(&mut round.timing.eval_ms, || {
+                                session.evaluate_candidates(
+                                    &mut staged,
+                                    offset,
+                                    target_warmup,
+                                    &self.config.quality_gate,
+                                )
+                            })
+                            .err()
+                        }
+                        Err(e) => Some(e.into()),
+                    }
+                } else {
+                    None
+                };
                 if self.stop_flag.load(Ordering::Relaxed) {
                     session.round_fields = FieldSet::new();
                     session.finalize()?;
+                    #[cfg(any(test, feature = "test-support"))]
                     drop(permit);
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    let _ = permit;
                     return Ok("stop_requested");
                 }
                 if context_error.is_none() {
@@ -1193,12 +1278,16 @@ impl<'a> MineOrchestrator<'a> {
                 }
                 session.round_fields = FieldSet::new();
                 session.finalize()?;
+                #[cfg(any(test, feature = "test-support"))]
                 if let Some(budget) = self.memory_budget {
                     let mut stats = budget.snapshot();
                     stats.wait_ms = wait_ms;
 
                     round.timing.memory_control = Some(stats);
                 }
+                #[cfg(not(any(test, feature = "test-support")))]
+                let _ = (wait_ms, permit);
+                #[cfg(any(test, feature = "test-support"))]
                 drop(permit);
                 if stopped_mid_round
                     || (round.generated > 0
@@ -1418,76 +1507,9 @@ impl<'a> MineOrchestrator<'a> {
             health,
         } = evaluation.expect("evaluated candidate")?;
         let dedup_gate = &self.config.dedup_gate;
-        let dedup_start = Instant::now();
-        let index = session.index.clone();
-        let mut seen = session.seen_epoch;
-        let mut state = loop {
-            let state = index.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(fp) = &fingerprint else {
-                break state;
-            };
-            if state.epoch == seen {
-                break state;
-            }
-            let delta = state
-                .since(seen)
-                .filter(|r| !session.round_accepted.values().any(|(_, id)| *id == r.id))
-                .cloned()
-                .collect::<Vec<_>>();
-            if delta.is_empty() {
-                break state;
-            }
-            seen = state.epoch;
-            drop(state);
-            let spec = DedupCandidateSpec {
-                candidate_pos: position.2,
-                expr_toml: expr_toml.clone(),
-                expr_hash: checked.expr_hash.clone(),
-                historical_suspect_ids: vec![],
-            };
-            conflicts.extend(session.recheck(store, dedup_gate, spec, fp, &delta)?);
-        };
-        conflicts.retain(|(id, _)| state.active.contains_key(id));
-        if dedup_gate.allow_replace || conflicts.is_empty() {
-            for pos in earlier {
-                if let Some((_, id)) = session.round_accepted.get(&pos)
-                    && state.active.contains_key(id)
-                {
-                    session.perf.dedup.coarse_hits += 1;
-                    let corr = *session
-                        .corrs
-                        .get(&(pos, position.2))
-                        .ok_or_else(|| LlmError::Parse("missing intra-round correlation".into()))?;
-                    if corr >= dedup_gate.max_abs_rank_corr {
-                        conflicts.push((*id, corr));
-                        if !dedup_gate.allow_replace {
-                            session.perf.dedup.early_exits += 1;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let mut conflict = None;
-        for (id, corr) in conflicts {
-            if conflict.is_none_or(|(_, best)| corr > best) {
-                conflict = Some((id, corr));
-            }
-        }
-        timing.dedup_ms += elapsed_ms(dedup_start);
-        let replace = if let Some((old, _)) = conflict.filter(|_| dedup_gate.allow_replace) {
-            let &(fitness, turnover) = session
-                .portfolios
-                .get(&old)
-                .ok_or_else(|| LlmError::Parse("missing replacement metrics".into()))?;
-            should_replace_existing(&report, fitness, turnover, dedup_gate)
-        } else {
-            false
-        };
-        let fingerprint = fingerprint.filter(|_| conflict.is_none() || replace);
         let description =
             (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
-        let reserve = match &conflict {
+        let reserve = match &conflict_preview(&conflicts) {
             Some((_, corr)) => should_persist_correlated_reserve(*corr, &health),
             None => should_persist_rejected_quality(
                 &report,
@@ -1496,102 +1518,76 @@ impl<'a> MineOrchestrator<'a> {
                 &self.config.quality_gate,
             ),
         };
-        let persist = fingerprint.is_some()
-            || (reserve
-                && !store
-                    .lookup_canonical_history_in_study(
-                        session.study_id,
-                        &[&checked.canonical_hash],
-                    )?
-                    .values()
-                    .flatten()
-                    .any(|entry| entry.factor_id.is_some()));
         let prepared_fp_sha = match &fingerprint {
-            Some(fp) => Some(timed(&mut timing.dedup_ms, || {
-                store.prepare_fingerprint_blob(fp)
-            })?),
+            Some(raw) => {
+                let expanded = raw.expanded_len()?;
+                Some(timed(&mut timing.dedup_ms, || {
+                    store.prepare_raw_fingerprint_blob(&raw.blob, raw.is_zlib(), expanded)
+                })?)
+            }
             None => None,
         };
-        let old_expr = if fingerprint.is_none() {
-            conflict.map(|(old, _)| {
-                state
-                    .active
-                    .get(&old)
-                    .expect("accepted conflict")
-                    .expr_toml
-                    .clone()
-            })
-        } else {
-            None
-        };
-        enum AtomicProcessOutcome {
-            Duplicate(MiningOutcome, RoundFeedbackItem),
-            Committed {
-                outcome: MiningOutcome,
-                factor_id: Option<i64>,
-                accepted: Option<Box<FactorRecord>>,
-                feedback: RoundFeedbackItem,
-            },
-        }
         let candidate_name = candidate
             .name
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
-        let tx_outcome = store.write_tx(
-            |tx| -> std::result::Result<AtomicProcessOutcome, FactorStoreError> {
-                let factor_id = if persist {
-                    match FactorStore::create_factor_in_study_in(
-                        tx,
+        enum AtomicProcessOutcome {
+            GenerationMismatch,
+            Duplicate(MiningOutcome, RoundFeedbackItem),
+            Committed {
+                outcome: MiningOutcome,
+                factor_id: Option<i64>,
+                accepted: Option<Box<FactorRecord>>,
+                conflict: Option<(i64, f64)>,
+                replaced_expr: bool,
+                committed_gen: i64,
+                feedback: RoundFeedbackItem,
+            },
+        }
+        let mut attempt_no = 0usize;
+        let tx_outcome = loop {
+            let dedup_start = Instant::now();
+            if let Some(raw_fp) = &fingerprint {
+                let live_gen = store.study_accepted_generation(session.study_id)?;
+                if live_gen != session.seen_generation {
+                    let prev_ids: BTreeMap<i64, String> = session
+                        .accepted_meta
+                        .iter()
+                        .map(|(&id, (sha, _))| (id, sha.clone()))
+                        .collect();
+                    session.sync_history_meta_and_backfill(store)?;
+                    conflicts.retain(|(id, _)| session.accepted_meta.contains_key(id));
+                    // Re-check canonical hash dup if another writer inserted the exact factor.
+                    let rechecked_hashes = lookup_history(
+                        store,
                         session.study_id,
-                        CreateFactorInput {
-                            expr_toml: &expr_toml,
-                            name: None,
-                            description,
-                            parents: &[],
-                            source: FactorSource::Llm,
-                            source_model: Some(&self.config.llm.model),
-                        },
-                    ) {
-                        Ok(created) => {
-                            FactorStore::save_factor_eval_in_study_in(
-                                tx,
-                                session.study_id,
-                                Some(session.segment_seq),
-                                &created.id.to_string(),
-                                &report,
-                            )?;
-                            Some(created.id)
+                        std::iter::once(&checked),
+                        self.config.quality_gate.auto_flip_sign,
+                    )?;
+                    if let Some(&existing) = rechecked_hashes.get(key) {
+                        session.hashes.extend(rechecked_hashes);
+                        let rejected = RejectedCandidate::duplicate(
+                            existing,
+                            &checked.expr_hash,
+                            &checked.canonical_hash,
+                        );
+                        let feedback = RoundFeedbackItem {
+                            candidate_index: position.2,
+                            name: candidate_name.clone(),
+                            outcome: rejected.feedback,
+                        };
+                        let mut diagnostic = json!({
+                            "detail": rejected.detail,
+                            "feedback": feedback,
+                            "conversation": snapshot,
+                            "candidate_name": candidate.name,
+                        });
+                        if let Some(probe) = &probe_audit {
+                            diagnostic["window_probe"] = json!(probe);
                         }
-                        Err(FactorStoreError::DuplicateExprHash {
-                            existing_id,
-                            expr_hash,
-                        }) => {
-                            let existing = FactorStore::get_factor_in_study_in(
-                                tx,
-                                Some(session.study_id),
-                                &existing_id.to_string(),
-                            )?;
-                            let rejected = RejectedCandidate::duplicate(
-                                (Some(existing.id), existing.status),
-                                &expr_hash,
-                                &checked.canonical_hash,
-                            );
-                            let feedback = RoundFeedbackItem {
-                                candidate_index: position.2,
-                                name: candidate_name.clone(),
-                                outcome: rejected.feedback,
-                            };
-                            let mut diagnostic = json!({
-                                "detail": rejected.detail,
-                                "feedback": feedback,
-                                "conversation": snapshot,
-                                "candidate_name": candidate.name,
-                            });
-                            if let Some(probe) = &probe_audit {
-                                diagnostic["window_probe"] = json!(probe);
-                            }
+                        store.write_tx(|tx| {
                             FactorStore::record_mining_attempt_in(
                                 tx,
                                 CreateMiningAttemptInput {
@@ -1599,7 +1595,7 @@ impl<'a> MineOrchestrator<'a> {
                                     round_no: position.1,
                                     candidate_index: position.2,
                                     factor_id: None,
-                                    expr_hash: Some(&expr_hash),
+                                    expr_hash: Some(&checked.expr_hash),
                                     canonical_hash: Some(&checked.canonical_hash),
                                     hypothesis: Some(&candidate.hypothesis),
                                     raw_expr_toml: &candidate.expr_toml,
@@ -1607,146 +1603,364 @@ impl<'a> MineOrchestrator<'a> {
                                     outcome: rejected.outcome,
                                     diagnostic_json: &diagnostic.to_string(),
                                 },
-                            )?;
-                            return Ok(AtomicProcessOutcome::Duplicate(rejected.outcome, feedback));
-                        }
-                        Err(error) => return Err(error),
+                            )
+                        })?;
+                        break AtomicProcessOutcome::Duplicate(rejected.outcome, feedback);
                     }
-                } else {
-                    None
-                };
-                let (outcome, detail, feedback_outcome, accepted) =
-                    if let (Some(fp), Some(fp_sha)) = (&fingerprint, prepared_fp_sha.as_deref()) {
-                        let id = factor_id.expect("accepted factor persisted");
-                        FactorStore::write_prepared_fingerprints_in(tx, &[(id, fp, fp_sha)])?;
-                        let accepted = finalize_factor_status_in(
+                    let delta_added: Vec<i64> = session
+                        .accepted_meta
+                        .iter()
+                        .filter(|(id, (sha, _))| {
+                            prev_ids.get(id).map(String::as_str) != Some(sha.as_str())
+                                && !session.round_accepted.values().any(|(_, rid)| rid == *id)
+                        })
+                        .map(|(&id, _)| id)
+                        .collect();
+                    if !delta_added.is_empty() {
+                        let spec = DedupCandidateSpec {
+                            candidate_pos: position.2,
+                            expr_toml: expr_toml.clone(),
+                            expr_hash: checked.expr_hash.clone(),
+                            historical_suspect_ids: vec![],
+                        };
+                        let new_hits =
+                            session.recheck_delta(store, dedup_gate, spec, raw_fp, &delta_added)?;
+                        conflicts.extend(new_hits);
+                    }
+                }
+            }
+            conflicts.retain(|(id, _)| session.accepted_meta.contains_key(id));
+            let mut active_conflicts = conflicts.clone();
+            if dedup_gate.allow_replace || active_conflicts.is_empty() {
+                for &pos in &earlier {
+                    if let Some((_, id)) = session.round_accepted.get(&pos)
+                        && session.accepted_meta.contains_key(id)
+                    {
+                        session.perf.dedup.coarse_hits += 1;
+                        let corr = *session.corrs.get(&(pos, position.2)).ok_or_else(|| {
+                            LlmError::Parse("missing intra-round correlation".into())
+                        })?;
+                        if corr >= dedup_gate.max_abs_rank_corr {
+                            active_conflicts.push((*id, corr));
+                            if !dedup_gate.allow_replace {
+                                session.perf.dedup.early_exits += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let conflict = conflict_preview(&active_conflicts);
+            timing.dedup_ms += elapsed_ms(dedup_start);
+            let replace = if let Some((old, _)) = conflict.filter(|_| dedup_gate.allow_replace) {
+                let &(fitness, turnover) = session
+                    .portfolios
+                    .get(&old)
+                    .ok_or_else(|| LlmError::Parse("missing replacement metrics".into()))?;
+                should_replace_existing(&report, fitness, turnover, dedup_gate)
+            } else {
+                false
+            };
+            let accept_now = fingerprint.is_some() && (conflict.is_none() || replace);
+            let reserve_now = match &conflict {
+                Some((_, corr)) => should_persist_correlated_reserve(*corr, &health),
+                None => reserve,
+            };
+            let persist = accept_now
+                || (reserve_now
+                    && !store
+                        .lookup_canonical_history_in_study(
+                            session.study_id,
+                            &[&checked.canonical_hash],
+                        )?
+                        .values()
+                        .flatten()
+                        .any(|entry| entry.factor_id.is_some()));
+            let old_expr = if !accept_now && let Some((old, _)) = conflict {
+                let map = store.load_factor_exprs_by_ids(session.study_id, &[old])?;
+                map.get(&old).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let expected_gen = session.seen_generation;
+            let check_gen = fingerprint.is_some();
+            let raw_fp_ref = fingerprint.as_ref().filter(|_| accept_now);
+            let fp_sha_ref = prepared_fp_sha.as_deref().filter(|_| accept_now);
+            let tx_res = store.write_tx(
+                |tx| -> std::result::Result<AtomicProcessOutcome, FactorStoreError> {
+                    if check_gen {
+                        let study = FactorStore::get_study_in(tx, session.study_id)?;
+                        if !study.is_phase_active(PhaseKind::FactorMining)
+                            || study.current_segment_seq != session.segment_seq
+                        {
+                            return Err(FactorStoreError::StudyBoundaryViolation(
+                                "factor_mining phase is no longer active".into(),
+                            ));
+                        }
+                        let tx_gen =
+                            FactorStore::study_accepted_generation_in(tx, session.study_id)?;
+                        if tx_gen != expected_gen {
+                            return Ok(AtomicProcessOutcome::GenerationMismatch);
+                        }
+                        if let Some((old, _)) = conflict
+                            && !FactorStore::is_factor_accepted_in(tx, session.study_id, old)?
+                        {
+                            return Ok(AtomicProcessOutcome::GenerationMismatch);
+                        }
+                    }
+                    let factor_id = if persist {
+                        match FactorStore::create_factor_in_study_in(
                             tx,
                             session.study_id,
-                            id,
-                            FactorStatus::Accepted,
-                            None,
-                            candidate.name.as_deref(),
-                        )?;
-                        if let Some((old, _)) = &conflict {
-                            set_status_in(
-                                tx,
-                                session.study_id,
-                                *old,
-                                FactorStatus::Rejected,
-                                Some(&format!("replaced by #{id}")),
-                            )?;
+                            CreateFactorInput {
+                                expr_toml: &expr_toml,
+                                name: None,
+                                description,
+                                parents: &[],
+                                source: FactorSource::Llm,
+                                source_model: Some(&self.config.llm.model),
+                            },
+                        ) {
+                            Ok(created) => {
+                                FactorStore::save_factor_eval_in_study_in(
+                                    tx,
+                                    session.study_id,
+                                    Some(session.segment_seq),
+                                    &created.id.to_string(),
+                                    &report,
+                                )?;
+                                Some(created.id)
+                            }
+                            Err(FactorStoreError::DuplicateExprHash {
+                                existing_id,
+                                expr_hash,
+                            }) => {
+                                let existing = FactorStore::get_factor_in_study_in(
+                                    tx,
+                                    Some(session.study_id),
+                                    &existing_id.to_string(),
+                                )?;
+                                let rejected = RejectedCandidate::duplicate(
+                                    (Some(existing.id), existing.status),
+                                    &expr_hash,
+                                    &checked.canonical_hash,
+                                );
+                                let feedback = RoundFeedbackItem {
+                                    candidate_index: position.2,
+                                    name: candidate_name.clone(),
+                                    outcome: rejected.feedback,
+                                };
+                                let mut diagnostic = json!({
+                                    "detail": rejected.detail,
+                                    "feedback": feedback,
+                                    "conversation": snapshot,
+                                    "candidate_name": candidate.name,
+                                });
+                                if let Some(probe) = &probe_audit {
+                                    diagnostic["window_probe"] = json!(probe);
+                                }
+                                FactorStore::record_mining_attempt_in(
+                                    tx,
+                                    CreateMiningAttemptInput {
+                                        run_id: position.0,
+                                        round_no: position.1,
+                                        candidate_index: position.2,
+                                        factor_id: None,
+                                        expr_hash: Some(&expr_hash),
+                                        canonical_hash: Some(&checked.canonical_hash),
+                                        hypothesis: Some(&candidate.hypothesis),
+                                        raw_expr_toml: &candidate.expr_toml,
+                                        repair_count: 0,
+                                        outcome: rejected.outcome,
+                                        diagnostic_json: &diagnostic.to_string(),
+                                    },
+                                )?;
+                                return Ok(AtomicProcessOutcome::Duplicate(
+                                    rejected.outcome,
+                                    feedback,
+                                ));
+                            }
+                            Err(error) => return Err(error),
                         }
-                        let detail = json!({"replaced": conflict.map(|(old, _)| old)});
-                        (
-                            Accepted,
-                            detail,
-                            SanitizedOutcome::Accepted,
-                            Some(Box::new(accepted)),
-                        )
-                    } else if let Some((old, corr)) = conflict {
-                        if let Some(id) = factor_id {
-                            finalize_factor_status_in(
-                                tx,
-                                session.study_id,
-                                id,
-                                FactorStatus::Rejected,
-                                Some(&format!("dup of #{old} (corr={corr:.3})")),
-                                candidate.name.as_deref(),
-                            )?;
-                        }
-                        let feedback = SanitizedOutcome::from_correlated_conflict(
-                            old_expr.clone().expect("accepted conflict expr"),
-                            corr,
-                        );
-                        (
-                            TooCorrelated,
-                            json!({"conflict_id": old, "corr": corr}),
-                            feedback,
-                            None,
-                        )
                     } else {
-                        if let Some(id) = factor_id {
-                            finalize_factor_status_in(
+                        None
+                    };
+                    let mut replaced_expr = false;
+                    let (outcome, detail, feedback_outcome, accepted) =
+                        if let (Some(raw_fp), Some(fp_sha)) = (raw_fp_ref, fp_sha_ref) {
+                            let id = factor_id.expect("accepted factor persisted");
+                            let neutralize = raw_fp.wire.neutralize.to_string();
+                            FactorStore::write_raw_fingerprints_in(
+                                tx,
+                                &[PreparedRawFingerprint {
+                                    factor_id: id,
+                                    fp_config_hash: &raw_fp.wire.fp_config_hash,
+                                    data_latest_date: &raw_fp.wire.data_latest_date,
+                                    start_date: &raw_fp.wire.start_date,
+                                    end_date: &raw_fp.wire.end_date,
+                                    universe: &raw_fp.wire.universe,
+                                    neutralize: &neutralize,
+                                    sample_days: raw_fp.wire.sample_days,
+                                    security_count: raw_fp.wire.security_count,
+                                    coverage_ratio: raw_fp.wire.coverage_ratio,
+                                    blob_sha256: fp_sha,
+                                }],
+                            )?;
+                            let accepted = finalize_factor_status_in(
                                 tx,
                                 session.study_id,
                                 id,
-                                FactorStatus::Rejected,
+                                FactorStatus::Accepted,
                                 None,
                                 candidate.name.as_deref(),
                             )?;
-                        }
-                        let detail = json!({
-                            "failures": verdict.failures,
-                            "coverage_ratio": verdict.coverage_ratio
-                        });
-                        (
-                            QualityFailed,
-                            detail,
-                            SanitizedOutcome::from_quality_verdict(&verdict),
-                            None,
-                        )
-                    };
-                let feedback = RoundFeedbackItem {
-                    candidate_index: position.2,
-                    name: candidate_name.clone(),
-                    outcome: feedback_outcome,
-                };
-                let mut diagnostic = json!({
-                    "detail": detail,
-                    "feedback": feedback,
-                    "conversation": snapshot,
-                    "candidate_name": candidate.name,
-                });
-                if let Some(probe) = &probe_audit {
-                    diagnostic["window_probe"] = json!(probe);
-                }
-                FactorStore::record_mining_attempt_in(
-                    tx,
-                    CreateMiningAttemptInput {
-                        run_id: position.0,
-                        round_no: position.1,
+                            if let Some((old, _)) = conflict {
+                                set_status_in(
+                                    tx,
+                                    session.study_id,
+                                    old,
+                                    FactorStatus::Rejected,
+                                    Some(&format!("replaced by #{id}")),
+                                )?;
+                                replaced_expr = true;
+                            }
+                            let detail = json!({"replaced": conflict.map(|(old, _)| old)});
+                            (
+                                Accepted,
+                                detail,
+                                SanitizedOutcome::Accepted,
+                                Some(Box::new(accepted)),
+                            )
+                        } else if let Some((old, corr)) = conflict {
+                            if let Some(id) = factor_id {
+                                finalize_factor_status_in(
+                                    tx,
+                                    session.study_id,
+                                    id,
+                                    FactorStatus::Rejected,
+                                    Some(&format!("dup of #{old} (corr={corr:.3})")),
+                                    candidate.name.as_deref(),
+                                )?;
+                            }
+                            let feedback =
+                                SanitizedOutcome::from_correlated_conflict(old_expr.clone(), corr);
+                            (
+                                TooCorrelated,
+                                json!({"conflict_id": old, "corr": corr}),
+                                feedback,
+                                None,
+                            )
+                        } else {
+                            if let Some(id) = factor_id {
+                                finalize_factor_status_in(
+                                    tx,
+                                    session.study_id,
+                                    id,
+                                    FactorStatus::Rejected,
+                                    None,
+                                    candidate.name.as_deref(),
+                                )?;
+                            }
+                            let detail = json!({
+                                "failures": verdict.failures,
+                                "coverage_ratio": verdict.coverage_ratio
+                            });
+                            (
+                                QualityFailed,
+                                detail,
+                                SanitizedOutcome::from_quality_verdict(&verdict),
+                                None,
+                            )
+                        };
+                    let feedback = RoundFeedbackItem {
                         candidate_index: position.2,
-                        factor_id,
-                        expr_hash: Some(&checked.expr_hash),
-                        canonical_hash: Some(&checked.canonical_hash),
-                        hypothesis: Some(&candidate.hypothesis),
-                        raw_expr_toml: &candidate.expr_toml,
-                        repair_count: 0,
+                        name: candidate_name.clone(),
+                        outcome: feedback_outcome,
+                    };
+                    let mut diagnostic = json!({
+                        "detail": detail,
+                        "feedback": feedback,
+                        "conversation": snapshot,
+                        "candidate_name": candidate.name,
+                    });
+                    if let Some(probe) = &probe_audit {
+                        diagnostic["window_probe"] = json!(probe);
+                    }
+                    FactorStore::record_mining_attempt_in(
+                        tx,
+                        CreateMiningAttemptInput {
+                            run_id: position.0,
+                            round_no: position.1,
+                            candidate_index: position.2,
+                            factor_id,
+                            expr_hash: Some(&checked.expr_hash),
+                            canonical_hash: Some(&checked.canonical_hash),
+                            hypothesis: Some(&candidate.hypothesis),
+                            raw_expr_toml: &candidate.expr_toml,
+                            repair_count: 0,
+                            outcome,
+                            diagnostic_json: &diagnostic.to_string(),
+                        },
+                    )?;
+                    let committed_gen =
+                        FactorStore::study_accepted_generation_in(tx, session.study_id)?;
+                    Ok(AtomicProcessOutcome::Committed {
                         outcome,
-                        diagnostic_json: &diagnostic.to_string(),
-                    },
-                )?;
-                Ok(AtomicProcessOutcome::Committed {
-                    outcome,
-                    factor_id,
-                    accepted,
-                    feedback,
-                })
-            },
-        )?;
-        match tx_outcome {
-            AtomicProcessOutcome::Duplicate(outcome, feedback) => {
-                drop(state);
-                Ok((outcome, feedback))
+                        factor_id,
+                        accepted,
+                        conflict,
+                        replaced_expr,
+                        committed_gen,
+                        feedback,
+                    })
+                },
+            )?;
+            match tx_res {
+                AtomicProcessOutcome::GenerationMismatch => {
+                    attempt_no += 1;
+                    if attempt_no >= MAX_GENERATION_RETRIES {
+                        return Err(LlmError::Parse(
+                            "concurrent study generation conflict exceeded retry limit".into(),
+                        ));
+                    }
+                    if self.stop_flag.load(Ordering::Acquire) {
+                        return Err(LlmError::Parse("cancelled".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis((attempt_no as u64 * 10).min(50)));
+                }
+                other => break other,
             }
+        };
+        match tx_outcome {
+            AtomicProcessOutcome::GenerationMismatch => unreachable!(),
+            AtomicProcessOutcome::Duplicate(outcome, feedback) => Ok((outcome, feedback)),
             AtomicProcessOutcome::Committed {
                 outcome,
                 factor_id,
                 accepted,
+                conflict,
+                replaced_expr,
+                committed_gen,
                 feedback,
             } => {
-                if let (Some(accepted), Some(fp)) = (accepted, fingerprint) {
+                if let (Some(accepted), Some(raw_fp), Some(fp_sha)) =
+                    (accepted, fingerprint, prepared_fp_sha)
+                {
                     let accepted = *accepted;
                     let id = accepted.id;
-                    if let Some((old, _)) = &conflict {
-                        session.invalidated.push(*old);
+                    if replaced_expr && let Some((old, _)) = conflict {
+                        session.invalidated.push(old);
+                        session.accepted_meta.remove(&old);
                         for (other, status) in session.hashes.values_mut() {
-                            if *other == Some(*old) {
+                            if *other == Some(old) {
                                 *status = FactorStatus::Rejected;
                             }
                         }
-                        session.accepted.retain(|r| r.id != *old);
                     }
+                    session.seen_generation = committed_gen;
+                    let expanded = raw_fp.expanded_len().unwrap_or(0);
+                    session.accepted_meta.insert(id, (fp_sha, expanded));
+                    session.screen_lib.mark_added_local(id);
                     session
                         .round_accepted
                         .insert(position.2, (checked.expr_hash.clone(), id));
@@ -1757,13 +1971,6 @@ impl<'a> MineOrchestrator<'a> {
                             report.portfolio.two_sided_turnover,
                         ),
                     );
-                    state.commit(
-                        accepted.clone(),
-                        conflict.map(|v| v.0),
-                        session.context(),
-                        Arc::new(PreparedFingerprint::new(fp)),
-                    );
-                    session.accepted.push(accepted);
                 }
                 let status = if outcome == Accepted {
                     FactorStatus::Accepted
@@ -1771,11 +1978,20 @@ impl<'a> MineOrchestrator<'a> {
                     FactorStatus::Rejected
                 };
                 session.hashes.insert(key.to_owned(), (factor_id, status));
-                drop(state);
                 Ok((outcome, feedback))
             }
         }
     }
+}
+
+fn conflict_preview(conflicts: &[(i64, f64)]) -> Option<(i64, f64)> {
+    let mut best = None;
+    for &(id, corr) in conflicts {
+        if best.is_none_or(|(_, b)| corr > b) {
+            best = Some((id, corr));
+        }
+    }
+    best
 }
 
 struct ProbeGroup {
@@ -1801,7 +2017,7 @@ impl PendingCandidate {
         }
     }
 
-    fn fingerprint(&self) -> Option<&FactorFingerprint> {
+    fn fingerprint(&self) -> Option<&RawCandidateFingerprint> {
         self.evaluation
             .as_ref()?
             .as_ref()
@@ -2012,152 +2228,144 @@ impl MiningSession<'_> {
             items,
         }
     }
-    fn prepare(&mut self, store: &FactorStore, warmup: usize) -> Result<(), LlmError> {
-        if self
-            .context
-            .as_ref()
-            .is_some_and(|m| m.warmup_days >= warmup)
-        {
-            return Ok(());
-        }
-        let mut days = warmup;
-        for r in &self.accepted {
-            days = days.max(check_factor(&FactorSpec::parse_toml(&r.expr_toml)?)?.warmup_days);
-        }
-        let out = self
-            .backend
-            .compute_fingerprints(self.fingerprint_request(days, vec![]), self.stop)?;
-        self.perf.engine.merge(out.perf);
-        self.context = Some(out.meta);
-        self.fingerprints.clear();
-        self.sync_history(store)?;
-        Ok(())
-    }
-    fn history_fingerprints(
-        &mut self,
-        store: &FactorStore,
-        records: &[FactorRecord],
-    ) -> Result<Vec<(i64, Arc<PreparedFingerprint>)>, LlmError> {
+    fn sync_history_meta_and_backfill(&mut self, store: &FactorStore) -> Result<(), LlmError> {
         let start = Instant::now();
         let meta = self.context().clone();
-        let mut cached = BTreeMap::new();
-        {
-            let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            let map = state.fingerprints(&meta);
-            for r in records {
-                if let Some(fp) = map.get(&r.id) {
-                    cached.insert(r.id, fp.clone());
+        let (target_gen, accepted_meta, missing_ids) = loop {
+            let generation = store.study_accepted_generation(self.study_id)?;
+            let mut accepted_meta = BTreeMap::<i64, (String, usize)>::new();
+            let mut missing_ids = Vec::<i64>::new();
+            let mut after_id = i64::MIN;
+            let mut restarted = false;
+            loop {
+                let page = store.list_accepted_expr_fingerprint_meta_page(
+                    self.study_id,
+                    &meta.fp_config_hash,
+                    meta.expected_dims,
+                    after_id,
+                    ACCEPTED_SCAN_PAGE,
+                )?;
+                if page.is_empty() {
+                    break;
+                }
+                for row in page {
+                    after_id = row.factor_id;
+                    match row.fp {
+                        Some(pair) => {
+                            accepted_meta.insert(row.factor_id, pair);
+                        }
+                        None => missing_ids.push(row.factor_id),
+                    }
+                }
+                if store.study_accepted_generation(self.study_id)? != generation {
+                    restarted = true;
+                    break;
                 }
             }
-        }
-        self.perf.dedup.fingerprints_shared += cached.len();
-        let ids = records
-            .iter()
-            .map(|r| r.id)
-            .filter(|id| !cached.contains_key(id))
-            .collect::<Vec<_>>();
-        if !ids.is_empty() {
-            store.visit_accepted_fingerprints_in_study(
-                self.study_id,
-                &meta.fp_config_hash,
-                meta.expected_dims,
-                &ids,
-                |id, fp| {
-                    cached.insert(id, Arc::new(PreparedFingerprint::new(fp)));
-                    self.perf.dedup.fingerprints_read += 1;
-                },
-            )?;
+            if !restarted {
+                break (generation, accepted_meta, missing_ids);
+            }
+        };
+        // Track removed IDs for worker panel cache invalidation.
+        for &old_id in self.accepted_meta.keys() {
+            if !accepted_meta.contains_key(&old_id) && !missing_ids.contains(&old_id) {
+                self.invalidated.push(old_id);
+            }
         }
         self.perf.dedup.fingerprint_read_ms += elapsed_ms(start);
-        let missing = records
-            .iter()
-            .filter(|r| !cached.contains_key(&r.id))
-            .map(|r| (r.id, r.expr_toml.clone()))
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            let expected = missing.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
+        let mut accepted_meta = accepted_meta;
+        if !missing_ids.is_empty() {
+            let exprs = store.load_factor_exprs_by_ids(self.study_id, &missing_ids)?;
+            let missing_items: Vec<(i64, String)> = missing_ids
+                .iter()
+                .filter_map(|id| exprs.get(id).map(|e| (*id, e.clone())))
+                .collect();
+            if missing_items.len() != missing_ids.len() {
+                return Err(LlmError::Parse(
+                    "missing expression TOML for accepted factor backfill".into(),
+                ));
+            }
+            let expected: HashSet<i64> = missing_items.iter().map(|(id, _)| *id).collect();
             let mut seen = HashSet::new();
             let invalid = || LlmError::Parse("invalid fingerprint response".into());
-            let req = self.fingerprint_request(meta.warmup_days, missing);
-            self.backend
+            let total = missing_items.len();
+            let req = self.fingerprint_request(meta.warmup_days, missing_items);
+            let mut supply =
+                SupplyGuard::new(self.backend, ComputeKind::ComputeFingerprints, total, total);
+            let mut stream_err: Option<LlmError> = None;
+            let res = supply
+                .backend()
                 .compute_fingerprints_stream(req, self.stop, &mut |out| {
                     if meta != out.meta {
+                        let err = LlmError::Config("fingerprint context changed".into());
+                        stream_err = Some(err);
                         return Err(LlmError::Config("fingerprint context changed".into()));
                     }
                     self.perf.engine.merge(out.perf);
-                    let mut chunk = Vec::with_capacity(out.fingerprints.len());
+                    let mut prepared_rows = Vec::with_capacity(out.fingerprints.len());
                     for (id, wire) in out.fingerprints {
-                        let fp = wire.unpack(&out.blobs)?;
                         if !expected.contains(&id)
                             || !seen.insert(id)
-                            || fp.fp_config_hash != meta.fp_config_hash
-                            || (fp.security_count, fp.sample_days) != meta.expected_dims
+                            || wire.fp_config_hash != meta.fp_config_hash
+                            || (wire.security_count, wire.sample_days) != meta.expected_dims
                         {
                             return Err(invalid());
                         }
-                        chunk.push((id, fp));
+                        let raw = RawCandidateFingerprint::from_wire(wire, &out.blobs)?;
+                        let expanded = raw.expanded_len()?;
+                        let sha = store.prepare_raw_fingerprint_blob(
+                            &raw.blob,
+                            raw.is_zlib(),
+                            expanded,
+                        )?;
+                        prepared_rows.push((id, raw, sha, expanded));
                     }
-                    let refs = chunk.iter().map(|(id, fp)| (*id, fp)).collect::<Vec<_>>();
-                    store.upsert_fingerprints(&refs)?;
-                    self.perf.dedup.fingerprints_computed += chunk.len();
-                    let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
-                    for (id, fp) in chunk {
-                        let fp = Arc::new(PreparedFingerprint::new(fp));
-                        if state.active.contains_key(&id) {
-                            state.fingerprints(&meta).insert(id, fp.clone());
-                        }
-                        cached.insert(id, fp);
+                    if !prepared_rows.is_empty() {
+                        let neuts: Vec<String> = prepared_rows
+                            .iter()
+                            .map(|(_, raw, _, _)| raw.wire.neutralize.to_string())
+                            .collect();
+                        store.write_tx(|tx| {
+                            let batch: Vec<PreparedRawFingerprint<'_>> = prepared_rows
+                                .iter()
+                                .zip(&neuts)
+                                .map(|((id, raw, sha, _), neut)| PreparedRawFingerprint {
+                                    factor_id: *id,
+                                    fp_config_hash: &raw.wire.fp_config_hash,
+                                    data_latest_date: &raw.wire.data_latest_date,
+                                    start_date: &raw.wire.start_date,
+                                    end_date: &raw.wire.end_date,
+                                    universe: &raw.wire.universe,
+                                    neutralize: neut.as_str(),
+                                    sample_days: raw.wire.sample_days,
+                                    security_count: raw.wire.security_count,
+                                    coverage_ratio: raw.wire.coverage_ratio,
+                                    blob_sha256: sha,
+                                })
+                                .collect();
+                            FactorStore::write_raw_fingerprints_in(tx, &batch)
+                        })?;
+                    }
+                    self.perf.dedup.fingerprints_computed += prepared_rows.len();
+                    for (id, _, sha, expanded) in prepared_rows {
+                        accepted_meta.insert(id, (sha, expanded));
                     }
                     Ok(())
-                })?;
+                });
+            drop(supply);
+            if let Some(err) = stream_err {
+                return Err(err);
+            }
+            res?;
             if seen.len() != expected.len() {
                 return Err(invalid());
             }
         }
-        let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        for (&id, fp) in &mut cached {
-            if state.active.contains_key(&id) {
-                *fp = state
-                    .fingerprints(&meta)
-                    .entry(id)
-                    .or_insert_with(|| fp.clone())
-                    .clone();
-            }
+        if let Some((_, (_, expanded))) = accepted_meta.iter().next() {
+            self.screen_lib.set_sample_fp_bytes(*expanded);
         }
-        if cached.len() != records.len() {
-            return Err(LlmError::Parse("missing worker fingerprints".into()));
-        }
-        Ok(cached.into_iter().collect())
-    }
-    fn sync_history(&mut self, store: &FactorStore) -> Result<(), LlmError> {
-        let records = {
-            let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            let records = store.list_accepted_expressions_in_study(self.study_id)?;
-            self.invalidated.extend(state.sync(&records));
-            self.seen_epoch = state.epoch;
-            records
-        };
-        let mut days = self.context().warmup_days;
-        let known: HashSet<_> = self.accepted.iter().map(|r| r.id).collect();
-        for r in records.iter().filter(|r| !known.contains(&r.id)) {
-            days = days.max(check_factor(&FactorSpec::parse_toml(&r.expr_toml)?)?.warmup_days);
-        }
-        if days > self.context().warmup_days {
-            let out = self
-                .backend
-                .compute_fingerprints(self.fingerprint_request(days, vec![]), self.stop)?;
-            self.perf.engine.merge(out.perf);
-            self.context = Some(out.meta);
-        }
-        if self
-            .fingerprints
-            .iter()
-            .map(|(id, _)| *id)
-            .ne(records.iter().map(|r| r.id))
-        {
-            self.fingerprints = self.history_fingerprints(store, &records)?;
-        }
-        self.accepted = records;
+        self.seen_generation = target_gen;
+        self.accepted_meta = accepted_meta;
         Ok(())
     }
     fn evaluate(
@@ -2185,7 +2393,9 @@ impl MiningSession<'_> {
         } else {
             vec![]
         };
-        let out = self.backend.eval_candidates(
+        let count = jobs.len();
+        let mut supply = SupplyGuard::new(self.backend, ComputeKind::EvalCandidates, count, count);
+        let out = supply.backend().eval_candidates(
             EvalCandidatesBatch {
                 eval: self.eval.clone(),
                 fp: self.fp.clone(),
@@ -2197,12 +2407,17 @@ impl MiningSession<'_> {
             },
             self.stop,
         )?;
+        drop(supply);
         if out.items.len() != jobs.len()
             || out.batch.timings.len() != jobs.len()
             || out.meta.warmup_days != warmup_days
-            || (!probe && self.context() != &out.meta)
+            || (!probe && self.context.as_ref().is_some_and(|c| c != &out.meta))
         {
             return Err(LlmError::Parse("invalid evaluation batch".into()));
+        }
+        if self.context.is_none() {
+            self.context = Some(out.meta.clone());
+            self.screen_lib.reset();
         }
         self.perf.engine.merge(out.perf);
         self.perf.memory = out.memory;
@@ -2239,7 +2454,7 @@ impl MiningSession<'_> {
                 Ok(Some(q)) => {
                     let fingerprint = q
                         .fingerprint
-                        .map(|wire| wire.unpack(&out.blobs))
+                        .map(|wire| RawCandidateFingerprint::from_wire(wire, &out.blobs))
                         .transpose()?;
                     if q.verdict.passed != fingerprint.is_some()
                         || q.report.expr_hash != p.checked.expr_hash
@@ -2268,6 +2483,7 @@ impl MiningSession<'_> {
         &mut self,
         staged: &mut [StagedCandidate<'_>],
         offset: usize,
+        warmup_days: usize,
         quality: &QualityGateConfig,
     ) -> Result<(), LlmError> {
         let mut jobs = staged
@@ -2278,7 +2494,7 @@ impl MiningSession<'_> {
             })
             .collect::<Vec<_>>();
         self.round_fields = batch_fields(&self.eval, jobs.iter().map(|(_, p)| &p.spec))?;
-        self.evaluate(&mut jobs, quality, self.context().warmup_days, false)?;
+        self.evaluate(&mut jobs, quality, warmup_days, false)?;
         Ok(())
     }
     fn promote_warmup(
@@ -2288,14 +2504,14 @@ impl MiningSession<'_> {
         pending: &mut [(usize, &mut PendingCandidate)],
     ) -> Result<(), LlmError> {
         self.context = Some(meta);
-        self.fingerprints.clear();
-        self.sync_history(store)?;
+        self.screen_lib.reset();
+        self.sync_history_meta_and_backfill(store)?;
         let meta = self.context().clone();
         let mut mismatched = vec![];
         for (i, (_, p)) in pending.iter().enumerate() {
             if let Some(fp) = p.fingerprint()
-                && ((fp.security_count, fp.sample_days) != meta.expected_dims
-                    || fp.fp_config_hash != meta.fp_config_hash)
+                && (fp.expected_dims() != meta.expected_dims
+                    || fp.wire.fp_config_hash != meta.fp_config_hash)
             {
                 mismatched.push((i as i64, p.expr_toml.clone()));
             }
@@ -2304,7 +2520,14 @@ impl MiningSession<'_> {
             let expected = mismatched.len();
             let mut seen = 0usize;
             let req = self.fingerprint_request(meta.warmup_days, mismatched);
-            self.backend
+            let mut supply = SupplyGuard::new(
+                self.backend,
+                ComputeKind::RefreshFingerprints,
+                expected,
+                expected,
+            );
+            supply
+                .backend()
                 .refresh_fingerprints_stream(req, self.stop, &mut |out| {
                     if out.meta != meta {
                         return Err(LlmError::Config("refresh context changed".into()));
@@ -2320,12 +2543,14 @@ impl MiningSession<'_> {
                             .or_default()
                             .push(p.checked.expr_hash.clone());
                         if let Some(Ok(q)) = &mut p.evaluation {
-                            q.fingerprint = Some(wire.unpack(&out.blobs)?);
+                            q.fingerprint =
+                                Some(RawCandidateFingerprint::from_wire(wire, &out.blobs)?);
                         }
                         seen += 1;
                     }
                     Ok(())
                 })?;
+            drop(supply);
             if seen != expected {
                 return Err(LlmError::Parse("incomplete fingerprint refresh".into()));
             }
@@ -2334,27 +2559,36 @@ impl MiningSession<'_> {
     }
     fn exact(
         &mut self,
+        store: &FactorStore,
         gate: &DedupGateConfig,
         candidates: Vec<DedupCandidateSpec>,
-        records: &[FactorRecord],
         intra_round_pairs: Vec<(usize, usize)>,
     ) -> Result<ExactDedupOutput, LlmError> {
-        let needed = candidates
+        let needed: Vec<i64> = candidates
             .iter()
             .flat_map(|c| c.historical_suspect_ids.iter().copied())
-            .collect::<HashSet<_>>();
-        let historical_factors = records
-            .iter()
-            .filter(|r| needed.contains(&r.id))
-            .map(|r| (r.id, r.expr_toml.clone()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
-        let meta = self.context();
-        let mut out = self.backend.exact_dedup(
+        let expr_map = store.load_factor_exprs_by_ids(self.study_id, &needed)?;
+        let historical_factors: Vec<(i64, String)> = needed
+            .into_iter()
+            .filter_map(|id| expr_map.get(&id).map(|e| (id, e.clone())))
+            .collect();
+        let total_hist: usize = candidates
+            .iter()
+            .map(|c| c.historical_suspect_ids.len())
+            .sum();
+        let units = total_hist.saturating_add(intra_round_pairs.len()).max(1);
+        let par = candidates.len().max(1);
+        let meta = self.context().clone();
+        let mut supply = SupplyGuard::new(self.backend, ComputeKind::ExactDedup, units, par);
+        let mut out = supply.backend().exact_dedup(
             ExactDedupBatch {
                 eval: self.eval.clone(),
                 fp: self.fp.clone(),
                 dedup_gate: gate.clone(),
-                panel_scope: meta.panel_scope.clone(),
+                panel_scope: meta.panel_scope,
                 warmup_days: meta.warmup_days,
                 candidates,
                 historical_factors,
@@ -2362,6 +2596,7 @@ impl MiningSession<'_> {
             },
             self.stop,
         )?;
+        drop(supply);
         self.perf.engine.merge(std::mem::take(&mut out.perf));
         self.perf.dedup.merge(std::mem::take(&mut out.dedup));
         self.portfolios.append(&mut out.replacement_portfolios);
@@ -2380,51 +2615,116 @@ impl MiningSession<'_> {
         if passing.is_empty() {
             return Ok(());
         }
-        self.sync_history(store)?;
+        self.sync_history_meta_and_backfill(store)?;
+        let meta = self.context().clone();
         self.perf.dedup.quality_passed += passing.len();
-        self.perf.dedup.historical_fingerprints = self.fingerprints.len();
+        self.perf.dedup.historical_fingerprints = self.accepted_meta.len();
         let start = Instant::now();
-        let (matches, stats) = screen_prepared_batch(
-            passing.iter().map(|(_, p)| p.fingerprint().unwrap()),
-            &self.fingerprints,
-            gate.max_abs_rank_corr,
-            &self.fp,
-        );
-        self.perf.dedup.history_pairs += stats.pairs;
-        self.perf.dedup.history_pruned += stats.pruned;
-        self.perf.dedup.cosine_days_skipped += stats.skipped_days;
-        let mut candidates = Vec::new();
+
+        let mut candidate_blobs = Vec::new();
+        let mut candidate_wires = Vec::with_capacity(passing.len());
+        let mut pos_by_temp_id = Vec::with_capacity(passing.len());
+        for (idx, (pos, p)) in passing.iter().enumerate() {
+            let raw = p.fingerprint().unwrap();
+            let wire = raw.push_into(&mut candidate_blobs)?;
+            // Negative IDs isolate candidates from positive historical factor IDs.
+            candidate_wires.push(WireCurationRep {
+                factor_id: -((idx as i64) + 1),
+                fingerprint: wire,
+            });
+            pos_by_temp_id.push(*pos);
+        }
+        let plan = self
+            .screen_lib
+            .plan(&meta.fp_config_hash, &self.accepted_meta, true);
+        let hist_pairs = passing.len().saturating_mul(self.accepted_meta.len());
+        let intra_pairs_total = passing
+            .len()
+            .saturating_mul(passing.len().saturating_sub(1))
+            / 2;
+        let screen_units = hist_pairs.saturating_add(intra_pairs_total);
+        let mut merged_hist: Vec<Vec<(i64, f64)>> = vec![Vec::new(); passing.len()];
+        let mut merged_intra: Vec<Vec<(usize, f64)>> = vec![Vec::new(); passing.len()];
+        let mut comparisons_total = 0usize;
+        {
+            let provider = MiningShardProvider::new(store, &meta, &plan, &self.screen_lib);
+            let req = LogicalScreenRequest {
+                domain: format!("mining:{}:{}", self.study_id, meta.panel_scope),
+                snapshot_ref: None,
+                fp_config_hash: meta.fp_config_hash.clone(),
+                expected_dims: Some(meta.expected_dims),
+                threshold: gate.max_abs_rank_corr,
+                fp: self.fp.clone(),
+                include_intra_candidates: true,
+                shards: plan.logical_shards.clone(),
+                candidates: candidate_wires,
+                candidate_blobs,
+            };
+            let mut supply = SupplyGuard::new(
+                self.backend,
+                ComputeKind::CurateScreen,
+                screen_units,
+                passing.len(),
+            );
+            supply
+                .backend()
+                .execute_screen_stream(req, &provider, self.stop, &mut |chunk| {
+                    if chunk.matches.len() != chunk.candidate_range.len()
+                        || chunk.candidate_range.end > passing.len()
+                    {
+                        return Err(qsuite_worker_proto::ProtoError::Invalid(
+                            "mining screen response",
+                        ));
+                    }
+                    comparisons_total =
+                        comparisons_total.saturating_add(chunk.comparisons as usize);
+                    for (local_offset, hits) in chunk.matches.into_iter().enumerate() {
+                        let cand_idx = chunk.candidate_range.start + local_offset;
+                        for hit in hits {
+                            if hit.id > 0 {
+                                merged_hist[cand_idx].push((hit.id, hit.approx_abs_corr));
+                            } else if hit.id < 0 {
+                                let other_idx = ((-hit.id) - 1) as usize;
+                                if other_idx < cand_idx {
+                                    merged_intra[cand_idx].push((other_idx, hit.approx_abs_corr));
+                                }
+                            }
+                        }
+                    }
+                    Ok(StreamDecision::Continue)
+                })?;
+            drop(supply);
+        }
+        self.screen_lib.commit_plan(&plan);
+        self.perf.dedup.history_pairs += comparisons_total;
+        self.perf.coarse += start.elapsed();
+
+        let mut candidates = Vec::with_capacity(passing.len());
         let mut pairs = Vec::new();
-        let mut earlier: Vec<(usize, PreparedFingerprint)> = Vec::new();
-        for ((pos, p), hits) in passing.iter_mut().zip(matches) {
-            let hits = hits?;
-            self.perf.dedup.coarse_hits += hits.len();
-            let fp = p.fingerprint().unwrap();
-            let intra = screen_prepared(
-                fp,
-                earlier.iter().map(|(i, fp)| (*i as i64, fp)),
-                gate.max_abs_rank_corr,
-                &self.fp,
-            )?;
-            earlier.push((*pos, PreparedFingerprint::new(fp.clone())));
-            p.earlier = intra.into_iter().map(|hit| hit.id as usize).collect();
+        for (cand_idx, (pos, p)) in passing.iter_mut().enumerate() {
+            let hist_hits = &mut merged_hist[cand_idx];
+            hist_hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            hist_hits.dedup_by_key(|h| h.0);
+            let intra_hits = &mut merged_intra[cand_idx];
+            intra_hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            intra_hits.dedup_by_key(|h| h.0);
+
+            self.perf.dedup.coarse_hits += hist_hits.len();
+            p.earlier = intra_hits
+                .iter()
+                .map(|&(other_idx, _)| pos_by_temp_id[other_idx])
+                .collect();
             pairs.extend(p.earlier.iter().map(|&i| (i, *pos)));
             candidates.push(DedupCandidateSpec {
                 candidate_pos: *pos,
                 expr_hash: p.checked.expr_hash.clone(),
                 expr_toml: p.expr_toml.clone(),
-                historical_suspect_ids: hits.into_iter().map(|h| h.id).collect(),
+                historical_suspect_ids: hist_hits.iter().map(|&(id, _)| id).collect(),
             });
         }
-        self.perf.coarse += start.elapsed();
-        let records = std::mem::take(&mut self.accepted);
-        let mut out = self.exact(gate, candidates, &records, pairs)?;
-        self.accepted = records;
+        let mut out = self.exact(store, gate, candidates, pairs)?;
         self.cleanup
-            .entry((
-                self.context().panel_scope.clone(),
-                self.context().warmup_days,
-            ))
+            .entry((meta.panel_scope, meta.warmup_days))
             .or_default()
             .extend(passing.iter().map(|(_, p)| p.checked.expr_hash.clone()));
         self.corrs = out
@@ -2440,28 +2740,68 @@ impl MiningSession<'_> {
         }
         Ok(())
     }
-    fn recheck(
+    fn recheck_delta(
         &mut self,
         store: &FactorStore,
         gate: &DedupGateConfig,
         mut candidate: DedupCandidateSpec,
-        fp: &FactorFingerprint,
-        delta: &[FactorRecord],
+        raw_fp: &RawCandidateFingerprint,
+        delta_ids: &[i64],
     ) -> Result<Vec<(i64, f64)>, LlmError> {
-        let added = self.history_fingerprints(store, delta)?;
-        let hits = screen_prepared(
-            fp,
-            added.iter().map(|(id, fp)| (*id, fp.as_ref())),
-            gate.max_abs_rank_corr,
-            &self.fp,
-        )?;
+        let meta = self.context().clone();
+        let mut candidate_blobs = Vec::new();
+        let wire = raw_fp.push_into(&mut candidate_blobs)?;
+        let candidate_wires = vec![WireCurationRep {
+            factor_id: -1,
+            fingerprint: wire,
+        }];
+        let mut hits = Vec::<(i64, f64)>::new();
+        {
+            let provider = RecheckShardProvider::new(store, &meta, delta_ids);
+            let req = LogicalScreenRequest {
+                domain: format!("mining-recheck:{}", self.study_id),
+                snapshot_ref: None,
+                fp_config_hash: meta.fp_config_hash.clone(),
+                expected_dims: Some(meta.expected_dims),
+                threshold: gate.max_abs_rank_corr,
+                fp: self.fp.clone(),
+                include_intra_candidates: false,
+                shards: vec![qsuite_worker_proto::LogicalScreenShard {
+                    shard_id: 0,
+                    total_shards: 1,
+                    probe_base_revision: None,
+                    target_revision: 0,
+                    representative_count: delta_ids.len(),
+                    estimated_bytes: 0,
+                }],
+                candidates: candidate_wires,
+                candidate_blobs,
+            };
+            let mut supply =
+                SupplyGuard::new(self.backend, ComputeKind::CurateScreen, delta_ids.len(), 1);
+            supply
+                .backend()
+                .execute_screen_stream(req, &provider, self.stop, &mut |chunk| {
+                    if let Some(row) = chunk.matches.into_iter().next() {
+                        for hit in row {
+                            if hit.id > 0 {
+                                hits.push((hit.id, hit.approx_abs_corr));
+                            }
+                        }
+                    }
+                    Ok(StreamDecision::Continue)
+                })?;
+            drop(supply);
+        }
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        hits.dedup_by_key(|h| h.0);
         if hits.is_empty() {
             return Ok(vec![]);
         }
         self.perf.dedup.coarse_hits += hits.len();
-        candidate.historical_suspect_ids = hits.into_iter().map(|h| h.id).collect();
+        candidate.historical_suspect_ids = hits.into_iter().map(|(id, _)| id).collect();
         let pos = candidate.candidate_pos;
-        self.exact(gate, vec![candidate], delta, vec![])?
+        self.exact(store, gate, vec![candidate], vec![])?
             .historical_conflicts_by_pos
             .remove(&pos)
             .ok_or_else(|| LlmError::Parse("missing delta result".into()))
@@ -2615,22 +2955,23 @@ mod telemetry_tests {
     use super::*;
 
     #[test]
-    fn proc_status_memory_requires_rss_and_accepts_optional_peak() {
-        let status = "Name:\tqsuite\nVmHWM:\t  8192 kB\nVmRSS:\t  3073 kB\nThreads:\t4\n";
+    fn round_perf_omits_host_rss_and_keeps_worker_telemetry() {
+        let mut perf = RoundPerf::default();
+        perf.engine.fields_loaded = vec!["close".into()];
+        let mut timing = RoundTiming::default();
+        let cache = DedupPanelCache::new(16 * 1024 * 1024);
+        let engine = DataEngine::new(qsuite_store::DataStore::new("unused"));
+        perf.finish(&mut timing, qsuite_worker_proto::telemetry(&engine, &cache));
+        assert!(timing.memory.is_none());
+        assert_eq!(timing.data_engine.as_ref().unwrap().field_cache_mb, 0);
         assert_eq!(
-            parse_proc_status_memory(status),
-            Some(MemoryPerf {
-                field_cache_mb: None,
-                rss_mb: 3,
-                hwm_mb: Some(8),
-                dedup_panel_cache_mb: None,
-                dedup_panel_cache_entries: None,
-            })
+            timing
+                .dedup_breakdown
+                .as_ref()
+                .unwrap()
+                .dedup_panel_cache_mb,
+            0
         );
-        let rss = parse_proc_status_memory("VmRSS: 1024 kB").unwrap();
-        assert_eq!(json!(rss), json!({"rss_mb": 1}));
-        assert_eq!(parse_proc_status_memory("VmHWM: 4096 kB"), None);
-        assert_eq!(parse_proc_status_memory("VmRSS: invalid kB"), None);
     }
 
     #[test]
@@ -2785,158 +3126,39 @@ mod telemetry_tests {
 }
 
 #[test]
-fn history_fingerprints_persist_and_index_each_stream_chunk() {
-    use qsuite_worker_proto::{
-        ComputeFingerprintsOutput, ComputeRequest, ComputeResponse, WireFingerprint,
-    };
-    struct Chunks<'a> {
-        store: &'a FactorStore,
-        index: Arc<Mutex<StudyIndex>>,
-        meta: ContextMeta,
-    }
-    impl ComputeBackend for Chunks<'_> {
-        fn execute(
-            &mut self,
-            _: ComputeRequest,
-            _: &AtomicBool,
-        ) -> Result<ComputeResponse, LlmError> {
-            panic!()
-        }
-        fn compute_fingerprints_stream(
-            &mut self,
-            req: ComputeFingerprintsBatch,
-            _: &AtomicBool,
-            on_chunk: &mut dyn FnMut(ComputeFingerprintsOutput) -> Result<(), LlmError>,
-        ) -> Result<(), LlmError> {
-            assert_eq!(req.items.len(), 2);
-            let date = "2024-01-03".parse().unwrap();
-            for (id, _) in req.items {
-                let data = vec![1, id as i8, -3, -1];
-                let fp = FactorFingerprint {
-                    fp_config_hash: self.meta.fp_config_hash.clone(),
-                    data_latest_date: date,
-                    start_date: date,
-                    end_date: date,
-                    universe: "all-stock".into(),
-                    neutralize: qsuite_eval::NeutralizeMode::None,
-                    sample_days: 1,
-                    security_count: 4,
-                    coverage_ratio: 1.,
-                    data: data.clone(),
-                };
-                let mut blobs = vec![];
-                let wire = WireFingerprint::attach(fp, &mut blobs)?;
-                on_chunk(ComputeFingerprintsOutput {
-                    meta: self.meta.clone(),
-                    fingerprints: vec![(id, wire)],
-                    perf: Default::default(),
-                    blobs,
-                })?;
-                let cache = self.store.research_session(false)?.seed_cache_snapshot(
-                    &[id],
-                    "",
-                    &self.meta.fp_config_hash,
-                )?;
-                assert!(cache[&id].1);
-                let mut index = self.index.lock().unwrap();
-                let indexed = &index.fingerprints(&self.meta)[&id];
-                assert_eq!(indexed.raw().data, data);
-                assert_eq!(indexed.raw().coverage_ratio.to_bits(), 1f64.to_bits());
-            }
-            Ok(())
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let store = FactorStore::open_cli_default(dir.path().join("history.db"));
-    let study = store
-        .create_study(CreateStudyInput {
-            name: "test",
-            description: "",
-            universe: "all-stock",
-            benchmark: "000300.SH",
-            min_list_days: 0,
-            neutralize: "none",
-            exec_price: "open",
-            segments: &[StudySegmentInput {
-                name: "train".into(),
-                start_date: "2024-01-01".into(),
-                end_date: None,
-            }],
-            phases: &[StudyPhaseBinding {
-                phase_kind: PhaseKind::FactorMining,
-                segment_seq: 1,
-            }],
-            set_default: true,
-        })
-        .unwrap();
-    for expr in ["close", "open"] {
-        store
-            .create_factor_in_study(
-                study.id,
-                CreateFactorInput {
-                    expr_toml: &format!("[steps]\noutput='{expr}'"),
-                    name: None,
-                    description: None,
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                },
-            )
-            .unwrap();
-    }
-    let records = store
-        .list_factors(&ListFactorsQuery {
-            study_id: Some(study.id),
-            limit: 10,
-            ..Default::default()
-        })
-        .unwrap()
-        .into_iter()
-        .map(|mut row| {
-            row.factor.status = FactorStatus::Accepted;
-            row.factor
-        })
-        .collect::<Vec<_>>();
-    let index = FingerprintIndex::default().study(study.id);
-    index.lock().unwrap().sync(&records);
-    let meta = ContextMeta {
-        warmup_days: 0,
-        panel_scope: "scope".into(),
-        fp_config_hash: "fp".into(),
-        expected_dims: (4, 1),
-    };
-    let mut backend = Chunks {
-        store: &store,
-        index: index.clone(),
-        meta: meta.clone(),
-    };
-    let mut session = MiningSession {
-        study_id: study.id,
-        segment_seq: 1,
-        perf: Default::default(),
-        backend: &mut backend,
-        stop: &AtomicBool::new(false),
-        index,
-        seen_epoch: 0,
-        portfolios: Default::default(),
-        corrs: Default::default(),
-        invalidated: vec![],
-        cleanup: Default::default(),
-        eval: EvalConfig::new("2024-01-03".parse().unwrap()),
-        fp: Default::default(),
-        context: Some(meta),
-        fingerprints: vec![],
-        round_accepted: Default::default(),
-        round_fields: FieldSet::new(),
-        accepted: vec![],
-        hashes: Default::default(),
-    };
-    let first = session.history_fingerprints(&store, &records).unwrap();
-    let second = session.history_fingerprints(&store, &records).unwrap();
-    assert_eq!(session.perf.dedup.fingerprints_computed, 2);
-    assert_eq!(session.perf.dedup.fingerprints_shared, 2);
-    for ((id, a), (other, b)) in first.iter().zip(&second) {
-        assert_eq!(id, other);
-        assert!(Arc::ptr_eq(a, b));
-    }
+fn screen_library_handles_determinism_deltas_and_sha_replacement() {
+    let mut lib = MiningScreenLibrary::new(1);
+    let mut m1 = BTreeMap::new();
+    m1.insert(1, ("sha_a".into(), 1024));
+    m1.insert(2, ("sha_b".into(), 1024));
+    let p1 = lib.plan("fp", &m1, true);
+    assert_eq!(p1.logical_shards.len(), 1);
+    let rev1 = p1.logical_shards[0].target_revision;
+    assert_eq!(p1.logical_shards[0].probe_base_revision, Some(rev1));
+    lib.commit_plan(&p1);
+
+    // Same members with zero changes yields empty delta and exact warm revision.
+    let p_warm = lib.plan("fp", &m1, true);
+    assert_eq!(p_warm.logical_shards[0].target_revision, rev1);
+    assert_eq!(p_warm.logical_shards[0].probe_base_revision, Some(rev1));
+    let d_warm = p_warm.deltas[0].as_ref().unwrap();
+    assert!(d_warm.added_ids.is_empty() && d_warm.removed_ids.is_empty());
+
+    // Changing blob_sha256 for factor 1 treats it as remove + add with a new revision.
+    let mut m2 = BTreeMap::new();
+    m2.insert(1, ("sha_a_v2".into(), 1024));
+    m2.insert(3, ("sha_c".into(), 1024));
+    let p2 = lib.plan("fp", &m2, true);
+    let rev2 = p2.logical_shards[0].target_revision;
+    assert_ne!(rev2, rev1);
+    assert_eq!(p2.logical_shards[0].probe_base_revision, Some(rev1));
+    let d2 = p2.deltas[0].as_ref().unwrap();
+    assert_eq!(d2.added_ids, vec![1, 3]);
+    assert_eq!(d2.removed_ids, vec![1, 2]);
+    lib.commit_plan(&p2);
+
+    let m2_sha: BTreeMap<i64, String> = m2.into_iter().map(|(k, (s, _))| (k, s)).collect();
+    let hist_delta = lib.shard_delta_for(0, rev1, &m2_sha).unwrap();
+    assert_eq!(hist_delta.added_ids, vec![1, 3]);
+    assert_eq!(hist_delta.removed_ids, vec![1, 2]);
 }

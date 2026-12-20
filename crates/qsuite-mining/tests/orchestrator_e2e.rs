@@ -236,7 +236,7 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     seed_study(&store, "default");
     let config = MineConfig::parse_toml(CONFIG).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         config.clone(),
@@ -489,7 +489,7 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
 
     let mut changed = config;
     changed.budget.max_rounds += 1;
-    let mut other = MineOrchestrator::new(
+    let mut other = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         changed,
@@ -523,7 +523,7 @@ fn malformed_completion_logs_and_continues_until_consecutive_limit() {
     let store = FactorStore::open_cli_default(tmp.0.join("factors.db"));
     seed_study(&store, "default");
     let config = CONFIG.to_owned();
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         MineConfig::parse_toml(&config).unwrap(),
@@ -570,7 +570,7 @@ fn malformed_completion_logs_and_continues_until_consecutive_limit() {
 
     // Three consecutive parse errors still fail the run and allow resume cleanly.
     let config3 = CONFIG.replace("max_rounds = 2", "max_rounds = 4");
-    let mut miner3 = MineOrchestrator::new(
+    let mut miner3 = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data),
         &store,
         MineConfig::parse_toml(&config3).unwrap(),
@@ -614,7 +614,7 @@ fn sign_flip_and_replacement_update_the_active_library() {
             "[dedup_gate]\nallow_replace = true\nreplace_min_fitness_gain = 0.0",
         );
     let config = MineConfig::parse_toml(&raw).unwrap();
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         config.clone(),
@@ -672,7 +672,7 @@ fn missing_or_invalid_name_keeps_an_accepted_factor_unnamed() {
         seed_study(&store, "default");
         let mut config = MineConfig::parse_toml(CONFIG).unwrap();
         config.budget.max_rounds = 1;
-        let mut miner = MineOrchestrator::new(
+        let mut miner = MineOrchestrator::with_local_engine(
             qsuite_data_engine::DataEngine::new(data.clone()),
             &store,
             config,
@@ -706,7 +706,7 @@ fn resume_replays_all_completed_rounds_beyond_legacy_window() {
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 3");
     let config = MineConfig::parse_toml(&raw).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         config,
@@ -751,7 +751,7 @@ fn dedup_gate_syncs_factors_accepted_externally_mid_run() {
     let store = FactorStore::open_cli_default(tmp.0.join("factors.db"));
     seed_study(&store, "default");
     let config = MineConfig::parse_toml(CONFIG).unwrap();
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         config.clone(),
@@ -769,7 +769,7 @@ fn dedup_gate_syncs_factors_accepted_externally_mid_run() {
             None,
             Some(&mut |round| {
                 if round.round_no == 1 {
-                    let mut peer = MineOrchestrator::new(
+                    let mut peer = MineOrchestrator::with_local_engine(
                         qsuite_data_engine::DataEngine::new(data.clone()),
                         &store,
                         peer_config.clone(),
@@ -801,7 +801,7 @@ fn mining_runs_until_max_rounds_without_patience_early_stop() {
         CONFIG.replace("max_rounds = 2", "max_rounds = 3")
     );
     let config = MineConfig::parse_toml(&raw).unwrap();
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         config,
@@ -829,7 +829,7 @@ fn miners_share_panels_only_within_the_same_eval_scope() {
         let raw = CONFIG
             .replace("max_rounds = 2", "max_rounds = 1")
             .replace("[eval]", &format!("[eval]\ndecay = {decay}"));
-        let mut miner = MineOrchestrator::new(
+        let mut miner = MineOrchestrator::with_local_engine(
             qsuite_data_engine::DataEngine::new(data.clone()),
             &store,
             MineConfig::parse_toml(&raw).unwrap(),
@@ -884,7 +884,7 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
     let config = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let cfg = MineConfig::parse_toml(&config).unwrap();
     let mine = |cache: &DedupPanelCache, output: &str| {
-        let mut miner = MineOrchestrator::new(
+        let mut miner = MineOrchestrator::with_local_engine(
             qsuite_data_engine::DataEngine::new(data.clone()),
             &store,
             cfg.clone(),
@@ -947,7 +947,7 @@ fn disabled_panel_cache_keeps_round_dedup_and_recomputes_history() {
     let store = FactorStore::open_cli_default(tmp.0.join("factors.db"));
     seed_study(&store, "default");
     let cache = DedupPanelCache::new(0);
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data),
         &store,
         MineConfig::parse_toml(CONFIG).unwrap(),
@@ -986,7 +986,7 @@ fn round_telemetry_tracks_signal_reuse_and_preserves_legacy_summary() {
     let store = FactorStore::open_cli_default(tmp.0.join("factors.db"));
     seed_study(&store, "default");
     let raw = CONFIG.replace("auto_flip_sign = false", "auto_flip_sign = true");
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data),
         &store,
         MineConfig::parse_toml(&raw).unwrap(),
@@ -1019,7 +1019,7 @@ fn round_telemetry_tracks_signal_reuse_and_preserves_legacy_summary() {
             engine.grid_rebuilds,
             engine.sim_rebuilds
         ),
-        (2, 1, 1)
+        (1, 1, 1) // no empty context probe; first real EvalCandidates prepares once
     );
     assert_eq!(
         engine.fields_loaded,
@@ -1064,7 +1064,7 @@ fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
         let raw = format!("{CONFIG}\n[window_probe]\nenabled = {enabled}\ngrid = [3, 1, 2, 2]\n")
             .replace("auto_flip_sign = false", "auto_flip_sign = true")
             .replace("min_fitness = -100.0", "min_fitness = 100.0");
-        let mut miner = MineOrchestrator::new(
+        let mut miner = MineOrchestrator::with_local_engine(
             shared.new_session(),
             &store,
             MineConfig::parse_toml(&raw).unwrap(),
@@ -1139,7 +1139,7 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
     let raw = format!("{CONFIG}\n[window_probe]\ngrid = [2,3,250]\n")
         .replace("max_rounds = 2", "max_rounds = 1")
         .replace("min_fitness = -100.0", "min_fitness = 100.0");
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data),
         &store,
         MineConfig::parse_toml(&raw).unwrap(),
@@ -1172,7 +1172,7 @@ fn probes_keep_round_columns_and_reuse_released_volume_across_rounds() {
     let raw = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2, 3]\n")
         .replace("max_rounds = 2", "max_rounds = 3")
         .replace("min_fitness = -100.0", "min_fitness = 1000000000.0");
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         shared.new_session(),
         &store,
         MineConfig::parse_toml(&raw).unwrap(),
@@ -1229,7 +1229,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
     let raw = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2, 3]\n")
         .replace("min_fitness = -100.0", "min_fitness = 100.0")
         .replace("coarse_margin = 0.15", "coarse_margin = 2.0");
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         shared.new_session(),
         &store,
         MineConfig::parse_toml(&raw).unwrap(),
@@ -1275,7 +1275,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
     let store2 = FactorStore::open_cli_default(tmp.0.join("probe-seeded.db"));
     seed_study(&store2, "default");
     let seed_raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
-    let mut seeder = MineOrchestrator::new(
+    let mut seeder = MineOrchestrator::with_local_engine(
         shared.new_session(),
         &store2,
         MineConfig::parse_toml(&seed_raw).unwrap(),
@@ -1296,7 +1296,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
     let raw_sub = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2]\n")
         .replace("min_fitness = -100.0", "min_fitness = 100.0")
         .replace("coarse_margin = 0.10", "coarse_margin = 1.0");
-    let mut miner2 = MineOrchestrator::new(
+    let mut miner2 = MineOrchestrator::with_local_engine(
         shared.new_session(),
         &store2,
         MineConfig::parse_toml(&raw_sub).unwrap(),
@@ -1343,7 +1343,7 @@ fn probe_batch_reuses_immutable_columns_and_return_order() {
         .replace("max_rounds = 2", "max_rounds = 1")
         .replace("min_rank_ic_mean = 0.1", "min_rank_ic_mean = 0.0")
         .replace("min_fitness = -100.0", "min_fitness = 100000.0");
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data),
         &store,
         MineConfig::parse_toml(&raw).unwrap(),
@@ -1391,7 +1391,7 @@ fn ingress_round(
             &format!("auto_flip_sign = {flip}"),
         )
         .replace("max_abs_rank_corr = 0.8", "max_abs_rank_corr = 0.70");
-    let mut miner = MineOrchestrator::new(
+    let mut miner = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data.clone()),
         store,
         MineConfig::parse_toml(&raw).unwrap(),
@@ -1623,7 +1623,7 @@ fn study_libraries_and_mining_boundaries_are_independent() {
         let mut cfg = MineConfig::parse_toml(CONFIG).unwrap();
         cfg.eval.end_date = end.map(str::to_owned);
         cfg.budget.max_rounds = 1;
-        MineOrchestrator::new(
+        MineOrchestrator::with_local_engine(
             qsuite_data_engine::DataEngine::new(data.clone()),
             &store,
             cfg,
@@ -1696,7 +1696,7 @@ impl<B: ComputeBackend> ComputeBackend for TracedBackend<'_, B> {
         stop: &AtomicBool,
     ) -> Result<qsuite_worker_proto::ComputeResponse, LlmError> {
         use qsuite_worker_proto::{
-            ComputeRequest, ComputeResponse, WorkerToMaster, decode_frame, encode_frame,
+            ComputeRequest, ComputeResponse, MasterToWorker, WorkerToMaster,
         };
         if let ComputeRequest::ExactDedup(r) = &req {
             self.trace.pairs += r.intra_round_pairs.len();
@@ -1713,7 +1713,17 @@ impl<B: ComputeBackend> ComputeBackend for TracedBackend<'_, B> {
                 .len();
         }
         let req = if self.wire {
-            decode_frame(&encode_frame(&req, &[])?)?.0
+            let msg = MasterToWorker::Request {
+                req_id: 7,
+                manifest_id: None,
+                estimated_core_secs: None,
+                payload: req,
+            };
+            let MasterToWorker::Request { payload, .. } = MasterToWorker::decode(&msg.encode()?)?
+            else {
+                unreachable!()
+            };
+            payload
         } else {
             req
         };
@@ -1778,7 +1788,7 @@ fn sharded_multi_worker_fanout_is_bit_exact_with_single_worker() {
         seed_study(&store, "default");
         let mut seed = cfg.clone();
         seed.budget.max_rounds = 1;
-        let seed_run = MineOrchestrator::new(
+        let seed_run = MineOrchestrator::with_local_engine(
             qsuite_data_engine::DataEngine::new(data.clone()),
             &store,
             seed,
@@ -1803,7 +1813,7 @@ fn sharded_multi_worker_fanout_is_bit_exact_with_single_worker() {
             json!({"candidates":[candidate(&expr("ts_ret(close, 2) * 3"),&[]),candidate(&expr("ts_ret(high, 2) * 4"),&[]),candidate(&expr("ts_ret(low, 2) * 5"),&[])]}),
         ]);
         let mut trace = Trace::default();
-        let miner = MineOrchestrator::new(
+        let miner = MineOrchestrator::with_local_engine(
             qsuite_data_engine::DataEngine::new(data.clone()),
             &store,
             cfg.clone(),
@@ -1935,18 +1945,16 @@ fn concurrent_epoch_advance_catches_cross_worker_correlated_factor() {
     let data = fixture(&tmp.0.join("data"));
     let store = pooled_store(tmp.0.join("epoch.db"));
     let study = seed_study(&store, "default");
-    let index = Arc::new(FingerprintIndex::default());
     let checks = Arc::new(AtomicUsize::new(0));
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let miner = || {
-        MineOrchestrator::new(
+        MineOrchestrator::with_local_engine(
             qsuite_data_engine::DataEngine::new(data.clone()),
             &store,
             MineConfig::parse_toml(&raw).unwrap(),
             raw.clone(),
             Arc::new(AtomicBool::new(false)),
         )
-        .with_fingerprint_index(index.clone())
     };
     let provider = |s: &str| MockProvider::new([json!({"candidates":[candidate(&expr(s),&[])]})]);
     let peer = || {
@@ -1965,7 +1973,7 @@ fn concurrent_epoch_advance_catches_cross_worker_correlated_factor() {
         .unwrap();
     assert_eq!(checks.load(Ordering::SeqCst), 2);
     assert_eq!(run.total_accepted, 0);
-    assert_eq!(index.accepted_epoch(study.id), 1);
+    assert_eq!(store.study_accepted_generation(study.id).unwrap(), 1);
     assert_eq!(
         store
             .list_accepted_expressions_in_study(study.id)
@@ -2100,7 +2108,7 @@ fn mid_round_stop_preserves_progress_and_resumes_remaining_candidates() {
     // then stopped mid-round (rounds_completed stays 0, no partial user followup written).
     let stop = Arc::new(AtomicBool::new(false));
     let provider1 = MockProvider::new([batch.clone()]);
-    let mut miner1 = MineOrchestrator::new(
+    let mut miner1 = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         config.clone(),
@@ -2134,7 +2142,7 @@ fn mid_round_stop_preserves_progress_and_resumes_remaining_candidates() {
     // Resume with an EMPTY provider: must reuse the persisted round-1 assistant response without re-calling LLM,
     // skip candidate 0, and finish candidates 1 and 2 cleanly!
     let empty_provider = MockProvider::new([]);
-    let mut miner2 = MineOrchestrator::new(
+    let mut miner2 = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data),
         &store,
         config,
@@ -2153,4 +2161,417 @@ fn mid_round_stop_preserves_progress_and_resumes_remaining_candidates() {
     let attempts = store.list_mining_attempts(full.run_id).unwrap();
     let indices: Vec<usize> = attempts.iter().map(|a| a.candidate_index).collect();
     assert_eq!(indices, vec![0, 1, 2]);
+}
+
+struct RefBackend<'a, B>(&'a mut B);
+
+impl<B: ComputeBackend> ComputeBackend for RefBackend<'_, B> {
+    fn execute(
+        &mut self,
+        req: qsuite_worker_proto::ComputeRequest,
+        stop: &AtomicBool,
+    ) -> Result<qsuite_worker_proto::ComputeResponse, LlmError> {
+        self.0.execute(req, stop)
+    }
+    fn telemetry(&self) -> qsuite_worker_proto::WorkerTelemetry {
+        self.0.telemetry()
+    }
+    fn report_supply(
+        &mut self,
+        kind: qsuite_worker_proto::ComputeKind,
+        units: usize,
+        parallelism: usize,
+    ) {
+        self.0.report_supply(kind, units, parallelism);
+    }
+}
+
+#[derive(Default)]
+struct ScreenSpy {
+    added_reps_per_call: Vec<usize>,
+    needs_full_sync: usize,
+    supply_events: Vec<(qsuite_worker_proto::ComputeKind, usize, usize)>,
+}
+
+struct SpyBackend {
+    inner: LocalComputeBackend,
+    data: DataStore,
+    evict_next: bool,
+    spy: Arc<std::sync::Mutex<ScreenSpy>>,
+}
+
+impl ComputeBackend for SpyBackend {
+    fn execute(
+        &mut self,
+        req: qsuite_worker_proto::ComputeRequest,
+        stop: &AtomicBool,
+    ) -> Result<qsuite_worker_proto::ComputeResponse, LlmError> {
+        use qsuite_worker_proto::{ComputeRequest, ComputeResponse, CurateScreenOutput};
+        if self.evict_next {
+            self.evict_next = false;
+            self.inner = LocalComputeBackend::new(isolated_kernel(&self.data, 2));
+        }
+        let added = match &req {
+            ComputeRequest::CurateScreen(b) => Some(b.added_reps.len()),
+            _ => None,
+        };
+        let out = self.inner.execute(req, stop)?;
+        if let Some(n) = added {
+            let mut s = self.spy.lock().unwrap();
+            s.added_reps_per_call.push(n);
+            if matches!(
+                out,
+                ComputeResponse::CurationScreened(CurateScreenOutput::NeedsFullSync)
+            ) {
+                s.needs_full_sync += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    fn telemetry(&self) -> qsuite_worker_proto::WorkerTelemetry {
+        self.inner.telemetry()
+    }
+
+    fn report_supply(
+        &mut self,
+        kind: qsuite_worker_proto::ComputeKind,
+        units: usize,
+        parallelism: usize,
+    ) {
+        self.spy
+            .lock()
+            .unwrap()
+            .supply_events
+            .push((kind, units, parallelism));
+    }
+}
+
+#[test]
+fn screen_warm_zero_transfer_and_needs_full_sync_recovery() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::open_cli_default(tmp.0.join("warm.db"));
+    seed_study(&store, "default");
+    let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
+    let cfg = MineConfig::parse_toml(&raw).unwrap();
+    let spy = Arc::new(std::sync::Mutex::new(ScreenSpy::default()));
+    let mut backend = SpyBackend {
+        inner: LocalComputeBackend::new(isolated_kernel(&data, 2)),
+        data: data.clone(),
+        evict_next: false,
+        spy: spy.clone(),
+    };
+
+    // Round 1: seed accepted factor ("close").
+    let r1 = MineOrchestrator::new(
+        &store,
+        cfg.clone(),
+        raw.clone(),
+        Arc::new(AtomicBool::new(false)),
+        RefBackend(&mut backend),
+    )
+    .run(
+        &MockProvider::new([json!({"candidates":[candidate(&expr("close"), &[])]})]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r1.total_accepted, 1);
+
+    // Round 2: screen "close * 2" (TooCorrelated) to populate worker shard cache with {close}.
+    let r2 = MineOrchestrator::new(
+        &store,
+        cfg.clone(),
+        raw.clone(),
+        Arc::new(AtomicBool::new(false)),
+        RefBackend(&mut backend),
+    )
+    .run(
+        &MockProvider::new([json!({"candidates":[candidate(&expr("close * 2"), &[])]})]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r2.total_accepted, 0);
+
+    // Round 3 (WARM): unchanged shard revision -> 0 historical added_reps transferred and 0 NeedsFullSync.
+    {
+        let mut s = spy.lock().unwrap();
+        s.added_reps_per_call.clear();
+        s.needs_full_sync = 0;
+    }
+    let r3 = MineOrchestrator::new(
+        &store,
+        cfg.clone(),
+        raw.clone(),
+        Arc::new(AtomicBool::new(false)),
+        RefBackend(&mut backend),
+    )
+    .run(
+        &MockProvider::new([json!({"candidates":[candidate(&expr("close * 3"), &[])]})]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r3.total_accepted, 0);
+    {
+        let s = spy.lock().unwrap();
+        assert!(!s.added_reps_per_call.is_empty());
+        assert_eq!(s.added_reps_per_call.iter().sum::<usize>(), 0);
+        assert_eq!(s.needs_full_sync, 0);
+    }
+
+    // Round 4 (EVICTION): evict worker cache -> warm probe returns NeedsFullSync, then full resync succeeds.
+    spy.lock().unwrap().added_reps_per_call.clear();
+    backend.evict_next = true;
+    let r4 = MineOrchestrator::new(
+        &store,
+        cfg,
+        raw,
+        Arc::new(AtomicBool::new(false)),
+        RefBackend(&mut backend),
+    )
+    .run(
+        &MockProvider::new([json!({"candidates":[candidate(&expr("close * 4"), &[])]})]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r4.total_accepted, 0);
+    {
+        let s = spy.lock().unwrap();
+        assert!(s.needs_full_sync >= 1);
+        assert!(s.added_reps_per_call.iter().sum::<usize>() >= 1);
+    }
+}
+
+#[test]
+fn empty_history_still_screens_intra_round_candidates() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::open_cli_default(tmp.0.join("empty.db"));
+    seed_study(&store, "default");
+    let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
+    let mut miner = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        MineConfig::parse_toml(&raw).unwrap(),
+        raw,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let provider = MockProvider::new([json!({"candidates":[
+        candidate(&expr("to_raw_number(volume)"), &[]),
+        candidate(&expr("to_raw_number(volume) * 2"), &[]),
+    ]})]);
+    let summary = miner.run(&provider, None, None).unwrap();
+    assert_eq!(summary.total_accepted, 1);
+    let outcomes: Vec<_> = store
+        .list_mining_attempts(summary.run_id)
+        .unwrap()
+        .into_iter()
+        .map(|a| a.outcome)
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![MiningOutcome::Accepted, MiningOutcome::TooCorrelated]
+    );
+}
+
+#[test]
+fn warmup_growth_across_rounds_resets_context_and_backfills() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::open_cli_default(tmp.0.join("warmup.db"));
+    seed_study(&store, "default");
+    let mut cfg = MineConfig::parse_toml(CONFIG).unwrap();
+    cfg.budget.max_rounds = 2;
+    let mut miner = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        cfg,
+        CONFIG.into(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let provider = MockProvider::new([
+        json!({"candidates":[candidate(&expr("to_raw_number(volume)"), &[])]}),
+        json!({"candidates":[candidate(&expr("ts_ret(close, 5)"), &[])]}),
+    ]);
+    let summary = miner.run(&provider, None, None).unwrap();
+    let attempts = store.list_mining_attempts(summary.run_id).unwrap();
+    assert_eq!(summary.rounds_completed, 2);
+    assert_eq!(
+        attempts.len(),
+        2,
+        "expected 2 attempts across warmup growth rounds, got: {attempts:?}"
+    );
+    assert_eq!(attempts[0].outcome, MiningOutcome::Accepted);
+    // Round 2 has strictly larger warmup (5 vs 0); context must reset and backfill Round 1 cleanly.
+    assert!(
+        matches!(
+            attempts[1].outcome,
+            MiningOutcome::Accepted | MiningOutcome::TooCorrelated
+        ),
+        "unexpected Round 2 outcome after warmup growth: {:?}",
+        attempts[1]
+    );
+}
+
+#[test]
+fn corrupt_or_missing_cas_blob_fails_explicitly() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::open_cli_default(tmp.0.join("corrupt.db"));
+    seed_study(&store, "default");
+    let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
+    let cfg = MineConfig::parse_toml(&raw).unwrap();
+    let mut backend = LocalComputeBackend::new(isolated_kernel(&data, 2));
+    let r1 = MineOrchestrator::new(
+        &store,
+        cfg.clone(),
+        raw.clone(),
+        Arc::new(AtomicBool::new(false)),
+        RefBackend(&mut backend),
+    )
+    .run(
+        &MockProvider::new([json!({"candidates":[candidate(&expr("close"), &[])]})]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r1.total_accepted, 1);
+
+    // Delete all CAS blob files so screening cannot read historical fingerprint bytes.
+    std::fs::remove_dir_all(store.blobs_dir()).unwrap();
+
+    let err = MineOrchestrator::new(
+        &store,
+        cfg,
+        raw,
+        Arc::new(AtomicBool::new(false)),
+        RefBackend(&mut backend),
+    )
+    .run(
+        &MockProvider::new([json!({"candidates":[candidate(&expr("open"), &[])]})]),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("blob")
+            || err.to_string().contains("No such file")
+            || err.to_string().contains("missing"),
+        "expected explicit CAS failure, got: {err}"
+    );
+}
+
+#[test]
+fn dry_run_builds_prompt_without_data_engine() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::open_cli_default(tmp.0.join("dry.db"));
+    seed_study(&store, "default");
+    let cfg = MineConfig::parse_toml(CONFIG).unwrap();
+    let dry = MineOrchestrator::for_dry_run(&store, cfg.clone(), CONFIG.into());
+    let live = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        cfg,
+        CONFIG.into(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(
+        dry.build_dry_run_prompt().unwrap(),
+        live.build_dry_run_prompt().unwrap()
+    );
+}
+
+#[test]
+fn supply_forecast_reports_and_clears_on_completion_and_cancellation() {
+    use qsuite_worker_proto::ComputeKind;
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::open_cli_default(tmp.0.join("supply.db"));
+    seed_study(&store, "default");
+    let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
+    let cfg = MineConfig::parse_toml(&raw).unwrap();
+    let spy = Arc::new(std::sync::Mutex::new(ScreenSpy::default()));
+    let mut backend = SpyBackend {
+        inner: LocalComputeBackend::new(isolated_kernel(&data, 2)),
+        data,
+        evict_next: false,
+        spy: spy.clone(),
+    };
+    // Seed one accepted factor first so Round 2 has non-empty history for CurateScreen supply.
+    let seed = MineOrchestrator::new(
+        &store,
+        cfg.clone(),
+        raw.clone(),
+        Arc::new(AtomicBool::new(false)),
+        RefBackend(&mut backend),
+    )
+    .run(
+        &MockProvider::new([json!({"candidates":[candidate(&expr("close"), &[])]})]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(seed.total_accepted, 1);
+
+    spy.lock().unwrap().supply_events.clear();
+    let summary = MineOrchestrator::new(
+        &store,
+        cfg.clone(),
+        raw.clone(),
+        Arc::new(AtomicBool::new(false)),
+        RefBackend(&mut backend),
+    )
+    .run(
+        &MockProvider::new([
+            json!({"candidates":[candidate(&expr("to_raw_number(volume)"), &[])]}),
+        ]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(summary.rounds_completed, 1);
+    assert_eq!(store.list_mining_attempts(summary.run_id).unwrap().len(), 1);
+    {
+        let events = &spy.lock().unwrap().supply_events;
+        for kind in [
+            ComputeKind::EvalCandidates,
+            ComputeKind::CurateScreen,
+            ComputeKind::ExactDedup,
+        ] {
+            let matching: Vec<_> = events.iter().filter(|e| e.0 == kind).collect();
+            assert!(
+                matching.iter().any(|e| e.1 > 0),
+                "expected positive supply for {kind:?}"
+            );
+            assert_eq!(
+                matching.last().map(|e| (e.1, e.2)),
+                Some((0, 0)),
+                "expected supply cleared for {kind:?}"
+            );
+        }
+    }
+
+    // Cancelled run must also end with all reported supply kinds cleared.
+    spy.lock().unwrap().supply_events.clear();
+    let stop = Arc::new(AtomicBool::new(true));
+    let _ = MineOrchestrator::new(&store, cfg, raw, stop, RefBackend(&mut backend)).run(
+        &MockProvider::new([json!({"candidates":[candidate(&expr("open"), &[])]})]),
+        None,
+        None,
+    );
+    let events = &spy.lock().unwrap().supply_events;
+    for kind in [
+        ComputeKind::EvalCandidates,
+        ComputeKind::CurateScreen,
+        ComputeKind::ExactDedup,
+    ] {
+        if let Some(last) = events.iter().rev().find(|e| e.0 == kind) {
+            assert_eq!((last.1, last.2), (0, 0));
+        }
+    }
 }

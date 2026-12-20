@@ -1,5 +1,4 @@
 use super::*;
-use sha2::{Digest, Sha256};
 
 #[cfg(test)]
 mod tests;
@@ -7,7 +6,7 @@ mod tests;
 type ScreenResult<T> = std::result::Result<T, ProtoError>;
 type Matches = Vec<Vec<CoarseMatchWire>>;
 
-pub(super) const DEFAULT_LOGICAL_SHARDS: usize = 16;
+pub(super) const DEFAULT_LOGICAL_SHARDS: usize = DEFAULT_SCREEN_SHARDS;
 const MAX_REVISION_JOURNAL: usize = 8;
 
 #[derive(Default)]
@@ -128,21 +127,18 @@ pub(super) fn compute_shard_revision(
     ids_in_shard: impl IntoIterator<Item = i64>,
     fingerprints: &HashMap<i64, FactorSetFingerprint>,
 ) -> u64 {
-    let mut digest = Sha256::new();
-    digest.update(hash.as_bytes());
-    digest.update((shard_idx as u64).to_le_bytes());
-    digest.update((total_shards as u64).to_le_bytes());
-    for id in ids_in_shard {
-        digest.update(id.to_le_bytes());
-        if let Some(meta) = fingerprints.get(&id) {
-            digest.update(meta.blob_sha256.as_bytes());
-        }
-    }
-    u64::from_le_bytes(digest.finalize()[..8].try_into().unwrap()).max(1)
+    compute_screen_shard_revision(
+        hash,
+        shard_idx,
+        total_shards,
+        ids_in_shard
+            .into_iter()
+            .map(|id| (id, fingerprints.get(&id).map(|m| m.blob_sha256.as_str()))),
+    )
 }
 
 fn shard_index(id: i64, total: usize) -> usize {
-    id.rem_euclid(total as i64) as usize
+    screen_shard_index(id, total)
 }
 
 fn storage(error: FactorStoreError) -> ProtoError {

@@ -185,18 +185,11 @@ impl JobManager {
                 control.cancel.subscribe(),
                 control.drain.clone(),
             );
-            let mut miner = MineOrchestrator::new(
-                self.inner.engine.new_session(),
-                &store,
-                config,
-                raw,
-                control.stop.clone(),
-            )
-            .with_compute_backend(backend)
-            .with_shared_fingerprint_index(&self.inner.fingerprint_index)
-            .with_optional_study_id(job.study_id)
-            .with_drain_flag(control.drain.clone())
-            .with_log(&logger);
+            let mut miner =
+                MineOrchestrator::new(&store, config, raw, control.stop.clone(), backend)
+                    .with_optional_study_id(job.study_id)
+                    .with_drain_flag(control.drain.clone())
+                    .with_log(&logger);
             let run_id = Cell::new(0);
             let mut started = |id| {
                 run_id.set(id);

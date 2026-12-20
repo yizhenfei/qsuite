@@ -1252,6 +1252,9 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
         }
         Ok::<_, JobsError>(())
     })?;
+    // Apply any post-convergence domain migrations (e.g., factor v19+).
+    qsuite_factor_store::migrate_factor_namespace_with_paths(db, legacy_models, blobs)
+        .map_err(|error| JobsError::Invalid(error.to_string()))?;
     if opts.layout.is_some() || opts.seed_defaults {
         db.execute(
             "INSERT INTO settings(key,value_json,updated_at) VALUES ('mining_defaults',?1,?2)

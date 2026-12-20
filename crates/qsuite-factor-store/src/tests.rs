@@ -5065,3 +5065,150 @@ fn standalone_migrate_factor_schema_rejects_partial_shared_upgrade() {
     let err = migrate_factor_schema(&mut conn).unwrap_err();
     assert!(matches!(err, FactorStoreError::Storage(_)));
 }
+
+#[test]
+fn migration_v19_tracks_accepted_expr_generation_and_caches_legacy_warmup() {
+    let fixture = Fixture::empty();
+    let _legacy = legacy_db(&fixture, 12);
+    let store = &fixture.store;
+    let segments = test_segments();
+    let phases = [
+        binding(PhaseKind::FactorMining, 1),
+        binding(PhaseKind::FactorCombine, 2),
+    ];
+    let study = store
+        .create_study(study_input("s19", &segments, &phases))
+        .unwrap();
+    assert_eq!(store.study_accepted_generation(study.id).unwrap(), 0);
+
+    // Draft insert must not bump accepted_expr_generation.
+    let f = store
+        .create_factor_in_study(
+            study.id,
+            CreateFactorInput {
+                expr_toml: "[steps]\noutput = 'ts_mean(close, 12)'",
+                name: Some("f12"),
+                description: None,
+                parents: &[],
+                source: FactorSource::Llm,
+                source_model: Some("m"),
+            },
+        )
+        .unwrap();
+    assert_eq!(store.study_accepted_generation(study.id).unwrap(), 0);
+
+    // Promoting draft -> accepted bumps generation.
+    let ev = report(&f, "000300.SH");
+    store
+        .save_factor_eval_in_study(study.id, Some(1), &f.id.to_string(), &ev)
+        .unwrap();
+    store
+        .update_factor_status_in_study(
+            study.id,
+            UpdateStatusInput {
+                target: &f.id.to_string(),
+                new_status: FactorStatus::Accepted,
+                status_note: None,
+                name: None,
+                description: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(store.study_accepted_generation(study.id).unwrap(), 1);
+
+    // Raw fingerprint write must NOT bump generation.
+    let sha = store
+        .prepare_raw_fingerprint_blob(&[0u8; 4], false, 4)
+        .unwrap();
+    store
+        .write_tx(|tx| {
+            FactorStore::write_raw_fingerprints_in(
+                tx,
+                &[PreparedRawFingerprint {
+                    factor_id: f.id,
+                    fp_config_hash: "fp-cfg",
+                    data_latest_date: "2024-01-31",
+                    start_date: "2024-01-01",
+                    end_date: "2024-01-31",
+                    universe: "all",
+                    neutralize: "none",
+                    sample_days: 2,
+                    security_count: 2,
+                    coverage_ratio: 1.0,
+                    blob_sha256: &sha,
+                }],
+            )
+        })
+        .unwrap();
+    assert_eq!(store.study_accepted_generation(study.id).unwrap(), 1);
+
+    // Legacy row missing factor_expr_analysis must be lazily analyzed & cached (not assumed 0).
+    store
+        .write_tx(|tx| {
+            tx.execute("DELETE FROM factor_expr_analysis", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let expected_warmup = qsuite_factor::check_factor(
+        &qsuite_factor::FactorSpec::parse_toml("[steps]\noutput = 'ts_mean(close, 12)'").unwrap(),
+    )
+    .unwrap()
+    .warmup_days;
+    assert!(expected_warmup > 0);
+    assert_eq!(
+        store.max_accepted_expr_warmup_in_study(study.id).unwrap(),
+        expected_warmup
+    );
+    let conn = Connection::open(store.path()).unwrap();
+    let cached: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM factor_expr_analysis WHERE analysis_version = ?1",
+            [EXPR_ANALYSIS_VERSION],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cached, 1);
+
+    // Updating expr_toml on an accepted factor bumps generation.
+    store
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE factors SET expr_toml = ?1, expr_hash = 'h2' WHERE id = ?2",
+                rusqlite::params!["[steps]\noutput = 'ts_mean(close, 14)'", f.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.study_accepted_generation(study.id).unwrap(), 2);
+
+    // Accepted -> rejected bumps generation.
+    store
+        .update_factor_status_in_study(
+            study.id,
+            UpdateStatusInput {
+                target: &f.id.to_string(),
+                new_status: FactorStatus::Rejected,
+                status_note: None,
+                name: None,
+                description: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(store.study_accepted_generation(study.id).unwrap(), 3);
+
+    // Deleting an accepted study_factors row bumps generation.
+    store
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE study_factors SET status = 'accepted' WHERE study_id = ?1 AND factor_id = ?2",
+                rusqlite::params![study.id, f.id],
+            )?;
+            tx.execute(
+                "DELETE FROM study_factors WHERE study_id = ?1 AND factor_id = ?2",
+                rusqlite::params![study.id, f.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.study_accepted_generation(study.id).unwrap(), 5);
+}

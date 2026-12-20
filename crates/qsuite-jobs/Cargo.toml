@@ -10,7 +10,6 @@ qsuite-backtest-store.workspace = true
 qsuite-strategy-compiler.workspace = true
 qsuite-research.workspace = true
 qsuite-mining.workspace = true
-qsuite-data-engine.workspace = true
 qsuite-factor-store.workspace = true
 chrono.workspace = true
 flate2.workspace = true
@@ -43,6 +42,7 @@ tracing = "0.1"
 ureq.workspace = true
 
 [dev-dependencies]
+qsuite-data-engine.workspace = true
 qsuite-mining = { workspace = true, features = ["test-support"] }
 qsuite-research = { workspace = true, features = ["test-support"] }
 

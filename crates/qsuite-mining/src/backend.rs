@@ -89,6 +89,17 @@ macro_rules! kernel_stream {
         ) -> Result<(), LlmError> {
             stream_kernel_refresh_fingerprints(self, req, stop, on_chunk)
         }
+        fn execute_screen_stream(
+            &mut self,
+            req: LogicalScreenRequest,
+            provider: &dyn ScreenShardProvider,
+            stop: &AtomicBool,
+            on_chunk: &mut ScreenChunkCallback<'_>,
+        ) -> Result<(), LlmError> {
+            Ok(<Self as KernelBackend>::execute_screen_stream(
+                self, req, provider, stop, on_chunk,
+            )?)
+        }
     };
 }
 pub trait ComputeBackend {
@@ -107,6 +118,27 @@ pub trait ComputeBackend {
         on_chunk: &mut dyn FnMut(RefreshFingerprintsOutput) -> Result<(), LlmError>,
     ) -> Result<(), LlmError> {
         on_chunk(self.refresh_fingerprints(req, stop)?)
+    }
+    fn execute_screen_stream(
+        &mut self,
+        req: LogicalScreenRequest,
+        provider: &dyn ScreenShardProvider,
+        stop: &AtomicBool,
+        on_chunk: &mut ScreenChunkCallback<'_>,
+    ) -> Result<(), LlmError> {
+        Ok(execute_screen_stream_via(
+            |r, s| {
+                self.execute(r, s).map_err(|e| match e {
+                    LlmError::Io(e) => ProtoError::Io(e),
+                    LlmError::Config(msg) => ProtoError::Config(msg),
+                    other => ProtoError::Storage(other.to_string()),
+                })
+            },
+            req,
+            provider,
+            stop,
+            on_chunk,
+        )?)
     }
     fn execute(
         &mut self,

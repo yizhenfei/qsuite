@@ -74,8 +74,6 @@ struct Inner {
     scheduler: tokio::sync::Mutex<()>,
     daemon: std::sync::atomic::AtomicBool,
     cluster: Arc<crate::cluster::WorkerCluster>,
-    fingerprint_index: Arc<qsuite_mining::FingerprintIndex>,
-    engine: Arc<qsuite_data_engine::SharedDataEngine>,
     wake: Arc<Notify>,
     active: Mutex<HashMap<i64, watch::Sender<ControlSignal>>>,
     recovered: std::sync::atomic::AtomicUsize,
@@ -439,17 +437,6 @@ impl JobManager {
             runtime.max_concurrent_jobs,
             wake.clone(),
         )?;
-        let engine = Arc::new(
-            qsuite_data_engine::SharedDataEngine::with_field_cache_bytes(
-                market_data.clone(),
-                cfg.worker
-                    .field_cache_mb
-                    .map_or(qsuite_storage::config::DEFAULT_FIELD_CACHE_MB, |mb| {
-                        usize::try_from(mb).unwrap_or(usize::MAX)
-                    })
-                    .saturating_mul(1048576),
-            ),
-        );
         let manager = Self {
             store: store.clone(),
             control: None,
@@ -468,8 +455,6 @@ impl JobManager {
                 scheduler: tokio::sync::Mutex::new(()),
                 daemon: Default::default(),
                 cluster,
-                engine,
-                fingerprint_index: Default::default(),
                 wake,
                 active: Default::default(),
                 recovered: Default::default(),

@@ -2801,3 +2801,94 @@ async fn logical_screen_runs_multiple_shards_in_parallel_across_workers() {
     seen.sort();
     assert_eq!(seen, vec![(0, 11), (1, 22)]);
 }
+
+#[tokio::test]
+async fn mining_job_supply_forecast_and_core_secs_accounting() {
+    let (_dir, c) = cluster();
+    let task = c
+        .pool
+        .write_tx(|tx| {
+            TaskStore::create_task_in(
+                tx,
+                qsuite_storage::tasks::TaskKind::Mining,
+                "mining",
+                Some(7),
+                TaskPriority::Normal,
+                None,
+                "1",
+            )?;
+            TaskStore::claim_next_task_in(tx, 1, "2")
+        })
+        .unwrap()
+        .unwrap();
+    let task_id = task.task_id;
+    let mut backend = ClusterComputeBackend::new(
+        c.clone(),
+        WorkloadId::MiningJob(task_id),
+        watch::channel(false).1,
+        Arc::default(),
+    );
+    backend.report_supply(ComputeKind::EvalCandidates, 4, 4);
+    backend.report_supply(ComputeKind::CurateScreen, 2000, 16);
+    assert!(c.demand_snapshot().forecast_core_secs > 0.0);
+    backend.report_supply(ComputeKind::CurateScreen, 0, 0);
+    backend.report_supply(ComputeKind::EvalCandidates, 0, 0);
+    assert_eq!(c.demand_snapshot().forecast_core_secs, 0.0);
+
+    let mut local = attach(&c, 1);
+    let serve = async {
+        let Some((_, WsMessage::Binary(data))) =
+            timeout(Duration::from_secs(2), local.recv()).await.unwrap()
+        else {
+            panic!();
+        };
+        let MasterToWorker::Request { req_id, .. } = MasterToWorker::decode(&data).unwrap() else {
+            panic!();
+        };
+        let mut nodes = c.nodes.lock().unwrap();
+        let pending = nodes.get_mut(&1).unwrap().complete(req_id, 1).unwrap();
+        let _ = pending.reply.send((
+            Ok(ComputeResponse::CurationScreened(
+                CurateScreenOutput::Screened {
+                    comparisons: 4,
+                    matches: vec![],
+                },
+            )),
+            ChunkExecStats {
+                compute_core_secs: 2.5,
+                completed_units: 4,
+                ..Default::default()
+            },
+        ));
+        c.updates.send_replace(());
+    };
+    let req = ComputeRequest::CurateScreen(CurateScreenBatch {
+        bucket_key: None,
+        include_intra_candidates: false,
+        scope: ScreenScope::Frame,
+        fp_config_hash: "h".into(),
+        threshold: 0.8,
+        fp: Default::default(),
+        base_revision: 0,
+        new_revision: 0,
+        representative_count: 0,
+        added_reps: vec![],
+        removed_rep_ids: vec![],
+        candidates: vec![],
+        blobs: vec![],
+    });
+    let (res, ()) = tokio::join!(backend.compute(req, None), serve);
+    res.unwrap();
+    let total: f64 = c
+        .pool
+        .read()
+        .query_row(
+            "SELECT total_core_secs FROM task_stats WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(total > 0.0, "expected positive core_secs for mining job");
+    c.end_epoch(task_id, task.run_epoch);
+    assert_eq!(c.demand_snapshot().forecast_core_secs, 0.0);
+}
