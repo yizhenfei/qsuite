@@ -473,7 +473,14 @@ fn passes_scalar(i: &FactorSetItemSummary, s: &FactorSetFilterSpec) -> bool {
 }
 
 fn sort(items: &mut [FactorSetItemSummary], priority: FactorSetPriority) {
-    let score = |i: &FactorSetItemSummary| priority.score(i);
+    let score = |i: &FactorSetItemSummary| {
+        let value = priority.score(i)?;
+        Some(if priority == FactorSetPriority::LowTurnover {
+            -value
+        } else {
+            value
+        })
+    };
     items.sort_unstable_by(|a, b| {
         score(b)
             .partial_cmp(&score(a))

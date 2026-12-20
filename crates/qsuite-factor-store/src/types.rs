@@ -275,7 +275,7 @@ macro_rules! research_sorts {
                     Self::Fitness => item.fitness,
                     Self::Ir => item.ir,
                     Self::AbsRankIcIr => item.rank_ic_ir.map(f64::abs),
-                    Self::LowTurnover => item.two_sided_turnover.map(|v| -v),
+                    Self::LowTurnover => item.two_sided_turnover,
                     $(Self::$variant => item.research.$field,)+
                 }
             }
@@ -400,7 +400,9 @@ impl ResearchFilter {
                     && !(0.0..=1.0).contains(&b.limit)
         }) || !(-1.0..=1.0).contains(&min)
             || !(-1.0..=1.0).contains(&max)
-            || min.max(-abs) > max.min(abs)
+            || min > max
+            || min > abs
+            || (max < 0. && max.abs() > abs)
         {
             return Err(FactorStoreError::InvalidInput(
                 "invalid research filter bounds".into(),

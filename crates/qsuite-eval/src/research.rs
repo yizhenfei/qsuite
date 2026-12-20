@@ -92,7 +92,11 @@ impl Exposure {
                 self.y.push(v);
             }
         }
-        let variable = |values: &[f64]| values.iter().any(|&x| x < values[0] || x > values[0]);
+        let variable = |values: &[f64]| {
+            values
+                .iter()
+                .any(|x| x.partial_cmp(&values[0]) != Some(std::cmp::Ordering::Equal))
+        };
         if self.x.len() < 30 || !variable(&self.x) || !variable(&self.y) {
             return None;
         }
