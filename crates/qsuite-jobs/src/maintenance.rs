@@ -91,7 +91,21 @@ impl StorageMaintenanceWorker {
     }
 
     fn run_at(&self, now: DateTime<Utc>) {
-        self.check_disk_space();
+        // Disabled checks never reach their scheduled recovery paths.
+        let settings = &self.settings;
+        if settings.disk_warn_free_bytes == 0 && settings.disk_warn_free_percent == 0 {
+            self.resolve_disabled(DISK_LOW_SPACE, "Disk space warnings disabled");
+        } else {
+            self.check_disk_space();
+        }
+        if !settings.backup_enabled
+            || (settings.backup_keep_daily == 0 && settings.backup_keep_weekly == 0)
+        {
+            self.resolve_disabled(BACKUP_FAILED, "Scheduled SQLite backups disabled");
+        }
+        if settings.quick_check_interval_days == 0 {
+            self.resolve_disabled(DB_INTEGRITY_ERROR, "SQLite quick check disabled");
+        }
         if now.hour() < u32::from(self.settings.maintenance_hour_utc) {
             return;
         }
@@ -148,6 +162,17 @@ impl StorageMaintenanceWorker {
         if let Err(error) = store.set_maintenance_state(&state) {
             tracing::error!(%error, "could not save storage maintenance state");
         }
+    }
+
+    fn resolve_disabled(&self, alert: StorageAlert, reason: &'static str) {
+        update_alert(
+            self.alert_sink(),
+            StorageAlert {
+                recovery: reason,
+                ..alert
+            },
+            &[],
+        );
     }
 
     fn check_disk_space(&self) {

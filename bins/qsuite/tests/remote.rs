@@ -27,6 +27,11 @@ impl Mock {
         self.dir.path().join(s)
     }
     fn cli(&self, args: &str) -> Command {
+        let mut cmd = self.base_cli();
+        cmd.arg("--json").args(args.split_whitespace());
+        cmd
+    }
+    fn base_cli(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_qsuite"));
         for k in ["PROFILE", "URL", "TOKEN", "STUDY"] {
             cmd.env_remove(format!("QSUITE_{k}"));
@@ -35,8 +40,7 @@ impl Mock {
             .env("QSUITE_CLIENT_CONFIG", self.path("client.toml"))
             .env("NO_PROXY", "*")
             .env("no_proxy", "*")
-            .args(["--poll-ms", "1", "--json"])
-            .args(args.split_whitespace());
+            .args(["--poll-ms", "1"]);
         cmd
     }
     fn run(&self, args: &str, replies: Vec<(&str, Value)>) -> (Value, Vec<Value>) {
@@ -434,6 +438,7 @@ fn backtest() {
         json!([{"slot":"signal","factor_id":2}])
     );
     assert_eq!(v["summary"]["id"], 99);
+    assert_eq!(v["id"], 99);
     let export = json!({"trades":[{"id":42}]});
     m.run(
         "backtest export 99 --study s --out nested/dir",
@@ -444,6 +449,39 @@ fn backtest() {
             .unwrap(),
         export
     );
+}
+#[test]
+fn backtest_json_run_id() {
+    let m = Mock::new();
+    let show = "backtest show 87 --study s";
+    let route = "GET /studies/s/backtests/87";
+    let original = json!({"summary":{"id":87,"name":"demo"},"equity_curve":[]});
+    let mut expected = original.clone();
+    expected["id"] = json!(87);
+    for body in [original.clone(), expected.clone()] {
+        assert_eq!(m.run(show, vec![(route, body)]).0, expected);
+    }
+    let mut plain = m.base_cli();
+    plain.args(show.split_whitespace());
+    assert_eq!(
+        m.execute(plain, vec![(route, original.clone())], "secret", true)
+            .0,
+        original
+    );
+    for body in [
+        json!({}),
+        json!({"summary":{"id":"87"}}),
+        json!({"id":7,"summary":{"id":87}}),
+    ] {
+        let (err, _) = m.execute(m.cli(show), vec![(route, body)], "secret", false);
+        assert!(err.as_str().unwrap().contains("summary.id"));
+    }
+    let task = json!({"id":7,"status":"queued"});
+    let (queued, _) = m.run(
+        "backtest run --study s --strategy a",
+        vec![("POST /studies/s/backtest-tasks", task.clone())],
+    );
+    assert_eq!(queued, task);
 }
 #[test]
 fn remaining_routes() {
@@ -490,7 +528,6 @@ fn remaining_routes() {
             "backtest list --segment 2",
             "GET /studies/s/backtests?segment_seq=2",
         ),
-        ("backtest show 1", "GET /studies/s/backtests/1"),
         (
             "backtest compare 1 2",
             "GET /studies/s/backtests/compare?ids=1,2",
