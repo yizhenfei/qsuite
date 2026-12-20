@@ -2,7 +2,7 @@ use qsuite_core::{CALENDAR_START_DATE, SecurityId, TradeDate};
 use qsuite_strategy_sdk::{FactorView, LogLevel};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use qsuite_factor_types::backtest::{exact_decimal, iso_date, optional_string};
 
@@ -20,6 +20,93 @@ pub enum DividendTaxMode {
     #[default]
     Statutory,
     None,
+}
+
+/// Immutable, strictly sorted (by `trade_date` ASC, `symbol` ASC) daily mounted factor table.
+/// Backed by a single contiguous CSR slice to eliminate per-day `Vec` heap fragmentation and allow
+/// zero-copy `Arc` sharing across factor slots and concurrent backtests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DailyFactorTable {
+    dates: Box<[TradeDate]>,
+    offsets: Box<[usize]>,
+    entries: Box<[FactorView]>,
+}
+
+impl DailyFactorTable {
+    pub fn from_daily_rows(rows: BTreeMap<TradeDate, Vec<(SecurityId, f64)>>) -> Self {
+        let day_count = rows.len();
+        let total: usize = rows.values().map(Vec::len).sum();
+        let mut dates = Vec::with_capacity(day_count);
+        let mut offsets = Vec::with_capacity(day_count + 1);
+        let mut entries = Vec::with_capacity(total);
+        offsets.push(0);
+        for (date, values) in rows {
+            dates.push(date);
+            let start = entries.len();
+            entries.extend(values.into_iter().map(|(id, value)| FactorView {
+                symbol: crate::symbol_from_security_id(id),
+                value,
+            }));
+            let slice = &mut entries[start..];
+            if !slice.is_sorted_by_key(|v| v.symbol) {
+                slice.sort_unstable_by_key(|v| v.symbol);
+            }
+            offsets.push(entries.len());
+        }
+        Self {
+            dates: dates.into_boxed_slice(),
+            offsets: offsets.into_boxed_slice(),
+            entries: entries.into_boxed_slice(),
+        }
+    }
+
+    pub fn from_factor_map(map: BTreeMap<TradeDate, Vec<FactorView>>) -> Self {
+        let day_count = map.len();
+        let total: usize = map.values().map(Vec::len).sum();
+        let mut dates = Vec::with_capacity(day_count);
+        let mut offsets = Vec::with_capacity(day_count + 1);
+        let mut entries = Vec::with_capacity(total);
+        offsets.push(0);
+        for (date, values) in map {
+            dates.push(date);
+            let start = entries.len();
+            entries.extend(values);
+            let slice = &mut entries[start..];
+            if !slice.is_sorted_by_key(|v| v.symbol) {
+                slice.sort_unstable_by_key(|v| v.symbol);
+            }
+            offsets.push(entries.len());
+        }
+        Self {
+            dates: dates.into_boxed_slice(),
+            offsets: offsets.into_boxed_slice(),
+            entries: entries.into_boxed_slice(),
+        }
+    }
+
+    pub fn slice_on(&self, date: TradeDate) -> &[FactorView] {
+        self.dates
+            .binary_search(&date)
+            .map_or(&[], |i| &self.entries[self.offsets[i]..self.offsets[i + 1]])
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.dates)
+            + std::mem::size_of_val(&*self.offsets)
+            + std::mem::size_of_val(&*self.entries)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn dates_len(&self) -> usize {
+        self.dates.len()
+    }
+
+    pub fn entries_len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,7 +146,7 @@ pub struct BacktestConfig {
     #[serde(with = "exact_decimal")]
     pub risk_free_rate: Decimal,
     #[serde(skip)]
-    pub factors: BTreeMap<String, BTreeMap<TradeDate, Vec<FactorView>>>,
+    pub factors: BTreeMap<String, Arc<DailyFactorTable>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -131,6 +218,17 @@ impl BacktestConfig {
             end_date,
             ..Self::default()
         }
+    }
+
+    pub fn insert_factor_map(
+        &mut self,
+        slot: impl Into<String>,
+        daily: BTreeMap<TradeDate, Vec<FactorView>>,
+    ) {
+        self.factors.insert(
+            slot.into(),
+            Arc::new(DailyFactorTable::from_factor_map(daily)),
+        );
     }
 
     pub fn validate(&self) -> Result<(), BacktestError> {

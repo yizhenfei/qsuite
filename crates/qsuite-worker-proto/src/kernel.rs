@@ -241,6 +241,8 @@ pub struct ComputeKernel {
     pub curation: Arc<CurationRepCache>,
     #[cfg(feature = "backtest")]
     pub market_cache: Arc<backtest_cache::MarketSnapshotCache>,
+    #[cfg(feature = "backtest")]
+    pub signal_cache: Arc<backtest_cache::BacktestSignalCache>,
     shared_cache_budget_bytes: usize,
     explicit_field_cap: Option<usize>,
     explicit_panel_cap: Option<usize>,
@@ -254,6 +256,8 @@ impl ComputeKernel {
         let reps = self.curation.clone();
         #[cfg(feature = "backtest")]
         let markets = self.market_cache.clone();
+        #[cfg(feature = "backtest")]
+        let signals = self.signal_cache.clone();
         Arc::new(
             IncrementalMemoryGuard::new(hello, move || {
                 fields.evict_idle_fields();
@@ -265,7 +269,11 @@ impl ComputeKernel {
                 #[cfg(feature = "backtest")]
                 markets.evict_idle();
             })
-            .with_last_resort(move || reps.evict_idle()),
+            .with_last_resort(move || {
+                reps.evict_idle();
+                #[cfg(feature = "backtest")]
+                signals.evict_idle();
+            }),
         )
     }
     pub fn with_shared_cache_budget(mut self, bytes: usize) -> Self {
@@ -291,7 +299,9 @@ impl ComputeKernel {
             .saturating_add({
                 #[cfg(feature = "backtest")]
                 {
-                    self.market_cache.used_bytes()
+                    self.market_cache
+                        .used_bytes()
+                        .saturating_add(self.signal_cache.used_bytes())
                 }
                 #[cfg(not(feature = "backtest"))]
                 {
@@ -314,6 +324,8 @@ impl ComputeKernel {
             consider(self.curation.oldest_idle_instant(), 2);
             #[cfg(feature = "backtest")]
             consider(self.market_cache.oldest_idle_instant(), 3);
+            #[cfg(feature = "backtest")]
+            consider(self.signal_cache.oldest_idle_instant(), 4);
             let Some((_, winner)) = oldest else {
                 break;
             };
@@ -323,6 +335,8 @@ impl ComputeKernel {
                 2 => self.curation.evict_one_oldest_idle(),
                 #[cfg(feature = "backtest")]
                 3 => self.market_cache.evict_one_oldest_idle(),
+                #[cfg(feature = "backtest")]
+                4 => self.signal_cache.evict_one_oldest_idle(),
                 _ => 0,
             };
             if freed == 0 {
@@ -407,6 +421,8 @@ impl ComputeKernel {
             curation: Default::default(),
             #[cfg(feature = "backtest")]
             market_cache: Default::default(),
+            #[cfg(feature = "backtest")]
+            signal_cache: Default::default(),
             shared_cache_budget_bytes,
             explicit_field_cap: None,
             explicit_panel_cap: None,
@@ -514,57 +530,11 @@ impl ComputeKernel {
                 grid.saturating_add(autograd)
             }
             ComputeRequest::RunBacktest(r) => {
-                let eval_days = trading_days(r.start_date, r.end_date);
-                let total_slots: u64 = r
-                    .mounted_factors
-                    .iter()
-                    .map(|f| f.slots.len().max(1) as u64)
-                    .sum();
-                let retained_signals = total_slots
-                    .saturating_mul(eval_days)
-                    .saturating_mul(sec)
-                    .saturating_mul(24);
-                let signal_gen: u64 = r
-                    .mounted_factors
-                    .iter()
-                    .map(|f| match &f.source {
-                        WireBacktestFactorSource::Lgbm { input_exprs, .. } => eval_days
-                            .saturating_mul(sec)
-                            .saturating_mul(input_exprs.len().max(1) as u64)
-                            .saturating_mul(4)
-                            .min(SPILL_CAP_BYTES),
-                        WireBacktestFactorSource::Gru {
-                            gru_config,
-                            extra_factors,
-                            ..
-                        } => {
-                            let builtin = match gru_config.feature_set {
-                                qsuite_factor_types::gru::BuiltinFeatureSet::None => 0u64,
-                                qsuite_factor_types::gru::BuiltinFeatureSet::OhlcvBasic => 8,
-                                qsuite_factor_types::gru::BuiltinFeatureSet::PriceVolumeStd => 16,
-                            };
-                            let features =
-                                builtin.saturating_add(extra_factors.len() as u64).max(1);
-                            eval_days
-                                .saturating_add(gru_config.required_history_days() as u64)
-                                .saturating_mul(sec)
-                                .saturating_mul(features)
-                                .saturating_mul(4)
-                                .min(SPILL_CAP_BYTES)
-                        }
-                        WireBacktestFactorSource::Expr { .. } => {
-                            eval_days.saturating_mul(sec).saturating_mul(16)
-                        }
-                    })
-                    .fold(0u64, u64::saturating_add);
-                // Shared compact MarketSnapshotBase (97 B/cell) is reserved on-demand only by the
-                // single-flight Leader on cache miss; entry reserves per-task cursor scratch plus
-                // factor signal generation and retention without clamping moderate grids together.
-                const PER_TASK_SCRATCH: u64 = 48 * 1024 * 1024;
-                (r.blobs.len() as u64)
-                    .saturating_add(PER_TASK_SCRATCH)
-                    .saturating_add(retained_signals)
-                    .saturating_add(signal_gen)
+                // Both shared compact MarketSnapshotBase and shared DailyFactorTable are
+                // reserved on-demand only by the single-flight Leader on cache miss; entry
+                // reserves only per-task private scratch (ledger, order book, cursor, plugin).
+                const PER_TASK_SCRATCH: u64 = 64 * 1024 * 1024;
+                (r.blobs.len() as u64).saturating_add(PER_TASK_SCRATCH)
             }
             _ => 0,
         })
@@ -653,7 +623,8 @@ impl ComputeKernel {
                     stop,
                     self.lgbm_library_path.as_deref(),
                     &self.market_cache,
-                    admission.as_deref(),
+                    &self.signal_cache,
+                    admission,
                     sec_hint,
                     || self.enforce_shared_cache_budget(target_budget),
                 )
@@ -1639,6 +1610,43 @@ impl DedupWork<'_> {
     }
 }
 
+#[cfg(any(feature = "backtest", test))]
+pub(crate) fn estimate_factor_signal_bytes(
+    source: &WireBacktestFactorSource,
+    eval_days: u64,
+    sec: u64,
+) -> u64 {
+    const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
+    let retained_signals = eval_days.saturating_mul(sec).saturating_mul(24);
+    let signal_gen = match source {
+        WireBacktestFactorSource::Lgbm { input_exprs, .. } => eval_days
+            .saturating_mul(sec)
+            .saturating_mul(input_exprs.len().max(1) as u64)
+            .saturating_mul(4)
+            .min(SPILL_CAP_BYTES),
+        WireBacktestFactorSource::Gru {
+            gru_config,
+            extra_factors,
+            ..
+        } => {
+            let builtin = match gru_config.feature_set {
+                qsuite_factor_types::gru::BuiltinFeatureSet::None => 0u64,
+                qsuite_factor_types::gru::BuiltinFeatureSet::OhlcvBasic => 8,
+                qsuite_factor_types::gru::BuiltinFeatureSet::PriceVolumeStd => 16,
+            };
+            let features = builtin.saturating_add(extra_factors.len() as u64).max(1);
+            eval_days
+                .saturating_add(gru_config.required_history_days() as u64)
+                .saturating_mul(sec)
+                .saturating_mul(features)
+                .saturating_mul(4)
+                .min(SPILL_CAP_BYTES)
+        }
+        WireBacktestFactorSource::Expr { .. } => eval_days.saturating_mul(sec).saturating_mul(16),
+    };
+    retained_signals.saturating_add(signal_gen)
+}
+
 #[cfg(test)]
 mod broker_tests {
     use super::*;
@@ -1925,30 +1933,32 @@ mod broker_tests {
         let plain = make_req(vec![]);
         let plain_bytes = kernel.estimate_private_bytes(&plain).unwrap();
         assert!(should_release_idle_data(&plain));
-        // 100 securities * ~1554 days * 256B/cell ≈ 37.9 MiB (~2.67x old 96B/cell estimate).
-        assert!(
-            plain_bytes >= 37 * 1024 * 1024,
-            "expected >= 37 MiB for 100-stock 5y MarketView, got {} MiB",
-            plain_bytes / (1024 * 1024)
-        );
+        // Entry reservation covers only per-task private scratch (64 MiB); shared market base
+        // and mounted factor signals are reserved on-demand exclusively by single-flight Leaders.
+        assert_eq!(plain_bytes, 64 * 1024 * 1024);
 
+        let lgbm_source = |inputs: usize| WireBacktestFactorSource::Lgbm {
+            preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
+            train_universe: qsuite_eval::UniverseSpec::AllStock,
+            train_benchmark: "000300.SH".parse().unwrap(),
+            train_min_list_days: 0,
+            input_exprs: (0..inputs).map(|i| format!("close + {i}")).collect(),
+            fold_models: vec![],
+        };
         let with_lgbm = |inputs: usize| {
             make_req(vec![WireBacktestFactor {
                 slots: vec!["alpha".into()],
-                source: WireBacktestFactorSource::Lgbm {
-                    preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
-                    train_universe: qsuite_eval::UniverseSpec::AllStock,
-                    train_benchmark: "000300.SH".parse().unwrap(),
-                    train_min_list_days: 0,
-                    input_exprs: (0..inputs).map(|i| format!("close + {i}")).collect(),
-                    fold_models: vec![],
-                },
+                source: lgbm_source(inputs),
             }])
         };
-        let lgbm_58 = kernel.estimate_private_bytes(&with_lgbm(58)).unwrap();
-        let lgbm_120 = kernel.estimate_private_bytes(&with_lgbm(120)).unwrap();
-        assert!(lgbm_58 > plain_bytes);
-        // Heavy feature matrix (> MarketView) lifts Phase-1 peak reservation above Phase-2.
+        assert_eq!(
+            kernel.estimate_private_bytes(&with_lgbm(58)).unwrap(),
+            plain_bytes
+        );
+        let eval_days = ((end.days_since_epoch() - start.days_since_epoch()).max(1) as u64) * 5 / 7;
+        let lgbm_58 = estimate_factor_signal_bytes(&lgbm_source(58), eval_days, 100);
+        let lgbm_120 = estimate_factor_signal_bytes(&lgbm_source(120), eval_days, 100);
+        assert!(lgbm_58 > 0);
         assert!(lgbm_120 > lgbm_58);
     }
 }

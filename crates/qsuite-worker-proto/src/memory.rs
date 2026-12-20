@@ -352,6 +352,16 @@ impl IncrementalMemoryGuard {
             last_resort: None,
         })
     }
+    #[cfg(all(test, feature = "backtest"))]
+    pub(crate) fn run_evict_for_test(&self) {
+        (self.evict)();
+    }
+    #[cfg(all(test, feature = "backtest"))]
+    pub(crate) fn run_last_resort_for_test(&self) {
+        if let Some(evict) = &self.last_resort {
+            evict();
+        }
+    }
     fn lock_state(&self) -> MutexGuard<'_, AdmissionState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -477,6 +487,7 @@ impl ChunkAdmission {
             evicted = false;
         }
     }
+    #[cfg(any(feature = "backtest", test))]
     pub(crate) fn park_for_flight(&self) -> FlightParkGuard<'_> {
         let mut state = self.guard.lock_state();
         let yielded = self.entry_reserved.swap(0, Ordering::Relaxed);
@@ -507,6 +518,7 @@ impl ChunkAdmission {
             admission: self.clone(),
         })
     }
+    #[cfg(any(feature = "backtest", test))]
     pub(crate) fn reserve_private(&self, bytes: u64) -> Result<Box<dyn Send>, ProtoError> {
         self.acquire(&mut || LoadPlan {
             peak_bytes: bytes,
@@ -531,11 +543,13 @@ impl Drop for EntryReservation {
         self.admission.guard.wake.notify_all();
     }
 }
+#[cfg(any(feature = "backtest", test))]
 pub(crate) struct FlightParkGuard<'a> {
     admission: &'a ChunkAdmission,
     yielded: u64,
     active: bool,
 }
+#[cfg(any(feature = "backtest", test))]
 impl FlightParkGuard<'_> {
     pub(crate) fn resume(mut self) -> Result<(), ProtoError> {
         self.active = false;
@@ -559,6 +573,7 @@ impl FlightParkGuard<'_> {
         Ok(())
     }
 }
+#[cfg(any(feature = "backtest", test))]
 impl Drop for FlightParkGuard<'_> {
     fn drop(&mut self) {
         if !self.active {

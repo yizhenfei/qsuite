@@ -1,7 +1,10 @@
 use std::{
     collections::BTreeMap,
     io::{self, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use qsuite_core::TradeDate;
@@ -15,8 +18,9 @@ use qsuite_strategy_sdk::{
 use rust_decimal::Decimal;
 
 use crate::{
-    Account, BacktestConfig, BacktestError, BacktestMetrics, DailyEquityRow, FillRecord,
-    MarketView, OrderRecord, SettlementEvent, StrategyLogEntry, broker::Broker, metrics, symbol,
+    Account, BacktestConfig, BacktestError, BacktestMetrics, DailyEquityRow, DailyFactorTable,
+    FillRecord, MarketView, OrderRecord, SettlementEvent, StrategyLogEntry, broker::Broker,
+    metrics, symbol,
 };
 
 #[derive(Debug, Clone)]
@@ -84,7 +88,7 @@ impl BacktestEngine {
 
     pub fn run_with_market_view<S: Strategy, W: Write>(
         market: MarketView,
-        mut config: BacktestConfig,
+        config: BacktestConfig,
         strategy: &mut S,
         params: &BTreeMap<String, String>,
         log_writer: Option<&mut W>,
@@ -98,9 +102,6 @@ impl BacktestEngine {
             }
         };
         config.validate()?;
-        for daily in config.factors.values_mut().flat_map(BTreeMap::values_mut) {
-            daily.sort_by_key(|factor| factor.symbol);
-        }
         check_stop()?;
         let trading_days = market.trading_days().to_vec();
         let mut ctx = EngineContext {
@@ -243,7 +244,7 @@ impl BacktestEngine {
 
 struct EngineContext<'a> {
     market: MarketView,
-    factors: &'a BTreeMap<String, BTreeMap<TradeDate, Vec<FactorView>>>,
+    factors: &'a BTreeMap<String, Arc<DailyFactorTable>>,
     date: TradeDate,
     next_date: Option<TradeDate>,
     account: Account,
@@ -376,8 +377,8 @@ impl StrategyContext for EngineContext<'_> {
             TradingPhase::Init | TradingPhase::Finish => None,
         };
         obs_date
-            .and_then(|date| self.factors.get(name)?.get(&date))
-            .map_or(&[], Vec::as_slice)
+            .and_then(|date| Some(self.factors.get(name)?.slice_on(date)))
+            .unwrap_or(&[])
     }
 
     fn account(&self) -> AccountView {

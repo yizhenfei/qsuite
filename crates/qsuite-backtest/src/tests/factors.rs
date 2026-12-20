@@ -30,8 +30,8 @@ fn factor_visibility_tracks_market_phase() {
     let mut config = BacktestConfig::new(friday, monday);
     config.benchmark = None;
     config.lookback_days = 0;
-    config.factors.insert(
-        "alpha".into(),
+    config.insert_factor_map(
+        "alpha",
         BTreeMap::from([(friday, rows(1.0)), (monday, rows(2.0))]),
     );
 
@@ -135,4 +135,44 @@ fn cancelled_backtest_does_not_read_market_or_initialize_strategy() {
     );
     assert!(matches!(result, Err(BacktestError::Cancelled)));
     assert!(strategy.seen.is_empty());
+}
+
+#[test]
+fn daily_factor_table_sorts_searches_and_reports_heap_bytes() {
+    let d1 = day("2024-01-05");
+    let d2 = day("2024-01-08");
+    let d_missing = day("2024-01-09");
+    let s1 = id("600000.SH");
+    let s2 = id("600001.SH");
+    let s3 = id("000001.SZ");
+    let table = crate::DailyFactorTable::from_daily_rows(BTreeMap::from([
+        (d1, vec![(s2, 2.0), (s3, 3.0), (s1, 1.0)]),
+        (d2, vec![(s1, 10.0), (s2, 20.0)]),
+    ]));
+    assert!(!table.is_empty());
+    assert_eq!(table.dates_len(), 2);
+    assert_eq!(table.entries_len(), 5);
+    assert_eq!(
+        table.slice_on(d1),
+        &[
+            FactorView {
+                symbol: crate::symbol_from_security_id(s3),
+                value: 3.0,
+            },
+            FactorView {
+                symbol: crate::symbol_from_security_id(s1),
+                value: 1.0,
+            },
+            FactorView {
+                symbol: crate::symbol_from_security_id(s2),
+                value: 2.0,
+            },
+        ]
+    );
+    assert_eq!(table.slice_on(d2).len(), 2);
+    assert!(table.slice_on(d_missing).is_empty());
+    let expected_bytes = 2 * std::mem::size_of::<TradeDate>()
+        + 3 * std::mem::size_of::<usize>()
+        + 5 * std::mem::size_of::<FactorView>();
+    assert_eq!(table.heap_bytes(), expected_bytes);
 }

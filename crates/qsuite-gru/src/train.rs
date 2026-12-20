@@ -518,6 +518,10 @@ pub fn predict_gru_signals_cancellable(
 
 pub type GruDailySignals = BTreeMap<qsuite_core::TradeDate, Vec<(qsuite_core::SecurityId, f64)>>;
 
+pub fn check_gru_extras(inputs: &[FactorSpec]) -> Result<Vec<CheckedFactor>, GruError> {
+    check_extras(inputs)
+}
+
 pub fn predict_gru_signals_for_backtest(
     engine: &mut DataEngine,
     eval: &EvalConfig,
@@ -539,11 +543,32 @@ pub fn predict_gru_signals_for_backtest(
         fields: feature_fields(config.feature_set, &extras),
         sim_context: None,
     })?;
+    predict_gru_signals_on_view_for_backtest(view, &extras, config, models, Some(1), stop, None)
+}
+
+pub fn predict_gru_signals_on_view_for_backtest(
+    view: &qsuite_data_engine::DataView,
+    extras: &[CheckedFactor],
+    config: &GruTrainConfig,
+    models: &[GruModelEntry],
+    compute_threads: Option<usize>,
+    stop: &AtomicBool,
+    on_progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<GruDailySignals, GruError> {
     let panel = view.panel();
     let dates = &panel.dates[panel.eval_start_idx..];
     let mut config = config.clone();
     config.gru.device = crate::DevicePreference::Auto;
-    let scores = predict_gru_signals_on_view(view, dates, &extras, &config, models, stop)?;
+    let scores = predict_gru_signals_on_view_with_threads(
+        view,
+        dates,
+        extras,
+        &config,
+        models,
+        compute_threads,
+        stop,
+        on_progress,
+    )?;
     let mut daily = BTreeMap::new();
     for (&date, row) in dates
         .iter()
@@ -570,6 +595,29 @@ fn predict_gru_signals_on_view(
     config: &GruTrainConfig,
     fold_models: &[GruModelEntry],
     stop: &AtomicBool,
+) -> Result<Vec<f64>, GruError> {
+    predict_gru_signals_on_view_with_threads(
+        view,
+        obs_dates,
+        extras,
+        config,
+        fold_models,
+        Some(1),
+        stop,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn predict_gru_signals_on_view_with_threads(
+    view: &qsuite_data_engine::DataView,
+    obs_dates: &[qsuite_core::TradeDate],
+    extras: &[CheckedFactor],
+    config: &GruTrainConfig,
+    fold_models: &[GruModelEntry],
+    compute_threads: Option<usize>,
+    stop: &AtomicBool,
+    mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Result<Vec<f64>, GruError> {
     let (panel, mask) = (view.panel(), view.mask());
     let mut by_fold = BTreeMap::<_, Vec<_>>::new();
@@ -608,6 +656,7 @@ fn predict_gru_signals_on_view(
             "at least one fold model is required".into(),
         ));
     }
+    let threads = compute_threads.unwrap_or(1).max(1);
     let first_obs_idx = obs_dates
         .first()
         .and_then(|d| panel.dates.binary_search(d).ok())
@@ -615,7 +664,14 @@ fn predict_gru_signals_on_view(
     let oos_feature_start = first_obs_idx
         .min(panel.eval_start_idx)
         .saturating_sub(config.seq_len.saturating_sub(1));
-    let grid = FeatureGrid::build_from(panel, mask, extras, config, oos_feature_start)?;
+    let grid = FeatureGrid::build_from_with_threads(
+        panel,
+        mask,
+        extras,
+        config,
+        oos_feature_start,
+        Some(threads),
+    )?;
     let device = resolve_device(config.gru.device)?;
     folds.sort_by_key(|(range, _)| range.0);
     let ranges: Vec<_> = folds.iter().map(|(range, _)| *range).collect();
@@ -625,8 +681,7 @@ fn predict_gru_signals_on_view(
         .checked_mul(n)
         .ok_or_else(|| GruError::Data("signal matrix size overflow".into()))?;
     let mut signals = vec![f64::NAN; cells];
-    let mut active_fold = None;
-    let mut models = Vec::new();
+    let mut grouped: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
     for (offset, &date) in obs_dates.iter().enumerate() {
         check_stop(stop)?;
         let day = panel.dates.binary_search(&date).map_err(|_| {
@@ -636,8 +691,90 @@ fn predict_gru_signals_on_view(
             continue;
         }
         let index = select_fold_index(&ranges, date);
-        if active_fold != Some(index) {
-            models = folds[index]
+        grouped.entry(index).or_default().push((offset, day));
+    }
+    let active: Vec<(usize, Vec<(usize, usize)>)> = grouped.into_iter().collect();
+    let total_active = active.len();
+    if matches!(device, Device::Cpu) && threads > 1 && total_active > 1 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let next_ref = &next;
+        let active_ref = &active;
+        let folds_ref = &folds;
+        let grid_ref = &grid;
+        let workers = threads.min(total_active);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        type FoldRows = Vec<(usize, Vec<f64>)>;
+        let results: Vec<Result<FoldRows, GruError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        let mut out = Vec::new();
+                        loop {
+                            if stop.load(Ordering::Acquire) {
+                                return Err(GruError::Cancelled);
+                            }
+                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((fold_idx, day_entries)) = active_ref.get(idx) else {
+                                break;
+                            };
+                            let models = folds_ref[*fold_idx]
+                                .1
+                                .iter()
+                                .map(|model| {
+                                    GruModel::from_bytes(
+                                        grid_ref.feature_count(),
+                                        &config.gru,
+                                        &model.safetensors_bytes,
+                                        &Device::Cpu,
+                                    )
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            for &(offset, day) in day_entries {
+                                check_stop(stop)?;
+                                let mut row = vec![f64::NAN; n];
+                                predict_section(&models, &grid_ref.sequence_window(day), &mut row)?;
+                                out.push((offset, row));
+                            }
+                            let _ = tx.send(());
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            drop(tx);
+            let mut done = 0usize;
+            while rx.recv().is_ok() {
+                done += 1;
+                if let Some(cb) = &mut on_progress {
+                    cb(done, total_active);
+                }
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("GRU fold inference worker"))
+                .collect()
+        });
+        for res in results {
+            match res {
+                Ok(rows) => {
+                    for (offset, row) in rows {
+                        signals[offset * n..(offset + 1) * n].copy_from_slice(&row);
+                    }
+                }
+                Err(err) => {
+                    return if stop.load(Ordering::Acquire) {
+                        Err(GruError::Cancelled)
+                    } else {
+                        Err(err)
+                    };
+                }
+            }
+        }
+    } else {
+        for (done, (fold_idx, day_entries)) in active.into_iter().enumerate() {
+            check_stop(stop)?;
+            let models = folds[fold_idx]
                 .1
                 .iter()
                 .map(|model| {
@@ -648,14 +785,19 @@ fn predict_gru_signals_on_view(
                         &device,
                     )
                 })
-                .collect::<Result<_, _>>()?;
-            active_fold = Some(index);
+                .collect::<Result<Vec<_>, _>>()?;
+            for (offset, day) in day_entries {
+                check_stop(stop)?;
+                predict_section(
+                    &models,
+                    &grid.sequence_window(day),
+                    &mut signals[offset * n..(offset + 1) * n],
+                )?;
+            }
+            if let Some(cb) = &mut on_progress {
+                cb(done + 1, total_active);
+            }
         }
-        predict_section(
-            &models,
-            &grid.sequence_window(day),
-            &mut signals[offset * n..(offset + 1) * n],
-        )?;
     }
     Ok(signals)
 }
