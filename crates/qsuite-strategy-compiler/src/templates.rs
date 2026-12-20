@@ -24,7 +24,7 @@ pub fn builtin_strategy_templates() -> Vec<StrategyTemplate> {
         StrategyTemplate {
             key: "factor_topk_rebalance",
             name: "因子选股定期调仓",
-            description: "读取 signal 因子槽位全截面打分，剔除停牌、ST 与一字涨停不可买标的，按周期等权调仓并内置换手缓冲带。",
+            description: "盘前按前一交易日的 signal 排名等权调仓，过滤停牌和风险标的，保留换手缓冲带。",
             is_default: true,
             source_code: include_str!("templates/factor_topk_rebalance.rs"),
             factor_slots: vec![slot(
@@ -49,7 +49,7 @@ pub fn builtin_strategy_templates() -> Vec<StrategyTemplate> {
         StrategyTemplate {
             key: "dual_factor_filter",
             name: "双槽位过滤选股调仓",
-            description: "先按 filter 辅助槽位剔除截面后半区标的，再在通过筛选的池中按 alpha 主槽位排序等权配置。",
+            description: "盘前按前一交易日的 filter 排名筛选，再按 alpha 排名等权调仓。",
             is_default: false,
             source_code: include_str!("templates/dual_factor_filter.rs"),
             factor_slots: vec![

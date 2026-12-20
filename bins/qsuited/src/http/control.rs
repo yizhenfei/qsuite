@@ -49,12 +49,33 @@ async fn command(
     if (method == Method::PUT) != (action == "priority") {
         return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
     }
-    blocking(move||->Result<_,JobsError>{
-match m.task_command(id,&action,&body){
-Ok(t)=>Ok(Json(t).into_response()),
-Err(JobsError::Storage(qsuite_storage::StorageError::TaskConflict(_))|JobsError::Conflict(_))=>Ok((StatusCode::CONFLICT,Json(json!({"code":"conflict","task":m.task_view(id)?}))).into_response()),
-Err(JobsError::Invalid(message))=>Ok((StatusCode::BAD_REQUEST,Json(json!({"code":"invalid_request","field":message.strip_prefix("invalid ").unwrap_or("op_id"),"message":message}))).into_response()),
-Err(e)=>Err(e)
-}
-}).await
+    blocking(move || -> Result<_, JobsError> {
+        match m.task_command(id, &action, &body) {
+            Ok(t) => Ok(Json(t).into_response()),
+            Err(JobsError::Conflict(message)) => Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "code": "conflict", "task": m.task_view(id)?,
+                    "error": {"code": "conflict", "message": message}
+                })),
+            )
+                .into_response()),
+            Err(JobsError::Storage(qsuite_storage::StorageError::TaskConflict(_))) => Ok((
+                StatusCode::CONFLICT,
+                Json(json!({"code": "conflict", "task": m.task_view(id)?})),
+            )
+                .into_response()),
+            Err(JobsError::Invalid(message)) => Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "code": "invalid_request",
+                    "field": message.strip_prefix("invalid ").unwrap_or("op_id"),
+                    "message": message
+                })),
+            )
+                .into_response()),
+            Err(e) => Err(e),
+        }
+    })
+    .await
 }

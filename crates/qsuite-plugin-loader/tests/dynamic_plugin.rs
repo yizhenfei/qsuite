@@ -98,7 +98,8 @@ const FIRST: &str = "510300.SH";
 const SECOND: &str = "510500.SH";
 
 fn backtest_data(root: &Path) -> (DataStore, BacktestConfig) {
-    let dates: [TradeDate; 5] = [
+    let dates: [TradeDate; 6] = [
+        "2024-01-30",
         "2024-01-31",
         "2024-02-01",
         "2024-02-02",
@@ -125,7 +126,7 @@ fn backtest_data(root: &Path) -> (DataStore, BacktestConfig) {
     let mut rows = Vec::new();
     for (security, prices) in securities
         .iter()
-        .zip([[10, 11, 11, 10, 10], [10, 10, 10, 12, 12]])
+        .zip([[9, 10, 10, 10, 10, 10], [10, 10, 10, 12, 12, 12]])
     {
         let mut pre_close = Decimal::from(prices[0]);
         for (trade_date, price) in dates.into_iter().zip(prices) {
@@ -154,7 +155,7 @@ fn backtest_data(root: &Path) -> (DataStore, BacktestConfig) {
         .unwrap();
     let config = BacktestConfig {
         benchmark: None,
-        ..BacktestConfig::new(dates[1], dates[4])
+        ..BacktestConfig::new(dates[2], dates[5])
     };
     (store, config)
 }
@@ -288,6 +289,20 @@ fn dynamic_and_native_etf_backtests_are_bit_exact() {
     assert_eq!(actual.final_positions, expected.final_positions);
     assert_metrics(&actual.metrics, &expected.metrics);
 
+    assert!(
+        actual
+            .orders
+            .iter()
+            .all(|order| order.submitted_phase == qsuite_strategy_sdk::TradingPhase::BeforeTrading)
+    );
+    assert_eq!(
+        actual
+            .fills
+            .iter()
+            .map(|f| f.trade_date.to_string())
+            .collect::<Vec<_>>(),
+        ["2024-02-01", "2024-03-01", "2024-03-01"]
+    );
     let trades: Vec<_> = actual
         .fills
         .iter()

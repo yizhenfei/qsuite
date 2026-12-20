@@ -213,6 +213,8 @@ pub struct BacktestTaskRequest {
     pub dividend_tax: Option<String>,
     pub transfer_fee_rate: Option<String>,
     pub slippage_bps: Option<String>,
+    pub slippage_ticks: Option<u32>,
+    pub risk_free_rate: Option<String>,
     pub max_volume_ratio: Option<String>,
     pub factor_bindings: Vec<BacktestFactorBinding>,
     pub params: BTreeMap<String, String>,

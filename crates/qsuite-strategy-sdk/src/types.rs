@@ -242,11 +242,11 @@ pub enum OrderType {
 }
 
 macro_rules! abi_structs {
-    ($(struct $name:ident { $($field:ident: $ty:ty),+ $(,)? })+) => {
+    ($(struct $name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),+ $(,)? })+) => {
         $(
             #[repr(C)]
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-            pub struct $name { $(pub $field: $ty,)+ }
+            pub struct $name { $($(#[$attr])* pub $field: $ty,)+ }
             impl AbiLayout for $name {
                 const FINGERPRINT: u64 = struct_layout!(Self; $($field: $ty),+);
             }
@@ -289,7 +289,10 @@ abi_structs! {
         total_equity: Money, realized_pnl: Money, unrealized_pnl: Money,
     }
     struct PositionView {
-        symbol: Symbol, total_qty: Qty, sellable_qty: Qty, today_bought_qty: Qty, frozen_sell_qty: Qty,
+        symbol: Symbol, total_qty: Qty,
+        /// 沪深股票除权日盘前已包含登记日持仓派生的送转股，当日可卖。
+        /// 当日新买入的 T+1 股份须等下一交易日解锁。
+        sellable_qty: Qty, today_bought_qty: Qty, frozen_sell_qty: Qty,
         avg_cost: Price, last_price: Price, market_value: Money, unrealized_pnl: Money,
     }
     struct OrderRequest {

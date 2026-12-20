@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::RiskFreeDailyMethod;
 use crate::order::RejectCounters;
 use qsuite_core::TradeDate;
 pub use qsuite_factor_types::backtest::{BacktestMetrics, YearlyMetrics};
@@ -15,6 +16,7 @@ pub(crate) fn calculate(
     rows: &mut [DailyEquityRow],
     initial_cash: Decimal,
     risk_free_rate: Decimal,
+    method: RiskFreeDailyMethod,
     benchmark_initial_close: Option<Decimal>,
     broker: &Broker,
     settlement_events: &[SettlementEvent],
@@ -61,7 +63,15 @@ pub(crate) fn calculate(
                 .record(order);
         }
     }
-    let daily_risk_free = (1.0 + decimal_f64(risk_free_rate)).powf(1.0 / DAYS_PER_YEAR) - 1.0;
+    let rate = decimal_f64(risk_free_rate);
+    let daily_risk_free = match method {
+        RiskFreeDailyMethod::Compound252 => (1.0 + rate).powf(1.0 / DAYS_PER_YEAR) - 1.0,
+        RiskFreeDailyMethod::Simple252 => rate / DAYS_PER_YEAR,
+    };
+    let first_held = rows
+        .iter()
+        .find(|row| row.position_count > 0 || row.market_value > Decimal::ZERO)
+        .map(|row| row.trade_date);
     let mut start = 0_usize;
     let yearly = rows
         .chunk_by(|a, b| a.trade_date.year() == b.trade_date.year())
@@ -82,6 +92,7 @@ pub(crate) fn calculate(
                 previous,
                 bench_base,
                 daily_risk_free,
+                first_held,
                 activity,
             )
         })
@@ -93,6 +104,7 @@ pub(crate) fn calculate(
         None,
         benchmark_initial_close,
         daily_risk_free,
+        first_held,
         total,
     )
     .with_years(yearly)
@@ -141,6 +153,7 @@ fn summarize(
     previous: Option<&DailyEquityRow>,
     benchmark_initial_close: Option<Decimal>,
     daily_risk_free: f64,
+    first_held: Option<TradeDate>,
     activity: Activity,
 ) -> YearlyMetrics {
     let first = &rows[0];
@@ -181,6 +194,12 @@ fn summarize(
             / (decimal_f64(activity.loss) / activity.losses as f64)
     });
 
+    let (avg_utilization, min_utilization, utilization_error) = utilization(rows, first_held);
+    let costs = activity.commission
+        + activity.stamp_duty
+        + activity.transfer_fee
+        + activity.dividend_tax
+        + activity.slippage_cost;
     YearlyMetrics {
         year: first.trade_date.year(),
         trading_days: rows.len(),
@@ -214,6 +233,14 @@ fn summarize(
         profit_loss_ratio,
         avg_daily_turnover,
         annualized_turnover: avg_daily_turnover.map(|value| value * DAYS_PER_YEAR),
+        avg_utilization,
+        min_utilization,
+        utilization_error,
+        total_cost_ratio: ratio(costs, initial_cash),
+        trades_per_year: divide(
+            Some(activity.fills as f64 * DAYS_PER_YEAR),
+            Some(rows.len() as f64),
+        ),
         total_commission: activity.commission,
         total_stamp_duty: activity.stamp_duty,
         total_dividend_tax: activity.dividend_tax,
@@ -221,6 +248,34 @@ fn summarize(
         total_slippage_cost: activity.slippage_cost,
         reject_stats: activity.reject_stats,
     }
+}
+
+fn utilization(
+    rows: &[DailyEquityRow],
+    first_held: Option<TradeDate>,
+) -> (Option<f64>, Option<f64>, Option<String>) {
+    let mut sum = 0.0;
+    let mut min: Option<f64> = None;
+    for row in rows {
+        if row.total_equity <= Decimal::ZERO
+            || !(Decimal::ZERO..=row.total_equity).contains(&row.market_value)
+        {
+            return (
+                None,
+                None,
+                Some(format!(
+                    "invalid equity or market value on {}",
+                    row.trade_date
+                )),
+            );
+        }
+        let fraction = decimal_f64(row.market_value) / decimal_f64(row.total_equity);
+        sum += fraction;
+        if first_held.is_some_and(|date| row.trade_date >= date) {
+            min = Some(min.map_or(fraction, |v| v.min(fraction)));
+        }
+    }
+    (divide(Some(sum), Some(rows.len() as f64)), min, None)
 }
 
 #[derive(Default)]
@@ -434,12 +489,17 @@ mod tests {
             &mut equity,
             Decimal::ONE_HUNDRED,
             Decimal::ZERO,
+            RiskFreeDailyMethod::Simple252,
             None,
             &Broker::default(),
             &[],
         );
         assert_eq!(metrics.trading_days, 1);
         assert_eq!(metrics.total_fills, 0);
+        near(metrics.avg_utilization, 0.0);
+        assert_eq!(metrics.min_utilization, None);
+        near(metrics.trades_per_year, 0.0);
+        near(metrics.total_cost_ratio, 0.0);
         assert_eq!(metrics.total_return, Some(0.0));
         assert_eq!(metrics.annualized_return, Some(0.0));
         assert_eq!(metrics.daily_win_rate, Some(0.0));
@@ -468,6 +528,7 @@ mod tests {
                 &mut equity,
                 Decimal::ONE_HUNDRED,
                 Decimal::ZERO,
+                RiskFreeDailyMethod::Simple252,
                 None,
                 &Broker::default(),
                 &[],
@@ -495,6 +556,7 @@ mod tests {
             &mut equity,
             Decimal::ONE_HUNDRED,
             Decimal::ZERO,
+            RiskFreeDailyMethod::Simple252,
             None,
             &Broker::default(),
             &[],
@@ -520,6 +582,7 @@ mod tests {
             &mut equity,
             Decimal::ONE_HUNDRED,
             risk_free,
+            RiskFreeDailyMethod::Compound252,
             Some(Decimal::ONE_HUNDRED),
             &Broker::default(),
             &[],
@@ -536,6 +599,73 @@ mod tests {
     }
 
     #[test]
+    fn simple_daily_rate_and_cross_year_exposure() {
+        let mut equity = rows(
+            &[10100000000, 10049500000, 10079648500, 10059489203],
+            &[None; 4],
+        );
+        for (row, tenths) in equity.iter_mut().zip([0, 6, 3, 0]) {
+            row.market_value = row.total_equity * Decimal::new(tenths, 1);
+            row.cash = row.total_equity - row.market_value;
+        }
+        let calculate_sample = |rows: &mut [DailyEquityRow]| {
+            calculate(
+                rows,
+                Decimal::from(10000000000_i64),
+                Decimal::new(2, 2),
+                RiskFreeDailyMethod::Simple252,
+                None,
+                &Broker::default(),
+                &[],
+            )
+        };
+        let all = calculate_sample(&mut equity);
+        near(all.sharpe_ratio, 3.439129492301936);
+        near(all.sortino_ratio, 8.217856095476797);
+        near(all.yearly[0].sharpe_ratio, all.sharpe_ratio.unwrap());
+        near(all.yearly[0].sortino_ratio, all.sortino_ratio.unwrap());
+        equity[3].trade_date = TradeDate::from_ymd(2025, 1, 2).unwrap();
+        let m = calculate_sample(&mut equity);
+        near(m.avg_utilization, 0.225);
+        near(m.min_utilization, 0.0);
+        near(m.yearly[0].avg_utilization, 0.3);
+        near(m.yearly[0].min_utilization, 0.3);
+        near(m.yearly[1].min_utilization, 0.0);
+        assert_eq!(m.yearly[1].initial_cash, equity[2].total_equity);
+        equity[3].total_equity = Decimal::ZERO;
+        let bad = calculate_sample(&mut equity);
+        assert!(bad.avg_utilization.is_none() && bad.min_utilization.is_none());
+        assert!(bad.utilization_error.is_some());
+        assert!(bad.yearly[0].utilization_error.is_none());
+        assert!(bad.yearly[1].utilization_error.is_some());
+    }
+
+    #[test]
+    fn period_costs_and_trades_use_their_own_denominators() {
+        let equity = rows(&[10000; 4], &[None; 4]);
+        let activity = Activity {
+            fills: 2,
+            commission: Decimal::ONE,
+            stamp_duty: Decimal::from(2),
+            transfer_fee: Decimal::from(3),
+            dividend_tax: Decimal::from(4),
+            slippage_cost: Decimal::from(6),
+            ..Default::default()
+        };
+        let m = summarize(
+            &equity,
+            Decimal::from(10000),
+            None,
+            None,
+            0.0,
+            None,
+            activity,
+        );
+        near(m.total_cost_ratio, 0.0016);
+        near(m.trades_per_year, 126.0);
+    }
+
+    #[test]
     fn one_sided_trades_keep_win_rate_and_omit_profit_loss_ratio() {
         for (pnl, win_rate) in [(10, 1.0), (-10, 0.0), (0, 0.0)] {
             let mut equity = rows(&[100], &[None]);
@@ -547,6 +677,7 @@ mod tests {
                 &mut equity,
                 Decimal::ONE_HUNDRED,
                 Decimal::ZERO,
+                RiskFreeDailyMethod::Simple252,
                 None,
                 &broker,
                 &[],

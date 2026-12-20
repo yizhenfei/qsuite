@@ -868,8 +868,7 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
                 TaskKind::Seed=>Some("INSERT INTO study_seed_runs(task_id,study_id,segment_seq,status,options_json,created_at,updated_at)
                     SELECT ?1,study_id,segment_seq,'queued',options_json,?2,?2 FROM study_seed_runs WHERE task_id=?3"),
                 TaskKind::Combine=>{
-                    if tx.prepare("SELECT 1 FROM study_combine_runs a JOIN study_combine_runs b USING(study_id) WHERE a.task_id=? AND b.status IN ('queued','running') AND a.input_factor_ids_json=b.input_factor_ids_json AND a.combine_config_json=b.combine_config_json")?.exists([id])?{return Err(conflict(id))}
-                    let orig_name:Option<String>=tx.query_row("SELECT target_name FROM study_combine_runs WHERE task_id=?",[id],|r|r.get(0)).optional()?.flatten();
+                    let orig_name = FactorStore::prepare_combine_retry_in(tx, id)?;
                     let resolved_name=match orig_name.as_deref(){
                         Some(name)=>Some(resolve_retry_name(tx,name,|db,candidate|{
                             Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM factors WHERE name=?1) OR EXISTS(SELECT 1 FROM study_combine_runs WHERE target_name=?1 AND status IN ('queued','running'))",[candidate],|r|r.get(0))?)
