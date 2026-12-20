@@ -6,11 +6,13 @@
 
 | 角色 | 启动提示 | 频率 | 权限范围 | 执行规则 |
 | --- | --- | --- | --- | --- |
-| RD | [启动 RD](../../.agents/skills/qsuite-issue-rd/heartbeat.md) | 每 10 分钟 | 串行处理工单，独立分支提测 | [$qsuite-issue-rd](../../.agents/skills/qsuite-issue-rd/SKILL.md) |
-| QA | [启动 QA](../../.agents/skills/qsuite-issue-qa/heartbeat.md) | 每 10 分钟 | 独立验收，通过后合入主线并关单 | [$qsuite-issue-qa](../../.agents/skills/qsuite-issue-qa/SKILL.md) |
-| SRE | [启动 SRE](../../.agents/skills/qsuite-issue-sre/heartbeat.md) | 每 10 分钟 | 只读巡检生产，查重提单和补充证据 | [$qsuite-issue-sre](../../.agents/skills/qsuite-issue-sre/SKILL.md) |
+| RD、RD 2 | [启动 RD](../../.agents/skills/qsuite-issue-rd/heartbeat.md) | 每 5 分钟 | 各自串行领单，独立分支提测 | [$qsuite-issue-rd](../../.agents/skills/qsuite-issue-rd/SKILL.md) |
+| QA | [启动 QA](../../.agents/skills/qsuite-issue-qa/heartbeat.md) | 每 5 分钟 | 独立验收，通过后合入主线并关单 | [$qsuite-issue-qa](../../.agents/skills/qsuite-issue-qa/SKILL.md) |
+| SRE | [启动 SRE](../../.agents/skills/qsuite-issue-sre/heartbeat.md) | 每 5 分钟 | 只读巡检生产，查重提单和补充证据 | [$qsuite-issue-sre](../../.agents/skills/qsuite-issue-sre/SKILL.md) |
 | Review | [启动 Review](../../.agents/skills/qsuite-issue-review/start.md) | 按需 | 唯一审阅窗口，按明确决定落账 | [$qsuite-issue-review](../../.agents/skills/qsuite-issue-review/SKILL.md) |
 | Release Manager | [启动 Release Manager](../../.agents/skills/qsuite-release-manager/heartbeat.md) | 每 5 分钟 | 常规自动发版，高风险须人工审批 | [$qsuite-release-manager](../../.agents/skills/qsuite-release-manager/SKILL.md) |
+
+DevBox 默认运行两个 RD、一个 QA、一个 SRE 和一个 Release Manager。两个 RD 共用同一模板和队列，按工单互斥认领。Review 使用独立的人工审阅对话。安装和迁移见 [DevBox 搭建](devbox-setup.md)，启停、升级和排障见 [DevBox 运维](devbox-operations.md)。
 
 定时模板第一段只用于设置调度，第二段作为每轮执行指令。Review 默认按需使用，在已绑定的审阅对话里可另启 [Review 只读提醒（每 5 分钟）](../../.agents/skills/qsuite-issue-review/heartbeat.md)，提醒本身不具备审批权。
 
