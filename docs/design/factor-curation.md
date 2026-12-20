@@ -391,7 +391,9 @@ qfactor study sync [<STUDY>] [--no-curate] [--json]
 | `POST /api/background-tasks/{id}/resume` | 从已提交批次检查点继续执行已暂停（`paused`）或异常中断（`failed`）的后台任务 |
 | `POST /api/background-tasks/{id}/cancel` | 取消排队中、运行中或已暂停的后台任务 |
 | `GET /api/curation/stats` | 返回全局 `factors` 总量、已治理水位线、各 `verdict` / `asset_scope` 计数及活跃/最近完成运行摘要 |
-| `POST /api/curation/run` | 兼容直调治理接口（`mode: "incremental" \| "full_rebuild"`，支持 `wait: true`） |
+| `POST /api/curation/run` | 提交治理任务（`mode: "incremental" \| "full_rebuild"`）。返回 `task_id`、任务状态、汇总进度及可空的 `curation_run_id`，支持 `wait: true` |
+| `GET /api/curation/tasks/{task_id}` | 按受管任务查询，状态与后台任务一致。首个批次启动前 `curation_run_id` 为空，启动后指向最近一次运行。CLI 等待期间只轮询此接口，暂停和取消均以非零状态退出 |
+| `GET /api/curation/runs/{curation_run_id}` | 仅按历史运行编号返回该次治理记录。缺失时返回 404 |
 | `GET /api/factors/{target}/curation` | 查询单个公式因子的全局治理画像、代表因子源码及折叠在其名下的重复变体列表 |
 | `PUT /api/factors/{target}/curation-override` | 设置或清除单个因子的全局 `manual_override`（支持尚未执行离线治理前的预先标记） |
 | `POST /api/studies/{target}/seed` | 在目标课题单因子池开放阶段，触发无参数全局代表因子增量同步评测与指纹归档任务 |

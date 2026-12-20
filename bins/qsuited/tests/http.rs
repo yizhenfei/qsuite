@@ -1337,6 +1337,10 @@ async fn background_tasks_lifecycle_http() {
     .unwrap();
     assert_eq!(paused["status"], "paused");
     assert_eq!(get(&router, &path).await, paused);
+    assert_eq!(
+        get(&router, &format!("/api/curation/tasks/{}", task["id"])).await["status"],
+        "paused"
+    );
     assert_eq!(manager.status().unwrap().active_background_tasks, 0);
     api(
         &router,
@@ -1400,6 +1404,10 @@ async fn background_tasks_lifecycle_http() {
     .unwrap();
     assert_eq!(cancelled["status"], "cancelled");
     assert!(cancelled["finished_at"].is_string());
+    assert_eq!(
+        get(&router, &format!("/api/curation/tasks/{}", second["id"])).await["status"],
+        "cancelled"
+    );
     let page = get(&router, &format!("{base}?status=completed&limit=1")).await;
     assert_eq!(page["total"], 1);
     assert_eq!(page["items"][0]["id"], task["id"]);
@@ -1434,11 +1442,11 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
     let conn = Connection::open(store.path()).unwrap();
     conn.execute(
         "UPDATE factor_curation_runs SET status='running',finished_at=NULL WHERE id=?",
-        [run.id],
+        [run.curation_run_id.unwrap()],
     )
     .unwrap();
     let summary = json!({"mode":"full_rebuild","kept_count":0,"low_quality_count":0,"dup_count":0,"detail":{}});
-    let checkpoint = json!({"initialized":true,"wave":{"run_id":run.id,"done":0,"active_ms":0,"summary":summary}});
+    let checkpoint = json!({"initialized":true,"wave":{"run_id":run.curation_run_id.unwrap(),"done":0,"active_ms":0,"summary":summary}});
     conn.execute("INSERT INTO tasks(kind,title,status,priority,created_at,enqueued_at,updated_at) VALUES('curation','recovery','running',2,'now','now','now')",[]).unwrap();
     conn.execute("INSERT INTO background_tasks(task_id,kind,title,status,params_json,checkpoint_json,summary_json,progress_total,created_at,updated_at)
         VALUES (last_insert_rowid(),'factor_curation','recovery','running',?1,?2,?3,3,'now','now')",
@@ -1446,7 +1454,10 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
     let id = conn.last_insert_rowid();
     manager.recover_running_jobs().unwrap();
     assert_eq!(
-        store.get_curation_run(run.id).unwrap().status,
+        store
+            .get_curation_run(run.curation_run_id.unwrap())
+            .unwrap()
+            .status,
         CurationRunStatus::Failed
     );
     assert_eq!(
@@ -1658,6 +1669,9 @@ async fn curation_and_seed_http() {
     assert_eq!(run["status"], "completed");
     assert_eq!(run["mode"], "full_rebuild");
     assert_eq!(run["scanned_count"], 2);
+    assert!(run["curation_run_id"].is_i64());
+    let completed = get(&router, &format!("/api/curation/tasks/{}", run["task_id"])).await;
+    assert_eq!(completed, run);
     let detail = get(&router, &format!("/api/factors/{id}/curation")).await;
     assert_eq!(detail["curation"]["manual_override"], "force_keep");
     assert_eq!(
@@ -1674,11 +1688,15 @@ async fn curation_and_seed_http() {
     .await;
     assert!(cleared["manual_override"].is_null());
     let pending = api(&router, Method::POST, runs, None, StatusCode::ACCEPTED).await;
-    assert_eq!(pending["status"], "running");
+    assert_eq!(pending["status"], "queued");
     assert_eq!(pending["mode"], "incremental");
     timeout(Duration::from_secs(10), async {
         loop {
-            let run_state = get(&router, &format!("/api/curation/runs/{}", pending["id"])).await;
+            let run_state = get(
+                &router,
+                &format!("/api/curation/tasks/{}", pending["task_id"]),
+            )
+            .await;
             if run_state["status"] == "completed" {
                 let result = get(&router, stats).await;
                 assert!(result["active_run"].is_null());
@@ -4024,6 +4042,25 @@ async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_r
     )
     .await;
     assert_eq!(drained["state"], "Draining");
+    let stale = api(
+        &router,
+        Method::POST,
+        &format!("/api/workers/{wid}/resume"),
+        Some(json!({"session_id":sid,"expected_state_version":ver,"op_id":"stale-resume"})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let current = &stale["current"];
+    let listed = get(&router, "/api/workers").await;
+    let keys = |v: &Value| {
+        v.as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(keys(current), keys(&listed[0]));
+    assert_eq!(current["state"], "draining");
 
     let seed = api(
         &router,
@@ -4306,7 +4343,7 @@ async fn design03_curation_and_factor_eval_managed_in_tasks() {
         StatusCode::ACCEPTED,
     )
     .await;
-    let cur_id = cur["id"].as_i64().unwrap();
+    let cur_id = cur["task_id"].as_i64().unwrap();
     let cur_task = get(&router, &format!("/api/tasks/{cur_id}")).await;
     assert_eq!(cur_task["kind"], "curation");
     // Cancel via unified background-tasks cancel endpoint and verify cancelled
@@ -4513,4 +4550,96 @@ async fn design03_curation_and_factor_eval_managed_in_tasks() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn curation_task_does_not_resolve_a_same_numbered_history_record() {
+    let (_dir, manager, router) = fixture(None);
+    curation_market(&manager, 12);
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    let previous = store
+        .start_curation_run(qsuite_factor_store::CurationRunMode::FullRebuild)
+        .unwrap();
+    let conn = Connection::open(store.path()).unwrap();
+    conn.execute("UPDATE factor_curation_runs SET status='completed',finished_at='old',scanned_count=999 WHERE id=?",[previous.id]).unwrap();
+    let submitted = api(
+        &router,
+        Method::POST,
+        "/api/curation/run",
+        None,
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(submitted["task_id"], previous.id);
+    assert_eq!(submitted["status"], "queued");
+    assert!(submitted["curation_run_id"].is_null());
+    assert!(submitted.get("id").is_none());
+    let path = format!("/api/curation/tasks/{}", previous.id);
+    api(
+        &router,
+        Method::GET,
+        "/api/curation/tasks/999999",
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let task = get(&router, &path).await;
+            assert_eq!(task["task_id"], previous.id);
+            assert_ne!(task["curation_run_id"], previous.id);
+            assert_ne!(task["scanned_count"], 999);
+            if task["status"] == "completed" {
+                break;
+            }
+            assert!(
+                matches!(task["status"].as_str(), Some("queued" | "running")),
+                "{task}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let old = get(&router, &format!("/api/curation/runs/{}", previous.id)).await;
+    assert_eq!(old["scanned_count"], 999);
+}
+
+#[tokio::test]
+async fn capabilities_use_index_metadata_and_report_all_extensions() {
+    let (_dir, manager, router) = fixture(None);
+    curation_market(&manager, 12);
+    let store = qsuite_store::DataStore::new(manager.layout().market_dir());
+    let tables = store.read_manifest().unwrap().tables;
+    let mut legacy = store.read_manifest().unwrap();
+    legacy.tables.index_info = None;
+    assert!(store.published_index_info(&legacy).unwrap().is_empty());
+    for entry in [
+        tables.index_constituent.unwrap(),
+        tables.index_daily_bar.unwrap(),
+    ] {
+        fs::remove_file(store.root().join(entry.path)).unwrap();
+    }
+    let caps = get(&router, "/api/capabilities").await;
+    let data = &caps["data_store"];
+    assert_eq!(data["available_index_universes"], json!(["000905.SH"]));
+    assert_eq!(data["available_benchmarks"], json!(["000905.SH"]));
+    for table in [
+        "etf_nav",
+        "daily_basic",
+        "margin_trading",
+        "money_flow",
+        "fund_share",
+        "pledge_stat",
+        "financial_report",
+        "forecast",
+        "express",
+        "index_weight",
+        "share_float",
+        "holder_trade",
+        "repurchase",
+        "holder_number",
+    ] {
+        assert_eq!(data["tables"][table], false, "{table}");
+    }
 }

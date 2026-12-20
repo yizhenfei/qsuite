@@ -55,9 +55,12 @@ async fn scheduler_runs_curation_and_seed_without_llm() {
             .trigger_curation(CurationRunMode::Incremental, true)
             .await
             .unwrap();
-        assert_eq!(run.status, CurationRunStatus::Completed);
+        assert_eq!(run.status, qsuite_jobs::BackgroundTaskStatus::Completed);
         assert_eq!(
-            store.get_curation_run(run.id).unwrap().status,
+            store
+                .get_curation_run(run.curation_run_id.unwrap())
+                .unwrap()
+                .status,
             CurationRunStatus::Completed
         );
         let report = manager
