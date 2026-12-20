@@ -1,12 +1,34 @@
 use super::*;
 use FactorStoreError::{Conflict, InvalidInput, StudyBoundaryViolation};
 use qsuite_factor_types::combine::CombineReport;
+use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const RUN_SELECT: &str = "SELECT r.task_id,r.study_id,r.segment_seq,r.status,r.target_name,r.description,r.base_factor_id,
- r.input_factor_ids_json,r.combine_config_json,r.done_folds,r.total_folds,r.result_factor_id,
- f.name AS result_factor_name,r.error_message,r.consecutive_failures,r.created_at,r.started_at,r.updated_at,r.finished_at,r.factor_set_id,s.name AS factor_set_name
- FROM study_combine_runs r LEFT JOIN study_factor_sets s ON s.id=r.factor_set_id LEFT JOIN factors f ON f.id=r.result_factor_id";
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentEvalTaskRecord {
+    pub task_id: i64,
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub after_combine_task_id: i64,
+    pub factor_ids: Vec<i64>,
+    pub consecutive_failures: usize,
+    pub status: TaskStatus,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const RUN_SELECT: &str = "SELECT r.task_id,r.study_id,r.segment_seq,
+ CASE t.status WHEN 'pausing' THEN 'running' WHEN 'paused' THEN 'running' WHEN 'cancelling' THEN 'running' ELSE t.status END AS status,
+ r.target_name,r.description,r.base_factor_id,
+ r.input_factor_ids_json,r.combine_config_json,
+ t.progress_done AS done_folds,coalesce(t.progress_total,0) AS total_folds,
+ r.result_factor_id,f.name AS result_factor_name,t.error_message,r.consecutive_failures,
+ t.created_at,t.started_at,t.updated_at,t.finished_at,r.factor_set_id,s.name AS factor_set_name
+ FROM study_combine_runs r
+ INNER JOIN tasks t ON t.task_id=r.task_id
+ LEFT JOIN study_factor_sets s ON s.id=r.factor_set_id
+ LEFT JOIN factors f ON f.id=r.result_factor_id";
 
 fn read_run(db: &Connection, r: &rusqlite::Row<'_>) -> Result<StudyCombineRunRecord> {
     let input_factor_ids: Vec<i64> =
@@ -69,12 +91,25 @@ fn run_detail(db: &Connection, id: i64) -> Result<StudyCombineRunDetail> {
     })
 }
 
-pub(in crate::store) fn cancel_runs(db: &Connection, study_id: i64, id: Option<i64>) -> Result<()> {
-    db.execute(
-        "UPDATE study_combine_runs SET status='cancelled',updated_at=?1,finished_at=?1
-         WHERE study_id=?2 AND (?3 IS NULL OR task_id=?3) AND status IN ('queued','running')",
-        params![now(), study_id, id],
-    )?;
+pub(in crate::store) fn cancel_runs(
+    tx: &Transaction<'_>,
+    study_id: i64,
+    id: Option<i64>,
+    reason: Option<&str>,
+) -> Result<()> {
+    let ids = tx
+        .prepare(
+            "SELECT r.task_id FROM study_combine_runs r
+             INNER JOIN tasks t ON t.task_id = r.task_id
+             WHERE r.study_id=?1 AND (?2 IS NULL OR r.task_id=?2)
+               AND t.status IN ('queued','running','pausing','paused')",
+        )?
+        .query_map(params![study_id, id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let stamp = now();
+    for tid in ids {
+        TaskStore::cancel_task_in(tx, tid, None, reason, Some("cancelled"), &stamp)?;
+    }
     Ok(())
 }
 
@@ -126,8 +161,9 @@ fn check_duplicates(
 ) -> Result<()> {
     let canonical = serde_json::to_string(config)?;
     let mut stmt = db.prepare(
-        "SELECT task_id,target_name,input_factor_ids_json,combine_config_json,0 FROM study_combine_runs
- WHERE study_id=?1 AND status IN ('queued','running')
+        "SELECT r.task_id,r.target_name,r.input_factor_ids_json,r.combine_config_json,0
+ FROM study_combine_runs r INNER JOIN tasks t ON t.task_id=r.task_id
+ WHERE r.study_id=?1 AND t.status IN ('queued','running','pausing','paused')
  UNION ALL SELECT f.id,f.name,s.input_factors_json,s.combine_config_json,1 FROM study_factors sf
  JOIN factors f ON f.id=sf.factor_id JOIN factor_lgbm_specs s ON s.factor_id=f.id
  WHERE sf.study_id=?1 AND f.kind='lgbm'",
@@ -231,7 +267,7 @@ impl FactorStore {
                 input.factor_set_id,
             )?;
             check_duplicates(tx, study.id, name, &ids, &input.combine_config)?;
-            use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+            let stamp = now();
             let task_id = TaskStore::create_task_in(
                 tx,
                 TaskKind::Combine,
@@ -239,14 +275,19 @@ impl FactorStore {
                 Some(study.id),
                 TaskPriority::Normal,
                 None,
-                &now(),
+                &stamp,
             )?;
             tx.execute(
-                "INSERT INTO study_combine_runs(task_id,
-                study_id,segment_seq,status,target_name,description,base_factor_id,
-                input_factor_ids_json,combine_config_json,created_at,updated_at,factor_set_id
-             ) VALUES(?10,?1,?2,'queued',?3,?4,?5,?6,?7,?8,?8,?9)",
+                "UPDATE tasks SET progress_unit='折', updated_at=?1 WHERE task_id=?2",
+                params![stamp, task_id],
+            )?;
+            tx.execute(
+                "INSERT INTO study_combine_runs(
+                task_id,study_id,segment_seq,target_name,description,base_factor_id,
+                input_factor_ids_json,combine_config_json,factor_set_id
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
+                    task_id,
                     study.id,
                     study.current_segment_seq,
                     name,
@@ -254,12 +295,10 @@ impl FactorStore {
                     input.base_factor_id,
                     serde_json::to_string(&ids)?,
                     serde_json::to_string(&input.combine_config)?,
-                    now(),
                     input.factor_set_id,
-                    task_id,
                 ],
             )?;
-            run_record(tx, tx.last_insert_rowid())
+            run_record(tx, task_id)
         })
     }
 
@@ -290,8 +329,9 @@ impl FactorStore {
         let Some(db) = self.open_ro_if_exists()? else {
             return Ok(vec![]);
         };
-        let mut stmt = db.prepare(&format!("{RUN_SELECT} WHERE r.study_id=?1 AND (?2 IS NULL OR r.status=?2)
-            AND (NOT ?4 OR r.status IN ('completed','cancelled','failed')) ORDER BY r.task_id DESC LIMIT ?3"))?;
+        let mut stmt = db.prepare(&format!("{RUN_SELECT} WHERE r.study_id=?1
+            AND (?2 IS NULL OR CASE t.status WHEN 'pausing' THEN 'running' WHEN 'paused' THEN 'running' WHEN 'cancelling' THEN 'running' ELSE t.status END = ?2)
+            AND (NOT ?4 OR t.status IN ('completed','cancelled','failed')) ORDER BY r.task_id DESC LIMIT ?3"))?;
         let mut rows = stmt.query(params![
             study_id,
             status.map(|s| s.to_string()),
@@ -334,9 +374,9 @@ impl FactorStore {
             return Ok(None);
         };
         let mut stmt = db.prepare(&format!(
-            "{RUN_SELECT} WHERE r.status IN ('queued','running')
+            "{RUN_SELECT} WHERE t.status IN ('queued','running')
             AND r.task_id NOT IN (SELECT value FROM json_each(?1))
-            ORDER BY CASE r.status WHEN 'running' THEN 0 ELSE 1 END,r.task_id ASC LIMIT 1"
+            ORDER BY CASE t.status WHEN 'running' THEN 0 ELSE 1 END,r.task_id ASC LIMIT 1"
         ))?;
         let mut rows = stmt.query([serde_json::to_string(excluded)?])?;
         rows.next()?.map(|r| read_run(&db, r)).transpose()
@@ -348,7 +388,7 @@ impl FactorStore {
     ) -> Result<StudyCombineRunRecord> {
         self.write_tx(|tx| {
             let study_id = study::resolve_id(tx, study_target)?;
-            cancel_runs(tx, study_id, Some(run_id))?;
+            cancel_runs(tx, study_id, Some(run_id), None)?;
             let run = run_record(tx, run_id)?;
             if run.study_id != study_id {
                 return Err(FactorStoreError::NotFound(format!("combine run #{run_id}")));
@@ -363,14 +403,68 @@ impl FactorStore {
         terminal: bool,
     ) -> Result<StudyCombineRunRecord> {
         self.write_tx(|tx| {
-            tx.execute(
-                "UPDATE study_combine_runs SET consecutive_failures=consecutive_failures+1,
-                    error_message=?1, status=CASE WHEN ?2 THEN 'failed' ELSE 'running' END,
-                    updated_at=?3,finished_at=CASE WHEN ?2 THEN ?3 END,
-                    log_text=log_text||?1||char(10)
-                 WHERE task_id=?4 AND status IN ('queued','running')",
-                params![error, terminal, now(), run_id],
-            )?;
+            let Some(task) = TaskStore::get_task_in(tx, run_id)? else {
+                return Err(FactorStoreError::NotFound(format!("combine run #{run_id}")));
+            };
+            let stamp = now();
+            if task.status == TaskStatus::Cancelling {
+                if terminal {
+                    TaskStore::transition_task_state_in(
+                        tx,
+                        run_id,
+                        task.state_version,
+                        TaskStatus::Cancelled,
+                        &stamp,
+                    )?;
+                }
+                return run_record(tx, run_id);
+            }
+            if matches!(
+                task.status,
+                TaskStatus::Queued | TaskStatus::Running | TaskStatus::Pausing
+            ) {
+                tx.execute(
+                    "UPDATE study_combine_runs SET consecutive_failures=consecutive_failures+1,
+                        log_text=log_text||?1||char(10)
+                     WHERE task_id=?2",
+                    params![error, run_id],
+                )?;
+                if terminal {
+                    if task.status == TaskStatus::Queued {
+                        tx.execute(
+                            "UPDATE tasks SET status='failed', state_version=state_version+1,
+                             finished_at=?1, updated_at=?1, error_message=?2
+                             WHERE task_id=?3 AND status='queued'",
+                            params![stamp, error, run_id],
+                        )?;
+                    } else {
+                        TaskStore::transition_task_state_in(
+                            tx,
+                            run_id,
+                            task.state_version,
+                            TaskStatus::Failed,
+                            &stamp,
+                        )?;
+                        tx.execute(
+                            "UPDATE tasks SET error_message=?1, updated_at=?2 WHERE task_id=?3",
+                            params![error, stamp, run_id],
+                        )?;
+                    }
+                } else if task.status == TaskStatus::Queued {
+                    tx.execute(
+                        "UPDATE tasks SET status='running', state_version=state_version+1,
+                         run_epoch=run_epoch+1, started_at=coalesce(started_at,?1),
+                         error_message=?2, updated_at=?1
+                         WHERE task_id=?3 AND status='queued'",
+                        params![stamp, error, run_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE tasks SET error_message=?1, updated_at=?2 WHERE task_id=?3",
+                        params![error, stamp, run_id],
+                    )?;
+                }
+            }
             run_record(tx, run_id)
         })
     }
@@ -382,7 +476,7 @@ fn generated_name(db: &Connection, run: &StudyCombineRunRecord) -> Result<String
         run.combine_config.label_horizon,
         run.input_factor_ids.len()
     );
-    let mut stmt = db.prepare("SELECT EXISTS(SELECT 1 FROM factors WHERE name=?1) OR EXISTS(SELECT 1 FROM study_combine_runs WHERE target_name=?1 AND status IN ('running','queued'))")?;
+    let mut stmt = db.prepare("SELECT EXISTS(SELECT 1 FROM factors WHERE name=?1) OR EXISTS(SELECT 1 FROM study_combine_runs r INNER JOIN tasks t ON t.task_id=r.task_id WHERE r.target_name=?1 AND t.status IN ('running','queued','pausing','paused'))")?;
     for seq in 1.. {
         let name = format!("{prefix}{seq}");
         if !stmt.query_row([&name], |r| r.get::<_, bool>(0))? {
@@ -398,8 +492,8 @@ impl FactorStore {
             return Ok(Vec::new());
         };
         let mut stmt = db.prepare(&format!(
-            "{RUN_SELECT} WHERE r.status IN ('queued','running')
-            ORDER BY CASE r.status WHEN 'running' THEN 0 ELSE 1 END, r.task_id"
+            "{RUN_SELECT} WHERE t.status IN ('queued','running','pausing','paused','cancelling')
+            ORDER BY CASE t.status WHEN 'running' THEN 0 ELSE 1 END, r.task_id"
         ))?;
         let mut rows = stmt.query([])?;
         let mut runs = vec![];
@@ -423,11 +517,24 @@ impl FactorStore {
             if study.current_segment_seq != run.segment_seq {
                 return Err(StudyBoundaryViolation("combination segment changed".into()));
             }
-            tx.execute(
-                "UPDATE study_combine_runs SET status='running',started_at=coalesce(started_at,?1),
-                    updated_at=?1,error_message=NULL,done_folds=0,total_folds=0 WHERE task_id=?2",
-                params![now(), run_id],
-            )?;
+            let stamp = now();
+            let task = TaskStore::get_task_in(tx, run_id)?
+                .ok_or_else(|| FactorStoreError::NotFound(format!("combine run #{run_id}")))?;
+            if task.status == TaskStatus::Queued {
+                tx.execute(
+                    "UPDATE tasks SET status='running', state_version=state_version+1,
+                     run_epoch=run_epoch+1, started_at=coalesce(started_at,?1),
+                     error_message=NULL, progress_done=0, progress_total=0, progress_unit='折',
+                     updated_at=?1
+                     WHERE task_id=?2 AND status='queued'",
+                    params![stamp, run_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE tasks SET error_message=NULL, progress_done=0, progress_total=0, progress_unit='折', updated_at=?1 WHERE task_id=?2",
+                    params![stamp, run_id],
+                )?;
+            }
             run_record(tx, run_id)
         })
     }
@@ -457,30 +564,34 @@ impl FactorStore {
         self.write_tx(|tx| {
             let stamp = now();
             let changed = tx.execute(
-                "UPDATE study_combine_runs SET done_folds=?,total_folds=?,
-                    log_text=log_text||?,updated_at=? WHERE task_id=? AND status='running'",
-                params![done, total, line, &stamp, run_id],
+                "UPDATE study_combine_runs SET log_text=log_text||?1
+                 WHERE task_id=?2
+                   AND EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=?2 AND t.status='running')",
+                params![line, run_id],
             )?;
-            if changed == 1
-                && total > 0
-                && tx
-                    .prepare_cached(
-                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tasks'",
-                    )?
-                    .exists([])?
-            {
-                let next_stage = if done >= total {
+            if changed == 1 {
+                let next_stage = if total > 0 && done >= total {
                     Some("评估")
                 } else if done > 0 || line.contains("滚动训练") {
                     Some("训练")
-                } else {
+                } else if total > 0 {
                     Some("样本准备")
+                } else {
+                    None
                 };
                 if let Some(stage) = next_stage {
                     tx.execute(
-                        "UPDATE tasks SET stage=?1, updated_at=?2
-                         WHERE task_id=?3 AND status='running' AND stage IS NOT ?1",
-                        params![stage, &stamp, run_id],
+                        "UPDATE tasks SET progress_done=?1, progress_total=?2, progress_unit='折',
+                         stage=?3, updated_at=?4
+                         WHERE task_id=?5 AND status='running'",
+                        params![done as i64, total as i64, stage, &stamp, run_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE tasks SET progress_done=?1, progress_total=?2, progress_unit='折',
+                         updated_at=?3
+                         WHERE task_id=?4 AND status='running'",
+                        params![done as i64, total as i64, &stamp, run_id],
                     )?;
                 }
             }
@@ -528,22 +639,24 @@ impl FactorStore {
             )?;
             let stamp = now();
             let folds = report.folds.len() as i64;
-            if tx
-                .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tasks'")?
-                .exists([])?
-            {
-                tx.execute(
-                    "UPDATE tasks
-                     SET stage='归档', progress_done=?1, progress_total=?1, progress_unit='折', updated_at=?2
-                     WHERE task_id=?3",
-                    params![folds, &stamp, run_id],
-                )?;
-            }
+            let task = TaskStore::get_task_in(tx, run_id)?
+                .ok_or_else(|| FactorStoreError::NotFound(format!("combine run #{run_id}")))?;
             tx.execute(
-                "UPDATE study_combine_runs SET status='completed',result_factor_id=?1,
-                    updated_at=?2,finished_at=?2,consecutive_failures=0,error_message=NULL
+                "UPDATE study_combine_runs SET result_factor_id=?1, consecutive_failures=0 WHERE task_id=?2",
+                params![factor.id, run_id],
+            )?;
+            TaskStore::transition_task_state_in(
+                tx,
+                run_id,
+                task.state_version,
+                TaskStatus::Completed,
+                &stamp,
+            )?;
+            tx.execute(
+                "UPDATE tasks
+                 SET stage='归档', progress_done=?1, progress_total=?1, progress_unit='折', error_message=NULL, updated_at=?2
                  WHERE task_id=?3",
-                params![factor.id, &stamp, run_id],
+                params![folds, &stamp, run_id],
             )?;
             let saved = run_record(tx, run_id)?;
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
@@ -619,4 +732,131 @@ impl FactorStore {
             .collect::<Result<Vec<_>>>()?;
         Ok((study, models))
     }
+
+    pub fn get_segment_eval_task(&self, task_id: i64) -> Result<SegmentEvalTaskRecord> {
+        let conn = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| FactorStoreError::NotFound(format!("segment eval task #{task_id}")))?;
+        let mut stmt = conn.prepare(
+            "SELECT se.task_id, se.study_id, se.segment_seq, se.after_combine_task_id,
+                    se.factor_ids_json, se.consecutive_failures,
+                    t.status, t.error_message, t.created_at, t.updated_at
+             FROM study_segment_eval_tasks se
+             INNER JOIN tasks t ON t.task_id = se.task_id
+             WHERE se.task_id = ?1",
+        )?;
+        stmt.query_row([task_id], |r| {
+            let raw_ids: String = r.get(4)?;
+            let factor_ids: Vec<i64> = serde_json::from_str(&raw_ids).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok(SegmentEvalTaskRecord {
+                task_id: r.get(0)?,
+                study_id: r.get(1)?,
+                segment_seq: r.get(2)?,
+                after_combine_task_id: r.get(3)?,
+                factor_ids,
+                consecutive_failures: r.get(5)?,
+                status: r.get(6)?,
+                error_message: r.get(7)?,
+                created_at: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        })
+        .optional()?
+        .ok_or_else(|| FactorStoreError::NotFound(format!("segment eval task #{task_id}")))
+    }
+
+    pub fn record_segment_eval_failure(&self, task_id: i64, error: &str) -> Result<usize> {
+        self.write_tx(|tx| {
+            let stamp = now();
+            let count: usize = tx.query_row(
+                "UPDATE study_segment_eval_tasks
+                 SET consecutive_failures = consecutive_failures + 1
+                 WHERE task_id = ?1
+                 RETURNING consecutive_failures",
+                [task_id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE tasks SET error_message=?1, updated_at=?2 WHERE task_id=?3",
+                params![error, stamp, task_id],
+            )?;
+            Ok(count)
+        })
+    }
+}
+
+pub(crate) fn enqueue_segment_eval_in(
+    tx: &Transaction<'_>,
+    study_id: i64,
+    segment_seq: i32,
+) -> Result<Option<i64>> {
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT se.task_id FROM study_segment_eval_tasks se
+             INNER JOIN tasks t ON t.task_id = se.task_id
+             WHERE se.study_id = ?1 AND se.segment_seq = ?2
+               AND t.status IN ('queued','running','pausing','paused','cancelling')
+             LIMIT 1",
+            params![study_id, segment_seq],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Ok(existing);
+    }
+    let factor_ids: Vec<i64> = tx
+        .prepare(
+            "SELECT f.id FROM study_factors sf
+             JOIN factors f ON f.id = sf.factor_id
+             WHERE sf.study_id = ?1 AND sf.status = 'accepted' AND f.kind = 'lgbm'
+               AND NOT EXISTS(
+                   SELECT 1 FROM study_segment_evals sse
+                   WHERE sse.study_id = ?1 AND sse.factor_id = f.id AND sse.segment_seq = ?2
+               )
+             ORDER BY f.id",
+        )?
+        .query_map(params![study_id, segment_seq], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    if factor_ids.is_empty() {
+        return Ok(None);
+    }
+    let after_combine_task_id: i64 = tx.query_row(
+        "SELECT coalesce(max(task_id), 0) FROM study_combine_runs WHERE study_id = ?1",
+        [study_id],
+        |r| r.get(0),
+    )?;
+    let stamp = now();
+    let task_id = TaskStore::create_task_in(
+        tx,
+        TaskKind::SegmentEval,
+        &format!("样本段 #{segment_seq} 组合模型补评"),
+        Some(study_id),
+        TaskPriority::Normal,
+        None,
+        &stamp,
+    )?;
+    tx.execute(
+        "UPDATE tasks SET stage='样本段补评', progress_total=?1, progress_unit='模型', updated_at=?2
+         WHERE task_id=?3",
+        params![factor_ids.len() as i64, stamp, task_id],
+    )?;
+    tx.execute(
+        "INSERT INTO study_segment_eval_tasks(
+            task_id, study_id, segment_seq, after_combine_task_id, factor_ids_json, consecutive_failures
+         ) VALUES(?1, ?2, ?3, ?4, ?5, 0)",
+        params![
+            task_id,
+            study_id,
+            segment_seq,
+            after_combine_task_id,
+            serde_json::to_string(&factor_ids)?
+        ],
+    )?;
+    Ok(Some(task_id))
 }

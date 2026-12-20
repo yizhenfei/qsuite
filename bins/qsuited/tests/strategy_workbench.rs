@@ -258,10 +258,14 @@ fn recovery_requeues_interrupted_backtests_and_preserves_the_queue() {
     let valid_pin = "a".repeat(64);
     let third = enqueue();
     let fourth = enqueue();
-    store.claim_next_queued_backtest_task().unwrap().unwrap();
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            qsuite_storage::tasks::TaskStore::claim_next_task_in(tx, 10, "2026-01-01T00:00:00Z")
+        })
+        .unwrap()
+        .unwrap();
     manager.db_pool().write_tx(|tx|{
-        tx.execute("INSERT INTO task_checkpoints(task_id,commit_seq,schema_version,snapshot_ref,cursor_json,updated_at)
-            VALUES(?1,1,1,'artifacts/strategies/old.so',json_object('build',?2,'segment',1,'request',json('{}')),'t')",rusqlite::params![first,build.id])?;
         tx.execute("INSERT INTO task_checkpoints(task_id,commit_seq,schema_version,snapshot_ref,cursor_json,updated_at)
             VALUES(?1,1,1,?2,json_object('build',?3,'segment',1,'request',json('{}')),'t')",rusqlite::params![third,valid_pin,build.id])?;
         tx.execute("INSERT INTO task_checkpoints(task_id,commit_seq,schema_version,snapshot_ref,cursor_json,updated_at)
@@ -270,10 +274,6 @@ fn recovery_requeues_interrupted_backtests_and_preserves_the_queue() {
     }).unwrap();
     drop(manager);
     let restarted = JobManager::new(cfg).unwrap();
-    let (reference,source):(Option<String>,String)=restarted.db_pool().read().query_row(
-        "SELECT snapshot_ref,json_extract(cursor_json,'$.source_sha256') FROM task_checkpoints WHERE task_id=?",[first],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-    assert!(reference.is_none());
-    assert_eq!(source, build.source_sha256);
     let preserved_pin: Option<String> = restarted
         .db_pool()
         .read()
@@ -301,7 +301,13 @@ fn recovery_requeues_interrupted_backtests_and_preserves_the_queue() {
         store.get_backtest_task(second).unwrap().status,
         BacktestTaskStatus::Queued
     );
-    store.claim_next_queued_backtest_task().unwrap().unwrap();
+    restarted
+        .db_pool()
+        .write_tx(|tx| {
+            qsuite_storage::tasks::TaskStore::claim_next_task_in(tx, 10, "2026-01-01T00:00:01Z")
+        })
+        .unwrap()
+        .unwrap();
     restarted.recover_running_jobs().unwrap();
     assert_eq!(
         store.get_backtest_task(first).unwrap().status,
@@ -512,7 +518,10 @@ async fn strategy_workbench() {
         get(&router, &format!("{tasks}/{first}/logs")).await["eof"],
         true
     );
-    assert_eq!(manager.status().unwrap().active_background_tasks, 2);
+    assert_eq!(
+        get(&router, "/api/tasks?kind=backtest&status=running").await["total"],
+        2
+    );
     let detail = get(&router, &study).await;
     assert!(
         detail["advance_warnings"]
@@ -598,7 +607,19 @@ async fn strategy_workbench() {
     .await;
     assert_eq!(advanced["study"]["current_segment_seq"], 2);
 
-    let list = get(&router, &tasks).await;
+    let list = timeout(Duration::from_secs(5), async {
+        loop {
+            let list = get(&router, &tasks).await;
+            if task(&list, slow)["status"] == "cancelled"
+                && task(&list, queued)["status"] == "cancelled"
+            {
+                break list;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(task(&list, slow)["status"], "cancelled");
     assert_eq!(task(&list, queued)["status"], "cancelled");
     assert!(
@@ -703,6 +724,16 @@ async fn strategy_workbench() {
     )
     .await;
 
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if task(&get(&router, &tasks).await, slow)["status"] == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         task(&get(&router, &tasks).await, slow)["status"],
         "cancelled"
@@ -750,6 +781,18 @@ async fn strategy_workbench() {
             },
         )
         .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let a = get(&router, &format!("/api/tasks/{adv_bt}")).await;
+            let b = get(&router, &format!("/api/tasks/{void_bt}")).await;
+            if a["status"] == "cancelled" && b["status"] == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         get(&router, &format!("/api/tasks/{adv_bt}")).await["status"],
         "cancelled"

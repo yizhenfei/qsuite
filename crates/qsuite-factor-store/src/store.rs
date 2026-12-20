@@ -10,6 +10,7 @@ use std::{
 
 mod study;
 use study::{load_study, require_phase};
+pub mod convergence;
 pub mod curation;
 mod eval;
 pub(crate) mod factor_sets;
@@ -19,7 +20,10 @@ pub use fingerprint::{
 };
 mod gru;
 mod lgbm;
+pub use lgbm::SegmentEvalTaskRecord;
 pub use lgbm::active_model_blob_hashes_in;
+#[cfg(test)]
+pub(crate) use lgbm::enqueue_segment_eval_in;
 pub(crate) mod mining;
 
 #[derive(Debug, Clone)]
@@ -181,6 +185,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "gru_factors",
         sql: include_str!("schema_v17.sql"),
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 18,
+        name: "converge_factor_tasks",
+        sql: include_str!("schema_v18.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -191,9 +202,44 @@ fn needs_backfill(conn: &Connection) -> Result<bool> {
     )?)
 }
 
+fn reject_partial_shared_upgrade(conn: &Connection) -> Result<()> {
+    let has_shared: bool = conn
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('jobs','background_tasks')")?
+        .exists([])?;
+    if !has_shared {
+        return Ok(());
+    }
+    let has_migrations: bool = conn
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'")?
+        .exists([])?;
+    let jobs_converged = has_migrations
+        && conn
+            .prepare("SELECT 1 FROM schema_migrations WHERE namespace='jobs' AND version>=16")?
+            .exists([])?;
+    if !jobs_converged {
+        return Err(FactorStoreError::Storage(
+            "shared QSuite database requires full qsuited migration before standalone factor-store access".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
-    migrate_factor_namespace(conn)?;
+    reject_partial_shared_upgrade(conn)?;
+    migrate_factor_pre_convergence_with_paths(conn, None, None)?;
     qsuite_storage::tasks::migrate_task_schema(conn)?;
+    sqlite::migrate_with(
+        conn,
+        NAMESPACE,
+        FACTOR_MIGRATIONS,
+        |tx, migration| -> Result<()> {
+            if migration.version == 18 {
+                convergence::converge_factor_tasks_in(tx, false)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 fn home_for_db(path: &Path) -> Option<&Path> {
@@ -235,11 +281,38 @@ pub fn migrate_factor_namespace_with_paths(
     legacy_models_dir: Option<&Path>,
     blobs_dir: Option<&Path>,
 ) -> Result<()> {
-    let mut vacuum_after_v16 = false;
+    reject_partial_shared_upgrade(conn)?;
+    migrate_factor_pre_convergence_with_paths(conn, legacy_models_dir, blobs_dir)?;
+    qsuite_storage::tasks::migrate_task_schema(conn)?;
     sqlite::migrate_with(
         conn,
         NAMESPACE,
         FACTOR_MIGRATIONS,
+        |tx, migration| -> Result<()> {
+            if migration.version == 18 {
+                convergence::converge_factor_tasks_in(tx, false)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+pub fn migrate_factor_pre_convergence_with_paths(
+    conn: &mut Connection,
+    legacy_models_dir: Option<&Path>,
+    blobs_dir: Option<&Path>,
+) -> Result<()> {
+    let current = sqlite::validate_migrations(conn, NAMESPACE, FACTOR_MIGRATIONS)?;
+    if current >= 18 {
+        return Ok(());
+    }
+    let mut vacuum_after_v16 = false;
+    sqlite::migrate_with(
+        conn,
+        NAMESPACE,
+        &FACTOR_MIGRATIONS[..17],
         |tx, migration| -> Result<()> {
             if migration.version == 14 {
                 lgbm::migrate_model_blobs(tx, legacy_models_dir, blobs_dir)?;
@@ -578,8 +651,26 @@ impl FactorStore {
 
     fn open_rw(&self, path: &Path, config: &SqliteConfig) -> Result<Connection> {
         let mut conn = sqlite::open_read_write(path, config)?;
-        migrate_with_override(&mut conn, self.blobs_dir.as_deref())?;
+        reject_partial_shared_upgrade(&conn)?;
+        let blobs = self
+            .blobs_dir
+            .clone()
+            .or_else(|| Some(blobs_dir_for_db(path)));
+        let legacy = home_for_db(path).map(|p| p.join("artifacts/models"));
+        migrate_factor_pre_convergence_with_paths(&mut conn, legacy.as_deref(), blobs.as_deref())?;
         qsuite_storage::tasks::migrate_task_schema(&mut conn)?;
+        sqlite::migrate_with(
+            &mut conn,
+            NAMESPACE,
+            FACTOR_MIGRATIONS,
+            |tx, migration| -> Result<()> {
+                if migration.version == 18 {
+                    convergence::converge_factor_tasks_in(tx, false)?;
+                    qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+                }
+                Ok(())
+            },
+        )?;
         Ok(conn)
     }
 

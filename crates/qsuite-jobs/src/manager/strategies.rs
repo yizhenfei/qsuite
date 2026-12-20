@@ -29,17 +29,13 @@ impl JobManager {
         target: String,
         draft_update: Option<UpdateStrategyInput>,
     ) -> Result<StrategyDetail> {
-        let (id, source_code, factor_slots, param_specs) = self
+        let (id, expected_updated_at, source_code, factor_slots, param_specs) = self
             .blocking(move |manager| {
                 let store = manager.backtest_store();
-                let draft = match draft_update {
-                    Some(input) => store.update_strategy(&target, &input)?,
-                    None => store.get_strategy_detail(&target)?,
-                }
-                .strategy;
-                store.mark_strategy_building(draft.id)?;
+                let draft = store.save_draft_and_begin_compile(&target, draft_update.as_ref())?;
                 Ok((
                     draft.id,
+                    draft.updated_at,
                     draft.source_code,
                     draft.factor_slots,
                     draft.param_specs,
@@ -55,7 +51,6 @@ impl JobManager {
         self.blocking(move |manager| {
             let store = manager.backtest_store();
             let target = id.to_string();
-            store.get_strategy_detail(&target)?;
             match compiled {
                 Ok((
                     CompileOutcome::Succeeded {
@@ -70,8 +65,9 @@ impl JobManager {
                     },
                     source_code,
                 )) => {
-                    store.record_strategy_build_success(
+                    store.record_strategy_build_success_if_version(
                         id,
+                        &expected_updated_at,
                         &RecordBuildSuccessInput {
                             source_sha256,
                             meta_name,
@@ -94,8 +90,9 @@ impl JobManager {
                     },
                     _,
                 )) => {
-                    store.record_strategy_build_failure(
+                    store.record_strategy_build_failure_if_version(
                         id,
+                        &expected_updated_at,
                         &RecordBuildFailureInput {
                             diagnostics,
                             compiler_output,
@@ -103,8 +100,9 @@ impl JobManager {
                     )?;
                 }
                 Err(error) => {
-                    store.record_strategy_build_failure(
+                    store.record_strategy_build_failure_if_version(
                         id,
+                        &expected_updated_at,
                         &RecordBuildFailureInput {
                             compiler_output: error.to_string(),
                             ..Default::default()

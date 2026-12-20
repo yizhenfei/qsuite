@@ -876,7 +876,7 @@ fn check_backup_and_gc_run_offline() {
         .execute_batch(
             "PRAGMA journal_mode = WAL;
          PRAGMA wal_autocheckpoint = 0;
-         UPDATE jobs SET title='backup from WAL' WHERE task_id=7;",
+         UPDATE tasks SET title='backup from WAL' WHERE task_id=7;",
         )
         .unwrap();
     let wal_bytes = fs::metadata(legacy.target.join("db/qsuite.db-wal"))
@@ -900,7 +900,7 @@ fn check_backup_and_gc_run_offline() {
     assert_eq!(
         value::<String>(
             &Connection::open(default_path).unwrap(),
-            "SELECT title FROM jobs WHERE task_id=7"
+            "SELECT title FROM tasks WHERE task_id=7"
         ),
         "backup from WAL"
     );
@@ -918,7 +918,7 @@ fn check_backup_and_gc_run_offline() {
     let backup_db = Connection::open(backup).unwrap();
     assert_eq!(sqlite::quick_check(&backup_db).unwrap(), ["ok"]);
     assert_eq!(
-        value::<String>(&backup_db, "SELECT title FROM jobs WHERE task_id=7"),
+        value::<String>(&backup_db, "SELECT title FROM tasks WHERE task_id=7"),
         "backup from WAL"
     );
     drop(source_db);

@@ -4,7 +4,9 @@ use qsuite_storage::blobs::{put_blob, validate_sha256};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 mod runs;
+pub use runs::SegmentEvalTaskRecord;
 pub(super) use runs::cancel_runs;
+pub(crate) use runs::enqueue_segment_eval_in;
 
 #[derive(serde::Deserialize)]
 struct LegacyStoredModelArtifact {
@@ -260,7 +262,8 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
          FROM factor_lgbm_specs l
          LEFT JOIN study_factor_sets s ON s.study_id=?2 AND s.id=coalesce(
             (SELECT r.factor_set_id FROM study_combine_runs r
-             WHERE r.study_id=?2 AND r.result_factor_id=l.factor_id AND r.status='completed'
+             INNER JOIN tasks t ON t.task_id=r.task_id
+             WHERE r.study_id=?2 AND r.result_factor_id=l.factor_id AND t.status='completed'
              ORDER BY r.task_id DESC LIMIT 1), l.factor_set_id)
          WHERE l.factor_id=?1",
     )?;

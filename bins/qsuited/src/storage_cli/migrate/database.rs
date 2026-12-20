@@ -156,38 +156,28 @@ impl Sources {
             .ok_or("research database has no parent")?;
         let legacy_models = research_dir.join("artifacts/models");
         let blobs = layout.home_dir.join(super::STAGE).join("blobs");
-        qsuite_factor_store::migrate_factor_namespace_with_paths(
+        qsuite_jobs::store::initialize_shared_database_with_options(
             conn,
-            Some(&legacy_models),
-            Some(&blobs),
-        )?;
-        sqlite::migrate(conn, "backtest", BACKTEST_MIGRATIONS)?;
-        sqlite::migrate_with(
-            conn,
-            "jobs",
-            JOBS_MIGRATIONS,
-            |tx, migration| -> Result<()> {
-                if migration.version == 15 {
-                    if let Some(assets) = prepared {
-                        for (id, config) in &assets.configs {
-                            if tx.execute(
-                                "UPDATE jobs SET config_toml=?1 WHERE id=?2",
-                                params![config, id],
-                            )? != 1
-                            {
-                                return Err(format!(
-                                    "could not migrate configuration for job {id}"
-                                )
-                                .into());
-                            }
-                        }
-                    }
-                    tx.execute_batch("ALTER TABLE jobs DROP COLUMN config_toml_path; ALTER TABLE jobs DROP COLUMN log_path;")?;
-                }
-                Ok(())
+            qsuite_jobs::store::SharedInitOptions {
+                layout: None,
+                legacy_models_dir: Some(&legacy_models),
+                blobs_dir: Some(&blobs),
+                job_v15_configs: prepared.map(|assets| &assets.configs),
+                seed_defaults: false,
             },
         )?;
-        qsuite_storage::tasks::migrate_task_schema(conn)?;
+        if !dry_run {
+            super::super::check_database(conn)?;
+            let integrity = conn
+                .prepare("PRAGMA integrity_check")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if integrity != ["ok"] {
+                return Err(
+                    format!("SQLite integrity_check failed: {}", integrity.join("; ")).into(),
+                );
+            }
+        }
         Ok(summary)
     }
 }

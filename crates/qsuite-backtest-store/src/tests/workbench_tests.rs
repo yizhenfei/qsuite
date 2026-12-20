@@ -275,15 +275,40 @@ fn run_queries_obey_visibility_and_preserve_order() {
 }
 
 #[test]
-fn tasks_claim_finish_cancel_and_recover() {
+fn tasks_converged_lifecycle_rejects_late_results_after_cancel() {
     use BacktestTaskStatus::*;
-    let (_tmp, db, b) = seeded();
+    use qsuite_storage::tasks::{TaskStatus, TaskStore};
+    let (tmp, db, b) = seeded();
+    let db_path = tmp.path().join("workbench.db");
     let queue = |study, seq| {
         db.create_backtest_task(study, seq, None, b.strategy_id, b.id, &Default::default())
             .unwrap()
             .id
     };
-    let claim = || db.claim_next_queued_backtest_task().unwrap().unwrap();
+    let claim = || {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        let t = TaskStore::claim_next_task_in(&tx, 4, "2026-01-01T00:00:00Z")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        db.get_backtest_task(t.task_id).unwrap()
+    };
+    let cancel = |id| {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        let t = TaskStore::cancel_task_in(
+            &tx,
+            id,
+            None,
+            Some("cancelled"),
+            Some("cancelled"),
+            "2026-01-01T00:00:01Z",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        t
+    };
     let first = queue(1, 1);
     assert!(matches!(
         db.delete_strategy("sample"),
@@ -302,51 +327,23 @@ fn tasks_claim_finish_cancel_and_recover() {
     assert_eq!((running.id, running.status), (first, Running));
     assert!(running.started_at.is_some());
     assert_eq!(running.build_source_sha256, b.source_sha256);
-    let run = save(&db, &b, 1, 1);
-    assert_eq!(
-        db.complete_backtest_task(first, run).unwrap().status,
-        Completed
-    );
-    assert!(db.cancel_backtest_task(first).is_err());
-    assert_eq!(
-        db.cancel_backtest_task(second).unwrap().unwrap().status,
-        Cancelled
-    );
-    assert!(
-        db.cancel_backtest_task(second)
-            .unwrap()
-            .unwrap()
-            .finished_at
-            .is_some()
-    );
-    let third = queue(1, 1);
-    let fourth = queue(1, 1);
-    let fifth = queue(2, 1);
-    assert_eq!(claim().id, third);
     assert_eq!(db.count_active_backtest_tasks_in_study(1).unwrap(), 2);
-    assert_eq!(db.count_active_backtest_tasks().unwrap(), 3);
-    assert_eq!(
-        db.cancel_active_backtest_tasks_in_study(1, "advance")
-            .unwrap(),
-        [third, fourth]
-    );
-    assert!(db.fail_backtest_task(third, "late").is_err());
+    assert_eq!(db.count_active_backtest_tasks().unwrap(), 2);
+    // Cancel queued task directly transitions to Cancelled.
+    assert_eq!(cancel(second).status, TaskStatus::Cancelled);
+    assert!(db.get_backtest_task(second).unwrap().finished_at.is_some());
+    // Cancel running task enters Cancelling and rejects late save_and_complete_backtest_task.
+    assert_eq!(cancel(first).status, TaskStatus::Cancelling);
     assert!(
-        db.save_and_complete_backtest_task(third, "sha", result())
+        db.save_and_complete_backtest_task(first, "sha", result())
             .is_err()
     );
-    assert_eq!(db.list_runs(None).unwrap().len(), 1);
-    assert_eq!(claim().id, fifth);
-    let last = queue(2, 1);
-    assert_eq!(db.recover_interrupted_backtest_tasks("restart").unwrap(), 1);
-    assert_eq!(db.get_backtest_task(fifth).unwrap().status, Failed);
-    assert_eq!(claim().id, last);
-    assert_eq!(db.fail_backtest_task(last, "error").unwrap().status, Failed);
-    assert!(db.claim_next_queued_backtest_task().unwrap().is_none());
+    assert_eq!(db.list_runs(None).unwrap().len(), 0);
 }
 
 #[test]
 fn archive_matches_run_visibility_commits_atomically_and_releases_references() {
+    use qsuite_storage::tasks::TaskStore;
     let (tmp, db, b) = seeded();
     let other = save(&db, &b, 1, 1);
     assert_eq!(
@@ -357,7 +354,14 @@ fn archive_matches_run_visibility_commits_atomically_and_releases_references() {
     let task = db
         .create_backtest_task(1, 2, None, b.strategy_id, b.id, &Default::default())
         .unwrap();
-    db.claim_next_queued_backtest_task().unwrap().unwrap();
+    {
+        let mut conn = Connection::open(tmp.path().join("workbench.db")).unwrap();
+        let tx = conn.transaction().unwrap();
+        TaskStore::claim_next_task_in(&tx, 4, "2026-01-01T00:00:00Z")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+    }
     let mut refs = BacktestArchive {
         positions: vec!["a".repeat(64), "b".repeat(64)],
         logs: vec!["bad".into()],
@@ -407,5 +411,113 @@ fn archive_matches_run_visibility_commits_atomically_and_releases_references() {
         BacktestStore::active_archive_hashes_in(&conn)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn v6_to_v7_converges_backtest_tasks_losslessly_and_rejects_partial_shared_db() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("v6.db");
+    let mut conn = Connection::open(&path).unwrap();
+    sqlite::migrate(&mut conn, "backtest", &BACKTEST_MIGRATIONS[..6]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO strategies(id,name,source_code,created_at,updated_at)
+         VALUES (1,'s','fn main(){}', '2026-01-01','2026-01-01');
+         INSERT INTO strategy_builds(id,strategy_id,build_seq,source_code,source_sha256,
+             meta_name,meta_version,meta_description,compile_duration_ms,created_at)
+         VALUES (10,1,1,'fn main(){}','sha','s','1','',5,'2026-01-01');
+         INSERT INTO backtest_tasks(id,study_id,segment_seq,name,strategy_id,strategy_build_id,
+             status,request_json,run_id,error_message,created_at,started_at,finished_at,updated_at)
+         VALUES (7,2,3,'bt-7',1,10,'queued','{}',NULL,NULL,'2026-01-01',NULL,NULL,'2026-01-02');",
+    )
+    .unwrap();
+    drop(conn);
+    let store = BacktestStore::open_cli(&path).unwrap();
+    let rec = store.get_backtest_task(1).unwrap();
+    assert_eq!(rec.id, 1);
+    assert_eq!(rec.study_id, 2);
+    assert_eq!(rec.segment_seq, 3);
+    assert_eq!(rec.name.as_deref(), Some("bt-7"));
+    assert_eq!(rec.status, BacktestTaskStatus::Queued);
+    // Reopening already-v7 DB is idempotent.
+    let store2 = BacktestStore::open_cli(&path).unwrap();
+    assert_eq!(
+        store2.get_backtest_task(1).unwrap().name.as_deref(),
+        Some("bt-7")
+    );
+    // Legacy redundant columns are gone.
+    let conn = Connection::open(&path).unwrap();
+    let legacy_cols: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('backtest_tasks')
+             WHERE name IN ('id','status','error_message','created_at','started_at','finished_at','updated_at')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_cols, 0);
+    // Standalone migration rejects shared DB containing jobs before jobs v16.
+    let mut shared = Connection::open_in_memory().unwrap();
+    shared
+        .execute_batch("CREATE TABLE jobs(id INTEGER PRIMARY KEY);")
+        .unwrap();
+    assert!(matches!(
+        migrate_backtest_schema(&mut shared),
+        Err(BacktestStoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn save_draft_and_begin_compile_and_version_checked_commit() {
+    let (_tmp, db, _b) = seeded();
+    let started = db
+        .save_draft_and_begin_compile(
+            "sample",
+            Some(&UpdateStrategyInput {
+                source_code: Some("v2".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(started.source_code, "v2");
+    assert_eq!(started.last_compile_status, StrategyCompileStatus::Building);
+    // Stale version token is rejected.
+    let stale = db
+        .record_strategy_build_failure_if_version(
+            started.id,
+            "1999-01-01T00:00:00Z",
+            &RecordBuildFailureInput {
+                compiler_output: "stale".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!stale);
+    // Matching version token succeeds.
+    let built = db
+        .record_strategy_build_success_if_version(
+            started.id,
+            &started.updated_at,
+            &RecordBuildSuccessInput {
+                source_sha256: "v2sha".into(),
+                meta_name: "sample".into(),
+                meta_version: "2".into(),
+                meta_description: String::new(),
+                factor_slots: vec![],
+                param_specs: vec![],
+                compile_duration_ms: 42,
+                source_code: "v2".into(),
+                compiler_output: "ok".into(),
+                diagnostics: vec![],
+            },
+        )
+        .unwrap();
+    assert!(built.is_some());
+    assert_eq!(
+        db.get_strategy_detail("sample")
+            .unwrap()
+            .strategy
+            .last_compile_status,
+        StrategyCompileStatus::Succeeded
     );
 }

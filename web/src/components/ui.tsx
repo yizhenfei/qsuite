@@ -170,7 +170,7 @@ const jobStatusTone: Record<JobStatus, string> = {
 };
 
 export function isJobRetrying(job: Job) {
-  return job.status === 'running' && job.consecutive_failures > 0 && job.current_pid === null && job.stop_reason === null;
+  return job.status === 'running' && job.consecutive_failures > 0 && job.wait_reason === 'backoff' && job.stop_reason === null;
 }
 
 export function ReasoningBadge({ effort }: { effort?: string | null }) {

@@ -27,11 +27,9 @@ use qsuite_factor_store::{
     StudyTemplateRecord, UpdateFactorInput, UpdateStudyFactorSetInput, UpdateStudyInput,
 };
 use qsuite_jobs::{
-    AutoscalerSnapshot, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind,
-    BackgroundTaskPage, CombineRunListFilter, CostPolicy, JobManager, JobSortField, JobSortOrder,
+    AutoscalerSnapshot, CombineRunListFilter, CostPolicy, JobManager, JobSortField, JobSortOrder,
     JobStatus, JobStatusFilter, JobsError, MiningDefaults, PricingSourceInput, ServiceStatus,
-    SiteSettings, SubmitBackgroundTaskInput, SubmitMiningJobRequest, UpdateAutoscalerSettingsInput,
-    UpdateSiteSettingsInput,
+    SiteSettings, SubmitMiningJobRequest, UpdateAutoscalerSettingsInput, UpdateSiteSettingsInput,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
 use qsuite_storage::config::ApiTokenRole;
@@ -133,20 +131,6 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route(
             "/studies/{target}/seed-runs/{run_id}/retry",
             post(retry_seed_run),
-        )
-        .route(
-            "/background-tasks",
-            get(list_background_tasks).post(submit_background_task),
-        )
-        .route("/background-tasks/{id}", get(get_background_task))
-        .route("/background-tasks/{id}/pause", post(pause_background_task))
-        .route(
-            "/background-tasks/{id}/resume",
-            post(resume_background_task),
-        )
-        .route(
-            "/background-tasks/{id}/cancel",
-            post(cancel_background_task),
         )
         .route("/curation/stats", get(curation_stats))
         .route("/curation/run", post(run_curation))
@@ -884,6 +868,7 @@ struct FactorScopeParams {
 #[derive(Default, Deserialize)]
 struct RunCurationBody {
     mode: Option<CurationRunMode>,
+    batch_size: Option<usize>,
     #[serde(default)]
     wait: bool,
 }
@@ -892,65 +877,6 @@ struct RunCurationBody {
 struct OverrideBody {
     #[serde(rename = "override", deserialize_with = "Option::deserialize")]
     value: Option<CurationOverride>,
-}
-
-#[derive(Deserialize)]
-struct BackgroundTasksQuery {
-    status: Option<BackgroundTaskFilter>,
-    kind: Option<BackgroundTaskKind>,
-    #[serde(default = "default_limit")]
-    limit: u32,
-    #[serde(default)]
-    offset: u64,
-}
-
-async fn list_background_tasks(
-    State(manager): State<JobManager>,
-    ApiQuery(query): ApiQuery<BackgroundTasksQuery>,
-) -> Result<Json<BackgroundTaskPage>, ApiError> {
-    Ok(Json(
-        manager
-            .list_background_tasks(query.status, query.kind, query.limit, query.offset)
-            .await?,
-    ))
-}
-
-async fn submit_background_task(
-    State(manager): State<JobManager>,
-    ApiJson(input): ApiJson<SubmitBackgroundTaskInput>,
-) -> Result<(StatusCode, Json<BackgroundTask>), ApiError> {
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(manager.submit_background_task(input).await?),
-    ))
-}
-
-async fn get_background_task(
-    State(manager): State<JobManager>,
-    ApiPath(id): ApiPath<i64>,
-) -> Result<Json<BackgroundTask>, ApiError> {
-    Ok(Json(manager.get_background_task(id).await?))
-}
-
-async fn pause_background_task(
-    State(manager): State<JobManager>,
-    ApiPath(id): ApiPath<i64>,
-) -> Result<Json<BackgroundTask>, ApiError> {
-    Ok(Json(manager.pause_background_task(id).await?))
-}
-
-async fn resume_background_task(
-    State(manager): State<JobManager>,
-    ApiPath(id): ApiPath<i64>,
-) -> Result<Json<BackgroundTask>, ApiError> {
-    Ok(Json(manager.resume_background_task(id).await?))
-}
-
-async fn cancel_background_task(
-    State(manager): State<JobManager>,
-    ApiPath(id): ApiPath<i64>,
-) -> Result<Json<BackgroundTask>, ApiError> {
-    Ok(Json(manager.cancel_background_task(id).await?))
 }
 
 async fn curation_stats(
@@ -966,7 +892,11 @@ async fn run_curation(
     DefaultJson(body): DefaultJson<RunCurationBody>,
 ) -> Result<(StatusCode, Json<qsuite_jobs::CurationTask>), ApiError> {
     let run = manager
-        .trigger_curation(body.mode.unwrap_or(CurationRunMode::Incremental), body.wait)
+        .trigger_curation_with_batch_size(
+            body.mode.unwrap_or(CurationRunMode::Incremental),
+            body.batch_size,
+            body.wait,
+        )
         .await?;
     let status = if body.wait {
         StatusCode::OK

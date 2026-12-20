@@ -1,9 +1,7 @@
 use super::{JobManager, JobsError, Result, shutting_down};
 use crate::cluster::WorkloadId;
 use crate::{
-    BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage,
-    BackgroundTaskStatus, Checkpoint, CurationParams, CurationSummary, SubmitBackgroundTaskInput,
-    WaveBase,
+    BackgroundTask, BackgroundTaskStatus, Checkpoint, CurationParams, CurationSummary, WaveBase,
 };
 use qsuite_factor_store::{CurateOptions, CurationProgress, CurationRunMode, CurationRunStatus};
 use qsuite_research::FactorResearchExt;
@@ -156,72 +154,6 @@ impl JobManager {
         Ok(())
     }
 
-    pub async fn list_background_tasks(
-        &self,
-        filter: Option<BackgroundTaskFilter>,
-        kind: Option<BackgroundTaskKind>,
-        limit: u32,
-        offset: u64,
-    ) -> Result<BackgroundTaskPage> {
-        self.blocking(move |m| m.store().list_background_tasks(filter, kind, limit, offset))
-            .await
-    }
-
-    pub async fn get_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        self.blocking(move |m| m.store().get_background_task(id))
-            .await
-    }
-
-    pub async fn submit_background_task(
-        &self,
-        input: SubmitBackgroundTaskInput,
-    ) -> Result<BackgroundTask> {
-        self.blocking(move |m| {
-            let task = match input.kind {
-                BackgroundTaskKind::FactorCuration => {
-                    let params = CurationParams::parse(input.params)?;
-                    let stats = m.factor_store().curation_stats()?;
-                    let total = match params.mode {
-                        CurationRunMode::FullRebuild => stats.total_expr_factors,
-                        CurationRunMode::Incremental => stats.pending_factors,
-                    };
-                    m.store().queue_curation(params, total)?
-                }
-            };
-            m.wake_tasks();
-            m.inner.autoscaler.wake.notify_one();
-            Ok(task)
-        })
-        .await
-    }
-
-    pub async fn resume_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        self.blocking(move |m| {
-            m.store().get_background_task(id)?;
-            let version = m.task(id)?.state_version;
-            let (_, task) = m.resume_with_snapshot(id, version, |tx, _| {
-                crate::store::Store::get_background_task_in(tx, id)
-            })?;
-            Ok(task)
-        })
-        .await
-    }
-    pub async fn pause_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        self.blocking(move |m| {
-            m.store().get_background_task(id)?;
-            m.pause_current(id)?;
-            m.store().get_background_task(id)
-        })
-        .await
-    }
-    pub async fn cancel_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        self.blocking(move |m| {
-            m.store().get_background_task(id)?;
-            m.cancel_current(id)?;
-            m.store().get_background_task(id)
-        })
-        .await
-    }
     fn reconcile_wave(
         &self,
         task: &mut BackgroundTask,
@@ -289,11 +221,16 @@ impl JobManager {
         cp: Option<qsuite_storage::tasks::TaskCheckpoint>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let task = self.store().get_background_task(id)?;
-        let checkpoint = match cp {
-            Some(value) => serde_json::from_str(&value.cursor_json)?,
-            None => self.store().background_checkpoint(id)?,
-        };
+        let (task, checkpoint) = self
+            .blocking(move |m| {
+                let task = m.store().get_background_task(id)?;
+                let checkpoint = match cp {
+                    Some(value) => serde_json::from_str(&value.cursor_json)?,
+                    None => m.store().background_checkpoint(id)?,
+                };
+                Ok((task, checkpoint))
+            })
+            .await?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let drain = Arc::new(AtomicBool::new(false));

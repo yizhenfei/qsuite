@@ -11,22 +11,15 @@ import {
   operation,
   size,
   statuses,
+  taskKinds,
+  type TaskKind,
+  type TaskStatus,
   useCommand,
   useRead,
 } from './ConsoleUI';
 
-const kinds = {
-  mining: '挖掘',
-  gru: '神经挖掘',
-  curation: '治理',
-  seed: '同步',
-  factor_set: '建集',
-  combine: '组合',
-  backtest: '回测',
-  factor_eval: '单因子评测',
-};
 const priorities: Record<number, string> = { 4: '高', 2: '普通', 1: '低' };
-const pages = {
+const pages: Record<TaskKind, string> = {
   mining: 'mining-jobs',
   curation: '',
   seed: 'mining-seeds',
@@ -35,13 +28,14 @@ const pages = {
   combine: 'combine-jobs',
   backtest: 'backtest-runs',
   factor_eval: 'mining-factors',
+  segment_eval: '',
 };
 interface Task {
   task_id: number;
   study_id: number | null;
-  kind: keyof typeof kinds;
+  kind: TaskKind;
   title: string;
-  status: keyof typeof statuses;
+  status: TaskStatus;
   stage: string;
   progress: { done: number; total: number | null; unit: string };
   wait_reason: string;
@@ -105,10 +99,10 @@ function Detail({ t, open, command }: { t: Task; open: Open; command: ReturnType
   const business = t.kind === 'curation'
     ? '/curation'
     : t.study_id
-      ? '/studies/' + t.study_id + '/' + pages[t.kind]
+      ? '/studies/' + t.study_id + (pages[t.kind] ? '/' + pages[t.kind] : '')
       : null;
   const href = business
-    ? business + (t.kind === 'gru' ? '?gru=' + t.task_id : t.kind === 'factor_eval' ? '' : '?task=' + t.task_id)
+    ? business + (t.kind === 'gru' ? '?gru=' + t.task_id : t.kind === 'factor_eval' || t.kind === 'segment_eval' ? '' : '?task=' + t.task_id)
     : null;
   return (
     <>
@@ -118,7 +112,7 @@ function Detail({ t, open, command }: { t: Task; open: Open; command: ReturnType
         <span>提交于 {dateLabel(t.created_at)}</span>
         {href && (
           <a className="text-button" href={href}>
-            查看{kinds[t.kind]}详情
+            查看{taskKinds[t.kind]}详情
           </a>
         )}
       </div>
@@ -223,7 +217,7 @@ export function TaskCenter({ id, open }: { id?: number; open: Open }) {
       </div>
       <div className="toolbar-actions">
         {f.input('q', '任务名称或编号')}
-        <Filter name="类型" options={kinds} {...f.bind('kind')} />
+        <Filter name="类型" options={taskKinds} {...f.bind('kind')} />
         <Filter name="状态" options={statuses} {...f.bind('status')} />
         {f.input('study_id', '课题编号', true)}
         <Filter name="优先级" options={priorities} {...f.bind('priority')} />
@@ -259,7 +253,7 @@ export function TaskCenter({ id, open }: { id?: number; open: Open }) {
           <button className="text-button" onClick={() => navigate(t.task_id)}>
             #{t.task_id} {t.title}
           </button>,
-          kinds[t.kind],
+          taskKinds[t.kind],
           priorities[t.priority],
           ...Object.values(stats(t)),
         ])}

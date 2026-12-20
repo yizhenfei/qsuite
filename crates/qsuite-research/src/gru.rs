@@ -488,7 +488,10 @@ impl Run<'_> {
                 },
             )?;
             let done: bool = tx.query_row(
-                "SELECT trials_completed=trials_total FROM gru_mining_runs WHERE task_id=?",
+                "SELECT t.progress_done=r.trials_total
+                 FROM gru_mining_runs r
+                 INNER JOIN tasks t ON t.task_id = r.task_id
+                 WHERE r.task_id=?",
                 [self.run_id],
                 |r| r.get(0),
             )?;
@@ -647,8 +650,10 @@ impl Run<'_> {
                     .as_ref()
                     .map_or(1, |mine| mine.search.max_accepted);
                 let done: bool = tx.query_row(
-                    "SELECT trials_completed=trials_total OR total_accepted>=?
-                     FROM gru_mining_runs WHERE task_id=?",
+                    "SELECT t.progress_done=r.trials_total OR r.total_accepted>=?
+                     FROM gru_mining_runs r
+                     INNER JOIN tasks t ON t.task_id = r.task_id
+                     WHERE r.task_id=?",
                     (target, self.run_id),
                     |r| r.get(0),
                 )?;

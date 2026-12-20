@@ -226,15 +226,61 @@ pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
     blobs_dir: &Path,
     stop: Option<&AtomicBool>,
 ) -> Result<usize> {
+    let mut save = |factor_id: i64,
+                    _done: usize,
+                    _total: usize,
+                    report: &qsuite_factor_types::eval::FactorEvalReport| {
+        store.save_factor_eval_in_study(
+            study_id,
+            Some(segment_seq),
+            &factor_id.to_string(),
+            report,
+        )?;
+        Ok(true)
+    };
+    evaluate_frozen_lgbm_on_segment_with_backend(
+        store,
+        study_id,
+        segment_seq,
+        None,
+        backend,
+        blobs_dir,
+        stop,
+        &mut save,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
+    store: &FactorStore,
+    study_id: i64,
+    segment_seq: i32,
+    frozen_ids: Option<&[i64]>,
+    backend: &mut dyn KernelBackend,
+    blobs_dir: &Path,
+    stop: Option<&AtomicBool>,
+    on_model: &mut dyn FnMut(
+        i64,
+        usize,
+        usize,
+        &qsuite_factor_types::eval::FactorEvalReport,
+    ) -> Result<bool>,
+) -> Result<usize> {
     let local = AtomicBool::new(false);
     let stop = stop.unwrap_or(&local);
-    let (study, models) = store.pending_lgbm_evaluations(study_id, segment_seq)?;
+    let (study, mut models) = store.pending_lgbm_evaluations(study_id, segment_seq)?;
+    if let Some(allowed) = frozen_ids {
+        let allowed_set: std::collections::BTreeSet<i64> = allowed.iter().copied().collect();
+        models.retain(|(factor, _)| allowed_set.contains(&factor.id));
+    }
     if models.is_empty() || stop.load(Ordering::Acquire) {
         return Ok(0);
     }
+    let total = frozen_ids.map_or(models.len(), <[i64]>::len);
+    let already_done = total.saturating_sub(models.len());
     let eval_template = segment_template(&study, segment_seq)?;
     let mut count = 0;
-    for (factor, spec) in models {
+    for (idx, (factor, spec)) in models.into_iter().enumerate() {
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -255,12 +301,9 @@ pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
         let ComputeResponse::LgbmEvaluated(output) = result.map_err(combine_error)? else {
             return Err(invalid("expected LgbmEvaluated"));
         };
-        store.save_factor_eval_in_study(
-            study_id,
-            Some(segment_seq),
-            &factor.id.to_string(),
-            &output.report,
-        )?;
+        if !on_model(factor.id, already_done + idx + 1, total, &output.report)? {
+            break;
+        }
         count += 1;
     }
     Ok(count)

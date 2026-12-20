@@ -311,6 +311,34 @@ impl FactorStore {
         run_by_id(tx, tx.last_insert_rowid())
     }
 
+    pub fn start_curation_run_for_task_in(
+        tx: &rusqlite::Transaction<'_>,
+        curation_task_id: i64,
+        mode: CurationRunMode,
+    ) -> Result<CurationRunRecord> {
+        require_idle(tx)?;
+        tx.execute(
+            "INSERT INTO factor_curation_runs(curation_task_id,mode,status,curation_version,
+             stock_anchor_range,stock_fp_hash,scanned_from_id,scanned_to_id,scanned_count,
+             kept_count,dup_count,low_quality_count,elapsed_ms,detail_json,started_at)
+             VALUES (?,?,'running',?,'','',0,0,0,0,0,0,0,'{}',?)",
+            params![curation_task_id, mode.to_string(), CURATION_VERSION, now()],
+        )?;
+        run_by_id(tx, tx.last_insert_rowid())
+    }
+
+    pub fn fail_curation_run_for_task_in(
+        tx: &rusqlite::Transaction<'_>,
+        curation_task_id: i64,
+        err: &str,
+    ) -> Result<usize> {
+        Ok(tx.execute(
+            "UPDATE factor_curation_runs SET status='failed', error_message=?1, finished_at=?2
+             WHERE curation_task_id=?3 AND status='running'",
+            params![err, now(), curation_task_id],
+        )?)
+    }
+
     pub fn reset_curation_for_full_rebuild(&self) -> Result<()> {
         self.write_tx(Self::reset_curation_in)
     }
@@ -952,8 +980,9 @@ impl SeedExecution<'_> {
     fn is_current(&self, db: &Connection) -> Result<bool> {
         Ok(db
             .prepare_cached(
-                "SELECT 1 FROM study_seed_runs WHERE task_id=? AND status='running'
-                AND resume_count=?",
+                "SELECT 1 FROM study_seed_runs r
+                 INNER JOIN tasks t ON t.task_id = r.task_id
+                 WHERE r.task_id=? AND t.status='running' AND r.resume_count=?",
             )?
             .exists(params![self.id, self.resume_count])?)
     }
@@ -962,8 +991,9 @@ impl SeedExecution<'_> {
         db.write(|conn| {
             Ok(!self.stop.is_some_and(|s| s.load(Ordering::Acquire))
                 && conn.execute(
-                    "UPDATE study_seed_runs SET phase=?, updated_at=?             WHERE
-                task_id=? AND status='running' AND resume_count=?",
+                    "UPDATE tasks SET stage=?1, updated_at=?2
+                     WHERE task_id=?3 AND status='running'
+                       AND EXISTS(SELECT 1 FROM study_seed_runs r WHERE r.task_id=?3 AND r.resume_count=?4)",
                     params![phase.to_string(), now(), self.id, self.resume_count],
                 )? == 1)
         })
@@ -1006,10 +1036,10 @@ impl SeedExecution<'_> {
     pub fn start_evaluating(&self, db: &ResearchSession, total: usize) -> Result<bool> {
         db.write(|conn| {
             Ok(conn.execute(
-                "UPDATE study_seed_runs SET phase='evaluating', candidates_total=?,
-                updated_at=? WHERE task_id=? AND status='running' AND
-                resume_count=?",
-                params![total, now(), self.id, self.resume_count],
+                "UPDATE tasks SET stage='evaluating', progress_total=?1, progress_unit='因子', updated_at=?2
+                 WHERE task_id=?3 AND status='running'
+                   AND EXISTS(SELECT 1 FROM study_seed_runs r WHERE r.task_id=?3 AND r.resume_count=?4)",
+                params![total as i64, now(), self.id, self.resume_count],
             )? == 1)
         })
     }
@@ -1111,24 +1141,32 @@ impl SeedExecution<'_> {
             }
             report.accepted_count = report.accepted_factor_ids.len();
             check_stop(self.stop)?;
-            Ok(tx.execute(
-                "UPDATE study_seed_runs SET evaluated_count=?1,
-                signal_passed_count=?1, quality_passed_count=?1,
-                eval_cache_hits=?2, accepted_count=?3,
-                already_in_study_count=already_in_study_count+?4, report_json=?5,
-                updated_at=?6 WHERE task_id=?7 AND status='running' AND
-                resume_count=?8",
+            let stamp = now();
+            let updated = tx.execute(
+                "UPDATE study_seed_runs SET
+                 signal_passed_count=?1, quality_passed_count=?1,
+                 eval_cache_hits=?2, accepted_count=?3,
+                 already_in_study_count=already_in_study_count+?4, report_json=?5
+                 WHERE task_id=?6 AND resume_count=?7
+                   AND EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=?6 AND t.status='running')",
                 params![
                     report.signal_passed,
                     report.eval_cache_hits,
                     report.accepted_count,
                     already,
                     serde_json::to_string(report)?,
-                    now(),
                     self.id,
                     self.resume_count
                 ],
-            )? == 1)
+            )?;
+            if updated == 1 {
+                tx.execute(
+                    "UPDATE tasks SET progress_done=?1, progress_unit='因子', updated_at=?2
+                     WHERE task_id=?3 AND status='running'",
+                    params![report.signal_passed as i64, &stamp, self.id],
+                )?;
+            }
+            Ok(updated == 1)
         })
     }
     pub fn complete(
@@ -1139,18 +1177,32 @@ impl SeedExecution<'_> {
         started: Instant,
     ) -> Result<StudySeedExecutionOutcome> {
         use StudySeedExecutionOutcome::*;
+        use qsuite_storage::tasks::{TaskStatus, TaskStore};
         db.write_tx(|tx| {
             if self.should_stop(tx)? {
                 return Ok(Interrupted);
             }
             Self::verify(tx, study)?;
             report.elapsed_ms = started.elapsed().as_millis() as u64;
+            let stamp = now();
+            let task = TaskStore::get_task_in(tx, self.id)?
+                .ok_or_else(|| FactorStoreError::NotFound(format!("study seed run {}", self.id)))?;
             tx.execute(
-                "UPDATE study_seed_runs SET status='completed', phase='completed',
-                flipped_count=0, corr_rejected_count=0, deduped_count=0,
-                report_json=?1, finished_at=?2, updated_at=?2, error_message=NULL,
-                consecutive_failures=0 WHERE task_id=?3",
-                params![serde_json::to_string(&report)?, now(), self.id],
+                "UPDATE study_seed_runs SET
+                 flipped_count=0, corr_rejected_count=0, deduped_count=0,
+                 report_json=?1, consecutive_failures=0 WHERE task_id=?2",
+                params![serde_json::to_string(&report)?, self.id],
+            )?;
+            TaskStore::transition_task_state_in(
+                tx,
+                self.id,
+                task.state_version,
+                TaskStatus::Completed,
+                &stamp,
+            )?;
+            tx.execute(
+                "UPDATE tasks SET stage='completed', error_message=NULL, updated_at=?1 WHERE task_id=?2",
+                params![stamp, self.id],
             )?;
             Ok(Completed(seed_run_by_id(tx, self.id)?))
         })

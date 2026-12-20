@@ -250,7 +250,7 @@ fn lazy_creation_and_version_checks() {
         ("table", "study_seed_runs"),
         ("table", "study_seed_run_items"),
         ("index", "idx_study_seed_runs_study"),
-        ("index", "idx_study_seed_runs_active"),
+        ("index", "idx_tasks_study_active_kind"),
     ] {
         assert!(
             conn.query_row(
@@ -3187,7 +3187,7 @@ fn study_changes_and_seed_cancellation_roll_back_together() {
                 )?;
             }
             let status: String = tx.query_row(
-                "SELECT status FROM study_seed_runs WHERE task_id=?",
+                "SELECT status FROM tasks WHERE task_id=?",
                 [run.id],
                 |row| row.get(0),
             )?;
@@ -3747,7 +3747,8 @@ UPDATE sqlite_sequence SET seq=99 WHERE name='factors';").unwrap();
         active_blob_hashes_in(&db).unwrap(),
         ["lgbm-blob".to_string()].into()
     );
-    migrate_factor_schema(&mut db).unwrap();
+    let blobs = Fixture::empty();
+    migrate_factor_namespace_with_paths(&mut db, None, Some(&blobs.dir.join("blobs"))).unwrap();
     assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert_fk(&db);
     assert!(db.prepare("SELECT 1 FROM factors f JOIN study_factors sf ON sf.factor_id=f.id JOIN studies s ON s.id=sf.study_id
@@ -4066,14 +4067,12 @@ fn study_with_saved_backtest_run_exits_draft_and_locks_contract() {
                 segment_seq INTEGER
              );
              CREATE TABLE backtest_tasks (
-                task_id INTEGER PRIMARY KEY,
+                task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
                 study_id INTEGER REFERENCES studies(id),
-                segment_seq INTEGER NOT NULL,
-                status TEXT NOT NULL,
-                finished_at TEXT,
-                updated_at TEXT,
-                error_message TEXT
-             );",
+                segment_seq INTEGER NOT NULL
+             );
+             INSERT INTO schema_migrations(namespace, version, name, checksum_sha256, applied_at)
+             VALUES ('jobs', 16, 'converge_task_lifecycle', 'test', '2026-01-01T00:00:00Z');",
         )
         .unwrap();
         // Unrelated study or empty table keeps qa_untouched in draft.
@@ -4761,4 +4760,308 @@ fn factor_set_build_freezes_candidate_inputs_against_later_factors() {
     let after_ids: Vec<i64> = plan_after.candidates.iter().map(|c| c.factor_id).collect();
     assert_eq!(after_ids, before_ids);
     assert!(!after_ids.contains(&f3.id));
+}
+
+#[test]
+fn advance_study_enqueues_and_deduplicates_segment_eval_tasks() {
+    use qsuite_storage::sqlite::{SqliteConfig, SqlitePool};
+    let f = Fixture::new();
+    let pool = SqlitePool::open_with_init(
+        f.dir.join("shared.db"),
+        &SqliteConfig::default(),
+        2,
+        |conn| {
+            qsuite_storage::tasks::migrate_task_schema(conn).unwrap();
+            migrate_factor_schema(conn)
+        },
+    )
+    .unwrap();
+    let s = FactorStore::from_pool(pool.clone());
+    let study = s
+        .create_study(CreateStudyInput {
+            name: "seg_eval_study",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 30,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "mining".into(),
+                    start_date: "2020-01-02".into(),
+                    end_date: Some("2020-12-31".into()),
+                },
+                StudySegmentInput {
+                    name: "combine".into(),
+                    start_date: "2021-01-02".into(),
+                    end_date: Some("2021-12-31".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2022-01-02".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 2,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 3,
+                },
+            ],
+            set_default: true,
+        })
+        .unwrap();
+    s.advance_study("seg_eval_study").unwrap();
+    // Seed an accepted LGBM model directly in segment 2.
+    pool.write_tx(|tx| -> Result<(), FactorStoreError> {
+        tx.execute(
+            "INSERT INTO factors(id, name, kind, expr_toml, expr_hash, source, created_at, updated_at)
+             VALUES(101, 'lgbm_m1', 'lgbm', '', 'h101', 'manual', 'd', 'd')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+             VALUES(?1, 101, 'accepted', 'combined', 'd', 'd')",
+            [study.id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    // Advance to holdout (segment 3) -> auto-enqueues segment_eval task.
+    s.advance_study("seg_eval_study").unwrap();
+    let count: i64 = pool
+        .read()
+        .query_row(
+            "SELECT count(*) FROM study_segment_eval_tasks se
+             JOIN tasks t ON t.task_id=se.task_id
+             WHERE se.study_id=?1 AND se.segment_seq=3 AND t.kind='segment_eval' AND t.status='queued'",
+            [study.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    let task_id: i64 = pool
+        .read()
+        .query_row(
+            "SELECT task_id FROM study_segment_eval_tasks WHERE study_id=?1 AND segment_seq=3",
+            [study.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let rec = s.get_segment_eval_task(task_id).unwrap();
+    assert_eq!(rec.factor_ids, vec![101]);
+    assert_eq!(rec.segment_seq, 3);
+    assert_eq!(rec.status, qsuite_storage::tasks::TaskStatus::Queued);
+    // Deduplicate repeat call inside write_tx.
+    let dedup = pool
+        .write_tx(|tx| crate::store::enqueue_segment_eval_in(tx, study.id, 3))
+        .unwrap();
+    assert_eq!(dedup, Some(task_id));
+}
+
+#[test]
+fn saved_study_cancels_all_active_and_paused_task_kinds() {
+    use qsuite_storage::sqlite::{SqliteConfig, SqlitePool};
+    use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
+    use rusqlite::params;
+    let f = Fixture::new();
+    let pool = SqlitePool::open_with_init(
+        f.dir.join("shared.db"),
+        &SqliteConfig::default(),
+        2,
+        |conn| {
+            qsuite_storage::tasks::migrate_task_schema(conn).unwrap();
+            migrate_factor_schema(conn)
+        },
+    )
+    .unwrap();
+    let s = FactorStore::from_pool(pool.clone());
+    let study = s
+        .create_study(CreateStudyInput {
+            name: "cancel_all",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 30,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "s1".into(),
+                start_date: "2020-01-02".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorMining,
+                segment_seq: 1,
+            }],
+            set_default: true,
+        })
+        .unwrap();
+    let ids = pool
+        .write_tx(|tx| -> Result<Vec<i64>, FactorStoreError> {
+            let stamp = "2026-01-01T00:00:00Z";
+            let seed = TaskStore::create_task_in(
+                tx,
+                TaskKind::Seed,
+                "seed",
+                Some(study.id),
+                TaskPriority::Normal,
+                None,
+                stamp,
+            )?;
+            tx.execute(
+                "INSERT INTO study_seed_runs(task_id, study_id, segment_seq, options_json)
+                 VALUES(?1, ?2, 1, '{}')",
+                params![seed, study.id],
+            )?;
+            let gru = TaskStore::create_task_in(
+                tx,
+                TaskKind::Gru,
+                "gru",
+                Some(study.id),
+                TaskPriority::Normal,
+                None,
+                stamp,
+            )?;
+            tx.execute(
+                "INSERT INTO gru_mining_runs(task_id, study_id, segment_seq, config_hash, config_toml, trials_total)
+                 VALUES(?1, ?2, 1, 'h', '', 1)",
+                params![gru, study.id],
+            )?;
+            let combine = TaskStore::create_task_in(
+                tx,
+                TaskKind::Combine,
+                "combine",
+                Some(study.id),
+                TaskPriority::Normal,
+                None,
+                stamp,
+            )?;
+            tx.execute(
+                "INSERT INTO study_combine_runs(task_id, study_id, segment_seq, input_factor_ids_json, combine_config_json)
+                 VALUES(?1, ?2, 1, '[]', '{}')",
+                params![combine, study.id],
+            )?;
+            let fs = s_insert_factor_set(tx, study.id, stamp)?;
+            let fe = TaskStore::create_task_in(
+                tx,
+                TaskKind::FactorEval,
+                "fe",
+                Some(study.id),
+                TaskPriority::Normal,
+                None,
+                stamp,
+            )?;
+            tx.execute(
+                "INSERT INTO study_factor_eval_tasks(task_id, study_id, segment_seq, target_kind, request_json, created_at, updated_at)
+                 VALUES(?1, ?2, 1, 'expr', '{}', ?3, ?3)",
+                params![fe, study.id, stamp],
+            )?;
+            let se = TaskStore::create_task_in(
+                tx,
+                TaskKind::SegmentEval,
+                "se",
+                Some(study.id),
+                TaskPriority::Normal,
+                None,
+                stamp,
+            )?;
+            tx.execute(
+                "INSERT INTO study_segment_eval_tasks(task_id, study_id, segment_seq, after_combine_task_id, factor_ids_json)
+                 VALUES(?1, ?2, 1, 0, '[]')",
+                params![se, study.id],
+            )?;
+            // Also verify paused combine transitions directly to Cancelled.
+            tx.execute("UPDATE tasks SET status='paused' WHERE task_id=?1", [combine])?;
+            // Global curation (study_id IS NULL) MUST NOT be cancelled.
+            let curation = TaskStore::create_task_in(
+                tx,
+                TaskKind::Curation,
+                "global_curation",
+                None,
+                TaskPriority::Normal,
+                None,
+                stamp,
+            )?;
+            Ok(vec![seed, gru, combine, fs, fe, se, curation])
+        })
+        .unwrap();
+    let global_curation = *ids.last().unwrap();
+    s.update_study(
+        "cancel_all",
+        UpdateStudyInput {
+            status: Some(StudyStatus::Voided),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let conn = pool.read();
+    for &tid in &ids[..ids.len() - 1] {
+        let status: TaskStatus = conn
+            .query_row("SELECT status FROM tasks WHERE task_id=?1", [tid], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            status,
+            TaskStatus::Cancelled,
+            "task {tid} should be cancelled"
+        );
+    }
+    let curation_status: TaskStatus = conn
+        .query_row(
+            "SELECT status FROM tasks WHERE task_id=?1",
+            [global_curation],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(curation_status, TaskStatus::Queued);
+}
+
+fn s_insert_factor_set(
+    tx: &rusqlite::Transaction<'_>,
+    study_id: i64,
+    stamp: &str,
+) -> Result<i64, FactorStoreError> {
+    use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+    use rusqlite::params;
+    tx.execute(
+        "INSERT INTO study_factor_sets(study_id, name, source_kind, spec_json, created_at, updated_at)
+         VALUES(?1, 'fs1', 'manual', '{}', ?2, ?2)",
+        params![study_id, stamp],
+    )?;
+    let set_id = tx.last_insert_rowid();
+    let tid = TaskStore::create_task_in(
+        tx,
+        TaskKind::FactorSet,
+        "fs",
+        Some(study_id),
+        TaskPriority::Normal,
+        None,
+        stamp,
+    )?;
+    tx.execute(
+        "INSERT INTO study_factor_set_tasks(task_id, study_id, set_id, segment_seq)
+         VALUES(?1, ?2, ?3, 1)",
+        params![tid, study_id, set_id],
+    )?;
+    Ok(tid)
+}
+
+#[test]
+fn standalone_migrate_factor_schema_rejects_partial_shared_upgrade() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE jobs(id INTEGER PRIMARY KEY);")
+        .unwrap();
+    let err = migrate_factor_schema(&mut conn).unwrap_err();
+    assert!(matches!(err, FactorStoreError::Storage(_)));
 }

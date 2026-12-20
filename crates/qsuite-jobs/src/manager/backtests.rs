@@ -409,7 +409,9 @@ impl JobManager {
         id: i64,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let task = self.backtest_store().get_backtest_task(id)?;
+        let task = self
+            .blocking(move |m| Ok(m.backtest_store().get_backtest_task(id)?))
+            .await?;
         let (cancel, rx) = watch::channel(false);
         let abort = cancel.clone();
         let mut control = self.control.clone().unwrap();
@@ -446,12 +448,17 @@ impl JobManager {
         let hash = req.plugin_sha256.clone();
         let changes = self.inner.bt_changes.clone();
         let waiting = AtomicBool::new(false);
-        let store = self.backtest_store();
         let task_id = task.id;
+        let db_pool = self.db_pool().clone();
+        let db_pool_wait = db_pool.clone();
         let on_waiting = Box::new(move |is_waiting: bool| {
-            if let Ok(record) = store.get_backtest_task(task_id)
-                && record.status != BacktestTaskStatus::Running
-            {
+            let raw_status: Option<String> = db_pool_wait
+                .read()
+                .query_row("SELECT status FROM tasks WHERE task_id=?", [task_id], |r| {
+                    r.get(0)
+                })
+                .ok();
+            if raw_status.as_deref() != Some("running") {
                 cancel_tx.send_replace(true);
                 return;
             }
@@ -461,7 +468,6 @@ impl JobManager {
             }
         });
         let stop = AtomicBool::new(*cancel.borrow());
-        let db_pool = self.db_pool().clone();
         let bt_store = self.backtest_store();
         self.with_backend(
             WorkloadId::BacktestTask(task.id),
@@ -532,25 +538,18 @@ impl JobManager {
     ) -> Result<()> {
         let store = self.backtest_store();
         let path = self.backtest_log(id);
-        let result = result.and_then(|out| {
+        let outcome = result.and_then(|out| {
             if let Some((hash, out)) = out {
                 let refs = archive::store(&self.layout().blobs_dir(), &path, &out)?;
                 store.complete_with_archive(id, &hash, out.run, Some(&refs))?;
             } else {
-                let _ = store.cancel_backtest_task(id);
                 append_log(&path, "[qsuited] 回测任务已取消");
             }
             Ok(())
         });
-        if let Err(e) = result {
-            let msg = e.to_string();
-            match store.fail_backtest_task(id, &msg) {
-                Ok(_) => append_log(&path, &format!("[qsuited] {msg}")),
-                Err(_) if store.get_backtest_task(id)?.status == BacktestTaskStatus::Cancelled => {
-                    append_log(&path, "[qsuited] 回测任务已取消")
-                }
-                Err(e) => return Err(e.into()),
-            }
+        if let Err(e) = outcome {
+            append_log(&path, &format!("[qsuited] {e}"));
+            return Err(e);
         }
         Ok(())
     }

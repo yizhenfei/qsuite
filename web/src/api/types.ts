@@ -469,7 +469,6 @@ export interface ServiceStatus {
   online_remote_workers: number;
   total_compute_threads: number;
   running_jobs: number;
-  active_background_tasks?: number;
   pending_maintenance_events: number;
   pending_pricing_changes?: number;
   qworker_available: boolean;
@@ -523,7 +522,7 @@ export interface Job extends CostPolicy {
   waves_completed: number;
   consecutive_failures: number;
   current_run_id: number | null;
-  current_pid: number | null;
+  wait_reason?: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -997,11 +996,32 @@ export interface FactorCurationDetail {
   folded_variants: FoldedVariantSummary[];
 }
 
+export type TaskKind =
+  | 'mining'
+  | 'gru'
+  | 'curation'
+  | 'seed'
+  | 'factor_set'
+  | 'combine'
+  | 'backtest'
+  | 'factor_eval'
+  | 'segment_eval';
+export type TaskStatus =
+  | 'queued'
+  | 'running'
+  | 'pausing'
+  | 'paused'
+  | 'cancelling'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+export type TaskStatusFilter = 'active' | TaskStatus;
+
 export interface CurationTask {
   task_id: number;
   curation_run_id: number | null;
   mode: CurationRunMode;
-  status: BackgroundTaskStatus;
+  status: TaskStatus;
   scanned_count: number;
   kept_count: number;
   dup_count: number;
@@ -1070,19 +1090,6 @@ export interface StudySeedReport {
   elapsed_ms: number;
 }
 
-export type BackgroundTaskKind = 'factor_curation';
-export type BackgroundTaskStatus = 'queued' | 'running' | 'pausing' | 'paused' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
-export type BackgroundTaskFilter = 'active' | BackgroundTaskStatus;
-
-export interface BackgroundTaskCounts {
-  total: number;
-  active: number;
-  paused: number;
-  completed: number;
-  failed: number;
-  cancelled: number;
-}
-
 export interface CurationTaskSummary {
   mode?: CurationRunMode;
   kept_count?: number;
@@ -1093,33 +1100,34 @@ export interface CurationTaskSummary {
   etf_anchor_range?: string | null;
 }
 
-export interface BackgroundTask {
-  id: number;
-  kind: BackgroundTaskKind;
+export interface ManagedTask {
+  task_id: number;
+  study_id: number | null;
+  kind: TaskKind;
   title: string;
-  status: BackgroundTaskStatus;
+  status: TaskStatus;
   stage: string;
-  progress_done: number;
-  progress_total: number;
-  params: { mode?: CurationRunMode; batch_size?: number } & Record<string, unknown>;
-  summary: CurationTaskSummary & Record<string, unknown>;
+  progress: { done: number; total: number | null; unit: string };
+  wait_reason: string | null;
+  priority: number;
+  state_version: number;
+  allowed_actions: string[];
   error_message: string | null;
-  active_ms: number;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
   updated_at: string;
+  curation_params?: { mode?: CurationRunMode; batch_size?: number } & Record<string, unknown>;
+  curation_summary?: CurationTaskSummary & Record<string, unknown>;
+  curation_active_ms?: number;
 }
 
-export interface BackgroundTaskPage {
-  items: BackgroundTask[];
+export interface ManagedTaskPage {
+  items: ManagedTask[];
   total: number;
-  counts: BackgroundTaskCounts;
-}
-
-export interface SubmitBackgroundTaskInput {
-  kind: BackgroundTaskKind;
-  params?: Record<string, unknown>;
+  status_counts: Record<TaskStatus, number>;
+  page: number;
+  limit: number;
 }
 
 export type StudySeedRunStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';

@@ -123,7 +123,45 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
         name: "inline_job_config_and_maintenance_state",
         sql: "ALTER TABLE jobs ADD COLUMN config_toml TEXT NOT NULL DEFAULT '';",
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 16,
+        name: "converge_task_lifecycle",
+        sql: "CREATE TABLE IF NOT EXISTS mining_requests(
+             task_id INTEGER NOT NULL REFERENCES tasks(task_id),
+             run_id INTEGER NOT NULL,
+             round_no INTEGER NOT NULL,
+             digest TEXT NOT NULL,
+             response_json TEXT,
+             reconcile_status TEXT NOT NULL DEFAULT 'pending' CHECK (reconcile_status IN ('pending','confirmed','discarded')),
+             updated_at TEXT NOT NULL DEFAULT '',
+             PRIMARY KEY(task_id,run_id,round_no)
+         );
+         DROP TRIGGER IF EXISTS mining_stats;
+         CREATE TRIGGER mining_stats AFTER INSERT ON mining_round_metrics BEGIN
+             UPDATE task_stats SET llm_input_tokens=llm_input_tokens+NEW.input_cache_hit_tokens+NEW.input_cache_miss_tokens,
+                 llm_output_tokens=llm_output_tokens+NEW.output_tokens,updated_at=NEW.recorded_at WHERE task_id=NEW.job_id;
+         END;",
+    },
 ];
+
+const JOB_SELECT: &str = "SELECT
+    j.task_id, j.kind, j.study_id, j.model_id, j.pricing_model, j.reasoning_effort,
+    j.currency, j.max_cost_per_factor, j.window_secs, j.max_total_cost,
+    j.max_total_output_tokens, j.config_toml, j.total_cost, j.total_rounds,
+    j.total_generated, j.total_accepted, j.total_fitness, j.total_output_tokens,
+    j.active_ms, j.active_secs, j.waves_completed, j.consecutive_failures, j.current_run_id,
+    t.title,
+    CASE t.status
+        WHEN 'pausing' THEN 'running'
+        WHEN 'paused' THEN 'running'
+        WHEN 'cancelling' THEN 'running'
+        ELSE t.status
+    END AS status,
+    t.stop_reason, t.wait_reason, t.error_message, t.created_at, t.started_at, t.finished_at, t.updated_at
+    FROM jobs j
+    INNER JOIN tasks t ON t.task_id = j.task_id";
 const READ_CONNECTIONS: usize = 4;
 
 #[derive(Clone)]
@@ -208,6 +246,7 @@ pub struct Job {
     pub status: JobStatus,
     pub title: String,
     pub stop_reason: Option<String>,
+    pub wait_reason: Option<String>,
     #[serde(skip_serializing)]
     pub config_toml: String,
     #[serde(flatten)]
@@ -229,7 +268,6 @@ pub struct Job {
     pub waves_completed: u64,
     pub consecutive_failures: u64,
     pub current_run_id: Option<i64>,
-    pub current_pid: Option<u32>,
     pub error_message: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,
@@ -468,6 +506,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         status,
         title: row.get("title")?,
         stop_reason: row.get("stop_reason")?,
+        wait_reason: row.get("wait_reason")?,
         config_toml: row.get("config_toml")?,
         model_id: row.get::<_, Option<i64>>("model_id")?.unwrap_or_default(),
         pricing_model: row.get("pricing_model")?,
@@ -506,7 +545,6 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         waves_completed: row.get("waves_completed")?,
         consecutive_failures: row.get("consecutive_failures")?,
         current_run_id: row.get("current_run_id")?,
-        current_pid: row.get("current_pid")?,
         error_message: row.get("error_message")?,
         created_at: row.get("created_at")?,
         started_at: row.get("started_at")?,
@@ -629,7 +667,7 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<MaintenanceEvent> {
 }
 
 fn find_job(db: &Connection, id: i64) -> Result<Job> {
-    db.query_row("SELECT * FROM jobs WHERE task_id = ?1", [id], job_row)
+    db.query_row(&format!("{JOB_SELECT} WHERE j.task_id = ?1"), [id], job_row)
         .optional()?
         .ok_or(JobsError::NotFound("job"))
 }
@@ -826,51 +864,252 @@ fn migrate_job_files(tx: &Transaction<'_>, layout: Option<&StorageLayout>) -> Re
     Ok(())
 }
 
-fn initialize(
+pub struct SharedInitOptions<'a> {
+    pub layout: Option<&'a StorageLayout>,
+    pub legacy_models_dir: Option<&'a Path>,
+    pub blobs_dir: Option<&'a Path>,
+    pub job_v15_configs: Option<&'a std::collections::BTreeMap<i64, String>>,
+    pub seed_defaults: bool,
+}
+
+pub fn initialize_shared_database_with_options(
+    db: &mut Connection,
+    opts: SharedInitOptions<'_>,
+) -> Result<()> {
+    initialize_with_options(db, opts)
+}
+
+pub fn initialize_shared_database(
     db: &mut Connection,
     layout: Option<&StorageLayout>,
     seed_defaults: bool,
 ) -> Result<()> {
-    qsuite_factor_store::migrate_factor_namespace_with_paths(
+    initialize_with_options(
         db,
-        layout
-            .map(|l| l.home_dir.join("artifacts/models"))
-            .as_deref(),
-        layout.map(StorageLayout::blobs_dir).as_deref(),
+        SharedInitOptions {
+            layout,
+            legacy_models_dir: None,
+            blobs_dir: None,
+            job_v15_configs: None,
+            seed_defaults,
+        },
     )
-    .map_err(|error| JobsError::Invalid(error.to_string()))?;
-    sqlite::migrate(db, "backtest", qsuite_backtest_store::BACKTEST_MIGRATIONS)?;
-    sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
-        if migration.version == 1 && seed_defaults {
-            seed_pricing(tx)?;
-        }
-        if migration.version == 4 && seed_defaults {
-            seed_kimi_defaults(tx)?;
-        }
-        if migration.version == 9 && seed_defaults {
-            seed_codex_defaults(tx)?;
-        }
-        if migration.version == 15 {
-            migrate_job_files(tx, layout)?;
-        }
-        Ok::<_, JobsError>(())
-    })?;
-    qsuite_storage::tasks::migrate_task_schema(db)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(include_str!("task_runtime.sql"))?;
-    if !tx
-        .prepare(
-            "SELECT 1 FROM pragma_table_info('mining_requests') WHERE name='reconcile_status'",
-        )?
-        .exists([])?
-    {
+}
+
+fn converge_shared_db_in(tx: &Transaction<'_>) -> Result<()> {
+    use qsuite_storage::tasks::{
+        drop_legacy_task_triggers_in, ensure_global_task_ids_in, has_column_in, table_exists_in,
+        verify_bidirectional_except_in, verify_foreign_keys_in,
+    };
+    drop_legacy_task_triggers_in(tx)?;
+    if !has_column_in(tx, "mining_requests", "reconcile_status")? {
         tx.execute_batch(
             "ALTER TABLE mining_requests ADD COLUMN reconcile_status TEXT NOT NULL DEFAULT 'pending' CHECK (reconcile_status IN ('pending','confirmed','discarded'));
              ALTER TABLE mining_requests ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
              UPDATE mining_requests SET reconcile_status='confirmed' WHERE response_json IS NOT NULL AND reconcile_status='pending';",
         )?;
     }
-    let rate = effective_usd_to_cny(&tx);
+
+    // 1. Converge `jobs` FIRST so legacy `id`-only databases preserve `jobs.id` when `tasks` is empty.
+    if table_exists_in(tx, "jobs")?
+        && (has_column_in(tx, "jobs", "id")?
+            || has_column_in(tx, "jobs", "status")?
+            || has_column_in(tx, "jobs", "current_pid")?)
+    {
+        let allocated = ensure_global_task_ids_in(
+            tx,
+            "jobs",
+            "mining",
+            "b.title",
+            "b.study_id",
+            "b.status",
+            "NULL",
+            "b.total_rounds",
+            "NULL",
+            "'轮'",
+            "b.stop_reason",
+            "b.error_message",
+            "b.created_at",
+            "b.started_at",
+            "b.finished_at",
+            "b.updated_at",
+        )?;
+        if allocated {
+            let remap = |table: &str, col: &str| -> Result<()> {
+                if !table_exists_in(tx, table)? || !has_column_in(tx, table, col)? {
+                    return Ok(());
+                }
+                if tx
+                    .prepare("SELECT 1 FROM _conv_id_map WHERE old_id <> task_id")?
+                    .exists([])?
+                {
+                    tx.execute_batch(&format!(
+                        "UPDATE {table} SET {col} = -{col} WHERE {col} IS NOT NULL;
+                         UPDATE {table} SET {col} = (SELECT task_id FROM _conv_id_map WHERE old_id = -{table}.{col})
+                         WHERE {col} IS NOT NULL;"
+                    ))?;
+                }
+                Ok(())
+            };
+            remap("mining_round_metrics", "job_id")?;
+            remap("mining_requests", "task_id")?;
+        }
+        let key_col = if allocated { "id" } else { "task_id" };
+        let has_col = |name: &str| has_column_in(tx, "jobs", name);
+        let opt_expr = |name: &str, fallback: &str| -> Result<String> {
+            Ok(if has_col(name)? {
+                format!("b.{name}")
+            } else {
+                fallback.into()
+            })
+        };
+        let study_expr = opt_expr("study_id", "NULL")?;
+        let model_expr = opt_expr("model_id", "NULL")?;
+        let effort_expr = opt_expr("reasoning_effort", "NULL")?;
+        let max_tok_expr = opt_expr("max_total_output_tokens", "NULL")?;
+        let cfg_expr = opt_expr("config_toml", "''")?;
+        let fitness_expr = opt_expr("total_fitness", "0")?;
+        let out_tok_expr = opt_expr("total_output_tokens", "0")?;
+        let proj = format!(
+            "m.task_id, b.kind, {study_expr}, {model_expr}, b.pricing_model, {effort_expr},
+             b.currency, b.max_cost_per_factor, b.window_secs, b.max_total_cost,
+             {max_tok_expr}, {cfg_expr}, b.total_cost, b.total_rounds,
+             b.total_generated, b.total_accepted, {fitness_expr}, {out_tok_expr},
+             b.active_ms, b.waves_completed, b.consecutive_failures, b.current_run_id"
+        );
+        tx.execute_batch(&format!(
+            "DROP TABLE IF EXISTS jobs_new;
+             CREATE TABLE jobs_new (
+                 task_id                 INTEGER PRIMARY KEY REFERENCES tasks(task_id),
+                 kind                    TEXT NOT NULL DEFAULT 'factor_mine',
+                 study_id                INTEGER,
+                 model_id                INTEGER REFERENCES llm_models(id),
+                 pricing_model           TEXT NOT NULL,
+                 reasoning_effort        TEXT,
+                 currency                TEXT NOT NULL,
+                 max_cost_per_factor     TEXT NOT NULL,
+                 window_secs             INTEGER NOT NULL,
+                 max_total_cost          TEXT,
+                 max_total_output_tokens INTEGER,
+                 config_toml             TEXT NOT NULL DEFAULT '',
+                 total_cost              TEXT NOT NULL DEFAULT '0',
+                 total_rounds            INTEGER NOT NULL DEFAULT 0,
+                 total_generated         INTEGER NOT NULL DEFAULT 0,
+                 total_accepted          INTEGER NOT NULL DEFAULT 0,
+                 total_fitness           REAL DEFAULT 0,
+                 total_output_tokens     INTEGER NOT NULL DEFAULT 0,
+                 active_ms               INTEGER NOT NULL DEFAULT 0,
+                 active_secs             INTEGER GENERATED ALWAYS AS (active_ms / 1000) VIRTUAL,
+                 waves_completed         INTEGER NOT NULL DEFAULT 0,
+                 consecutive_failures    INTEGER NOT NULL DEFAULT 0,
+                 current_run_id          INTEGER
+             );
+             INSERT INTO jobs_new(
+                 task_id, kind, study_id, model_id, pricing_model, reasoning_effort,
+                 currency, max_cost_per_factor, window_secs, max_total_cost,
+                 max_total_output_tokens, config_toml, total_cost, total_rounds,
+                 total_generated, total_accepted, total_fitness, total_output_tokens,
+                 active_ms, waves_completed, consecutive_failures, current_run_id
+             )
+             SELECT {proj} FROM jobs b JOIN _conv_id_map m ON m.old_id = b.{key_col};"
+        ))?;
+        verify_bidirectional_except_in(
+            tx,
+            "jobs",
+            &format!("SELECT {proj} FROM jobs b JOIN _conv_id_map m ON m.old_id = b.{key_col}"),
+            "SELECT task_id, kind, study_id, model_id, pricing_model, reasoning_effort,
+                    currency, max_cost_per_factor, window_secs, max_total_cost,
+                    max_total_output_tokens, config_toml, total_cost, total_rounds,
+                    total_generated, total_accepted, total_fitness, total_output_tokens,
+                    active_ms, waves_completed, consecutive_failures, current_run_id
+             FROM jobs_new",
+        )?;
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS jobs_queue;
+             DROP INDEX IF EXISTS jobs_pricing;
+             DROP INDEX IF EXISTS jobs_model;
+             DROP INDEX IF EXISTS jobs_study;
+             DROP TABLE jobs;
+             ALTER TABLE jobs_new RENAME TO jobs;
+             CREATE INDEX jobs_study ON jobs(study_id, task_id DESC);
+             CREATE INDEX jobs_model ON jobs(model_id);
+             DROP TABLE IF EXISTS temp._conv_id_map;",
+        )?;
+        if table_exists_in(tx, "mining_round_metrics")?
+            && tx
+                .prepare("SELECT 1 FROM pragma_foreign_key_list('mining_round_metrics') WHERE \"from\"='job_id' AND \"to\"='id'")?
+                .exists([])?
+        {
+            let has_seq: bool = tx
+                .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sqlite_sequence'")?
+                .exists([])?;
+            if has_seq {
+                tx.execute_batch(
+                    "DROP TABLE IF EXISTS temp._mrm_seq;
+                     CREATE TEMP TABLE _mrm_seq AS SELECT seq FROM sqlite_sequence WHERE name='mining_round_metrics';",
+                )?;
+            }
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS mining_round_metrics_new;
+                 CREATE TABLE mining_round_metrics_new (
+                     id                      INTEGER PRIMARY KEY,
+                     job_id                  INTEGER NOT NULL REFERENCES jobs(task_id),
+                     wave_no                 INTEGER NOT NULL,
+                     run_id                  INTEGER NOT NULL,
+                     round_no                INTEGER NOT NULL,
+                     recorded_at             TEXT NOT NULL,
+                     generated               INTEGER NOT NULL,
+                     accepted                INTEGER NOT NULL,
+                     quality_failed          INTEGER NOT NULL,
+                     too_correlated          INTEGER NOT NULL,
+                     hash_dup                INTEGER NOT NULL,
+                     rejected_syntax         INTEGER NOT NULL,
+                     input_cache_hit_tokens  INTEGER NOT NULL,
+                     input_cache_miss_tokens INTEGER NOT NULL,
+                     output_tokens           INTEGER NOT NULL,
+                     pricing_tier            TEXT NOT NULL,
+                     round_cost              TEXT NOT NULL,
+                     currency                TEXT NOT NULL,
+                     active_ms               INTEGER NOT NULL,
+                     timing_json             TEXT NOT NULL,
+                     UNIQUE(job_id, wave_no, run_id, round_no)
+                 );
+                 INSERT INTO mining_round_metrics_new(
+                     id, job_id, wave_no, run_id, round_no, recorded_at, generated, accepted,
+                     quality_failed, too_correlated, hash_dup, rejected_syntax,
+                     input_cache_hit_tokens, input_cache_miss_tokens, output_tokens,
+                     pricing_tier, round_cost, currency, active_ms, timing_json
+                 )
+                 SELECT id, job_id, wave_no, run_id, round_no, recorded_at, generated, accepted,
+                        quality_failed, too_correlated, hash_dup, rejected_syntax,
+                        input_cache_hit_tokens, input_cache_miss_tokens, output_tokens,
+                        pricing_tier, round_cost, currency, active_ms, timing_json
+                 FROM mining_round_metrics;
+                 DROP INDEX IF EXISTS mining_active_window;
+                 DROP INDEX IF EXISTS mining_recorded_at;
+                 DROP TABLE mining_round_metrics;
+                 ALTER TABLE mining_round_metrics_new RENAME TO mining_round_metrics;
+                 CREATE INDEX mining_active_window ON mining_round_metrics(job_id, active_ms);
+                 CREATE INDEX mining_recorded_at ON mining_round_metrics(job_id, recorded_at);",
+            )?;
+            if has_seq {
+                tx.execute_batch(
+                    "UPDATE sqlite_sequence
+                     SET seq = max(seq, coalesce((SELECT seq FROM temp._mrm_seq), 0))
+                     WHERE name = 'mining_round_metrics';
+                     DROP TABLE IF EXISTS temp._mrm_seq;",
+                )?;
+            }
+        }
+    }
+
+    // 2. Converge factor & backtest domains inside the SAME IMMEDIATE transaction.
+    qsuite_factor_store::converge_factor_tasks_in(tx, true)
+        .map_err(|e| JobsError::Invalid(e.to_string()))?;
+    qsuite_backtest_store::converge_backtest_tasks_in(tx)?;
+
+    // 3. One-time CNY cost backfill & legacy backtest snapshot_ref cleanup.
+    let rate = effective_usd_to_cny(tx);
     let cny_jobs = tx
         .prepare(
             "SELECT j.task_id, j.total_cost, j.currency
@@ -920,15 +1159,109 @@ fn initialize(
                          OR lower(snapshot_ref) LIKE '%.dll')))",
         [],
     )?;
-    tx.commit()?;
-    db.execute(
-        "INSERT INTO settings(key,value_json,updated_at) VALUES ('mining_defaults',?1,?2)
-         ON CONFLICT(key) DO NOTHING",
-        params![
-            serde_json::to_string(&crate::MiningDefaults::factory()?)?,
-            now()
-        ],
-    )?;
+
+    // 4. Record converged domain migration versions atomically (if not already recorded).
+    let factor_v18 = &qsuite_factor_store::FACTOR_MIGRATIONS[17];
+    if !tx
+        .prepare("SELECT 1 FROM schema_migrations WHERE namespace=?1 AND version=?2")?
+        .exists(params![factor_v18.namespace, factor_v18.version])?
+    {
+        sqlite::record_migration_in(tx, factor_v18)?;
+    }
+    let backtest_v7 = &qsuite_backtest_store::BACKTEST_MIGRATIONS[6];
+    if !tx
+        .prepare("SELECT 1 FROM schema_migrations WHERE namespace=?1 AND version=?2")?
+        .exists(params![backtest_v7.namespace, backtest_v7.version])?
+    {
+        sqlite::record_migration_in(tx, backtest_v7)?;
+    }
+
+    // 5. Verify all foreign keys after cross-domain rebuild.
+    verify_foreign_keys_in(tx)?;
+    Ok(())
+}
+
+fn initialize(
+    db: &mut Connection,
+    layout: Option<&StorageLayout>,
+    seed_defaults: bool,
+) -> Result<()> {
+    initialize_with_options(
+        db,
+        SharedInitOptions {
+            layout,
+            legacy_models_dir: None,
+            blobs_dir: None,
+            job_v15_configs: None,
+            seed_defaults,
+        },
+    )
+}
+
+fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> Result<()> {
+    let default_models_dir = opts.layout.map(|l| l.home_dir.join("artifacts/models"));
+    let default_blobs_dir = opts.layout.map(StorageLayout::blobs_dir);
+    let legacy_models = opts.legacy_models_dir.or(default_models_dir.as_deref());
+    let blobs = opts.blobs_dir.or(default_blobs_dir.as_deref());
+    qsuite_factor_store::migrate_factor_pre_convergence_with_paths(db, legacy_models, blobs)
+        .map_err(|error| JobsError::Invalid(error.to_string()))?;
+    qsuite_backtest_store::migrate_backtest_pre_convergence(db)?;
+    let jobs_ver = sqlite::validate_migrations(db, NAMESPACE, JOBS_MIGRATIONS)?;
+    if jobs_ver < 16 {
+        sqlite::migrate_with(db, NAMESPACE, &JOBS_MIGRATIONS[..15], |tx, migration| {
+            if migration.version == 1 && opts.seed_defaults {
+                seed_pricing(tx)?;
+            }
+            if migration.version == 4 && opts.seed_defaults {
+                seed_kimi_defaults(tx)?;
+            }
+            if migration.version == 9 && opts.seed_defaults {
+                seed_codex_defaults(tx)?;
+            }
+            if migration.version == 15 {
+                if let Some(configs) = opts.job_v15_configs {
+                    for (id, config) in configs {
+                        if tx.execute(
+                            "UPDATE jobs SET config_toml=?1 WHERE id=?2",
+                            params![config, id],
+                        )? != 1
+                        {
+                            return Err(JobsError::Invalid(format!(
+                                "could not migrate configuration for job {id}"
+                            )));
+                        }
+                    }
+                    tx.execute_batch(
+                        "ALTER TABLE jobs DROP COLUMN config_toml_path; ALTER TABLE jobs DROP COLUMN log_path;",
+                    )?;
+                } else if opts.layout.is_some() {
+                    migrate_job_files(tx, opts.layout)?;
+                } else {
+                    tx.execute_batch(
+                        "ALTER TABLE jobs DROP COLUMN config_toml_path; ALTER TABLE jobs DROP COLUMN log_path;",
+                    )?;
+                }
+            }
+            Ok::<_, JobsError>(())
+        })?;
+    }
+    qsuite_storage::tasks::migrate_task_schema(db)?;
+    sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
+        if migration.version == 16 {
+            converge_shared_db_in(tx)?;
+        }
+        Ok::<_, JobsError>(())
+    })?;
+    if opts.layout.is_some() || opts.seed_defaults {
+        db.execute(
+            "INSERT INTO settings(key,value_json,updated_at) VALUES ('mining_defaults',?1,?2)
+             ON CONFLICT(key) DO NOTHING",
+            params![
+                serde_json::to_string(&crate::MiningDefaults::factory()?)?,
+                now()
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -1227,24 +1560,36 @@ impl Store {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let model = find_model(&tx, model_id)?;
             use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+            let stamp = now();
             let task_id = TaskStore::create_task_in(
-                &tx, TaskKind::Mining,title.as_deref().unwrap_or(&model.display_name),study_id, TaskPriority::Normal, None, &now(),
+                &tx,
+                TaskKind::Mining,
+                title.as_deref().unwrap_or(&model.display_name),
+                study_id,
+                TaskPriority::Normal,
+                None,
+                &stamp,
             )?;
             tx.execute(
-                "INSERT INTO jobs(task_id,title, pricing_model, currency, max_cost_per_factor, window_secs,
-                                  max_total_cost, max_total_output_tokens, created_at, updated_at, model_id, reasoning_effort, study_id, config_toml)
-                 VALUES (?12,?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?13)",
+                "UPDATE tasks SET progress_unit='轮', updated_at=?1 WHERE task_id=?2",
+                params![stamp, task_id],
+            )?;
+            tx.execute(
+                "INSERT INTO jobs(task_id, pricing_model, currency, max_cost_per_factor, window_secs,
+                                  max_total_cost, max_total_output_tokens, model_id, reasoning_effort, study_id, config_toml)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
-                    title.as_deref().unwrap_or(&model.display_name),
+                    task_id,
                     model.display_name,
                     model.schedule.currency,
                     policy.max_cost_per_factor.map_or_else(String::new, |v| v.to_string()),
                     policy.window_secs,
                     policy.max_total_cost.map(|cost| cost.to_string()),
                     policy.max_total_output_tokens,
-                    now(),
                     model_id,
-                    reasoning_effort, study_id, task_id, snapshot,
+                    reasoning_effort,
+                    study_id,
+                    snapshot,
                 ],
             )?;
             let job = find_job(&tx, task_id)?;
@@ -1302,8 +1647,10 @@ impl Store {
         let limit = limit.min(1000);
         let where_clause = match status {
             None => "1 = 1",
-            Some(JobStatusFilter::Ended) => "status IN ('completed', 'failed', 'cancelled')",
-            Some(_) => "status = ?1",
+            Some(JobStatusFilter::Ended) => "t.status IN ('completed', 'failed', 'cancelled')",
+            Some(_) => {
+                "CASE t.status WHEN 'pausing' THEN 'running' WHEN 'paused' THEN 'running' WHEN 'cancelling' THEN 'running' ELSE t.status END = ?1"
+            }
         };
         let single_status = match status {
             Some(JobStatusFilter::Queued) => Some(JobStatus::Queued.as_str()),
@@ -1322,7 +1669,7 @@ impl Store {
                 many(
                     &db,
                     &format!(
-                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY task_id {dir} LIMIT ?3 OFFSET ?4"
+                        "{JOB_SELECT} WHERE {where_clause} AND (?2 IS NULL OR j.study_id=?2) ORDER BY j.task_id {dir} LIMIT ?3 OFFSET ?4"
                     ),
                     params![single_status, study_id, limit, offset],
                     job_row,
@@ -1332,7 +1679,7 @@ impl Store {
                 let mut all = many(
                     &db,
                     &format!(
-                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY task_id DESC"
+                        "{JOB_SELECT} WHERE {where_clause} AND (?2 IS NULL OR j.study_id=?2) ORDER BY j.task_id DESC"
                     ),
                     params![single_status, study_id],
                     job_row,
@@ -1387,7 +1734,9 @@ impl Store {
             .into_iter()
             .map(|status| {
                 let count = db.query_row(
-                    "SELECT count(*) FROM jobs WHERE status = ?1 AND (?2 IS NULL OR study_id=?2)",
+                    "SELECT count(*) FROM jobs j INNER JOIN tasks t ON t.task_id = j.task_id
+                     WHERE CASE t.status WHEN 'pausing' THEN 'running' WHEN 'paused' THEN 'running' WHEN 'cancelling' THEN 'running' ELSE t.status END = ?1
+                       AND (?2 IS NULL OR j.study_id=?2)",
                     params![status.as_str(), study_id],
                     |row| row.get(0),
                 )?;
@@ -1402,33 +1751,48 @@ impl Store {
     }
 
     pub(crate) fn cancel_study_jobs_in(tx: &Transaction<'_>, study_id: i64) -> Result<Vec<Job>> {
-        let jobs = many(
-            tx,
-            "UPDATE jobs SET stop_reason='user_stopped', updated_at=?2,
-                finished_at=CASE WHEN status='queued' THEN ?2 ELSE finished_at END,
-                status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END
-                WHERE study_id=?1 AND status IN ('queued','running') RETURNING *",
-            params![study_id, now()],
-            job_row,
-        )?;
-        tx.execute("UPDATE tasks SET status='cancelling',state_version=state_version+1,updated_at=?,wait_reason=NULL,wait_started_at=NULL WHERE study_id=? AND kind='mining' AND status='running'",params![now(),study_id])?;
+        use qsuite_storage::tasks::TaskStore;
+        let ids: Vec<i64> = tx
+            .prepare(
+                "SELECT j.task_id FROM jobs j
+                 INNER JOIN tasks t ON t.task_id = j.task_id
+                 WHERE j.study_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+            )?
+            .query_map([study_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let stamp = now();
+        let mut jobs = Vec::with_capacity(ids.len());
+        for tid in ids {
+            TaskStore::cancel_task_in(tx, tid, None, None, Some("user_stopped"), &stamp)?;
+            jobs.push(find_job(tx, tid)?);
+        }
         Ok(jobs)
     }
 
     pub(crate) fn request_retry(&self, id: i64) -> Result<Job> {
         self.pool.write_tx(move |tx| {
             let job = find_job(tx, id)?;
+            let wait_reason: Option<String> = tx.query_row(
+                "SELECT wait_reason FROM tasks WHERE task_id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
             if job.status != JobStatus::Running
                 || job.stop_reason.is_some()
                 || job.consecutive_failures == 0
-                || job.current_pid.is_some()
+                || wait_reason.as_deref() != Some("backoff")
             {
                 return Err(JobsError::Conflict("job is not waiting to retry".into()));
             }
+            let stamp = now();
             tx.execute(
-                "UPDATE jobs SET consecutive_failures = 0, error_message = NULL,
-                updated_at = ?2 WHERE task_id = ?1",
-                params![id, now()],
+                "UPDATE jobs SET consecutive_failures = 0 WHERE task_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET error_message = NULL, wait_reason = NULL, wait_started_at = NULL, updated_at = ?2
+                 WHERE task_id = ?1",
+                params![id, stamp],
             )?;
             find_job(tx, id)
         })
@@ -1446,7 +1810,7 @@ impl Store {
             }
             tx.execute(
                 "UPDATE jobs SET max_cost_per_factor = ?2, window_secs = ?3,
-                max_total_cost = ?4, max_total_output_tokens = ?5, updated_at = ?6 WHERE task_id = ?1",
+                max_total_cost = ?4, max_total_output_tokens = ?5 WHERE task_id = ?1",
                 params![
                     id,
                     policy
@@ -1455,8 +1819,11 @@ impl Store {
                     i64::try_from(policy.window_secs).expect("validated window_secs"),
                     policy.max_total_cost.map(|value| value.to_string()),
                     policy.max_total_output_tokens,
-                    now()
                 ],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET updated_at = ?2 WHERE task_id = ?1",
+                params![id, now()],
             )?;
             let mut updated = find_job(tx, id)?;
             updated.window = window_snapshot(tx, &updated)?;
@@ -1465,21 +1832,16 @@ impl Store {
         })
     }
 
-    pub(crate) fn set_pid(&self, id: i64, pid: Option<u32>) -> Result<()> {
-        self.pool.write_tx(move |tx| {
-            tx.execute(
-                "UPDATE jobs SET current_pid = ?2, updated_at = ?3 WHERE task_id = ?1",
-                params![id, pid, now()],
-            )?;
-            Ok(())
-        })
-    }
-
     pub(crate) fn set_run(&self, id: i64, run_id: i64) -> Result<()> {
         self.pool.write_tx(move |tx| {
+            let stamp = now();
             tx.execute(
-                "UPDATE jobs SET current_run_id = ?2, updated_at = ?3 WHERE task_id = ?1",
-                params![id, run_id, now()],
+                "UPDATE jobs SET current_run_id = ?2 WHERE task_id = ?1",
+                params![id, run_id],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET updated_at = ?2 WHERE task_id = ?1",
+                params![id, stamp],
             )?;
             Ok(())
         })
@@ -1534,28 +1896,50 @@ impl Store {
                     job.stop_reason = Some("marginal_cost_exceeded".into());
                 }
             }
+            let stamp = now();
+            let next_rounds = job.total_rounds + 1;
             tx.execute(
-                "UPDATE jobs SET current_run_id = ?2, total_rounds = total_rounds + 1,
-                 total_generated = total_generated + ?3, total_accepted = total_accepted + ?4,
-                 total_cost = ?5, total_output_tokens = ?6, active_ms = ?7, stop_reason = ?8,
-                 total_fitness = total_fitness + CASE WHEN ?4 = 0 THEN 0 ELSE (
-                     SELECT CASE WHEN COUNT(fitness) = ?4 THEN SUM(fitness) END
+                "UPDATE jobs SET current_run_id = ?2, total_rounds = ?3,
+                 total_generated = total_generated + ?4, total_accepted = total_accepted + ?5,
+                 total_cost = ?6, total_output_tokens = ?7, active_ms = ?8,
+                 total_fitness = total_fitness + CASE WHEN ?5 = 0 THEN 0 ELSE (
+                     SELECT CASE WHEN COUNT(fitness) = ?5 THEN SUM(fitness) END
                      FROM accepted_attempt_fitness
-                     WHERE run_id = ?2 AND round_no = ?10 AND study_id = jobs.study_id
-                 ) END,
-                 error_message = NULL, updated_at = ?9 WHERE task_id = ?1",
+                     WHERE run_id = ?2 AND round_no = ?9 AND study_id = jobs.study_id
+                 ) END
+                 WHERE task_id = ?1",
                 params![
                     job.id,
                     round.run_id,
+                    next_rounds,
                     round.generated,
                     round.accepted,
                     job.total_cost.to_string(),
                     job.total_output_tokens,
                     job.active_ms,
-                    job.stop_reason,
-                    now(),
                     round.round_no
                 ],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET progress_done = ?2, progress_unit = '轮',
+                 stop_reason = coalesce(stop_reason, ?3), error_message = NULL, updated_at = ?4
+                 WHERE task_id = ?1",
+                params![job.id, next_rounds as i64, job.stop_reason, &stamp],
+            )?;
+            let cursor_json = serde_json::json!({
+                "run": round.run_id,
+                "rounds": next_rounds,
+                "waves": job.waves_completed,
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, cursor_json, updated_at)
+                 VALUES(?1, 1, 1, ?2, ?3)
+                 ON CONFLICT(task_id) DO UPDATE SET
+                     commit_seq = commit_seq + 1,
+                     cursor_json = excluded.cursor_json,
+                     updated_at = excluded.updated_at",
+                params![job.id, cursor_json, &stamp],
             )?;
             let cost_usd = cost_to_usd(job.total_cost, &job.currency, effective_usd_to_cny(tx));
             tx.execute(
@@ -1570,9 +1954,12 @@ impl Store {
     pub(crate) fn finish_child(&self, id: i64, active_ms: u64) -> Result<()> {
         self.pool.write_tx_finalizing(move |tx| {
             tx.execute(
-                "UPDATE jobs SET current_pid = NULL, active_ms = max(active_ms, ?2),
-                updated_at = ?3 WHERE task_id = ?1",
-                params![id, active_ms, now()],
+                "UPDATE jobs SET active_ms = max(active_ms, ?2) WHERE task_id = ?1",
+                params![id, active_ms],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET updated_at = ?2 WHERE task_id = ?1",
+                params![id, now()],
             )?;
             Ok(())
         })
@@ -1580,10 +1967,30 @@ impl Store {
 
     pub(crate) fn complete_wave(&self, id: i64) -> Result<()> {
         self.pool.write_tx(move |tx| {
+            let stamp = now();
             tx.execute(
                 "UPDATE jobs SET waves_completed = waves_completed + 1, current_run_id = NULL,
-                consecutive_failures = 0, error_message = NULL, updated_at = ?2 WHERE task_id = ?1",
-                params![id, now()],
+                 consecutive_failures = 0 WHERE task_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET error_message = NULL, updated_at = ?2 WHERE task_id = ?1",
+                params![id, &stamp],
+            )?;
+            let cursor_json: String = tx.query_row(
+                "SELECT json_object('run', current_run_id, 'rounds', total_rounds, 'waves', waves_completed)
+                 FROM jobs WHERE task_id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, cursor_json, updated_at)
+                 VALUES(?1, 1, 1, ?2, ?3)
+                 ON CONFLICT(task_id) DO UPDATE SET
+                     commit_seq = commit_seq + 1,
+                     cursor_json = excluded.cursor_json,
+                     updated_at = excluded.updated_at",
+                params![id, cursor_json, &stamp],
             )?;
             Ok(())
         })
@@ -1592,26 +1999,72 @@ impl Store {
     pub(crate) fn record_failure(&self, id: i64, message: &str) -> Result<u64> {
         let message = message.to_owned();
         self.pool.write_tx(move |tx| {
-            Ok(tx.query_row(
-                "UPDATE jobs SET consecutive_failures = consecutive_failures + 1,
-                error_message = ?2, updated_at = ?3 WHERE task_id = ?1 RETURNING consecutive_failures",
-                params![id, message, now()],
+            let stamp = now();
+            let count: u64 = tx.query_row(
+                "UPDATE jobs SET consecutive_failures = consecutive_failures + 1
+                 WHERE task_id = ?1 RETURNING consecutive_failures",
+                params![id],
                 |row| row.get(0),
-            )?)
+            )?;
+            tx.execute(
+                "UPDATE tasks SET error_message = ?2, updated_at = ?3 WHERE task_id = ?1",
+                params![id, message, stamp],
+            )?;
+            Ok(count)
         })
     }
 
     pub(crate) fn stop_job(&self, id: i64, error: Option<&str>) -> Result<()> {
+        use qsuite_storage::tasks::{TaskStatus, TaskStore};
         let error = error.map(str::to_owned);
         self.pool.write_tx(move |tx| {
-            tx.execute(
-                "UPDATE jobs SET
-                status = CASE WHEN stop_reason = 'user_stopped' THEN 'cancelled'
-                    WHEN stop_reason IS NOT NULL AND ?2 IS NULL THEN 'completed' ELSE 'failed' END,
-                current_pid = NULL, error_message = ?2, finished_at = ?3, updated_at = ?3
-                WHERE task_id = ?1 AND status = 'running'",
-                params![id, error, now()],
-            )?;
+            let Some(task) = TaskStore::get_task_in(tx, id)? else {
+                return Ok(());
+            };
+            let stamp = now();
+            match task.status {
+                TaskStatus::Cancelling => {
+                    TaskStore::transition_task_state_in(
+                        tx,
+                        id,
+                        task.state_version,
+                        TaskStatus::Cancelled,
+                        &stamp,
+                    )?;
+                }
+                TaskStatus::Running => {
+                    let next = if task.stop_reason.as_deref() == Some("user_stopped") {
+                        TaskStatus::Cancelling
+                    } else if task.stop_reason.is_some() && error.is_none() {
+                        TaskStatus::Completed
+                    } else {
+                        TaskStatus::Failed
+                    };
+                    let updated = TaskStore::transition_task_state_in(
+                        tx,
+                        id,
+                        task.state_version,
+                        next,
+                        &stamp,
+                    )?;
+                    if error.is_some() {
+                        tx.execute(
+                            "UPDATE tasks SET error_message = ?2, updated_at = ?3 WHERE task_id = ?1",
+                            params![id, error, stamp],
+                        )?;
+                    }
+                    if updated.status == TaskStatus::Cancelling {
+                        TaskStore::transition_task_state_in(
+                            tx,
+                            id,
+                            updated.state_version,
+                            TaskStatus::Cancelled,
+                            &stamp,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
             Ok(())
         })
     }
@@ -2449,7 +2902,11 @@ fn remove_model(db: &Connection, id: i64) -> Result<()> {
 
 fn ensure_model_idle(db: &Connection, model: i64) -> Result<()> {
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE model_id = ?1 AND status IN ('queued','running'))",
+        "SELECT EXISTS(
+             SELECT 1 FROM jobs j
+             INNER JOIN tasks t ON t.task_id = j.task_id
+             WHERE j.model_id = ?1 AND t.status IN ('queued','running','pausing','paused','cancelling')
+         )",
         [model],
         |row| row.get(0),
     )? {

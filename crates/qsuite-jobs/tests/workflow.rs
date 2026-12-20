@@ -531,10 +531,15 @@ fn deployed_jobs_v12_keeps_its_checksum_and_upgrades_background_statuses() {
         sqlite::validate_migrations(&mut db, "jobs", JOBS_MIGRATIONS).unwrap();
         db.execute("UPDATE tasks SET status=? WHERE kind='curation'", [status])
             .unwrap();
-        let row: (String, i64, i64, i64) = db.query_row(
-            "SELECT status,progress_done,progress_total,active_ms FROM background_tasks WHERE title='existing'",
-            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ).unwrap();
+        let row: (String, i64, i64, i64) = db
+            .query_row(
+                "SELECT t.status, t.progress_done, coalesce(t.progress_total, 0), ct.active_ms
+             FROM curation_tasks ct INNER JOIN tasks t ON t.task_id=ct.task_id
+             WHERE t.title='existing'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
         assert_eq!(row, (status.to_owned(), 2, 7, 1234));
         assert!(
             !db.prepare("PRAGMA foreign_key_check")
@@ -645,6 +650,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     qsuite_backtest_store::BACKTEST_MIGRATIONS[4].name
                 ),
                 ("backtest", 6, "backtest_archive_chunks"),
+                ("backtest", 7, "converge_backtest_tasks"),
                 ("factor", 1, "init_factors"),
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),
@@ -678,6 +684,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     17,
                     qsuite_factor_store::FACTOR_MIGRATIONS[16].name
                 ),
+                ("factor", 18, "converge_factor_tasks"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -693,6 +700,8 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 13, "job_fitness"),
                 ("jobs", 14, "provider_permits"),
                 ("jobs", 15, "inline_job_config_and_maintenance_state"),
+                ("jobs", 16, "converge_task_lifecycle"),
+                ("tasks", 1, "init_tasks"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -843,12 +852,18 @@ async fn terminal_log_maintenance_retains_before_compression_and_serializes_call
         (&recent, "2026-12-19T00:00:00Z"),
     ] {
         db.execute(
-            "UPDATE jobs SET status = 'completed', finished_at = ?2, total_rounds = 7 WHERE task_id = ?1",
+            "UPDATE tasks SET status = 'completed', finished_at = ?2 WHERE task_id = ?1",
             params![job.id, finished_at],
-        ).unwrap();
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE jobs SET total_rounds = 7 WHERE task_id = ?1",
+            params![job.id],
+        )
+        .unwrap();
     }
     db.execute(
-        "UPDATE jobs SET status = 'running' WHERE task_id = ?1",
+        "UPDATE tasks SET status = 'running' WHERE task_id = ?1",
         [running.id],
     )
     .unwrap();
@@ -1462,10 +1477,7 @@ async fn manual_retry_interrupts_a_long_backoff_and_resets_failures() {
         manager.retry_job(id),
         Err(qsuite_jobs::JobsError::Conflict(_))
     ));
-    wait_for(&manager, id, |job| {
-        job.consecutive_failures == 1 && job.current_pid.is_none()
-    })
-    .await;
+    wait_for(&manager, id, |job| job.consecutive_failures == 1).await;
     let reset = manager.retry_job(id).unwrap();
     assert_eq!(reset.consecutive_failures, 0);
     assert!(reset.error_message.is_none());
@@ -1508,7 +1520,7 @@ async fn restart_requeues_and_resumes_running_job() {
     let queued = restarted.store().get_job(id).unwrap();
     assert_eq!(queued.status, JobStatus::Queued);
     assert_eq!(queued.current_run_id, Some(99));
-    assert_eq!(queued.current_pid, None);
+    let _ = queued.id;
     let (stop, worker) = scheduler(&restarted);
     let job = terminal(&restarted, id).await;
     assert_eq!(job.status, JobStatus::Completed);
@@ -1533,7 +1545,7 @@ async fn cancellation_with_zero_grace_stops_wave() {
     manager.cancel_job(id).unwrap();
     let job = terminal(&manager, id).await;
     assert_eq!(job.status, JobStatus::Cancelled);
-    assert_eq!(job.current_pid, None);
+    let _ = job.id;
     assert!(matches!(
         manager.cancel_job(id),
         Err(JobsError::Conflict(_))
@@ -1807,11 +1819,10 @@ fn v4_to_v5_preserves_round_metrics_and_indexes() {
             pricing_tier,round_cost,currency,active_ms,timing_json
          ) VALUES (8,1,1,22,1,'now',10,2,3,5,0,0,11,12,13,'peak','0.012','CNY',250,'{}');"
     ).unwrap();
-    sqlite::migrate(&mut db, "factor", qsuite_factor_store::FACTOR_MIGRATIONS).unwrap();
-    sqlite::migrate(&mut db, "jobs", JOBS_MIGRATIONS).unwrap();
+    qsuite_jobs::store::initialize_shared_database(&mut db, None, false).unwrap();
     let tokens: (Option<u64>, u64) = db
         .query_row(
-            "SELECT max_total_output_tokens, total_output_tokens FROM jobs WHERE id = 1",
+            "SELECT max_total_output_tokens, total_output_tokens FROM jobs WHERE task_id = 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -2058,10 +2069,14 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
     db.execute_batch(
         "
         CREATE TABLE attempts(run_id INTEGER NOT NULL);
-        CREATE TRIGGER track_attempt AFTER UPDATE OF started_at ON study_combine_runs WHEN OLD.status='running' AND NEW.status='running'
+        CREATE TRIGGER track_attempt AFTER UPDATE OF progress_done ON tasks
+        WHEN NEW.kind='combine' AND OLD.status='running' AND NEW.status='running'
+          AND NEW.progress_done=0 AND NEW.progress_total=0
         BEGIN INSERT INTO attempts VALUES(NEW.task_id); END;
-        CREATE TRIGGER fail_once BEFORE UPDATE OF started_at ON study_combine_runs
-        WHEN NEW.task_id=1 AND OLD.status='running' AND OLD.consecutive_failures=0
+        CREATE TRIGGER fail_once BEFORE UPDATE OF progress_done ON tasks
+        WHEN NEW.task_id=1 AND NEW.kind='combine' AND OLD.status='running' AND NEW.status='running'
+          AND NEW.progress_done=0 AND NEW.progress_total=0
+          AND (SELECT consecutive_failures FROM study_combine_runs WHERE task_id=NEW.task_id)=0
         BEGIN SELECT RAISE(ABORT,'transient write failure'); END;",
     )
     .unwrap();
@@ -2091,7 +2106,32 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
     .await
     .unwrap();
     wait_combine(&store, 1, |r| r.consecutive_failures == 1).await;
-    manager.enqueue_post_advance_lgbm_eval(study.id, 1).unwrap();
+    manager
+        .db_pool()
+        .write_tx(|tx| -> std::result::Result<(), rusqlite::Error> {
+            use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+            let after: i64 = tx.query_row(
+                "SELECT coalesce(max(task_id), 0) FROM study_combine_runs WHERE study_id=?1",
+                [study.id],
+                |r| r.get(0),
+            )?;
+            let tid = TaskStore::create_task_in(
+                tx,
+                TaskKind::SegmentEval,
+                "样本段 #1 组合模型补评",
+                Some(study.id),
+                TaskPriority::Normal,
+                None,
+                "2026-01-01T00:00:00Z",
+            )?;
+            tx.execute(
+                "INSERT INTO study_segment_eval_tasks(task_id, study_id, segment_seq, after_combine_task_id, factor_ids_json, consecutive_failures)
+                 VALUES(?1, ?2, 1, ?3, '[]', 0)",
+                rusqlite::params![tid, study.id, after],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let cancelled = manager
         .cancel_study_combine_run("fifo".into(), 3)
         .await
@@ -2147,7 +2187,7 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
             |r| r.get::<_, String>(0)
         )
         .unwrap(),
-        "1,2,3,4"
+        format!("1,2,3,{}", failed.id)
     );
 }
 

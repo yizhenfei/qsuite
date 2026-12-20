@@ -89,9 +89,9 @@ impl WorkloadId {
             | Self::SeedRun(id)
             | Self::FactorSetBuild(id)
             | Self::GruRun(id)
-            | Self::CombineRun(id) => Some(id),
+            | Self::CombineRun(id)
+            | Self::SegmentLgbmEval(id, ..) => Some(id),
             Self::FactorEval(id) => Some(id as i64),
-            Self::SegmentLgbmEval(..) => None,
         }
     }
 }

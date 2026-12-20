@@ -688,7 +688,7 @@ mod tests {
             "/workers/a",
             "/autoscaler/a",
             "/maintenance/a",
-            "/background-tasks",
+            "/tasks/1/cancel",
             "/studies//seed",
             "/studies/t/seed/more",
             "/apistudies",

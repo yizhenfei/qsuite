@@ -414,6 +414,10 @@ pub fn validate_migrations(
     Ok(version)
 }
 
+pub fn record_migration_in(tx: &Transaction<'_>, migration: &Migration) -> Result<()> {
+    record(tx, migration)
+}
+
 fn record(tx: &Transaction<'_>, migration: &Migration) -> Result<()> {
     tx.execute(
         "INSERT INTO schema_migrations(namespace, version, name, checksum_sha256, applied_at)

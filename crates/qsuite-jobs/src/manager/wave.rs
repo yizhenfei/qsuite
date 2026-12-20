@@ -47,7 +47,6 @@ impl JobManager {
         wave: &WaveCommand,
         log: &RollingLog,
         mut shutdown: watch::Receiver<bool>,
-        mut cancellation: watch::Receiver<()>,
         ctx: &TaskContext,
     ) -> Result<WaveExit> {
         let start = Instant::now();
@@ -55,9 +54,10 @@ impl JobManager {
         let _workers = self.inner.cluster.track_wave(id);
         let control = Arc::new(Control::default());
         let _guard = CancelOnDrop(control.clone());
-        self.blocking(move |m| m.store().set_pid(id, Some(std::process::id())))
-            .await?;
-        if self.execution_state(id).await?.stop_reason.is_some() {
+        let mut signal = ctx.control_signal();
+        if *signal.borrow() != super::ControlSignal::Run
+            || self.execution_state(id).await?.stop_reason.is_some()
+        {
             control.cancel();
         }
         let mut task = tokio::task::spawn_blocking({
@@ -83,7 +83,7 @@ impl JobManager {
                     write_wave_log(log, wave, "daemon shutting down").await?;
                 }
                 _ = wait_deadline(deadline), if deadline.is_some() && !control.stop.load(Ordering::Acquire) => control.cancel(),
-                _ = self.wait_cancelled(id, &mut cancellation), if !control.stop.load(Ordering::Acquire) => control.cancel()
+                _ = super::control_requested(&mut signal), if !control.stop.load(Ordering::Acquire) => control.cancel()
             }
         };
         let active_ms = elapsed_active_ms(job, start, Instant::now());

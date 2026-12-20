@@ -78,6 +78,13 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
              PRIMARY KEY(run_id,part)
              ) WITHOUT ROWID;",
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 7,
+        name: "converge_backtest_tasks",
+        sql: "",
+    },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 
@@ -86,9 +93,131 @@ pub struct BacktestStore {
     pool: SqlitePool,
 }
 
+fn reject_partial_shared_upgrade(conn: &Connection) -> Result<()> {
+    let has_shared: bool = conn
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='jobs'")?
+        .exists([])?;
+    if !has_shared {
+        return Ok(());
+    }
+    let has_migrations: bool = conn
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'")?
+        .exists([])?;
+    let jobs_converged = has_migrations
+        && conn
+            .prepare("SELECT 1 FROM schema_migrations WHERE namespace='jobs' AND version>=16")?
+            .exists([])?;
+    if !jobs_converged {
+        return Err(BacktestStoreError::Conflict(
+            "shared QSuite database requires full qsuited migration before standalone backtest-store access".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn migrate_backtest_pre_convergence(conn: &mut Connection) -> Result<()> {
+    if sqlite::validate_migrations(conn, NAMESPACE, BACKTEST_MIGRATIONS)? >= 7 {
+        return Ok(());
+    }
+    sqlite::migrate(conn, NAMESPACE, &BACKTEST_MIGRATIONS[..6])?;
+    Ok(())
+}
+
+pub fn converge_backtest_tasks_in(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    use qsuite_storage::tasks::{
+        drop_legacy_task_triggers_in, ensure_global_task_ids_in, has_column_in, table_exists_in,
+        verify_bidirectional_except_in,
+    };
+    if !table_exists_in(tx, "backtest_tasks")? {
+        return Ok(());
+    }
+    let legacy = has_column_in(tx, "backtest_tasks", "id")?
+        || has_column_in(tx, "backtest_tasks", "status")?;
+    if !legacy {
+        return Ok(());
+    }
+    drop_legacy_task_triggers_in(tx)?;
+    let allocated = ensure_global_task_ids_in(
+        tx,
+        "backtest_tasks",
+        "backtest",
+        "coalesce(b.name, '回测')",
+        "b.study_id",
+        "b.status",
+        "NULL",
+        "0",
+        "NULL",
+        "'交易日'",
+        "NULL",
+        "b.error_message",
+        "b.created_at",
+        "b.started_at",
+        "b.finished_at",
+        "b.updated_at",
+    )?;
+    let key_col = if allocated { "id" } else { "task_id" };
+    tx.execute_batch(&format!(
+        "DROP TABLE IF EXISTS backtest_tasks_new;
+         CREATE TABLE backtest_tasks_new (
+             task_id           INTEGER PRIMARY KEY REFERENCES tasks(task_id),
+             study_id          INTEGER NOT NULL,
+             segment_seq       INTEGER NOT NULL,
+             name              TEXT,
+             strategy_id       INTEGER NOT NULL REFERENCES strategies(id),
+             strategy_build_id INTEGER NOT NULL REFERENCES strategy_builds(id),
+             request_json      TEXT NOT NULL,
+             run_id            INTEGER REFERENCES backtest_runs(id) ON DELETE SET NULL
+         );
+         INSERT INTO backtest_tasks_new(
+             task_id, study_id, segment_seq, name, strategy_id, strategy_build_id,
+             request_json, run_id
+         )
+         SELECT
+             m.task_id, b.study_id, b.segment_seq, b.name, b.strategy_id, b.strategy_build_id,
+             b.request_json, b.run_id
+         FROM backtest_tasks b
+         JOIN _conv_id_map m ON m.old_id = b.{key_col};"
+    ))?;
+    verify_bidirectional_except_in(
+        tx,
+        "backtest_tasks",
+        &format!(
+            "SELECT m.task_id, b.study_id, b.segment_seq, b.name, b.strategy_id, b.strategy_build_id,
+                    b.request_json, b.run_id
+             FROM backtest_tasks b JOIN _conv_id_map m ON m.old_id = b.{key_col}"
+        ),
+        "SELECT task_id, study_id, segment_seq, name, strategy_id, strategy_build_id,
+                request_json, run_id
+         FROM backtest_tasks_new",
+    )?;
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_backtest_tasks_study;
+         DROP INDEX IF EXISTS idx_backtest_tasks_status;
+         DROP TABLE backtest_tasks;
+         ALTER TABLE backtest_tasks_new RENAME TO backtest_tasks;
+         CREATE INDEX idx_backtest_tasks_study ON backtest_tasks(study_id, segment_seq, task_id DESC);
+         DROP TABLE IF EXISTS temp._conv_id_map;",
+    )?;
+    Ok(())
+}
+
 pub fn migrate_backtest_schema(conn: &mut Connection) -> Result<()> {
-    sqlite::migrate(conn, NAMESPACE, BACKTEST_MIGRATIONS)?;
-    Ok(qsuite_storage::tasks::migrate_task_schema(conn)?)
+    reject_partial_shared_upgrade(conn)?;
+    migrate_backtest_pre_convergence(conn)?;
+    qsuite_storage::tasks::migrate_task_schema(conn)?;
+    sqlite::migrate_with(
+        conn,
+        NAMESPACE,
+        BACKTEST_MIGRATIONS,
+        |tx, migration| -> Result<()> {
+            if migration.version == 7 {
+                converge_backtest_tasks_in(tx)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
 }
 
 impl BacktestStore {

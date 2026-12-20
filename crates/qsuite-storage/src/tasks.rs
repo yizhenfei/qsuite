@@ -2,7 +2,10 @@ mod migration;
 mod types;
 mod writes;
 use crate::{Result, StorageError, sqlite::SqlitePool};
-pub use migration::migrate_task_schema;
+pub use migration::{
+    TASK_MIGRATIONS, drop_legacy_task_triggers_in, ensure_global_task_ids_in, has_column_in,
+    migrate_task_schema, table_exists_in, verify_bidirectional_except_in, verify_foreign_keys_in,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::HashSet;
 pub use types::*;
@@ -105,7 +108,28 @@ impl TaskStore {
         max_active_factor_evals: u32,
         now: &str,
     ) -> Result<Option<TaskRecord>> {
-        Ok(tx.query_row(
+        let has_seg_eval: bool = tx
+            .prepare_cached(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='study_segment_eval_tasks'",
+            )?
+            .exists([])?;
+        let seg_eval_gate = if has_seg_eval {
+            "AND (
+                kind <> 'segment_eval'
+                OR NOT EXISTS (
+                    SELECT 1
+                    FROM study_segment_eval_tasks se
+                    JOIN study_combine_runs r
+                      ON r.study_id = se.study_id AND r.task_id <= se.after_combine_task_id
+                    JOIN tasks rt ON rt.task_id = r.task_id
+                    WHERE se.task_id = tasks.task_id
+                      AND rt.status IN ('queued', 'running', 'pausing', 'paused', 'cancelling')
+                )
+            )"
+        } else {
+            ""
+        };
+        let sql = format!(
             "UPDATE tasks SET status='running',started_at=coalesce(started_at,?1),updated_at=?1,run_epoch=run_epoch+1,state_version=state_version+1
              WHERE task_id=(
                 SELECT task_id FROM tasks
@@ -114,12 +138,57 @@ impl TaskStore {
                     kind <> 'factor_eval'
                     OR (SELECT count(*) FROM tasks WHERE kind='factor_eval' AND status IN ('running','pausing','cancelling')) < ?3
                   )
+                  {seg_eval_gate}
                 ORDER BY priority DESC,enqueued_at ASC,task_id ASC LIMIT 1
              )
-             AND (SELECT count(*) FROM tasks WHERE status IN ('running','pausing','cancelling'))<?2 RETURNING *",
-            params![now, max_active_tasks, max_active_factor_evals],
-            TaskRecord::from_row,
-        ).optional()?)
+             AND (SELECT count(*) FROM tasks WHERE status IN ('running','pausing','cancelling'))<?2 RETURNING *"
+        );
+        Ok(tx
+            .query_row(
+                &sql,
+                params![now, max_active_tasks, max_active_factor_evals],
+                TaskRecord::from_row,
+            )
+            .optional()?)
+    }
+
+    /// Cancels a task following the unified state machine:
+    /// `Queued | Paused -> Cancelled`, `Running | Pausing -> Cancelling`,
+    /// idempotent on `Cancelling | Cancelled`, and conflicts on terminal `Completed | Failed`.
+    pub fn cancel_task_in(
+        tx: &Transaction<'_>,
+        task_id: i64,
+        expected_version: Option<i64>,
+        reason: Option<&str>,
+        stop_reason: Option<&str>,
+        now: &str,
+    ) -> Result<TaskRecord> {
+        let task = Self::get_task_in(tx, task_id)?.ok_or(StorageError::TaskConflict(task_id))?;
+        if expected_version.is_some_and(|v| v != task.state_version) {
+            return Err(StorageError::TaskConflict(task_id));
+        }
+        let next = match task.status {
+            TaskStatus::Queued | TaskStatus::Paused => TaskStatus::Cancelled,
+            TaskStatus::Running | TaskStatus::Pausing => TaskStatus::Cancelling,
+            TaskStatus::Cancelling | TaskStatus::Cancelled => return Ok(task),
+            TaskStatus::Completed | TaskStatus::Failed => {
+                return Err(StorageError::TaskConflict(task_id));
+            }
+        };
+        let mut updated =
+            Self::transition_task_state_in(tx, task_id, task.state_version, next, now)?;
+        if reason.is_some() || stop_reason.is_some() {
+            updated = tx.query_row(
+                "UPDATE tasks
+                 SET error_message = coalesce(?1, error_message),
+                     stop_reason = coalesce(?2, stop_reason)
+                 WHERE task_id = ?3
+                 RETURNING *",
+                params![reason, stop_reason, task_id],
+                TaskRecord::from_row,
+            )?;
+        }
+        Ok(updated)
     }
     pub fn transition_task_state_in(
         tx: &Transaction<'_>,

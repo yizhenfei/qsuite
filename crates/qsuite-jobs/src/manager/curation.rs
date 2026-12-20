@@ -27,12 +27,22 @@ impl JobManager {
         mode: CurationRunMode,
         wait: bool,
     ) -> Result<CurationTask> {
+        self.trigger_curation_with_batch_size(mode, None, wait)
+            .await
+    }
+
+    pub async fn trigger_curation_with_batch_size(
+        &self,
+        mode: CurationRunMode,
+        batch_size: Option<usize>,
+        wait: bool,
+    ) -> Result<CurationTask> {
+        if batch_size == Some(0) {
+            return Err(JobsError::Invalid("batch_size must be positive".into()));
+        }
         let (task, standalone) = self
             .blocking(move |m| {
-                let params = CurationParams {
-                    mode,
-                    batch_size: None,
-                };
+                let params = CurationParams { mode, batch_size };
                 let stats = m.factor_store().curation_stats()?;
                 let total = match params.mode {
                     CurationRunMode::FullRebuild => stats.total_expr_factors,

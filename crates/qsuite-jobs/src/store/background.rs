@@ -1,12 +1,27 @@
-use super::{Store, decode_error, json_field, many, now};
-use crate::{
-    BackgroundTask, BackgroundTaskCounts, BackgroundTaskFilter, BackgroundTaskKind,
-    BackgroundTaskPage, BackgroundTaskStatus, Checkpoint, CurationParams, JobsError, Result,
-    WaveBase,
-};
+use super::{Store, decode_error, json_field, now};
+use crate::{BackgroundTask, Checkpoint, CurationParams, JobsError, Result, WaveBase};
 use qsuite_factor_store::{CurationRunMode, FactorStore};
+use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::json;
+
+const CURATION_SELECT: &str = "SELECT
+    ct.task_id, 'factor_curation' AS kind, t.title,
+    CASE t.status
+        WHEN 'pausing' THEN 'pausing'
+        WHEN 'paused' THEN 'paused'
+        WHEN 'cancelling' THEN 'cancelling'
+        ELSE t.status
+    END AS status,
+    coalesce(t.stage, '') AS stage,
+    t.progress_done,
+    coalesce(t.progress_total, 0) AS progress_total,
+    ct.params_json, ct.summary_json, t.error_message, ct.active_ms,
+    t.created_at, t.started_at, t.finished_at, t.updated_at,
+    coalesce(tc.cursor_json, '{}') AS checkpoint_json
+    FROM curation_tasks ct
+    INNER JOIN tasks t ON t.task_id = ct.task_id
+    LEFT JOIN task_checkpoints tc ON tc.task_id = ct.task_id";
 
 fn task_row(row: &Row<'_>) -> rusqlite::Result<BackgroundTask> {
     Ok(BackgroundTask {
@@ -36,7 +51,7 @@ fn task_row(row: &Row<'_>) -> rusqlite::Result<BackgroundTask> {
 
 fn get(db: &Connection, id: i64) -> Result<BackgroundTask> {
     db.query_row(
-        "SELECT * FROM background_tasks WHERE task_id=?",
+        &format!("{CURATION_SELECT} WHERE ct.task_id=?"),
         [id],
         task_row,
     )
@@ -47,8 +62,8 @@ fn get(db: &Connection, id: i64) -> Result<BackgroundTask> {
 fn require_available(tx: &Transaction<'_>, include_paused: bool) -> Result<()> {
     if tx
         .prepare(
-            "SELECT 1 FROM background_tasks WHERE kind='factor_curation'
-        AND (status IN ('queued','running','pausing','cancelling') OR (?1 AND status='paused'))",
+            "SELECT 1 FROM tasks WHERE kind='curation'
+             AND (status IN ('queued','running','pausing','cancelling') OR (?1 AND status='paused'))",
         )?
         .exists([include_paused])?
         || tx
@@ -62,21 +77,40 @@ fn require_available(tx: &Transaction<'_>, include_paused: bool) -> Result<()> {
     Ok(())
 }
 
-impl Store {
-    pub(crate) fn active_background_tasks(&self) -> Result<u64> {
-        Ok(self.pool.read().query_row(
-            "SELECT count(*) FROM background_tasks WHERE status IN ('queued','running','pausing','cancelling')",
-            [],
-            |r| r.get(0),
-        )?)
-    }
+fn upsert_checkpoint(
+    tx: &Transaction<'_>,
+    id: i64,
+    checkpoint: &Checkpoint,
+    stamp: &str,
+) -> Result<()> {
+    let cursor_json = serde_json::to_string(checkpoint)?;
+    tx.execute(
+        "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, cursor_json, updated_at)
+         VALUES(?1, 1, 1, ?2, ?3)
+         ON CONFLICT(task_id) DO UPDATE SET
+             commit_seq = commit_seq + 1,
+             cursor_json = excluded.cursor_json,
+             updated_at = excluded.updated_at",
+        params![id, cursor_json, stamp],
+    )?;
+    Ok(())
+}
 
+impl Store {
     pub(crate) fn background_checkpoint(&self, id: i64) -> Result<Checkpoint> {
-        Ok(self.pool.read().query_row(
-            "SELECT checkpoint_json FROM background_tasks WHERE task_id=?",
-            [id],
-            |row| json_field(row, "checkpoint_json"),
-        )?)
+        let raw: Option<String> = self
+            .pool
+            .read()
+            .query_row(
+                "SELECT cursor_json FROM task_checkpoints WHERE task_id=?",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() && s != "{}" => Ok(serde_json::from_str(s)?),
+            _ => Ok(Checkpoint::default()),
+        }
     }
 
     pub(crate) fn curation_task(&self, id: i64) -> Result<crate::CurationTask> {
@@ -85,7 +119,7 @@ impl Store {
             .pool
             .read()
             .query_row(
-                "SELECT * FROM background_tasks WHERE task_id=? AND kind='factor_curation'",
+                &format!("{CURATION_SELECT} WHERE ct.task_id=?"),
                 [id],
                 |row| {
                     let checkpoint: Checkpoint = json_field(row, "checkpoint_json")?;
@@ -106,64 +140,6 @@ impl Store {
         get(&self.pool.read(), id)
     }
 
-    pub(crate) fn get_background_task_in(conn: &Connection, id: i64) -> Result<BackgroundTask> {
-        get(conn, id)
-    }
-
-    pub(crate) fn list_background_tasks(
-        &self,
-        filter: Option<BackgroundTaskFilter>,
-        kind: Option<BackgroundTaskKind>,
-        limit: u32,
-        offset: u64,
-    ) -> Result<BackgroundTaskPage> {
-        let reader = self.pool.read();
-        let tx = reader.unchecked_transaction()?;
-        let kind = kind.map(|k| k.to_string());
-        let status = filter.map(|f| f.to_string());
-        let counts = tx.query_row(
-            "SELECT count(*), count(*) FILTER (WHERE status IN ('queued','running','pausing','cancelling')),
-            count(*) FILTER (WHERE status='paused'), count(*) FILTER (WHERE status='completed'),
-            count(*) FILTER (WHERE status='failed'), count(*) FILTER (WHERE status='cancelled')
-            FROM background_tasks WHERE ?1 IS NULL OR kind=?1",
-            [&kind],
-            |r| {
-                Ok(BackgroundTaskCounts {
-                    total: r.get(0)?,
-                    active: r.get(1)?,
-                    paused: r.get(2)?,
-                    completed: r.get(3)?,
-                    failed: r.get(4)?,
-                    cancelled: r.get(5)?,
-                })
-            },
-        )?;
-        let predicate = "(?1 IS NULL OR kind=?1) AND (?2 IS NULL OR status=?2 OR (?2='active' AND status IN ('queued','running','pausing','cancelling')))";
-        let total = tx.query_row(
-            &format!("SELECT count(*) FROM background_tasks WHERE {predicate}"),
-            params![kind, status],
-            |r| r.get(0),
-        )?;
-        let items = many(
-            &tx,
-            &format!(
-                "SELECT * FROM background_tasks WHERE {predicate} ORDER BY task_id DESC LIMIT ?3 OFFSET ?4"
-            ),
-            params![
-                kind,
-                status,
-                limit.min(1000),
-                i64::try_from(offset).unwrap_or(i64::MAX)
-            ],
-            task_row,
-        )?;
-        Ok(BackgroundTaskPage {
-            items,
-            total,
-            counts,
-        })
-    }
-
     pub(crate) fn queue_curation(
         &self,
         options: CurationParams,
@@ -176,36 +152,57 @@ impl Store {
                 CurationRunMode::Incremental => "因子库增量治理",
             };
             let summary = json!({"mode":options.mode,"kept_count":0,"dup_count":0,"low_quality_count":0,"detail":{}});
-            use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+            let stamp = now();
             let task_id = TaskStore::create_task_in(
-                tx, TaskKind::Curation,title,None, TaskPriority::Normal, None, &now(),
+                tx,
+                TaskKind::Curation,
+                title,
+                None,
+                TaskPriority::Normal,
+                None,
+                &stamp,
             )?;
-            tx.execute("INSERT INTO background_tasks(task_id,kind,title,status,stage,progress_total,params_json,checkpoint_json,summary_json,created_at,updated_at)
-                VALUES (?7,'factor_curation',?1,'queued','排队等待执行',?2,?3,?4,?5,?6,?6)",
-                params![title, total, serde_json::to_string(&options)?, serde_json::to_string(&Checkpoint::default())?, summary.to_string(), now(),task_id])?;
-            get(tx, tx.last_insert_rowid())
+            tx.execute(
+                "UPDATE tasks SET stage='排队等待执行', progress_total=?1, progress_unit='因子', updated_at=?2
+                 WHERE task_id=?3",
+                params![total as i64, &stamp, task_id],
+            )?;
+            tx.execute(
+                "INSERT INTO curation_tasks(task_id, params_json, summary_json, active_ms)
+                 VALUES(?1, ?2, ?3, 0)",
+                params![task_id, serde_json::to_string(&options)?, summary.to_string()],
+            )?;
+            upsert_checkpoint(tx, task_id, &Checkpoint::default(), &stamp)?;
+            get(tx, task_id)
         })
     }
 
     pub(crate) fn reset_background_curation(&self, id: i64) -> Result<()> {
         self.pool.write_tx(move |tx| {
+            let active: bool = tx
+                .prepare("SELECT 1 FROM tasks WHERE task_id=? AND status='running'")?
+                .exists([id])?;
+            if !active {
+                return Err(JobsError::Conflict("inactive background task".into()));
+            }
             FactorStore::reset_curation_in(tx)?;
             let initialized = Checkpoint {
                 initialized: true,
                 wave: None,
                 last_run_id: None,
             };
-            if tx.execute("UPDATE background_tasks SET checkpoint_json=?,updated_at=? WHERE task_id=? AND status='running'",
-                params![serde_json::to_string(&initialized)?, now(), id])? != 1 {
-                return Err(JobsError::Conflict("inactive background task".into()));
-            }
+            upsert_checkpoint(tx, id, &initialized, &now())?;
             Ok(())
         })
     }
 
     pub(crate) fn start_background_wave(&self, task: BackgroundTask) -> Result<i64> {
         self.pool.write_tx(move |tx| {
-            let run = FactorStore::start_curation_run_in(tx, CurationRunMode::Incremental)?;
+            let run = FactorStore::start_curation_run_for_task_in(
+                tx,
+                task.id,
+                CurationRunMode::Incremental,
+            )?;
             let checkpoint = Checkpoint {
                 initialized: true,
                 wave: Some(WaveBase {
@@ -247,39 +244,35 @@ fn save_task(
     finalizing: bool,
 ) -> Result<()> {
     let time = now();
-    let terminal = matches!(
-        task.status,
-        BackgroundTaskStatus::Completed
-            | BackgroundTaskStatus::Failed
-            | BackgroundTaskStatus::Cancelled
-    );
     let sql = if finalizing {
-        "UPDATE background_tasks SET status=?, stage=?, progress_done=?, progress_total=?,
-         summary_json=?, active_ms=?, error_message=?, finished_at=?, updated_at=?, checkpoint_json=coalesce(?, checkpoint_json)
-         WHERE task_id=? AND status IN ('running','pausing','cancelling')"
+        "UPDATE tasks SET stage=?1, progress_done=?2, progress_total=?3, progress_unit='因子',
+         error_message=?4, updated_at=?5
+         WHERE task_id=?6 AND status IN ('running','pausing','cancelling')"
     } else {
-        "UPDATE background_tasks SET status=?, stage=?, progress_done=?, progress_total=?,
-         summary_json=?, active_ms=?, error_message=?, finished_at=?, updated_at=?, checkpoint_json=coalesce(?, checkpoint_json)
-         WHERE task_id=? AND status='running'"
+        "UPDATE tasks SET stage=?1, progress_done=?2, progress_total=?3, progress_unit='因子',
+         error_message=?4, updated_at=?5
+         WHERE task_id=?6 AND status='running'"
     };
     let updated = tx.execute(
         sql,
         params![
-            task.status.to_string(),
             task.stage,
-            task.progress_done,
-            task.progress_total,
-            task.summary.to_string(),
-            task.active_ms,
+            task.progress_done as i64,
+            task.progress_total as i64,
             task.error_message,
-            terminal.then_some(&time),
-            time,
-            checkpoint.map(|c| serde_json::to_string(&c)).transpose()?,
+            &time,
             task.id
         ],
     )?;
     if updated != 1 {
         return Err(JobsError::Conflict("inactive background task".into()));
+    }
+    tx.execute(
+        "UPDATE curation_tasks SET summary_json=?1, active_ms=?2 WHERE task_id=?3",
+        params![task.summary.to_string(), task.active_ms, task.id],
+    )?;
+    if let Some(cp) = checkpoint {
+        upsert_checkpoint(tx, task.id, &cp, &time)?;
     }
     Ok(())
 }

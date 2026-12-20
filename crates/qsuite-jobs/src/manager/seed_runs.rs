@@ -104,8 +104,22 @@ impl JobManager {
                 if store.get_study_seed_run(run_id)?.consecutive_failures == 0 {
                     return Err(JobsError::Conflict("seed is not waiting to retry".into()));
                 }
-                m.db_pool().write_tx(|tx|{
-                    if tx.execute("UPDATE study_seed_runs SET consecutive_failures=0,error_message=NULL WHERE task_id=? AND status='running' AND consecutive_failures>0",[run_id])?!=1{return Err(JobsError::Conflict("seed no longer waiting".into()))}
+                m.db_pool().write_tx(|tx| {
+                    let stamp = timestamp(Utc::now());
+                    if tx.execute(
+                        "UPDATE study_seed_runs SET consecutive_failures=0
+                         WHERE task_id=?1 AND consecutive_failures>0
+                           AND EXISTS (SELECT 1 FROM tasks WHERE task_id=?1 AND status='running')",
+                        [run_id],
+                    )? != 1
+                    {
+                        return Err(JobsError::Conflict("seed no longer waiting".into()));
+                    }
+                    tx.execute(
+                        "UPDATE tasks SET error_message=NULL, wait_reason=NULL, wait_started_at=NULL, updated_at=?2
+                         WHERE task_id=?1 AND status='running'",
+                        rusqlite::params![run_id, stamp],
+                    )?;
                     Ok(())
                 })?;
                 let row=store.get_study_seed_run(run_id)?;

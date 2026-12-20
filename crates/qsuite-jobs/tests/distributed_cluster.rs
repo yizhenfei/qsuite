@@ -743,25 +743,16 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":55,"cached_input_tokens
 use qsuite_factor_store::{
     CurateOptions, CurationRunMode, CurationRunStatus, StudySeedOptions, StudySeedRunStatus,
 };
-use qsuite_jobs::{
-    BackgroundTask, BackgroundTaskKind, BackgroundTaskStatus as BgStatus, SubmitBackgroundTaskInput,
-};
-
-fn curation_input() -> SubmitBackgroundTaskInput {
-    SubmitBackgroundTaskInput {
-        kind: BackgroundTaskKind::FactorCuration,
-        params: serde_json::json!({"mode":"full_rebuild","batch_size":4}),
-    }
-}
+use qsuite_jobs::BackgroundTaskStatus as BgStatus;
 async fn wait_background(
     m: &JobManager,
     id: i64,
-    condition: impl Fn(&BackgroundTask) -> bool,
-) -> BackgroundTask {
+    condition: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
     timeout(Duration::from_secs(30), async {
         loop {
-            let task = m.get_background_task(id).await.unwrap();
-            assert_ne!(task.status, BgStatus::Failed, "{task:?}");
+            let task = m.task_view(id).unwrap();
+            assert_ne!(task["status"], "failed", "{task:?}");
             if condition(&task) {
                 break task;
             }
@@ -771,8 +762,8 @@ async fn wait_background(
     .await
     .unwrap()
 }
-fn waiting(task: &BackgroundTask) -> bool {
-    task.status == BgStatus::Running && task.stage == "等待算力节点接入"
+fn waiting(task: &serde_json::Value) -> bool {
+    task["status"] == "running" && task["stage"] == "等待算力节点接入"
 }
 fn check_cache(manager: &JobManager, names: [&str; 2]) {
     let home = &manager.layout().home_dir;
@@ -804,12 +795,16 @@ async fn background_zero_slots_drain_while_waiting() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = cluster.manager.clone();
-    let id = m.submit_background_task(curation_input()).await.unwrap().id;
+    let id = m
+        .trigger_curation_with_batch_size(CurationRunMode::FullRebuild, Some(1), false)
+        .await
+        .unwrap()
+        .task_id;
     wait_background(&m, id, waiting).await;
     cluster.finish().await;
-    let task = m.get_background_task(id).await.unwrap();
+    let task = m.get_curation_task(id).unwrap();
     assert_eq!(task.status, BgStatus::Queued);
-    assert_eq!(task.stage, "服务重启待自动续跑");
+    assert_eq!(m.task_view(id).unwrap()["stage"], "服务重启待自动续跑");
     let store = FactorStore::open_cli_default(m.layout().db_path());
     let partial = &store.list_curation_runs(1).unwrap()[0];
     assert_eq!(partial.status, CurationRunStatus::Failed);
@@ -826,10 +821,10 @@ async fn two_workers_run_curation_with_forecast_and_core_accounting() {
     add_expressions(&store, 64);
     let (_a, _b) = tokio::join!(cluster.remote("curate-a", 2), cluster.remote("curate-b", 2));
     let id = manager
-        .submit_background_task(curation_input())
+        .trigger_curation_with_batch_size(CurationRunMode::FullRebuild, Some(1), false)
         .await
         .unwrap()
-        .id;
+        .task_id;
     let mut active = std::collections::HashSet::new();
     let mut forecast = false;
     let completed = timeout(Duration::from_secs(30), async {
@@ -846,7 +841,7 @@ async fn two_workers_run_curation_with_forecast_and_core_accounting() {
                     active.insert(worker.hello.name);
                 }
             }
-            let task = manager.get_background_task(id).await.unwrap();
+            let task = manager.get_curation_task(id).unwrap();
             assert_ne!(task.status, BgStatus::Failed, "{task:?}");
             if task.status == BgStatus::Completed {
                 break task;
@@ -856,7 +851,7 @@ async fn two_workers_run_curation_with_forecast_and_core_accounting() {
     })
     .await
     .unwrap();
-    assert_eq!(completed.progress_done, 64);
+    assert_eq!(completed.scanned_count, 64);
     assert_eq!(
         active,
         ["curate-a".to_string(), "curate-b".to_string()].into()
@@ -884,17 +879,19 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
     let m = cluster.manager.clone();
     let store = FactorStore::open_cli_default(m.layout().db_path());
     add_expressions(&store, TOTAL);
-    let id = m.submit_background_task(curation_input()).await.unwrap().id;
-    wait_background(&m, id, waiting).await;
-    let paused = timeout(Duration::from_secs(5), m.pause_background_task(id))
+    let id = m
+        .trigger_curation_with_batch_size(CurationRunMode::FullRebuild, Some(1), false)
         .await
         .unwrap()
-        .unwrap();
+        .task_id;
+    wait_background(&m, id, waiting).await;
+    let ver = m.task(id).unwrap().state_version;
+    let paused = m.pause(id, ver).unwrap();
     assert!(matches!(
         paused.status,
-        BgStatus::Pausing | BgStatus::Paused
+        qsuite_storage::tasks::TaskStatus::Pausing | qsuite_storage::tasks::TaskStatus::Paused
     ));
-    wait_background(&m, id, |t| t.status == BgStatus::Paused).await;
+    wait_background(&m, id, |t| t["status"] == "paused").await;
     let checkpoint = |id| {
         m.db_pool()
             .read()
@@ -910,12 +907,13 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         m.task(id).unwrap().status,
         qsuite_storage::tasks::TaskStatus::Paused
     );
-    assert_eq!(m.resume_background_task(id).await.unwrap().id, id);
+    let ver = m.task(id).unwrap().state_version;
+    assert_eq!(m.resume(id, ver).unwrap().task_id, id);
     wait_background(&m, id, waiting).await;
     assert!(checkpoint(id) > before);
     let (mut a, mut b) = tokio::join!(cluster.remote("bg-a", 2), cluster.remote("bg-b", 2));
     wait_background(&m, id, |t| {
-        t.progress_done > 0 && t.stage == "评估股票域因子"
+        t["progress"]["done"].as_i64().unwrap_or(0) > 0 && t["stage"] == "评估股票域因子"
     })
     .await;
     assert!(
@@ -925,33 +923,39 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
             .all(|w| w.active_jobs.is_empty())
     );
     cluster.finish().await;
-    let drained = m.get_background_task(id).await.unwrap();
-    assert_eq!(drained.status, BgStatus::Queued);
-    assert_eq!(drained.stage, "服务重启待自动续跑");
-    assert!((1..TOTAL).contains(&drained.progress_done));
+    let drained = m.task_view(id).unwrap();
+    assert_eq!(drained["status"], "queued");
+    assert_eq!(drained["stage"], "服务重启待自动续跑");
+    let drained_done = drained["progress"]["done"].as_u64().unwrap() as usize;
+    assert!((1..TOTAL).contains(&drained_done));
     let partial = &store.list_curation_runs(1).unwrap()[0];
     assert_eq!(partial.status, CurationRunStatus::Failed);
     assert_eq!(partial.error_message.as_deref(), Some("drain_requested"));
-    assert_eq!(partial.scanned_count, drained.progress_done);
+    assert_eq!(partial.scanned_count, drained_done);
     a.kill().await.unwrap();
     b.kill().await.unwrap();
     drop(m);
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
     assert_eq!(
-        wait_background(m, id, waiting).await.progress_done,
-        drained.progress_done
+        wait_background(m, id, waiting).await["progress"]["done"]
+            .as_u64()
+            .unwrap() as usize,
+        drained_done
     );
     let (_a, _b) = tokio::join!(cluster.remote("resume-a", 2), cluster.remote("resume-b", 2));
-    let completed = wait_background(m, id, |t| t.status == BgStatus::Completed).await;
+    let completed = wait_background(m, id, |t| t["status"] == "completed").await;
     assert_eq!(
-        (completed.progress_done, completed.progress_total),
+        (
+            completed["progress"]["done"].as_u64().unwrap() as usize,
+            completed["progress"]["total"].as_u64().unwrap() as usize,
+        ),
         (TOTAL, TOTAL)
     );
     assert_eq!(store.curation_stats().unwrap().pending_factors, 0);
     assert_eq!(
         store.list_curation_runs(1).unwrap()[0].scanned_count,
-        TOTAL - drained.progress_done
+        TOTAL - drained_done
     );
     check_cache(m, ["resume-a", "resume-b"]);
     let reference = FactorStore::open_cli_default(server.dir.path().join("single.db"));
@@ -972,7 +976,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         )
         .unwrap();
     assert_eq!(
-        completed.summary["detail"],
+        completed["curation_summary"]["detail"],
         serde_json::to_value(&single.detail).unwrap()
     );
     for n in 1..=TOTAL {
@@ -1550,9 +1554,9 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     .unwrap();
     db.execute_batch(
         "CREATE TABLE streamed(done INTEGER, total INTEGER);
-         CREATE TRIGGER track_progress AFTER UPDATE OF done_folds ON study_combine_runs
-         WHEN NEW.status='running' AND NEW.total_folds>0
-         BEGIN INSERT INTO streamed VALUES(NEW.done_folds,NEW.total_folds); END;",
+         CREATE TRIGGER track_progress AFTER UPDATE OF progress_done ON tasks
+         WHEN NEW.kind='combine' AND NEW.status='running' AND coalesce(NEW.progress_total, 0)>0
+         BEGIN INSERT INTO streamed VALUES(NEW.progress_done, NEW.progress_total); END;",
     )
     .unwrap();
     let mut input = CreateStudyCombineRunInput::default();

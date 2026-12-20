@@ -1,7 +1,24 @@
 use super::*;
 use FactorStoreError::InvalidInput;
 use qsuite_storage::blobs::validate_sha256;
-use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
+
+const GRU_RUN_SELECT: &str = "SELECT
+    r.task_id, r.study_id, r.segment_seq, r.config_hash, r.config_toml,
+    r.trials_total, r.total_accepted,
+    CASE t.status
+        WHEN 'pausing' THEN 'running'
+        WHEN 'paused' THEN 'running'
+        WHEN 'cancelling' THEN 'running'
+        ELSE t.status
+    END AS status,
+    t.progress_done AS trials_completed,
+    t.error_message,
+    coalesce(t.started_at, t.created_at) AS started_at,
+    t.updated_at,
+    t.finished_at
+    FROM gru_mining_runs r
+    INNER JOIN tasks t ON t.task_id = r.task_id";
 
 const ACCEPTED_IDS: &str =
     "SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted' ORDER BY factor_id";
@@ -209,13 +226,12 @@ impl FactorStore {
             &stamp,
         )?;
         tx.execute(
-            "UPDATE tasks SET progress_unit='试验' WHERE task_id=?",
-            [task_id],
+            "UPDATE tasks SET progress_unit='试验', progress_total=?2 WHERE task_id=?1",
+            params![task_id, input.trials_total as i64],
         )?;
-        Ok(tx.query_row(
-            "INSERT INTO gru_mining_runs(task_id, study_id, segment_seq, config_hash, config_toml, status,
-                 trials_total, started_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?7)
-                 RETURNING *",
+        tx.execute(
+            "INSERT INTO gru_mining_runs(task_id, study_id, segment_seq, config_hash, config_toml, trials_total, total_accepted)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0)",
             params![
                 task_id,
                 input.study_id,
@@ -223,15 +239,22 @@ impl FactorStore {
                 input.config_hash,
                 input.config_toml,
                 input.trials_total,
-                stamp
             ],
+        )?;
+        Self::get_gru_mining_run_in(tx, task_id)
+    }
+
+    pub fn get_gru_mining_run_in(tx: &Connection, id: i64) -> Result<GruMiningRunRecord> {
+        Ok(tx.query_row(
+            &format!("{GRU_RUN_SELECT} WHERE r.task_id=?1"),
+            [id],
             GruMiningRunRecord::read,
         )?)
     }
 
     pub fn gru_run_in(tx: &Connection, study_id: i64, id: i64) -> Result<GruMiningRunRecord> {
         tx.query_row(
-            "SELECT * FROM gru_mining_runs WHERE task_id=? AND study_id=?",
+            &format!("{GRU_RUN_SELECT} WHERE r.task_id=?1 AND r.study_id=?2"),
             [id, study_id],
             GruMiningRunRecord::read,
         )
@@ -253,17 +276,16 @@ impl FactorStore {
     }
 
     pub fn get_gru_mining_run(&self, id: i64) -> Result<GruMiningRunRecord> {
-        Ok(self.initialized_reader()?.query_row(
-            "SELECT * FROM gru_mining_runs WHERE task_id=?",
-            [id],
-            GruMiningRunRecord::read,
-        )?)
+        let reader = self.initialized_reader()?;
+        Self::get_gru_mining_run_in(&reader, id)
     }
 
     pub fn list_gru_mining_runs(&self, study_id: Option<i64>) -> Result<Vec<GruMiningRunRecord>> {
         let conn = self.initialized_reader()?;
         Ok(conn
-            .prepare("SELECT * FROM gru_mining_runs WHERE study_id IS ? ORDER BY task_id DESC")?
+            .prepare(&format!(
+                "{GRU_RUN_SELECT} WHERE r.study_id IS ?1 ORDER BY r.task_id DESC"
+            ))?
             .query_map([study_id], GruMiningRunRecord::read)?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -279,20 +301,58 @@ impl FactorStore {
         tx: &Transaction<'_>,
         input: UpdateGruMiningRunInput,
     ) -> Result<GruMiningRunRecord> {
-        const UPDATE_RUN: &str =
-            "UPDATE gru_mining_runs SET status=?1, error_message=?2, updated_at=?3,
-             finished_at=CASE WHEN ?1!='running' THEN ?3 END WHERE task_id=?4 AND status IN
-             ('queued', 'running') AND ?1!='queued' RETURNING *";
-        Ok(tx.query_row(
-            UPDATE_RUN,
-            params![
-                input.status.to_string(),
-                input.error_message,
-                now(),
+        let Some(task) = TaskStore::get_task_in(tx, input.run_id)? else {
+            return Err(FactorStoreError::NotFound(format!(
+                "GRU run #{}",
                 input.run_id
-            ],
-            GruMiningRunRecord::read,
-        )?)
+            )));
+        };
+        if !matches!(
+            task.status,
+            TaskStatus::Queued
+                | TaskStatus::Running
+                | TaskStatus::Pausing
+                | TaskStatus::Paused
+                | TaskStatus::Cancelling
+        ) || input.status == GruMiningRunStatus::Queued
+        {
+            return Err(FactorStoreError::Conflict(format!(
+                "GRU run #{} cannot transition from {:?} to {}",
+                input.run_id, task.status, input.status
+            )));
+        }
+        let target = match input.status {
+            GruMiningRunStatus::Running => TaskStatus::Running,
+            GruMiningRunStatus::Completed => TaskStatus::Completed,
+            GruMiningRunStatus::Cancelled | GruMiningRunStatus::Stopped => TaskStatus::Cancelled,
+            GruMiningRunStatus::Failed => TaskStatus::Failed,
+            GruMiningRunStatus::Queued => unreachable!(),
+        };
+        let stamp = now();
+        if task.status != target {
+            if task.status == TaskStatus::Queued && target == TaskStatus::Running {
+                tx.execute(
+                    "UPDATE tasks SET status='running', state_version=state_version+1,
+                     run_epoch=run_epoch+1, started_at=coalesce(started_at,?1),
+                     updated_at=?1
+                     WHERE task_id=?2 AND status='queued'",
+                    params![stamp, input.run_id],
+                )?;
+            } else {
+                TaskStore::transition_task_state_in(
+                    tx,
+                    input.run_id,
+                    task.state_version,
+                    target,
+                    &stamp,
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE tasks SET error_message=?1, updated_at=?2 WHERE task_id=?3",
+            params![input.error_message, stamp, input.run_id],
+        )?;
+        Self::get_gru_mining_run_in(tx, input.run_id)
     }
 
     pub fn record_gru_mining_attempt(
@@ -322,18 +382,42 @@ impl FactorStore {
             return Err(InvalidInput("invalid accepted GRU trial".into()));
         }
         const COUNT_ATTEMPT: &str =
-            "UPDATE gru_mining_runs SET trials_completed=trials_completed+1,
-             total_accepted=total_accepted+?1, updated_at=?2 WHERE task_id=?3 AND status='running'
-             AND ?4<trials_total AND NOT EXISTS(SELECT 1 FROM gru_mining_attempts WHERE
-             run_id=?3 AND trial_index=?4)";
+            "UPDATE gru_mining_runs SET total_accepted=total_accepted+?1
+             WHERE task_id=?2
+               AND ?3<trials_total
+               AND EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=?2 AND t.status='running')
+               AND NOT EXISTS(SELECT 1 FROM gru_mining_attempts WHERE run_id=?2 AND trial_index=?3)";
         if tx.execute(
             COUNT_ATTEMPT,
-            params![accepted, now(), input.run_id, input.trial_index],
+            params![accepted, input.run_id, input.trial_index],
         )? != 1
         {
             return Err(FactorStoreError::Conflict(
                 "inactive or duplicate GRU trial".into(),
             ));
+        }
+        let stamp = now();
+        tx.execute(
+            "UPDATE tasks SET progress_done=progress_done+1, progress_unit='试验', updated_at=?1
+             WHERE task_id=?2 AND status='running'",
+            params![stamp, input.run_id],
+        )?;
+        if tx
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_checkpoints'")?
+            .exists([])?
+        {
+            tx.execute(
+                "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, cursor_json, updated_at)
+                 SELECT task_id, 1, 1,
+                        json_object('segment', segment_seq, 'config_hash', config_hash, 'trials_total', trials_total),
+                        ?2
+                 FROM gru_mining_runs WHERE task_id = ?1
+                 ON CONFLICT(task_id) DO UPDATE SET
+                     commit_seq = commit_seq + 1,
+                     cursor_json = excluded.cursor_json,
+                     updated_at = excluded.updated_at",
+                params![input.run_id, stamp],
+            )?;
         }
         insert_attempt(tx, input)
     }

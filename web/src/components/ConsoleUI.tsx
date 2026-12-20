@@ -3,8 +3,38 @@ import { ApiRequestError, request } from '../api/client';
 import type { StudySeedRunPhase } from '../api/types';
 import { Empty, ErrorText, Pagination, dateLabel, useQuery } from './ui';
 
+export type TaskKind =
+  | 'mining'
+  | 'gru'
+  | 'curation'
+  | 'seed'
+  | 'factor_set'
+  | 'combine'
+  | 'backtest'
+  | 'factor_eval'
+  | 'segment_eval';
+export type TaskStatus =
+  | 'queued'
+  | 'running'
+  | 'pausing'
+  | 'paused'
+  | 'cancelling'
+  | 'cancelled'
+  | 'completed'
+  | 'failed';
+export const taskKinds: Record<TaskKind, string> = {
+  mining: '挖掘',
+  gru: '神经挖掘',
+  curation: '治理',
+  seed: '同步',
+  factor_set: '建集',
+  combine: '组合',
+  backtest: '回测',
+  factor_eval: '单因子评测',
+  segment_eval: '样本段补评',
+};
 export const size = 20;
-export const statuses = {
+export const statuses: Record<TaskStatus, string> = {
   queued: '排队中',
   running: '运行中',
   pausing: '正在暂停',
@@ -13,6 +43,29 @@ export const statuses = {
   cancelled: '已取消',
   completed: '已完成',
   failed: '失败',
+};
+export const waitReasons: Record<string, string> = {
+  worker: '等待节点',
+  memory: '等待内存',
+  provider: '等待模型服务',
+  backoff: '等待重试',
+  waiting_for_workers: '等待算力节点接入',
+  capacity: '等待算力',
+  data_fetch: '等待取数',
+  memory_pressure: '内存不足',
+};
+export const progressUnits: Record<string, string> = {
+  轮: '轮',
+  因子: '因子',
+  试验: '试验',
+  折: '折',
+  交易日: '交易日',
+  天: '天',
+  模型: '模型',
+  rounds: '轮',
+  factors: '因子',
+  folds: '折',
+  days: '天',
 };
 export const reasons = {
   no_demand: '暂无需求',
@@ -41,26 +94,25 @@ export const seedPhases: Record<StudySeedRunPhase, string> = {
   failed: statuses.failed,
 };
 const words: Record<string, string> = {
+  ...taskKinds,
   ...statuses,
   ...seedPhases,
   ...reasons,
+  ...waitReasons,
+  ...progressUnits,
   delete: '释放',
   status: '状态变化',
   stage: '阶段变化',
   checkpoint: '保存进度',
+  migration_reconcile: '迁移对账',
+  llm_reconcile_discard_and_resume: '丢弃重跑',
+  llm_reconcile_abort: '对账中止',
   task_stalled: '任务长时间无进展',
   worker_offline: '节点离线',
   capacity_capped: '达到实例上限且算力不足',
   cloud_op_failed: '云实例操作失败',
   high_memory_pressure: '内存压力持续偏高',
   request_repeated_failure: '计算请求反复失败',
-  memory: '等待内存',
-  memory_pressure: '内存不足',
-  worker: '等待节点',
-  waiting_for_workers: '等待算力节点接入',
-  capacity: '等待算力',
-  provider: '等待模型服务',
-  data_fetch: '等待取数',
   created: '已创建',
   submitted: '已提交',
   started: '已启动',
@@ -78,10 +130,6 @@ const words: Record<string, string> = {
   decision: '调度判断',
   hold: '维持现状',
   none: '无',
-  rounds: '轮',
-  factors: '因子',
-  folds: '折',
-  days: '天',
 };
 export function label(key?: string | null, fallback = '—') {
   return (key && (words[key] || (/[一-鿿]/.test(key) && !/\bS\d+\b/i.test(key) && key))) || fallback;

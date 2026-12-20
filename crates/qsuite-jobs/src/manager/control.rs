@@ -51,7 +51,7 @@ fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<V
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
-const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') _stage_durations_json,coalesce(s.biz_counters_json,'{}') _biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost _job_total_cost,j.currency _job_currency,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) _bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) _fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id)";
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') _stage_durations_json,coalesce(s.biz_counters_json,'{}') _biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost _job_total_cost,j.currency _job_currency,ct.params_json _curation_params_json,ct.summary_json _curation_summary_json,ct.active_ms _curation_active_ms,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) _bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) _fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id";
 fn decorate(t: &mut Value, usd_to_cny: rust_decimal::Decimal) {
     let parse_obj = |raw: Option<String>| -> Value {
         raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -68,6 +68,23 @@ fn decorate(t: &mut Value, usd_to_cny: rust_decimal::Decimal) {
         .and_then(|v| v.as_str().map(String::from));
     t["stage_durations"] = parse_obj(stage_durations);
     t["biz_counters"] = parse_obj(biz_counters);
+    let curation_params = t
+        .as_object_mut()
+        .and_then(|o| o.remove("_curation_params_json"))
+        .and_then(|v| v.as_str().map(String::from));
+    let curation_summary = t
+        .as_object_mut()
+        .and_then(|o| o.remove("_curation_summary_json"))
+        .and_then(|v| v.as_str().map(String::from));
+    let curation_active_ms = t
+        .as_object_mut()
+        .and_then(|o| o.remove("_curation_active_ms"))
+        .and_then(|v| v.as_i64());
+    if t["kind"].as_str() == Some("curation") {
+        t["curation_params"] = parse_obj(curation_params);
+        t["curation_summary"] = parse_obj(curation_summary);
+        t["curation_active_ms"] = json!(curation_active_ms.unwrap_or(0));
+    }
     let fs_set_id = t
         .as_object_mut()
         .and_then(|o| o.remove("_fs_set_id"))
@@ -108,7 +125,8 @@ fn decorate(t: &mut Value, usd_to_cny: rust_decimal::Decimal) {
         json!({"done":t["progress_done"],"total":t["progress_total"],"unit":t["progress_unit"]});
     let route = match t["kind"].as_str() {
         Some("mining") => format!("/api/jobs/{}", t["task_id"]),
-        Some("curation") => format!("/api/background-tasks/{}", t["task_id"]),
+        Some("curation") => format!("/api/curation/tasks/{}", t["task_id"]),
+        Some("segment_eval") => format!("/api/studies/{}", t["study_id"]),
         Some("seed") => format!("/api/studies/{}/seed-runs/{}", t["study_id"], t["task_id"]),
         Some("combine") => format!(
             "/api/studies/{}/combine-runs/{}",
@@ -161,8 +179,8 @@ impl TaskManager {
                 let task = self.cancel(id, v)?;
                 self.task_view(task.task_id)
             }
-            "retry" => self
-                .retry_checked_with_snapshot(
+            "retry" => {
+                let (_, view) = self.retry_checked_with_snapshot(
                     id,
                     body["op_id"]
                         .as_str()
@@ -170,8 +188,10 @@ impl TaskManager {
                         .ok_or_else(|| invalid("op_id"))?,
                     Some(v),
                     |tx, t| self.task_view_in(tx, t.task_id),
-                )
-                .map(|(_, view)| view),
+                )?;
+                self.wake_tasks();
+                Ok(view)
+            }
             "priority" => {
                 let p = &body["priority"];
                 let task =
@@ -194,6 +214,7 @@ impl TaskManager {
                 "factor_set",
                 "gru",
                 "factor_eval",
+                "segment_eval",
             ],
         )?;
         let include_short_factor_evals =
@@ -213,7 +234,18 @@ impl TaskManager {
             "completed",
             "failed",
         ];
-        let status = choice(q, "status", &statuses)?;
+        let allowed_status_filters = [
+            "active",
+            "queued",
+            "running",
+            "pausing",
+            "paused",
+            "cancelling",
+            "cancelled",
+            "completed",
+            "failed",
+        ];
+        let status = choice(q, "status", &allowed_status_filters)?;
         let study = number(q, "study_id", 0, 1, i64::MAX)?;
         let p = q
             .get("priority")
@@ -240,14 +272,19 @@ impl TaskManager {
         )? {
             let s = r["status"].as_str().unwrap();
             counts[s] = r["n"].clone();
-            if status.is_none_or(|v| s == v) {
+            let matches_filter = match status {
+                None => true,
+                Some("active") => matches!(s, "queued" | "running" | "pausing" | "cancelling"),
+                Some(v) => s == v,
+            };
+            if matches_filter {
                 total += r["n"].as_i64().unwrap();
             }
         }
         let mut items = rows(
             &db,
             &format!(
-                "{TASK} {filter} AND (?6 IS NULL OR t.status=?6) ORDER BY t.task_id DESC LIMIT ?7 OFFSET ?8"
+                "{TASK} {filter} AND (?6 IS NULL OR (?6='active' AND t.status IN ('queued','running','pausing','cancelling')) OR t.status=?6) ORDER BY t.task_id DESC LIMIT ?7 OFFSET ?8"
             ),
             params![kind, study, p, search, show_flag, status, limit, offset],
         )?;

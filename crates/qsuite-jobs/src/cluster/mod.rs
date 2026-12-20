@@ -72,7 +72,7 @@ pub(crate) enum WorkloadId {
     FactorSetBuild(i64),
     CombineRun(i64),
     GruRun(i64),
-    SegmentLgbmEval(i64, i32),
+    SegmentLgbmEval(i64, i64, i32),
     FactorEval(u64),
 }
 

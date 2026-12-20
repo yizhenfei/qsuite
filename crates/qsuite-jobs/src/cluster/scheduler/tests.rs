@@ -568,7 +568,7 @@ fn resource_update_waits_for_last_batch_and_cannot_be_resumed() {
             Pending {
                 load: None,
                 progress_tx: None,
-                workload: WorkloadId::SegmentLgbmEval(1, 1),
+                workload: WorkloadId::SegmentLgbmEval(1, 1, 1),
                 reply,
             },
         );
@@ -600,9 +600,19 @@ fn resource_update_waits_for_last_batch_and_cannot_be_resumed() {
 }
 
 fn backend(c: &Arc<WorkerCluster>) -> ClusterComputeBackend {
+    c.pool
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO tasks(task_id, kind, title, priority, status, run_epoch, created_at, enqueued_at, updated_at)
+                 VALUES(1, 'segment_eval', 'seg-eval', 2, 'running', 1, '2026-01-01', '2026-01-01', '2026-01-01')",
+                [],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
     ClusterComputeBackend::new(
         c.clone(),
-        WorkloadId::SegmentLgbmEval(1, 1),
+        WorkloadId::SegmentLgbmEval(1, 1, 1),
         watch::channel(false).1,
         Arc::default(),
     )

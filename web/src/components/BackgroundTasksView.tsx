@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, request, write } from '../api/client';
-import type {
-  BackgroundTask, BackgroundTaskCounts, BackgroundTaskPage, BackgroundTaskStatus, CurationRunMode,
-} from '../api/types';
+import { ApiRequestError, api } from '../api/client';
+import type { CurationRunMode, ManagedTask, ManagedTaskPage, TaskStatus } from '../api/types';
 import type { TaskTab } from '../routes';
+import { statuses } from './ConsoleUI';
 import { Empty, ErrorText, Pagination, dateLabel, durationLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 
@@ -13,39 +12,53 @@ const countFormat = new Intl.NumberFormat('zh-CN');
 const tabLabels: Record<TaskTab, string> = {
   all: '全部',
   active: '进行中',
-  paused: '已暂停',
-  completed: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
+  paused: statuses.paused,
+  completed: statuses.completed,
+  failed: statuses.failed,
+  cancelled: statuses.cancelled,
 };
 
-const statusSpecs: Record<BackgroundTaskStatus, { label: string; tone: string; barTone: 'blue' | 'green' | 'amber' | 'red' | 'muted' }> = {
-  queued: { label: '排队中', tone: 'muted', barTone: 'blue' },
-  running: { label: '进行中', tone: 'green', barTone: 'blue' },
-  pausing: { label: '正在暂停', tone: 'amber', barTone: 'amber' },
-  paused: { label: '已暂停', tone: 'amber', barTone: 'amber' },
-  cancelling: { label: '正在取消', tone: 'muted', barTone: 'muted' },
-  completed: { label: '已完成', tone: 'green', barTone: 'green' },
-  failed: { label: '失败', tone: 'red', barTone: 'red' },
-  cancelled: { label: '已取消', tone: 'muted', barTone: 'muted' },
+const statusTone: Record<TaskStatus, { tone: string; barTone: 'blue' | 'green' | 'amber' | 'red' | 'muted' }> = {
+  queued: { tone: 'muted', barTone: 'blue' },
+  running: { tone: 'green', barTone: 'blue' },
+  pausing: { tone: 'amber', barTone: 'amber' },
+  paused: { tone: 'amber', barTone: 'amber' },
+  cancelling: { tone: 'muted', barTone: 'muted' },
+  completed: { tone: 'green', barTone: 'green' },
+  failed: { tone: 'red', barTone: 'red' },
+  cancelled: { tone: 'muted', barTone: 'muted' },
 };
 
-function TaskStatus({ status }: { status: BackgroundTaskStatus }) {
-  const { label, tone } = statusSpecs[status];
+type Counts = { total: number; active: number; paused: number; completed: number; failed: number; cancelled: number };
+
+function deriveCounts(statusCounts: Record<TaskStatus, number>): Counts {
+  const active = (statusCounts.queued ?? 0)
+    + (statusCounts.running ?? 0)
+    + (statusCounts.pausing ?? 0)
+    + (statusCounts.cancelling ?? 0);
+  const paused = statusCounts.paused ?? 0;
+  const completed = statusCounts.completed ?? 0;
+  const failed = statusCounts.failed ?? 0;
+  const cancelled = statusCounts.cancelled ?? 0;
+  return { total: active + paused + completed + failed + cancelled, active, paused, completed, failed, cancelled };
+}
+
+function CurationTaskStatus({ status }: { status: TaskStatus }) {
+  const { tone } = statusTone[status];
   return (
     <span className={`job-state ${tone}`}>
       {status === 'running' ? <span className="dot live" aria-hidden="true" /> : <span className="dot" aria-hidden="true" />}
-      {label}
+      {statuses[status]}
     </span>
   );
 }
 
-function TaskProgress({ task }: { task: BackgroundTask }) {
-  const done = task.progress_done;
-  const total = task.progress_total;
+function TaskProgress({ task }: { task: ManagedTask }) {
+  const done = task.progress.done;
+  const total = task.progress.total ?? 0;
   const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : (task.status === 'completed' ? 1 : 0);
   const pct = `${(ratio * 100).toFixed(1)}%`;
-  const { barTone } = statusSpecs[task.status];
+  const { barTone } = statusTone[task.status];
   return (
     <div className="task-progress">
       <div className="task-progress-meta mono">
@@ -59,15 +72,14 @@ function TaskProgress({ task }: { task: BackgroundTask }) {
   );
 }
 
-function taskSubtitle(task: BackgroundTask): { text: string; tone: string } | null {
+function taskSubtitle(task: ManagedTask): { text: string; tone: string } | null {
   if (task.status === 'failed' && task.error_message) {
     return { text: task.error_message, tone: 'red' };
   }
   if ((task.status === 'running' || task.status === 'queued') && task.stage) {
-    const label = statusSpecs[task.status].label;
-    if (task.stage !== label) return { text: task.stage, tone: 'muted' };
+    if (task.stage !== statuses[task.status]) return { text: task.stage, tone: 'muted' };
   }
-  const range = task.summary.stock_anchor_range;
+  const range = task.curation_summary?.stock_anchor_range;
   if (range) return { text: `锚定窗 ${range}`, tone: 'muted' };
   return null;
 }
@@ -84,7 +96,7 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
   const [actingId, setActingId] = useState<number>();
   const [actionError, setActionError] = useState<string>();
   const [fastPoll, setFastPoll] = useState(false);
-  const [cachedCounts, setCachedCounts] = useState<BackgroundTaskCounts>();
+  const [cachedCounts, setCachedCounts] = useState<Counts>();
   const trackedActive = useRef<Set<number>>(new Set());
 
   useEffect(() => {
@@ -95,45 +107,55 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
   const offset = page * pageSize;
   const pollInterval = fastPoll ? 1500 : 15000;
 
-  const readTasks = useCallback((signal: AbortSignal) => api.backgroundTasks({
+  const readTasks = useCallback((signal: AbortSignal) => api.curationTasks({
     status: tab === 'all' ? undefined : tab,
     limit: pageSize,
     offset,
   }, signal), [tab, offset]);
   const readStats = useCallback((signal: AbortSignal) => api.curationStats(signal), []);
 
-  const tasksQuery = useQuery<BackgroundTaskPage>(readTasks, { refresh: revision, interval: pollInterval });
+  const tasksQuery = useQuery<ManagedTaskPage>(readTasks, { refresh: revision, interval: pollInterval });
   const statsQuery = useQuery(readStats, { refresh: revision, interval: pollInterval });
 
   const [linked, setLinked] = useState(() => Number(new URLSearchParams(location.search).get('task')));
-  const detail = useQuery(useCallback((signal: AbortSignal) => api.backgroundTask(linked, signal), [linked]),
+  const detail = useQuery(useCallback((signal: AbortSignal) => api.task(linked, signal), [linked]),
     { enabled: !!linked, refresh: revision, interval: pollInterval });
   const pageData = tasksQuery.data;
   const stats = statsQuery.data;
-  const counts = pageData?.counts ?? cachedCounts;
+  const globalCountsQuery = useQuery<ManagedTaskPage>(
+    useCallback((signal: AbortSignal) => api.curationTasks({ limit: 1, offset: 0 }, signal), []),
+    { refresh: revision, interval: pollInterval },
+  );
+  const counts = globalCountsQuery.data ? deriveCounts(globalCountsQuery.data.status_counts) : cachedCounts;
+
+  useEffect(() => {
+    if (globalCountsQuery.data) {
+      const nextCounts = deriveCounts(globalCountsQuery.data.status_counts);
+      setCachedCounts(nextCounts);
+      setFastPoll(nextCounts.active > 0);
+    }
+  }, [globalCountsQuery.data]);
 
   useEffect(() => {
     if (!pageData) return;
-    setCachedCounts(pageData.counts);
     if (page > 0 && offset >= pageData.total) {
       setPage(Math.max(0, Math.ceil(pageData.total / pageSize) - 1));
     }
-    const activeNow = pageData.counts.active > 0;
-    setFastPoll(activeNow);
 
     const prev = trackedActive.current;
     const next = new Set<number>();
     for (const item of pageData.items) {
+      const id = item.task_id;
       if (item.status === 'queued' || item.status === 'running' || item.status === 'pausing' || item.status === 'cancelling') {
-        next.add(item.id);
-      } else if (prev.has(item.id)) {
+        next.add(id);
+      } else if (prev.has(id)) {
         if (item.status === 'completed') {
-          const kept = countFormat.format(item.summary.kept_count ?? 0);
-          const dup = countFormat.format(item.summary.dup_count ?? 0);
-          notify(`任务 #${item.id} 已完成（代表 ${kept} · 折叠重复 ${dup}）`, 'green');
+          const kept = countFormat.format(item.curation_summary?.kept_count ?? 0);
+          const dup = countFormat.format(item.curation_summary?.dup_count ?? 0);
+          notify(`任务 #${id} 已完成（代表 ${kept} · 折叠重复 ${dup}）`, 'green');
           refreshStatus();
         } else if (item.status === 'failed') {
-          notify(`任务 #${item.id} 执行中断：${item.error_message ?? '请检查任务详情'}`, 'red');
+          notify(`任务 #${id} 执行中断：${item.error_message ?? '请检查任务详情'}`, 'red');
           refreshStatus();
         }
       }
@@ -145,14 +167,14 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
     setSubmitting(true);
     setActionError(undefined);
     try {
-      const task = await api.submitBackgroundTask({ kind: 'factor_curation', params: { mode } });
-      trackedActive.current.add(task.id);
+      const task = await api.runCuration(mode);
+      trackedActive.current.add(task.task_id);
       setFastPoll(true);
       if (tab !== 'all' && tab !== 'active') onTabChange('all');
       setPage(0);
       setRevision((v) => v + 1);
       refreshStatus();
-      notify(`已提交${task.title}（#${task.id}）`);
+      notify(`已提交${mode === 'full_rebuild' ? '全量治理' : '增量治理'}（#${task.task_id}）`);
     } catch (cause) {
       setActionError(errorMessage(cause));
     } finally {
@@ -160,20 +182,17 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
     }
   }
 
-  async function controlTask(id: number, action: 'pause' | 'resume' | 'cancel') {
+  async function controlTask(task: ManagedTask, action: 'pause' | 'resume' | 'cancel') {
+    const id = task.task_id;
     setActingId(id);
     setActionError(undefined);
     try {
-      const updated = action === 'pause'
-        ? await api.pauseBackgroundTask(id)
-        : action === 'resume'
-          ? await api.resumeBackgroundTask(id)
-          : await api.cancelBackgroundTask(id);
+      const updated = await api.taskCommand(id, action, { expected_state_version: task.state_version });
       if (updated.status === 'queued' || updated.status === 'running' || updated.status === 'pausing' || updated.status === 'cancelling') {
-        trackedActive.current.add(updated.id);
+        trackedActive.current.add(updated.task_id);
         setFastPoll(true);
       } else {
-        trackedActive.current.delete(updated.id);
+        trackedActive.current.delete(updated.task_id);
       }
       setRevision((v) => v + 1);
       refreshStatus();
@@ -184,18 +203,23 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
           : (updated.status === 'cancelling' ? '正在取消' : '已取消');
       notify(`任务 #${id} ${verb}`, action === 'cancel' ? 'muted' : action === 'pause' ? 'amber' : 'green');
     } catch (cause) {
-      setActionError(`任务 #${id} · ${errorMessage(cause)}`);
+      setRevision((v) => v + 1);
+      if (cause instanceof ApiRequestError && cause.status === 409) {
+        setActionError(`任务 #${id} · 状态已变化，正在刷新，请核对后再操作`);
+      } else {
+        setActionError(`任务 #${id} · ${errorMessage(cause)}`);
+      }
     } finally {
       setActingId(undefined);
     }
   }
 
-  async function retryTask(id: number) {
+  async function retryTask(task: ManagedTask) {
+    const id = task.task_id;
     setActingId(id);
     setActionError(undefined);
     try {
-      const task = await request<{ state_version: number }>(`/tasks/${id}`);
-      const retried = await write<{ task_id: number }>(`/tasks/${id}/retry`, 'POST', {
+      const retried = await api.taskCommand(id, 'retry', {
         expected_state_version: task.state_version,
         op_id: `bg-retry-${id}-${Date.now()}`,
       });
@@ -205,7 +229,12 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
       refreshStatus();
       notify(`已重新提交治理任务（#${retried.task_id}）`, 'green');
     } catch (cause) {
-      setActionError(`任务 #${id} · ${errorMessage(cause)}`);
+      setRevision((v) => v + 1);
+      if (cause instanceof ApiRequestError && cause.status === 409) {
+        setActionError(`任务 #${id} · 状态已变化，正在刷新，请核对后再操作`);
+      } else {
+        setActionError(`任务 #${id} · ${errorMessage(cause)}`);
+      }
     } finally {
       setActingId(undefined);
     }
@@ -220,7 +249,7 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
       : undefined;
 
   return (
-    <section className="view" aria-label="后台任务">
+    <section className="view" aria-label="因子治理">
       <section className="surface event-card" aria-label="因子库治理概览">
         <header className="event-header">
           <div className="event-title">
@@ -301,7 +330,7 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
         </div>
       </div>
 
-      <ErrorText message={tasksQuery.error && `后台任务 · ${tasksQuery.error}`} retry={tasksQuery.retry} />
+      <ErrorText message={tasksQuery.error && `治理任务 · ${tasksQuery.error}`} retry={tasksQuery.retry} />
       <ErrorText message={actionError} />
 
       <div className="surface table-scroll" aria-busy={tasksQuery.loading}>
@@ -323,27 +352,28 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
               <tr>
                 <td colSpan={8}>
                   <Empty>
-                    {tasksQuery.loading ? '正在加载后台任务…' : tasksQuery.error ? '后台任务列表暂不可用' : '暂无后台任务记录'}
+                    {tasksQuery.loading ? '正在加载治理任务…' : tasksQuery.error ? '治理任务列表暂不可用' : '暂无治理任务记录'}
                   </Empty>
                 </td>
               </tr>
             )}
-            {linked > 0 && <tr><td colSpan={10}><ErrorText message={detail.error} />
+            {linked > 0 && <tr><td colSpan={8}><ErrorText message={detail.error} />
               <button type="button" className="text-button" onClick={() => setLinked(0)}>查看全部治理任务</button></td></tr>}
             {(linked ? (detail.data ? [detail.data] : []) : pageData?.items)?.map((task) => {
+              const id = task.task_id;
               const subtitle = taskSubtitle(task);
-              const rowBusy = actingId === task.id;
-              const kept = task.summary.kept_count ?? 0;
-              const dup = task.summary.dup_count ?? 0;
-              const low = task.summary.low_quality_count ?? 0;
+              const rowBusy = actingId === id;
+              const kept = task.curation_summary?.kept_count ?? 0;
+              const dup = task.curation_summary?.dup_count ?? 0;
+              const low = task.curation_summary?.low_quality_count ?? 0;
               return (
-                <tr key={task.id} aria-busy={rowBusy}>
-                  <td className="mono muted"><a className="text-button" onClick={e => e.stopPropagation()} href={'/tasks/' + task.id}>#{task.id}</a></td>
+                <tr key={id} aria-busy={rowBusy}>
+                  <td className="mono muted"><a className="text-button" onClick={e => e.stopPropagation()} href={'/tasks/' + id}>#{id}</a></td>
                   <td>
                     <div className="strong">{task.title}</div>
                     {subtitle && <div className={subtitle.tone}>{subtitle.text}</div>}
                   </td>
-                  <td><TaskStatus status={task.status} /></td>
+                  <td><CurationTaskStatus status={task.status} /></td>
                   <td><TaskProgress task={task} /></td>
                   <td className="mono nowrap">
                     <span className="green">代表 {countFormat.format(kept)}</span>
@@ -352,46 +382,46 @@ export default function BackgroundTasksView({ tab, onTabChange, notify, refreshS
                     <span className="muted"> · </span>
                     <span className="amber">低质 {countFormat.format(low)}</span>
                   </td>
-                  <td className="numeric mono nowrap">{durationLabel(Math.floor(task.active_ms / 1000))}</td>
+                  <td className="numeric mono nowrap">{durationLabel(Math.floor((task.curation_active_ms ?? 0) / 1000))}</td>
                   <td className="mono muted nowrap">{dateLabel(task.updated_at)}</td>
                   <td className="nowrap">
                     <div className="row-buttons">
                       {task.status === 'running' && (
                         <>
                           <button type="button" className="button" disabled={actingId !== undefined}
-                            onClick={() => void controlTask(task.id, 'pause')}>
+                            onClick={() => void controlTask(task, 'pause')}>
                             {rowBusy ? '处理中…' : '暂停'}
                           </button>
                           <button type="button" className="button muted" disabled={actingId !== undefined}
-                            onClick={() => void controlTask(task.id, 'cancel')}>
+                            onClick={() => void controlTask(task, 'cancel')}>
                             取消
                           </button>
                         </>
                       )}
                       {task.status === 'queued' && (
                         <button type="button" className="button muted" disabled={actingId !== undefined}
-                          onClick={() => void controlTask(task.id, 'cancel')}>
+                          onClick={() => void controlTask(task, 'cancel')}>
                           {rowBusy ? '处理中…' : '取消'}
                         </button>
                       )}
                       {(task.status === 'pausing' || task.status === 'cancelling') && (
-                        <span className="muted">{statusSpecs[task.status].label}…</span>
+                        <span className="muted">{statuses[task.status]}…</span>
                       )}
                       {task.status === 'paused' && (
                         <>
                           <button type="button" className="button primary" disabled={actingId !== undefined}
-                            onClick={() => void controlTask(task.id, 'resume')}>
+                            onClick={() => void controlTask(task, 'resume')}>
                             {rowBusy ? '处理中…' : '继续'}
                           </button>
                           <button type="button" className="button muted" disabled={actingId !== undefined}
-                            onClick={() => void controlTask(task.id, 'cancel')}>
+                            onClick={() => void controlTask(task, 'cancel')}>
                             取消
                           </button>
                         </>
                       )}
                       {task.status === 'failed' && (
                         <button type="button" className="button primary" disabled={actingId !== undefined}
-                          onClick={() => void retryTask(task.id)}>
+                          onClick={() => void retryTask(task)}>
                           {rowBusy ? '处理中…' : '重试'}
                         </button>
                       )}

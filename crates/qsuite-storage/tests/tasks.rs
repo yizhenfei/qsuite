@@ -41,180 +41,183 @@ fn task_core_secs_accumulate_until_finalized() -> Result<()> {
 }
 
 #[test]
-fn migrate_gru_runs_preserves_attempts_and_syncs_tasks() -> Result<()> {
+fn task_migrations_are_versioned_and_cancel_task_follows_state_machine() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     migrate_task_schema(&mut db)?;
+    migrate_task_schema(&mut db)?;
+    let ver: i64 = db.query_row(
+        "SELECT max(version) FROM schema_migrations WHERE namespace='tasks'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(ver, TASK_MIGRATIONS.len() as i64);
+
     let tx = db.transaction()?;
-    TaskStore::create_task_in(
+    let queued = TaskStore::create_task_in(
         &tx,
-        TaskKind::Seed,
-        "existing",
-        Some(8),
+        TaskKind::Backtest,
+        "q",
+        Some(1),
         TaskPriority::Normal,
         None,
-        "0",
+        "1",
     )?;
-    tx.commit()?;
-    db.execute_batch("PRAGMA foreign_keys=ON;
-        CREATE TABLE gru_mining_runs(id INTEGER PRIMARY KEY AUTOINCREMENT,study_id INTEGER,
-            config_toml TEXT,status TEXT,trials_total INTEGER,trials_completed INTEGER,
-            started_at TEXT NOT NULL,updated_at TEXT NOT NULL);
-        CREATE INDEX idx_gru ON gru_mining_runs(study_id,id DESC);
-        INSERT INTO gru_mining_runs VALUES(1,8,'a','stopped',3,2,'1','2'),(2,8,'b','running',4,1,'3','4');
-        CREATE TABLE gru_mining_attempts(id INTEGER PRIMARY KEY,run_id INTEGER NOT NULL
-            REFERENCES gru_mining_runs(id) ON DELETE CASCADE,trial_index INTEGER,diagnostic_json TEXT,
-            UNIQUE(run_id,trial_index));
-        INSERT INTO gru_mining_attempts VALUES(9,1,0,'[1]'),(10,1,1,'[2]'),(11,2,0,'[3]');")?;
-    migrate_task_schema(&mut db)?;
-    migrate_task_schema(&mut db)?;
-    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
-    let rows = db
-        .prepare(
-            "SELECT a.id,run_id,trial_index,diagnostic_json,config_toml
-        FROM gru_mining_attempts a JOIN gru_mining_runs r ON r.task_id=a.run_id ORDER BY a.id",
-        )?
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let running = TaskStore::create_task_in(
+        &tx,
+        TaskKind::SegmentEval,
+        "r",
+        Some(1),
+        TaskPriority::Normal,
+        None,
+        "2",
+    )?;
+    let claimed = TaskStore::claim_next_task_in(&tx, 2, "3")?.unwrap();
+    assert_eq!(claimed.task_id, queued);
+    let claimed2 = TaskStore::claim_next_task_in(&tx, 2, "3")?.unwrap();
+    assert_eq!(claimed2.task_id, running);
+    assert_eq!(claimed2.kind, TaskKind::SegmentEval);
+
+    // Running -> Cancelling (idempotent on repeat), never jumps straight to Cancelled.
+    let c1 = TaskStore::cancel_task_in(&tx, running, None, Some("stop"), None, "4")?;
+    assert_eq!(c1.status, TaskStatus::Cancelling);
+    assert_eq!(c1.error_message.as_deref(), Some("stop"));
     assert_eq!(
-        rows,
-        vec![
-            (9, 2, 0, "[1]".into(), "a".into()),
-            (10, 2, 1, "[2]".into(), "a".into()),
-            (11, 3, 0, "[3]".into(), "b".into())
-        ]
+        TaskStore::cancel_task_in(&tx, running, None, None, None, "5")?.status,
+        TaskStatus::Cancelling
     );
-    let task = |id| {
-        db.query_row(
-            "SELECT * FROM tasks WHERE task_id=?",
-            [id],
-            TaskRecord::from_row,
-        )
-    };
-    assert_eq!(task(1)?.kind, TaskKind::Seed);
-    let stopped = task(2)?;
-    assert_eq!(stopped.kind, TaskKind::Gru);
-    assert_eq!(stopped.progress_unit.as_deref(), Some("试验"));
-    assert_eq!(stopped.status, TaskStatus::Cancelled);
-    assert_eq!(stopped.created_at, "1");
-    assert_eq!(
-        (stopped.progress_done, stopped.progress_total),
-        (2, Some(3))
-    );
-    assert_eq!(task(3)?.status, TaskStatus::Running);
-    db.execute(
-        "UPDATE gru_mining_runs SET trials_completed=2,status='stopped' WHERE task_id=3",
-        [],
+
+    // Paused -> Cancelled immediately; stale expected_version conflicts.
+    let p1 = TaskStore::create_task_in(
+        &tx,
+        TaskKind::Curation,
+        "p",
+        None,
+        TaskPriority::Normal,
+        None,
+        "6",
     )?;
-    assert_eq!(task(3)?.status, TaskStatus::Cancelled);
-    assert_eq!(task(3)?.progress_done, 2);
-    db.execute(
-        "UPDATE gru_mining_runs SET status='running' WHERE task_id=2",
-        [],
+    assert!(matches!(
+        TaskStore::cancel_task_in(&tx, p1, Some(99), None, None, "7"),
+        Err(StorageError::TaskConflict(_))
+    ));
+    let cancelled = TaskStore::cancel_task_in(&tx, p1, Some(1), None, Some("user_stopped"), "7")?;
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+    assert_eq!(cancelled.stop_reason.as_deref(), Some("user_stopped"));
+    // Completed conflicts.
+    let done = TaskStore::transition_task_state_in(
+        &tx,
+        queued,
+        claimed.state_version,
+        TaskStatus::Completed,
+        "8",
     )?;
-    assert_eq!(task(2)?.status, TaskStatus::Running);
-    db.execute("UPDATE tasks SET status='cancelled' WHERE task_id=2", [])?;
-    assert!(
-        db.prepare("SELECT 1 FROM gru_mining_runs WHERE task_id=2 AND status='cancelled'")?
-            .exists([])?
-    );
+    assert!(matches!(
+        TaskStore::cancel_task_in(&tx, done.task_id, None, None, None, "9"),
+        Err(StorageError::TaskConflict(_))
+    ));
     Ok(())
 }
 
 #[test]
-fn migrate_overlapping_keys_and_preserve_children() -> Result<()> {
+fn segment_eval_claim_skips_tasks_blocked_by_predecessor_combine_run() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
-    db.execute_batch("PRAGMA foreign_keys=ON;")?;
-    let tables = [
-        ("jobs", "job_logs", "job_id", "mining"),
-        ("background_tasks", "background_logs", "task_id", "curation"),
-        (
-            "study_seed_runs",
-            "factor_curation_runs",
-            "seed_run_id",
-            "seed",
-        ),
-        ("study_combine_runs", "combine_results", "run_id", "combine"),
-        ("backtest_tasks", "backtest_results", "task_id", "backtest"),
-    ];
-    for (parent, child, key, _) in tables {
-        db.execute_batch(&format!("CREATE TABLE {parent}(id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT, title TEXT,created_at TEXT,updated_at TEXT,total_cost TEXT);
- CREATE INDEX idx_{parent} ON {parent}(status,id);
- INSERT INTO {parent} VALUES(1,'running','a','1','2','0.000000000000000001'),(2,'completed','b','3','4','103.100');
- CREATE TABLE {child}({key} INTEGER REFERENCES {parent}(id) ON DELETE CASCADE,artifact TEXT, UNIQUE({key},artifact));
- INSERT INTO {child} VALUES(1,'path/a'),(2,'path/b');"))?;
-    }
-    db.execute_batch("CREATE TABLE job_rounds(job_id INTEGER REFERENCES jobs(id),cost TEXT);INSERT INTO job_rounds VALUES(2,'0.1200000000000000001');")?;
     migrate_task_schema(&mut db)?;
-    migrate_task_schema(&mut db)?;
-    for (i, (parent, child, key, kind)) in tables.into_iter().enumerate() {
-        let mut stmt=db.prepare(&format!("SELECT p.task_id,t.kind,t.status,p.total_cost,c.artifact FROM {parent} p JOIN tasks t USING(task_id) JOIN {child} c ON c.{key}=p.task_id ORDER BY p.task_id"))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, usize>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(
-            rows,
-            vec![
-                (
-                    2 * i + 1,
-                    kind.into(),
-                    "running".into(),
-                    "0.000000000000000001".into(),
-                    "path/a".into()
-                ),
-                (
-                    2 * i + 2,
-                    kind.into(),
-                    "completed".into(),
-                    "103.100".into(),
-                    "path/b".into()
-                )
-            ]
-        );
-        assert!(db.prepare("SELECT 1 FROM pragma_foreign_key_list(?) WHERE \"table\"='tasks' AND \"from\"='task_id'")?.exists([parent])?);
-    }
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))?,
-        10
-    );
-    assert!(
-        db.prepare("SELECT 1 FROM job_rounds WHERE job_id=2 AND cost='0.1200000000000000001'")?
-            .exists([])?
-    );
-    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
-    assert!(
-        !db.prepare("SELECT 1 FROM sqlite_temp_schema WHERE name LIKE 'task_%'")?
-            .exists([])?
-    );
+    db.execute_batch(
+        "CREATE TABLE study_combine_runs(task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id), study_id INTEGER NOT NULL);
+         CREATE TABLE study_segment_eval_tasks(task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id), study_id INTEGER NOT NULL, segment_seq INTEGER NOT NULL, after_combine_task_id INTEGER NOT NULL);",
+    )?;
+    let tx = db.transaction()?;
+    let combine = TaskStore::create_task_in(
+        &tx,
+        TaskKind::Combine,
+        "combine",
+        Some(1),
+        TaskPriority::Low,
+        None,
+        "1",
+    )?;
+    let seg_eval = TaskStore::create_task_in(
+        &tx,
+        TaskKind::SegmentEval,
+        "seg",
+        Some(1),
+        TaskPriority::High,
+        None,
+        "2",
+    )?;
+    let unrelated = TaskStore::create_task_in(
+        &tx,
+        TaskKind::Backtest,
+        "bt",
+        Some(1),
+        TaskPriority::Low,
+        None,
+        "3",
+    )?;
+    tx.execute("INSERT INTO study_combine_runs VALUES(?, 1)", [combine])?;
+    tx.execute(
+        "INSERT INTO study_segment_eval_tasks VALUES(?, 1, 2, ?)",
+        [seg_eval, combine],
+    )?;
+    // Even with High priority, segment_eval must wait while predecessor combine is queued/running/paused.
+    let first = TaskStore::claim_next_task_in(&tx, 1, "4")?.unwrap();
+    assert_eq!(first.task_id, combine);
+    TaskStore::transition_task_state_in(
+        &tx,
+        combine,
+        first.state_version,
+        TaskStatus::Completed,
+        "5",
+    )?;
+    let second = TaskStore::claim_next_task_in(&tx, 1, "6")?.unwrap();
+    assert_eq!(second.task_id, seg_eval);
+    let third = TaskStore::claim_next_task_in(&tx, 2, "7")?.unwrap();
+    assert_eq!(third.task_id, unrelated);
     Ok(())
 }
+
 #[test]
-fn orphan_rolls_back_all_tables() -> Result<()> {
+fn convergence_helpers_drop_legacy_triggers_and_verify_except() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
-    db.execute_batch("PRAGMA foreign_keys=OFF;CREATE TABLE jobs(id INTEGER PRIMARY KEY,title TEXT);INSERT INTO jobs VALUES(1,'ok');
- CREATE TABLE backtest_tasks(id INTEGER PRIMARY KEY,title TEXT);CREATE TABLE results(task_id INTEGER REFERENCES backtest_tasks(id));INSERT INTO results VALUES(9);PRAGMA foreign_keys=ON;")?;
-    assert!(migrate_task_schema(&mut db).is_err());
-    assert!(db.prepare("SELECT id FROM jobs")?.exists([])?);
-    assert!(
-        !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='tasks'")?
-            .exists([])?
-    );
-    assert!(db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))?);
+    migrate_task_schema(&mut db)?;
+    db.execute_batch(
+        "CREATE TABLE gru_mining_runs(id INTEGER PRIMARY KEY, study_id INTEGER, status TEXT, trials_total INTEGER, trials_completed INTEGER, started_at TEXT, updated_at TEXT);
+         INSERT INTO gru_mining_runs VALUES(5, 2, 'stopped', 3, 2, '1', '2');
+         CREATE TRIGGER checkpoint_gru_mining_runs AFTER UPDATE OF trials_completed ON gru_mining_runs BEGIN SELECT 1; END;
+         CREATE TRIGGER sync_task_gru_mining_runs AFTER UPDATE OF status ON tasks BEGIN SELECT 1; END;",
+    )?;
+    let tx = db.transaction()?;
+    drop_legacy_task_triggers_in(&tx)?;
+    assert!(!tx
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name IN ('checkpoint_gru_mining_runs','sync_task_gru_mining_runs')")?
+        .exists([])?);
+    let allocated = ensure_global_task_ids_in(
+        &tx,
+        "gru_mining_runs",
+        "gru",
+        "'GRU #'||b.id",
+        "b.study_id",
+        "CASE WHEN b.status='stopped' THEN 'cancelled' ELSE b.status END",
+        "NULL",
+        "b.trials_completed",
+        "b.trials_total",
+        "'试验'",
+        "NULL",
+        "NULL",
+        "b.started_at",
+        "b.started_at",
+        "NULL",
+        "b.updated_at",
+    )?;
+    assert!(allocated);
+    verify_bidirectional_except_in(
+        &tx,
+        "gru_test",
+        "SELECT m.task_id, b.study_id FROM gru_mining_runs b JOIN _conv_id_map m ON m.old_id=b.id",
+        "SELECT task_id, study_id FROM tasks WHERE kind='gru'",
+    )?;
+    assert!(verify_bidirectional_except_in(&tx, "gru_mismatch", "SELECT 1", "SELECT 2",).is_err());
+    verify_foreign_keys_in(&tx)?;
     Ok(())
 }
 #[test]
@@ -357,19 +360,23 @@ fn worker_config() {
 #[test]
 fn shared_claim_and_event_cursor() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
-    db.execute_batch("CREATE TABLE jobs(id INTEGER PRIMARY KEY,title TEXT,status TEXT,created_at TEXT,updated_at TEXT);
-        INSERT INTO jobs VALUES(7,'mining','queued','1','1');")?;
     migrate_task_schema(&mut db)?;
     let tx = db.transaction()?;
+    let id = TaskStore::create_task_in(
+        &tx,
+        TaskKind::Mining,
+        "mining",
+        None,
+        TaskPriority::Normal,
+        None,
+        "1",
+    )?;
     let task = TaskStore::claim_next_task_in(&tx, 1, "2")?.unwrap();
-    assert_eq!(task.task_id, 7);
-    assert!(
-        tx.prepare("SELECT 1 FROM jobs WHERE task_id=7 AND status='running'")?
-            .exists([])?
-    );
+    assert_eq!(task.task_id, id);
+    assert_eq!(task.status, TaskStatus::Running);
     let event = TaskEvent {
         event_id: 0,
-        task_id: 7,
+        task_id: id,
         run_epoch: 1,
         event_kind: "status_changed".into(),
         actor: None,
@@ -383,57 +390,19 @@ fn shared_claim_and_event_cursor() -> Result<()> {
     let first = TaskStore::append_task_event_in(&tx, &event)?;
     let second = TaskStore::append_task_event_in(&tx, &event)?;
     assert_eq!(
-        TaskStore::list_task_events_in(&tx, 7, first, 1)?[0].event_id,
+        TaskStore::list_task_events_in(&tx, id, first, 1)?[0].event_id,
         second
     );
-    tx.execute("UPDATE jobs SET status='completed' WHERE task_id=7", [])?;
-    let done = TaskStore::get_task_in(&tx, 7)?.unwrap();
+    let done = TaskStore::transition_task_state_in(
+        &tx,
+        id,
+        task.state_version,
+        TaskStatus::Completed,
+        "3",
+    )?;
     assert_eq!(
         (done.status, done.run_epoch, done.state_version),
         (TaskStatus::Completed, 1, 3)
-    );
-    Ok(())
-}
-
-#[test]
-fn factor_set_task_extension_and_kind() -> Result<()> {
-    let mut db = Connection::open_in_memory()?;
-    db.execute_batch("PRAGMA foreign_keys=ON")?;
-    migrate_task_schema(&mut db)?;
-    assert!(
-        !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='study_factor_set_tasks'")?
-            .exists([])?
-    );
-    db.execute_batch(
-        "CREATE TABLE studies(id INTEGER PRIMARY KEY);
-    CREATE TABLE study_factor_sets(id INTEGER PRIMARY KEY);
-    INSERT INTO studies VALUES(1); INSERT INTO study_factor_sets VALUES(2);",
-    )?;
-    migrate_task_schema(&mut db)?;
-    migrate_task_schema(&mut db)?;
-    let tx = db.transaction()?;
-    let task = TaskStore::create_task_in(
-        &tx,
-        TaskKind::FactorSet,
-        "set",
-        Some(1),
-        TaskPriority::Normal,
-        None,
-        "0",
-    )?;
-    tx.execute("INSERT INTO study_factor_set_tasks VALUES(?,1,2,1)", [task])?;
-    assert_eq!(
-        tx.query_row(
-            "SELECT kind FROM tasks WHERE task_id=? AND kind='factor_set'",
-            [task],
-            |r| r.get::<_, TaskKind>(0)
-        )?,
-        TaskKind::FactorSet
-    );
-    tx.execute("DELETE FROM study_factor_sets", [])?;
-    assert!(
-        !tx.prepare("SELECT 1 FROM study_factor_set_tasks")?
-            .exists([])?
     );
     Ok(())
 }

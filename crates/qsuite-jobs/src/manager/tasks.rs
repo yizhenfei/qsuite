@@ -23,6 +23,7 @@ pub enum ControlSignal {
 pub struct TaskCapabilities {
     pub supports_pause: bool,
     pub supports_resume: bool,
+    pub supports_retry: bool,
 }
 #[derive(Debug)]
 pub enum TaskOutcome {
@@ -33,6 +34,13 @@ pub enum TaskOutcome {
 pub trait TaskExecutor: Send + Sync {
     fn kind(&self) -> TaskKind;
     fn capabilities(&self) -> TaskCapabilities;
+    fn validate_checkpoint(
+        &self,
+        db: &rusqlite::Connection,
+        manager: &TaskManager,
+        task_id: i64,
+        cp: &TaskCheckpoint,
+    ) -> Result<()>;
     fn run(
         &self,
         ctx: TaskContext,
@@ -88,6 +96,31 @@ impl TaskContext {
             params![done, total, now(), self.task.task_id],
         )
     }
+    pub async fn update_stage_async(
+        &self,
+        stage: &'static str,
+        progress_unit: &'static str,
+    ) -> Result<()> {
+        let ctx = self.clone();
+        self.manager
+            .blocking(move |_| ctx.update_stage(stage, progress_unit))
+            .await
+    }
+    pub async fn set_stage_unit_async(
+        &self,
+        stage: &'static str,
+        progress_unit: &'static str,
+    ) -> Result<()> {
+        let ctx = self.clone();
+        self.manager
+            .blocking(move |_| {
+                ctx.display(
+                    "stage=?1,progress_unit=?2",
+                    params![stage, progress_unit, now(), ctx.task.task_id],
+                )
+            })
+            .await
+    }
     pub fn set_wait_reason(&self, reason: Option<&str>) -> Result<()> {
         let ts = now();
         self.manager.db_pool().write_tx(|tx| {
@@ -111,6 +144,12 @@ impl TaskContext {
             Ok(())
         })
     }
+    pub async fn set_wait_reason_async(&self, reason: Option<&'static str>) -> Result<()> {
+        let ctx = self.clone();
+        self.manager
+            .blocking(move |_| ctx.set_wait_reason(reason))
+            .await
+    }
     pub fn commit_step(
         &self,
         checkpoint: &TaskCheckpoint,
@@ -126,50 +165,394 @@ impl TaskContext {
             Ok(true)
         })
     }
+    pub async fn commit_step_async(&self, checkpoint: TaskCheckpoint) -> Result<bool> {
+        let ctx = self.clone();
+        self.manager
+            .blocking(move |_| ctx.commit_step(&checkpoint, |_| Ok(())))
+            .await
+    }
 }
 
 const FACTOR_SET_INPUTS:&str="SELECT json_object('set_id',fst.set_id,'segment',fst.segment_seq,'spec',s.spec_json)
     FROM study_factor_set_tasks fst JOIN study_factor_sets s ON s.id=fst.set_id WHERE fst.task_id=?";
-struct Business(TaskKind);
-impl TaskExecutor for Business {
+struct MiningExecutor;
+struct CurationExecutor;
+struct SeedExecutor;
+struct CombineExecutor;
+struct GruExecutor;
+struct FactorSetExecutor;
+struct FactorEvalExecutor;
+struct BacktestExecutor;
+struct SegmentEvalExecutor;
+
+fn initial_stage(kind: TaskKind) -> (&'static str, &'static str) {
+    match kind {
+        TaskKind::Mining => ("生成候选", "轮"),
+        TaskKind::FactorSet => ("准备指纹", "因子"),
+        TaskKind::Gru => ("训练与评测", "试验"),
+        TaskKind::Seed => ("扫描候选", "因子"),
+        TaskKind::Curation => ("准备范围", "因子"),
+        TaskKind::Combine => ("样本准备", "折"),
+        TaskKind::Backtest => ("准备数据", "交易日"),
+        TaskKind::FactorEval => ("单因子评测", "因子"),
+        TaskKind::SegmentEval => ("样本段补评", "模型"),
+    }
+}
+
+fn validate_json_cursor(kind: TaskKind, cp: &TaskCheckpoint, expected_json: &str) -> Result<()> {
+    let cursor = checkpoint_inputs(kind, cp)?;
+    if cursor != serde_json::from_str::<serde_json::Value>(expected_json)? {
+        return Err(JobsError::Invalid(
+            "checkpoint does not match committed task inputs".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_task_checkpoint(
+    kind: TaskKind,
+    db: &rusqlite::Connection,
+    manager: &TaskManager,
+    task_id: i64,
+    cp: &TaskCheckpoint,
+) -> Result<()> {
+    match kind {
+        TaskKind::Mining => MiningExecutor.validate_checkpoint(db, manager, task_id, cp),
+        TaskKind::Curation => CurationExecutor.validate_checkpoint(db, manager, task_id, cp),
+        TaskKind::Seed => SeedExecutor.validate_checkpoint(db, manager, task_id, cp),
+        TaskKind::Combine => CombineExecutor.validate_checkpoint(db, manager, task_id, cp),
+        TaskKind::Gru => GruExecutor.validate_checkpoint(db, manager, task_id, cp),
+        TaskKind::FactorSet => FactorSetExecutor.validate_checkpoint(db, manager, task_id, cp),
+        TaskKind::FactorEval => FactorEvalExecutor.validate_checkpoint(db, manager, task_id, cp),
+        TaskKind::Backtest => BacktestExecutor.validate_checkpoint(db, manager, task_id, cp),
+        TaskKind::SegmentEval => SegmentEvalExecutor.validate_checkpoint(db, manager, task_id, cp),
+    }
+}
+
+fn capabilities_for(kind: TaskKind) -> TaskCapabilities {
+    match kind {
+        TaskKind::Curation => CurationExecutor.capabilities(),
+        TaskKind::Mining => MiningExecutor.capabilities(),
+        TaskKind::Seed => SeedExecutor.capabilities(),
+        TaskKind::Combine => CombineExecutor.capabilities(),
+        TaskKind::Gru => GruExecutor.capabilities(),
+        TaskKind::FactorSet => FactorSetExecutor.capabilities(),
+        TaskKind::FactorEval => FactorEvalExecutor.capabilities(),
+        TaskKind::Backtest => BacktestExecutor.capabilities(),
+        TaskKind::SegmentEval => SegmentEvalExecutor.capabilities(),
+    }
+}
+
+async fn run_executor(ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+    match ctx.task.kind {
+        TaskKind::Mining => MiningExecutor.run(ctx, checkpoint).await,
+        TaskKind::Curation => CurationExecutor.run(ctx, checkpoint).await,
+        TaskKind::Seed => SeedExecutor.run(ctx, checkpoint).await,
+        TaskKind::Combine => CombineExecutor.run(ctx, checkpoint).await,
+        TaskKind::Gru => GruExecutor.run(ctx, checkpoint).await,
+        TaskKind::FactorSet => FactorSetExecutor.run(ctx, checkpoint).await,
+        TaskKind::FactorEval => FactorEvalExecutor.run(ctx, checkpoint).await,
+        TaskKind::Backtest => BacktestExecutor.run(ctx, checkpoint).await,
+        TaskKind::SegmentEval => SegmentEvalExecutor.run(ctx, checkpoint).await,
+    }
+}
+
+fn outcome_from(ctx: &TaskContext, result: Result<()>) -> TaskOutcome {
+    match result {
+        Err(e) => TaskOutcome::Failed(e.to_string()),
+        Ok(()) if shutting_down(&ctx.shutdown) => TaskOutcome::Interrupted,
+        Ok(()) => TaskOutcome::Completed,
+    }
+}
+
+impl TaskExecutor for MiningExecutor {
     fn kind(&self) -> TaskKind {
-        self.0
+        TaskKind::Mining
     }
     fn capabilities(&self) -> TaskCapabilities {
-        let pause = matches!(self.0, TaskKind::Curation);
         TaskCapabilities {
-            supports_pause: pause,
-            supports_resume: pause,
+            supports_pause: false,
+            supports_resume: false,
+            supports_retry: true,
         }
+    }
+    fn validate_checkpoint(
+        &self,
+        db: &rusqlite::Connection,
+        _manager: &TaskManager,
+        task_id: i64,
+        cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        let expected: String = db.query_row(
+            "SELECT json_object('run',current_run_id,'rounds',total_rounds,'waves',waves_completed) FROM jobs WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        validate_json_cursor(self.kind(), cp, &expected)
+    }
+    async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+        let res = async {
+            if checkpoint.is_none() {
+                let (stage, unit) = initial_stage(self.kind());
+                ctx.update_stage_async(stage, unit).await?;
+            }
+            let job = ctx.manager.execution_state(ctx.task.task_id).await?;
+            ctx.manager
+                .run_job_inner(job, ctx.shutdown.clone(), &ctx)
+                .await
+        }
+        .await;
+        outcome_from(&ctx, res)
+    }
+}
+
+impl TaskExecutor for CurationExecutor {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Curation
+    }
+    fn capabilities(&self) -> TaskCapabilities {
+        TaskCapabilities {
+            supports_pause: true,
+            supports_resume: true,
+            supports_retry: true,
+        }
+    }
+    fn validate_checkpoint(
+        &self,
+        db: &rusqlite::Connection,
+        _manager: &TaskManager,
+        task_id: i64,
+        cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        let expected: String = db.query_row(
+            "SELECT coalesce((SELECT cursor_json FROM task_checkpoints WHERE task_id=?1),'{}')",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        validate_json_cursor(self.kind(), cp, &expected)
+    }
+    async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+        let res = async {
+            if checkpoint.is_none() {
+                let (stage, unit) = initial_stage(self.kind());
+                ctx.update_stage_async(stage, unit).await?;
+            }
+            let mut shutdown = ctx.shutdown.clone();
+            ctx.manager
+                .run_background(ctx.task.task_id, checkpoint, &mut shutdown)
+                .await
+        }
+        .await;
+        outcome_from(&ctx, res)
+    }
+}
+
+impl TaskExecutor for SeedExecutor {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Seed
+    }
+    fn capabilities(&self) -> TaskCapabilities {
+        TaskCapabilities {
+            supports_pause: false,
+            supports_resume: false,
+            supports_retry: true,
+        }
+    }
+    fn validate_checkpoint(
+        &self,
+        db: &rusqlite::Connection,
+        _manager: &TaskManager,
+        task_id: i64,
+        cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        let expected: String = db.query_row(
+            "SELECT json_object('segment',r.segment_seq,'phase',t.stage,'evaluated',t.progress_done,'total',coalesce(t.progress_total,0)) FROM study_seed_runs r JOIN tasks t USING(task_id) WHERE r.task_id=?",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        validate_json_cursor(self.kind(), cp, &expected)
     }
     async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
         let manager = &ctx.manager;
         let id = ctx.task.task_id;
         let mut shutdown = ctx.shutdown.clone();
-        let run = async {
-            let (stage, unit) = match self.0 {
-                TaskKind::Mining => ("生成候选", "轮"),
-                TaskKind::FactorSet => ("准备指纹", "因子"),
-                TaskKind::Gru => ("训练与评测", "试验"),
-                TaskKind::Seed => ("扫描候选", "因子"),
-                TaskKind::Curation => ("准备范围", "因子"),
-                TaskKind::Combine => ("样本准备", "折"),
-                TaskKind::Backtest => ("准备数据", "交易日"),
-                TaskKind::FactorEval => ("单因子评测", "因子"),
-            };
-            if self.0 == TaskKind::Gru {
-                ctx.display("stage=?1,progress_unit=?2", params![stage, unit, now(), id])?;
-            } else if checkpoint.is_none() || self.0 == TaskKind::Backtest {
-                ctx.update_stage(stage, unit)?;
+        let res = async {
+            if checkpoint.is_none() {
+                let (stage, unit) = initial_stage(self.kind());
+                ctx.update_stage_async(stage, unit).await?;
             }
-            if self.0 == TaskKind::FactorSet && checkpoint.is_none() {
-                let cursor_json =
-                    manager
-                        .db_pool()
-                        .read()
-                        .query_row(FACTOR_SET_INPUTS, [id], |r| r.get(0))?;
-                if !ctx.commit_step(
-                    &TaskCheckpoint {
+            let mut resume = ctx.task.run_epoch > 1;
+            let mut stop = ctx.control_signal();
+            loop {
+                if shutting_down(&shutdown) || *stop.borrow() != ControlSignal::Run {
+                    break;
+                }
+                let mut retry = manager.inner.retry_signal.subscribe();
+                let Some(delay) = manager.seed_attempt(id, resume, &shutdown).await? else {
+                    break;
+                };
+                resume = true;
+                ctx.set_wait_reason_async(Some("backoff")).await?;
+                let interrupted = tokio::select! {
+                    _ = sleep(delay) => false,
+                    _ = stop.wait_for(|s| *s != ControlSignal::Run) => true,
+                    _ = shutdown_requested(&mut shutdown) => true,
+                    _ = wait_retry(id, &mut retry) => false,
+                };
+                ctx.set_wait_reason_async(None).await?;
+                if interrupted {
+                    break;
+                }
+            }
+            Ok::<_, JobsError>(())
+        }
+        .await;
+        outcome_from(&ctx, res)
+    }
+}
+
+impl TaskExecutor for CombineExecutor {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Combine
+    }
+    fn capabilities(&self) -> TaskCapabilities {
+        TaskCapabilities {
+            supports_pause: false,
+            supports_resume: false,
+            supports_retry: true,
+        }
+    }
+    fn validate_checkpoint(
+        &self,
+        db: &rusqlite::Connection,
+        _manager: &TaskManager,
+        task_id: i64,
+        cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        let expected: String = db.query_row(
+            "SELECT json_object('segment',segment_seq,'inputs',input_factor_ids_json,'config',combine_config_json) FROM study_combine_runs WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        validate_json_cursor(self.kind(), cp, &expected)
+    }
+    async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+        let manager = &ctx.manager;
+        let id = ctx.task.task_id;
+        let mut shutdown = ctx.shutdown.clone();
+        let res = async {
+            if checkpoint.is_none() {
+                let (stage, unit) = initial_stage(self.kind());
+                ctx.update_stage_async(stage, unit).await?;
+            }
+            let mut stop = ctx.control_signal();
+            loop {
+                if shutting_down(&shutdown) || *stop.borrow() != ControlSignal::Run {
+                    break;
+                }
+                let mut retry = manager.inner.retry_signal.subscribe();
+                let run = manager
+                    .blocking(move |m| Ok(m.factor_store().get_study_combine_run(id)?.run))
+                    .await?;
+                let Some(delay) = manager.combine_attempt(run, &mut shutdown).await? else {
+                    break;
+                };
+                ctx.set_wait_reason_async(Some("backoff")).await?;
+                let interrupted = tokio::select! {
+                    _ = sleep(delay) => false,
+                    _ = stop.wait_for(|s| *s != ControlSignal::Run) => true,
+                    _ = shutdown_requested(&mut shutdown) => true,
+                    _ = wait_retry(id, &mut retry) => false,
+                };
+                ctx.set_wait_reason_async(None).await?;
+                if interrupted {
+                    break;
+                }
+            }
+            Ok::<_, JobsError>(())
+        }
+        .await;
+        outcome_from(&ctx, res)
+    }
+}
+
+impl TaskExecutor for GruExecutor {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Gru
+    }
+    fn capabilities(&self) -> TaskCapabilities {
+        TaskCapabilities {
+            supports_pause: false,
+            supports_resume: false,
+            supports_retry: true,
+        }
+    }
+    fn validate_checkpoint(
+        &self,
+        db: &rusqlite::Connection,
+        _manager: &TaskManager,
+        task_id: i64,
+        cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        let expected: String = db.query_row(
+            "SELECT json_object('segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        validate_json_cursor(self.kind(), cp, &expected)
+    }
+    async fn run(&self, ctx: TaskContext, _checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+        let mut shutdown = ctx.shutdown.clone();
+        let res = async {
+            let (stage, unit) = initial_stage(self.kind());
+            ctx.set_stage_unit_async(stage, unit).await?;
+            ctx.manager
+                .run_gru(ctx.task.task_id, &ctx, &mut shutdown)
+                .await
+        }
+        .await;
+        outcome_from(&ctx, res)
+    }
+}
+
+impl TaskExecutor for FactorSetExecutor {
+    fn kind(&self) -> TaskKind {
+        TaskKind::FactorSet
+    }
+    fn capabilities(&self) -> TaskCapabilities {
+        TaskCapabilities {
+            supports_pause: false,
+            supports_resume: false,
+            supports_retry: true,
+        }
+    }
+    fn validate_checkpoint(
+        &self,
+        db: &rusqlite::Connection,
+        _manager: &TaskManager,
+        task_id: i64,
+        cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        let expected: String = db.query_row(FACTOR_SET_INPUTS, [task_id], |r| r.get(0))?;
+        validate_json_cursor(self.kind(), cp, &expected)
+    }
+    async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+        let manager = &ctx.manager;
+        let id = ctx.task.task_id;
+        let mut shutdown = ctx.shutdown.clone();
+        let res = async {
+            if checkpoint.is_none() {
+                let (stage, unit) = initial_stage(self.kind());
+                ctx.update_stage_async(stage, unit).await?;
+                let cursor_json = manager
+                    .blocking(move |m| {
+                        Ok(m.db_pool()
+                            .read()
+                            .query_row(FACTOR_SET_INPUTS, [id], |r| r.get(0))?)
+                    })
+                    .await?;
+                if !ctx
+                    .commit_step_async(TaskCheckpoint {
                         task_id: id,
                         commit_seq: 1,
                         schema_version: 1,
@@ -177,93 +560,207 @@ impl TaskExecutor for Business {
                         artifact_refs: None,
                         cursor_json,
                         updated_at: now(),
-                    },
-                    |_| Ok(()),
-                )? {
+                    })
+                    .await?
+                {
                     return Err(conflict(id));
                 }
             }
-            if self.0 == TaskKind::Backtest {
-                let task = manager.backtest_store().get_backtest_task(id)?;
-                let inputs = backtest_inputs(&task);
-                if let Some(cp) = checkpoint {
-                    if serde_json::from_str::<serde_json::Value>(&cp.cursor_json)? != inputs {
-                        return Err(JobsError::Invalid("backtest inputs changed".into()));
-                    }
-                } else {
-                    ctx.commit_step(
-                        &TaskCheckpoint {
-                            task_id: id,
-                            commit_seq: 1,
-                            schema_version: 1,
-                            snapshot_ref: None,
-                            artifact_refs: None,
-                            cursor_json: inputs.to_string(),
-                            updated_at: now(),
-                        },
-                        |_| Ok(()),
-                    )?;
+            let mut failures = 0;
+            let mut stop = ctx.control_signal();
+            loop {
+                if shutting_down(&shutdown) || *stop.borrow() != ControlSignal::Run {
+                    break;
                 }
-                manager.run_backtest(id, &mut shutdown).await?;
-            } else if self.0 == TaskKind::Gru {
-                manager.run_gru(id, &ctx, &mut shutdown).await?;
-            } else if self.0 == TaskKind::Curation {
-                manager
-                    .run_background(id, checkpoint, &mut shutdown)
-                    .await?;
-            } else if self.0 == TaskKind::FactorEval {
-                manager.run_factor_eval(id, &ctx, &mut shutdown).await?;
-            } else if self.0 == TaskKind::Mining {
-                let job = manager.execution_state(id).await?;
-                manager.run_job_inner(job, shutdown, &ctx).await?;
-            } else {
-                let mut failures = 0;
-                let mut resume = ctx.task.run_epoch > 1;
-                let mut stop = ctx.control_signal();
-                loop {
-                    if shutting_down(&shutdown) || *stop.borrow() != ControlSignal::Run {
-                        break;
-                    }
-                    let mut retry = manager.inner.retry_signal.subscribe();
-                    let delay = match self.0 {
-                        TaskKind::FactorSet => {
-                            manager
-                                .factor_set_attempt(id, &ctx, &mut shutdown, failures)
-                                .await?
-                        }
-                        TaskKind::Seed => manager.seed_attempt(id, resume, &shutdown).await?,
-                        _ => {
-                            let run = manager
-                                .blocking(move |m| {
-                                    Ok(m.factor_store().get_study_combine_run(id)?.run)
-                                })
-                                .await?;
-                            manager.combine_attempt(run, &mut shutdown).await?
-                        }
-                    };
-                    let Some(delay) = delay else { break };
-                    failures += 1;
-                    resume = true;
-                    ctx.set_wait_reason(Some("backoff"))?;
-                    let interrupted = tokio::select! {
-                        _=sleep(delay)=>false,
-                        _=stop.wait_for(|s| *s!=ControlSignal::Run)=>true,
-                        _=shutdown_requested(&mut shutdown)=>true,
-                        _=wait_retry(id,&mut retry)=>false,
-                    };
-                    ctx.set_wait_reason(None)?;
-                    if interrupted {
-                        break;
-                    }
+                let mut retry = manager.inner.retry_signal.subscribe();
+                let Some(delay) = manager
+                    .factor_set_attempt(id, &ctx, &mut shutdown, failures)
+                    .await?
+                else {
+                    break;
+                };
+                failures += 1;
+                ctx.set_wait_reason_async(Some("backoff")).await?;
+                let interrupted = tokio::select! {
+                    _ = sleep(delay) => false,
+                    _ = stop.wait_for(|s| *s != ControlSignal::Run) => true,
+                    _ = shutdown_requested(&mut shutdown) => true,
+                    _ = wait_retry(id, &mut retry) => false,
+                };
+                ctx.set_wait_reason_async(None).await?;
+                if interrupted {
+                    break;
                 }
             }
             Ok::<_, JobsError>(())
-        };
-        match run.await {
-            Err(e) => TaskOutcome::Failed(e.to_string()),
-            Ok(()) if shutting_down(&ctx.shutdown) => TaskOutcome::Interrupted,
-            Ok(()) => TaskOutcome::Completed,
         }
+        .await;
+        outcome_from(&ctx, res)
+    }
+}
+
+impl TaskExecutor for FactorEvalExecutor {
+    fn kind(&self) -> TaskKind {
+        TaskKind::FactorEval
+    }
+    fn capabilities(&self) -> TaskCapabilities {
+        TaskCapabilities {
+            supports_pause: false,
+            supports_resume: false,
+            supports_retry: true,
+        }
+    }
+    fn validate_checkpoint(
+        &self,
+        db: &rusqlite::Connection,
+        _manager: &TaskManager,
+        task_id: i64,
+        cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        let expected: String = db.query_row(
+            "SELECT json_object('segment',segment_seq,'factor_id',factor_id,'target_kind',target_kind) FROM study_factor_eval_tasks WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        validate_json_cursor(self.kind(), cp, &expected)
+    }
+    async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+        let mut shutdown = ctx.shutdown.clone();
+        let res = async {
+            if checkpoint.is_none() {
+                let (stage, unit) = initial_stage(self.kind());
+                ctx.update_stage_async(stage, unit).await?;
+            }
+            ctx.manager
+                .run_factor_eval(ctx.task.task_id, &ctx, &mut shutdown)
+                .await
+        }
+        .await;
+        outcome_from(&ctx, res)
+    }
+}
+
+impl TaskExecutor for BacktestExecutor {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Backtest
+    }
+    fn capabilities(&self) -> TaskCapabilities {
+        TaskCapabilities {
+            supports_pause: false,
+            supports_resume: false,
+            supports_retry: true,
+        }
+    }
+    fn validate_checkpoint(
+        &self,
+        _db: &rusqlite::Connection,
+        manager: &TaskManager,
+        task_id: i64,
+        cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        let cursor = checkpoint_inputs(self.kind(), cp)?;
+        let task = manager.backtest_store().get_backtest_task(task_id)?;
+        if cursor != backtest_inputs(&task) {
+            return Err(JobsError::Invalid("backtest inputs changed".into()));
+        }
+        Ok(())
+    }
+    async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+        let id = ctx.task.task_id;
+        let mut shutdown = ctx.shutdown.clone();
+        let res = async {
+            let (stage, unit) = initial_stage(self.kind());
+            ctx.update_stage_async(stage, unit).await?;
+            let task = ctx
+                .manager
+                .blocking(move |m| Ok(m.backtest_store().get_backtest_task(id)?))
+                .await?;
+            let inputs = backtest_inputs(&task);
+            if let Some(cp) = checkpoint {
+                if serde_json::from_str::<serde_json::Value>(&cp.cursor_json)? != inputs {
+                    return Err(JobsError::Invalid("backtest inputs changed".into()));
+                }
+            } else {
+                ctx.commit_step_async(TaskCheckpoint {
+                    task_id: id,
+                    commit_seq: 1,
+                    schema_version: 1,
+                    snapshot_ref: None,
+                    artifact_refs: None,
+                    cursor_json: inputs.to_string(),
+                    updated_at: now(),
+                })
+                .await?;
+            }
+            ctx.manager.run_backtest(id, &mut shutdown).await
+        }
+        .await;
+        outcome_from(&ctx, res)
+    }
+}
+
+impl TaskExecutor for SegmentEvalExecutor {
+    fn kind(&self) -> TaskKind {
+        TaskKind::SegmentEval
+    }
+    fn capabilities(&self) -> TaskCapabilities {
+        TaskCapabilities {
+            supports_pause: false,
+            supports_resume: false,
+            supports_retry: true,
+        }
+    }
+    fn validate_checkpoint(
+        &self,
+        db: &rusqlite::Connection,
+        _manager: &TaskManager,
+        task_id: i64,
+        cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        let expected: String = db.query_row(
+            "SELECT json_object('study_id',study_id,'segment_seq',segment_seq,'factor_ids',json(factor_ids_json)) FROM study_segment_eval_tasks WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        validate_json_cursor(self.kind(), cp, &expected)
+    }
+    async fn run(&self, ctx: TaskContext, _checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+        let manager = &ctx.manager;
+        let id = ctx.task.task_id;
+        let mut shutdown = ctx.shutdown.clone();
+        let res = async {
+            let (stage, unit) = initial_stage(self.kind());
+            ctx.set_stage_unit_async(stage, unit).await?;
+            let mut failures = 0;
+            let mut stop = ctx.control_signal();
+            loop {
+                if shutting_down(&shutdown) || *stop.borrow() != ControlSignal::Run {
+                    break;
+                }
+                let mut retry = manager.inner.retry_signal.subscribe();
+                let Some(delay) = manager
+                    .segment_eval_attempt(id, &ctx, &mut shutdown, failures)
+                    .await?
+                else {
+                    break;
+                };
+                failures += 1;
+                ctx.set_wait_reason_async(Some("backoff")).await?;
+                let interrupted = tokio::select! {
+                    _ = sleep(delay) => false,
+                    _ = stop.wait_for(|s| *s != ControlSignal::Run) => true,
+                    _ = shutdown_requested(&mut shutdown) => true,
+                    _ = wait_retry(id, &mut retry) => false,
+                };
+                ctx.set_wait_reason_async(None).await?;
+                if interrupted {
+                    break;
+                }
+            }
+            Ok::<_, JobsError>(())
+        }
+        .await;
+        outcome_from(&ctx, res)
     }
 }
 
@@ -310,14 +807,10 @@ impl TaskManager {
                 }
             });
         }
-        self.inner.cancellation.send_replace(());
         self.inner.cluster.changed();
     }
     pub(super) fn cancel_current(&self, id: i64) -> Result<TaskRecord> {
         self.change(id, None, Cancelling)
-    }
-    pub(super) fn pause_current(&self, id: i64) -> Result<TaskRecord> {
-        self.change(id, None, Pausing)
     }
     fn change(&self, id: i64, expected: Option<i64>, action: TaskStatus) -> Result<TaskRecord> {
         self.change_with_snapshot(id, expected, action, |_, _| Ok(()))
@@ -339,13 +832,17 @@ impl TaskManager {
             if expected.is_some_and(|v|v!=version) {
                 return Err(conflict(id));
             }
-            let caps = Business(task.kind).capabilities();
+            let caps = capabilities_for(task.kind);
             let next = match (task.status, action) {
-(Queued,Pausing) if caps.supports_pause=>{
-                    tx.execute("UPDATE tasks SET status='paused',state_version=state_version+1,updated_at=? WHERE task_id=? AND state_version=? AND status='queued'",params![now(),id,version])?;
-                    let updated = current(tx,id)?;
+                (Queued, Pausing) if caps.supports_pause => {
+                    tx.execute(
+                        "UPDATE tasks SET status='paused',stage='已暂停',state_version=state_version+1,updated_at=?
+                         WHERE task_id=? AND state_version=? AND status='queued'",
+                        params![now(), id, version],
+                    )?;
+                    let updated = current(tx, id)?;
                     let snap = read(tx, &updated)?;
-                    return Ok((updated, snap))
+                    return Ok((updated, snap));
                 }
                 (Running, Pausing) if caps.supports_pause => Pausing,
                 (Paused, Queued) if caps.supports_resume => Queued,
@@ -359,19 +856,33 @@ impl TaskManager {
                 }
                 _ => return Err(conflict(id)),
             };
+            let stamp = now();
             if task.kind == TaskKind::Mining && matches!(next, Cancelled | Cancelling) {
                 tx.execute(
-                    "UPDATE jobs SET stop_reason='user_stopped' WHERE task_id=?",
-                    [id],
+                    "UPDATE tasks SET stop_reason='user_stopped', updated_at=?1 WHERE task_id=?2",
+                    params![&stamp, id],
                 )?;
             }
-            let updated = TaskStore::transition_task_state_in(
-                tx,
-                id,
-                version,
-                next,
-                &now(),
-            )?;
+            let updated = TaskStore::transition_task_state_in(tx, id, version, next, &stamp)?;
+            if next == Cancelled {
+                match task.kind {
+                    TaskKind::Curation => {
+                        FactorStore::fail_curation_run_for_task_in(tx, id, "cancelled")?;
+                    }
+                    TaskKind::Seed => {
+                        tx.execute(
+                            "UPDATE tasks SET stage='cancelled', updated_at=?1 WHERE task_id=?2",
+                            params![&stamp, id],
+                        )?;
+                        tx.execute(
+                            "UPDATE factor_curation_runs SET status='failed',error_message='seed interrupted',finished_at=?1
+                             WHERE seed_run_id=?2 AND status='running'",
+                            params![&stamp, id],
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
             let snap = read(tx, &updated)?;
             Ok((updated, snap))
         })?;
@@ -431,8 +942,8 @@ impl TaskManager {
             let paths=tx.prepare("SELECT j.task_id FROM jobs j JOIN tasks t USING(task_id) WHERE t.status='running'")?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let stamp=now();
             tx.execute("UPDATE factor_curation_runs SET status='failed',error_message='interrupted by restart',finished_at=? WHERE status='running'",[&stamp])?;
-            tx.execute("UPDATE jobs SET current_pid=NULL WHERE current_pid IS NOT NULL",[])?;
             tx.execute("UPDATE tasks SET run_epoch=run_epoch+1,state_version=state_version+1,updated_at=?1,wait_reason=NULL,wait_started_at=NULL,
+               stage=CASE status WHEN 'pausing' THEN '已暂停' ELSE stage END,
                finished_at=CASE WHEN status='cancelling' THEN ?1 END,
                status=CASE status WHEN 'pausing' THEN 'paused' WHEN 'cancelling' THEN 'cancelled' ELSE 'queued' END
                WHERE status IN ('running','pausing','cancelling')",[&stamp])?;
@@ -485,7 +996,6 @@ impl TaskManager {
         standalone: bool,
     ) -> Result<()> {
         let mut tasks = JoinSet::new();
-        let mut segment = None;
         let result: Result<()> = 'scheduler: loop {
             while !shutting_down(&shutdown) {
                 let task = match self.blocking(|m| m.claim()).await {
@@ -501,7 +1011,21 @@ impl TaskManager {
                 };
                 let id = task.task_id;
                 let (send, rx) = watch::channel(ControlSignal::Run);
-                self.inner.active.lock().unwrap().insert(id, send);
+                self.inner.active.lock().unwrap().insert(id, send.clone());
+                // Re-read status after registering signal to close claim-to-register race.
+                let post_claim_status = self
+                    .blocking(move |m| Ok(m.task(id)?.status))
+                    .await
+                    .unwrap_or(task.status);
+                match post_claim_status {
+                    Cancelling | Cancelled => {
+                        send.send_replace(ControlSignal::Cancel);
+                    }
+                    Pausing | Paused => {
+                        send.send_replace(ControlSignal::Pause);
+                    }
+                    _ => {}
+                }
                 let scoped = Self {
                     inner: self.inner.clone(),
                     store: self.store.scoped(id, task.run_epoch),
@@ -534,45 +1058,47 @@ impl TaskManager {
             if shutting_down(&shutdown) {
                 break Ok(());
             }
-            let mut deadline = None;
-            if segment.is_none() && !self.inner.pending_segment_evals.lock().unwrap().is_empty() {
-                let next = self
-                    .factor_store()
-                    .list_active_study_combine_runs()?
-                    .iter()
-                    .map(|r| r.id)
-                    .min();
-                let (ready, at) = self.ready_segment(Instant::now(), next);
-                if let Some(key) = ready {
-                    let m = self.clone();
-                    let mut stop = shutdown.clone();
-                    segment = Some(tokio::spawn(async move {
-                        m.evaluate_segment(key, &mut stop).await;
-                    }));
-                } else {
-                    deadline = at.filter(|at| *at > Instant::now());
-                }
-            }
-            if standalone && tasks.is_empty() && segment.is_none() && deadline.is_none() {
+            if standalone && tasks.is_empty() {
                 break Ok(());
             }
+            let poll = if tasks.is_empty() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(100)
+            };
             tokio::select! {
                 _=shutdown_requested(&mut shutdown)=>break Ok(()),
                 _=self.inner.wake.notified()=>{},
                 Some(result)=tasks.join_next()=>report_task(result),
-                result=async{segment.as_mut().unwrap().await},if segment.is_some()=>{report_task(result);segment=None;},
-                _=wait_deadline(deadline),if deadline.is_some()=>{},
-                _=sleep(Duration::from_secs(2))=>{}
+                _=sleep(poll)=>{
+                    if !tasks.is_empty() {
+                        let _ = self.blocking(|m| m.sync_active_control_signals()).await;
+                    }
+                }
             }
         };
         self.inner.cluster.changed();
         while let Some(result) = tasks.join_next().await {
             report_task(result);
         }
-        if let Some(handle) = segment {
-            report_task(handle.await);
-        }
         result
+    }
+    fn sync_active_control_signals(&self) -> Result<()> {
+        let ids: Vec<i64> = self.inner.active.lock().unwrap().keys().copied().collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for id in ids {
+            let Ok(row) = self.task(id) else {
+                continue;
+            };
+            match row.status {
+                Cancelling | Cancelled => self.signal(id, ControlSignal::Cancel),
+                Pausing | Paused => self.signal(id, ControlSignal::Pause),
+                _ => {}
+            }
+        }
+        Ok(())
     }
     fn finish(&self, task: &TaskRecord, outcome: TaskOutcome, elapsed: i64) -> Result<()> {
         let id = task.task_id;
@@ -590,6 +1116,15 @@ impl TaskManager {
                 Cancelling => Cancelled,
                 Pausing => Paused,
                 Running => match outcome {
+                    TaskOutcome::Interrupted if task.kind == TaskKind::Curation => {
+                        tx.execute(
+                            "UPDATE tasks SET status='queued', stage='服务重启待自动续跑',
+                             state_version=state_version+1, wait_reason=NULL, wait_started_at=NULL,
+                             updated_at=?1 WHERE task_id=?2 AND state_version=?3",
+                            params![now(), id, row.state_version],
+                        )?;
+                        return Ok(());
+                    }
                     TaskOutcome::Interrupted => return Ok(()),
                     TaskOutcome::Completed => Completed,
                     TaskOutcome::Failed(msg) => {
@@ -602,12 +1137,38 @@ impl TaskManager {
                 },
                 _ => return Ok(()),
             };
-            TaskStore::transition_task_state_in(tx, id, row.state_version, next, &now())?;
-            if task.kind == TaskKind::Mining {
-                tx.execute(
-                    "UPDATE jobs SET current_pid=NULL WHERE task_id=? AND current_pid IS NOT NULL",
-                    [id],
-                )?;
+            let stamp = now();
+            TaskStore::transition_task_state_in(tx, id, row.state_version, next, &stamp)?;
+            match (task.kind, next) {
+                (TaskKind::Curation, Paused) => {
+                    tx.execute(
+                        "UPDATE tasks SET stage='已暂停', updated_at=?1 WHERE task_id=?2",
+                        params![&stamp, id],
+                    )?;
+                }
+                (TaskKind::Curation, Cancelled | Failed) => {
+                    let msg = if next == Cancelled { "cancelled" } else { "failed" };
+                    FactorStore::fail_curation_run_for_task_in(tx, id, msg)?;
+                }
+                (TaskKind::Seed, Cancelled) => {
+                    tx.execute(
+                        "UPDATE tasks SET stage='cancelled', updated_at=?1 WHERE task_id=?2",
+                        params![&stamp, id],
+                    )?;
+                    tx.execute(
+                        "UPDATE factor_curation_runs SET status='failed',error_message='seed interrupted',finished_at=?1
+                         WHERE seed_run_id=?2 AND status='running'",
+                        params![&stamp, id],
+                    )?;
+                }
+                (TaskKind::Seed, Failed) => {
+                    tx.execute(
+                        "UPDATE factor_curation_runs SET status='failed',error_message='seed failed',finished_at=?1
+                         WHERE seed_run_id=?2 AND status='running'",
+                        params![&stamp, id],
+                    )?;
+                }
+                _ => {}
             }
             Ok(())
         })
@@ -623,27 +1184,7 @@ impl TaskContext {
             let cp=db.query_row("SELECT * FROM task_checkpoints WHERE task_id=?",[id],TaskCheckpoint::from_row).optional()?;
             if let Some(c)=&cp {
                 validate_checkpoint(m.layout(),c)?;
-                let cursor=checkpoint_inputs(state.kind,c)?;
-                let matches_input=match state.kind {
-                    TaskKind::FactorSet=>db.query_row(FACTOR_SET_INPUTS,[id],|r|r.get(0))?,
-                    TaskKind::Gru=>db.query_row("SELECT json_object('segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",[id],|r|r.get(0))?,
-                    TaskKind::Mining=>db.query_row("SELECT json_object('run',current_run_id,'rounds',total_rounds,'waves',waves_completed) FROM jobs WHERE task_id=?",[id],|r|r.get::<_,String>(0))?,
-                    TaskKind::Combine=>db.query_row("SELECT json_object('segment',segment_seq,'inputs',input_factor_ids_json,'config',combine_config_json) FROM study_combine_runs WHERE task_id=?",[id],|r|r.get(0))?,
-                    TaskKind::Seed=>db.query_row("SELECT json_object('segment',segment_seq,'phase',phase,'evaluated',evaluated_count,'total',candidates_total) FROM study_seed_runs WHERE task_id=?",[id],|r|r.get(0))?,
-                    TaskKind::Curation=>db.query_row("SELECT checkpoint_json FROM background_tasks WHERE task_id=?",[id],|r|r.get(0))?,
-                    TaskKind::FactorEval=>db.query_row("SELECT json_object('segment',segment_seq,'factor_id',factor_id,'target_kind',target_kind) FROM study_factor_eval_tasks WHERE task_id=?",[id],|r|r.get(0))?,
-                    TaskKind::Backtest=>{
-                        drop(db);
-                        let task=m.backtest_store().get_backtest_task(id)?;
-                        if cursor!=backtest_inputs(&task){
-                            return Err(JobsError::Invalid("backtest inputs changed".into()));
-                        }
-                        return Ok(cp);
-                    }
-                };
-                if cursor!=serde_json::from_str::<serde_json::Value>(&matches_input)?{
-                    return Err(JobsError::Invalid("checkpoint does not match committed task inputs".into()))
-                }
+                validate_task_checkpoint(state.kind,&db,&m,id,c)?;
             }
             if state.kind==TaskKind::Mining && db.prepare("SELECT 1 FROM mining_requests WHERE task_id=? AND response_json IS NULL AND reconcile_status='pending'")?.exists([id])?{
                 return Err(JobsError::Conflict("unconfirmed LLM request requires manual reconciliation".into()))
@@ -651,7 +1192,7 @@ impl TaskContext {
             Ok(cp)
         }).await;
         match cp {
-            Ok(checkpoint) => Business(self.task.kind).run(self, checkpoint).await,
+            Ok(checkpoint) => run_executor(self, checkpoint).await,
             Err(e) => TaskOutcome::Failed(e.to_string()),
         }
     }
@@ -727,17 +1268,22 @@ pub(crate) fn initial_checkpoint_cursor_in(
             |r| r.get(0),
         ),
         TaskKind::Seed => tx.query_row(
-            "SELECT json_object('segment',segment_seq,'phase',phase,'evaluated',evaluated_count,'total',candidates_total) FROM study_seed_runs WHERE task_id=?",
+            "SELECT json_object('segment',r.segment_seq,'phase',t.stage,'evaluated',t.progress_done,'total',coalesce(t.progress_total,0)) FROM study_seed_runs r JOIN tasks t USING(task_id) WHERE r.task_id=?",
             [task_id],
             |r| r.get(0),
         ),
         TaskKind::Curation => tx.query_row(
-            "SELECT checkpoint_json FROM background_tasks WHERE task_id=?",
+            "SELECT coalesce((SELECT cursor_json FROM task_checkpoints WHERE task_id=?1),'{}')",
             [task_id],
             |r| r.get(0),
         ),
         TaskKind::FactorEval => tx.query_row(
             "SELECT json_object('segment',segment_seq,'factor_id',factor_id,'target_kind',target_kind) FROM study_factor_eval_tasks WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        ),
+        TaskKind::SegmentEval => tx.query_row(
+            "SELECT json_object('study_id',study_id,'segment_seq',segment_seq,'factor_ids',json(factor_ids_json)) FROM study_segment_eval_tasks WHERE task_id=?",
             [task_id],
             |r| r.get(0),
         ),
@@ -754,15 +1300,24 @@ pub(crate) fn initial_checkpoint_cursor_in(
 impl TaskManager {
     pub(super) async fn wait_control(&self, id: i64) -> Result<()> {
         let mut updates = self.inner.bt_changes.subscribe();
-        while matches!(self.task(id)?.status, Cancelling | Pausing) {
-            if !self.inner.active.lock().unwrap().contains_key(&id)
-                && let Ok(_guard) = self.inner.scheduler.try_lock()
-            {
-                let row = self.task(id)?;
-                self.finish(&row, TaskOutcome::Interrupted, 0)?;
+        loop {
+            let status = self.blocking(move |m| Ok(m.task(id)?.status)).await?;
+            if !matches!(status, Cancelling | Pausing) {
                 break;
             }
-            if updates.changed().await.is_err() {
+            let finalized = self
+                .blocking(move |m| {
+                    if !m.inner.active.lock().unwrap().contains_key(&id)
+                        && let Ok(_guard) = m.inner.scheduler.try_lock()
+                    {
+                        let row = m.task(id)?;
+                        m.finish(&row, TaskOutcome::Interrupted, 0)?;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })
+                .await?;
+            if finalized || updates.changed().await.is_err() {
                 break;
             }
         }
@@ -871,16 +1426,6 @@ impl TaskManager {
                         params![stamp, task_id, task.state_version],
                     )?;
                     tx.execute(
-                        "UPDATE jobs
-                         SET status = 'queued',
-                             error_message = NULL,
-                             stop_reason = NULL,
-                             finished_at = NULL,
-                             updated_at = ?1
-                         WHERE task_id = ?2",
-                        params![stamp, task_id],
-                    )?;
-                    tx.execute(
                         "INSERT INTO task_events(task_id, run_epoch, event_kind, from_status, to_status, created_at)
                          VALUES (?1, ?2, 'llm_reconcile_discard_and_resume', ?3, 'queued', ?4)",
                         params![task_id, task.run_epoch, task.status, stamp],
@@ -896,15 +1441,6 @@ impl TaskManager {
                              updated_at = ?1
                          WHERE task_id = ?2 AND state_version = ?3",
                         params![stamp, task_id, task.state_version],
-                    )?;
-                    tx.execute(
-                        "UPDATE jobs
-                         SET status = 'cancelled',
-                             stop_reason = 'user_stopped',
-                             finished_at = coalesce(finished_at, ?1),
-                             updated_at = ?1
-                         WHERE task_id = ?2",
-                        params![stamp, task_id],
                     )?;
                     tx.execute(
                         "INSERT INTO task_events(task_id, run_epoch, event_kind, from_status, to_status, created_at)
@@ -980,9 +1516,9 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
             }
             let sql=match old.kind{
                 TaskKind::Gru=>{
-                    tx.execute("UPDATE tasks SET progress_unit='试验' WHERE task_id=?",[new])?;
-                    Some("INSERT INTO gru_mining_runs(task_id,study_id,segment_seq,config_hash,config_toml,status,trials_total,started_at,updated_at)
-                          SELECT ?1,study_id,segment_seq,config_hash,config_toml,'queued',trials_total,?2,?2 FROM gru_mining_runs WHERE task_id=?3")
+                    tx.execute("UPDATE tasks SET progress_unit='试验', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
+                    Some("INSERT INTO gru_mining_runs(task_id,study_id,segment_seq,config_hash,config_toml,trials_total,total_accepted)
+                          SELECT ?1,study_id,segment_seq,config_hash,config_toml,trials_total,0 FROM gru_mining_runs WHERE task_id=?3")
                 }
                 TaskKind::FactorSet=>{
                     if tx.execute("INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
@@ -1000,49 +1536,108 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
                     None
                 }
                 TaskKind::Mining=>{
-                    tx.execute("INSERT INTO jobs(task_id,title,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,created_at,updated_at,model_id,reasoning_effort,study_id,config_toml)
-                    SELECT ?1,title,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,?2,?2,model_id,reasoning_effort,study_id,config_toml FROM jobs WHERE task_id=?3",params![new,stamp,id])?;
+                    tx.execute("UPDATE tasks SET progress_unit='轮' WHERE task_id=?",[new])?;
+                    tx.execute("INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,study_id,config_toml)
+                    SELECT ?1,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,study_id,config_toml FROM jobs WHERE task_id=?3",params![new,stamp,id])?;
                     None
                 }
                 TaskKind::Curation=>{
-                    if tx.prepare("SELECT 1 FROM background_tasks WHERE status IN ('queued','running','pausing','paused','cancelling') UNION ALL SELECT 1 FROM factor_curation_runs WHERE status='running'")?.exists([])?{return Err(conflict(id))}
-                    Some("INSERT INTO background_tasks(task_id,kind,title,status,stage,params_json,summary_json,created_at,updated_at)
-                          SELECT ?1,kind,title,'queued','排队等待执行',params_json,json_object('mode',json_extract(summary_json,'$.mode'),'kept_count',0,'dup_count',0,'low_quality_count',0,'detail',json('{}')),?2,?2 FROM background_tasks WHERE task_id=?3")
+                    if tx.prepare("SELECT 1 FROM tasks WHERE kind='curation' AND status IN ('queued','running','pausing','paused','cancelling') UNION ALL SELECT 1 FROM factor_curation_runs WHERE status='running'")?.exists([])?{return Err(conflict(id))}
+                    tx.execute("UPDATE tasks SET stage='排队等待执行',progress_unit='因子' WHERE task_id=?",[new])?;
+                    Some("INSERT INTO curation_tasks(task_id,params_json,summary_json,active_ms)
+                          SELECT ?1,params_json,json_object('mode',json_extract(summary_json,'$.mode'),'kept_count',0,'dup_count',0,'low_quality_count',0,'detail',json('{}')),0 FROM curation_tasks WHERE task_id=?3")
                 }
-                TaskKind::Seed=>Some("INSERT INTO study_seed_runs(task_id,study_id,segment_seq,status,options_json,created_at,updated_at)
-                    SELECT ?1,study_id,segment_seq,'queued',options_json,?2,?2 FROM study_seed_runs WHERE task_id=?3"),
+                TaskKind::Seed=>{
+                    tx.execute("UPDATE tasks SET stage='queued',progress_unit='因子' WHERE task_id=?",[new])?;
+                    Some("INSERT INTO study_seed_runs(task_id,study_id,segment_seq,options_json)
+                    SELECT ?1,study_id,segment_seq,options_json FROM study_seed_runs WHERE task_id=?3")
+                }
                 TaskKind::Combine=>{
                     let orig_name = FactorStore::prepare_combine_retry_in(tx, id)?;
                     let resolved_name=match orig_name.as_deref(){
                         Some(name)=>Some(resolve_retry_name(tx,name,|db,candidate|{
-                            Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM factors WHERE name=?1) OR EXISTS(SELECT 1 FROM study_combine_runs WHERE target_name=?1 AND status IN ('queued','running'))",[candidate],|r|r.get(0))?)
+                            Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM factors WHERE name=?1) OR EXISTS(SELECT 1 FROM study_combine_runs r JOIN tasks t ON t.task_id=r.task_id WHERE r.target_name=?1 AND t.status IN ('queued','running','pausing','paused'))",[candidate],|r|r.get(0))?)
                         })?),
                         None=>None,
                     };
                     if let (Some(orig),Some(next))=(orig_name.as_deref(),resolved_name.as_deref()) && orig!=next {
                         tx.execute("UPDATE tasks SET title=?1 WHERE task_id=?2",params![old.title.replace(orig,next),new])?;
                     }
-                    if tx.execute("INSERT INTO study_combine_runs(task_id,study_id,segment_seq,status,target_name,description,base_factor_id,input_factor_ids_json,combine_config_json,created_at,updated_at,factor_set_id)
-                        SELECT ?1,study_id,segment_seq,'queued',?4,description,base_factor_id,input_factor_ids_json,combine_config_json,?2,?2,factor_set_id FROM study_combine_runs WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
+                    tx.execute("UPDATE tasks SET progress_unit='折' WHERE task_id=?",[new])?;
+                    if tx.execute("INSERT INTO study_combine_runs(task_id,study_id,segment_seq,target_name,description,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id)
+                        SELECT ?1,study_id,segment_seq,?4,description,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id FROM study_combine_runs WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
                     None
                 }
                 TaskKind::Backtest=>{
                     let orig_name:Option<String>=tx.query_row("SELECT name FROM backtest_tasks WHERE task_id=?",[id],|r|r.get(0)).optional()?.flatten();
                     let resolved_name=match orig_name.as_deref(){
                         Some(name)=>Some(resolve_retry_name(tx,name,|db,candidate|{
-                            Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM backtest_runs WHERE name=?1) OR EXISTS(SELECT 1 FROM backtest_tasks WHERE name=?1 AND status IN ('queued','running'))",[candidate],|r|r.get(0))?)
+                            Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM backtest_runs WHERE name=?1) OR EXISTS(SELECT 1 FROM backtest_tasks bt JOIN tasks t ON t.task_id=bt.task_id WHERE bt.name=?1 AND t.status IN ('queued','running','pausing','paused'))",[candidate],|r|r.get(0))?)
                         })?),
                         None=>None,
                     };
                     if let (Some(orig),Some(next))=(orig_name.as_deref(),resolved_name.as_deref()) && orig!=next {
                         tx.execute("UPDATE tasks SET title=?1 WHERE task_id=?2",params![old.title.replace(orig,next),new])?;
                     }
-                    if tx.execute("INSERT INTO backtest_tasks(task_id,study_id,segment_seq,name,strategy_id,strategy_build_id,status,request_json,created_at,updated_at)
-                        SELECT ?1,study_id,segment_seq,?4,strategy_id,strategy_build_id,'queued',request_json,?2,?2 FROM backtest_tasks WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
+                    tx.execute("UPDATE tasks SET progress_unit='交易日' WHERE task_id=?",[new])?;
+                    if tx.execute("INSERT INTO backtest_tasks(task_id,study_id,segment_seq,name,strategy_id,strategy_build_id,request_json)
+                        SELECT ?1,study_id,segment_seq,?4,strategy_id,strategy_build_id,request_json FROM backtest_tasks WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
                     None
                 }
                 TaskKind::FactorEval=>Some("INSERT INTO study_factor_eval_tasks(task_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
                     SELECT ?1,study_id,segment_seq,factor_id,target_kind,request_json,?2,?2 FROM study_factor_eval_tasks WHERE task_id=?3"),
+                TaskKind::SegmentEval=>{
+                    let (study_id, segment_seq, raw_ids): (i64, i32, String) = tx.query_row(
+                        "SELECT study_id, segment_seq, factor_ids_json FROM study_segment_eval_tasks WHERE task_id=?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                    let study = FactorStore::resolve_study_in(tx, Some(&study_id.to_string()))?;
+                    if study.status != StudyStatus::Active || segment_seq > study.current_segment_seq {
+                        return Err(conflict(id));
+                    }
+                    let dup_active: bool = tx
+                        .prepare(
+                            "SELECT 1 FROM study_segment_eval_tasks se
+                             INNER JOIN tasks t ON t.task_id=se.task_id
+                             WHERE se.study_id=?1 AND se.segment_seq=?2
+                               AND t.status IN ('queued','running','pausing','paused','cancelling')",
+                        )?
+                        .exists(params![study_id, segment_seq])?;
+                    if dup_active {
+                        return Err(conflict(id));
+                    }
+                    let pending_ids: Vec<i64> = tx
+                        .prepare(
+                            "SELECT CAST(j.value AS INTEGER) FROM json_each(?1) j
+                             WHERE NOT EXISTS(
+                                 SELECT 1 FROM study_segment_evals sse
+                                 WHERE sse.study_id=?2 AND sse.segment_seq=?3
+                                   AND sse.factor_id=CAST(j.value AS INTEGER)
+                             )
+                             ORDER BY CAST(j.value AS INTEGER)",
+                        )?
+                        .query_map(params![raw_ids, study_id, segment_seq], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    if pending_ids.is_empty() {
+                        return Err(conflict(id));
+                    }
+                    let after_combine: i64 = tx.query_row(
+                        "SELECT coalesce(max(task_id), 0) FROM study_combine_runs WHERE study_id=?1",
+                        [study_id],
+                        |r| r.get(0),
+                    )?;
+                    tx.execute(
+                        "UPDATE tasks SET stage='样本段补评', progress_total=?1, progress_unit='模型' WHERE task_id=?2",
+                        params![pending_ids.len() as i64, new],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO study_segment_eval_tasks(task_id, study_id, segment_seq, after_combine_task_id, factor_ids_json, consecutive_failures)
+                         VALUES(?1, ?2, ?3, ?4, ?5, 0)",
+                        params![new, study_id, segment_seq, after_combine, serde_json::to_string(&pending_ids)?],
+                    )?;
+                    None
+                }
             };
             if let Some(sql)=sql && tx.execute(sql,params![new,stamp,id])?!=1{return Err(conflict(id))}
             if old.kind==TaskKind::Mining && !tx.prepare("SELECT 1 FROM jobs WHERE task_id=?")?.exists([new])?{return Err(conflict(id))}

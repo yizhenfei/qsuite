@@ -87,6 +87,22 @@ pub trait FactorResearchExt {
         blobs_dir: &Path,
         stop: Option<&AtomicBool>,
     ) -> Result<usize>;
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_frozen_lgbm_on_segment_with_backend(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+        frozen_ids: &[i64],
+        backend: &mut dyn KernelBackend,
+        blobs_dir: &Path,
+        stop: Option<&AtomicBool>,
+        on_model: &mut dyn FnMut(
+            i64,
+            usize,
+            usize,
+            &qsuite_factor_types::eval::FactorEvalReport,
+        ) -> Result<bool>,
+    ) -> Result<usize>;
     fn evaluate_accepted_lgbm_on_segment(
         &self,
         study_id: i64,
@@ -222,6 +238,32 @@ impl FactorResearchExt for FactorStore {
             backend,
             blobs_dir,
             stop,
+        )
+    }
+    fn evaluate_frozen_lgbm_on_segment_with_backend(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+        frozen_ids: &[i64],
+        backend: &mut dyn KernelBackend,
+        blobs_dir: &Path,
+        stop: Option<&AtomicBool>,
+        on_model: &mut dyn FnMut(
+            i64,
+            usize,
+            usize,
+            &qsuite_factor_types::eval::FactorEvalReport,
+        ) -> Result<bool>,
+    ) -> Result<usize> {
+        combine::evaluate_frozen_lgbm_on_segment_with_backend(
+            self,
+            study_id,
+            segment_seq,
+            Some(frozen_ids),
+            backend,
+            blobs_dir,
+            stop,
+            on_model,
         )
     }
     fn execute_study_combine_run(

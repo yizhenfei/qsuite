@@ -81,10 +81,8 @@ struct Inner {
     recovered: std::sync::atomic::AtomicUsize,
     bt_changes: watch::Sender<()>,
     compile_lock: tokio::sync::Mutex<()>,
-    pending_segment_evals: Mutex<combine_runs::SegmentEvalQueue>,
     combine_changed: Notify,
     seed_shutdown: watch::Sender<bool>,
-    cancellation: watch::Sender<()>,
     retry_seq: std::sync::atomic::AtomicU64,
     retry_signal: watch::Sender<(i64, u64)>,
     sync_lock: Mutex<()>,
@@ -274,7 +272,6 @@ pub struct ServiceStatus {
     pub online_remote_workers: usize,
     pub total_compute_threads: usize,
     pub running_jobs: u64,
-    pub active_background_tasks: u64,
     pub pending_maintenance_events: u64,
     pub pending_pricing_changes: u64,
     pub qworker_available: bool,
@@ -472,10 +469,8 @@ impl JobManager {
                 recovered: Default::default(),
                 bt_changes: watch::channel(()).0,
                 compile_lock: Default::default(),
-                pending_segment_evals: Default::default(),
                 combine_changed: Notify::new(),
                 seed_shutdown: watch::channel(false).0,
-                cancellation: watch::channel(()).0,
                 retry_seq: std::sync::atomic::AtomicU64::new(0),
                 retry_signal: watch::channel((0, 0)).0,
                 sync_lock: Mutex::new(()),
@@ -875,8 +870,6 @@ impl JobManager {
             version: env!("CARGO_PKG_VERSION"),
             uptime_secs: self.inner.started.elapsed().as_secs(),
             running_jobs: job_counts[&JobStatus::Running],
-            active_background_tasks: self.store().active_background_tasks()?
-                + self.backtest_store().count_active_backtest_tasks()? as u64,
             job_counts,
             max_concurrent_jobs: cluster.cluster_max_concurrent_jobs,
             local_max_concurrent_jobs: cluster.local_max_concurrent_jobs,
@@ -1070,29 +1063,27 @@ impl JobManager {
         &self,
         target: &str,
     ) -> std::result::Result<StudyRecord, FactorStoreError> {
-        let (advanced, cancelled, bt_ids) = self.db_pool().write_tx(|tx| {
+        let (advanced, bt_ids) = self.db_pool().write_tx(|tx| {
             let study_id = FactorStore::resolve_study_in(tx, Some(target))?.id;
-            let bt_ids = qsuite_backtest_store::BacktestStore::cancel_active_backtest_tasks_in(
-                tx,
-                study_id,
-                "课题阶段推进或状态变更，自动取消在途回测",
-            )
-            .map_err(|e| jobs_err_to_factor_store_err(e.into()))?;
+            let bt_ids: Vec<i64> = tx
+                .prepare(
+                    "SELECT bt.task_id FROM backtest_tasks bt
+                     INNER JOIN tasks t ON t.task_id = bt.task_id
+                     WHERE bt.study_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+                )?
+                .query_map([study_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
             let advanced = FactorStore::advance_study_in(tx, target)?;
-            let cancelled = Store::cancel_study_jobs_in(tx, advanced.id)
-                .map_err(jobs_err_to_factor_store_err)?;
-            Ok::<_, FactorStoreError>((advanced, cancelled, bt_ids))
+            Ok::<_, FactorStoreError>((advanced, bt_ids))
         })?;
         self.signal_backtest_cancellation(&bt_ids);
-        if !cancelled.is_empty() {
-            self.inner.cancellation.send_replace(());
-        }
+        self.signal_cancelled(advanced.id)
+            .map_err(jobs_err_to_factor_store_err)?;
         self.stop_cancelled_combine_tasks(advanced.id)
             .map_err(jobs_err_to_factor_store_err)?;
         self.stop_cancelled_seed_tasks(advanced.id)
             .map_err(jobs_err_to_factor_store_err)?;
-        self.enqueue_post_advance_lgbm_eval(advanced.id, advanced.current_segment_seq)
-            .map_err(jobs_err_to_factor_store_err)?;
+        self.wake_tasks();
         Ok(advanced)
     }
 
@@ -1101,39 +1092,26 @@ impl JobManager {
         target: &str,
         input: UpdateStudyInput<'_>,
     ) -> std::result::Result<StudyRecord, FactorStoreError> {
-        let (updated, cancelled, bt_ids) = self.db_pool().write_tx(|tx| {
+        let closing = input
+            .status
+            .is_some_and(|status| status != StudyStatus::Active);
+        let (updated, bt_ids) = self.db_pool().write_tx(|tx| {
             let study_id = FactorStore::resolve_study_in(tx, Some(target))?.id;
-            let bt_ids = if input
-                .status
-                .is_some_and(|status| status != StudyStatus::Active)
-            {
-                qsuite_backtest_store::BacktestStore::cancel_active_backtest_tasks_in(
-                    tx,
-                    study_id,
-                    "课题阶段推进或状态变更，自动取消在途回测",
-                )
-                .map_err(|e| jobs_err_to_factor_store_err(e.into()))?
+            let bt_ids: Vec<i64> = if closing {
+                tx.prepare(
+                    "SELECT bt.task_id FROM backtest_tasks bt
+                     INNER JOIN tasks t ON t.task_id = bt.task_id
+                     WHERE bt.study_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+                )?
+                .query_map([study_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
             } else {
                 Vec::new()
             };
             let updated = FactorStore::update_study_in(tx, target, input)?;
-            let cancelled = if input
-                .status
-                .is_some_and(|status| status != StudyStatus::Active)
-            {
-                Store::cancel_study_jobs_in(tx, updated.id).map_err(jobs_err_to_factor_store_err)?
-            } else {
-                Vec::new()
-            };
-            Ok::<_, FactorStoreError>((updated, cancelled, bt_ids))
+            Ok::<_, FactorStoreError>((updated, bt_ids))
         })?;
         self.signal_backtest_cancellation(&bt_ids);
-        if !cancelled.is_empty() {
-            self.inner.cancellation.send_replace(());
-        }
-        if updated.status != StudyStatus::Active {
-            self.purge_study_segment_evals(updated.id);
-        }
         self.signal_cancelled(updated.id)
             .map_err(jobs_err_to_factor_store_err)?;
         Ok(updated)
@@ -1225,7 +1203,6 @@ impl JobManager {
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
         let paths = self.recover_tasks()?;
-        let recovered_evals = self.recover_pending_lgbm_evals()?;
         for id in &paths {
             let path = self.layout().task_log_path(*id);
             let log = RollingLog::new(path.clone(), self.inner.cfg.storage.job_log_max_bytes);
@@ -1241,7 +1218,7 @@ impl JobManager {
                 tracing::warn!(job_id = id, path = %path.display(), %error, "could not log job recovery");
             }
         }
-        if !paths.is_empty() || recovered_evals {
+        if !paths.is_empty() {
             self.inner.wake.notify_one();
             self.inner.autoscaler.wake.notify_one();
         }
@@ -1306,7 +1283,7 @@ impl JobManager {
         mut shutdown: watch::Receiver<bool>,
         ctx: &TaskContext,
     ) -> Result<()> {
-        let mut cancellation = self.inner.cancellation.subscribe();
+        let mut signal = ctx.control_signal();
         let id = claimed.id;
         let log = RollingLog::new(
             self.layout().task_log_path(id),
@@ -1314,7 +1291,7 @@ impl JobManager {
         );
         loop {
             let job = self.execution_state(id).await?;
-            if job.stop_reason.is_some() {
+            if job.stop_reason.is_some() || *signal.borrow() != ControlSignal::Run {
                 return self.stop_job(id, None).await;
             }
             if shutting_down(&shutdown) {
@@ -1337,17 +1314,10 @@ impl JobManager {
             )
             .await?;
             let exit = self
-                .run_wave(
-                    &job,
-                    &wave,
-                    &log,
-                    shutdown.clone(),
-                    cancellation.clone(),
-                    ctx,
-                )
+                .run_wave(&job, &wave, &log, shutdown.clone(), ctx)
                 .await?;
             let job = self.execution_state(id).await?;
-            if job.stop_reason.is_some() {
+            if job.stop_reason.is_some() || *signal.borrow() != ControlSignal::Run {
                 return self.stop_job(id, None).await;
             }
             if exit.code == 0 && !exit.interrupted {
@@ -1382,20 +1352,9 @@ impl JobManager {
                         .await?;
                 }
                 _ = shutdown_requested(&mut shutdown) => {}
-                _ = self.wait_cancelled(id, &mut cancellation) => {}
+                _ = control_requested(&mut signal) => {}
             }
             ctx.set_wait_reason(None)?;
-        }
-    }
-
-    async fn wait_cancelled(&self, id: i64, cancellation: &mut watch::Receiver<()>) -> Result<()> {
-        loop {
-            if self.execution_state(id).await?.stop_reason.is_some() {
-                return Ok(());
-            }
-            if cancellation.changed().await.is_err() {
-                return Ok(());
-            }
         }
     }
 }

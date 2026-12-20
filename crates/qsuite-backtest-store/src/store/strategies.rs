@@ -347,6 +347,134 @@ impl BacktestStore {
         })
     }
 
+    pub fn save_draft_and_begin_compile(
+        &self,
+        target: &str,
+        draft_update: Option<&UpdateStrategyInput>,
+    ) -> Result<StrategyRecord> {
+        self.pool.write_tx(|tx| {
+            let id = strategy_id(tx, target)?;
+            let stamp = now();
+            if let Some(input) = draft_update {
+                let old = detail(tx, id)?.strategy;
+                let name = input.name.as_deref().unwrap_or(&old.name).trim();
+                let description = input.description.as_ref().unwrap_or(&old.description);
+                let source = input.source_code.as_ref().unwrap_or(&old.source_code);
+                let slots = input.factor_slots.as_ref().unwrap_or(&old.factor_slots);
+                let specs = input.param_specs.as_ref().unwrap_or(&old.param_specs);
+                validate(name, source, slots, specs)?;
+                if tx.execute(
+                    "UPDATE OR IGNORE strategies
+                     SET name=?, description=?, source_code=?, factor_slots_json=?,
+                         param_specs_json=?, last_compile_status='building', updated_at=?
+                     WHERE id=?",
+                    params![
+                        name,
+                        description,
+                        source,
+                        serde_json::to_string(slots)?,
+                        serde_json::to_string(specs)?,
+                        stamp,
+                        id
+                    ],
+                )? == 0
+                {
+                    return Err(Error::DuplicateName(name.into()));
+                }
+            } else if tx.execute(
+                "UPDATE strategies SET last_compile_status='building', updated_at=? WHERE id=?",
+                params![stamp, id],
+            )? == 0
+            {
+                return Err(Error::NotFound(format!("strategy {id}")));
+            }
+            Ok(detail(tx, id)?.strategy)
+        })
+    }
+
+    pub fn record_strategy_build_success_if_version(
+        &self,
+        id: i64,
+        expected_updated_at: &str,
+        b: &RecordBuildSuccessInput,
+    ) -> Result<Option<StrategyBuildRecord>> {
+        validate_snapshot(&b.source_code, &b.factor_slots, &b.param_specs)?;
+        self.pool.write_tx(|tx| {
+            let matched: bool = tx
+                .prepare(
+                    "SELECT 1 FROM strategies
+                     WHERE id=?1 AND last_compile_status='building' AND updated_at=?2",
+                )?
+                .exists(params![id, expected_updated_at])?;
+            if !matched {
+                return Ok(None);
+            }
+            let time = now();
+            tx.execute(
+                "INSERT INTO strategy_builds (
+                    strategy_id, build_seq, source_code, source_sha256, meta_name, meta_version, meta_description,
+                    factor_slots_json, param_specs_json, compiler_output, compile_duration_ms, created_at
+                 )
+                 SELECT ?1, COALESCE((SELECT MAX(build_seq) FROM strategy_builds WHERE strategy_id=?1),0)+1,
+                        ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                 FROM strategies WHERE id=?1",
+                params![
+                    id,
+                    b.source_code,
+                    b.source_sha256,
+                    b.meta_name,
+                    b.meta_version,
+                    b.meta_description,
+                    serde_json::to_string(&b.factor_slots)?,
+                    serde_json::to_string(&b.param_specs)?,
+                    b.compiler_output,
+                    b.compile_duration_ms,
+                    time
+                ],
+            )?;
+            let build_id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE strategies
+                 SET latest_build_id=?1, last_compile_status='succeeded', last_compile_output=?2,
+                     last_diagnostics_json=?3, last_compiled_at=?4, updated_at=?4
+                 WHERE id=?5 AND last_compile_status='building' AND updated_at=?6",
+                params![
+                    build_id,
+                    b.compiler_output,
+                    serde_json::to_string(&b.diagnostics)?,
+                    time,
+                    id,
+                    expected_updated_at
+                ],
+            )?;
+            Ok(Some(build(tx, id, build_id)?))
+        })
+    }
+
+    pub fn record_strategy_build_failure_if_version(
+        &self,
+        id: i64,
+        expected_updated_at: &str,
+        b: &RecordBuildFailureInput,
+    ) -> Result<bool> {
+        self.pool.write_tx(|tx| {
+            let changed = tx.execute(
+                "UPDATE strategies
+                 SET last_compile_status='failed', last_compile_output=?1,
+                     last_diagnostics_json=?2, last_compiled_at=?3, updated_at=?3
+                 WHERE id=?4 AND last_compile_status='building' AND updated_at=?5",
+                params![
+                    b.compiler_output,
+                    serde_json::to_string(&b.diagnostics)?,
+                    now(),
+                    id,
+                    expected_updated_at
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
     pub fn mark_strategy_building(&self, id: i64) -> Result<()> {
         self.pool.write_tx(|tx| {
             if tx.execute(

@@ -447,15 +447,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 7 WHERE namespace = 'backtest' AND version = 6",
+        "UPDATE schema_migrations SET version = 8 WHERE namespace = 'backtest' AND version = 7",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 7,
-            supported: 6
+            found: 8,
+            supported: 7
         })
     ));
 }
@@ -609,7 +609,14 @@ fn migration_v5_preserves_legacy_runs_and_persists_timing() {
             &Default::default(),
         )
         .unwrap();
-    let _running = store.claim_next_queued_backtest_task().unwrap().unwrap();
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        qsuite_storage::tasks::TaskStore::claim_next_task_in(&tx, 4, "2026-01-01T00:00:00Z")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+    }
     let timing = BacktestTiming {
         worker_total_ms: 120,
         factor_signal_ms: 40,
@@ -632,6 +639,8 @@ fn migration_v5_preserves_legacy_runs_and_persists_timing() {
         .save_and_complete_backtest_task(created.id, "plugin-sha", input)
         .unwrap();
     let run_id = done.run_id.unwrap();
+    // Domain save_and_complete does NOT flip tasks.status; TaskManager::finish owns terminal state.
+    assert_eq!(done.status, BacktestTaskStatus::Running);
     assert_eq!(done.stage.as_deref(), Some("保存报告"));
     assert_eq!(done.progress_done, Some(2));
     assert_eq!(done.progress_total, Some(2));

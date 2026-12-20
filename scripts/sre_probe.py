@@ -7,7 +7,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-TASK_KINDS = {"mining", "seed", "combine", "curation", "backtest", "factor_set", "gru", "factor_eval"}
+TASK_KINDS = {"mining", "seed", "combine", "curation", "backtest", "factor_set", "gru", "factor_eval", "segment_eval"}
 STATUSES = {"queued", "running", "pausing", "paused", "cancelling", "cancelled", "completed", "failed"}
 STAGES = {
     "生成候选",
@@ -48,8 +48,9 @@ STAGES = {
     "已取消",
     "执行失败",
     "已完成",
+    "样本段补评",
 }
-UNITS = {"轮", "因子", "试验", "折", "交易日", "天", "rounds", "factors", "folds", "days"}
+UNITS = {"轮", "因子", "试验", "折", "交易日", "天", "模型", "rounds", "factors", "folds", "days"}
 WAITS = {
     "worker",
     "memory",
@@ -100,6 +101,9 @@ EVENTS = {
     "pause",
     "resume",
     "cancel",
+    "migration_reconcile",
+    "llm_reconcile_discard_and_resume",
+    "llm_reconcile_abort",
 }
 TIME_FIELDS = ("created_at", "updated_at", "started_at", "enqueued_at", "finished_at", "wait_started_at")
 TASK_SCALARS = ("task_id", "source_task_id", "run_epoch", "progress_done", "progress_total")
