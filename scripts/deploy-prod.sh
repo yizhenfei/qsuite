@@ -7,6 +7,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+SOURCE_DIR="${REPO_ROOT}"
 
 DEPLOY_SSH_TARGET="${DEPLOY_SSH_TARGET:-aliyun}"
 DEPLOY_COMPOSE_DIR="${DEPLOY_COMPOSE_DIR:-/data/qsuite}"
@@ -26,6 +27,7 @@ usage() {
 用法: scripts/deploy-prod.sh [选项]
 
 选项:
+  --source-dir <dir>      构建源码目录（默认仓库根目录，供受管发布脚本隔离构建使用）
   --host <ssh_host>       SSH 目标（aliyun）
   --compose-dir <dir>     生产机 compose 目录（/data/qsuite）
   --full-image            构建并传输完整 runtime 镜像（仅在修改 Node/Codex/LightGBM/Rust 等基础层时需要）
@@ -60,6 +62,11 @@ while [[ $# -gt 0 ]]; do
     --expected-previous)
       [[ $# -ge 2 ]] || fail "missing previous SHA"
       EXPECTED_PREVIOUS="$2"
+      shift 2
+      ;;
+    --source-dir)
+      [[ $# -ge 2 ]] || fail "--source-dir 需要参数"
+      SOURCE_DIR="$2"
       shift 2
       ;;
     --host)
@@ -102,7 +109,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-cd "${REPO_ROOT}"
+[[ -d "${SOURCE_DIR}" ]] || fail "源码目录不存在: ${SOURCE_DIR}"
+SOURCE_DIR="$(cd -- "${SOURCE_DIR}" && pwd -P)"
+cd "${SOURCE_DIR}"
 if [[ "$BUILD_ONLY" -ne 1 ]]; then
   [[ "$DEPLOY_SSH_TARGET" == aliyun && "$DEPLOY_COMPOSE_DIR" == /data/qsuite ]] || fail "invalid production destination"
   [[ "$ALLOW_DIRTY" -eq 0 && "$RELEASE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$EXPECTED_PREVIOUS" =~ ^[0-9a-f]{7,64}$ ]] || fail "use Release Manager for production deployment"
@@ -594,7 +603,7 @@ REMOTE_RESTART
 if [[ "${SKIP_LOCAL_CLI}" -eq 0 ]]; then
   if command -v cargo >/dev/null 2>&1; then
     log "同步更新本机 qsuite CLI（可使用 --skip-local-cli 跳过）..."
-    cargo install --path "${REPO_ROOT}/bins/qsuite" --locked
+    cargo install --path "${SOURCE_DIR}/bins/qsuite" --locked
   else
     log "未检测到本机 cargo，跳过自动更新本机 qsuite CLI"
   fi

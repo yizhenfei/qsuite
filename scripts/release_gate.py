@@ -120,6 +120,17 @@ def qa_index(comments, trusted):
     return sources
 
 
+def _is_test_path(path):
+    p = Path(path)
+    name = p.name
+    return (
+        "tests" in p.parts
+        or name == "tests.rs"
+        or name.endswith(("_tests.rs", "_test.rs"))
+        or name.startswith("test_")
+    )
+
+
 def _check_direct(root, previous, commit, sources, issue, trusted):
     raw = _git(root, "log", "-z", "--format=%H%x00%B", f"{previous}..{commit}")
     fields = raw.removesuffix("\0").split("\0")
@@ -205,30 +216,26 @@ def inspect_history(root, base, steps, issue, trusted, *, submissions=None):
                 direct_paths.update(code)
             paths.update(code)
             for path in code:
-                if (
-                    path in ("Dockerfile", "Cargo.lock")
-                    or path.startswith(("deploy/", ".github/", "scripts/"))
-                    or path.endswith(".sql")
-                    or re.search(r"(migration|schema|protocol|storage|auth)", path, re.IGNORECASE)
-                ):
-                    reasons.add("sensitive_release_path:" + path)
                 if path == "Dockerfile" or path.startswith("deploy/"):
+                    reasons.add("sensitive_release_path:" + path)
                     full_image = True
-            if _git(
+            destructive = _git(
                 root,
                 "diff",
                 "--name-only",
                 "--no-renames",
+                "--regexp-ignore-case",
                 "-G",
-                r"(DROP (COLUMN|TABLE|DATABASE)|ALTER TABLE|Migration \{|PROTOCOL_VERSION[ :])",
+                r"DROP[[:space:]]+(COLUMN|TABLE|DATABASE)",
                 previous,
                 commit,
                 "--",
                 "*.rs",
                 "*.py",
                 "*.sql",
-            ):
-                reasons.add("migration_or_protocol_change")
+            )
+            if any(p and not _is_test_path(p) for p in destructive.splitlines()):
+                reasons.add("destructive_schema_change")
         available = _exists(root, commit, "scripts/release_manager.py")
         if adopted and not available:
             raise ValueError("Candidate lacks the release manager")

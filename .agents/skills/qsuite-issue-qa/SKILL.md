@@ -93,7 +93,7 @@ scripts/gh-issue-flow.sh qa-renew <id> --claim "$(cat /absolute/qa-session/claim
 - `verify-pass` / `verify-fail` 成功后自动释放认领，再清理凭据文件和本轮临时资源。
 - 报告已发布但后续状态操作失败时，保留凭据并重试同一命令，由脚本补完流转。此时不得执行 `qa-release`，也不得切换验收结论或重复累计失败次数。
 
-通过后运行 `scripts/gh-issue-flow.sh verify-pass <id> --claim "$(cat /absolute/qa-session/claim)" --commit "$(git rev-parse HEAD)" --release-risk <normal|review> --body-file /absolute/qa.md` 将精确合并提交快进至主线并由脚本写报告关单。失败则运行 `scripts/gh-issue-flow.sh verify-fail <id> --claim "$(cat /absolute/qa-session/claim)" --commit "$(git rev-parse HEAD)" --body-file /absolute/qa.md` 记录结论并退回，不合入且不关单。
+通过后运行 `scripts/gh-issue-flow.sh verify-pass <id> --claim "$(cat /absolute/qa-session/claim)" --commit "$(git rev-parse HEAD)" --release-risk <normal|review> --body-file /absolute/qa.md` 将精确合并提交快进至主线并由脚本写报告关单（风险级别默认 `normal`：常规需求、缺陷、增量建表加列与 `PROTOCOL_VERSION` 递增均标 `normal`；仅破坏性删表删列/不可逆数据改写、`Dockerfile`/`deploy/` 编排变更或无法靠补发恢复的数据/资金风险才标 `review`）。失败则运行 `scripts/gh-issue-flow.sh verify-fail <id> --claim "$(cat /absolute/qa-session/claim)" --commit "$(git rev-parse HEAD)" --body-file /absolute/qa.md` 记录结论并退回，不合入且不关单。
 
 推送失败须先只读核对远端主线提交与验收报告，确认状态再决定重试，避免重复合并或重复写报告。若报告已落盘而主线未合入，或主线已推进而关单中断，仅针对缺失步骤核实补齐并严禁覆写既有报告或二次合并。
 

@@ -53,7 +53,7 @@ description: Manage the human review inbox for pending issue designs and escalat
 
 `scripts/gh-issue-flow.sh revise-design <id> --rev <review_version> --body-file feedback.md`
 
-高风险发布审批与暂停解除均须在同一独立人工审阅对话中处理，其权限与审计记录与研发设计审批隔离，发布单须通过独立入口 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py approve <id> --rev <review_version> --body-file /absolute/feedback.md` 办理，严禁借用普通工单的裁决命令，也不得代替 QA 验收或直接执行部署。
+高风险发布审批与暂停解除均须在同一独立人工审阅对话中处理，其权限与审计记录与研发设计审批隔离，发布单须通过独立入口 `uv run --offline --no-cache --python 3.13 python -B scripts/release_manager.py approve <id> --rev <review_version> --body-file /absolute/feedback.md` 办理，严禁借用普通工单的裁决命令，也不得代替 QA 验收或直接执行部署。审批范围收窄至破坏性删表删列、`Dockerfile`/`deploy/` 编排变更、RD/QA 显式标 `review` 的单据、首次基线切换及连续两次严重故障触发的硬暂停（`paused`）。
 
 批准仅绑定当时的线上基线与精确目标 SHA，基线变化即失效，定时对话不代批。较新版本受阻时可先发布更早的安全版本，禁止越过受阻版本放行后续提交。
 

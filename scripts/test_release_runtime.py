@@ -86,10 +86,24 @@ class ReleaseRuntimeTest(unittest.TestCase):
         )
         _, reply = self.start({"op": "state"})
         self.assertFalse(reply["image_matches"])
+        self.assertTrue(reply["image_id_matches"])
+        self.assertFalse(reply["running"])
         _, paused = self.start({"op": "pause", "target": "b" * 64})
         self.assertTrue(paused["blocked"])
-        _, rejected = self.start({"op": "clear", "target": "b" * 64, "block_id": paused["block_id"]})
-        self.assertIn("error", rejected)
+        self.assertEqual(paused["mode"], "paused")
+        self.assertEqual(paused["failures"], 2)
+        _, cleared = self.start({"op": "clear", "target": "b" * 64, "block_id": paused["block_id"]})
+        self.assertTrue(cleared["ok"])
+        self.assertEqual(cleared["mode"], "degraded")
+        _, state = self.start({"op": "state"})
+        self.assertEqual(state["mode"], "degraded")
+        self.assertEqual(state["failures"], 1)
+        # Image drift (different image ID) still rejects clear.
+        docker.write_text(
+            '#!/bin/sh\ncase "$*" in *State.Running*) echo false ;; *image\\ inspect*) echo sha256:expected ;; *) echo sha256:drifted ;; esac\n'
+        )
+        _, drifted = self.start({"op": "clear", "target": "b" * 64, "block_id": state["block_id"]})
+        self.assertIn("error", drifted)
         with patch.dict(
             os.environ,
             {
@@ -103,6 +117,51 @@ class ReleaseRuntimeTest(unittest.TestCase):
             self.assertNotIn("private", json.dumps(clean))
             self.assertNotIn("elsewhere", json.dumps(clean))
             self.assertIn("PATH", clean)
+
+    def test_two_tier_degraded_auto_heal_and_second_failure_pause(self):
+        docker = self.bin / "docker"
+        # Simulate crashed container with matching image ID.
+        docker.write_text(
+            '#!/bin/sh\ncase "$*" in *State.Running*) echo false ;; *) echo sha256:image ;; esac\n'
+        )
+        # Legacy block file without mode/failures defaults conservatively to paused/2.
+        (self.root / ".release-blocked.json").write_text(
+            json.dumps({"target": self.target, "previous": self.previous, "block_id": "1" * 32, "token": None})
+        )
+        _, legacy = self.start({"op": "state"})
+        self.assertEqual(legacy["mode"], "paused")
+        self.assertEqual(legacy["failures"], 2)
+        (self.root / ".release-blocked.json").unlink()
+        # First failure -> degraded (failures=1) even if process crashes before block/complete.
+        _, paused1 = self.start({"op": "pause", "target": "b" * 64, "failures": 1})
+        self.assertEqual((paused1["mode"], paused1["failures"]), ("degraded", 1))
+        # Retrying the same failed target is refused.
+        _, retry_same = self.start(
+            {"op": "lock", "previous": self.previous, "target": "b" * 64, "token": "t", "allow_heal": True}
+        )
+        self.assertIn("error", retry_same)
+        # Newer fix target requires allow_heal=True.
+        _, no_flag = self.start(
+            {"op": "lock", "previous": self.previous, "target": "c" * 64, "token": "t", "allow_heal": False}
+        )
+        self.assertIn("error", no_flag)
+        proc, ready = self.start(
+            {"op": "lock", "previous": self.previous, "target": "c" * 64, "token": "t", "allow_heal": True}
+        )
+        self.assertTrue(ready["ready"])
+        self.assertTrue(self.exchange(proc, "start")["started"])
+        _, guard_ok = self.start(
+            {"op": "guard", "previous": self.previous, "target": "c" * 64, "token": "t"}
+        )
+        self.assertTrue(guard_ok["ok"])
+        blocked = self.exchange(proc, "block")
+        self.assertEqual((blocked["mode"], blocked["failures"]), ("paused", 2))
+        self.stop(proc)
+        # After 2nd consecutive failure, even allow_heal=True with another new commit is refused.
+        _, hard = self.start(
+            {"op": "lock", "previous": self.previous, "target": "d" * 64, "token": "t", "allow_heal": True}
+        )
+        self.assertIn("error", hard)
 
     def test_state_does_not_create_a_lock_or_pause_file(self):
         _, reply = self.start({"op": "state"})
@@ -222,6 +281,9 @@ class ReleaseRuntimeTest(unittest.TestCase):
         ):
             release.deploy(self.root, full_image=True)
             self.assertIs(run.call_args.kwargs["stdout"], runtime.sys.stderr)
+            self.assertEqual(run.call_args.args[0][1], str(runtime.DEPLOY_SCRIPT))
+            self.assertIn("--source-dir", run.call_args.args[0])
+            self.assertIn(str(self.root.resolve()), run.call_args.args[0])
             self.assertIn("--full-image", run.call_args.args[0])
             self.assertIn(self.target, run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["env"]["QSUITE_RELEASE_TOKEN"], release.token)

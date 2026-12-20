@@ -110,6 +110,148 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("readonly-devbox.token", (bundle / "collector.py").read_text())
         self.assertNotEqual(self.generate().returncode, 0)
 
+    def test_preflight_allows_script_updates_and_rejects_compose_or_pin_drift(self):
+        cfg = json.loads((self.base / "devbox.json").read_text())
+        cfg["release_home"] = str(self.base)
+        (self.base / "devbox.json").write_text(json.dumps(cfg))
+        repo = self.base / "repo"
+        repo.mkdir()
+        git = lambda *args: subprocess.check_output(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            text=True,
+        ).strip()
+        git("init", "-q")
+        (repo / "scripts").mkdir()
+        (repo / "deploy").mkdir()
+        (repo / "scripts/release_manager.py").write_text("# changed manager script\n")
+        (repo / "scripts/sre_probe.py").write_text("# changed probe script\n")
+        shutil.copyfile(
+            self.base / "deploy/docker-compose.master.yml",
+            repo / "deploy/docker-compose.master.yml",
+        )
+        git("add", ".")
+        git("commit", "-qm", "script iteration")
+        sha = git("rev-parse", "HEAD")
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from config import preflight; preflight(sys.argv[2])"
+        )
+        subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code, str(self.base / "release"), sha],
+            check=True,
+        )
+        # Compose drift in candidate must be rejected.
+        (repo / "deploy/docker-compose.master.yml").write_text("services: {}\n")
+        git("add", ".")
+        git("commit", "-qm", "compose change")
+        bad_compose = git("rev-parse", "HEAD")
+        res = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code, str(self.base / "release"), bad_compose],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        # Installed script drift must still be rejected by pins().
+        with (self.base / "scripts/release_manager.py").open("a") as out:
+            out.write("\n# tampered\n")
+        res = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code, str(self.base / "release"), sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+
+    def test_guard_python_only_runs_installed_script(self):
+        cfg = json.loads((self.base / "devbox.json").read_text())
+        cfg["release_home"] = str(self.base)
+        (self.base / "devbox.json").write_text(json.dumps(cfg))
+        repo = self.base / "repo"
+        repo.mkdir()
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "init",
+                "-q",
+            ],
+            check=True,
+        )
+        (repo / "scripts").mkdir()
+        (repo / "scripts/release_manager.py").write_text("raise SystemExit(99)\n")
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "add",
+                ".",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "candidate",
+            ],
+            check=True,
+        )
+        sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(self.base / "release/guard-python"),
+                str(repo / "scripts/release_manager.py"),
+                "recheck",
+                "--target",
+                sha,
+                "--previous",
+                "a" * 12,
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 64)
+
     def test_drift_fails_before_output(self):
         with (self.base / "scripts/release_runtime.py").open("a") as output:
             output.write("\n# drift\n")

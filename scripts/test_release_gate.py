@@ -76,6 +76,41 @@ class GateTest(unittest.TestCase):
         self.assertTrue(result["full_image"])
         self.assertFalse(result["legacy"])
 
+    def test_narrow_risk_redlines_and_normal_exemptions(self):
+        for path, content in (
+            ("Cargo.lock", "lock = 1\n"),
+            ("scripts/sre_probe.py", "print(1)\n"),
+            (".github/workflows/ci.yml", "name: ci\n"),
+            ("crates/qsuite-store/src/schema_v2.sql", "ALTER TABLE t ADD COLUMN x INT;\n"),
+            ("crates/qsuite-worker-proto/src/protocol.rs", "pub const PROTOCOL_VERSION: u32 = 12;\n"),
+            ("bins/qsuited/src/auth.rs", "pub fn ok() {}\n"),
+            ("crates/qsuite-factor-store/src/tests.rs", "DROP TABLE temp_t;\n"),
+            ("scripts/test_foo.py", "db.execute('DROP TABLE t')\n"),
+            ("crates/qsuite-jobs/tests/drop.rs", "DROP COLUMN old_col;\n"),
+        ):
+            with self.subTest(path=path):
+                self.git("checkout", "--detach", self.base)
+                self.write(path, content)
+                target = self.commit(f"Normal change {path}")
+                result = self.check(target, {})
+                self.assertEqual(result["risk"], "normal", result["reasons"])
+                self.assertFalse(result["full_image"])
+        for path, content in (
+            ("deploy/docker-compose.master.yml", "services: {}\n"),
+            ("crates/qsuite-factor-store/src/schema_drop.sql", "drop table old_factors;\n"),
+            ("crates/qsuite-jobs/src/store.rs", 'tx.execute_batch("ALTER TABLE jobs DROP COLUMN x;");\n'),
+        ):
+            with self.subTest(review_path=path):
+                self.git("checkout", "--detach", self.base)
+                self.write(path, content)
+                target = self.commit(f"Review change {path}")
+                result = self.check(target, {})
+                self.assertEqual(result["risk"], "review")
+                if path.startswith("deploy/"):
+                    self.assertTrue(result["full_image"])
+                else:
+                    self.assertIn("destructive_schema_change", result["reasons"])
+
     def test_normal_code_is_autonomous(self):
         tested, data, _ = self.integration()
         self.assertEqual(self.check(tested, data)["risk"], "normal")

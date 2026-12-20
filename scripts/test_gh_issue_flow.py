@@ -1329,8 +1329,9 @@ class GhIssueFlowTest(unittest.TestCase):
         git('push', 'origin', 'codex/fix')
         self.reset_state({'1': make_issue(1, 'Fix', ['bug', 'status:in-progress'])})
         ready = self.run_flow('ready-for-qa', '1', '--branch', 'codex/fix', '--commit', target,
-                              '--release-risk', 'normal', '--body', 'Source tested')
+                              '--body', 'Source tested')
         self.assertEqual(ready.returncode, 0, ready.stderr)
+        self.assertIn('risk=normal', self.read_state()['issues']['1']['comments'][-1]['body'])
         token = self.claim_qa(1)
         state = self.read_state()
         ready_comment = state['issues']['1']['comments'][-1]
@@ -1365,7 +1366,7 @@ class GhIssueFlowTest(unittest.TestCase):
         self.assertEqual(git('ls-remote', 'origin', 'refs/heads/main').split()[0], before)
         self.assertEqual(self.read_state()['issues']['1']['state'], 'OPEN')
         passed = self.run_flow('verify-pass', '1', '--claim', token, '--commit', merged,
-                               '--release-risk', 'normal', '--body', 'Exact merge independently verified')
+                               '--body', 'Exact merge independently verified')
         self.assertEqual(passed.returncode, 0, passed.stderr)
         self.assertEqual(git('ls-remote', 'origin', 'refs/heads/main').split()[0], merged)
         report = self.read_state()['issues']['1']['comments'][-1]['body']

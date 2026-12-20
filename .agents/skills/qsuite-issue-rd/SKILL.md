@@ -105,6 +105,6 @@ cargo nextest run
 
 `git push origin HEAD:refs/heads/<branch>`
 
-自测后执行 `scripts/gh-issue-flow.sh ready-for-qa <id> --branch <branch> --commit "$(git rev-parse HEAD)" --release-risk <normal|review> --body-file /absolute/summary.md` 提测，明确绑定同仓远端分支、完整提交哈希、影响范围与风险级别 `normal` 或 `review`。若遇冲突由研发在原分支修复重推。
+自测后执行 `scripts/gh-issue-flow.sh ready-for-qa <id> --branch <branch> --commit "$(git rev-parse HEAD)" --release-risk <normal|review> --body-file /absolute/summary.md` 提测，明确绑定同仓远端分支、完整提交哈希、影响范围与风险级别（默认 `normal`：常规需求、缺陷、增量建表加列与 `PROTOCOL_VERSION` 递增均标 `normal`；仅破坏性删表删列/不可逆数据改写、`Dockerfile`/`deploy/` 编排变更或无法靠补发恢复的数据/资金风险才标 `review`）。若遇冲突由研发在原分支修复重推。
 
 [持续部署与长任务恢复](../../../docs/design/continuous-release.md)

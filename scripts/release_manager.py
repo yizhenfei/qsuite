@@ -230,35 +230,31 @@ def _qualification(result, trusted, requests, records):
         return dict(result, status="baseline_qa_required")
     record = records.get(target)
     required = set(release_verification.required(result["direct_paths"]))
-    required.update(result.pop("retest", ()))
     result["suites"] = sorted(required)
-    verified = False
     if record and record.get("identity") == release_verification.identity(result):
         result["suites"] = sorted(required | set(record["suites"]))
         result["verification"] = record["status"]
         if record["status"] != "passed":
             return dict(result, status="verification_failed")
-        verified = required.issubset(record["suites"]) and bool(record.get("assessment", "").strip())
     if (issue or result["risk"] != "normal" or result["legacy"]) and not has_approval(issue, trusted):
         return dict(result, status="needs_review")
-    if required and not verified:
-        return dict(result, status="needs_verification")
     return dict(result, status="ready")
 
 
-def _select(base, head, deployed, trusted, *, pinned=None):
+def _select(base, head, deployed, trusted, *, pinned=None, failed_target=None):
     steps = release_gate.first_parent_steps(ROOT, base, head)
     if pinned:
         if pinned not in steps:
             raise ValueError("Pinned release is not on the current main first-parent chain")
         steps = steps[: steps.index(pinned) + 1]
+    failed_idx = steps.index(failed_target) if failed_target and failed_target in steps else None
     changes = release_gate.inspect_history(
         ROOT, base, steps, get_issue, trusted, submissions=lambda: submissions(trusted)
     )
     common = {"base": base, "head": head, "deployed": deployed}
     candidates = []
     deferred = []
-    for target in steps:
+    for idx, target in enumerate(steps):
         try:
             change = next(changes)
         except ValueError as error:
@@ -266,6 +262,8 @@ def _select(base, head, deployed, trusted, *, pinned=None):
                 raise
             deferred.append({"target": target, "status": "blocked", "reason": str(error)})
             break
+        if failed_idx is not None and idx <= failed_idx:
+            continue
         if not change["manager_available"] and target != steps[-1]:
             continue
         candidate = dict(common, target=target, **change)
@@ -276,8 +274,10 @@ def _select(base, head, deployed, trusted, *, pinned=None):
                 raise ValueError("Cannot extend a historical approval to a later candidate")
             break
     if not candidates:
-        return dict(common, **deferred[0])
+        return dict(common, **deferred[0]) if deferred else None
     if candidates[-1]["docs_only"]:
+        if failed_target:
+            return dict(common, **deferred[0]) if deferred else None
         return dict(candidates[-1], status="docs_only") if not deferred else dict(common, **deferred[0])
     requests = release_requests()
     records = load("verification") or {}
@@ -291,13 +291,7 @@ def _select(base, head, deployed, trusted, *, pinned=None):
         and (header := PROPOSAL.fullmatch((item.get("body") or "").partition("\n")[0]))
         and header[1] == "deploy"
     }
-    retest = set()
     for candidate in candidates:
-        record = records.get(candidate["target"])
-        if record and record["status"] != "passed":
-            retest.update(record["suites"])
-        if retest:
-            candidate["retest"] = sorted(retest)
         if candidate["target"] in review_targets:
             escalated = True
         if escalated:
@@ -307,12 +301,14 @@ def _select(base, head, deployed, trusted, *, pinned=None):
     for candidate in reversed(candidates):
         if candidate["docs_only"]:
             break
+        if failed_target and candidate["target"] == failed_target:
+            continue
         result = _qualification(candidate, trusted, requests, records)
         if pinned:
             return result
         if selected is None:
             selected = dict(common, **deferred[0]) if deferred else result
-        if result["status"] in ("ready", "needs_verification"):
+        if result["status"] == "ready":
             if deferred:
                 result["deferred"] = deferred
             return result
@@ -325,6 +321,7 @@ def plan(*, pinned=None, previous=None):
     state = release_runtime.deployed_state()
     base = resolve_base(state)
     target = pinned or head
+    image_id_matches = bool(state.get("image_id_matches", state["image_matches"]))
     result = {"base": base, "deployed": state["sha"], "target": target, "head": head}
     if pinned:
         if not (
@@ -335,21 +332,70 @@ def plan(*, pinned=None, previous=None):
             and state["sha"] == previous
         ):
             raise ValueError("Release lock or version changed during build")
+        if not (state["image_matches"] or (state.get("healing") and image_id_matches)):
+            return dict(result, status="version_mismatch")
+        selected = _select(base, head, state["sha"], trusted_logins(), pinned=pinned)
+        if state.get("healing") and selected:
+            selected["auto_heal"] = True
+        return selected
     elif state["busy"]:
         return dict(result, status="busy")
     elif state["blocked"]:
-        target = state["blocked_target"]
-        key = key_for("resume", base, target, state["block_id"])
+        mode = state.get("mode", "paused")
+        failures = int(state.get("failures", 2))
+        failed_target = state["blocked_target"]
+        key = key_for("resume", base, failed_target, state["block_id"])
         trusted = trusted_logins()
         issue = find_request(key, trusted)
+        if mode != "degraded" or failures >= 2:
+            return dict(
+                result,
+                status="resume_ready" if has_approval(issue, trusted) and image_id_matches else "paused",
+                request=key,
+                review=issue and issue["number"],
+                target=failed_target,
+                block_id=state["block_id"],
+                failures=failures,
+                mode="paused",
+                image_matches=state["image_matches"],
+                image_id_matches=image_id_matches,
+            )
+        if not image_id_matches:
+            return dict(result, status="version_mismatch")
+        if has_approval(issue, trusted):
+            return dict(
+                result,
+                status="resume_ready",
+                request=key,
+                review=issue["number"],
+                target=failed_target,
+                block_id=state["block_id"],
+                failures=failures,
+                mode="degraded",
+                image_matches=state["image_matches"],
+                image_id_matches=image_id_matches,
+            )
+        if head != base and head != failed_target:
+            selected = _select(base, head, state["sha"], trusted, failed_target=failed_target)
+            if selected is not None and selected["status"] != "docs_only":
+                return dict(
+                    selected,
+                    auto_heal=True,
+                    recovering_from=failed_target,
+                    prior_failures=1,
+                    block_id=state["block_id"],
+                )
         return dict(
             result,
-            status="resume_ready" if has_approval(issue, trusted) and state["image_matches"] else "paused",
+            status="degraded",
+            target=failed_target,
+            block_id=state["block_id"],
+            failures=1,
+            auto_heal_allowed=True,
             request=key,
             review=issue and issue["number"],
-            target=target,
-            block_id=state["block_id"],
             image_matches=state["image_matches"],
+            image_id_matches=image_id_matches,
         )
     if not state["image_matches"]:
         return dict(result, status="version_mismatch")
@@ -366,12 +412,12 @@ def verify_candidate(args):
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         candidate = plan()
         if (
-            candidate["status"] not in ("needs_verification", "verification_failed", "ready", "needs_review")
+            candidate["status"] not in ("ready", "needs_review", "verification_failed")
             or args.target != candidate["target"]
             or args.base != candidate["base"]
         ):
             raise ValueError("No matching candidate for verification")
-        suites = sorted(set(candidate["suites"]) | set(args.suite))
+        suites = sorted(set(candidate.get("suites", [])) | set(args.suite))
         if not suites or not set(suites) <= set(release_verification.SUITES):
             raise ValueError("Verification requires a supported regression suite")
         reports = load("verification") or {}
@@ -408,10 +454,10 @@ def request_review(args):
     decision = plan()
     if decision["status"] not in (
         "ready",
-        "needs_verification",
         "needs_review",
         "baseline_qa_required",
         "paused",
+        "degraded",
     ):
         raise ValueError("No actionable release decision")
     if decision["target"] != args.target:
@@ -542,12 +588,12 @@ def checkout(target):
             git("worktree", "remove", "--force", str(tree))
 
 
-def snapshot_before(previous):
+def snapshot_before(previous, *, allow_degraded=False):
     current = release_recovery.snapshot()
     version = current["host"].get("deploy_sha")
     if not version or version != previous:
         raise ValueError("Inconsistent deployed revision in snapshot")
-    if not release_recovery.evaluate(current, current, elapsed=0)["ready"]:
+    if not allow_degraded and not release_recovery.evaluate(current, current, elapsed=0)["ready"]:
         raise ValueError("Cannot establish service, worker and task baseline")
     return release_recovery.baseline(current)
 
@@ -556,7 +602,10 @@ def recheck(target, previous):
     candidate = plan(pinned=target, previous=previous)
     if candidate["status"] != "ready" or candidate["target"] != target:
         raise ValueError("Candidate no longer eligible")
-    save("staged", {"target": target, "before": snapshot_before(previous)})
+    save(
+        "staged",
+        {"target": target, "before": snapshot_before(previous, allow_degraded=bool(candidate.get("auto_heal")))},
+    )
     return {"status": "rechecked", "target": target}
 
 
@@ -594,7 +643,25 @@ def observe(enforce=False):
     if not record["target"].startswith(state["sha"]):
         return {"status": "untracked_version", "deployed": state["sha"]}
     if state["blocked"]:
-        return {"status": "paused", "target": record["target"], "block_id": state["block_id"]}
+        mode = state.get("mode", "paused")
+        failures = int(state.get("failures", 2))
+        image_id_matches = bool(state.get("image_id_matches", state["image_matches"]))
+        if mode == "degraded" and failures == 1:
+            return {
+                "status": "degraded",
+                "target": record["target"],
+                "block_id": state["block_id"],
+                "failures": 1,
+                "auto_heal_allowed": True,
+                "image_matches": state["image_matches"],
+                "image_id_matches": image_id_matches,
+            }
+        return {
+            "status": "paused",
+            "target": record["target"],
+            "block_id": state["block_id"],
+            "failures": failures,
+        }
     now = time.time()
     if record.get("activated") and now - record["activated"] > 3600 and state["image_matches"]:
         return {"status": "observation_complete", "target": record["target"]}
@@ -608,40 +675,73 @@ def observe(enforce=False):
         report["severity"] = "critical"
     if enforce:
         if report["severity"] == "critical":
-            release_runtime.pause_current(record["target"])
+            next_failures = 2 if int(record.get("prior_failures", 0)) >= 1 else 1
+            paused_state = release_runtime.pause_current(record["target"], failures=next_failures)
+            save("latest-observation", report)
+            return dict(
+                report,
+                status="degraded" if next_failures == 1 else "paused",
+                failures=next_failures,
+                auto_heal_allowed=(next_failures == 1),
+                block_id=paused_state.get("block_id") if isinstance(paused_state, dict) else None,
+            )
         save("latest-observation", report)
     return dict(report, status="observed")
 
 
 def deploy(target):
+    last = observe(enforce=True)
+    if last["status"] in ("paused", "busy"):
+        raise RuntimeError("Previous rollout requires attention")
     candidate = plan()
     if candidate["status"] != "ready" or target != candidate["target"]:
         raise ValueError("Expected an eligible, pinned candidate")
-    last = observe(enforce=True)
-    if last.get("severity") == "critical" or last["status"] in ("paused", "busy"):
-        raise RuntimeError("Previous rollout requires attention")
+    allow_heal = bool(candidate.get("auto_heal"))
+    prior_failures = int(candidate.get("prior_failures", 0))
     previous = candidate["deployed"]
-    with checkout(target) as tree, release_runtime.release_lock(previous, target) as release:
-        snapshot_before(previous)
+    incident = last if (last["status"] == "degraded" or last.get("severity") == "critical") else None
+    with checkout(target) as tree, release_runtime.release_lock(
+        previous, target, allow_heal=allow_heal
+    ) as release:
+        snapshot_before(previous, allow_degraded=allow_heal)
         save("staged", {})
         release.deploy(tree, full_image=candidate["full_image"])
         staged = load("staged")
         if not staged or staged["target"] != target:
             raise RuntimeError("Deployment lacked a fresh pre-switch snapshot")
-        record = dict(staged, activated=time.time(), prior_resets=resets(last))
+        record = dict(
+            staged,
+            activated=time.time(),
+            prior_resets=resets(last),
+            prior_failures=prior_failures,
+        )
         save("current", record)
         deadline = time.monotonic() + 120
         while True:
             report = followup(record, time.time())
             save("latest-observation", report)
             if report["severity"] == "critical" or (not report["ready"] and time.monotonic() >= deadline):
-                release.block("recovery")
-                return {"status": "paused", "candidate": candidate, "recovery": report}
+                blocked = release.block("recovery") or {}
+                mode = blocked.get("mode", "paused" if prior_failures >= 1 else "degraded")
+                failures = int(blocked.get("failures", prior_failures + 1))
+                outcome = {
+                    "status": mode,
+                    "failures": failures,
+                    "auto_heal_allowed": (mode == "degraded"),
+                    "block_id": blocked.get("block_id"),
+                    "candidate": candidate,
+                    "recovery": report,
+                }
+                if incident:
+                    outcome["previous_incident"] = incident
+                return outcome
             if report["ready"]:
                 release.complete()
                 break
             time.sleep(5)
-    result = {"status": "released", "candidate": candidate, "recovery": report}
+    result = {"status": "released", "healed": allow_heal, "candidate": candidate, "recovery": report}
+    if incident:
+        result["previous_incident"] = incident
     try:
         result["next"] = plan()
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
@@ -653,7 +753,7 @@ def resume(target, block_id):
     data = plan()
     if data["status"] != "resume_ready" or data["target"] != target or data["block_id"] != block_id:
         raise ValueError("Missing approval for this release suspension")
-    snapshot = snapshot_before(data["deployed"])
+    snapshot = snapshot_before(data["deployed"], allow_degraded=not data.get("image_matches", True))
     save(
         "current",
         {
@@ -662,10 +762,12 @@ def resume(target, block_id):
             "activated": time.time(),
             "acknowledged_block": block_id,
             "review": data["review"],
+            "prior_failures": 0,
         },
     )
-    release_runtime.clear_block(target, block_id)
-    return {"status": "resumed", "target": target, "review": data["review"]}
+    cleared = release_runtime.clear_block(target, block_id)
+    mode = cleared.get("mode", "ok") if isinstance(cleared, dict) else "ok"
+    return {"status": "resumed", "target": target, "review": data["review"], "mode": mode}
 
 
 def cli():
@@ -716,7 +818,7 @@ def cli():
             1
             if (
                 result["status"] in ("version_mismatch", "blocked", "ci_failed", "verification_failed")
-                or (result["status"] == "paused" and args.action == "run")
+                or (result["status"] in ("paused", "degraded") and args.action == "run")
             )
             else 0
         )

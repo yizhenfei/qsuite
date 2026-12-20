@@ -149,19 +149,60 @@ class PlanningTest(unittest.TestCase):
 
     def test_pause_resume_approval_binds_failure_identity(self):
         data = request("resume", approved=True, block=BLOCK)
-        with self.planning(state={"blocked": True}, review=data):
+        with self.planning(
+            state={"blocked": True, "mode": "paused", "failures": 2}, review=data
+        ):
             result = manager.plan()
         self.assertEqual(result["status"], "resume_ready")
         self.assertEqual(result["request"], manager.key_for("resume", BASE, TARGET, BLOCK))
-        with self.planning(state={"blocked": True, "image_matches": False}, review=data):
+        with self.planning(
+            state={"blocked": True, "mode": "paused", "failures": 2, "image_matches": False, "image_id_matches": True},
+            review=data,
+        ):
+            self.assertEqual(manager.plan()["status"], "resume_ready")
+        with self.planning(
+            state={"blocked": True, "mode": "paused", "failures": 2, "image_matches": False, "image_id_matches": False},
+            review=data,
+        ):
             self.assertEqual(manager.plan()["status"], "paused")
         with (
-            self.planning(state={"blocked": True}, review=None),
+            self.planning(state={"blocked": True, "mode": "paused", "failures": 2}, review=None),
             patch.object(manager, "find_request") as find,
         ):
             find.return_value = None
             self.assertEqual(manager.plan()["status"], "paused")
             self.assertEqual(find.call_args.args[0], manager.key_for("resume", BASE, TARGET, BLOCK))
+
+    def test_degraded_auto_heal_and_drift_rejection(self):
+        failed = "f" * 64
+        with self.planning(
+            state={
+                "blocked": True,
+                "blocked_target": failed,
+                "mode": "degraded",
+                "failures": 1,
+                "image_matches": False,
+                "image_id_matches": True,
+            },
+            review=None,
+        ):
+            result = manager.plan()
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["target"], TARGET)
+        self.assertTrue(result["auto_heal"])
+        self.assertEqual(result["prior_failures"], 1)
+        with self.planning(
+            state={
+                "blocked": True,
+                "blocked_target": failed,
+                "mode": "degraded",
+                "failures": 1,
+                "image_matches": False,
+                "image_id_matches": False,
+            },
+            review=None,
+        ):
+            self.assertEqual(manager.plan()["status"], "version_mismatch")
 
     def test_ci_requires_current_push_workflow_and_all_four_exact_jobs(self):
         run = {
@@ -242,7 +283,7 @@ class PlanningTest(unittest.TestCase):
         plan = {
             "target": TARGET,
             "base": BASE,
-            "status": "needs_verification",
+            "status": "degraded",
             "review": None,
             "request": manager.key_for("deploy", BASE, TARGET),
         }

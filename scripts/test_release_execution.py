@@ -26,8 +26,9 @@ class ReleaseExecutionTest(unittest.TestCase):
         candidate = {"status": "ready", "target": self.target, "deployed": self.previous, "full_image": False}
 
         @contextlib.contextmanager
-        def lock(previous, target):
+        def lock(previous, target, *, allow_heal=False):
             self.assertEqual((previous, target), (self.previous, self.target))
+            self.lock_calls.append(allow_heal)
             yield release
 
         @contextlib.contextmanager
@@ -42,6 +43,13 @@ class ReleaseExecutionTest(unittest.TestCase):
             records["staged"] = {"target": self.target, "before": {"active": [{"task_id": 7}]}}
 
         release.deploy.side_effect = deployment
+        self.lock_calls = []
+        release.block.return_value = {
+            "blocked": True,
+            "mode": "degraded",
+            "failures": 1,
+            "block_id": "1" * 32,
+        }
         with contextlib.ExitStack() as stack:
             self.plan = stack.enter_context(patch.object(manager, "plan", return_value=candidate))
             self.observe = stack.enter_context(
@@ -76,10 +84,13 @@ class ReleaseExecutionTest(unittest.TestCase):
             self.plan.side_effect = [candidate, {"status": "ready", "target": "c" * 64}]
             result = manager.deploy(self.target)
             self.assertEqual(result["status"], "released")
+            self.assertFalse(result["healed"])
             self.assertEqual(result["next"]["target"], "c" * 64)
+            self.assertEqual(self.lock_calls, [False])
             release.complete.assert_called_once()
-            self.snapshot.assert_called_once_with(self.previous)
+            self.snapshot.assert_called_once_with(self.previous, allow_degraded=False)
             self.assertEqual(records["current"]["before"]["active"], [{"task_id": 7}])
+            self.assertEqual(records["current"]["prior_failures"], 0)
 
     def test_preflight_or_fresh_snapshot_failure_keeps_candidate_unreleased(self):
         with self.harness() as (release, _records, _candidate):
@@ -93,14 +104,54 @@ class ReleaseExecutionTest(unittest.TestCase):
                 manager.deploy(self.target)
             release.complete.assert_not_called()
 
-    def test_timeout_and_critical_recovery_pause_release(self):
+    def test_timeout_and_critical_recovery_degrade_then_pause_on_second_failure(self):
         for report in (self.good(False, "observing"), self.good(False, "critical")):
             with self.harness() as (release, _records, _candidate):
                 self.followup.return_value = report
                 result = manager.deploy(self.target)
-                self.assertEqual(result["status"], "paused")
+                self.assertEqual(result["status"], "degraded")
+                self.assertEqual(result["failures"], 1)
+                self.assertTrue(result["auto_heal_allowed"])
                 release.block.assert_called_once_with("recovery")
                 release.complete.assert_not_called()
+        with self.harness() as (release, _records, candidate):
+            candidate.update(auto_heal=True, prior_failures=1)
+            self.observe.return_value = {"status": "degraded", "failures": 1, "target": "d" * 64}
+            release.block.return_value = {
+                "blocked": True,
+                "mode": "paused",
+                "failures": 2,
+                "block_id": "2" * 32,
+            }
+            self.followup.return_value = self.good(False, "critical")
+            result = manager.deploy(self.target)
+            self.assertEqual(result["status"], "paused")
+            self.assertEqual(result["failures"], 2)
+            self.assertFalse(result["auto_heal_allowed"])
+            self.assertEqual(self.lock_calls, [True])
+            self.snapshot.assert_called_once_with(self.previous, allow_degraded=True)
+            self.assertIn("previous_incident", result)
+
+    def test_auto_heal_success_clears_block_and_records_prior_failure(self):
+        with self.harness() as (release, records, candidate):
+            candidate.update(auto_heal=True, prior_failures=1)
+            self.observe.return_value = {"status": "degraded", "failures": 1, "target": "d" * 64}
+            result = manager.deploy(self.target)
+            self.assertEqual(result["status"], "released")
+            self.assertTrue(result["healed"])
+            self.assertEqual(result["previous_incident"]["status"], "degraded")
+            self.assertEqual(records["current"]["prior_failures"], 1)
+            release.complete.assert_called_once()
+
+    def test_deploy_observes_before_planning(self):
+        with self.harness() as (release, _records, _candidate):
+            order = []
+            self.observe.side_effect = lambda enforce=False: (order.append("observe"), {"status": "paused"})[1]
+            self.plan.side_effect = lambda: (order.append("plan"), {"status": "ready"})[1]
+            with self.assertRaises(RuntimeError):
+                manager.deploy(self.target)
+            self.assertEqual(order, ["observe"])
+            release.deploy.assert_not_called()
 
     def test_nonready_at_ninety_seconds_continues_until_ready(self):
         with self.harness() as (release, _records, _candidate):
@@ -126,7 +177,7 @@ class ReleaseExecutionTest(unittest.TestCase):
         ):
             manager.recheck(self.target, self.previous)
             plan.assert_called_once_with(pinned=self.target, previous=self.previous)
-            snapshot.assert_called_once_with(self.previous)
+            snapshot.assert_called_once_with(self.previous, allow_degraded=False)
             save.assert_called_once_with("staged", {"target": self.target, "before": {"active": [7]}})
             plan.return_value = {"status": "waiting_ci", "target": self.target}
             with self.assertRaises(ValueError):
@@ -141,24 +192,27 @@ class ReleaseExecutionTest(unittest.TestCase):
             "block_id": "f" * 32,
             "deployed": self.previous,
             "review": 42,
+            "image_matches": True,
         }
         with (
             patch.object(manager, "plan", return_value=approved),
             patch.object(manager, "snapshot_before") as snapshot,
-            patch.object(manager.release_runtime, "clear_block") as clear,
+            patch.object(manager.release_runtime, "clear_block", return_value={"ok": True, "mode": "ok"}) as clear,
             patch.object(manager, "save") as save,
         ):
             with self.assertRaises(ValueError):
                 manager.resume(self.target, "e" * 32)
             clear.assert_not_called()
-            manager.resume(self.target, "f" * 32)
-            snapshot.assert_called_once_with(self.previous)
+            res = manager.resume(self.target, "f" * 32)
+            self.assertEqual(res["mode"], "ok")
+            snapshot.assert_called_once_with(self.previous, allow_degraded=False)
             clear.assert_called_once_with(self.target, "f" * 32)
             self.assertEqual(save.call_args.args[1]["target"], "b" * 64)
             self.assertEqual(save.call_args.args[1]["acknowledged_block"], "f" * 32)
+            self.assertEqual(save.call_args.args[1]["prior_failures"], 0)
 
     def test_observe_runs_without_new_candidate_and_enforces_critical_timeout(self):
-        record = {"target": self.target}
+        record = {"target": self.target, "prior_failures": 0}
         state = {"busy": False, "blocked": False, "sha": self.target[:12], "image_matches": True}
         with (
             patch.object(manager, "load", return_value=record),
@@ -167,13 +221,31 @@ class ReleaseExecutionTest(unittest.TestCase):
                 manager, "followup", return_value=dict(self.good(False, "observing"), elapsed_secs=121)
             ),
             patch.object(manager, "save") as save,
-            patch.object(manager.release_runtime, "pause_current") as pause,
+            patch.object(manager.release_runtime, "pause_current", return_value={"block_id": "a" * 32}) as pause,
             patch.object(manager, "plan", side_effect=AssertionError("should not select a candidate")),
         ):
             result = manager.observe(enforce=True)
             self.assertEqual(result["severity"], "critical")
-            pause.assert_called_once_with(self.target)
+            self.assertEqual(result["status"], "degraded")
+            self.assertEqual(result["failures"], 1)
+            self.assertTrue(result["auto_heal_allowed"])
+            pause.assert_called_once_with(self.target, failures=1)
             save.assert_called_once()
+        record_after_heal = {"target": self.target, "prior_failures": 1}
+        with (
+            patch.object(manager, "load", return_value=record_after_heal),
+            patch.object(manager.release_runtime, "deployed_state", return_value=state),
+            patch.object(
+                manager, "followup", return_value=dict(self.good(False, "observing"), elapsed_secs=121)
+            ),
+            patch.object(manager, "save"),
+            patch.object(manager.release_runtime, "pause_current", return_value={"block_id": "b" * 32}) as pause,
+        ):
+            result = manager.observe(enforce=True)
+            self.assertEqual(result["status"], "paused")
+            self.assertEqual(result["failures"], 2)
+            self.assertFalse(result["auto_heal_allowed"])
+            pause.assert_called_once_with(self.target, failures=2)
 
     def test_checkout_is_pinned_and_cleanup_runs_on_exception(self):
         with tempfile.TemporaryDirectory() as temp:

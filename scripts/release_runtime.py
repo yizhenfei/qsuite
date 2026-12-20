@@ -8,6 +8,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+DEPLOY_SCRIPT = Path(__file__).resolve().parent / "deploy-prod.sh"
 SSH = [
     "ssh",
     "-T",
@@ -36,7 +37,9 @@ def state():
     try: expected=run(['docker','image','inspect','--format','{{.Id}}','127.0.0.1:5000/qsuite:'+sha])
     except subprocess.SubprocessError: expected=None
     data=json.loads(block.read_text()) if block.exists() else {}
-    return dict(sha=sha,image_matches=running and image==expected,blocked=bool(data),blocked_target=data.get('target'),block_id=data.get('block_id'))
+    failures=int(data.get('failures',2 if data else 0))
+    mode=data.get('mode','paused' if data else 'ok')
+    return dict(sha=sha,image_matches=running and image==expected,image_id_matches=image==expected,running=running,blocked=bool(data),blocked_target=data.get('target'),block_id=data.get('block_id'),failures=failures,mode=mode,healing=bool(data.get('healing',False)))
 def reply(data):
     print(json.dumps(data),flush=True)
 def matches(sha,target): return target.startswith(sha)
@@ -59,7 +62,7 @@ try:
         if request['op']=='guard':
             data=json.loads(block.read_text())
             current=state()
-            if data.get('token')!=request.get('token') or data.get('target')!=request.get('target') or data.get('previous')!=request.get('previous') or current['sha']!=request['previous'] or not current['image_matches']: raise ValueError('release lock changed')
+            if data.get('token')!=request.get('token') or data.get('target')!=request.get('target') or data.get('previous')!=request.get('previous') or current['sha']!=request['previous'] or not (current['image_matches'] or (data.get('healing') and current['image_id_matches'])): raise ValueError('release lock changed')
             reply(dict(ok=True));sys.exit()
         if request['op']=='state': reply(dict(state(),busy=True));sys.exit()
         raise ValueError('release busy')
@@ -70,27 +73,45 @@ try:
     if request['op']=='clear':
         if not current['blocked'] or current['blocked_target']!=target or current['block_id']!=request['block_id']: raise ValueError('stale release block')
         data=json.loads(block.read_text())
-        if not current['image_matches'] or (current['sha']!=data.get('previous') and not matches(current['sha'],target)): raise ValueError('production drifted while paused')
-        block.unlink();reply(dict(ok=True));sys.exit()
+        if not current['image_id_matches'] or (current['sha']!=data.get('previous') and not matches(current['sha'],target)): raise ValueError('production drifted while paused')
+        if current['image_matches']:
+            block.unlink();reply(dict(ok=True,mode='ok'));sys.exit()
+        save(dict(target=target,previous=current['sha'],token=None,block_id=secrets.token_hex(16),failures=1,mode='degraded',healing=False))
+        reply(dict(ok=True,mode='degraded'));sys.exit()
     if request['op']=='pause':
+        level=int(request.get('failures',2))
+        if level not in (1,2): raise ValueError('invalid failure level')
         if not matches(current['sha'],target): raise ValueError('production version changed')
-        if not current['blocked']: save(dict(target=target,previous=current['sha'],block_id=secrets.token_hex(16),token=None))
+        if not (current['blocked'] and current['blocked_target']==target and current['failures']>=level):
+            bid=current['block_id'] if (current['blocked'] and current['blocked_target']==target and current['block_id']) else secrets.token_hex(16)
+            save(dict(target=target,previous=current['sha'],block_id=bid,token=None,failures=level,mode='degraded' if level==1 else 'paused',healing=False))
         reply(state());sys.exit()
-    if current['blocked'] or current['sha']!=request['previous'] or not current['image_matches']: raise ValueError('production state changed or blocked')
+    if not current['blocked']:
+        if current['sha']!=request['previous'] or not current['image_matches']: raise ValueError('production state changed or blocked')
+        healing=False;next_failures=1
+    elif current['mode']=='degraded' and current['failures']==1 and request.get('allow_heal') is True:
+        if target==current['blocked_target'] or current['sha']!=request['previous'] or not current['image_id_matches']: raise ValueError('production state changed or blocked')
+        healing=True;next_failures=2
+    else:
+        raise ValueError('production state changed or blocked')
     token=request['token']
     reply(dict(ready=True))
     for line in sys.stdin:
         action=json.loads(line)['op']
         if action=='start':
             if state()!=current: raise ValueError('production changed before deployment')
-            save(dict(target=target,previous=current['sha'],token=token,block_id=secrets.token_hex(16)))
+            save(dict(target=target,previous=current['sha'],token=token,block_id=secrets.token_hex(16),failures=next_failures,mode='degraded' if next_failures==1 else 'paused',healing=healing))
             reply(dict(started=True))
         elif action=='complete':
             data=json.loads(block.read_text())
             latest=state()
             if data.get('token')!=token or data.get('target')!=target or not matches(latest['sha'],target) or not latest['image_matches']: raise ValueError('release completion mismatch')
             block.unlink();reply(dict(complete=True));break
-        elif action=='block': reply(dict(blocked=True));break
+        elif action=='block':
+            data=json.loads(block.read_text())
+            data['token']=None;data['healing']=False
+            save(data)
+            reply(dict(blocked=True,mode=data['mode'],failures=data['failures'],block_id=data['block_id']));break
         else: raise ValueError('invalid release command')
 except Exception:
     reply(dict(error='release state unavailable, busy, changed or blocked'))
@@ -257,9 +278,11 @@ def verify_backup():
     return data
 
 
-def pause_current(target):
+def pause_current(target, failures=2):
     _sha(target)
-    return _single({"op": "pause", "target": target})
+    if failures not in (1, 2):
+        raise ValueError("Invalid failure level")
+    return _single({"op": "pause", "target": target, "failures": failures})
 
 
 def clear_block(expected_target, block_id):
@@ -299,7 +322,9 @@ class Release:
         self.started = True
         args = [
             "bash",
-            str(path / "scripts/deploy-prod.sh"),
+            str(DEPLOY_SCRIPT),
+            "--source-dir",
+            str(path),
             "--release-sha",
             self.target,
             "--expected-previous",
@@ -320,11 +345,12 @@ class Release:
 
     def block(self, reason):
         if self.started:
-            self.exchange({"op": "block"})
+            return self.exchange({"op": "block"})
+        return {}
 
 
 @contextmanager
-def release_lock(expected_previous, target_sha):
+def release_lock(expected_previous, target_sha, *, allow_heal=False):
     _sha(target_sha)
     if not re.fullmatch(r"[0-9a-f]{7,64}", expected_previous):
         raise ValueError("Invalid previous version")
@@ -339,7 +365,13 @@ def release_lock(expected_previous, target_sha):
     release = Release(process, expected_previous, target_sha)
     try:
         release.exchange(
-            {"op": "lock", "previous": expected_previous, "target": target_sha, "token": release.token}
+            {
+                "op": "lock",
+                "previous": expected_previous,
+                "target": target_sha,
+                "token": release.token,
+                "allow_heal": bool(allow_heal),
+            }
         )
         yield release
     finally:

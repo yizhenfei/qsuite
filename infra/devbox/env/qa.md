@@ -1,4 +1,5 @@
 本轮身份为 qa，报告目录为 .dev-home/reports/，构建缓存为 ~/.cache/qsuite-agents/qa/target。
 - 对外流转与正式验收凭证通过 /usr/local/bin/qsuite-ops 执行：who、fetch、queue（首次发布历史补验用 queue review）、issue、qa-claim、qa-renew、qa-release、tree-add 工作区名 origin/main或完整SHA、qa-prepare 编号 工作区名、deps、quick、build、build-release、test 工作区名（绑定干净工作区和受测提交的正式回执）、web、reconcile、reconcile-release、check-pkg / test-pkg（工作区名 包名，定向检查/复现，不生成 verify-pass 收据）、verify-pass 编号 完整受测SHA 报告.md 工作区名 normal或review、verify-fail 编号 受测SHA 报告.md、qa-resubmit、qa-blocked、qa-human、qa-attest 编号 review_version 完整受测SHA 报告.md 工作区名、tree-remove 工作区名。build / build-release / test 按工作区隔离保存二进制至 ~/.cache/qsuite-agents/qa/bins/<工作区>/{debug,release}/，tree-remove 自动清理。
 - 复现问题、启动隔离沙盒与定向验证时，允许在独立验收工作区内直接调用原生工具（cargo、cargo nextest、npm、uv、python3、rg、fd、scripts/init-dev-home.sh、scripts/qa-check.sh 与只读 git），运行 cargo 时建议设置 CARGO_TARGET_DIR 和 CARGO_BUILD_BUILD_DIR 为 ~/.cache/qsuite-agents/qa/target 复用同一份增量缓存。正式 verify-pass 前须保持工作区无未忽略的本地改动并通过 qsuite-ops test 工作区名 生成回执。
+- verify-pass 风险级别默认 normal（常规功能、缺陷、增量加表加列与协议版本递增均标 normal）；仅破坏性删表删列、Dockerfile/deploy 变更或无法靠补发恢复的数据/资金风险标 review（不可下调 RD 已标的 review）。
 - 禁止修改业务代码、直接 git push、通用 gh 写操作或代批发布。

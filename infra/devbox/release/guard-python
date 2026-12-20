@@ -16,13 +16,14 @@ if (cmd.name, args[1]) not in [
     ("release_runtime.py", "guard"),
 ]:
     sys.exit(64)
-if cmd != tree / "scripts" / cmd.name or cmd.resolve() != cmd or args[2] != "--target":
+# Load only pinned imports from the reviewed installation.
+P = Path(__file__).resolve().parent
+installed_script = (P.parent / "scripts" / cmd.name).resolve()
+if cmd != installed_script or cmd.resolve() != cmd or args[2] != "--target":
     sys.exit(64)
 head = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], text=True).strip()
 if head != args[3]:
     sys.exit(64)
-# Load only pinned imports from the reviewed installation.
-P = Path(__file__).resolve().parent
 sys.path.insert(0, str(P))
 from config import preflight
 
@@ -40,7 +41,7 @@ if cmd.name == "release_manager.py":
     module.release_recovery.sre_inspect.client_token = lambda: ""
     module.REPO = CONFIG["repo"]
     module.ROOT = tree
-    module.FLOW = tree / "scripts/gh-issue-flow.sh"
+    module.FLOW = P.parent / "scripts/gh-issue-flow.sh"
     sys.exit(module.cli())
 else:
     runpy.run_path(str(cmd), run_name="__main__")

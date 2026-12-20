@@ -120,11 +120,9 @@ class CandidateTest(unittest.TestCase):
         head = self.add("settings.toml", "feature = true\n")
         (self.root / "unrelated").write_text("WIP")
         initial = manager.plan()
-        self.assertEqual(initial["status"], "needs_verification")
+        self.assertEqual(initial["status"], "ready")
         self.assertEqual(initial["direct"], [head])
         self.assertEqual(initial["suites"], ["guards"])
-        with self.assertRaises(ValueError):
-            manager.deploy(head)
         with patch.dict(os.environ, GH_TOKEN="hidden", QSUITE_RELEASE_TOKEN="hidden", SSH_AUTH_SOCK="hidden"):
             verified = self.verify(head, ["web"])
         self.assertEqual(verified["suites"], ["guards", "web"])
@@ -133,16 +131,18 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
         self.assertEqual(manager.state_file("verification").stat().st_mode & 0o777, 0o600)
         self.attempt = 2
-        self.assertEqual(manager.plan()["status"], "needs_verification")
+        self.assertEqual(manager.plan()["status"], "ready")
         self.attempt = 1
         self.ci[head] = 2
-        self.assertEqual(manager.plan()["status"], "needs_verification")
+        self.assertEqual(manager.plan()["status"], "ready")
 
     def test_failed_or_dirty_run_is_not_releasable(self):
         failed = self.add("failure", "test failure")
         with self.assertRaises(subprocess.CalledProcessError):
             self.verify(failed)
         self.assertEqual(manager.plan()["status"], "verification_failed")
+        with self.assertRaises(ValueError):
+            manager.deploy(failed)
         self.git("rm", "failure")
         dirty = self.add("dirty", "modifies working copy")
         with self.assertRaisesRegex(ValueError, "clean detached"):
@@ -151,17 +151,17 @@ class CandidateTest(unittest.TestCase):
         self.assertFalse((self.root / "changed").exists())
         self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
 
-    def test_new_target_must_repeat_a_previously_failed_extra_suite(self):
+    def test_new_target_does_not_inherit_old_manual_verification_failure(self):
         failed = self.add("failure", "test failure")
         with self.assertRaises(subprocess.CalledProcessError):
             self.verify(failed, ["web"])
+        self.assertEqual(manager.plan()["status"], "verification_failed")
         self.git("rm", "failure")
         better = self.add("fixed", "repair")
         result = manager.plan()
         self.assertEqual(result["target"], better)
-        self.assertEqual(result["suites"], ["guards", "web"])
-        self.verify(better)
-        self.assertEqual(manager.plan()["status"], "ready")
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["suites"], ["guards"])
 
     def test_direct_ordinary_merge_inspects_side_including_hidden_failed_source(self):
         self.git("checkout", "-qb", "work")
@@ -169,7 +169,7 @@ class CandidateTest(unittest.TestCase):
         self.git("checkout", "--detach", self.base)
         self.git("merge", "--no-ff", "-m", "Plain merge", "work")
         candidate = manager.plan()
-        self.assertEqual(candidate["status"], "needs_verification")
+        self.assertEqual(candidate["status"], "ready")
         self.assertEqual(candidate["suites"], ["rust"])
         self.commits[source] = 91
         invalid = manager.plan()
@@ -205,13 +205,11 @@ class CandidateTest(unittest.TestCase):
 
     def test_sensitive_middle_commit_does_not_get_skipped_or_block_a(self):
         a = self.add("A", "good")
-        b = self.add("crates/data/src/lib.rs", 'let sql = "ALTER TABLE t ADD COLUMN x";')
+        b = self.add("crates/data/src/lib.rs", 'let sql = "ALTER TABLE t DROP COLUMN x";')
         c = self.add("C", "later")
         first = manager.plan()
-        self.assertEqual((first["status"], first["target"]), ("needs_verification", a))
+        self.assertEqual((first["status"], first["target"]), ("ready", a))
         self.assertEqual([d["target"] for d in first["deferred"]], [c, b])
-        self.verify(a)
-        self.assertEqual(manager.plan()["status"], "ready")
         self.state.update(busy=True, blocked=True, blocked_target=a)
         self.assertEqual(manager.plan(pinned=a, previous=self.state["sha"])["target"], a)
         self.state.update(busy=False, blocked=False, sha=a[:12])
@@ -225,7 +223,6 @@ class CandidateTest(unittest.TestCase):
         c = self.add("C", "no green CI either")
         self.ci[b] = "failure"
         self.ci[c] = None
-        self.verify(a)
         result = manager.plan()
         self.assertEqual((result["status"], result["target"]), ("ready", a))
         self.assertEqual([d["status"] for d in result["deferred"]], ["waiting_ci", "ci_failed"])
@@ -238,8 +235,7 @@ class CandidateTest(unittest.TestCase):
         a = self.add("deploy/service", "new image")
         self.assertEqual(manager.plan()["status"], "needs_review")
         self.review(a, approve=True)
-        self.assertEqual(manager.plan()["status"], "needs_verification")
-        self.verify(a)
+        self.assertEqual(manager.plan()["status"], "ready")
         b = self.add("B", "new change")
         result = manager.plan()
         self.assertEqual((result["target"], result["status"], result["full_image"]), (a, "ready", True))
@@ -248,9 +244,33 @@ class CandidateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify(b)
         self.state["sha"] = a[:12]
-        self.assertEqual(manager.plan()["status"], "needs_verification")
+        self.assertEqual(manager.plan()["status"], "ready")
         with self.assertRaises(ValueError):
             self.verify(b, base=self.base)
+
+    def test_degraded_never_retries_failed_target_and_selects_newer_fix(self):
+        a = self.add("A", "bad")
+        self.state.update(
+            blocked=True,
+            blocked_target=a,
+            block_id="d" * 32,
+            mode="degraded",
+            failures=1,
+            image_matches=False,
+            image_id_matches=True,
+        )
+        degraded = manager.plan()
+        self.assertEqual(degraded["status"], "degraded")
+        self.assertEqual(degraded["target"], a)
+        self.assertTrue(degraded["auto_heal_allowed"])
+        with self.assertRaises(ValueError):
+            manager.deploy(a)
+        b = self.add("B", "fix")
+        heal = manager.plan()
+        self.assertEqual((heal["status"], heal["target"]), ("ready", b))
+        self.assertTrue(heal["auto_heal"])
+        self.assertEqual(heal["recovering_from"], a)
+        self.assertEqual(heal["prior_failures"], 1)
 
     def test_earlier_approval_does_not_survive_a_change_to_the_production_baseline(self):
         a = self.add("A", "new")

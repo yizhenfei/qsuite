@@ -31,28 +31,8 @@ def pins():
 
 
 def preflight(target):
-    """Only the current installed script bytes authorize a candidate transport."""
-    required = (
-        "deploy-prod.sh",
-        "release_manager.py",
-        "release_verification.py",
-        "release_gate.py",
-        "release_recovery.py",
-        "release_runtime.py",
-        "sre_inspect.py",
-        "sre_probe.py",
-        "sre_host.py",
-        "gh-issue-flow.sh",
-    )
-    values = pins()
-    for name in required:
-        expected = values[name]
-        data = subprocess.check_output(
-            ["/usr/bin/git", "show", f"{target}:scripts/{name}"],
-            cwd=Path(CONFIG["release_home"]) / "repo",
-        )
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise ValueError("candidate transport revision needs review")
+    """Verify installed scripts match pins and candidate compose matches the gateway."""
+    pins()
     compose = (BASE / "deploy/docker-compose.master.yml").read_bytes()
     data = subprocess.check_output(
         ["/usr/bin/git", "show", f"{target}:deploy/docker-compose.master.yml"],

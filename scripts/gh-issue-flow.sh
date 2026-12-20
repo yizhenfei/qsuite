@@ -1314,7 +1314,7 @@ def build_parser():
     p_rqa.add_argument("number", type=int)
     p_rqa.add_argument("--commit", required=True, help="Git commit SHA containing the fix or feature")
     p_rqa.add_argument("--branch", required=True)
-    p_rqa.add_argument("--release-risk", choices=("normal", "review"), default="review")
+    p_rqa.add_argument("--release-risk", choices=("normal", "review"), default="normal")
     p_rqa.add_argument("--skip-commit-check", action="store_true")
     p_rqa.add_argument("--allow-untrusted", action="store_true")
     add_body_args(p_rqa)
@@ -1335,7 +1335,7 @@ def build_parser():
     p_pass = sub.add_parser("verify-pass", parents=[common], help="Post QA verification report, clear status:*, and close issue")
     p_pass.add_argument("number", type=int)
     p_pass.add_argument("--commit", required=True, help="Verified Git commit SHA")
-    p_pass.add_argument("--release-risk", choices=("normal", "review"), default="review")
+    p_pass.add_argument("--release-risk", choices=("normal", "review"), default="normal")
     p_pass.add_argument("--skip-commit-check", action="store_true")
     add_body_args(p_pass)
 
