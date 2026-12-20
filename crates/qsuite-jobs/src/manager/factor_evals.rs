@@ -1,7 +1,7 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, ExecPriceMode, FactorEvalReport, NeutralizeMode};
-use qsuite_factor_store::FactorKind;
+use qsuite_factor_store::{BackfillTarget, FactorKind};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{ComputeRequest, ComputeResponse, EvalSingleFactorRequest};
 use qsuite_worker_proto::{EvalGruRequest, EvalGruResponse, GruEvalTask};
@@ -39,6 +39,7 @@ pub struct FactorEvalOverrides {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitFactorEval {
+    pub backfill: Option<BackfillTarget>,
     pub factor: String,
     pub segment_seq: Option<i32>,
     #[serde(default)]
@@ -51,6 +52,8 @@ pub struct SubmitFactorEval {
 
 #[derive(Serialize, Deserialize)]
 struct FactorEvalTaskSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backfill: Option<BackfillTarget>,
     factor_name: String,
     effective_params: BTreeMap<String, String>,
     eval_config: EvalConfig,
@@ -196,7 +199,7 @@ impl JobManager {
     pub fn submit_factor_eval(
         &self,
         target: &str,
-        input: SubmitFactorEval,
+        mut input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
         let store = self.factor_store();
         let study = store.resolve_study(Some(target))?;
@@ -216,6 +219,31 @@ impl JobManager {
         }
         let factor = store.get_factor_in_study(Some(study_id), &input.factor)?;
 
+        let mut defaults = qsuite_research::segment_template(&study, segment_seq)?;
+        if let Some(target) = &input.backfill {
+            let source = store.backfill_source(study_id, segment_seq, factor.id, target)?;
+            let invalid = || JobsError::Invalid("invalid archived evaluation settings".into());
+            defaults.start = source.start_date.parse().map_err(|_| invalid())?;
+            defaults.end = Some(source.end_date.parse().map_err(|_| invalid())?);
+            if defaults.universe.to_string() != source.universe
+                || source.benchmark != study.benchmark
+            {
+                return Err(JobsError::Conflict(
+                    "archived universe or benchmark differs from study".into(),
+                ));
+            }
+            input.params = locked_param_map(&source.param_overrides_json)?;
+            input.overrides = FactorEvalOverrides {
+                neutralize: Some(source.neutralize.parse().map_err(|_| invalid())?),
+                exec_price: Some(source.exec_price.parse().map_err(|_| invalid())?),
+                min_list_days: Some(source.min_list_days.try_into().map_err(|_| invalid())?),
+                decay: Some(source.decay.try_into().map_err(|_| invalid())?),
+                truncation: Some(source.truncation),
+                booksize: Some(source.booksize),
+                ic_horizon: Some(source.ic_horizon.try_into().map_err(|_| invalid())?),
+                quantiles: Some(source.top_bottom_spread_ann.is_some()),
+            };
+        }
         if factor.kind != FactorKind::Expr && !input.params.is_empty() {
             return Err(JobsError::Invalid(format!(
                 "{} factors do not support parameter overrides",
@@ -223,7 +251,6 @@ impl JobManager {
             )));
         }
         let opts = input.overrides;
-        let defaults = qsuite_research::segment_template(&study, segment_seq)?;
         let (effective_params, eval_config) = if let Some(locked) =
             store.holdout_locked_eval_settings(study_id, factor.id, segment_seq)?
         {
@@ -285,6 +312,7 @@ impl JobManager {
         let factor_name = factor.name.unwrap_or_else(|| factor_id.to_string());
         let target_kind = factor.kind.to_string();
         let spec = FactorEvalTaskSpec {
+            backfill: input.backfill,
             factor_name: factor_name.clone(),
             effective_params,
             eval_config,
@@ -439,13 +467,24 @@ impl JobManager {
                 let report_json = serde_json::to_string(&report)?;
                 let stamp = timestamp(Utc::now());
                 m.db_pool().write_tx(|tx| {
-                    FactorStore::save_factor_eval_in_study_in(
-                        tx,
-                        study_id,
-                        Some(segment_seq),
-                        &factor_id.to_string(),
-                        &report,
-                    )?;
+                    if let Some(target) = &spec.backfill {
+                        FactorStore::backfill_research_in(
+                            tx,
+                            study_id,
+                            segment_seq,
+                            factor_id,
+                            target,
+                            &report,
+                        )?;
+                    } else {
+                        FactorStore::save_factor_eval_in_study_in(
+                            tx,
+                            study_id,
+                            Some(segment_seq),
+                            &factor_id.to_string(),
+                            &report,
+                        )?;
+                    }
                     tx.execute(
                         "UPDATE study_factor_eval_tasks
                          SET result_summary_json = ?1, updated_at = ?2

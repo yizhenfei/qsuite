@@ -48,7 +48,8 @@ impl Strategy for EtfMomentum {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    // 月初盘前的历史窗口截至上一个交易日收盘。
+    fn on_before_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
         if !ctx.is_month_start() {
             return Ok(());
         }

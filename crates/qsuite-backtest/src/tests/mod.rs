@@ -194,11 +194,20 @@ fn config_defaults_and_validation() {
 #[test]
 fn old_run_config_defaults_to_statutory_dividend_tax() {
     let mut config = crate::report::report_config(&BacktestConfig::default());
+    assert_eq!(config["risk_free_daily_method"], "simple_252");
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("risk_free_daily_method");
     config.as_object_mut().unwrap().remove("dividend_tax");
     config["log_level"] = "Off".into();
     config["slippage_bps"] = 10.into();
     let restored: BacktestConfig = serde_json::from_value(config).unwrap();
     assert_eq!(restored.dividend_tax, DividendTaxMode::Statutory);
+    assert_eq!(
+        restored.risk_free_daily_method,
+        crate::RiskFreeDailyMethod::Compound252
+    );
     assert_eq!(restored.slippage_bps, Decimal::TEN);
     assert!(!restored.log_enabled);
     assert_eq!(

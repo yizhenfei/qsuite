@@ -96,6 +96,13 @@ fn run() -> Result<()> {
         cli.poll_ms,
         cli.wait_timeout_secs,
     );
+    let compare_table = matches!(
+        &cli.command,
+        Command::Backtest(backtest::Backtest::Compare {
+            legacy_array: false,
+            ..
+        })
+    );
     let v = match cli.command {
         Command::Init { no_sdk, force } => project::init(&c, no_sdk, force),
         Command::Auth(Auth::Whoami) => c.get("auth/me"),
@@ -111,6 +118,8 @@ fn run() -> Result<()> {
     }?;
     if cli.json {
         println!("{v}")
+    } else if compare_table {
+        print!("{}", backtest::table(&v))
     } else {
         println!("{v:#}")
     }

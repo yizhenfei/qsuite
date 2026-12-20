@@ -95,6 +95,7 @@ pub trait Strategy: Default {
     }
 
     /// 每日盘前回调（TradingPhase::BeforeTrading）。
+    /// 使用 T-1 收盘信号调仓时，在此按已更新持仓和可卖数量计算股数。
     /// 触发时机：引擎完成当日 T+1 解锁、退市结算与除权除息/配股入账之后，开盘之前。
     /// 可见数据：<= T-1 日完整行情 + T 日开盘前确定字段（pre_close、停牌、ST、涨跌停价、成分股、行业、股本）。
     /// 下单生效：市价单于当日 T 开盘撮合，限价单于当日 T 盘中撮合。
@@ -112,6 +113,7 @@ pub trait Strategy: Default {
     }
 
     /// 每日收盘回调（TradingPhase::OnBarClose）。
+    /// 目标仓位按提交时点换算为固定股数。次日除权时隔夜委托不会自动扩量。
     /// 可见数据：T 日完整 OHLCV 以及当日订单成交/拒单结果（today_orders/today_fills）。
     /// 下单生效：严格遵守因果律，一律排队至【下一交易日 T+1】撮合（市价单按次日 open，限价单按次日盘中触及）。
     fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
@@ -262,7 +264,7 @@ SDK 在 `StrategyContext` 之上通过扩展 trait `StrategyContextExt` 提供�
 - **`BarView`**：`symbol: Symbol`、`trade_date: DateInt`、`pre_close: Price`、`open: Price`、`high: Price`、`low: Price`、`close: Price`、`volume: Qty`、`amount: Money`、`unit_nav: Price`（仅 ETF 在收盘/盘后阶段可见，非 ETF 或开盘前为 `PRICE_NONE`）、`trade_status`、`risk_status`、`has_price_limit: bool`、`limit_up: Price`、`limit_down: Price`（提供 `open_opt()`、`unit_nav_opt()` 等安全访问器屏蔽哨兵值）。
 - **`HistoryBar`**：`trade_date: DateInt`、`pre_close: Price`、`open: Price`、`high: Price`、`low: Price`、`close: Price`、`volume: Qty`、`amount: Money`、`unit_nav: Price`、`trade_status`。
 - **`AccountView`**：`initial_cash: Money`、`available_cash: Money`、`frozen_cash: Money`、`market_value: Money`、`total_equity: Money`、`realized_pnl: Money`、`unrealized_pnl: Money`。
-- **`PositionView`**：`symbol: Symbol`、`total_qty: Qty`、`sellable_qty: Qty`、`today_bought_qty: Qty`、`frozen_sell_qty: Qty`、`avg_cost: Price`、`last_price: Price`、`market_value: Money`、`unrealized_pnl: Money`。
+- **`PositionView`** 的 `sellable_qty` 在沪深股票除权日盘前包含登记日持仓派生的送转股。当日新买入的 T+1 股票仍须等下一交易日解锁。字段包括 `symbol: Symbol`、`total_qty: Qty`、`sellable_qty: Qty`、`today_bought_qty: Qty`、`frozen_sell_qty: Qty`、`avg_cost: Price`、`last_price: Price`、`market_value: Money`、`unrealized_pnl: Money`。
 - **`OrderRequest`**：`symbol: Symbol`、`side: Side`、`qty: Qty`、`order_kind: OrderKind`、`limit_price: Price`（市价单为 `PRICE_NONE`）、`tag: [u8; 32]`、`tag_len: u8`。
 - **`OrderView`**：`order_id: OrderId`、`symbol: Symbol`、`side: Side`、`order_kind: OrderKind`、`limit_price: Price`、`order_qty: Qty`、`filled_qty: Qty`、`avg_fill_price: Price`、`status: OrderStatus`、`reject_reason: u8`（无拒单为 `0`）、`tag: [u8; 32]`、`tag_len: u8`。
 - **`FillView`**：`order_id: OrderId`、`trade_date: DateInt`、`symbol: Symbol`、`side: Side`、`qty: Qty`、`price: Price`、`amount: Money`、`commission: Money`、`stamp_duty: Money`、`transfer_fee: Money`。
@@ -348,21 +350,23 @@ impl Strategy for EtfMomentum {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    // 月初盘前调仓，历史窗口截至上一交易日收盘。
+    fn on_before_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
         if !ctx.is_month_start() {
             return Ok(());
         }
-        let mut best: Option<(Symbol, f64)> = None;
+        let mut best: Option<(Symbol, i128, i128)> = None;
         for &sym in &self.pool {
             let hist = ctx.history(sym, self.lookback + 1, AdjustMode::Forward);
             if hist.len() == self.lookback + 1 {
-                let ret = hist.last().unwrap().close.to_f64() / hist[0].close.to_f64() - 1.0;
-                if best.as_ref().is_none_or(|(_, r)| ret > *r) {
-                    best = Some((sym, ret));
+                let first = i128::from(hist[0].close.raw());
+                let last = i128::from(hist[self.lookback].close.raw());
+                if first > 0 && last > 0 && best.is_none_or(|(_, end, start)| last * start > end * first) {
+                    best = Some((sym, last, first));
                 }
             }
         }
-        let target_sym = best.map(|(s, _)| s);
+        let target_sym = best.map(|(s, _, _)| s);
         let held: Vec<Symbol> = ctx.positions().iter().map(|p| p.symbol).collect();
         for sym in held {
             if target_sym != Some(sym) {

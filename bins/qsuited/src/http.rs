@@ -811,6 +811,8 @@ async fn advance_study(
 
 #[derive(Deserialize)]
 struct ListFactorsParams {
+    filter: Option<String>,
+    missing_research_after: Option<i64>,
     study_id: Option<i64>,
     segment_seq: Option<i32>,
     kind: Option<FactorKind>,
@@ -835,6 +837,14 @@ async fn list_factors(
 ) -> Result<Json<FactorPage>, ApiError> {
     let limit = page_limit(params.limit)?;
     let query = ListFactorsQuery {
+        missing_research_after: params.missing_research_after,
+        research: params
+            .filter
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| JobsError::Invalid(format!("invalid factor filter: {e}")))?
+            .unwrap_or_default(),
         study_id: params.study_id,
         segment_seq: params.segment_seq,
         kind: params.kind,

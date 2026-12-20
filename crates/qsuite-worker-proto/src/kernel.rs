@@ -1955,6 +1955,8 @@ mod broker_tests {
                 etf_min_commission: rust_decimal::Decimal::ZERO,
                 transfer_fee_rate: rust_decimal::Decimal::ZERO,
                 slippage_bps: rust_decimal::Decimal::ZERO,
+                slippage_ticks: 0,
+                risk_free_rate: rust_decimal::Decimal::ZERO,
                 max_volume_ratio: rust_decimal::Decimal::ONE,
                 mounted_factors,
                 params: BTreeMap::new(),

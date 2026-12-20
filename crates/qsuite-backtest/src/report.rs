@@ -84,6 +84,10 @@ pub fn render_text_report(result: &BacktestResult) -> String {
                 ("Profit/loss ratio", number(m.profit_loss_ratio)),
                 ("Average daily turnover", percent(m.avg_daily_turnover)),
                 ("Annualized turnover", percent(m.annualized_turnover)),
+                ("Average utilization", percent(m.avg_utilization)),
+                ("Minimum utilization", percent(m.min_utilization)),
+                ("Total cost ratio", percent(m.total_cost_ratio)),
+                ("Trades per year", number(m.trades_per_year)),
                 ("Commission", money(m.total_commission)),
                 ("Stamp duty", money(m.total_stamp_duty)),
                 ("Transfer fee", money(m.total_transfer_fee)),
@@ -237,10 +241,12 @@ pub fn report_config(c: &crate::BacktestConfig) -> serde_json::Value {
         "transfer_fee_rate": c.transfer_fee_rate.to_string(),
         "slippage_bps": c.slippage_bps.to_string(),
         "slippage_ticks": c.slippage_ticks,
+        "slippage_limit_policy": "clamp",
         "max_volume_ratio": c.max_volume_ratio.to_string(),
         "delist_recovery_ratio": c.delist_recovery_ratio.to_string(),
         "log_level": if c.log_enabled { format!("{:?}", c.log_level) } else { "Off".into() },
         "risk_free_rate": c.risk_free_rate.to_string(),
+        "risk_free_daily_method": c.risk_free_daily_method,
     })
 }
 
