@@ -471,6 +471,11 @@ fn backup_impl(
         sqlite::vacuum_into(&connection, &source)?;
     }
     if replace {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o644))?;
+        }
         let staged = sqlite::open_read_only(&source, &config)?;
         let active = active_blob_hashes_in(&staged)?;
         qsuite_storage::blobs::sync_blobs_incremental(
@@ -482,6 +487,11 @@ fn backup_impl(
     for stage in &stages[1..] {
         let copy = staged_backup(stage);
         fs::copy(&source, &copy)?;
+        #[cfg(unix)]
+        if replace {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&copy, fs::Permissions::from_mode(0o644))?;
+        }
         let copied = File::open(&copy)?;
         qsuite_storage::fs::sync_file_for_path(&copied, &copy)?;
     }
