@@ -39,7 +39,6 @@ ACTIONS = frozenset(
         "test",
         "quick",
         "web",
-        "isolation",
         "reconcile",
         "reconcile-release",
         "queue",

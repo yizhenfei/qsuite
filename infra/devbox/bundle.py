@@ -25,13 +25,6 @@ SCRIPTS = (
     "release_verification.py",
     "deploy-prod.sh",
 )
-BUILD_INPUTS = (
-    "Cargo.lock",
-    "Cargo.toml",
-    "web/package.json",
-    "web/package-lock.json",
-    "tools/jq_reconcile/requirements.txt",
-)
 COMMANDS = {"qsuite-ops": "permissions/qsuite-ops", "qsuite-release": "release/client"}
 UNITS = ("qsuite-release.socket", "qsuite-release@.service")
 
@@ -78,11 +71,6 @@ def system_files(base, cfg):
         copy(ROOT / path, lib / path, 0o755 if path.endswith(".sh") else 0o644)
         pinned[Path(path).name] = digest(lib / path)
     put(lib / "script-sha256.json", encoded(pinned), 0o644)
-    put(
-        lib / "build-input-sha256.json",
-        encoded({k: digest(ROOT / k) for k in BUILD_INPUTS}),
-        0o644,
-    )
     for name, rel in COMMANDS.items():
         link = base / "usr/local/bin" / name
         link.parent.mkdir(exist_ok=True, parents=True)
@@ -94,7 +82,6 @@ def user_files(home, cfg):
     for name in (
         "heartbeat.py",
         "approval_watch.py",
-        "trial.py",
         "pyproject.toml",
         "uv.lock",
     ):

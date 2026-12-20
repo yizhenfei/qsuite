@@ -286,11 +286,86 @@ CONFIG = load_config(
 )
 PROJECT = CONFIG["project"]
 QSUITE_ROLES = {k: v for k, v in CONFIG["threads"].items() if k != "alerts"}
+DEV_CACHE_DIRS = (".cache", ".cargo", ".npm")
 QSUITE_REVIEWER = "auto_review"
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import trial
+def is_dev_role(role):
+    return role == "qa" or role == "rd" or bool(re.fullmatch(r"rd[2-8]", role))
+
+
+def role_cache(role):
+    return HOME / ".cache/qsuite-agents" / role
+
+
+def roots_match(actual, roots, project):
+    # Codex may omit the implicit cwd and append its managed visualization root.
+    if not isinstance(actual, list) or not all(isinstance(p, str) for p in actual):
+        return False
+    required = set(roots) - {project}
+    extras = set(actual) - set(roots)
+    visualization = HOME / ".codex" / "visualizations"
+
+    def managed(path):
+        try:
+            parts = Path(path).relative_to(visualization).parts
+            return (
+                len(parts) == 4
+                and all(p.isdigit() for p in parts[:3])
+                and bool(re.fullmatch(r"[0-9a-f-]{36}", parts[3]))
+            )
+        except ValueError:
+            return False
+
+    return required <= set(actual) and all(managed(p) for p in extras)
+
+
+def role_policy(job):
+    if is_dev_role(job["name"]):
+        roots = [job["project"]]
+        for rel in DEV_CACHE_DIRS:
+            folder = HOME / rel
+            folder.mkdir(parents=True, exist_ok=True)
+            resolved = folder.resolve(strict=True)
+            if not resolved.is_dir():
+                raise RuntimeError("unsafe cache root")
+            if str(resolved) not in roots:
+                roots.append(str(resolved))
+        (role_cache(job["name"]) / "target").mkdir(
+            mode=0o700, parents=True, exist_ok=True
+        )
+        return True, roots
+    return False, [job["project"]]
+
+
+def apply_sandbox(client, job):
+    tid = job["thread"]
+    network, roots = role_policy(job)
+    client.call(
+        "thread/settings/update",
+        threadId=tid,
+        approvalsReviewer=QSUITE_REVIEWER,
+        approvalPolicy="on-request",
+        sandboxPolicy={
+            "type": "workspaceWrite",
+            "networkAccess": network,
+            "writableRoots": roots,
+        },
+    )
+    rv = client.call("thread/resume", threadId=tid, excludeTurns=True)
+    if rv.get("approvalsReviewer") != QSUITE_REVIEWER:
+        raise RuntimeError("DevBox 自动审核未生效，停止本次投递")
+    p = rv.get("sandbox", {})
+    if (
+        rv["thread"]["id"] != tid
+        or rv["thread"]["cwd"] != job["project"]
+        or rv.get("approvalPolicy") != "on-request"
+        or p.get("type") != "workspaceWrite"
+        or p.get("networkAccess") is not network
+        or not roots_match(p.get("writableRoots", []), roots, job["project"])
+    ):
+        raise RuntimeError("远程角色权限异常，停止本次投递")
+    return rv
 
 
 def check_role(job, client):
@@ -299,7 +374,7 @@ def check_role(job, client):
         return
     if QSUITE_ROLES.get(name) != job["thread"] or job["project"] != PROJECT:
         raise RuntimeError("QSuite 角色绑定不匹配")
-    result = client.call(
+    client.call(
         "thread/resume",
         threadId=job["thread"],
         excludeTurns=True,
@@ -307,19 +382,7 @@ def check_role(job, client):
         approvalPolicy="on-request",
         approvalsReviewer=QSUITE_REVIEWER,
     )
-    expanded = trial.enabled(DATA)
-    result = trial.apply(client, job, expanded)
-    policy = result.get("sandbox", {})
-    if (
-        result.get("approvalPolicy") != "on-request"
-        or policy.get("type") != "workspaceWrite"
-        or policy.get("networkAccess") is not expanded
-        or result["thread"]["id"] != job["thread"]
-        or result["thread"]["cwd"] != job["project"]
-    ):
-        raise RuntimeError("远程角色权限异常，停止本次投递")
-    if result.get("approvalsReviewer") != QSUITE_REVIEWER:
-        raise RuntimeError("DevBox 自动审核未生效，停止本次投递")
+    result = apply_sandbox(client, job)
     if result["thread"]["status"]["type"] != "idle":
         raise RuntimeError("角色会话状态变化，本轮跳过")
 
@@ -330,12 +393,7 @@ def envelope(job):
     if job["name"] not in QSUITE_ROLES:
         return job["prompt"]
     path = Path(__file__).resolve().parent / "env" / (job["name"] + ".md")
-    return (
-        job["prompt"]
-        + "\n\n【DevBox 工具映射】\n"
-        + load_prompt(path)
-        + trial.note(DATA, job["name"])
-    )
+    return job["prompt"] + "\n\n【DevBox 工具映射】\n" + load_prompt(path)
 
 
 def dispatch(job, client, now, manual=False):
@@ -427,10 +485,6 @@ def view(j):
 
 
 def tick():
-    try:
-        trial.maintain(sys.modules[__name__])
-    except SCHEDULER_ERRORS as e:
-        print("trial monitor", type(e).__name__, file=sys.stderr)
     todo = []
     now = time.time()
     for file in sorted(JOBS.glob("*.json")):
@@ -499,9 +553,6 @@ def parse():
     alerts = sub.add_parser("alerts", help="审批等待和脱敏告警历史")
     alerts.add_argument("--history", action="store_true")
     alerts.add_argument("-n", type=int, default=15)
-    a = sub.add_parser("trial", help="Explicit bounded network trial")
-    a.add_argument("action", choices=["start", "status", "revoke", "stats"])
-    a.add_argument("--hours", type=int, default=72)
     a = sub.add_parser("set")
     a.add_argument("name")
     a.add_argument("--every")
@@ -546,9 +597,6 @@ def main():
             print("Codex app-server OK", c.path)
         return
     with locked():
-        if a.cmd == "trial":
-            trial.command(sys.modules[__name__], a.action, a.hours)
-            return
         if a.cmd == "tick":
             tick()
             return

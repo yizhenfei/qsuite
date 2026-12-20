@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bundle import LIB, RUNTIME, STATE, digest, encoded, render
-from configuration import HERE, ROOT, read_config, roles_of, secondary_rd_roles
+from configuration import HERE, ROOT, rd_roles, read_config, roles_of, secondary_rd_roles
 
 
 def validate_host(cfg, *, system):
@@ -159,6 +159,17 @@ def apply(stage, cfg, *, system, upgrade):
                 reports = ROOT / ".dev-home/reports" / sub
                 safe_parent(reports, ROOT, system=False)
                 reports.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for rel in (".cache", ".cargo", ".npm"):
+                cache_root = home / rel
+                cache_root.mkdir(parents=True, exist_ok=True)
+                resolved_root = cache_root.resolve(strict=True)
+                if not resolved_root.is_dir():
+                    raise ValueError(f"invalid cache directory: {cache_root}")
+            agent_cache_base = (home / ".cache").resolve(strict=True) / "qsuite-agents"
+            for role in (*rd_roles(cfg["threads"]), "qa"):
+                (agent_cache_base / role / "target").mkdir(
+                    mode=0o700, parents=True, exist_ok=True
+                )
             runtime = home / RUNTIME
             subprocess.run(
                 ["uv", "sync", "--locked", "--no-dev", "--project", str(runtime)],

@@ -31,24 +31,18 @@
 
 首次启用前确认该角色已获授权，旧调度已暂停，无未交接任务。逐个执行 `heartbeat resume` 并观察首轮。要立即唤醒已启用任务，再执行一次 `heartbeat run`。它在暂停状态也可能投递消息，不用于探活。Release Manager 的正常轮次可能触发真实上线，先核对线上基线、验证结果、审批附加条件、备份可恢复性和节点兼容性。
 
-## 审批和临时权限
+## 审批与角色权限
 
-工具审核使用工作区写沙箱和自动审核。只有会话状态为 `waitingOnApproval` 才开始计时，连续满 10 分钟后向告警窗口投递一次。等待解除时发送恢复通知。一般执行缓慢、等待用户补充信息或权限已被拒绝，分别查看原对话和执行记录。
+工具审核使用工作区写沙箱和自动审核。前提为 GitHub 仓库已限制仅协作者可新建 Issue（公开仓库建议同时开启 Interaction limits 阻止外部评论注入）。原 72 小时临时试用机制（`heartbeat trial`）已移除，改为按角色常驻「内松外紧」策略：
 
-仅在明确授权后为配置的全部 DevBox 角色启动限时试用。以下命令展示独立操作。
+- **`rd`、`rd2`–`rd8`、`qa`**：常驻 `networkAccess = true`，可写根目录包含项目目录与 `~/.cache`、`~/.cargo`、`~/.npm`。可在本单/验收工作区内直接调用原生开发与定向测试工具，并与 `qsuite-ops` 共享按角色隔离的 `~/.cache/qsuite-agents/<role>/target` 增量缓存；`qsuite-ops` 不再使用 `bwrap` 或 `build-input-sha256.json`，仅在对外写操作（远端推送、工单流转、正式验收凭证）处保留薄门禁。
+- **`sre`、`release`**：保持 `networkAccess = false` 与仅项目目录可写。`qsuite-release` 受限子命令已纳入 `qsuite-devbox-release.rules` / `qsuite-devbox-common.rules`，生产发布凭据与离线 `bwrap` 验证通道始终归独立账户 `qsrelease` 所有。
 
-| 操作 | 命令 |
-| --- | --- |
-| 开放指定小时数的联网和各自的工具缓存 | `heartbeat trial start --hours 72` |
-| 核对截止时间和角色应用状态 | `heartbeat trial status` |
-| 查看工具类别、额外申请和疑似拒绝次数 | `heartbeat trial stats` |
-| 提前收回并核对结果 | `heartbeat trial revoke` |
-
-允许 1 至 72 小时。重启不续期，到期后按原沙箱回读校验，撤权未完成时继续重试。已运行的外部进程不会被自动终止。脱敏计数用于复核高频阻塞，永久调整要单独审阅受限入口。所有开发机角色共享同一 Linux 账户，对话绑定用于限制工具路由；需要相互不信任的执行环境时应另行隔离操作系统账户。生产发布凭据始终归独立账户所有。
+只有会话状态为 `waitingOnApproval` 才开始计时，连续满 10 分钟后向告警窗口投递一次。等待解除时发送恢复通知。一般执行缓慢、等待用户补充信息或权限已被拒绝，分别查看原对话和执行记录。所有开发机角色共享同一 Linux 账户，对话绑定用于限制工具路由；需要相互不信任的执行环境时应另行隔离操作系统账户。
 
 ## 升级与恢复
 
-1. 等待当前工单和发布交接完成，暂停全部角色，检查 `pending`、租约、发布锁及试用授权。先撤销试用并确认恢复，再停止两个用户定时器。停止发布 socket 前须确认没有运行中的发布服务实例。
+1. 等待当前工单和发布交接完成，暂停全部角色，检查 `pending`、租约及发布锁，再停止两个用户定时器。停止发布 socket 前须确认没有运行中的发布服务实例。
 2. 备份受管文件和私有状态。将干净主工作区快进到受审版本，运行 `infra/devbox/test.sh` 和 `infra/devbox/install.sh --config "$cfg" --stage "$new_bundle"`。对照旧产物审阅指令、权限、锁文件、命令和脚本摘要。仅需替换单条指令时，在核对新授权范围后使用 `heartbeat set rd --prompt-file "$new_bundle/user/.config/heartbeat/rd.txt"`，同步维护文件。
 3. 更新整个环境时，先由管理员运行 `sudo infra/devbox/install.sh --config "$cfg" --system --upgrade`，再由开发用户运行 `infra/devbox/install.sh --config "$cfg" --user --upgrade`。每个安装步骤独立执行，失败回退本次替换的受管文件。隔离环境、用户状态和跨机器更新需要分别核对。安装器拒绝重绑旧任务或覆盖待确认轮次。旧版手工安装的规则文件须单独盘点，避免残留重复授权。
 4. 如部署协议、生产采集器或编排文件改变，由管理员同步核对生产端固定命令。保持暂停直至两端一致。执行 `infra/devbox/install.sh --config "$cfg" --verify`，按搭建指南重载 systemd、检查角色和告警，再恢复原有启用范围。只要新增或修改了 `~/.codex/rules/*.rules`，仅运行 `systemctl --user daemon-reload` 或重载 `devbox-codex.service`（其 `ExecReload=heartbeat doctor` 仅探活）都**不会**重启已存活的 `codex app-server`，也不会向已常驻内存的对话热重载规则；须执行 `~/.local/bin/codex app-server daemon stop || true && systemctl --user restart devbox-codex.service`（常规应在全部角色暂停且无在办轮次时执行；若排障时强制重启，重启后须用 `heartbeat list` 核对无卡住的 `pending` 轮次），以 `heartbeat doctor` 复核后再恢复角色。若需恢复旧工具，使用原受审版本和原私有配置重新安装，保留交接证据。生产数据恢复须独立审阅。
@@ -68,5 +62,5 @@
 ### 私有状态清单
 
 - 调度和告警在 `~/.local/state/heartbeat/`，提示词在 `~/.config/heartbeat/`。环境映射在 `~/.local/share/heartbeat/env/`。
-- 工单归属、QA 凭证和缓存位于 `~/.local/state/qsuite-ops/`。独立工作区在项目的 `.dev-home/ops-trees/`，报告在 `.dev-home/reports/`。同一工单的旧工作区可能仍在等待退回或重提。
+- 工单归属、QA 凭证位于 `~/.local/state/qsuite-ops/`，按角色共享的原生增量构建缓存、二进制快照与 Web lockfile 哈希戳位于 `~/.cache/qsuite-agents/<role>/`。独立工作区在项目的 `.dev-home/ops-trees/`，报告在 `.dev-home/reports/`。同一工单的旧工作区可能仍在等待退回或重提。
 - 发布验证记录在发布账户独立仓库的 Git 公共目录 `qsuite-release/` 下。保留生产端当前版本、发布锁及暂停证据。迁移时检查是否仍在观察期，不能把 `no_history` 当作恢复成功。
