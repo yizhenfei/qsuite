@@ -6,14 +6,54 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 
+const RUN_TASK_SUBQUERY: &str = "(SELECT CASE
+        WHEN count(bt.task_id) = 0 THEN NULL
+        WHEN count(bt.task_id) = 1 THEN min(bt.task_id)
+        ELSE -1
+    END
+    FROM backtest_tasks bt
+    INNER JOIN tasks tk ON tk.task_id = bt.task_id
+    WHERE bt.run_id = r.id
+      AND bt.study_id = r.study_id
+      AND bt.segment_seq = r.segment_seq
+      AND tk.kind = 'backtest'
+      AND tk.study_id = r.study_id) AS resolved_task_id";
+
+fn decode_summary_pair(
+    summary: BacktestRunSummary,
+    resolved: Option<i64>,
+) -> Result<BacktestRunSummary> {
+    if resolved == Some(-1) {
+        return Err(Error::Conflict(format!(
+            "multiple backtest tasks linked to run {}",
+            summary.id
+        )));
+    }
+    Ok(BacktestRunSummary {
+        task_id: resolved,
+        ..summary
+    })
+}
+
 fn visible(db: &Connection, study: i64, max: i32, id: i64) -> Result<BacktestRunSummary> {
-    db.query_row(
-        "SELECT * FROM backtest_runs WHERE study_id=? AND segment_seq<=? AND id=?",
-        params![study, max, id],
-        BacktestRunSummary::from_row,
-    )
-    .optional()?
-    .ok_or_else(|| Error::NotFound(format!("run {id}")))
+    let pair = db
+        .query_row(
+            &format!(
+                "SELECT r.*, {RUN_TASK_SUBQUERY}
+                 FROM backtest_runs r
+                 WHERE r.study_id=? AND r.segment_seq<=? AND r.id=?"
+            ),
+            params![study, max, id],
+            |r| {
+                Ok((
+                    BacktestRunSummary::from_row(r)?,
+                    r.get::<_, Option<i64>>("resolved_task_id")?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(format!("run {id}")))?;
+    decode_summary_pair(pair.0, pair.1)
 }
 
 fn curve(db: &Connection, id: i64) -> Result<Vec<qsuite_factor_types::backtest::DailyEquityRow>> {
@@ -34,26 +74,32 @@ impl BacktestStore {
     ) -> Result<BacktestRunPage> {
         let conn = self.pool.read();
         let tx = conn.unchecked_transaction()?;
-        let filter = "FROM backtest_runs
-             WHERE study_id=?1
-             AND segment_seq<=?2
-             AND (?3 IS NULL OR segment_seq=?3)
-             AND (instr(lower(name), lower(?4))>0 OR instr(lower(strategy_name), lower(?4))>0)";
+        let filter = "FROM backtest_runs r
+             WHERE r.study_id=?1
+             AND r.segment_seq<=?2
+             AND (?3 IS NULL OR r.segment_seq=?3)
+             AND (instr(lower(r.name), lower(?4))>0 OR instr(lower(r.strategy_name), lower(?4))>0)";
         let search = query.unwrap_or_default().trim();
         let total = tx.query_row(
             &format!("SELECT count(*) {filter}"),
             params![study, max, segment, search],
             |r| r.get(0),
         )?;
-        let items = tx
+        let rows = tx
             .prepare(&format!(
-                "SELECT * {filter} ORDER BY id DESC LIMIT ?5 OFFSET ?6"
+                "SELECT r.*, {RUN_TASK_SUBQUERY} {filter} ORDER BY r.id DESC LIMIT ?5 OFFSET ?6"
             ))?
-            .query_map(
-                params![study, max, segment, search, limit, offset],
-                BacktestRunSummary::from_row,
-            )?
-            .collect::<rusqlite::Result<_>>()?;
+            .query_map(params![study, max, segment, search, limit, offset], |r| {
+                Ok((
+                    BacktestRunSummary::from_row(r)?,
+                    r.get::<_, Option<i64>>("resolved_task_id")?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let items = rows
+            .into_iter()
+            .map(|(summary, resolved)| decode_summary_pair(summary, resolved))
+            .collect::<Result<Vec<_>>>()?;
         Ok(BacktestRunPage { items, total })
     }
 
@@ -73,20 +119,23 @@ impl BacktestStore {
     ) -> Result<BacktestRunDetail> {
         let conn = self.pool.read();
         let tx = conn.unchecked_transaction()?;
-        let (summary, build_seq, frozen_source_code, trade_count) = tx
+        let (summary, resolved, build_seq, frozen_source_code, trade_count) = tx
             .query_row(
-                "SELECT r.*, b.build_seq, b.source_code,(SELECT count(*)
-             FROM backtest_trades
-             WHERE run_id=r.id) AS trade_count
-             FROM backtest_runs r
-             LEFT JOIN strategy_builds b ON b.id=r.strategy_build_id
-             WHERE r.study_id=?
-             AND r.segment_seq<=?
-             AND r.id=?",
+                &format!(
+                    "SELECT r.*, {RUN_TASK_SUBQUERY}, b.build_seq, b.source_code,(SELECT count(*)
+                 FROM backtest_trades
+                 WHERE run_id=r.id) AS trade_count
+                 FROM backtest_runs r
+                 LEFT JOIN strategy_builds b ON b.id=r.strategy_build_id
+                 WHERE r.study_id=?
+                 AND r.segment_seq<=?
+                 AND r.id=?"
+                ),
                 params![study, max, id],
                 |r| {
                     Ok((
                         BacktestRunSummary::from_row(r)?,
+                        r.get::<_, Option<i64>>("resolved_task_id")?,
                         r.get("build_seq")?,
                         r.get("source_code")?,
                         r.get("trade_count")?,
@@ -95,7 +144,10 @@ impl BacktestStore {
             )
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("run {id}")))?;
+        let summary = decode_summary_pair(summary, resolved)?;
+        let task_id = summary.task_id;
         Ok(BacktestRunDetail {
+            task_id,
             summary,
             build_seq,
             frozen_source_code,

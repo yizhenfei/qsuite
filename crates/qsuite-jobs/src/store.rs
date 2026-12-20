@@ -1267,8 +1267,10 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
         }
         Ok::<_, JobsError>(())
     })?;
-    // Apply any post-convergence domain migrations (e.g., factor v19+).
+    // Apply any post-convergence domain migrations (e.g., factor v19+, backtest v8+).
     qsuite_factor_store::migrate_factor_namespace_with_paths(db, legacy_models, blobs)
+        .map_err(|error| JobsError::Invalid(error.to_string()))?;
+    qsuite_backtest_store::migrate_backtest_schema(db)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
     if opts.layout.is_some() || opts.seed_defaults {
         db.execute(

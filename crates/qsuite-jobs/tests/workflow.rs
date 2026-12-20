@@ -651,6 +651,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ),
                 ("backtest", 6, "backtest_archive_chunks"),
                 ("backtest", 7, "converge_backtest_tasks"),
+                ("backtest", 8, "backtest_tasks_run_lookup"),
                 ("factor", 1, "init_factors"),
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),

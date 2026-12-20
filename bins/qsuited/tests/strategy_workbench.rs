@@ -1157,6 +1157,53 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
     assert_eq!(detail2["summary"]["timing"]["market_cache_status"], "hit");
     assert_eq!(detail2["summary"]["timing"]["factor_cache_hits"], 1);
 
+    // #73: Run <-> task lineage, --run-id logs endpoint, and task summary contract
+    assert_eq!(detail1["task_id"], first);
+    assert_eq!(detail1["summary"]["task_id"], first);
+    assert_eq!(detail2["task_id"], second);
+    let runs_page = get(&router, &format!("{study_path}/backtests")).await;
+    let run1_item = runs_page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == run1)
+        .unwrap();
+    assert_eq!(run1_item["task_id"], first);
+
+    let logs_by_task = get(&router, &format!("{tasks}/{first}/logs")).await;
+    let logs_by_run = get(&router, &format!("{study_path}/backtests/{run1}/logs")).await;
+    assert_eq!(logs_by_run, logs_by_task);
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("{study_path}/backtests/999999/logs"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    // Legacy list without view/status remains a raw array.
+    assert!(list.is_array());
+    let summary_resp = get(
+        &router,
+        &format!("{tasks}?view=summary&status=completed&limit=50"),
+    )
+    .await;
+    let summary_items = summary_resp["items"].as_array().unwrap();
+    assert_eq!(summary_items.len(), 2);
+    assert!(summary_items[0].get("request").is_none());
+    assert_eq!(summary_items[0]["task_id"], second);
+    assert_eq!(summary_items[0]["run_id"], run2);
+
+    for bad in [
+        format!("{tasks}?view=bogus"),
+        format!("{tasks}?status=completed"),
+        format!("{tasks}?view=summary&status=failed,"),
+        format!("{tasks}?view=summary&status=unknown"),
+    ] {
+        let _ = api(&router, Method::GET, &bad, None, StatusCode::BAD_REQUEST).await;
+    }
+
     let _ = worker.kill().await;
     let _ = worker.wait().await;
     stop.send_replace(true);

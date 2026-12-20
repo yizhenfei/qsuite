@@ -27,6 +27,8 @@ pub struct BacktestRunSummary {
     pub factor_bindings: Vec<crate::BacktestFactorBinding>,
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
+    #[serde(default)]
+    pub task_id: Option<i64>,
     pub id: i64,
     pub name: Option<String>,
     pub strategy_name: String,
@@ -71,6 +73,7 @@ impl BacktestRunSummary {
             factor_bindings: json_column(row, "factor_bindings_json")?,
             study_id: row.get("study_id")?,
             segment_seq: row.get("segment_seq")?,
+            task_id: None,
             name: row.get("name")?,
             strategy_name: row.get("strategy_name")?,
             strategy_version: row.get("strategy_version")?,

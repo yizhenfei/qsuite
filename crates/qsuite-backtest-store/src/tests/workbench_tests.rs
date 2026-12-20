@@ -521,3 +521,247 @@ fn save_draft_and_begin_compile_and_version_checked_commit() {
         StrategyCompileStatus::Succeeded
     );
 }
+
+#[test]
+fn task_summary_filters_redaction_and_run_lineage_index() {
+    use rusqlite::params;
+
+    let (_tmp, db, build) = seeded();
+    let db_path = _tmp.path().join("workbench.db");
+    let exec_sql = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(sql, params).unwrap();
+    };
+
+    // 1. Verify v8 partial index exists and EXPLAIN QUERY PLAN uses it.
+    let plan: String = Connection::open(&db_path)
+        .unwrap()
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT bt.task_id
+             FROM backtest_tasks bt
+             INNER JOIN tasks tk ON tk.task_id = bt.task_id
+             WHERE bt.run_id = ?1
+               AND bt.study_id = ?2
+               AND bt.segment_seq = ?3
+               AND tk.kind = 'backtest'
+               AND tk.study_id = ?2
+             ORDER BY bt.task_id
+             LIMIT 2",
+        )
+        .unwrap()
+        .query_map(params![1i64, 1i64, 1i32], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join(" | ");
+    assert!(
+        plan.contains("idx_backtest_tasks_run_lookup"),
+        "expected covering partial index in query plan, got: {plan}"
+    );
+
+    // 2. Insert 1 early failed task (with secret & host path in error + stale wait_reason),
+    //    1 paused task (maps to running, wait_reason cleared), 1 running task (wait_reason kept),
+    //    1 cross-study task, 1 unlocked-segment task, and 60 completed tasks.
+    let failed = db
+        .create_backtest_task(
+            1,
+            1,
+            Some("early-fail"),
+            build.strategy_id,
+            build.id,
+            &BacktestTaskRequest::default(),
+        )
+        .unwrap();
+    exec_sql(
+        "UPDATE tasks
+         SET status='failed', wait_reason='worker',
+             error_message='Authorization: Bearer s3cr3t token=abc QSUITE_TOKEN=xyz api_key=k9 path=/Users/alice/secret.toml'
+         WHERE task_id=?1",
+        &[&failed.id],
+    );
+    let paused = db
+        .create_backtest_task(
+            1,
+            1,
+            Some("paused-task"),
+            build.strategy_id,
+            build.id,
+            &BacktestTaskRequest::default(),
+        )
+        .unwrap();
+    exec_sql(
+        "UPDATE tasks SET status='paused', wait_reason='memory' WHERE task_id=?1",
+        &[&paused.id],
+    );
+    let running = db
+        .create_backtest_task(
+            1,
+            1,
+            Some("running-task"),
+            build.strategy_id,
+            build.id,
+            &BacktestTaskRequest::default(),
+        )
+        .unwrap();
+    exec_sql(
+        "UPDATE tasks SET status='running' WHERE task_id=?1",
+        &[&running.id],
+    );
+    exec_sql(
+        "UPDATE tasks SET wait_reason='worker' WHERE task_id=?1",
+        &[&running.id],
+    );
+    let other_study = db
+        .create_backtest_task(
+            2,
+            1,
+            Some("other-study"),
+            build.strategy_id,
+            build.id,
+            &BacktestTaskRequest::default(),
+        )
+        .unwrap();
+    let locked_seg = db
+        .create_backtest_task(
+            1,
+            2,
+            Some("locked-seg"),
+            build.strategy_id,
+            build.id,
+            &BacktestTaskRequest::default(),
+        )
+        .unwrap();
+    for i in 0..60 {
+        let t = db
+            .create_backtest_task(
+                1,
+                1,
+                Some(&format!("done-{i}")),
+                build.strategy_id,
+                build.id,
+                &BacktestTaskRequest::default(),
+            )
+            .unwrap();
+        exec_sql(
+            "UPDATE tasks SET status='completed' WHERE task_id=?1",
+            &[&t.id],
+        );
+    }
+
+    // Limit validation
+    assert!(matches!(
+        db.list_backtest_task_summaries_in_study(1, 1, None, &[], 0),
+        Err(BacktestStoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        db.list_backtest_task_summaries_in_study(1, 1, None, &[], 201),
+        Err(BacktestStoreError::InvalidInput(_))
+    ));
+
+    // Filtering happens BEFORE LIMIT: 1 failed task behind 60 completed tasks is found.
+    let fails = db
+        .list_backtest_task_summaries_in_study(1, 1, None, &[BacktestTaskStatus::Failed], 1)
+        .unwrap();
+    assert_eq!(fails.len(), 1);
+    assert_eq!(fails[0].task_id, failed.id);
+    assert_eq!(fails[0].run_id, None);
+    assert_eq!(fails[0].wait_reason, None);
+    let err = fails[0].error_message.as_deref().unwrap();
+    assert!(!err.contains("s3cr3t"), "bearer leaked: {err}");
+    assert!(!err.contains("abc"), "token leaked: {err}");
+    assert!(!err.contains("xyz"), "QSUITE_TOKEN leaked: {err}");
+    assert!(!err.contains("k9"), "api_key leaked: {err}");
+    assert!(!err.contains("/Users/alice"), "host path leaked: {err}");
+
+    // Multi-status + wait_reason clearing + cross-study/unlocked exclusion
+    let active = db
+        .list_backtest_task_summaries_in_study(
+            1,
+            1,
+            None,
+            &[BacktestTaskStatus::Queued, BacktestTaskStatus::Running],
+            50,
+        )
+        .unwrap();
+    let ids: Vec<i64> = active.iter().map(|t| t.task_id).collect();
+    assert_eq!(ids, vec![running.id, paused.id]);
+    assert!(!ids.contains(&other_study.id));
+    assert!(!ids.contains(&locked_seg.id));
+    assert_eq!(active[0].wait_reason.as_deref(), Some("worker"));
+    assert_eq!(active[1].status, "paused");
+    assert_eq!(active[1].wait_reason, None);
+
+    // Unfiltered query preserves transitional status verbatim.
+    let all = db
+        .list_backtest_task_summaries_in_study(1, 1, None, &[], 200)
+        .unwrap();
+    let paused_row = all.iter().find(|t| t.task_id == paused.id).unwrap();
+    assert_eq!(paused_row.status, "paused");
+    assert_eq!(paused_row.wait_reason, None);
+
+    // 3. Run <-> task lineage where task_id != run_id
+    let run_linked = save(&db, &build, 1, 1);
+    let run_orphan = save(&db, &build, 1, 1);
+    assert_ne!(running.id, run_linked);
+    exec_sql(
+        "UPDATE backtest_tasks SET run_id=?1 WHERE task_id=?2",
+        &[&run_linked, &running.id],
+    );
+    // Ensure orphan has a same-numbered task_id? Check no fallback regardless:
+    assert_eq!(
+        db.resolve_run_task_id_in_study(1, 1, run_linked).unwrap(),
+        running.id
+    );
+    assert_eq!(
+        db.get_run_summary_in_study(1, 1, run_linked)
+            .unwrap()
+            .task_id,
+        Some(running.id)
+    );
+    let detail = db.get_run_detail_in_study(1, 1, run_linked).unwrap();
+    assert_eq!(detail.task_id, Some(running.id));
+    assert_eq!(detail.summary.task_id, Some(running.id));
+    assert!(matches!(
+        db.resolve_run_task_id_in_study(1, 1, run_orphan),
+        Err(BacktestStoreError::NotFound(_))
+    ));
+    let page = db.list_runs_page_in_study(1, 1, None, None, 20, 0).unwrap();
+    let orphan_row = page.items.iter().find(|r| r.id == run_orphan).unwrap();
+    assert_eq!(orphan_row.task_id, None);
+    let orphan_json = serde_json::to_value(orphan_row).unwrap();
+    assert!(orphan_json.as_object().unwrap().contains_key("task_id"));
+
+    // Cross-study & unlocked run access rejected
+    assert!(matches!(
+        db.resolve_run_task_id_in_study(2, 1, run_linked),
+        Err(BacktestStoreError::NotFound(_))
+    ));
+    let locked_run = save(&db, &build, 1, 2);
+    assert!(matches!(
+        db.resolve_run_task_id_in_study(1, 1, locked_run),
+        Err(BacktestStoreError::NotFound(_))
+    ));
+
+    // Multiple tasks linked to the same run -> Conflict
+    exec_sql(
+        "UPDATE backtest_tasks SET run_id=?1 WHERE task_id=?2",
+        &[&run_linked, &paused.id],
+    );
+    assert!(matches!(
+        db.resolve_run_task_id_in_study(1, 1, run_linked),
+        Err(BacktestStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        db.get_run_summary_in_study(1, 1, run_linked),
+        Err(BacktestStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        db.get_run_detail_in_study(1, 1, run_linked),
+        Err(BacktestStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        db.list_runs_page_in_study(1, 1, None, None, 20, 0),
+        Err(BacktestStoreError::Conflict(_))
+    ));
+}

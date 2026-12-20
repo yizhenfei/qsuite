@@ -103,6 +103,10 @@ fn run() -> Result<()> {
             ..
         })
     );
+    let tasks_table = matches!(
+        &cli.command,
+        Command::Backtest(backtest::Backtest::Tasks { .. })
+    );
     let v = match cli.command {
         Command::Init { no_sdk, force } => project::init(&c, no_sdk, force),
         Command::Auth(Auth::Whoami) => c.get("auth/me"),
@@ -120,6 +124,8 @@ fn run() -> Result<()> {
         println!("{v}")
     } else if compare_table {
         print!("{}", backtest::table(&v))
+    } else if tasks_table {
+        print!("{}", backtest::tasks_table(&v))
     } else {
         println!("{v:#}")
     }

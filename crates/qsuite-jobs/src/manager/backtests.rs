@@ -404,6 +404,25 @@ impl JobManager {
         .await
     }
 
+    pub async fn read_backtest_run_logs(
+        &self,
+        study_target: String,
+        run_id: i64,
+        offset: u64,
+        limit: u64,
+    ) -> Result<LogChunk> {
+        self.blocking(move |manager| {
+            let study = manager.factor_store().resolve_study(Some(&study_target))?;
+            let store = manager.backtest_store();
+            let task_id =
+                store.resolve_run_task_id_in_study(study.id, study.current_segment_seq, run_id)?;
+            manager.visible_task(&store, &study_target, task_id)?;
+            let path = manager.backtest_task_log_path(task_id);
+            job_logs::read_logs(&path, offset, limit)
+        })
+        .await
+    }
+
     pub(super) async fn run_backtest(
         &self,
         id: i64,

@@ -85,6 +85,15 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
         name: "converge_backtest_tasks",
         sql: "",
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 8,
+        name: "backtest_tasks_run_lookup",
+        sql: "CREATE INDEX IF NOT EXISTS idx_backtest_tasks_run_lookup
+              ON backtest_tasks(run_id, study_id, segment_seq)
+              WHERE run_id IS NOT NULL;",
+    },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 

@@ -4,6 +4,65 @@ mod phase;
 pub use compare::table;
 mod export;
 
+pub fn tasks_table(v: &Value) -> String {
+    use std::fmt::Write;
+    let Some(items) = v.as_array() else {
+        return format!("{v:#}\n");
+    };
+    if items.is_empty() {
+        return "No backtest tasks found.\n".into();
+    }
+    let cell = |item: &Value, key: &str| -> String {
+        match &item[key] {
+            Value::Null => "—".into(),
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }
+    };
+    let mut out = format!(
+        "{:<8} {:<8} {:<10} {:<14} {:<12} {:<16} {:<20} {}\n",
+        "TASK", "RUN", "STATUS", "WAIT", "STAGE", "STRATEGY", "NAME", "ERROR"
+    );
+    for item in items {
+        let _ = writeln!(
+            out,
+            "{:<8} {:<8} {:<10} {:<14} {:<12} {:<16} {:<20} {}",
+            cell(item, "task_id"),
+            cell(item, "run_id"),
+            cell(item, "status"),
+            cell(item, "wait_reason"),
+            cell(item, "stage"),
+            cell(item, "strategy_name"),
+            cell(item, "name"),
+            cell(item, "error_message"),
+        );
+    }
+    out
+}
+
+fn normalize_status_filter(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Err("status filter cannot be empty".into());
+    }
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let token = item.trim();
+        match token {
+            "queued" | "running" | "completed" | "failed" | "cancelled" => {
+                if !out.contains(&token) {
+                    out.push(token);
+                }
+            }
+            "" => return Err("status filter contains empty item".into()),
+            other => return Err(format!("unknown backtest task status: {other}").into()),
+        }
+    }
+    Ok(Some(out.join(",")))
+}
+
 // Decimal on the server stores a signed 96-bit magnitude and at most 28 places.
 fn decimal_parts(raw: &str) -> Option<(i128, u32)> {
     let raw = raw.trim();
@@ -119,7 +178,22 @@ pub enum Backtest {
         offset: Option<usize>,
     },
     Logs {
-        task_id: i64,
+        #[arg(required_unless_present = "run_id", conflicts_with = "run_id")]
+        task_id: Option<i64>,
+        #[arg(long, required_unless_present = "task_id", conflicts_with = "task_id")]
+        run_id: Option<i64>,
+        #[arg(long)]
+        offset: Option<u64>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+    Tasks {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=200))]
+        limit: u16,
+        #[arg(long)]
+        segment: Option<i32>,
     },
     Cancel {
         task_id: i64,
@@ -239,7 +313,47 @@ impl Backtest {
                 &format!("{runs}/{run_id}/trades"),
                 json!({"q":q,"side":side,"limit":limit,"offset":offset}),
             )),
-            Self::Logs { task_id } => c.get(&format!("{tasks}/{task_id}/logs")),
+            Self::Logs {
+                task_id,
+                run_id,
+                offset,
+                limit,
+            } => {
+                let path = match (task_id, run_id) {
+                    (Some(id), None) => format!("{tasks}/{id}/logs"),
+                    (None, Some(id)) => format!("{runs}/{id}/logs"),
+                    _ => return Err("specify either <TASK_ID> or --run-id <RUN_ID>".into()),
+                };
+                c.get(&query(&path, json!({"offset": offset, "limit": limit})))
+            }
+            Self::Tasks {
+                status,
+                limit,
+                segment,
+            } => {
+                let normalized_status = normalize_status_filter(status.as_deref())?;
+                let response = c.get(&query(
+                    &tasks,
+                    json!({
+                        "view": "summary",
+                        "status": normalized_status,
+                        "limit": limit,
+                        "segment_seq": segment,
+                    }),
+                ))?;
+                if response.is_array() {
+                    return Err(
+                        "server does not support backtest task summary view (received legacy array response)"
+                            .into(),
+                    );
+                }
+                let items = response
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .ok_or("invalid backtest task summary response: missing items array")?;
+                Ok(Value::Array(items))
+            }
             Self::Cancel { task_id } => c.post(&format!("{tasks}/{task_id}/cancel"), json!({})),
             Self::Export {
                 run_id,
@@ -253,6 +367,71 @@ impl Backtest {
                 include_positions,
                 include_logs,
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn status_filter_dedups_and_rejects_invalid_inputs() {
+        assert_eq!(normalize_status_filter(None).unwrap(), None);
+        assert_eq!(
+            normalize_status_filter(Some("failed,running,failed,queued")).unwrap(),
+            Some("failed,running,queued".into())
+        );
+        for bad in ["", "failed,", ",failed", "unknown", "paused"] {
+            assert!(normalize_status_filter(Some(bad)).is_err(), "bad={bad}");
+        }
+    }
+
+    #[test]
+    fn tasks_table_formats_rows_and_empty_state() {
+        assert_eq!(tasks_table(&json!([])), "No backtest tasks found.\n");
+        let rendered = tasks_table(&json!([{
+            "task_id": 12,
+            "run_id": null,
+            "status": "failed",
+            "wait_reason": null,
+            "stage": "准备数据",
+            "strategy_name": "alpha",
+            "name": "probe",
+            "error_message": "boom"
+        }]));
+        assert!(rendered.contains("TASK"), "{rendered}");
+        assert!(rendered.contains("12"), "{rendered}");
+        assert!(rendered.contains("failed"), "{rendered}");
+        assert!(rendered.contains("alpha"), "{rendered}");
+        assert!(rendered.contains("boom"), "{rendered}");
+    }
+
+    #[test]
+    fn logs_and_tasks_cli_argument_validation() {
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "logs"]).is_err());
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "logs", "5", "--run-id", "7"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "qsuite", "backtest", "logs", "5", "--offset", "10", "--limit", "50"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "qsuite", "backtest", "logs", "--run-id", "7", "--offset", "0", "--limit", "20"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "tasks", "--limit", "0"]).is_err());
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "tasks", "--limit", "201"]).is_err());
+        match Cli::try_parse_from(["qsuite", "backtest", "tasks"])
+            .unwrap()
+            .command
+        {
+            Command::Backtest(Backtest::Tasks { limit, .. }) => assert_eq!(limit, 50),
+            _ => panic!("expected Backtest::Tasks"),
         }
     }
 }

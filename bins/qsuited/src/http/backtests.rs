@@ -5,7 +5,7 @@ use super::{
 };
 use qsuite_backtest_store::{
     BacktestCompareItem, BacktestRunDetail, BacktestRunPage, BacktestStore, BacktestTaskRecord,
-    BacktestTaskRequest, BacktestTradePage,
+    BacktestTaskRequest, BacktestTaskStatus, BacktestTaskSummaryList, BacktestTradePage,
 };
 use qsuite_jobs::LogChunk;
 use serde::Deserialize;
@@ -33,6 +33,7 @@ pub(super) fn routes() -> Router<JobManager> {
             get(detail).delete(delete),
         )
         .route("/studies/{target}/backtests/{run_id}/trades", get(trades))
+        .route("/studies/{target}/backtests/{run_id}/logs", get(run_logs))
         .route("/studies/{target}/backtests/{run_id}/export", get(export))
         .route(
             "/studies/{target}/backtests/{run_id}/export/{kind}/{part}",
@@ -58,6 +59,42 @@ struct ListParams {
     limit: Option<usize>,
     offset: Option<usize>,
     q: Option<String>,
+    view: Option<String>,
+    status: Option<String>,
+}
+
+fn parse_status_filter(raw: Option<&str>) -> qsuite_jobs::Result<Vec<BacktestTaskStatus>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    if raw.is_empty() {
+        return Err(JobsError::Invalid("status filter cannot be empty".into()));
+    }
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let token = item.trim();
+        let status = match token {
+            "queued" => BacktestTaskStatus::Queued,
+            "running" => BacktestTaskStatus::Running,
+            "completed" => BacktestTaskStatus::Completed,
+            "failed" => BacktestTaskStatus::Failed,
+            "cancelled" => BacktestTaskStatus::Cancelled,
+            "" => {
+                return Err(JobsError::Invalid(
+                    "status filter contains empty item".into(),
+                ));
+            }
+            other => {
+                return Err(JobsError::Invalid(format!(
+                    "unknown backtest task status: {other}"
+                )));
+            }
+        };
+        if !out.contains(&status) {
+            out.push(status);
+        }
+    }
+    Ok(out)
 }
 
 impl ListParams {
@@ -76,17 +113,38 @@ async fn tasks(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
     ApiQuery(query): ApiQuery<ListParams>,
-) -> Result<Json<Vec<BacktestTaskRecord>>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let limit = page_limit(query.limit)?;
-    in_study(manager, target, move |store, study| {
-        Ok(store.list_backtest_tasks_in_study(
-            study.id,
-            study.current_segment_seq,
-            query.segment(&study)?,
-            limit,
-        )?)
-    })
-    .await
+    match query.view.as_deref() {
+        None if query.status.is_none() => {
+            in_study(manager, target, move |store, study| {
+                let items: Vec<BacktestTaskRecord> = store.list_backtest_tasks_in_study(
+                    study.id,
+                    study.current_segment_seq,
+                    query.segment(&study)?,
+                    limit,
+                )?;
+                Ok(json!(items))
+            })
+            .await
+        }
+        Some("summary") => {
+            let statuses = parse_status_filter(query.status.as_deref())?;
+            in_study(manager, target, move |store, study| {
+                let items = store.list_backtest_task_summaries_in_study(
+                    study.id,
+                    study.current_segment_seq,
+                    query.segment(&study)?,
+                    &statuses,
+                    limit,
+                )?;
+                Ok(json!(BacktestTaskSummaryList { items }))
+            })
+            .await
+        }
+        None => Err(JobsError::Invalid("status filter requires view=summary".into()).into()),
+        Some(other) => Err(JobsError::Invalid(format!("unknown view: {other}")).into()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -182,6 +240,18 @@ async fn logs(
     Ok(Json(
         manager
             .read_backtest_task_logs(target, id, query.offset, query.limit)
+            .await?,
+    ))
+}
+
+async fn run_logs(
+    State(manager): State<JobManager>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+    ApiQuery(query): ApiQuery<LogQuery>,
+) -> Result<Json<LogChunk>, ApiError> {
+    Ok(Json(
+        manager
+            .read_backtest_run_logs(target, run_id, query.offset, query.limit)
             .await?,
     ))
 }

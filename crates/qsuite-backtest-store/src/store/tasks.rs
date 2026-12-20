@@ -66,6 +66,129 @@ fn task(db: &Connection, id: i64) -> Result<BacktestTaskRecord> {
         .ok_or_else(|| Error::NotFound(format!("task {id}")))
 }
 
+fn is_secret_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'&' | b';' | b',' | b')' | b']' | b'>')
+}
+
+fn is_path_start_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'(' | b'[' | b'=' | b':' | b',' | b';')
+}
+
+fn is_path_end_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b')' | b']' | b',' | b';' | b'>' | b':')
+}
+
+fn starts_with_ci(bytes: &[u8], pos: usize, needle: &[u8]) -> bool {
+    bytes
+        .get(pos..pos + needle.len())
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(needle))
+}
+
+fn sanitize_summary_error(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_boundary =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_word_boundary && starts_with_ci(bytes, i, b"bearer") {
+            let mut j = i + 6;
+            if j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let tok_start = j;
+                while j < bytes.len() && !is_secret_delim(bytes[j]) {
+                    j += 1;
+                }
+                if j > tok_start {
+                    out.push_str("Bearer [REDACTED]");
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        if at_word_boundary {
+            let mut matched_key: Option<&[u8]> = None;
+            for key in [
+                &b"qsuite_token"[..],
+                &b"access_token"[..],
+                &b"api_key"[..],
+                &b"token"[..],
+                &b"secret"[..],
+                &b"password"[..],
+            ] {
+                if starts_with_ci(bytes, i, key) && bytes.get(i + key.len()) == Some(&b'=') {
+                    matched_key = Some(key);
+                    break;
+                }
+            }
+            if let Some(key) = matched_key {
+                let mut j = i + key.len() + 1;
+                while j < bytes.len() && !is_secret_delim(bytes[j]) {
+                    j += 1;
+                }
+                out.push_str(&raw[i..i + key.len() + 1]);
+                out.push_str("[REDACTED]");
+                i = j;
+                continue;
+            }
+        }
+        // Windows drive path, e.g. C:\foo\bar
+        let at_path_start = i == 0 || is_path_start_delim(bytes[i - 1]);
+        if at_path_start
+            && bytes[i].is_ascii_alphabetic()
+            && bytes.get(i + 1) == Some(&b':')
+            && bytes.get(i + 2) == Some(&b'\\')
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && !is_path_end_delim(bytes[j]) {
+                j += 1;
+            }
+            out.push_str("[REDACTED_PATH]");
+            i = j;
+            continue;
+        }
+        // Absolute Unix host path, e.g. /Users/name/file or /tmp/run.log
+        if at_path_start
+            && bytes[i] == b'/'
+            && bytes
+                .get(i + 1)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'.')
+            && !(i >= 2 && bytes[i - 1] == b':' && bytes[i - 2].is_ascii_alphabetic())
+        {
+            let mut j = i + 1;
+            let mut has_slash = false;
+            while j < bytes.len() && !is_path_end_delim(bytes[j]) {
+                if bytes[j] == b'/' {
+                    has_slash = true;
+                }
+                j += 1;
+            }
+            if has_slash && j > i + 3 {
+                out.push_str("[REDACTED_PATH]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+fn status_str(status: BacktestTaskStatus) -> &'static str {
+    match status {
+        BacktestTaskStatus::Queued => "queued",
+        BacktestTaskStatus::Running => "running",
+        BacktestTaskStatus::Completed => "completed",
+        BacktestTaskStatus::Failed => "failed",
+        BacktestTaskStatus::Cancelled => "cancelled",
+    }
+}
+
 impl BacktestStore {
     pub fn create_backtest_task(
         &self,
@@ -185,6 +308,124 @@ impl BacktestStore {
             ))?
             .query_map(params![study, max, segment, limit], row)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn list_backtest_task_summaries_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        segment: Option<i32>,
+        statuses: &[BacktestTaskStatus],
+        limit: usize,
+    ) -> Result<Vec<BacktestTaskSummary>> {
+        if !(1..=200).contains(&limit) {
+            return Err(Error::InvalidInput(
+                "limit must be between 1 and 200".into(),
+            ));
+        }
+        let mut params_vec: Vec<rusqlite::types::Value> = vec![
+            study.into(),
+            max.into(),
+            segment
+                .map(|s| rusqlite::types::Value::Integer(i64::from(s)))
+                .unwrap_or(rusqlite::types::Value::Null),
+        ];
+        let status_expr = "CASE tk.status
+                WHEN 'pausing' THEN 'running'
+                WHEN 'paused' THEN 'running'
+                WHEN 'cancelling' THEN 'running'
+                ELSE tk.status
+            END";
+        let status_filter = if statuses.is_empty() {
+            String::new()
+        } else {
+            let mut placeholders = Vec::with_capacity(statuses.len());
+            for status in statuses {
+                params_vec.push(status_str(*status).to_owned().into());
+                placeholders.push(format!("?{}", params_vec.len()));
+            }
+            format!("AND ({status_expr}) IN ({})", placeholders.join(","))
+        };
+        params_vec.push((limit as i64).into());
+        let limit_param = params_vec.len();
+        let sql = format!(
+            "SELECT
+                t.task_id, t.run_id, t.name, s.name AS strategy_name,
+                t.strategy_build_id AS build_id,
+                tk.status AS status,
+                tk.stage,
+                CASE WHEN tk.status = 'running' THEN tk.wait_reason ELSE NULL END AS wait_reason,
+                tk.error_message,
+                tk.created_at, tk.started_at, tk.finished_at
+             FROM backtest_tasks t
+             INNER JOIN tasks tk ON tk.task_id = t.task_id
+             JOIN strategies s ON s.id = t.strategy_id
+             WHERE t.study_id = ?1
+               AND tk.kind = 'backtest'
+               AND tk.study_id = t.study_id
+               AND t.segment_seq <= ?2
+               AND (?3 IS NULL OR t.segment_seq = ?3)
+               {status_filter}
+             ORDER BY t.task_id DESC
+             LIMIT ?{limit_param}"
+        );
+        let conn = self.pool.read();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params_vec), |r| {
+                Ok(BacktestTaskSummary {
+                    task_id: r.get("task_id")?,
+                    run_id: r.get("run_id")?,
+                    name: r.get("name")?,
+                    strategy_name: r.get("strategy_name")?,
+                    build_id: r.get("build_id")?,
+                    status: r.get("status")?,
+                    stage: r.get("stage")?,
+                    wait_reason: r.get("wait_reason")?,
+                    error_message: sanitize_summary_error(r.get("error_message")?),
+                    created_at: r.get("created_at")?,
+                    started_at: r.get("started_at")?,
+                    finished_at: r.get("finished_at")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn resolve_run_task_id_in_study(&self, study: i64, max: i32, run_id: i64) -> Result<i64> {
+        let conn = self.pool.read();
+        let segment: i32 = conn
+            .query_row(
+                "SELECT segment_seq FROM backtest_runs WHERE study_id=?1 AND segment_seq<=?2 AND id=?3",
+                params![study, max, run_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("run {run_id}")))?;
+        let ids: Vec<i64> = conn
+            .prepare(
+                "SELECT bt.task_id
+                 FROM backtest_tasks bt
+                 INNER JOIN tasks tk ON tk.task_id = bt.task_id
+                 WHERE bt.run_id = ?1
+                   AND bt.study_id = ?2
+                   AND bt.segment_seq = ?3
+                   AND tk.kind = 'backtest'
+                   AND tk.study_id = ?2
+                 ORDER BY bt.task_id
+                 LIMIT 2",
+            )?
+            .query_map(params![run_id, study, segment], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        match ids.as_slice() {
+            [] => Err(Error::NotFound(format!(
+                "no backtest task linked to run {run_id}"
+            ))),
+            [task_id] => Ok(*task_id),
+            _ => Err(Error::Conflict(format!(
+                "multiple backtest tasks linked to run {run_id}"
+            ))),
+        }
     }
 
     pub fn count_active_backtest_tasks_in_study(&self, study: i64) -> Result<usize> {

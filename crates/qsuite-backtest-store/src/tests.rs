@@ -447,15 +447,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 8 WHERE namespace = 'backtest' AND version = 7",
+        "UPDATE schema_migrations SET version = 9 WHERE namespace = 'backtest' AND version = 8",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 8,
-            supported: 7
+            found: 9,
+            supported: 8
         })
     ));
 }

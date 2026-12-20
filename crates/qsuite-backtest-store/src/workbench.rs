@@ -161,6 +161,8 @@ pub struct BacktestFactorBinding {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRunDetail {
+    #[serde(default)]
+    pub task_id: Option<i64>,
     pub summary: BacktestRunSummary,
     pub equity_curve: Vec<DailyEquityRow>,
     pub build_seq: Option<i64>,
@@ -243,6 +245,25 @@ pub struct BacktestTaskRecord {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub updated_at: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacktestTaskSummary {
+    pub task_id: i64,
+    pub run_id: Option<i64>,
+    pub name: Option<String>,
+    pub strategy_name: String,
+    pub build_id: i64,
+    pub status: String,
+    pub stage: Option<String>,
+    pub wait_reason: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacktestTaskSummaryList {
+    pub items: Vec<BacktestTaskSummary>,
 }
 impl Default for ListStrategiesQuery {
     fn default() -> Self {
