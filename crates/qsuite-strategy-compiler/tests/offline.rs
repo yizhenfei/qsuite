@@ -59,7 +59,7 @@ fn templates_pass_standalone_inspection() {
     let mut c = compiler(&root);
     c.qworker_bin = build_qworker();
     let templates = builtin_strategy_templates();
-    assert_eq!(templates.len(), 3);
+    assert_eq!(templates.len(), 4);
     let mut hashes = std::collections::HashSet::new();
     for t in templates {
         let outcome = c.compile(t.source_code).unwrap();

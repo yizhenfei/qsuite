@@ -1,7 +1,7 @@
 use super::*;
 use super::{
     batch::{Input, result_size},
-    scheduler::{Attempt, ComputeBatch},
+    scheduler::{Attempt, ComputeBatch, CostBucket},
 };
 use qsuite_mining::ComputeBackend;
 use qsuite_storage::tasks::{TaskPriority, TaskStatus};
@@ -51,7 +51,7 @@ impl Drop for BackpressureGuard<'_> {
 
 struct BatchAccounting {
     cluster: Arc<WorkerCluster>,
-    kind: ComputeKind,
+    kind: CostBucket,
     task: Option<(i64, i64)>,
     samples: Vec<ChunkExecStats>,
     core_secs: f64,
@@ -194,10 +194,10 @@ type AttemptResult = (
     Result<Result<Reply, RecvError>, tokio::time::error::Elapsed>,
 );
 impl Dispatch {
-    fn accounting(&self, kind: ComputeKind) -> BatchAccounting {
+    fn accounting(&self, kind: impl Into<CostBucket>) -> BatchAccounting {
         BatchAccounting {
             cluster: self.cluster.clone(),
-            kind,
+            kind: kind.into(),
             task: self.workload.task_id().zip(self.epoch),
             samples: Vec::new(),
             core_secs: 0.,
@@ -470,7 +470,9 @@ impl Dispatch {
         if b.streaming {
             b.buffered_result_bytes += bytes;
         }
-        if stats.completed_units > 0 && stats.completed_units == response.completed_units() {
+        if stats.completed_units > 0
+            && stats.completed_units == response.completed_units(input.work_units)
+        {
             accounting.samples.push(stats);
         }
         if output
@@ -650,7 +652,7 @@ impl Dispatch {
         let mut updates = cluster.updates();
         let mut tasks = JoinSet::<AttemptResult>::new();
         let mut output = BTreeMap::new();
-        let mut accounting = self.accounting(input.payload.kind());
+        let mut accounting = self.accounting(&input.payload);
         let mut state = self.worker_wait();
         loop {
             while let Some(done) = tasks.try_join_next() {

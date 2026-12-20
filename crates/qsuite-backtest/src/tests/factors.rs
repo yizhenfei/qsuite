@@ -5,6 +5,134 @@ use qsuite_strategy_sdk::{
 use super::*;
 use crate::BacktestEngine;
 
+mod topk {
+    include!("../../../qsuite-strategy-compiler/src/templates/factor_topk_rebalance.rs");
+    pub(super) fn strategy() -> impl Strategy {
+        CustomStrategy::default()
+    }
+}
+mod staggered {
+    include!("../../../qsuite-strategy-compiler/src/templates/factor_topk_staggered.rs");
+    pub(super) fn strategy() -> impl Strategy {
+        CustomStrategy::default()
+    }
+}
+mod dual {
+    include!("../../../qsuite-strategy-compiler/src/templates/dual_factor_filter.rs");
+    pub(super) fn strategy() -> impl Strategy {
+        CustomStrategy::default()
+    }
+}
+
+fn check_ex_date_exit(
+    mut strategy: impl Strategy,
+    code: &str,
+    cash: &str,
+    original: i64,
+    adjusted: i64,
+) {
+    use qsuite_strategy_sdk::Side;
+    let days = [day("2024-01-02"), day("2024-01-03"), day("2024-01-04")];
+    let sec =
+        SecurityInfo::stock(id(code), Board::Main, "stock", CALENDAR_START_DATE, None).unwrap();
+    let symbol = Symbol::from_str(code);
+    let mut bars = vec![
+        bar(&sec, days[0], "10", "10"),
+        bar(&sec, days[1], "10", "10"),
+        bar(&sec, days[2], "7.14", "7.14"),
+    ];
+    for bar in &mut bars {
+        bar.volume = 1_000_000;
+        bar.amount = bar.close * d("1000000");
+    }
+    let event = CorporateAction {
+        share_multiplier: d("1.4"),
+        cum_adj_factor: d("1.4"),
+        ..action(&sec, days[2], ActionKind::Ordinary)
+    };
+    let (_tmp, store) = fixture(&days, vec![sec], bars, vec![event]);
+    let mut config = BacktestConfig::new(days[0], days[2]);
+    config.benchmark = None;
+    config.initial_cash = d(cash);
+    for slot in ["alpha", "filter", "signal"] {
+        config.insert_factor_map(
+            slot,
+            BTreeMap::from([
+                (days[0], vec![FactorView { symbol, value: 1. }]),
+                (days[1], vec![]),
+            ]),
+        );
+    }
+    let params = BTreeMap::from([
+        ("top_k".into(), "1".into()),
+        ("rebalance_days".into(), "1".into()),
+        ("max_total_weight_bps".into(), "9900".into()),
+    ]);
+    let result = BacktestEngine::run(&store, config, &mut strategy, &params).unwrap();
+    assert_eq!(result.fills.len(), 2);
+    let buy = &result.fills[0];
+    let sell = &result.fills[1];
+    assert_eq!(
+        (buy.trade_date, buy.side, buy.qty),
+        (days[1], Side::Buy, original)
+    );
+    assert_eq!(
+        (sell.trade_date, sell.side, sell.qty),
+        (days[2], Side::Sell, adjusted)
+    );
+    assert!(result.final_positions.is_empty());
+    assert!(
+        result
+            .orders
+            .iter()
+            .all(|o| o.submitted_phase == TradingPhase::BeforeTrading)
+    );
+
+    struct Overnight(Symbol, i64);
+    impl Strategy for Overnight {
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "overnight".into(),
+                version: "1".into(),
+                description: String::new(),
+            }
+        }
+        fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+            use qsuite_strategy_sdk::{OrderType, StrategyContextExt};
+            match ctx.trade_day_index() {
+                0 => {
+                    ctx.order_target_qty(self.0, self.1, OrderType::Market)?;
+                }
+                1 => {
+                    ctx.order_target_qty(self.0, 0, OrderType::Market)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+    let fixed = BacktestEngine::run(
+        &store,
+        result.config,
+        &mut Overnight(symbol, original),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(fixed.fills[1].qty, original);
+    assert_eq!(fixed.final_positions[0].sellable_qty, adjusted - original);
+}
+
+#[test]
+fn official_templates_sell_all_ex_date_shares() {
+    for (code, cash, original, adjusted) in [
+        ("600000.SH", "60000", 5900, 8260),
+        ("000001.SZ", "12000", 1100, 1540),
+    ] {
+        check_ex_date_exit(topk::strategy(), code, cash, original, adjusted);
+        check_ex_date_exit(dual::strategy(), code, cash, original, adjusted);
+    }
+}
+
 #[test]
 fn factor_visibility_tracks_market_phase() {
     let friday = day("2024-01-05");
@@ -175,4 +303,149 @@ fn daily_factor_table_sorts_searches_and_reports_heap_bytes() {
         + 3 * std::mem::size_of::<usize>()
         + 5 * std::mem::size_of::<FactorView>();
     assert_eq!(table.heap_bytes(), expected_bytes);
+}
+
+#[test]
+fn staggered_sells_only_due_fills_and_keeps_limit_down_inventory() {
+    use qsuite_strategy_sdk::Side;
+    let days = (2..=7)
+        .map(|i| day(&format!("2024-01-{i:02}")))
+        .collect::<Vec<_>>();
+    let sec = stock();
+    let symbol = Symbol::from_str(STOCK);
+    let mut bars = days
+        .iter()
+        .map(|&date| {
+            let mut row = bar(&sec, date, "10", "10");
+            row.volume = 1000;
+            row.amount = d("10000");
+            row
+        })
+        .collect::<Vec<_>>();
+    bars[3].has_price_limit = true;
+    bars[3].limit_down = d("9");
+    bars[3].limit_up = d("11");
+    bars[3].open = d("9");
+    bars[3].low = d("9");
+    let (_tmp, store) = fixture(&days, vec![sec], bars, vec![]);
+    let mut cfg = BacktestConfig::new(days[0], days[5]);
+    cfg.benchmark = None;
+    cfg.insert_factor_map(
+        "signal",
+        days[..2]
+            .iter()
+            .map(|&dt| (dt, vec![FactorView { symbol, value: 1. }]))
+            .collect(),
+    );
+    let params = BTreeMap::from([
+        ("rebalance_days".into(), "2".into()),
+        ("top_k".into(), "1".into()),
+    ]);
+    let result = BacktestEngine::run(&store, cfg, &mut staggered::strategy(), &params).unwrap();
+    let fills = result
+        .fills
+        .iter()
+        .map(|f| (f.trade_date, f.side, f.qty))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fills,
+        vec![
+            (days[1], Side::Buy, 100),
+            (days[2], Side::Buy, 100),
+            (days[4], Side::Sell, 100),
+            (days[5], Side::Sell, 100)
+        ]
+    );
+    assert_eq!(result.orders.len(), 4);
+    assert!(result.final_positions.is_empty());
+}
+
+#[test]
+fn end_of_day_exposures_use_only_current_and_previous_sessions() {
+    use qsuite_core::{IndexDailyBar, SecurityIndustry, ShareCapital};
+    use qsuite_strategy_sdk::{OrderType, StrategyContextExt};
+    struct Equal(Vec<Symbol>);
+    impl Strategy for Equal {
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "equal".into(),
+                version: "1".into(),
+                description: String::new(),
+            }
+        }
+        fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 0 {
+                for &sym in &self.0 {
+                    ctx.order_target_qty(sym, 100, OrderType::Market)?;
+                }
+            }
+            Ok(())
+        }
+    }
+    let days = (1..=24)
+        .map(|i| day(&format!("2024-01-{i:02}")))
+        .collect::<Vec<_>>();
+    let mut securities = Vec::new();
+    let mut bars = Vec::new();
+    let mut sectors = Vec::new();
+    let mut capital = Vec::new();
+    let mut syms = Vec::new();
+    for (i, cap) in [49, 50, 200, 500].into_iter().enumerate() {
+        let code = format!("60000{i}.SH");
+        let security_id = id(&code);
+        let sec = SecurityInfo::stock(security_id, Board::Main, "stock", CALENDAR_START_DATE, None)
+            .unwrap();
+        syms.push(Symbol::from_str(&code));
+        for (k, &date) in days.iter().enumerate() {
+            let mut row = bar(&sec, date, "10", "10");
+            row.volume = if k == 23 { 1000 } else { 1_000_000 };
+            row.amount = Decimal::from(row.volume) * d("10");
+            bars.push(row);
+        }
+        sectors.push(SecurityIndustry {
+            security_id,
+            in_date: days[0],
+            out_date: None,
+            sector: format!("S{i}"),
+            industry: "I".into(),
+            subindustry: "Sub".into(),
+        });
+        capital.push(ShareCapital {
+            security_id,
+            change_date: days[0],
+            total_shares: 10_000_000_000,
+            circulating_shares: i64::from(cap) * 10_000_000,
+        });
+        securities.push(sec);
+    }
+    let mut index_bars = Vec::new();
+    for code in [INDEX, "000852.SH"] {
+        let index = id(code);
+        securities.push(SecurityInfo::index(index, "Index", CALENDAR_START_DATE, None).unwrap());
+        for (k, &dt) in days.iter().enumerate() {
+            let p = Decimal::from(k + 10);
+            index_bars.push(IndexDailyBar::new(index, dt, p, p, p, p, p, 100, p).unwrap());
+        }
+    }
+    let (_tmp, store) = fixture(&days, securities, bars, vec![]);
+    store.publish_share_capital(&capital).unwrap();
+    store.publish_security_industry(&sectors).unwrap();
+    store.publish_index_tables(&index_bars, &[]).unwrap();
+    let mut cfg = BacktestConfig::new(days[19], days[22]);
+    cfg.holdings_attribution = true;
+    cfg.initial_cash = d("10000");
+    let r = BacktestEngine::run(&store, cfg, &mut Equal(syms), &BTreeMap::new()).unwrap();
+    let a = r.holdings_attribution.unwrap();
+    assert_eq!(a.invested_days, 4);
+    assert_eq!(a.mean_circ_cap_yi, Some(d("199.75")));
+    assert_eq!(a.cap_weights, Some([0.25; 4]));
+    assert_eq!(a.mean_top3_sector_weight, Some(0.75));
+    assert_eq!(a.mean_sector_count, Some(4.0));
+    assert_eq!(a.mean_amount_20d_wan, Some(d("1000")));
+    assert_eq!(a.p10_amount_20d_wan, Some(d("1000")));
+    assert_eq!(a.capacity_wan, Some(d("1000")));
+    for code in [INDEX, "000852.SH"] {
+        assert_eq!(a.index_exposures[code].pairs, 4);
+        assert!(a.index_exposures[code].beta.is_some());
+    }
 }

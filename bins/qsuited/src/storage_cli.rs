@@ -8,7 +8,7 @@ use std::{
 
 use chrono::Utc;
 use clap::{Args, Subcommand};
-use qsuite_jobs::{Store, maintain_job_logs, maintenance::backup_now};
+use qsuite_jobs::{Store, maintain_job_logs, maintenance::backup_now, preview_job_logs_in};
 use qsuite_storage::{StorageError, config, fs::disk_usage, sqlite};
 use qsuite_store::{
     gc_unreferenced_parquet, preview_unreferenced_parquet, validate_market_manifest,
@@ -61,12 +61,14 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             let db = layout.db_path().canonicalize()?;
             let db_bytes = fs::metadata(&db)?.len();
             let wal_bytes = wal_size(&db)?;
-            let (model_blobs, fp_blobs) = check_live_or_closed_database(&db, &(&settings).into())?;
-            for sha in model_blobs.union(&fp_blobs) {
+            let (model_blobs, fp_blobs, archives) =
+                check_live_or_closed_database(&db, &(&settings).into())?;
+            for sha in model_blobs.union(&fp_blobs).chain(&archives) {
                 qsuite_storage::blobs::verify_blob(&layout.blobs_dir(), sha)?;
             }
             println!("Model blobs: ok ({} verified)", model_blobs.len());
             println!("Fingerprint blobs: ok ({} verified)", fp_blobs.len());
+            println!("Backtest archive blobs: ok ({} verified)", archives.len());
             let home_disk = disk_usage(&layout.home_dir)?;
             let backup_disk = disk_usage(&nearest_existing_dir(&layout.backup_dir)?)?;
 
@@ -113,22 +115,12 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             } else {
                 None
             };
-            let snapshot = dry_run.then(tempfile::tempdir).transpose()?;
-            let store_layout = if let Some(snapshot) = &snapshot {
-                let temporary = qsuite_storage::StorageLayout::new(
-                    snapshot.path().to_path_buf(),
-                    qsuite_storage::PathSource::Derived,
-                );
-                qsuite_storage::fs::ensure_dir(&temporary.db_dir(), 0o700)?;
-                db.pragma_update(None, "query_only", false)?;
-                sqlite::vacuum_into(&db, &temporary.db_path())?;
-                temporary
+            let jobs = if dry_run {
+                preview_job_logs_in(&db, &layout, &settings, Utc::now())?
             } else {
-                layout.clone()
+                let store = Store::open(&layout, &settings, false)?;
+                maintain_job_logs(&store, &layout, &settings, Utc::now(), false)?
             };
-            drop(db);
-            let store = Store::open(&store_layout, &settings, false)?;
-            let jobs = maintain_job_logs(&store, &layout, &settings, Utc::now(), dry_run)?;
             println!(
                 "{}job logs: {} compressed, {} deleted",
                 if dry_run { "Dry run, " } else { "" },
@@ -162,8 +154,10 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                 report.pruned_manifests
             );
             let prefix = if dry_run { "Dry run, " } else { "" };
-            let active_blobs = qsuite_factor_store::FactorStore::from_pool(store.pool().clone())
-                .active_blob_hashes()?;
+            let active_blobs = {
+                let tx = db.transaction()?;
+                qsuite_jobs::maintenance::active_blob_hashes_in(&tx)?
+            };
             let blobs_report = qsuite_storage::blobs::gc_unreferenced_blobs(
                 &layout.blobs_dir(),
                 &active_blobs,
@@ -175,8 +169,7 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                 blobs_report.deleted_blobs, blobs_report.freed_bytes
             );
             let active_sources =
-                qsuite_backtest_store::BacktestStore::from_pool(store.pool().clone())
-                    .active_strategy_source_hashes()?;
+                qsuite_backtest_store::BacktestStore::active_strategy_source_hashes_in(&db)?;
             let compiler =
                 qsuite_strategy_compiler::StrategyCompiler::new(layout.clone(), "cargo", "qsuite");
             let strat_report = compiler.gc_cache(&active_sources, dry_run)?;
@@ -245,6 +238,7 @@ fn check_database(db: &Connection) -> Result<()> {
 type BlobHashes = (
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
 );
 
 fn check_live_or_closed_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<BlobHashes> {
@@ -283,6 +277,7 @@ fn check_database_connection(db: &Connection) -> Result<BlobHashes> {
     let hashes = (
         qsuite_factor_store::active_model_blob_hashes_in(&tx)?,
         qsuite_factor_store::active_fingerprint_blob_hashes_in(&tx)?,
+        qsuite_backtest_store::BacktestStore::active_archive_hashes_in(&tx)?,
     );
     tx.commit()?;
     Ok(hashes)

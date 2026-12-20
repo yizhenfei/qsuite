@@ -55,9 +55,12 @@ async fn scheduler_runs_curation_and_seed_without_llm() {
             .trigger_curation(CurationRunMode::Incremental, true)
             .await
             .unwrap();
-        assert_eq!(run.status, CurationRunStatus::Completed);
+        assert_eq!(run.status, qsuite_jobs::BackgroundTaskStatus::Completed);
         assert_eq!(
-            store.get_curation_run(run.id).unwrap().status,
+            store
+                .get_curation_run(run.curation_run_id.unwrap())
+                .unwrap()
+                .status,
             CurationRunStatus::Completed
         );
         let report = manager
@@ -1670,6 +1673,13 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
             .collect::<Vec<_>>()
     );
     let id = run.result_factor_id.unwrap().to_string();
+    let retry = m.retry(run.id, "retry-archived-combination");
+    assert!(matches!(
+        retry,
+        Err(qsuite_jobs::JobsError::Conflict(message))
+            if message.contains(&format!("model #{id}"))
+    ));
+    assert_eq!(detail().run.result_factor_id, run.result_factor_id);
     let factor = || {
         store
             .get_factor_detail_in_study(Some(study.id), &id)

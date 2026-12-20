@@ -1,0 +1,46 @@
+#!/usr/bin/python3 -I
+"""Run the repository's exact nested recheck or lock check in isolated Python."""
+
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+
+tree = Path.cwd().resolve()
+args = sys.argv[1:]
+if len(args) < 4:
+    sys.exit(64)
+cmd = Path(args[0])
+if (cmd.name, args[1]) not in [
+    ("release_manager.py", "recheck"),
+    ("release_runtime.py", "guard"),
+]:
+    sys.exit(64)
+if cmd != tree / "scripts" / cmd.name or cmd.resolve() != cmd or args[2] != "--target":
+    sys.exit(64)
+head = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], text=True).strip()
+if head != args[3]:
+    sys.exit(64)
+# Load only pinned imports from the reviewed installation.
+P = Path(__file__).resolve().parent
+sys.path.insert(0, str(P))
+from config import preflight
+
+preflight(args[3])
+sys.path.insert(0, str(P.parent / "scripts"))
+sys.argv = args
+if cmd.name == "release_manager.py":
+    import importlib.util
+
+    from config import CONFIG
+
+    spec = importlib.util.spec_from_file_location("release_manager", cmd)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.release_recovery.sre_inspect.client_token = lambda: ""
+    module.REPO = CONFIG["repo"]
+    module.ROOT = tree
+    module.FLOW = tree / "scripts/gh-issue-flow.sh"
+    sys.exit(module.cli())
+else:
+    runpy.run_path(str(cmd), run_name="__main__")

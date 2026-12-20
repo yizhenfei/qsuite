@@ -672,6 +672,7 @@ def cli():
     parser = argparse.ArgumentParser(description="Check or execute one verified production release")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("check")
+    commands.add_parser("verify-backup", help="Verify latest production SQLite backup recoverability read-only")
     verify = commands.add_parser("verify", help="Run isolated checks for an assessed main candidate")
     verify.add_argument("--target", required=True)
     verify.add_argument("--base", required=True)
@@ -698,6 +699,7 @@ def cli():
     args = parser.parse_args()
     actions = {
         "check": plan,
+        "verify-backup": release_runtime.verify_backup,
         "verify": lambda: verify_candidate(args),
         "run": lambda: deploy(args.target),
         "observe": lambda: observe(args.enforce),

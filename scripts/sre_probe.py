@@ -154,6 +154,96 @@ def error_signature(value):
     return kind, hashlib.sha256(text.encode()).hexdigest()[:24]
 
 
+MAX_REQUEST_BYTES = 64 * 1024
+BINDING_READ_BUDGET = 16 * 1024 * 1024
+MAX_BINDINGS = 256
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def reject_constant(_):
+    raise ValueError("non-finite number")
+
+
+def binding_group(raw, groups):
+    """Return (snapshot-local group, count). Never retain request text in the index."""
+    try:
+        request = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant
+        )
+        items = request.get("factor_bindings") if isinstance(request, dict) else None
+        if not isinstance(items, list) or len(items) > MAX_BINDINGS:
+            return None, None
+        if not items:
+            return 0, 0
+        slots = {}
+        for item in items:
+            if not isinstance(item, dict):
+                return None, None
+            slot, factor = item.get("slot"), item.get("factor_id")
+            if not isinstance(slot, str) or not slot.strip() or slot in slots:
+                return None, None
+            if type(factor) is not int or not 0 < factor < 2**63:
+                return None, None
+            slots[slot] = factor
+        key = json.dumps(sorted(slots.items()), ensure_ascii=False).encode("utf-8")
+        digest = hashlib.sha256(key).digest()
+        return groups.setdefault(digest, len(groups) + 1), len(items)
+    except (ValueError, RecursionError):
+        return None, None
+
+
+def backtest_metadata(conn, selected, gaps):
+    metadata = {}
+    groups = {}
+    remaining = BINDING_READ_BUDGET
+    ids = [r["task_id"] for r in selected if r["kind"] == "backtest"]
+    if not ids:
+        return metadata
+    try:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(backtest_tasks)")}
+        if not {"task_id", "strategy_build_id"} <= columns:
+            gaps.append("strategy_build_unavailable")
+            return metadata
+        # SQLite may return IN rows in primary-key order. Reserve bytes in selection order
+        # (active first, then newest completions), without buffering or sorting request blobs.
+        size = "NULL"
+        if "request_json" in columns:
+            size = "CASE WHEN typeof(request_json)='text' THEN length(CAST(request_json AS BLOB)) END"
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset : offset + 500]
+            marks = ",".join("?" for _ in batch)
+            sql = f"SELECT task_id, strategy_build_id, {size} FROM backtest_tasks WHERE task_id IN ({marks})"
+            sizes = {}
+            for task_id, build, length in conn.execute(sql, batch):
+                metadata[task_id] = (scalar(build), None, None)
+                sizes[task_id] = length
+            admitted = []
+            for task_id in batch:
+                length = sizes.get(task_id)
+                if length is None or length > MAX_REQUEST_BYTES:
+                    continue
+                if length > remaining:
+                    if "backtest_binding_budget" not in gaps:
+                        gaps.append("backtest_binding_budget")
+                    continue
+                remaining -= length
+                admitted.append(task_id)
+            if admitted:
+                marks = ",".join("?" for _ in admitted)
+                sql = f"SELECT task_id, CAST(request_json AS BLOB) FROM backtest_tasks WHERE task_id IN ({marks})"
+                for task_id, raw in conn.execute(sql, admitted):
+                    metadata[task_id] = (metadata[task_id][0], *binding_group(raw, groups))
+    except sqlite3.Error:
+        gaps.append("strategy_build_unavailable")
+    return metadata
+
+
 def collect_db(path, now):
     result = {key: [] for key in ("active", "failed", "completed", "metrics", "autoscaler", "cloud_ops")}
     result["alerts"] = {"active": [], "resolved": []}
@@ -295,20 +385,7 @@ def collect_db(path, now):
         stats = {}
         for offset in range(0, len(selected), 500):
             stats.update(side("task_stats", [r["task_id"] for r in selected[offset : offset + 500]]))
-        builds = {}
-        if "backtest_tasks" in tables:
-            ids = [r["task_id"] for r in selected if r["kind"] == "backtest"]
-            try:
-                for offset in range(0, len(ids), 500):
-                    batch = ids[offset : offset + 500]
-                    sql = (
-                        "SELECT task_id, strategy_build_id FROM backtest_tasks WHERE task_id IN ("
-                        + ",".join("?" for _ in batch)
-                        + ")"
-                    )
-                    builds.update(conn.execute(sql, batch))
-            except sqlite3.Error:
-                gaps.append("strategy_build_unavailable")
+        metadata = backtest_metadata(conn, selected, gaps)
         for raw in selected:
             task = {key: scalar(raw.get(key)) for key in TASK_SCALARS}
             task.update({key: epoch(raw.get(key)) for key in TIME_FIELDS})
@@ -326,10 +403,15 @@ def collect_db(path, now):
             stat = stats.get(raw["task_id"], {})
             task.update({key: scalar(stat.get(key)) for key in ("total_core_secs", "total_wall_ms")})
             if task["kind"] == "backtest":
-                task["strategy_build_id"] = scalar(builds.get(raw["task_id"]))
+                build, group, size = metadata.get(raw["task_id"], (None, None, None))
+                task["strategy_build_id"] = build
+                task["binding_group"] = group
                 try:
-                    timing = json.loads(stat.get("stage_durations_json") or "{}")
                     counters = json.loads(stat.get("biz_counters_json") or "{}")
+                    mounted = counters.get("mounted_factor_count") if isinstance(counters, dict) else None
+                    if mounted is not None and (type(mounted) is not int or mounted != size):
+                        task["binding_group"] = None
+                    timing = json.loads(stat.get("stage_durations_json") or "{}")
                     if isinstance(timing, dict) and isinstance(counters, dict) and timing:
                         task["stage_ms"] = {
                             k: scalar(timing.get(k))
@@ -345,7 +427,7 @@ def collect_db(path, now):
                             counters.get("market_cache_status"), ("hit", "miss", "single_flight_shared")
                         )
                         task["factor_cache_hits"] = scalar(counters.get("factor_cache_hits"))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, RecursionError):
                     gaps.append("timing_invalid")
             task["error_kind"], task["error_hash"] = error_signature(raw.get("error_message"))
             key = (

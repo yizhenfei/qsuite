@@ -10,12 +10,25 @@ pub struct StrategyMeta {
     pub description: String,
 }
 
+macro_rules! callback_doc {
+    (on_before_trading) => {
+        "盘前已完成 T+1 解锁和送转股入账。因子和历史行情截至前一交易日收盘，可按更新后的持仓提交当日委托。"
+    };
+    (on_bar_close) => {
+        "收盘委托排队至下一交易日撮合。目标仓位在调用时换算为固定股数，隔夜委托不会随除权自动扩量。需要按除权后持仓清仓时，在 on_before_trading 下单。"
+    };
+    (on_bar_open) => { "开盘阶段可读取前收盘价和当日开盘价。" };
+    (on_after_trading) => { "当日交易结束后调用，用于盘后处理。" };
+    (on_finish) => { "回测结束时调用，用于策略收尾。" };
+}
+
 macro_rules! lifecycle {
     ($($callback:ident),+) => {
         pub trait Strategy {
             fn metadata(&self) -> StrategyMeta;
             fn init(&mut self, _: &mut dyn StrategyContext, _: &BTreeMap<String, String>) -> StrategyResult<()> { Ok(()) }
-            $(fn $callback(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> { Ok(()) })+
+            $(#[doc = callback_doc!($callback)]
+            fn $callback(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> { Ok(()) })+
         }
     };
 }

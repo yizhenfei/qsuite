@@ -109,6 +109,16 @@ impl DailyFactorTable {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RiskFreeDailyMethod {
+    // Configurations archived before the daily convention was recorded.
+    #[default]
+    #[serde(rename = "compound_252")]
+    Compound252,
+    #[serde(rename = "simple_252")]
+    Simple252,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct BacktestConfig {
@@ -117,6 +127,8 @@ pub struct BacktestConfig {
     #[serde(with = "iso_date")]
     pub end_date: TradeDate,
     pub lookback_days: usize,
+    #[serde(default)]
+    pub holdings_attribution: bool,
     #[serde(with = "exact_decimal")]
     pub initial_cash: Decimal,
     #[serde(default, with = "optional_string")]
@@ -145,6 +157,8 @@ pub struct BacktestConfig {
     pub log_enabled: bool,
     #[serde(with = "exact_decimal")]
     pub risk_free_rate: Decimal,
+    #[serde(default)]
+    pub risk_free_daily_method: RiskFreeDailyMethod,
     #[serde(skip)]
     pub factors: BTreeMap<String, Arc<DailyFactorTable>>,
 }
@@ -191,6 +205,7 @@ impl Default for BacktestConfig {
             start_date: CALENDAR_START_DATE,
             end_date: CALENDAR_START_DATE,
             lookback_days: 250,
+            holdings_attribution: false,
             initial_cash: Decimal::from(1_000_000),
             benchmark: Some(SecurityId::parse("000300.SH").expect("valid default benchmark")),
             commission_rate: Decimal::new(25, 5),
@@ -206,6 +221,7 @@ impl Default for BacktestConfig {
             log_level: LogLevel::Info,
             log_enabled: true,
             risk_free_rate: Decimal::ZERO,
+            risk_free_daily_method: RiskFreeDailyMethod::Simple252,
             factors: BTreeMap::new(),
         }
     }

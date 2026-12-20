@@ -91,7 +91,21 @@ impl StorageMaintenanceWorker {
     }
 
     fn run_at(&self, now: DateTime<Utc>) {
-        self.check_disk_space();
+        // Disabled checks never reach their scheduled recovery paths.
+        let settings = &self.settings;
+        if settings.disk_warn_free_bytes == 0 && settings.disk_warn_free_percent == 0 {
+            self.resolve_disabled(DISK_LOW_SPACE, "Disk space warnings disabled");
+        } else {
+            self.check_disk_space();
+        }
+        if !settings.backup_enabled
+            || (settings.backup_keep_daily == 0 && settings.backup_keep_weekly == 0)
+        {
+            self.resolve_disabled(BACKUP_FAILED, "Scheduled SQLite backups disabled");
+        }
+        if settings.quick_check_interval_days == 0 {
+            self.resolve_disabled(DB_INTEGRITY_ERROR, "SQLite quick check disabled");
+        }
         if now.hour() < u32::from(self.settings.maintenance_hour_utc) {
             return;
         }
@@ -148,6 +162,17 @@ impl StorageMaintenanceWorker {
         if let Err(error) = store.set_maintenance_state(&state) {
             tracing::error!(%error, "could not save storage maintenance state");
         }
+    }
+
+    fn resolve_disabled(&self, alert: StorageAlert, reason: &'static str) {
+        update_alert(
+            self.alert_sink(),
+            StorageAlert {
+                recovery: reason,
+                ..alert
+            },
+            &[],
+        );
     }
 
     fn check_disk_space(&self) {
@@ -241,7 +266,11 @@ impl StorageMaintenanceWorker {
     }
 
     fn collect_model_blobs(&self) -> Result<()> {
-        let keep = self.manager.factor_store().active_blob_hashes()?;
+        let keep = {
+            let db = self.manager.db_pool().read();
+            let tx = db.unchecked_transaction()?;
+            active_blob_hashes_in(&tx)?
+        };
         qsuite_storage::blobs::gc_unreferenced_blobs(
             &self.manager.layout().blobs_dir(),
             &keep,
@@ -433,19 +462,17 @@ fn backup_impl(
 
     let source = staged_backup(&stages[0]);
     let config = SqliteConfig::from(settings);
-    if let Some(store) = store {
-        let target = source.clone();
-        store
-            .pool()
-            .with_writer(move |conn| sqlite::vacuum_into(conn, &target))?;
-    } else {
-        let connection = sqlite::open_read_only(&layout.db_path(), &config)?;
+    {
+        // VACUUM writes the destination. The source stays SQLITE_OPEN_READONLY.
+        let path = layout.db_path();
+        let db_path = store.map_or(path.as_path(), |s| s.pool().path());
+        let connection = sqlite::open_read_only(db_path, &config)?;
         connection.pragma_update(None, "query_only", false)?;
         sqlite::vacuum_into(&connection, &source)?;
     }
     if replace {
         let staged = sqlite::open_read_only(&source, &config)?;
-        let active = qsuite_factor_store::active_blob_hashes_in(&staged)?;
+        let active = active_blob_hashes_in(&staged)?;
         qsuite_storage::blobs::sync_blobs_incremental(
             &layout.blobs_dir(),
             &layout.backup_blobs_dir(),
@@ -513,6 +540,14 @@ fn backup_impl(
     Ok(targets)
 }
 
+pub fn active_blob_hashes_in(
+    db: &rusqlite::Connection,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut all = qsuite_factor_store::active_blob_hashes_in(db)?;
+    all.extend(qsuite_backtest_store::BacktestStore::active_archive_hashes_in(db)?);
+    Ok(all)
+}
+
 fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<()> {
     let mut keep = std::collections::BTreeSet::new();
     for dir in [layout.backup_daily_dir(), layout.backup_weekly_dir()] {
@@ -526,7 +561,7 @@ fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<(
             if entry.file_type()?.is_file() && name.starts_with("qsuite-") && name.ends_with(".db")
             {
                 let conn = sqlite::open_read_only(&entry.path(), config)?;
-                keep.extend(qsuite_factor_store::active_blob_hashes_in(&conn)?);
+                keep.extend(active_blob_hashes_in(&conn)?);
             }
         }
     }

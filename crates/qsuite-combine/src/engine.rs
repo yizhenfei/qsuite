@@ -240,7 +240,7 @@ pub fn run_combine_with_runtime(
         eval_config,
         combine_config,
         library_path,
-        compute_threads,
+        || Ok((compute_threads, ())),
         stopped,
         on_fold,
         None,
@@ -259,13 +259,36 @@ pub fn run_combine_with_progress(
     stopped: impl Fn() -> bool + Sync,
     on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
 ) -> Result<(String, CombineReport), CombineError> {
+    run_combine_with_lease(
+        store,
+        inputs,
+        eval_config,
+        combine_config,
+        library_path,
+        || Ok((compute_threads, ())),
+        stopped,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_combine_with_lease<L>(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    acquire: impl FnOnce() -> Result<(Option<usize>, L), CombineError>,
+    stopped: impl Fn() -> bool + Sync,
+    on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+) -> Result<(String, CombineReport), CombineError> {
     run_inner(
         store,
         inputs,
         eval_config,
         combine_config,
         library_path,
-        compute_threads,
+        acquire,
         stopped,
         None,
         on_progress,
@@ -274,13 +297,13 @@ pub fn run_combine_with_progress(
     .map(|(scope, report, _)| (scope, report))
 }
 #[allow(clippy::too_many_arguments)]
-fn run_inner(
+fn run_inner<L>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
-    compute_threads: Option<usize>,
+    acquire: impl FnOnce() -> Result<(Option<usize>, L), CombineError>,
     stopped: impl Fn() -> bool + Sync,
     mut on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
     mut on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
@@ -289,14 +312,6 @@ fn run_inner(
     let check_stop = || check_stop(&stopped);
     check_stop()?;
     combine_config.validate()?;
-    let mut params = combine_config.lgbm.clone();
-    let threads = compute_threads
-        .unwrap_or_else(qsuite_eval::default_compute_threads)
-        .max(1);
-    if params.num_threads == 0 {
-        params.num_threads = i32::try_from(threads)
-            .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
-    }
     if inputs.len() < 2 {
         return Err(CombineError::InvalidConfig(
             "at least two input factors are required".into(),
@@ -322,6 +337,16 @@ fn run_inner(
         .expect("evaluation request")
         .history_days = Some(history_days);
     let ctx = EvalContext(store.prepare(&request)?);
+    check_stop()?;
+    let (compute_threads, _lease) = acquire()?;
+    let mut params = combine_config.lgbm.clone();
+    let threads = compute_threads
+        .unwrap_or_else(qsuite_eval::default_compute_threads)
+        .max(1);
+    if params.num_threads == 0 || params.num_threads as usize > threads {
+        params.num_threads = i32::try_from(threads)
+            .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
+    }
     let panel = ctx.panel();
     if panel.eval_start_idx < total_warmup {
         return Err(CombineError::InsufficientHistory {
@@ -948,6 +973,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_market_prepare_does_not_lease_compute_threads() {
+        let (dir, _, dates) = common::fixture(false);
+        let (eval, config) = common::configs(&dates);
+        let mut empty = DataEngine::new(qsuite_store::DataStore::new(dir.path().join("empty")));
+        let result = run_combine_with_lease(
+            &mut empty,
+            &common::inputs(),
+            &eval,
+            &config,
+            None,
+            || -> Result<(Option<usize>, ()), CombineError> { panic!("premature lease") },
+            || false,
+            None,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn spilled_walk_forward_matches_in_memory_bit_for_bit() {
         let (_dir, store, dates) = common::fixture(false);
         let (eval, mut config) = common::configs(&dates);
@@ -973,7 +1016,7 @@ mod tests {
                     &eval,
                     &config,
                     None,
-                    Some(2),
+                    || Ok((Some(2), ())),
                     || false,
                     None,
                     None,

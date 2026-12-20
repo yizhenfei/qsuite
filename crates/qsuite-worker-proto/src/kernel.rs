@@ -66,9 +66,9 @@ impl ExecutionBroker {
 
     pub fn set_effective_threads(&self, threads: usize) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.effective_threads = threads.max(1);
+        s.effective_threads = threads.clamp(1, self.pool.num_threads());
         self.pool
-            .set_worker_limit(s.effective_threads.saturating_sub(s.external_leased).max(1));
+            .set_execution_budget(s.effective_threads.saturating_sub(s.external_leased), 0);
         self.wake.notify_all();
     }
 
@@ -90,12 +90,10 @@ impl ExecutionBroker {
             if stop.load(Ordering::Acquire) {
                 return Err(ProtoError::Cancelled);
             }
-            if s.external_leased < s.effective_threads {
-                let avail = s.effective_threads - s.external_leased;
-                let granted = desired.min(avail).max(1);
+            let available = s.effective_threads.saturating_sub(s.external_leased);
+            let granted = self.pool.set_execution_budget(available, desired);
+            if granted > 0 {
                 s.external_leased += granted;
-                self.pool
-                    .set_worker_limit(s.effective_threads.saturating_sub(s.external_leased).max(1));
                 return Ok(ExternalThreadLease {
                     broker: self.clone(),
                     threads: granted,
@@ -136,7 +134,7 @@ impl Drop for ExternalThreadLease {
         s.external_leased = s.external_leased.saturating_sub(self.threads);
         self.broker
             .pool
-            .set_worker_limit(s.effective_threads.saturating_sub(s.external_leased).max(1));
+            .set_execution_budget(s.effective_threads.saturating_sub(s.external_leased), 0);
         self.broker.wake.notify_all();
     }
 }
@@ -568,6 +566,7 @@ impl ComputeKernel {
             .into();
         ComputePool::take_batch_meter();
         take_external_meter();
+        let input_units = request.estimated_units();
         let result = self.run_session(request, &stop, on_progress, data, Some(admission.clone()));
         let pool = ComputePool::take_batch_meter();
         let ext = take_external_meter();
@@ -584,9 +583,30 @@ impl ComputeKernel {
             return Err(error);
         }
         if let Ok(out) = &result {
-            stats.completed_units = out.completed_units();
+            stats.completed_units = out.completed_units(input_units);
         }
         result
+    }
+    pub(crate) fn cache_pressure(&self, admission: Option<&ChunkAdmission>) -> bool {
+        admission.map_or_else(
+            || self.memory.snapshot().pressure > 0,
+            ChunkAdmission::memory_pressure,
+        )
+    }
+    #[cfg(feature = "backtest")]
+    pub(crate) fn backtest_budget(&self, admission: Option<&ChunkAdmission>) -> usize {
+        self.shared_cache_budget_bytes / if self.cache_pressure(admission) { 2 } else { 1 }
+    }
+    pub(crate) fn release_after_session(
+        &self,
+        admission: Option<&ChunkAdmission>,
+        release: bool,
+        mut evict: impl FnMut(bool),
+    ) {
+        let pressure = self.cache_pressure(admission);
+        if release || pressure {
+            evict(pressure);
+        }
     }
     fn run_session(
         &self,
@@ -611,12 +631,6 @@ impl ComputeKernel {
         let result = match request {
             #[cfg(feature = "backtest")]
             ComputeRequest::RunBacktest(req) => {
-                let target_budget = self.shared_cache_budget_bytes
-                    / if self.memory.snapshot().pressure > 0 {
-                        2
-                    } else {
-                        1
-                    };
                 let sec_hint = self.engine.security_count_hint();
                 session.run_backtest(
                     *req,
@@ -624,22 +638,18 @@ impl ComputeKernel {
                     self.lgbm_library_path.as_deref(),
                     &self.market_cache,
                     &self.signal_cache,
-                    admission,
+                    admission.clone(),
                     sec_hint,
                     on_progress,
-                    || self.enforce_shared_cache_budget(target_budget),
+                    || self.enforce_shared_cache_budget(self.backtest_budget(admission.as_deref())),
                 )
             }
-            other => {
-                let _ = admission;
-                session.execute_with_progress(other, stop, on_progress)
-            }
+            other => session.execute_with_progress(other, stop, on_progress),
         };
         if release || is_curate_inspect {
-            let pressure = self.memory.snapshot().pressure > 0;
-            if release || pressure {
+            self.release_after_session(admission.as_deref(), release, |pressure| {
                 data.release_idle_data(pressure);
-            }
+            });
         }
         result
     }
@@ -1515,7 +1525,7 @@ impl DedupWork<'_> {
         self.perf.dedup.history_prefetched += prefetched.len();
         self.perf.dedup.history_memo_peak_bytes =
             self.perf.dedup.history_memo_peak_bytes.max(retained);
-        let workers = self.pool.effective_threads();
+        let workers = self.pool.effective_threads().max(1);
         let specs = Arc::new(specs);
         let mut inserted = HashSet::new();
         let mut last_chunk = HashMap::new();
@@ -1695,6 +1705,25 @@ mod broker_tests {
         assert_eq!(kernel.pool.effective_threads(), 4);
     }
 
+    #[test]
+    fn full_lease_suspends_pool_and_restores_capacity() {
+        let pool = Arc::new(ComputePool::new(2));
+        let broker = Arc::new(ExecutionBroker::new(pool.clone()));
+        let stop = AtomicBool::new(false);
+        let lease = broker.lease_external(2, &stop).unwrap();
+        assert_eq!(pool.effective_threads(), 0);
+        broker.set_effective_threads(1);
+        assert_eq!(pool.effective_threads(), 0);
+        std::thread::scope(|s| {
+            let queued = s.spawn(|| pool.evaluate(vec![1], |i| i).0);
+            std::thread::sleep(Duration::from_millis(10));
+            let blocked = !queued.is_finished();
+            drop(lease);
+            assert!(blocked);
+            assert_eq!(queued.join().unwrap(), [1]);
+        });
+        assert_eq!(pool.effective_threads(), 1);
+    }
     #[test]
     fn execution_broker_wait_respects_stop_cancellation() {
         let pool = Arc::new(ComputePool::new(1));
@@ -1926,6 +1955,10 @@ mod broker_tests {
                 etf_min_commission: rust_decimal::Decimal::ZERO,
                 transfer_fee_rate: rust_decimal::Decimal::ZERO,
                 slippage_bps: rust_decimal::Decimal::ZERO,
+                slippage_ticks: 0,
+                risk_free_rate: rust_decimal::Decimal::ZERO,
+                holdings_attribution: false,
+                phase_manifest: None,
                 max_volume_ratio: rust_decimal::Decimal::ONE,
                 mounted_factors,
                 params: BTreeMap::new(),

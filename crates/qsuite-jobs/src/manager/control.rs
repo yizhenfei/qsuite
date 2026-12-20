@@ -51,7 +51,7 @@ fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<V
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
-const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') _stage_durations_json,coalesce(s.biz_counters_json,'{}') _biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost _job_total_cost,j.currency _job_currency,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) _bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) _fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id)";
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') _stage_durations_json,coalesce(s.biz_counters_json,'{}') _biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost _job_total_cost,j.currency _job_currency,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) _bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) _fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id)";
 fn decorate(t: &mut Value, usd_to_cny: rust_decimal::Decimal) {
     let parse_obj = |raw: Option<String>| -> Value {
         raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -134,41 +134,52 @@ fn decorate(t: &mut Value, usd_to_cny: rust_decimal::Decimal) {
     t["detail_route"] = json!(route);
 }
 impl TaskManager {
-    pub fn task_view(&self, id: i64) -> Result<Value> {
-        let mut t = rows(
-            &self.db_pool().read(),
-            &format!("{TASK} WHERE t.task_id=?"),
-            [id],
-        )?
-        .pop()
-        .ok_or(JobsError::NotFound("task"))?;
+    pub(super) fn task_view_in(&self, db: &Connection, id: i64) -> Result<Value> {
+        let mut t = rows(db, &format!("{TASK} WHERE t.task_id=?"), [id])?
+            .pop()
+            .ok_or(JobsError::NotFound("task"))?;
         decorate(&mut t, self.usd_to_cny());
         Ok(t)
+    }
+    pub fn task_view(&self, id: i64) -> Result<Value> {
+        self.task_view_in(&self.db_pool().read(), id)
     }
     pub fn task_command(&self, id: i64, action: &str, body: &Value) -> Result<Value> {
         let v = body["expected_state_version"]
             .as_i64()
             .filter(|v| *v > 0)
             .ok_or_else(|| invalid("expected_state_version"))?;
-        let task = match action {
-            "pause" => self.pause(id, v)?,
-            "resume" => self.resume(id, v)?,
-            "cancel" => self.cancel(id, v)?,
-            "retry" => self.retry_checked(
-                id,
-                body["op_id"]
-                    .as_str()
-                    .filter(|s| s.len() <= 128)
-                    .ok_or_else(|| invalid("op_id"))?,
-                Some(v),
-            )?,
+        match action {
+            "pause" => {
+                let task = self.pause(id, v)?;
+                self.task_view(task.task_id)
+            }
+            "resume" => self
+                .resume_with_snapshot(id, v, |tx, t| self.task_view_in(tx, t.task_id))
+                .map(|(_, view)| view),
+            "cancel" => {
+                let task = self.cancel(id, v)?;
+                self.task_view(task.task_id)
+            }
+            "retry" => self
+                .retry_checked_with_snapshot(
+                    id,
+                    body["op_id"]
+                        .as_str()
+                        .filter(|s| s.len() <= 128)
+                        .ok_or_else(|| invalid("op_id"))?,
+                    Some(v),
+                    |tx, t| self.task_view_in(tx, t.task_id),
+                )
+                .map(|(_, view)| view),
             "priority" => {
                 let p = &body["priority"];
-                self.set_priority(id, priority(p.as_str().unwrap_or(&p.to_string()))?.0, v)?
+                let task =
+                    self.set_priority(id, priority(p.as_str().unwrap_or(&p.to_string()))?.0, v)?;
+                self.task_view(task.task_id)
             }
-            _ => return Err(invalid("action")),
-        };
-        self.task_view(task.task_id)
+            _ => Err(invalid("action")),
+        }
     }
     pub fn task_page(&self, q: &Filters) -> Result<Value> {
         let kind = choice(
@@ -252,7 +263,7 @@ impl TaskManager {
             self.task(id)?;
             rows(
                 &self.db_pool().read(),
-                "SELECT event_id,task_id,run_epoch,event_kind,actor,from_status,to_status,stage,wait_reason,created_at FROM task_events WHERE task_id=?1 AND event_id<?2 AND (?3 IS NULL OR to_status=?3 OR event_kind=?3) ORDER BY event_id DESC LIMIT ?4",
+                "SELECT event_id,task_id,run_epoch,event_kind,actor,from_status,to_status,stage,wait_reason,detail_json,created_at FROM task_events WHERE task_id=?1 AND event_id<?2 AND (?3 IS NULL OR to_status=?3 OR event_kind=?3) ORDER BY event_id DESC LIMIT ?4",
                 params![id, before, filter, limit],
             )?
         } else {

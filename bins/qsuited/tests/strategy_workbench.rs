@@ -80,7 +80,7 @@ fn remote(manager: &JobManager, bin: &std::path::Path) -> tokio::process::Child 
 
 async fn compile(router: &Router) -> (i64, i64, Value) {
     let templates = get(router, "/api/strategy-templates").await;
-    assert_eq!(templates.as_array().unwrap().len(), 3);
+    assert_eq!(templates.as_array().unwrap().len(), 4);
     let body = json!({"name":"momentum", "template_key":"factor_topk_rebalance"});
     let created = api(
         router,
@@ -287,7 +287,7 @@ async fn strategy_workbench() {
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let dates = market_fixture(&layout);
+    let dates = market_fixture(&layout, 10);
     let mut cfg = JobsConfig::new(layout);
     cfg.max_concurrent_jobs = 0;
     cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
@@ -327,6 +327,14 @@ async fn strategy_workbench() {
     let binding = json!({"slot":"signal","factor_id":factor.id});
     let body = |name: &str| json!({"name":name,"strategy_id":strategy,"factor_bindings":[binding]});
     for invalid in [
+        json!({"phase_sweep":1,"experiment":body("short")}),
+        json!({"phase_sweep":21,"experiment":body("long")}),
+        json!({"phase_sweep":5,"experiment":{"strategy_id":strategy,"factor_bindings":[binding],"end_date":dates[93].to_string()}}),
+        json!({"phase_sweep":5,"experiment":{"strategy_id":strategy,"factor_bindings":[binding],"start_date":dates[91].to_string()}}),
+        json!({"strategy_id":strategy,"factor_bindings":[binding],"slippage_bps":"10000"}),
+        json!({"strategy_id":strategy,"factor_bindings":[binding],"risk_free_rate":"-1"}),
+        json!({"strategy_id":strategy,"request":{"factor_bindings":[binding],"slippage_bps":"-0.01"}}),
+        json!({"strategy_id":strategy,"request":{"factor_bindings":[binding],"risk_free_rate":"0.12345678901234567890123456789"}}),
         json!({"strategy_id":strategy}),
         json!({"strategy_id":strategy,"factor_bindings":[binding,binding]}),
         json!({"strategy_id":strategy,"factor_bindings":[binding],"end_date":dates[93].to_string()}),
@@ -343,7 +351,11 @@ async fn strategy_workbench() {
         .await;
     }
     fs::remove_dir_all(manager.layout().strategies_cache_dir()).unwrap();
-    let first = submit(&router, &tasks, body("baseline")).await;
+    let mut costs = body("baseline");
+    costs["slippage_bps"] = json!("15");
+    costs["slippage_ticks"] = json!(1);
+    costs["risk_free_rate"] = json!("0.02");
+    let first = submit(&router, &tasks, costs).await;
     wait_task(&manager, first, true).await;
     assert!(manager.scheduler_demand().scalable_core_secs() > 0.);
     assert_eq!(manager.cluster_status().local_max_concurrent_jobs, 0);
@@ -368,6 +380,18 @@ async fn strategy_workbench() {
     let list = get(&router, &tasks).await;
     let a = completed(&list, first);
     let b = completed(&list, second);
+    let priced = manager.backtest_store().get_run(&a.to_string()).unwrap();
+    let config = &priced.summary.config;
+    assert_eq!(config["slippage_bps"], "15");
+    assert_eq!(config["slippage_ticks"], 1);
+    assert_eq!(config["slippage_limit_policy"], "clamp");
+    assert_eq!(config["risk_free_rate"], "0.02");
+    assert_eq!(config["risk_free_daily_method"], "simple_252");
+    let metrics = &priced.summary.metrics;
+    assert!(metrics.total_slippage_cost > Decimal::ZERO);
+    assert!(metrics.avg_utilization.is_some() && metrics.min_utilization.is_some());
+    assert!(metrics.yearly[0].total_cost_ratio.is_some());
+    assert!(metrics.yearly[0].trades_per_year.is_some());
     let cluster = manager.cluster_status();
     assert!(
         cluster.workers[0]
@@ -743,7 +767,7 @@ async fn external_factor_workflow() {
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let dates = market_fixture(&layout);
+    let dates = market_fixture(&layout, 10);
     let mut cfg = JobsConfig::new(layout);
     cfg.qworker_bin = build_bin("qworker");
     let manager = JobManager::new(cfg).unwrap();
@@ -941,7 +965,7 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let dates = market_fixture(&layout);
+    let dates = market_fixture(&layout, 10);
     let mut cfg = JobsConfig::new(layout);
     cfg.max_concurrent_jobs = 0;
     cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {

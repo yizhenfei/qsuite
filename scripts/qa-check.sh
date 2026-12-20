@@ -102,6 +102,10 @@ run_rust() {
     echo "==> [rust] cargo clippy --all-targets -- -D warnings"
     cargo clippy --all-targets -- -D warnings
 
+    echo "==> [rust] cargo check default features (qsuite-worker-proto, qsuited)"
+    cargo check --locked -p qsuite-worker-proto --lib
+    cargo check --locked -p qsuited --bins
+
     echo "==> [rust] cargo build --bin qworker"
     cargo build --bin qworker
 

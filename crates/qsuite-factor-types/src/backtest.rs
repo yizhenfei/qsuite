@@ -55,8 +55,39 @@ pub struct BacktestTiming {
     pub factor_details: Vec<FactorSignalTiming>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IndexExposure {
+    pub pairs: usize,
+    pub correlation: Option<f64>,
+    pub beta: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HoldingsAttribution {
+    pub invested_days: usize,
+    pub cap_coverage: Option<f64>,
+    pub mean_circ_cap_yi: Option<Decimal>,
+    pub median_circ_cap_yi: Option<Decimal>,
+    /// Daily weights for [0,50), [50,200), [200,500) and [500,+inf) in 100M yuan.
+    pub cap_weights: Option<[f64; 4]>,
+    pub sector_coverage: Option<f64>,
+    pub mean_top3_sector_weight: Option<f64>,
+    pub peak_sector_weight: Option<f64>,
+    pub mean_sector_count: Option<f64>,
+    pub amount_coverage: Option<f64>,
+    pub mean_amount_20d_wan: Option<Decimal>,
+    pub p10_amount_20d_wan: Option<Decimal>,
+    pub capacity_wan: Option<Decimal>,
+    pub capacity_limit_date: Option<String>,
+    pub capacity_limit_symbol: Option<String>,
+    pub capacity_unavailable: Option<String>,
+    pub index_exposures: BTreeMap<String, IndexExposure>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRunInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdings_attribution: Option<HoldingsAttribution>,
     pub strategy_name: String,
     pub strategy_version: String,
     pub strategy_description: String,
@@ -172,6 +203,11 @@ metrics_types! {
     profit_loss_ratio: Option<f64>,
     avg_daily_turnover: Option<f64>,
     annualized_turnover: Option<f64>,
+    avg_utilization: Option<f64>,
+    min_utilization: Option<f64>,
+    utilization_error: Option<String>,
+    total_cost_ratio: Option<f64>,
+    trades_per_year: Option<f64>,
     #[serde(with = "exact_decimal")]
     total_commission: Decimal,
     #[serde(with = "exact_decimal")]

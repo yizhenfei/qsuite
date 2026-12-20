@@ -64,6 +64,11 @@ fn result() -> BacktestRunInput {
         profit_loss_ratio: None,
         avg_daily_turnover: None,
         annualized_turnover: None,
+        avg_utilization: None,
+        min_utilization: None,
+        utilization_error: None,
+        total_cost_ratio: None,
+        trades_per_year: None,
         total_commission: decimal("5.0000"),
         total_stamp_duty: Decimal::ZERO,
         total_transfer_fee: decimal("0.0100"),
@@ -99,6 +104,7 @@ fn result() -> BacktestRunInput {
         },
     ];
     BacktestRunInput {
+        holdings_attribution: None,
         strategy_name: "strategy".into(),
         strategy_version: "1.2.3".into(),
         strategy_description: "demo".into(),
@@ -441,15 +447,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 6 WHERE namespace = 'backtest' AND version = 5",
+        "UPDATE schema_migrations SET version = 7 WHERE namespace = 'backtest' AND version = 6",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 6,
-            supported: 5
+            found: 7,
+            supported: 6
         })
     ));
 }

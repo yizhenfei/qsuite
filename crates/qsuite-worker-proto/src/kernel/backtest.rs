@@ -1,3 +1,4 @@
+mod archive;
 use super::backtest_cache::{
     BacktestSignalCache, BacktestSignalKey, CacheOrigin, MarketSnapshotCache, MarketSnapshotKey,
     SignalClaim, SignalLeaderGuard,
@@ -131,6 +132,9 @@ impl KernelSession<'_> {
             etf_min_commission: req.etf_min_commission,
             transfer_fee_rate: req.transfer_fee_rate,
             slippage_bps: req.slippage_bps,
+            slippage_ticks: req.slippage_ticks,
+            risk_free_rate: req.risk_free_rate,
+            holdings_attribution: req.holdings_attribution,
             max_volume_ratio: req.max_volume_ratio,
             stamp_duty: match req.stamp_duty.as_str() {
                 "historical" => StampDutyMode::Historical,
@@ -147,6 +151,13 @@ impl KernelSession<'_> {
         let window = MarketSnapshotBase::resolve_window(store, start, end, config.lookback_days)
             .map_err(config_error)?;
         let manifest_id = window.manifest_id;
+        if req
+            .phase_manifest
+            .as_ref()
+            .is_some_and(|expected| expected != &manifest_id)
+        {
+            return Err(ProtoError::Invalid("phase sweep market snapshot changed"));
+        }
         let total_days = window.eval_trading_days;
         let eval_days = total_days.max(1) as u64;
         let sec_hint = security_count_hint as u64;
@@ -591,6 +602,7 @@ impl KernelSession<'_> {
             }
         })?;
         let mut logs = Vec::new();
+        let mut archive = archive::Archive::default();
         let mut last_sent_done = 0usize;
         let mut last_sent_at = Instant::now();
         let mut day_cb = |done: usize, total: usize| {
@@ -605,12 +617,12 @@ impl KernelSession<'_> {
                 last_sent_at = Instant::now();
             }
         };
-        let result = BacktestEngine::run_with_market_view_progress(
+        let result = BacktestEngine::run_with_outputs(
             market,
             config,
             &mut strategy,
             &req.params,
-            Some(&mut logs),
+            (Some(&mut logs), Some(&mut archive)),
             Some(stop),
             Some(&mut day_cb),
         )
@@ -618,6 +630,9 @@ impl KernelSession<'_> {
             BacktestError::Cancelled => ProtoError::Cancelled,
             e => config_error(e),
         })?;
+        let position_chunks = archive.finish_file()?;
+        archive.write_all(&logs)?;
+        let log_chunks = archive.finish_file()?;
         let engine_exec_ms = engine_started.elapsed().as_millis() as u64;
         let sum_ms = factor_signal_ms
             .saturating_add(market_load_ms)
@@ -639,7 +654,9 @@ impl KernelSession<'_> {
             RunBacktestOutput {
                 panel_scope,
                 run,
-                logs: String::from_utf8_lossy(&logs).into_owned(),
+                position_chunks,
+                log_chunks,
+                archive: archive.bytes,
             },
         )))
     }

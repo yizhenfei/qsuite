@@ -19,7 +19,7 @@ async fn external_cli() {
     fs::create_dir(&repo).unwrap();
     let layout = StorageLayout::new(root.join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let days = market_fixture(&layout);
+    let days = market_fixture(&layout, 100);
     let mut jobs = JobsConfig::new(layout);
     jobs.qworker_bin = build_bin("qworker");
     let bin = build_bin("qsuite");
@@ -46,6 +46,7 @@ async fn external_cli() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let factors = manager.factor_store();
     let scheduler = tokio::spawn(async move { manager.run_scheduler(shutdown).await });
     let profile = root.join("client.toml");
     fs::write(
@@ -119,6 +120,72 @@ async fn external_cli() {
     ));
     assert_eq!(second_eval["report"]["config"]["min_list_days"], 2);
     assert!(second_eval["report"]["quantiles"].is_null());
+    let show = || cli(&format!("factor show {other}"))["evals"][0].clone();
+    let original = show();
+    assert!(original["coverage"].is_number());
+    assert!(original.get("rank_ic_10d").is_some());
+    assert!(original.get("top5_one_sided_turnover_5d").is_some());
+    let filtered = cli(r#"factor list --sort rank_ic_5d --filter {"min_coverage":0}"#);
+    assert_eq!(filtered["total"], 2);
+    factors.write_tx(|tx| {
+        tx.execute("UPDATE factor_evals SET detail_json=json_remove(detail_json,'$.research') WHERE factor_id=?", [other])?;
+        Ok(())
+    }).unwrap();
+    let filtered = cli(r#"factor list --sort rank_ic_5d --filter {"min_coverage":0}"#);
+    assert_eq!(filtered["total"], 1);
+    let selected = cli(r#"factor-set preview --filter {"min_coverage":0,"priority":"rank_ic_5d"}"#);
+    assert_eq!(selected["selected_count"], 1);
+    let decimals =
+        cli(r#"factor-set preview --filter {"min_coverage":0.0,"priority":"rank_ic_5d"}"#);
+    assert_eq!(selected, decimals);
+    let whole = cli(r#"factor-set preview --filter {"min_margin_bps":15}"#);
+    assert_eq!(
+        whole,
+        cli(r#"factor-set preview --filter {"min_margin_bps":15.0}"#)
+    );
+    let combined = cli(
+        r#"factor-set preview --filter {"min_abs_rank_ic_5d":0.035,"min_ic_decay_5d":1.4,"min_top5_ann_excess":0.15,"min_margin_bps":15.0,"min_corr_size":-0.25,"min_coverage":0.75,"max_tie_ratio":0.30,"max_two_sided_turnover":0.30,"min_positive_year_ratio":0.80}"#,
+    );
+    assert_eq!(combined["selected_count"], 0);
+    let preview = "factor eval-backfill --segment 1 --limit 1";
+    let missing = cli(preview);
+    assert_eq!(missing["items"][0]["factor_id"], other);
+    assert!(show()["coverage"].is_null());
+    assert_eq!(cli(&format!("{preview} --apply"))["next_after"], other);
+    assert_eq!(cli(preview)["missing_before"], 0);
+    assert_eq!(show(), original);
+    fs::write(
+        repo.join("inverse.toml"),
+        "[steps]\noutput = '-cs_rank(circ_cap)'",
+    )
+    .unwrap();
+    let inverse = cli("factor create inverse.toml")["id"].as_i64().unwrap();
+    cli(&format!("factor eval {inverse} --wait --neutralize market"));
+    let detail = cli(&format!("factor show {inverse}"));
+    assert!(detail["evals"][0]["corr_size"].as_f64().unwrap() < -0.999);
+    let all = cli(r#"factor-set preview --filter {"min_corr_size":-1.0}"#);
+    let screened = cli(r#"factor-set preview --filter {"min_corr_size":-0.25,"min_coverage":0.0}"#);
+    assert!(
+        all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["factor_id"] == inverse)
+    );
+    assert!(
+        screened["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["factor_id"] != inverse)
+    );
+    assert!(
+        screened["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["factor_id"] == other)
+    );
     let set = cli(&format!(
         "factor-set create --name signals --factors {id},{other}"
     ));
@@ -133,19 +200,125 @@ async fn external_cli() {
             .unwrap()
             .success()
     );
+    let src = repo.join("strategies/demo/strategy.rs");
+    let original = fs::read_to_string(&src).unwrap();
+    let source = original.replace(
+        "ctx.log(LogLevel::Debug, \"调仓日\");",
+        r#"
+        ctx.log(LogLevel::Info, "策略归档");
+        if ctx.trade_day_index()==0{
+            ctx.order_target_qty(Symbol::from_str("600000.SH"),100,OrderType::Market)?;
+        }
+    "#,
+    );
+    assert_ne!(source, original);
+    fs::write(src, source).unwrap();
     let push = "strategy push strategies/demo --compile --wait";
     let first = cli(push);
     assert_eq!(first["reused"], false);
     let second = cli(push);
     assert_eq!(second["reused"], true);
     assert_eq!(first["build"]["id"], second["build"]["id"]);
+    cli("strategy init strategies/rolling --template factor_topk_staggered");
+    assert!(
+        Command::new(env!("CARGO"))
+            .current_dir(repo.join("strategies/rolling"))
+            .args(["check", "--offline"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let compiled = cli("strategy push strategies/rolling --compile --wait");
+    let build = compiled["build"]["id"].as_i64().unwrap();
+    let cmd = format!(
+        "backtest run --strategy rolling --build-id {build} --factor signal={id} --param top_k=1 --param rebalance_days=5 --cash 10000000 --wait"
+    );
+    let scan = cli(&format!("{cmd} --phase-sweep 5 --name shifted"));
+    let phases = scan["phase_sweep_summary"]["phases"].as_array().unwrap();
+    assert_eq!(phases.len(), 5);
+    for (k, p) in phases.iter().enumerate() {
+        assert_eq!(p["offset"], k);
+        assert_eq!(p["start_date"], days[72 + k].to_string());
+        assert_eq!(p["end_date"], days[88 + k].to_string());
+        assert_eq!(p["trading_days"], 17);
+        assert_eq!(p["task_id"], scan["task_ids"][k]);
+        let detail = cli(&format!("backtest show {}", p["run_id"]));
+        assert_eq!(
+            detail["summary"]["holdings_attribution"],
+            p["holdings_attribution"]
+        );
+    }
+    let plain = cli(&cmd);
+    let stats = cli(&format!("{cmd} --holdings-attribution"));
+    assert!(plain["summary"].get("holdings_attribution").is_none());
+    assert_eq!(plain["summary"]["metrics"], stats["summary"]["metrics"]);
+    assert_eq!(plain["equity_curve"], stats["equity_curve"]);
+    let attr = &stats["summary"]["holdings_attribution"];
+    assert!(attr["invested_days"].as_u64().unwrap() > 0, "{attr}");
+    assert!(attr["cap_weights"][0].as_f64().unwrap() > 0.99);
+    assert!(
+        attr["index_exposures"]["000300.SH"]["pairs"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    assert!(attr["index_exposures"]["000852.SH"]["beta"].is_null());
     let run = cli("backtest run --strategy demo --wait");
     let id = run["summary"]["id"].as_i64().unwrap();
+    assert_eq!(run["id"], id);
+    let shown = cli(&format!("backtest show {id}"));
+    assert_eq!(shown["id"], id);
+    assert_eq!(shown["summary"], run["summary"]);
+    let priced = cli("backtest run --strategy demo --slippage-bps 15 --risk-free-rate 0.02 --wait");
+    let other_id = priced["id"].as_i64().unwrap();
+    assert_eq!(priced["summary"]["config"]["slippage_bps"], "15");
+    assert_eq!(priced["summary"]["config"]["risk_free_rate"], "0.02");
+    let comparison = cli(&format!("backtest compare {id} {other_id}"));
+    assert_eq!(comparison["delta"].as_object().unwrap().len(), 9);
+    assert_eq!(comparison["warnings"].as_array().unwrap().len(), 2);
+    assert_eq!(comparison["items"][1]["summary"]["id"], other_id);
     cli(&format!("backtest export {id} --out exported"));
     let export: Value =
         serde_json::from_slice(&fs::read(repo.join("exported/export.json")).unwrap()).unwrap();
     assert_eq!(export["summary"], run["summary"]);
     assert!(export["trades"].is_array());
+    assert_eq!(fs::read_dir(repo.join("exported")).unwrap().count(), 1);
+    for (name, positions, logs) in [
+        ("pos", true, false),
+        ("log", false, true),
+        ("both", true, true),
+    ] {
+        let flags = format!(
+            "{} {}",
+            if positions { "--include-positions" } else { "" },
+            if logs { "--include-logs" } else { "" }
+        );
+        cli(&format!("backtest export {id} --out {name} {flags}"));
+        let dir = repo.join(name);
+        assert_eq!(
+            fs::read(dir.join("export.json")).unwrap(),
+            fs::read(repo.join("exported/export.json")).unwrap()
+        );
+        assert_eq!(dir.join("positions.csv").exists(), positions);
+        assert_eq!(dir.join("logs.txt").exists(), logs);
+    }
+    let positions = fs::read_to_string(repo.join("both/positions.csv")).unwrap();
+    let mut rows = positions.lines();
+    assert_eq!(
+        rows.next(),
+        Some("trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight")
+    );
+    for row in export["equity_curve"].as_array().unwrap().iter().skip(1) {
+        let fields = rows.next().unwrap().split(',').collect::<Vec<_>>();
+        assert_eq!(row["trade_date"], fields[0]);
+        assert_eq!(&fields[1..3], &["600000.SH", "100"]);
+        assert_eq!(row["position_count"], 1);
+        assert_eq!(row["market_value"], fields[6]);
+    }
+    assert_eq!(rows.next(), None);
+    let logs = fs::read_to_string(repo.join("both/logs.txt")).unwrap();
+    assert_eq!(logs.matches("策略归档").count(), 2);
+    assert!(!logs.contains("[qsuited]"));
     let mut response = ureq::post(format!("{url}/api/studies/signals/advance"))
         .header("Authorization", "Bearer research-key")
         .config()

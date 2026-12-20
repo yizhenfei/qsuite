@@ -1,3 +1,4 @@
+mod archive;
 use super::{
     JobManager, JobsError, LogChunk, PhaseKind, Result, StudyRecord, TradeDate, job_logs,
     shutdown_requested,
@@ -5,7 +6,7 @@ use super::{
 use crate::cluster::WorkloadId;
 use crate::job_logs::RollingLog;
 use qsuite_backtest_store::{
-    BacktestStore, BacktestTaskRecord, BacktestTaskRequest, BacktestTaskStatus,
+    BacktestPhase, BacktestStore, BacktestTaskRecord, BacktestTaskRequest, BacktestTaskStatus,
     StrategyBuildRecord, valid_strategy_slot,
 };
 use qsuite_factor_store::{FactorKind, FactorStore, StudyStatus};
@@ -14,6 +15,7 @@ use qsuite_worker_proto::{
     BlobRef, ComputeRequest, ComputeResponse, ProtoError, RunBacktestOutput, RunBacktestRequest,
     WireBacktestFactor, WireBacktestFactorSource,
 };
+use rust_decimal::Decimal;
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
@@ -28,6 +30,33 @@ fn date(value: &str) -> Result<TradeDate> {
     value
         .parse()
         .map_err(|_| JobsError::Invalid(format!("invalid date {value:?}")))
+}
+
+fn cost_parameters(request: &BacktestTaskRequest) -> Result<(Decimal, Decimal)> {
+    let decimal = |field: &str, raw: Option<&str>| {
+        let value = raw.unwrap_or("0").trim();
+        if value.contains('_')
+            || value
+                .split_once('.')
+                .is_some_and(|(_, frac)| frac.len() > 28)
+        {
+            return Err(JobsError::Invalid(format!("invalid {field}")));
+        }
+        Decimal::from_str_exact(value).map_err(|_| JobsError::Invalid(format!("invalid {field}")))
+    };
+    let bps = decimal("slippage_bps", request.slippage_bps.as_deref())?;
+    let rate = decimal("risk_free_rate", request.risk_free_rate.as_deref())?;
+    if !(Decimal::ZERO..Decimal::from(10_000)).contains(&bps) {
+        return Err(JobsError::Invalid(
+            "slippage_bps must be in [0, 10000)".into(),
+        ));
+    }
+    if rate <= -Decimal::ONE {
+        return Err(JobsError::Invalid(
+            "risk_free_rate must be greater than -1".into(),
+        ));
+    }
+    Ok((bps, rate))
 }
 
 fn validate_window(study: &StudyRecord, request: &mut BacktestTaskRequest) -> Result<()> {
@@ -109,7 +138,87 @@ fn resolve_bindings(
     Ok(())
 }
 
+fn phase_windows(
+    dates: &[TradeDate],
+    start: TradeDate,
+    end: TradeDate,
+    count: u8,
+) -> Result<Vec<(TradeDate, TradeDate)>> {
+    if !(2..=20).contains(&count) {
+        return Err(JobsError::Invalid("phase_sweep must be in [2, 20]".into()));
+    }
+    let first = dates.partition_point(|&d| d < start);
+    let after = dates.partition_point(|&d| d <= end);
+    let n = usize::from(count);
+    if after.saturating_sub(first) <= n {
+        return Err(JobsError::Invalid("每个相位至少需要两个交易日".into()));
+    }
+    Ok((0..n)
+        .map(|k| (dates[first + k], dates[after - n + k]))
+        .collect())
+}
+
 impl JobManager {
+    fn phase_requests(
+        &self,
+        study: &StudyRecord,
+        request: BacktestTaskRequest,
+        count: Option<u8>,
+    ) -> Result<Vec<BacktestTaskRequest>> {
+        if request.phase.is_some() {
+            return Err(JobsError::Invalid("phase is assigned by the server".into()));
+        }
+        let Some(count) = count else {
+            return Ok(vec![request]);
+        };
+        let segment = study
+            .current_segment()
+            .ok_or_else(|| JobsError::Invalid("missing current segment".into()))?;
+        let start = date(request.start_date.as_deref().unwrap_or(&segment.start_date))?;
+        let store = &self.inner.market_data;
+        let digest = || -> Result<String> {
+            use sha2::{Digest, Sha256};
+            Ok(format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(store.manifest_path())?)
+            ))
+        };
+        let manifest_id = digest()?;
+        let calendar = store
+            .read_trading_calendar()
+            .map_err(|e| JobsError::External(e.to_string()))?;
+        if manifest_id != digest()? {
+            return Err(JobsError::Conflict("行情更新中，请重试".into()));
+        }
+        let end = request
+            .end_date
+            .as_deref()
+            .or(segment.end_date.as_deref())
+            .map(date)
+            .transpose()?
+            .unwrap_or(calendar.last());
+        let windows = phase_windows(calendar.dates(), start, end, count)?;
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|e| JobsError::External(e.to_string()))?;
+        let group_id = format!("{:032x}", u128::from_be_bytes(bytes));
+        Ok(windows
+            .into_iter()
+            .enumerate()
+            .map(|(k, (a, b))| BacktestTaskRequest {
+                phase: Some(BacktestPhase {
+                    group_id: group_id.clone(),
+                    manifest_id: manifest_id.clone(),
+                    offset: k as u8,
+                    count,
+                }),
+                start_date: Some(a.to_string()),
+                end_date: Some(b.to_string()),
+                holdings_attribution: true,
+                ..request.clone()
+            })
+            .collect())
+    }
+
     pub fn backtest_updates(&self) -> watch::Receiver<()> {
         self.inner.bt_changes.subscribe()
     }
@@ -127,18 +236,20 @@ impl JobManager {
         )
     }
 
-    pub async fn submit_backtest_task(
+    pub async fn submit_backtest_tasks(
         &self,
         study_target: String,
         name: Option<String>,
         strategy_target: String,
         strategy_build_id: Option<i64>,
         mut request: BacktestTaskRequest,
-    ) -> Result<BacktestTaskRecord> {
+        phase_count: Option<u8>,
+    ) -> Result<Vec<BacktestTaskRecord>> {
         self.blocking(move |manager| {
             let factors = manager.factor_store();
             let study = factors.resolve_study(Some(&study_target))?;
             validate_window(&study, &mut request)?;
+            cost_parameters(&request)?;
             let store = manager.backtest_store();
             let detail = store.get_strategy_detail(&strategy_target)?;
             let build = match strategy_build_id {
@@ -148,6 +259,7 @@ impl JobManager {
                 })?,
             };
             resolve_bindings(&factors, study.id, &build, &mut request)?;
+            let requests = manager.phase_requests(&study, request, phase_count)?;
             let task = manager.db_pool().write_tx(|tx| {
                 let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
                 if current.current_segment_seq != study.current_segment_seq
@@ -155,15 +267,26 @@ impl JobManager {
                 {
                     return Err(JobsError::Conflict("课题阶段或状态已变更".into()));
                 }
-                Ok(BacktestStore::create_backtest_task_in(
-                    tx,
-                    study.id,
-                    study.current_segment_seq,
-                    name.as_deref(),
-                    detail.strategy.id,
-                    build.id,
-                    &request,
-                )?)
+                requests
+                    .iter()
+                    .map(|request| {
+                        let label = match (&name, &request.phase) {
+                            (Some(name), Some(phase)) => {
+                                Some(format!("{name}-p{:02}", phase.offset))
+                            }
+                            _ => name.clone(),
+                        };
+                        Ok(BacktestStore::create_backtest_task_in(
+                            tx,
+                            study.id,
+                            study.current_segment_seq,
+                            label.as_deref(),
+                            detail.strategy.id,
+                            build.id,
+                            request,
+                        )?)
+                    })
+                    .collect::<Result<Vec<_>>>()
             })?;
             manager.inner.bt_changes.send_replace(());
             manager.inner.autoscaler.wake.notify_one();
@@ -369,8 +492,8 @@ impl JobManager {
         let path = self.backtest_log(id);
         let result = result.and_then(|out| {
             if let Some((hash, out)) = out {
-                path.write_if(out.logs.as_bytes(), || Ok(true))?;
-                store.save_and_complete_backtest_task(id, &hash, out.run)?;
+                let refs = archive::store(&self.layout().blobs_dir(), &path, &out)?;
+                store.complete_with_archive(id, &hash, out.run, Some(&refs))?;
             } else {
                 let _ = store.cancel_backtest_task(id);
                 append_log(&path, "[qsuited] 回测任务已取消");
@@ -392,6 +515,7 @@ impl JobManager {
 
     fn backtest_request(&self, task: &BacktestTaskRecord) -> Result<RunBacktestRequest> {
         let request = &task.request;
+        let (slippage_bps, risk_free_rate) = cost_parameters(request)?;
         let study = self
             .factor_store()
             .resolve_study(Some(&task.study_id.to_string()))?;
@@ -455,7 +579,11 @@ impl JobManager {
             min_commission: parse(setting(&request.min_commission, "5"))?,
             etf_min_commission: parse(setting(&request.etf_min_commission, "5"))?,
             transfer_fee_rate: parse(setting(&request.transfer_fee_rate, "0.00001"))?,
-            slippage_bps: parse(setting(&request.slippage_bps, "0"))?,
+            slippage_bps,
+            slippage_ticks: request.slippage_ticks.unwrap_or_default(),
+            risk_free_rate,
+            holdings_attribution: request.holdings_attribution,
+            phase_manifest: request.phase.as_ref().map(|p| p.manifest_id.clone()),
             max_volume_ratio: parse(setting(&request.max_volume_ratio, "0.10"))?,
             stamp_duty: setting(&request.stamp_duty, "historical").into(),
             dividend_tax: setting(&request.dividend_tax, "statutory").into(),
@@ -540,5 +668,31 @@ fn setting<'a>(value: &'a Option<String>, default: &'a str) -> &'a str {
 fn append_log(log: &RollingLog, message: &str) {
     if let Err(error) = log.write_if(format!("{message}\n").as_bytes(), || Ok(true)) {
         tracing::warn!(%error,"could not append backtest log");
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    #[test]
+    fn equal_windows_respect_calendar_gaps_and_segment_bounds() {
+        let dates = (1..=27)
+            .filter(|d| d % 4 != 0)
+            .map(|d| date(&format!("2025-01-{d:02}")).unwrap())
+            .collect::<Vec<_>>();
+        let windows = phase_windows(&dates, dates[2], dates[15], 5).unwrap();
+        assert_eq!(windows.len(), 5);
+        for (k, w) in windows.iter().enumerate() {
+            assert_eq!(*w, (dates[k + 2], dates[k + 11]));
+        }
+        for count in [0, 1, 14, 20, 21] {
+            assert!(phase_windows(&dates, dates[2], dates[15], count).is_err());
+        }
+        assert_eq!(
+            phase_windows(&dates, dates[0], dates[20], 20)
+                .unwrap()
+                .len(),
+            20
+        );
     }
 }
