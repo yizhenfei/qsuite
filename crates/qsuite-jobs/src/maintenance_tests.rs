@@ -737,3 +737,68 @@ fn fingerprint_gc_and_backup_pruning_follow_independent_references() {
     save(13);
     assert!(!blob_path(&backup, &sha).unwrap().exists());
 }
+
+#[test]
+fn backup_blob_pruning_ignores_pre_cas_historical_backups() {
+    use qsuite_storage::blobs::{blob_path, put_blob, read_blob};
+    let (_root, worker) = fixture(StorageSettings {
+        backup_keep_daily: 2,
+        backup_keep_weekly: 2,
+        ..Default::default()
+    });
+    let layout = worker.manager.layout();
+    let root = layout.blobs_dir();
+    let backup = layout.backup_blobs_dir();
+    let active_sha = put_blob(&root, b"active-fingerprint").unwrap();
+    let orphan_sha = put_blob(&backup, b"orphan-cas-blob").unwrap();
+    let pool = worker.manager.db_pool();
+    pool.write_tx(|tx| {
+        tx.execute_batch(
+            "INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at)
+             VALUES(9,'expr','formula','h','manual','d','d')",
+        )?;
+        tx.execute(
+            "INSERT INTO factor_fingerprints(factor_id,fp_config_hash,data_latest_date,start_date,end_date,
+             universe,neutralize,sample_days,security_count,coverage_ratio,created_at,blob_sha256)
+             VALUES(9,'fp','d','s','e','u','sector',1,1,1,'created',?1)",
+            [&active_sha],
+        )?;
+        Ok::<_, JobsError>(())
+    })
+    .unwrap();
+    // Place a retained pre-CAS weekly backup DB whose factor_lgbm_specs lacks model_blob_sha256.
+    fs::create_dir_all(layout.backup_weekly_dir()).unwrap();
+    let legacy_weekly = layout.backup_weekly_dir().join("qsuite-2026-W01.db");
+    let legacy_conn = Connection::open(&legacy_weekly).unwrap();
+    legacy_conn
+        .execute_batch(
+            "CREATE TABLE factor_lgbm_specs (
+                factor_id INTEGER PRIMARY KEY,
+                combine_run_id INTEGER,
+                feature_specs_json TEXT NOT NULL,
+                model_artifacts_json TEXT NOT NULL,
+                combine_config_json TEXT NOT NULL
+             );
+             CREATE TABLE factor_gru_specs (
+                factor_id INTEGER PRIMARY KEY,
+                config_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+    drop(legacy_conn);
+
+    backup_now_with_store(
+        worker.manager.store(),
+        layout,
+        &worker.settings,
+        at(6, 19),
+        None,
+    )
+    .unwrap();
+    assert!(legacy_weekly.is_file());
+    assert_eq!(
+        read_blob(&backup, &active_sha).unwrap(),
+        b"active-fingerprint"
+    );
+    assert!(!blob_path(&backup, &orphan_sha).unwrap().exists());
+}

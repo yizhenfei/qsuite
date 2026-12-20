@@ -3484,6 +3484,8 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
     db.execute("INSERT INTO factor_lgbm_specs(factor_id, train_universe, train_benchmark, train_min_list_days,
         train_start_date,train_end_date,combine_config_json,input_factors_json,model_artifacts_json,
         folds_json,feature_importance_json,oos_predicted_cells) VALUES(7,'all-stock','index',30,'s','e','{}','[]',?1,'[]','[]',1)",[&raw]).unwrap();
+    assert!(active_model_blob_hashes_in(&db).unwrap().is_empty());
+    assert!(active_blob_hashes_in(&db).unwrap().is_empty());
     assert!(migrate_factor_namespace_with_paths(&mut db, None, None).is_err());
     std::fs::write(&path, "corrupt").unwrap();
     assert!(
