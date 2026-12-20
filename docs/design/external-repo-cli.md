@@ -403,7 +403,7 @@ qsuite-strategy-sdk = { path = "../../.qsuite/sdk/qsuite-strategy-sdk" }
      2. 严格遵守样本内外隔离（所有探索与调参仅在 Study 当前已解锁样本段内完成；样本外由人类在 Web 推进）；
      3. 因子研发走 `check → create → eval --wait` 闭环（禁止无入库的临时试探）；
      4. 策略研发走 `sdk sync → strategy init/edit → cargo check → strategy push --compile --wait → backtest run --wait → backtest compare/export` 闭环；
-     5. 遇数据/算子/SDK 能力缺口时，严禁静默魔改金融语义，按固定模板在研究仓库写入 `qsuite-requests/REQ-YYYYMMDD-<slug>.md` 并给出交接指令。
+     5. 遇数据/算子/SDK 能力缺口或平台缺陷时，严禁静默魔改金融语义，不再在研究仓库维护本地 `qsuite-requests/` 文件；先查重并在对话中完整展示草案，**经用户明确确认后**直接提交为 `yizhenfei/qsuite` 的 GitHub Issue（需求挂 `enhancement` + `status:needs-design`，缺陷挂 `bug` + `status:ready-for-rd`），由 RD 产出 `docs/design/` 方案并停等用户确认后开发落地。
 2. **外部仓库 `AGENTS.md`**：由 `qsuite init` 生成精简模板，记录本仓库默认 Study、目录约定与样本段纪律，不重复堆砌已在全局 Skill 中定义的通用 CLI 文档。
 
 ---

@@ -3,11 +3,12 @@ description: 提交数据字段、因子算子、评测分析、回测引擎或�
 title: ""
 labels:
   - enhancement
+  - status:needs-design
 body:
   - type: markdown
     attributes:
       value: |
-        新能力需求默认不直接进入 `status:ready-for-rd` 自动派单队列；待明确边界、架构约束与验收口径后再挂上 `status:ready-for-rd` 交由 RD 实现。
+        新能力需求经用户确认提交后挂 `status:needs-design` 进入 RD 设计队列：RD 须先在 `docs/design/` 落盘设计文档并切为 `status:design-review`，经用户确认后再转入开发落地与 QA 独立验收。
 
   - type: textarea
     id: motivation
@@ -32,3 +33,11 @@ body:
       description: 给出上线后预期可跑通的最小因子 TOML、命令行调用或验收断言。
     validations:
       required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 来源与环境快照（可选）
+      description: 若来自外部研究仓库，可附上 qsuite capabilities 返回的 server_version、sdk_fingerprint、行情水位、当前 Study 及被阻塞研究分支。
+    validations:
+      required: false

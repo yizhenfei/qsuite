@@ -31,15 +31,18 @@ description: >-
 scripts/gh-issue-flow.sh queue --role qa
 gh issue view <id> --comments
 ```
-- 记录原单的复现步骤、预期不变量，以及 RD 在 `ready-for-qa` 评论中标注的修复 `commit=<sha>`。
-- **独立判断原则**：RD 的根因说明仅用于辅助定位邻近风险面，**不得被 RD 的解释说服而跳过实测**。
+- 记录原单的复现步骤、预期不变量，以及 RD 在 `ready-for-qa` 评论中标注的修复/交付 `commit=<sha>`。
+- 若为 `enhancement` 需求单，同时核对 `design-proposal` / `design-approved` 评论引用的 `docs/design/*.md` 设计文档及 Issue 正文中的「最小验收样例」。
+- **独立判断原则**：RD 的根因或实现说明仅用于辅助定位邻近风险面，**不得被 RD 的解释说服而跳过实测**。
 
 ### 步骤 2：精确对齐代码与构建产物
 - 将当前测试 worktree 检出到最新 `origin/main`（或 RD 指定的待测分支），确认 `git merge-base --is-ancestor <fix_sha> HEAD` 成立，记录当前实测 `HEAD` 短哈希。
 - 重新编译待测二进制（及前端产物 `npm --prefix web run build`，若涉及 Web UI / 静态托管），**显式调用当前 worktree `target/` 下的产物**（注意 `qsuited` 托管本机 `qworker` 时 Debug/Release 构建模式需一致，切勿误调 `$PATH` 中 `~/.local/bin` 的旧版本）。
 
-### 步骤 3：原单复现 + 同族邻近边界抽检
-1. **原路径回归**：在全新隔离沙盒中严格重放原单复现步骤，核对退出码、返回 JSON / CSV 字段、数据库落盘状态与页面展示是否完全符合预期。
+### 步骤 3：原单复现 / 最小验收样例实测 + 同族邻近边界抽检
+1. **核心实测**：
+   - **Bug 单（原路径回归）**：在全新隔离沙盒中严格重放原单复现步骤，核对退出码、返回 JSON / CSV 字段、数据库落盘状态与页面展示是否完全符合预期。
+   - **Enhancement 需求单（最小验收样例与设计契约）**：在全新隔离沙盒中用真实构建产物端到端跑通 Issue 中的「最小验收样例」，核对已确认 `docs/design/*.md` 声明的接口签名、物理量纲/定点精度、边界语义（缺失值、停牌、预热期、Point-in-Time、权限拦截）及文档一致性。
 2. **邻近边界泛化抽检（必做 1~2 项，防单点硬编码过拟合）**：
    - **跨入口一致性**：修了 CLI 路径时顺手测 `qsuited` HTTP 接口或任务中心（反之亦然）；修了单因子评测时顺手测 LightGBM 组合或回测归档。
    - **生命周期与样本段边界**：涉及课题（Study）时，交叉检查草稿态、活跃探索段、留出验收段（Holdout）、已完成与已作废状态的写入拦截。
@@ -51,7 +54,7 @@ gh issue view <id> --comments
   scripts/gh-issue-flow.sh verify-pass <id> --commit "$(git rev-parse --short HEAD)" --body-file - <<'EOF'
   独立验收通过（验证提交 `<sha>`，环境：`<OS/Arch + 沙盒类型>`）。
 
-  - **原复现回归**：<简述关键命令/接口实测结果与核对指标>
+  - **原复现回归 / 最小验收样例实测**：<简述关键命令/接口实测结果与核对指标>
   - **扩展边界抽检**：<简述 1~2 个同族边界用例的实测结果>
   EOF
   ```

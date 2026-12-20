@@ -29,6 +29,8 @@ run_guards() {
     done
     echo "==> [guards] Checking architectural invariants"
     python3 scripts/check-invariants.py
+    echo "==> [guards] Testing scripts/gh-issue-flow.sh state machine"
+    python3 -m unittest scripts/test_gh_issue_flow.py -v
 }
 
 run_fmt() {
