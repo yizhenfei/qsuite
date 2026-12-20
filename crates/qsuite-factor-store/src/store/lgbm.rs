@@ -55,6 +55,7 @@ impl LegacyStoredModelArtifact {
                 .map_err(|_| failure("invalid pred_end"))?,
             best_iteration: self.best_iteration,
             model_str: String::from_utf8(bytes).map_err(|_| failure("invalid UTF-8"))?,
+            members: Vec::new(),
         })
     }
 }
@@ -311,6 +312,12 @@ fn display_param(field: &str, value: String) -> String {
         "expanding" => "扩展窗口",
         "regression" => "均方误差",
         "huber" => "抗噪回归",
+        "lambdarank" => "排序（LambdaRank）",
+        "rank_xendcg" => "排序（RankXENDCG）",
+        "sector" => "行业中性",
+        "sector_size" => "行业市值双中性",
+        "uniform" => "均匀权重",
+        "top_heavy" => "多头头部加权",
         _ => return value,
     }
     .into()
@@ -339,7 +346,29 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
     }
     change!(label_horizon, "预测收益周期");
     change!(label_mode, "预测目标");
+    change!(label_neutralize, "标签中性化");
+    change!(sample_weight_mode, "样本权重");
     change!(preprocess, "特征预处理");
+    compare(
+        "ensemble_seeds",
+        "集成随机种子",
+        base.ensemble_seeds
+            .as_ref()
+            .map_or_else(|| "单种子".into(), |s| format!("{s:?}")),
+        current
+            .ensemble_seeds
+            .as_ref()
+            .map_or_else(|| "单种子".into(), |s| format!("{s:?}")),
+    );
+    compare(
+        "signal_ema_halflife",
+        "信号平滑半衰期",
+        base.signal_ema_halflife
+            .map_or_else(|| "关闭".into(), |h| h.to_string()),
+        current
+            .signal_ema_halflife
+            .map_or_else(|| "关闭".into(), |h| h.to_string()),
+    );
     let pool = |c: &CombineConfig| {
         c.sampling().map_or_else(
             || "未启用".to_string(),
@@ -358,6 +387,17 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
         current.resolved_embargo().to_string(),
     );
     change!(lgbm.objective, "损失函数");
+    compare(
+        "lgbm.lambdarank_truncation_level",
+        "排序截断深度",
+        base.lgbm
+            .lambdarank_truncation_level
+            .map_or_else(|| "默认".into(), |v| v.to_string()),
+        current
+            .lgbm
+            .lambdarank_truncation_level
+            .map_or_else(|| "默认".into(), |v| v.to_string()),
+    );
     change!(lgbm.num_boost_round, "最大迭代树数");
     change!(lgbm.early_stopping_rounds, "早停耐心轮数");
     change!(lgbm.learning_rate, "学习率");

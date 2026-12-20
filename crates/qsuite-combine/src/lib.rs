@@ -1,6 +1,8 @@
 mod engine;
 mod preprocess;
-pub use engine::{Fold, combine_fields, fill_forward_label_row, schedule};
+pub use engine::{
+    Fold, combine_fields, combine_fields_for_config, fill_forward_label_row, schedule,
+};
 pub use preprocess::{preprocess_section, rank, standardize, zscore};
 
 pub use engine::{

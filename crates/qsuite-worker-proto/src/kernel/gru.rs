@@ -113,6 +113,7 @@ fn dedup_panel_and_fp(
         WireBacktestFactorSource::Lgbm {
             preprocess,
             sampling,
+            signal_ema_halflife,
             input_exprs,
             model_sha256,
             model_blob,
@@ -127,20 +128,46 @@ fn dedup_panel_and_fp(
                 .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
                 .collect::<Result<Vec<_>, _>>()?;
             let warmup = checked.iter().map(|e| e.warmup_days).max().unwrap_or(0);
+            let mut pred_engine = data.fork_admitted_session();
             let ctx =
                 EvalContext::prepare(data, eval, warmup, qsuite_combine::combine_fields(&checked))?;
-            let signals = predict_on_view_with_runtime(
-                ctx.0,
-                qsuite_combine::Projection {
-                    preprocess: *preprocess,
-                    sampling: sampling.clone(),
-                },
-                &checked,
-                &fold_models,
-                library,
-                Some(1),
-                || stop.load(Ordering::Acquire),
-            )?;
+            let earliest = fold_models.iter().map(|m| m.pred_start).min().unwrap();
+            let projection = qsuite_combine::Projection {
+                preprocess: *preprocess,
+                sampling: sampling.clone(),
+                signal_ema_halflife: *signal_ema_halflife,
+            };
+            let signals = if signal_ema_halflife.is_some()
+                && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
+            {
+                let mut pred_eval = eval.clone();
+                pred_eval.start = earliest;
+                let pred_ctx = EvalContext::prepare(
+                    &mut pred_engine,
+                    &pred_eval,
+                    warmup,
+                    qsuite_combine::combine_fields(&checked),
+                )?;
+                predict_on_view_with_runtime(
+                    pred_ctx.0,
+                    projection,
+                    &checked,
+                    &fold_models,
+                    library,
+                    Some(1),
+                    || stop.load(Ordering::Acquire),
+                )?
+            } else {
+                predict_on_view_with_runtime(
+                    ctx.0,
+                    projection,
+                    &checked,
+                    &fold_models,
+                    library,
+                    Some(1),
+                    || stop.load(Ordering::Acquire),
+                )?
+            };
             let values = signal_matrix(&ctx, signals);
             (ctx, values)
         }

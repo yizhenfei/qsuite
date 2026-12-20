@@ -257,6 +257,7 @@ pub(super) struct TrainingWindow<F = File> {
     offsets: Vec<usize>,
     source: Vec<usize>,
     labels: Vec<f32>,
+    weights: Option<Vec<f32>>,
     features: usize,
     capacity: usize,
     written: usize,
@@ -272,12 +273,13 @@ impl TrainingWindow {
         features: usize,
         memory_limit: usize,
     ) -> Result<Self, CombineError> {
-        Self::new_with_admission(layout, labels, folds, features, memory_limit, None)
+        Self::new_with_admission(layout, labels, None, folds, features, memory_limit, None)
     }
 
     pub fn new_with_admission(
         layout: &Samples,
         labels: &[f32],
+        weights: Option<&[f32]>,
         folds: &[Fold],
         features: usize,
         memory_limit: usize,
@@ -286,6 +288,7 @@ impl TrainingWindow {
         Self::with_file_and_admission(
             layout,
             labels,
+            weights,
             folds,
             features,
             memory_limit,
@@ -305,12 +308,23 @@ impl<F: WindowFile> TrainingWindow<F> {
         memory_limit: usize,
         create: impl FnOnce(&Path) -> io::Result<F>,
     ) -> Result<Self, CombineError> {
-        Self::with_file_and_admission(layout, labels, folds, features, memory_limit, None, create)
+        Self::with_file_and_admission(
+            layout,
+            labels,
+            None,
+            folds,
+            features,
+            memory_limit,
+            None,
+            create,
+        )
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn with_file_and_admission(
         layout: &Samples,
         labels: &[f32],
+        weights: Option<&[f32]>,
         folds: &[Fold],
         features: usize,
         memory_limit: usize,
@@ -327,6 +341,7 @@ impl<F: WindowFile> TrainingWindow<F> {
         let mut offsets = Vec::with_capacity(layout.rows + 1);
         let mut source = Vec::new();
         let mut targets = Vec::new();
+        let mut kept_weights = weights.map(|_| Vec::new());
         offsets.push(0);
         for (row, needed) in used.into_iter().enumerate() {
             if needed {
@@ -334,6 +349,9 @@ impl<F: WindowFile> TrainingWindow<F> {
                     if labels[sample].is_finite() {
                         source.push(sample);
                         targets.push(labels[sample]);
+                        if let (Some(src), Some(dst)) = (weights, kept_weights.as_mut()) {
+                            dst.push(src[sample]);
+                        }
                     }
                 }
             }
@@ -357,6 +375,7 @@ impl<F: WindowFile> TrainingWindow<F> {
             offsets,
             source,
             labels: targets,
+            weights: kept_weights,
             features,
             capacity,
             written: 0,
@@ -403,6 +422,7 @@ impl<F: WindowFile> TrainingWindow<F> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn dataset(
         &mut self,
         rows: Range<usize>,
@@ -410,6 +430,19 @@ impl<F: WindowFile> TrainingWindow<F> {
         stage: &str,
         stopped: &impl Fn() -> bool,
     ) -> Result<(Vec<f32>, Vec<f32>), CombineError> {
+        self.dataset_bundle(rows, fold, stage, false, stopped)
+            .map(|(x, y, _, _)| (x, y))
+    }
+
+    #[expect(clippy::type_complexity)]
+    pub fn dataset_bundle(
+        &mut self,
+        rows: Range<usize>,
+        fold: usize,
+        stage: &str,
+        need_groups: bool,
+        stopped: &impl Fn() -> bool,
+    ) -> Result<(Vec<f32>, Vec<f32>, Option<Vec<f32>>, Option<Vec<i32>>), CombineError> {
         let range = self.offsets[rows.start]..self.offsets[rows.end];
         if range.is_empty() {
             return Err(CombineError::Data(format!(
@@ -444,7 +477,31 @@ impl<F: WindowFile> TrainingWindow<F> {
             }
             src += count;
         }
-        Ok((x, self.labels[range].to_vec()))
+        let labels = self.labels[range.clone()].to_vec();
+        let weights = self.weights.as_ref().map(|w| w[range.clone()].to_vec());
+        let groups = if need_groups {
+            let mut g = Vec::new();
+            let mut total = 0usize;
+            for r in rows {
+                let len = self.offsets[r + 1] - self.offsets[r];
+                if len > 0 {
+                    let count = i32::try_from(len).map_err(|_| {
+                        CombineError::Data("ranking query group exceeds i32".into())
+                    })?;
+                    g.push(count);
+                    total += len;
+                }
+            }
+            if g.is_empty() || total != labels.len() {
+                return Err(CombineError::Data(format!(
+                    "fold {fold} {stage} ranking group sum mismatch"
+                )));
+            }
+            Some(g)
+        } else {
+            None
+        };
+        Ok((x, labels, weights, groups))
     }
 }
 

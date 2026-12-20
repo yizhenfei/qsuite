@@ -20,10 +20,21 @@ pub enum CombineTypeError {
     Lgbm(#[from] TrainTypeError),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum Objective {
+    #[serde(rename = "regression")]
     Regression,
+    #[serde(rename = "huber")]
     Huber,
+    #[serde(rename = "lambdarank")]
+    LambdaRank,
+    #[serde(rename = "rank_xendcg")]
+    RankXendcg,
+}
+
+impl Objective {
+    pub fn is_ranking(self) -> bool {
+        matches!(self, Self::LambdaRank | Self::RankXendcg)
+    }
 }
 
 impl fmt::Display for Objective {
@@ -31,6 +42,8 @@ impl fmt::Display for Objective {
         formatter.write_str(match self {
             Self::Regression => "regression",
             Self::Huber => "huber",
+            Self::LambdaRank => "lambdarank",
+            Self::RankXendcg => "rank_xendcg",
         })
     }
 }
@@ -42,6 +55,8 @@ impl FromStr for Objective {
         match value {
             "regression" => Ok(Self::Regression),
             "huber" => Ok(Self::Huber),
+            "lambdarank" => Ok(Self::LambdaRank),
+            "rank_xendcg" => Ok(Self::RankXendcg),
             _ => Err(TrainTypeError::InvalidInput(format!(
                 "unknown objective {value:?}"
             ))),
@@ -71,6 +86,8 @@ pub struct TrainParams {
     pub lambda_l2: f64,
     pub seed: i32,
     pub num_threads: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambdarank_truncation_level: Option<i32>,
 }
 
 impl Default for TrainParams {
@@ -90,6 +107,7 @@ impl Default for TrainParams {
             lambda_l2: 1.0,
             seed: 42,
             num_threads: 0,
+            lambdarank_truncation_level: None,
         }
     }
 }
@@ -139,6 +157,18 @@ impl TrainParams {
                 return Err(TrainTypeError::InvalidInput(message.into()));
             }
         }
+        if let Some(level) = self.lambdarank_truncation_level {
+            if self.objective != Objective::LambdaRank {
+                return Err(TrainTypeError::InvalidInput(
+                    "lambdarank_truncation_level is only valid with objective=lambdarank".into(),
+                ));
+            }
+            if level <= 0 {
+                return Err(TrainTypeError::InvalidInput(
+                    "lambdarank_truncation_level must be positive".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -146,8 +176,9 @@ impl TrainParams {
         let metric = match self.objective {
             Objective::Regression => "l2",
             Objective::Huber => "huber",
+            Objective::LambdaRank | Objective::RankXendcg => "ndcg",
         };
-        format!(
+        let mut s = format!(
             "objective={} metric={metric} num_iterations={} learning_rate={} num_leaves={} \
              max_depth={} min_data_in_leaf={} feature_fraction={} bagging_fraction={} \
              bagging_freq={} lambda_l1={} lambda_l2={} seed={} num_threads={} \
@@ -165,7 +196,15 @@ impl TrainParams {
             self.lambda_l2,
             self.seed,
             self.num_threads,
-        )
+        );
+        if self.objective.is_ranking() {
+            s.push_str(" eval_at=30");
+        }
+        if self.objective == Objective::LambdaRank {
+            let level = self.lambdarank_truncation_level.unwrap_or(30);
+            s.push_str(&format!(" lambdarank_truncation_level={level}"));
+        }
+        s
     }
 }
 fn checked_int(value: usize, name: &str) -> Result<c_int, TrainTypeError> {
@@ -209,6 +248,74 @@ modes!(WindowMode { Rolling => "rolling", Expanding => "expanding" });
 modes!(LabelMode { ExcessReturn => "excess_return", CsRank => "cs_rank" });
 modes!(FeaturePreprocess { None => "none", CsZscore => "cs_zscore", CsRank => "cs_rank" });
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelNeutralize {
+    #[default]
+    None,
+    Sector,
+    SectorSize,
+}
+impl fmt::Display for LabelNeutralize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::Sector => "sector",
+            Self::SectorSize => "sector_size",
+        })
+    }
+}
+impl FromStr for LabelNeutralize {
+    type Err = CombineTypeError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "none" => Ok(Self::None),
+            "sector" => Ok(Self::Sector),
+            "sector_size" => Ok(Self::SectorSize),
+            _ => Err(CombineTypeError::InvalidConfig(format!(
+                "invalid LabelNeutralize {value:?}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleWeightMode {
+    #[default]
+    Uniform,
+    TopHeavy,
+}
+impl fmt::Display for SampleWeightMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Uniform => "uniform",
+            Self::TopHeavy => "top_heavy",
+        })
+    }
+}
+impl FromStr for SampleWeightMode {
+    type Err = CombineTypeError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "uniform" => Ok(Self::Uniform),
+            "top_heavy" => Ok(Self::TopHeavy),
+            _ => Err(CombineTypeError::InvalidConfig(format!(
+                "invalid SampleWeightMode {value:?}"
+            ))),
+        }
+    }
+}
+fn is_default_label_neutralize(v: &LabelNeutralize) -> bool {
+    *v == LabelNeutralize::None
+}
+fn is_default_sample_weight_mode(v: &SampleWeightMode) -> bool {
+    *v == SampleWeightMode::Uniform
+}
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CombineConfig {
@@ -220,6 +327,14 @@ pub struct CombineConfig {
     pub label_horizon: usize,
     pub label_mode: LabelMode,
     pub preprocess: FeaturePreprocess,
+    #[serde(default, skip_serializing_if = "is_default_label_neutralize")]
+    pub label_neutralize: LabelNeutralize,
+    #[serde(default, skip_serializing_if = "is_default_sample_weight_mode")]
+    pub sample_weight_mode: SampleWeightMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ensemble_seeds: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_ema_halflife: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_filter: Option<Box<crate::combine::SampleFilter>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,6 +355,10 @@ impl Default for CombineConfig {
             label_horizon: 5,
             label_mode: LabelMode::CsRank,
             preprocess: FeaturePreprocess::CsZscore,
+            label_neutralize: LabelNeutralize::None,
+            sample_weight_mode: SampleWeightMode::Uniform,
+            ensemble_seeds: None,
+            signal_ema_halflife: None,
             sample_filter: None,
             rank_within_filtered: None,
             predict_scope: None,
@@ -249,6 +368,31 @@ impl Default for CombineConfig {
 }
 
 impl CombineConfig {
+    pub fn resolved_seeds(&self) -> Result<Vec<i32>, CombineTypeError> {
+        let Some(seeds) = &self.ensemble_seeds else {
+            return Ok(vec![self.lgbm.seed]);
+        };
+        if seeds.is_empty() || seeds.len() > 8 {
+            return Err(CombineTypeError::InvalidConfig(
+                "ensemble_seeds must contain between 1 and 8 seeds".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(seeds.len());
+        for &seed in seeds {
+            let value = i32::try_from(seed).map_err(|_| {
+                CombineTypeError::InvalidConfig(format!(
+                    "ensemble seed {seed} cannot fit in nonnegative i32"
+                ))
+            })?;
+            if out.contains(&value) {
+                return Err(CombineTypeError::InvalidConfig(format!(
+                    "duplicate ensemble seed {value}"
+                )));
+            }
+            out.push(value);
+        }
+        Ok(out)
+    }
     pub fn sampling(&self) -> Option<Sampling> {
         self.sample_filter.as_ref().map(|filter| Sampling {
             filter: filter.clone(),
@@ -260,6 +404,7 @@ impl CombineConfig {
         Projection {
             preprocess: self.preprocess,
             sampling: self.sampling(),
+            signal_ema_halflife: self.signal_ema_halflife,
         }
     }
     pub fn resolved_embargo(&self) -> usize {
@@ -312,6 +457,20 @@ impl CombineConfig {
                 "non-default rank_within_filtered or predict_scope requires sample_filter".into(),
             ));
         }
+        self.resolved_seeds()?;
+        if self.lgbm.objective.is_ranking() && self.sample_weight_mode != SampleWeightMode::Uniform
+        {
+            return Err(CombineTypeError::InvalidConfig(
+                "ranking objectives only support uniform sample_weight_mode".into(),
+            ));
+        }
+        if let Some(halflife) = self.signal_ema_halflife
+            && !(halflife.is_finite() && halflife > 0.0)
+        {
+            return Err(CombineTypeError::InvalidConfig(
+                "signal_ema_halflife must be finite and positive".into(),
+            ));
+        }
         self.lgbm.validate()?;
         Ok(())
     }
@@ -354,6 +513,17 @@ pub struct FoldSummary {
     pub iterations_run: usize,
     pub best_iteration: usize,
     pub best_valid_loss: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub neutralize_fallbacks: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_best_iterations: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldMemberModel {
+    pub seed: i32,
+    pub best_iteration: usize,
+    pub model_str: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +535,21 @@ pub struct FoldModelSnapshot {
     pub pred_end: TradeDate,
     pub best_iteration: usize,
     pub model_str: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<FoldMemberModel>,
+}
+
+impl FoldModelSnapshot {
+    pub fn member_models(&self) -> Vec<(Option<i32>, usize, &str)> {
+        if self.members.is_empty() {
+            vec![(None, self.best_iteration, self.model_str.as_str())]
+        } else {
+            self.members
+                .iter()
+                .map(|m| (Some(m.seed), m.best_iteration, m.model_str.as_str()))
+                .collect()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,21 +568,49 @@ struct ModelBundle<T> {
     folds: T,
 }
 
-const MODEL_BUNDLE_VERSION: u32 = 1;
+const MODEL_BUNDLE_VERSION_V1: u32 = 1;
+const MODEL_BUNDLE_VERSION_V2: u32 = 2;
 
 fn bundle_error(error: impl fmt::Display) -> CombineTypeError {
     CombineTypeError::InvalidConfig(format!("invalid fold model bundle: {error}"))
 }
 
-pub fn encode_fold_models_blob(folds: &[FoldModelSnapshot]) -> Result<Vec<u8>, CombineTypeError> {
-    if folds.is_empty() {
+pub fn validate_fold_models(folds: &[FoldModelSnapshot]) -> Result<u32, CombineTypeError> {
+    let Some(first) = folds.first() else {
         return Err(bundle_error("empty folds"));
+    };
+    if first.members.is_empty() {
+        for fold in folds {
+            if !fold.members.is_empty() || fold.model_str.is_empty() {
+                return Err(bundle_error(
+                    "inconsistent or empty single-model fold snapshot",
+                ));
+            }
+        }
+        return Ok(MODEL_BUNDLE_VERSION_V1);
     }
-    let json = serde_json::to_vec(&ModelBundle {
-        version: MODEL_BUNDLE_VERSION,
-        folds,
-    })
-    .map_err(bundle_error)?;
+    let expected_seeds: Vec<i32> = first.members.iter().map(|m| m.seed).collect();
+    for (i, &seed) in expected_seeds.iter().enumerate() {
+        if seed < 0 || expected_seeds[..i].contains(&seed) {
+            return Err(bundle_error("invalid or duplicate ensemble member seed"));
+        }
+    }
+    for fold in folds {
+        if fold.members.len() != expected_seeds.len() {
+            return Err(bundle_error("ensemble member count mismatch across folds"));
+        }
+        for (member, &expected_seed) in fold.members.iter().zip(&expected_seeds) {
+            if member.seed != expected_seed || member.model_str.is_empty() {
+                return Err(bundle_error("ensemble member seed mismatch or empty model"));
+            }
+        }
+    }
+    Ok(MODEL_BUNDLE_VERSION_V2)
+}
+
+pub fn encode_fold_models_blob(folds: &[FoldModelSnapshot]) -> Result<Vec<u8>, CombineTypeError> {
+    let version = validate_fold_models(folds)?;
+    let json = serde_json::to_vec(&ModelBundle { version, folds }).map_err(bundle_error)?;
     zstd::stream::encode_all(json.as_slice(), 3).map_err(bundle_error)
 }
 
@@ -405,14 +618,12 @@ pub fn decode_fold_models_blob(bytes: &[u8]) -> Result<Vec<FoldModelSnapshot>, C
     let json = zstd::stream::decode_all(bytes).map_err(bundle_error)?;
     let bundle: ModelBundle<Vec<FoldModelSnapshot>> =
         serde_json::from_slice(&json).map_err(bundle_error)?;
-    if bundle.version != MODEL_BUNDLE_VERSION {
+    let expected_version = validate_fold_models(&bundle.folds)?;
+    if bundle.version != expected_version {
         return Err(bundle_error(format!(
-            "unsupported version {}",
+            "unsupported version {} for bundle shape (expected {expected_version})",
             bundle.version
         )));
-    }
-    if bundle.folds.is_empty() {
-        return Err(bundle_error("empty folds"));
     }
     Ok(bundle.folds)
 }
@@ -492,6 +703,7 @@ mod bundle_tests {
             pred_end: "2025-01-03".parse().unwrap(),
             best_iteration: 7,
             model_str: "tree\nmodel=测试\n".into(),
+            members: Vec::new(),
         }];
         let bytes = encode_fold_models_blob(&folds).unwrap();
         assert_eq!(bytes, encode_fold_models_blob(&folds).unwrap());
@@ -500,9 +712,143 @@ mod bundle_tests {
         for json in [
             serde_json::json!({"version": 2, "folds": folds}),
             serde_json::json!({"version": 1, "folds": []}),
+            serde_json::json!({"version": 3, "folds": folds}),
         ] {
             let bytes = zstd::stream::encode_all(json.to_string().as_bytes(), 3).unwrap();
             assert!(decode_fold_models_blob(&bytes).is_err());
         }
+
+        // Ensemble v2 bundle round-trip and missing-member rejection
+        let ensemble = [
+            FoldModelSnapshot {
+                fold_index: 0,
+                pred_start: "2025-01-02".parse().unwrap(),
+                pred_end: "2025-01-03".parse().unwrap(),
+                best_iteration: 5,
+                model_str: String::new(),
+                members: vec![
+                    FoldMemberModel {
+                        seed: 42,
+                        best_iteration: 5,
+                        model_str: "m1".into(),
+                    },
+                    FoldMemberModel {
+                        seed: 1024,
+                        best_iteration: 6,
+                        model_str: "m2".into(),
+                    },
+                ],
+            },
+            FoldModelSnapshot {
+                fold_index: 1,
+                pred_start: "2025-01-06".parse().unwrap(),
+                pred_end: "2025-01-07".parse().unwrap(),
+                best_iteration: 4,
+                model_str: String::new(),
+                members: vec![
+                    FoldMemberModel {
+                        seed: 42,
+                        best_iteration: 4,
+                        model_str: "m3".into(),
+                    },
+                    FoldMemberModel {
+                        seed: 1024,
+                        best_iteration: 7,
+                        model_str: "m4".into(),
+                    },
+                ],
+            },
+        ];
+        let v2 = encode_fold_models_blob(&ensemble).unwrap();
+        assert_eq!(decode_fold_models_blob(&v2).unwrap(), ensemble);
+
+        // Reject missing member in second fold
+        let mut incomplete = ensemble.clone();
+        incomplete[1].members.pop();
+        assert!(encode_fold_models_blob(&incomplete).is_err());
+        // Reject duplicate seed
+        let mut dup = ensemble.clone();
+        dup[0].members[1].seed = 42;
+        assert!(encode_fold_models_blob(&dup).is_err());
+        // Reject empty member model
+        let mut empty = ensemble;
+        empty[0].members[0].model_str.clear();
+        assert!(encode_fold_models_blob(&empty).is_err());
+    }
+
+    #[test]
+    fn config_defaults_omit_new_fields_and_validate_constraints() {
+        let json = serde_json::to_string(&CombineConfig::default()).unwrap();
+        for absent in [
+            "label_neutralize",
+            "sample_weight_mode",
+            "ensemble_seeds",
+            "signal_ema_halflife",
+            "lambdarank_truncation_level",
+        ] {
+            assert!(
+                !json.contains(absent),
+                "unexpected field {absent} in {json}"
+            );
+        }
+        for bad_seeds in [
+            vec![],
+            vec![1, 1],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            vec![u64::MAX],
+        ] {
+            let cfg = CombineConfig {
+                ensemble_seeds: Some(bad_seeds),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err());
+        }
+        for bad_h in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let cfg = CombineConfig {
+                signal_ema_halflife: Some(bad_h),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err());
+        }
+        let rank_weighted = CombineConfig {
+            sample_weight_mode: SampleWeightMode::TopHeavy,
+            lgbm: TrainParams {
+                objective: Objective::LambdaRank,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(rank_weighted.validate().is_err());
+        let bad_trunc = CombineConfig {
+            lgbm: TrainParams {
+                objective: Objective::RankXendcg,
+                lambdarank_truncation_level: Some(30),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_trunc.validate().is_err());
+        let good = CombineConfig {
+            label_neutralize: LabelNeutralize::SectorSize,
+            sample_weight_mode: SampleWeightMode::Uniform,
+            ensemble_seeds: Some(vec![42, 1024, 2025]),
+            signal_ema_halflife: Some(2.0),
+            lgbm: TrainParams {
+                objective: Objective::LambdaRank,
+                lambdarank_truncation_level: Some(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(good.validate().is_ok());
+        assert_eq!(good.resolved_seeds().unwrap(), [42, 1024, 2025]);
+        assert!(good.lgbm.to_param_string().contains("objective=lambdarank"));
+        assert!(good.lgbm.to_param_string().contains("metric=ndcg"));
+        assert!(good.lgbm.to_param_string().contains("eval_at=30"));
+        assert!(
+            good.lgbm
+                .to_param_string()
+                .contains("lambdarank_truncation_level=50")
+        );
     }
 }

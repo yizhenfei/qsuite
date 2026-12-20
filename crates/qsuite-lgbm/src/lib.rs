@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -190,6 +191,76 @@ impl Dataset {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
+    pub fn build_with_library(
+        library: &LgbmLibrary,
+        x: &[f32],
+        y: &[f32],
+        weights: Option<&[f32]>,
+        groups: Option<&[i32]>,
+        ncol: usize,
+        params: &TrainParams,
+        reference: Option<&Self>,
+    ) -> Result<Rc<Self>, LgbmError> {
+        let mut dataset = Self::labeled(library, x, y, ncol, params, reference)?;
+        if let Some(weights) = weights {
+            dataset.set_weight_f32(weights)?;
+        }
+        if let Some(groups) = groups {
+            dataset.set_group_i32(groups)?;
+        }
+        Ok(Rc::new(dataset))
+    }
+
+    pub fn set_weight_f32(&mut self, weights: &[f32]) -> Result<(), LgbmError> {
+        if weights.len() != self.num_data()?
+            || weights.iter().any(|w| !w.is_finite() || *w < 0.0)
+            || !weights.iter().any(|&w| w > 0.0)
+        {
+            return Err(LgbmError::InvalidInput(
+                "weights must be finite, nonnegative, match row count, and include a positive weight"
+                    .into(),
+            ));
+        }
+        let len = checked_int(weights.len(), "weight count")?;
+        check_native(&self.api, unsafe {
+            (self.api.dataset_set_field)(
+                self.handle.as_ptr(),
+                c"weight".as_ptr(),
+                weights.as_ptr().cast(),
+                len,
+                ffi::C_API_DTYPE_FLOAT32,
+            )
+        })
+    }
+
+    pub fn set_group_i32(&mut self, groups: &[i32]) -> Result<(), LgbmError> {
+        let total = self.num_data()?;
+        if groups.is_empty() || groups.iter().any(|&g| g <= 0) {
+            return Err(LgbmError::InvalidInput(
+                "groups must be non-empty and strictly positive".into(),
+            ));
+        }
+        let sum = groups.iter().try_fold(0usize, |acc, &g| {
+            acc.checked_add(usize::try_from(g).unwrap_or(usize::MAX))
+        });
+        if sum != Some(total) {
+            return Err(LgbmError::InvalidInput(format!(
+                "group sizes sum ({sum:?}) does not match row count ({total})"
+            )));
+        }
+        let len = checked_int(groups.len(), "group count")?;
+        check_native(&self.api, unsafe {
+            (self.api.dataset_set_field)(
+                self.handle.as_ptr(),
+                c"group".as_ptr(),
+                groups.as_ptr().cast(),
+                len,
+                ffi::C_API_DTYPE_INT32,
+            )
+        })
+    }
+
     pub fn num_data(&self) -> Result<usize, LgbmError> {
         let mut count = 0;
         check_native(&self.api, unsafe {
@@ -219,8 +290,8 @@ impl Drop for Dataset {
 pub struct Booster {
     handle: NonNull<c_void>,
     api: Arc<ffi::RawApi>,
-    _train_ds: Option<Dataset>,
-    valid_ds: Option<Dataset>,
+    _train_ds: Option<Rc<Dataset>>,
+    valid_ds: Option<Rc<Dataset>>,
 }
 
 impl Booster {
@@ -255,11 +326,23 @@ impl Booster {
         params: &TrainParams,
         stopped: impl Fn() -> bool,
     ) -> Result<(Self, TrainSummary), LgbmError> {
-        let train_ds = Dataset::labeled(library, train_x, train_y, ncol, params, None)?;
+        let train_ds =
+            Dataset::build_with_library(library, train_x, train_y, None, None, ncol, params, None)?;
         let valid_ds = valid
-            .map(|(x, y)| Dataset::labeled(library, x, y, ncol, params, Some(&train_ds)))
+            .map(|(x, y)| {
+                Dataset::build_with_library(
+                    library,
+                    x,
+                    y,
+                    None,
+                    None,
+                    ncol,
+                    params,
+                    Some(&train_ds),
+                )
+            })
             .transpose()?;
-        Self::train_datasets(train_ds, valid_ds, params, stopped)
+        Self::train_on_datasets(train_ds, valid_ds, params, stopped)
     }
 
     pub fn train_owned_with_cancellation<E>(
@@ -274,31 +357,43 @@ impl Booster {
     where
         E: From<LgbmError>,
     {
-        let train_ds = Dataset::labeled(library, &train_x, &train_y, ncol, params, None)?;
+        let train_ds = Dataset::build_with_library(
+            library, &train_x, &train_y, None, None, ncol, params, None,
+        )?;
         drop(train_x);
         drop(train_y);
         if stopped() {
             return Err(LgbmError::Cancelled.into());
         }
         let valid_ds = if let Some((vx, vy)) = build_valid()? {
-            let dataset = Dataset::labeled(library, &vx, &vy, ncol, params, Some(&train_ds))?;
+            let dataset = Dataset::build_with_library(
+                library,
+                &vx,
+                &vy,
+                None,
+                None,
+                ncol,
+                params,
+                Some(&train_ds),
+            )?;
             drop(vx);
             drop(vy);
             Some(dataset)
         } else {
             None
         };
-        Self::train_datasets(train_ds, valid_ds, params, stopped).map_err(E::from)
+        Self::train_on_datasets(train_ds, valid_ds, params, stopped).map_err(E::from)
     }
 
-    fn train_datasets(
-        train_ds: Dataset,
-        valid_ds: Option<Dataset>,
+    pub fn train_on_datasets(
+        train_ds: Rc<Dataset>,
+        valid_ds: Option<Rc<Dataset>>,
         params: &TrainParams,
         stopped: impl Fn() -> bool,
     ) -> Result<(Self, TrainSummary), LgbmError> {
         let api = &train_ds.api;
         let native_params = native_params(params)?;
+        let higher_is_better = params.objective.is_ranking();
         let mut handle = ptr::null_mut();
         check_native(api, unsafe {
             (api.booster_create)(
@@ -336,9 +431,16 @@ impl Booster {
             let finished = booster.update_one_iter()?;
             summary.iterations_run = iteration;
             if booster.valid_ds.is_some() {
-                let loss = booster.get_eval(1)?;
-                if summary.best_valid_loss.is_none_or(|best| loss < best) {
-                    summary.best_valid_loss = Some(loss);
+                let metric = booster.get_eval(1)?;
+                let improved = summary.best_valid_loss.is_none_or(|best| {
+                    if higher_is_better {
+                        metric > best
+                    } else {
+                        metric < best
+                    }
+                });
+                if improved {
+                    summary.best_valid_loss = Some(metric);
                     summary.best_iteration = iteration;
                 }
                 if params.early_stopping_rounds > 0

@@ -830,6 +830,7 @@ impl JobManager {
                         WireBacktestFactorSource::Lgbm {
                             preprocess: spec.combine_config.preprocess,
                             sampling: spec.combine_config.sampling(),
+                            signal_ema_halflife: spec.combine_config.signal_ema_halflife,
                             train_universe: parse(&spec.train_universe)?,
                             train_benchmark: parse(&spec.train_benchmark)?,
                             train_min_list_days: spec.train_min_list_days,

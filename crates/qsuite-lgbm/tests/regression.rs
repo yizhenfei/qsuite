@@ -182,3 +182,164 @@ fn invalid_inputs_are_rejected() {
         Err(LgbmError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn weighted_and_ranking_datasets_reuse_across_seeds() {
+    use qsuite_lgbm::LgbmLibrary;
+
+    let library = LgbmLibrary::load_default().unwrap();
+    let (train_x, train_y_raw) = synthetic_data(400, 11);
+    let (valid_x, valid_y_raw) = synthetic_data(200, 19);
+    let weights: Vec<f32> = (0..400)
+        .map(|i| if i % 5 == 0 { 3.0 } else { 1.0 })
+        .collect();
+    let valid_weights: Vec<f32> = (0..200)
+        .map(|i| if i % 5 == 0 { 3.0 } else { 1.0 })
+        .collect();
+    let reg_params = TrainParams {
+        num_boost_round: 10,
+        early_stopping_rounds: 0,
+        ..test_params()
+    };
+    let train_ds = Dataset::build_with_library(
+        &library,
+        &train_x,
+        &train_y_raw,
+        Some(&weights),
+        None,
+        N_FEATURES,
+        &reg_params,
+        None,
+    )
+    .unwrap();
+    let valid_ds = Dataset::build_with_library(
+        &library,
+        &valid_x,
+        &valid_y_raw,
+        Some(&valid_weights),
+        None,
+        N_FEATURES,
+        &reg_params,
+        Some(&train_ds),
+    )
+    .unwrap();
+    for seed in [42, 1024, 2025] {
+        let mut p = reg_params.clone();
+        p.seed = seed;
+        let (booster, summary) =
+            Booster::train_on_datasets(train_ds.clone(), Some(valid_ds.clone()), &p, || false)
+                .unwrap();
+        assert_eq!(summary.best_iteration, 10);
+        let model_str = booster
+            .save_model_to_string(summary.best_iteration)
+            .unwrap();
+        let (reloaded, _) = Booster::load_from_string(&library, &model_str).unwrap();
+        let a = booster
+            .predict_row_major_f32(&valid_x, 200, N_FEATURES, summary.best_iteration)
+            .unwrap();
+        let b = reloaded
+            .predict_row_major_f32(&valid_x, 200, N_FEATURES, summary.best_iteration)
+            .unwrap();
+        assert_eq!(a, b);
+    }
+
+    // Discretized relevance labels 0..=4 with 4 groups of 100 / 2 groups of 100
+    let rel = |ys: &[f32]| -> Vec<f32> {
+        ys.chunks(100)
+            .flat_map(|chunk| {
+                let mut order: Vec<_> = (0..chunk.len()).collect();
+                order.sort_by(|&a, &b| chunk[a].total_cmp(&chunk[b]));
+                let mut out = vec![0.0_f32; chunk.len()];
+                for (pos, idx) in order.into_iter().enumerate() {
+                    out[idx] = ((pos * 5) / chunk.len()).min(4) as f32;
+                }
+                out
+            })
+            .collect()
+    };
+    let train_y = rel(&train_y_raw);
+    let valid_y = rel(&valid_y_raw);
+    for objective in [Objective::LambdaRank, Objective::RankXendcg] {
+        let rank_params = TrainParams {
+            objective,
+            num_boost_round: 12,
+            early_stopping_rounds: 5,
+            lambdarank_truncation_level: (objective == Objective::LambdaRank).then_some(30),
+            ..test_params()
+        };
+        let train_ds = Dataset::build_with_library(
+            &library,
+            &train_x,
+            &train_y,
+            None,
+            Some(&[100, 100, 100, 100]),
+            N_FEATURES,
+            &rank_params,
+            None,
+        )
+        .unwrap();
+        let valid_ds = Dataset::build_with_library(
+            &library,
+            &valid_x,
+            &valid_y,
+            None,
+            Some(&[100, 100]),
+            N_FEATURES,
+            &rank_params,
+            Some(&train_ds),
+        )
+        .unwrap();
+        for seed in [42, 1024, 2025] {
+            let mut p = rank_params.clone();
+            p.seed = seed;
+            let (booster, summary) =
+                Booster::train_on_datasets(train_ds.clone(), Some(valid_ds.clone()), &p, || false)
+                    .unwrap();
+            assert!(summary.best_iteration >= 1);
+            assert!(
+                summary
+                    .best_valid_loss
+                    .is_some_and(|v| v.is_finite() && v > 0.0)
+            );
+            let model_str = booster
+                .save_model_to_string(summary.best_iteration)
+                .unwrap();
+            let (reloaded, _) = Booster::load_from_string(&library, &model_str).unwrap();
+            let a = booster
+                .predict_row_major_f32(&valid_x, 200, N_FEATURES, summary.best_iteration)
+                .unwrap();
+            let b = reloaded
+                .predict_row_major_f32(&valid_x, 200, N_FEATURES, summary.best_iteration)
+                .unwrap();
+            assert_eq!(a, b);
+        }
+    }
+
+    // Invalid weights / groups rejected
+    assert!(
+        Dataset::build_with_library(
+            &library,
+            &train_x,
+            &train_y_raw,
+            Some(&vec![0.0; 400]),
+            None,
+            N_FEATURES,
+            &reg_params,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        Dataset::build_with_library(
+            &library,
+            &train_x,
+            &train_y,
+            None,
+            Some(&[100, 299]),
+            N_FEATURES,
+            &reg_params,
+            None,
+        )
+        .is_err()
+    );
+}

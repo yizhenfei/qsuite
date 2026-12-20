@@ -1539,6 +1539,8 @@ fn migrates_v4_and_archives_lgbm_factor() {
             iterations_run: 8,
             best_iteration: 4,
             best_valid_loss: Some(0.25),
+            neutralize_fallbacks: 0,
+            member_best_iterations: Vec::new(),
         }],
         feature_importance: vec![FeatureImportanceRow {
             active_folds: 1,
@@ -3717,6 +3719,7 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
             pred_end: "2025-01-03".parse().unwrap(),
             best_iteration: 3,
             model_str: text.into(),
+            members: Vec::new(),
         }]
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), text);

@@ -150,6 +150,8 @@ impl KernelSession<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
         check_stop(stop)?;
+        let earliest = fold_models.iter().map(|m| m.pred_start).min().unwrap();
+        let mut pred_engine = self.data.fork_admitted_session();
         let ctx = EvalContext::prepare(
             self.data,
             &eval,
@@ -164,18 +166,42 @@ impl KernelSession<'_> {
             || self.pool.effective_threads(),
             ExternalThreadLease::threads,
         );
-        let signals = predict_on_view_with_runtime(
-            ctx.0,
-            qsuite_combine::Projection {
-                preprocess: req.preprocess,
-                sampling: req.sampling,
-            },
-            &checked,
-            &fold_models,
-            self.lgbm_library_path,
-            Some(threads),
-            || stop.load(Ordering::Acquire),
-        )?;
+        let projection = qsuite_combine::Projection {
+            preprocess: req.preprocess,
+            sampling: req.sampling,
+            signal_ema_halflife: req.signal_ema_halflife,
+        };
+        let signals = if req.signal_ema_halflife.is_some()
+            && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
+        {
+            let mut pred_eval = eval.clone();
+            pred_eval.start = earliest;
+            let pred_ctx = EvalContext::prepare(
+                &mut pred_engine,
+                &pred_eval,
+                warmup,
+                qsuite_combine::combine_fields(&checked),
+            )?;
+            predict_on_view_with_runtime(
+                pred_ctx.0,
+                projection,
+                &checked,
+                &fold_models,
+                self.lgbm_library_path,
+                Some(threads),
+                || stop.load(Ordering::Acquire),
+            )?
+        } else {
+            predict_on_view_with_runtime(
+                ctx.0,
+                projection,
+                &checked,
+                &fold_models,
+                self.lgbm_library_path,
+                Some(threads),
+                || stop.load(Ordering::Acquire),
+            )?
+        };
         check_stop(stop)?;
         let values = signal_matrix(&ctx, signals);
         let report = ctx.evaluate_signal_matrix(&values, &req.factor_expr_hash, warmup, &eval)?;

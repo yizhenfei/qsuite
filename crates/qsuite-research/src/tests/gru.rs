@@ -207,6 +207,7 @@ fn gru_train_archive_replay_and_cancel() {
             factor_expr_hash: String::new(),
             preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsZscore,
             sampling: None,
+            signal_ema_halflife: None,
             inputs: vec![],
             fold_count: Some(3),
             model_sha256: "0".repeat(64),

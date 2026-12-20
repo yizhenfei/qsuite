@@ -463,6 +463,11 @@ impl ComputeRequest {
             }
             Self::RunCombine(b) => {
                 let step = b.combine_config.retrain_every.max(1);
+                let seeds = b
+                    .combine_config
+                    .ensemble_seeds
+                    .as_ref()
+                    .map_or(1, |s| s.len().max(1));
                 b.segment_end
                     .map(|end| {
                         let days = ((end.as_naive_date() - b.segment_start.as_naive_date())
@@ -473,6 +478,7 @@ impl ComputeRequest {
                         days.div_ceil(step).max(1)
                     })
                     .unwrap_or(1)
+                    .saturating_mul(seeds)
             }
             Self::RunGruTrain(b) => gru_training_units(&b.eval, &b.gru_config),
             Self::EvalLgbm(b) => b.fold_count.unwrap_or(1).max(1),
@@ -623,6 +629,8 @@ pub struct EvalLgbmRequest {
     pub preprocess: qsuite_combine::FeaturePreprocess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<qsuite_combine::Sampling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_ema_halflife: Option<f64>,
     pub inputs: Vec<WireCombineInputFactor>,
     pub fold_count: Option<usize>,
     pub model_sha256: String,
@@ -1179,6 +1187,8 @@ pub enum WireBacktestFactorSource {
         preprocess: FeaturePreprocess,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sampling: Option<qsuite_combine::Sampling>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal_ema_halflife: Option<f64>,
         train_universe: UniverseSpec,
         #[serde(with = "qsuite_eval::display_serde")]
         train_benchmark: SecurityId,
@@ -1286,6 +1296,7 @@ impl RunBacktestRequest {
             WireBacktestFactorSource::Lgbm {
                 preprocess,
                 sampling,
+                signal_ema_halflife,
                 train_universe,
                 train_benchmark,
                 train_min_list_days,
@@ -1299,6 +1310,9 @@ impl RunBacktestRequest {
                         &mut h,
                         serde_json::to_string(s).expect("sampling").as_bytes(),
                     );
+                }
+                if let Some(hl) = signal_ema_halflife {
+                    h.update(hl.to_bits().to_le_bytes());
                 }
                 feed(
                     &mut h,
@@ -1503,6 +1517,7 @@ fn gru_device_and_lightgbm_requirements() {
                 WireBacktestFactorSource::Lgbm {
                     preprocess: FeaturePreprocess::CsZscore,
                     sampling: None,
+                    signal_ema_halflife: None,
                     train_universe: eval.universe.clone(),
                     train_benchmark: eval.resolved_benchmark(),
                     train_min_list_days: 60,
@@ -1664,6 +1679,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
         source: WireBacktestFactorSource::Lgbm {
             preprocess: FeaturePreprocess::CsRank,
             sampling: None,
+            signal_ema_halflife: None,
             train_universe: UniverseSpec::AllStock,
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 60,
@@ -1692,6 +1708,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
         factor_expr_hash: "deadbeef".into(),
         preprocess: FeaturePreprocess::CsRank,
         sampling: None,
+        signal_ema_halflife: None,
         inputs: vec![],
         fold_count: None,
         model_sha256: lgbm_sha.clone(),
@@ -1774,6 +1791,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                     source: WireBacktestFactorSource::Lgbm {
                         preprocess: FeaturePreprocess::CsRank,
                         sampling: None,
+                        signal_ema_halflife: None,
                         train_universe: UniverseSpec::AllStock,
                         train_benchmark: "000300.SH".parse().unwrap(),
                         train_min_list_days: 60,

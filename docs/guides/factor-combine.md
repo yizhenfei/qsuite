@@ -43,3 +43,12 @@ qsuite backtest run --help
 回测时选择已编译的策略，按该策略声明的槽位传入 `--factor 槽位名=因子编号`。在相同样本段、成交价与费用下比较单因子基线和组合模型，保留样本外验收段。权重由服务端以 `model_blob_sha256` 引用 [CAS 对象](../design/storage-architecture.md)，客户端无需下载模型文件。
 
 截面统计、严格 `embargo` 折边界与基础可投资池（含 `cs_rank` 模型特征与标签保留 `[-0.5, 0.5]` 零中心）见[截面统计与滚动样本语义](../design/quantitative-sample-semantics.md)。
+
+训练配置 `combine_config`（支持 `--overrides` 平铺或嵌套传入）亦提供可选增强项：
+- `label_neutralize`：`none`（默认）、`sector`（申万一级行业去均值）、`sector_size`（行业哑变量 + 标准化 `log1p(circ_cap)` 残差）；
+- `sample_weight_mode`：`uniform`（默认）、`top_heavy`（按中性化后收益降序分位 `3 / 1.5 / 1` 加权，仅与回归/Huber 搭配）；
+- `lgbm.objective`：除 `regression`、`huber` 外支持 `lambdarank` 与 `rank_xendcg`（按日分组、0..=4 相关性等级、NDCG@30 早停，`lambdarank_truncation_level` 仅限 `lambdarank`）；
+- `ensemble_seeds`：1–8 个互异非负种子，每折复用同一对 `Dataset` 分桶，推理按成员截面百分位等权平均；
+- `signal_ema_halflife`：正有限半衰期（交易日），对日频截面秩分做严格因果 EMA 平滑，缺失日重置并跨折/留出段连续恢复。
+
+详见[组合模型标签中性化与排序集成](../design/combine-ranking-ensemble.md)。

@@ -240,6 +240,7 @@ pub fn lgbm_eval_request(
         factor_expr_hash,
         preprocess: spec.combine_config.preprocess,
         sampling: spec.combine_config.sampling(),
+        signal_ema_halflife: spec.combine_config.signal_ema_halflife,
         inputs,
         fold_count: None,
         model_sha256,

@@ -108,12 +108,14 @@ impl Sampling {
 pub struct Projection {
     pub preprocess: FeaturePreprocess,
     pub sampling: Option<Sampling>,
+    pub signal_ema_halflife: Option<f64>,
 }
 impl From<FeaturePreprocess> for Projection {
     fn from(preprocess: FeaturePreprocess) -> Self {
         Self {
             preprocess,
             sampling: None,
+            signal_ema_halflife: None,
         }
     }
 }

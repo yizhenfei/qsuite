@@ -3,21 +3,29 @@
 mod window;
 #[cfg(test)]
 use crate::FeaturePreprocess;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{collections::BTreeMap, ops::Range, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    path::Path,
+};
 use window::{Features, Samples, TrainingWindow};
 
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_data_engine::{DataEngine, DataRequest, DataView};
 use qsuite_eval::{EvalConfig, EvalConfigExt, EvalContext, NeutralizeMode, UniverseSpec};
-use qsuite_factor::{BuiltinField, CheckedFactor, FieldSet};
-use qsuite_factor::{FactorSpec, check_factor, evaluate_on_panel_from};
-use qsuite_lgbm::{Booster, ImportanceType, LgbmLibrary};
+use qsuite_factor::{
+    BuiltinField, CheckedFactor, FactorSpec, FieldSet, MISSING_GROUP, MarketPanel, RankSorter,
+    check_factor, evaluate_on_panel_from, stats,
+};
+use qsuite_lgbm::{Booster, Dataset, ImportanceType, LgbmLibrary};
 use sha2::{Digest, Sha256};
 
 use crate::{
     CombineConfig, CombineError, CombineFactorMeta, CombineInputFactor, CombineReport,
-    FeatureImportanceRow, FoldModelSnapshot, FoldSummary, LabelMode, WindowMode, preprocess,
+    FeatureImportanceRow, FoldMemberModel, FoldModelSnapshot, FoldSummary, LabelMode,
+    LabelNeutralize, SampleWeightMode, WindowMode, preprocess, validate_fold_models,
 };
 
 #[derive(Debug, Clone)]
@@ -43,6 +51,14 @@ pub struct Fold {
 pub fn combine_fields(checked: &[CheckedFactor]) -> FieldSet {
     let mut fields = FieldSet::from_batch(checked);
     fields.insert(BuiltinField::AdjVolume);
+    fields
+}
+
+pub fn combine_fields_for_config(checked: &[CheckedFactor], config: &CombineConfig) -> FieldSet {
+    let mut fields = combine_fields(checked);
+    if config.label_neutralize == LabelNeutralize::SectorSize {
+        fields.insert(BuiltinField::CircCap);
+    }
     fields
 }
 
@@ -172,6 +188,409 @@ fn forward_labels(
         );
     }
     labels
+}
+
+struct PreparedLabels {
+    labels: Vec<f32>,
+    weights: Option<Vec<f32>>,
+    fallbacks_per_row: Vec<usize>,
+}
+
+const MIN_NEUTRALIZE_SECTOR_SIZE: usize = 3;
+const MERGED_SECTOR_BUCKET: u16 = MISSING_GROUP;
+
+fn neutralize_day_returns(
+    items: &mut Vec<(usize, usize, f64)>,
+    panel: &MarketPanel,
+    abs_row: usize,
+    mode: LabelNeutralize,
+) -> usize {
+    if mode == LabelNeutralize::None || items.is_empty() {
+        return 0;
+    }
+    let circ_cap = if mode == LabelNeutralize::SectorSize {
+        panel.loaded.numeric.get(&BuiltinField::CircCap)
+    } else {
+        None
+    };
+    let mut kept: Vec<(usize, u16, f64, f64)> = Vec::with_capacity(items.len());
+    for &(out_idx, col, ret) in items.iter() {
+        let sector = *panel.sector_group.get(abs_row, col);
+        if sector == MISSING_GROUP {
+            continue;
+        }
+        let log_cap = if mode == LabelNeutralize::SectorSize {
+            let Some(caps) = circ_cap else {
+                continue;
+            };
+            let cap = *caps.get(abs_row, col);
+            if !cap.is_finite() || cap <= 0.0 {
+                continue;
+            }
+            cap.ln_1p()
+        } else {
+            0.0
+        };
+        kept.push((out_idx, sector, ret, log_cap));
+    }
+    items.clear();
+    if kept.is_empty() {
+        return 0;
+    }
+    let mut fallbacks = 0usize;
+    let total = kept.len();
+    let global_mean_r = kept.iter().map(|v| v.2).sum::<f64>() / total as f64;
+    if total < MIN_NEUTRALIZE_SECTOR_SIZE {
+        for (out_idx, _, ret, _) in kept {
+            items.push((out_idx, 0, ret - global_mean_r));
+        }
+        return 1;
+    }
+    let mut counts: HashMap<u16, usize> = HashMap::new();
+    for &(_, sector, _, _) in &kept {
+        *counts.entry(sector).or_default() += 1;
+    }
+    let mut merged_count = 0usize;
+    for (_, sector, _, _) in &mut kept {
+        if counts[sector] < MIN_NEUTRALIZE_SECTOR_SIZE {
+            *sector = MERGED_SECTOR_BUCKET;
+            merged_count += 1;
+        }
+    }
+    let use_global = merged_count > 0 && merged_count < MIN_NEUTRALIZE_SECTOR_SIZE;
+    if use_global {
+        fallbacks += 1;
+    }
+
+    let mut group_r_sum: HashMap<u16, f64> = HashMap::new();
+    let mut group_n: HashMap<u16, usize> = HashMap::new();
+    if !use_global {
+        for &(_, sector, ret, _) in &kept {
+            *group_r_sum.entry(sector).or_default() += ret;
+            *group_n.entry(sector).or_default() += 1;
+        }
+    }
+    let r_tilde: Vec<f64> = kept
+        .iter()
+        .map(|&(_, sector, ret, _)| {
+            if use_global {
+                ret - global_mean_r
+            } else {
+                ret - group_r_sum[&sector] / group_n[&sector] as f64
+            }
+        })
+        .collect();
+
+    if mode == LabelNeutralize::Sector {
+        for ((out_idx, _, _, _), r) in kept.into_iter().zip(r_tilde) {
+            items.push((out_idx, 0, r));
+        }
+        return fallbacks;
+    }
+
+    let (scale, mean_x, std_x) = stats::standardize_moments(kept.iter().map(|v| v.3));
+    if std_x * scale <= stats::STAT_EPSILON {
+        fallbacks += 1;
+        for ((out_idx, _, _, _), r) in kept.into_iter().zip(r_tilde) {
+            items.push((out_idx, 0, r));
+        }
+        return fallbacks;
+    }
+    let x_std: Vec<f64> = kept
+        .iter()
+        .map(|v| stats::apply_standardize(v.3, scale, mean_x, std_x))
+        .collect();
+    let global_mean_x = x_std.iter().sum::<f64>() / total as f64;
+    let mut group_x_sum: HashMap<u16, f64> = HashMap::new();
+    if !use_global {
+        for (&(_, sector, _, _), &xs) in kept.iter().zip(&x_std) {
+            *group_x_sum.entry(sector).or_default() += xs;
+        }
+    }
+    let x_tilde: Vec<f64> = kept
+        .iter()
+        .zip(&x_std)
+        .map(|(&(_, sector, _, _), &xs)| {
+            if use_global {
+                xs - global_mean_x
+            } else {
+                xs - group_x_sum[&sector] / group_n[&sector] as f64
+            }
+        })
+        .collect();
+    let denom = x_tilde.iter().map(|x| x * x).sum::<f64>();
+    if denom <= stats::STAT_EPSILON {
+        fallbacks += 1;
+        for ((out_idx, _, _, _), r) in kept.into_iter().zip(r_tilde) {
+            items.push((out_idx, 0, r));
+        }
+        return fallbacks;
+    }
+    let numer = x_tilde
+        .iter()
+        .zip(&r_tilde)
+        .map(|(x, r)| x * r)
+        .sum::<f64>();
+    let beta = numer / denom;
+    for (((out_idx, _, _, _), r), x) in kept.into_iter().zip(r_tilde).zip(x_tilde) {
+        items.push((out_idx, 0, r - beta * x));
+    }
+    fallbacks
+}
+
+fn top_heavy_weights(section: &[(usize, f64)]) -> Vec<f32> {
+    let n = section.len();
+    let mut weights = vec![1.0_f32; n];
+    if n == 0 {
+        return weights;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| section[b].1.total_cmp(&section[a].1).then(a.cmp(&b)));
+    let denom = 2.0 * n as f64;
+    let mut start = 0;
+    while start < n {
+        let mut end = start + 1;
+        while end < n && section[order[end]].1 == section[order[start]].1 {
+            end += 1;
+        }
+        let pct = (start + end) as f64 / denom;
+        let w = if pct < 0.1 {
+            3.0_f32
+        } else if pct < 0.3 {
+            1.5_f32
+        } else {
+            1.0_f32
+        };
+        for &pos in &order[start..end] {
+            weights[pos] = w;
+        }
+        start = end;
+    }
+    weights
+}
+
+fn discretize_ranking_grades(
+    section: &[(usize, f64)],
+    sorter: &mut RankSorter,
+) -> Option<Vec<f32>> {
+    let n = section.len();
+    if n < 2 {
+        return None;
+    }
+    let raw: Vec<f64> = section.iter().map(|&(_, v)| v).collect();
+    let mut order = Vec::with_capacity(n);
+    let mut grades = vec![0.0_f32; n];
+    let mut has_diff = false;
+    stats::rank_values_with_sorter(sorter, &raw, &mut order, |pos, unit_rank| {
+        let g = (unit_rank * 5.0).floor().min(4.0) as f32;
+        grades[pos] = g;
+    });
+    let first = grades[0];
+    for &g in &grades[1..] {
+        if g != first {
+            has_diff = true;
+            break;
+        }
+    }
+    has_diff.then_some(grades)
+}
+
+fn prepare_labels(
+    grid: &Samples,
+    panel: &MarketPanel,
+    prices: &[f64],
+    config: &CombineConfig,
+    pool: Option<&qsuite_data_engine::SamplePool>,
+    origin: usize,
+) -> PreparedLabels {
+    let is_ranking = config.lgbm.objective.is_ranking();
+    let use_weights = config.sample_weight_mode == SampleWeightMode::TopHeavy;
+    if config.label_neutralize == LabelNeutralize::None && !use_weights && !is_ranking {
+        return PreparedLabels {
+            labels: forward_labels(
+                grid,
+                prices,
+                config.label_horizon,
+                config.label_mode,
+                pool,
+                origin,
+            ),
+            weights: None,
+            fallbacks_per_row: vec![0; grid.rows],
+        };
+    }
+    let n = grid.securities;
+    let total_samples = grid.sample_cells.len();
+    let mut labels = vec![f32::NAN; total_samples];
+    let mut weights = use_weights.then(|| vec![1.0_f32; total_samples]);
+    let mut fallbacks_per_row = vec![0usize; grid.rows];
+    let mut items: Vec<(usize, usize, f64)> = Vec::with_capacity(n);
+    let mut section: Vec<(usize, f64)> = Vec::with_capacity(n);
+    let mut sorter = RankSorter::default();
+    let horizon = config.label_horizon;
+
+    for row in 0..grid.rows.saturating_sub(1 + horizon) {
+        items.clear();
+        for sample in grid.samples(row..row + 1) {
+            let cell = grid.sample_cells[sample];
+            if let Some(p) = pool
+                && !p.label(origin * n + cell)
+            {
+                continue;
+            }
+            let col = cell % n;
+            let start = prices[(row + 1) * n + col];
+            let end = prices[(row + 1 + horizon) * n + col];
+            if start.is_finite() && start > 0.0 && end.is_finite() && end > 0.0 {
+                let ret = end / start - 1.0;
+                if ret.is_finite() {
+                    items.push((sample, col, ret));
+                }
+            }
+        }
+        if pool.is_some() && items.len() < 50 {
+            continue;
+        }
+        fallbacks_per_row[row] =
+            neutralize_day_returns(&mut items, panel, origin + row, config.label_neutralize);
+        if pool.is_some() && items.len() < 50 {
+            continue;
+        }
+        if items.is_empty() {
+            continue;
+        }
+        section.clear();
+        section.extend(items.iter().map(|&(sample, _, val)| (sample, val)));
+        if is_ranking {
+            let Some(grades) = discretize_ranking_grades(&section, &mut sorter) else {
+                continue;
+            };
+            for (&(sample, _), g) in section.iter().zip(grades) {
+                labels[sample] = g;
+            }
+        } else {
+            let day_weights = use_weights.then(|| top_heavy_weights(&section));
+            match config.label_mode {
+                LabelMode::ExcessReturn => {
+                    let count = section.len() as f64;
+                    let mean = section.iter().map(|&(_, ret)| ret / count).sum::<f64>();
+                    for (_, ret) in &mut section {
+                        *ret -= mean;
+                    }
+                }
+                LabelMode::CsRank if section.len() >= 2 => preprocess::rank(&mut section),
+                LabelMode::CsRank => continue,
+            }
+            for (idx, &(sample, value)) in section.iter().enumerate() {
+                labels[sample] = finite_f32(value);
+                if let (Some(dw), Some(ws)) = (&day_weights, weights.as_mut()) {
+                    ws[sample] = dw[idx];
+                }
+            }
+        }
+    }
+    PreparedLabels {
+        labels,
+        weights,
+        fallbacks_per_row,
+    }
+}
+
+struct SignalEma {
+    alpha: f64,
+    state: Vec<Option<f64>>,
+}
+
+impl SignalEma {
+    fn new(securities: usize, halflife: f64) -> Self {
+        let alpha = 1.0 - 2.0_f64.powf(-1.0 / halflife);
+        Self {
+            alpha,
+            state: vec![None; securities],
+        }
+    }
+
+    fn step_day(&mut self, scores: &mut [f64]) {
+        debug_assert_eq!(scores.len(), self.state.len());
+        let alpha = self.alpha;
+        let decay = 1.0 - alpha;
+        for (slot, val) in self.state.iter_mut().zip(scores.iter_mut()) {
+            if val.is_finite() {
+                let next = match *slot {
+                    Some(prev) => alpha * *val + decay * prev,
+                    None => *val,
+                };
+                *slot = Some(next);
+                *val = next;
+            } else {
+                *slot = None;
+                *val = f64::NAN;
+            }
+        }
+    }
+}
+
+fn rank_into_unit(
+    values: &[f64],
+    sorter: &mut RankSorter,
+    order: &mut Vec<usize>,
+    out: &mut [f64],
+) {
+    let n = values.len();
+    if n == 1 {
+        out[0] = 0.5;
+        return;
+    }
+    stats::rank_values_with_sorter(sorter, values, order, |pos, r| out[pos] = r);
+}
+
+fn fuse_day_members(
+    member_scores: &[Vec<f64>],
+    active_positions: &[usize],
+    securities: usize,
+    use_unit_rank: bool,
+    sorter: &mut RankSorter,
+    order: &mut Vec<usize>,
+    out_row: &mut [f64],
+) {
+    out_row.fill(f64::NAN);
+    let k = member_scores.len();
+    if k == 0 || active_positions.is_empty() {
+        return;
+    }
+    if k == 1 && !use_unit_rank {
+        for &col in active_positions {
+            let v = member_scores[0][col];
+            if v.is_finite() {
+                out_row[col] = v;
+            }
+        }
+        return;
+    }
+    let valid_cols: Vec<usize> = active_positions
+        .iter()
+        .copied()
+        .filter(|&col| col < securities && member_scores.iter().all(|m| m[col].is_finite()))
+        .collect();
+    let m = valid_cols.len();
+    if m == 0 {
+        return;
+    }
+    let mut vals = Vec::with_capacity(m);
+    let mut ranked = vec![0.0_f64; m];
+    let mut accum = vec![0.0_f64; m];
+    for scores in member_scores {
+        vals.clear();
+        vals.extend(valid_cols.iter().map(|&col| scores[col]));
+        rank_into_unit(&vals, sorter, order, &mut ranked);
+        for (a, &r) in accum.iter_mut().zip(&ranked) {
+            *a += r;
+        }
+    }
+    let inv_k = 1.0 / k as f64;
+    for (&col, sum) in valid_cols.iter().zip(accum) {
+        out_row[col] = sum * inv_k;
+    }
 }
 
 fn combo_hash(
@@ -416,7 +835,10 @@ fn run_inner<L>(
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
         CombineError::InvalidConfig("total warmup exceeds the supported range".into())
     })?;
-    let mut request = eval_config.data_request(total_warmup, combine_fields(&checked))?;
+    let mut request = eval_config.data_request(
+        total_warmup,
+        combine_fields_for_config(&checked, combine_config),
+    )?;
     request
         .sim_context
         .as_mut()
@@ -496,14 +918,17 @@ fn run_inner<L>(
         });
     }
 
-    let labels = forward_labels(
+    let prepared = prepare_labels(
         &features.layout,
+        panel,
         &ctx.price_history,
-        combine_config.label_horizon,
-        combine_config.label_mode,
+        combine_config,
         pool.as_ref(),
         feature_start_idx,
     );
+    let labels = prepared.labels;
+    let weights = prepared.weights;
+    let fallbacks_per_row = prepared.fallbacks_per_row;
     let usable: Vec<_> = if pool.is_some() {
         (0..features.layout.rows)
             .map(|day| {
@@ -520,12 +945,14 @@ fn run_inner<L>(
     let mut window = TrainingWindow::new_with_admission(
         &features.layout,
         &labels,
+        weights.as_deref(),
         &scheduled,
         inputs.len(),
         max_in_memory_bytes,
         scratch,
     )?;
     drop(labels);
+    drop(weights);
     if window.on_disk()
         && let Some(callback) = &mut on_progress
     {
@@ -565,80 +992,226 @@ fn run_inner<L>(
     let mut folds = Vec::new();
     let mut fold_models = Vec::new();
     let library = LgbmLibrary::load(library_path)?;
+    let seeds = combine_config.resolved_seeds()?;
+    let is_ranking = combine_config.lgbm.objective.is_ranking();
+    let is_ensemble = seeds.len() > 1;
+    let use_unit_rank = is_ensemble || combine_config.signal_ema_halflife.is_some();
+    let mut ema = combine_config
+        .signal_ema_halflife
+        .map(|h| SignalEma::new(n, h));
+    let mut rank_sorter = RankSorter::default();
+    let mut rank_order = Vec::new();
 
     for (fold_index, fold) in scheduled.into_iter().enumerate() {
         check_stop()?;
-        let (train_x, train_y) =
-            window.dataset(fold.train.clone(), fold_index, "training", &stopped)?;
-        let train_samples = train_y.len();
-        let mut valid_samples = 0;
         let feature_count = inputs.len();
-        let (booster, summary) = Booster::train_owned_with_cancellation(
+        let (train_x, train_y, train_w, train_g) = window.dataset_bundle(
+            fold.train.clone(),
+            fold_index,
+            "training",
+            is_ranking,
+            &stopped,
+        )?;
+        let train_samples = train_y.len();
+        let train_ds = Dataset::build_with_library(
             &library,
-            train_x,
-            train_y,
-            || {
-                let valid = fold
-                    .valid
-                    .as_ref()
-                    .map(|rows| window.dataset(rows.clone(), fold_index, "validation", &stopped))
-                    .transpose()?;
-                valid_samples = valid.as_ref().map_or(0, |(_, y)| y.len());
-                Ok(valid)
-            },
+            &train_x,
+            &train_y,
+            train_w.as_deref(),
+            train_g.as_deref(),
             feature_count,
             &params,
-            &stopped,
-        )
-        .map_err(|error| match error {
-            CombineError::Lgbm(qsuite_lgbm::LgbmError::Cancelled) => CombineError::Cancelled,
-            other => other,
-        })?;
-        let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
-        let split = booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
-        for ((row, gain), split) in feature_importance.iter_mut().zip(gain).zip(split) {
-            row.active_folds += usize::from(gain > 0.0);
-            row.gain += gain;
-            row.split += split;
+            None,
+        )?;
+        drop(train_x);
+        drop(train_y);
+        drop(train_w);
+        drop(train_g);
+        check_stop()?;
+        let (valid_ds, valid_samples) = if let Some(valid_rows) = fold.valid.as_ref() {
+            let (vx, vy, vw, vg) = window.dataset_bundle(
+                valid_rows.clone(),
+                fold_index,
+                "validation",
+                is_ranking,
+                &stopped,
+            )?;
+            let vcount = vy.len();
+            let ds = Dataset::build_with_library(
+                &library,
+                &vx,
+                &vy,
+                vw.as_deref(),
+                vg.as_deref(),
+                feature_count,
+                &params,
+                Some(&train_ds),
+            )?;
+            drop(vx);
+            drop(vy);
+            drop(vw);
+            drop(vg);
+            (Some(ds), vcount)
+        } else {
+            (None, 0)
+        };
+        let mut fold_gain = vec![0.0_f64; feature_count];
+        let mut fold_split = vec![0.0_f64; feature_count];
+        let mut member_models = Vec::with_capacity(seeds.len());
+        let mut member_best_iterations = Vec::with_capacity(seeds.len());
+        let mut first_iterations_run = 0usize;
+        let mut first_best_valid_loss = None;
+        for (member_idx, &seed) in seeds.iter().enumerate() {
+            check_stop()?;
+            let mut member_params = params.clone();
+            member_params.seed = seed;
+            let (booster, summary) = Booster::train_on_datasets(
+                Rc::clone(&train_ds),
+                valid_ds.clone(),
+                &member_params,
+                &stopped,
+            )
+            .map_err(|error| match error {
+                qsuite_lgbm::LgbmError::Cancelled => CombineError::Cancelled,
+                other => CombineError::Lgbm(other),
+            })?;
+            let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
+            let split =
+                booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
+            for ((fg, g), (fs, s)) in fold_gain
+                .iter_mut()
+                .zip(gain)
+                .zip(fold_split.iter_mut().zip(split))
+            {
+                *fg += g;
+                *fs += s;
+            }
+            let model_str = booster.save_model_to_string(summary.best_iteration)?;
+            drop(booster);
+            if member_idx == 0 {
+                first_iterations_run = summary.iterations_run;
+                first_best_valid_loss = summary.best_valid_loss;
+            }
+            member_best_iterations.push(summary.best_iteration);
+            member_models.push(FoldMemberModel {
+                seed,
+                best_iteration: summary.best_iteration,
+                model_str,
+            });
         }
-        let model_str = booster.save_model_to_string(summary.best_iteration)?;
-        drop(booster);
-        let (archived, _) = Booster::load_from_string(&library, &model_str)?;
+        drop(train_ds);
+        drop(valid_ds);
+        let inv_seeds = 1.0 / seeds.len() as f64;
+        for ((row, &gain), &split) in feature_importance
+            .iter_mut()
+            .zip(&fold_gain)
+            .zip(&fold_split)
+        {
+            row.active_folds += usize::from(gain > 0.0);
+            row.gain += gain * inv_seeds;
+            row.split += split * inv_seeds;
+        }
+        let archived: Vec<(usize, Booster)> = member_models
+            .iter()
+            .map(|m| {
+                let (b, _) = Booster::load_from_string(&library, &m.model_str)?;
+                Ok::<_, CombineError>((m.best_iteration, b))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut pred_samples_len = 0;
+        let mut member_rows: Vec<Vec<f64>> =
+            (0..archived.len()).map(|_| vec![f64::NAN; n]).collect();
+        let mut active_cols = Vec::with_capacity(n);
+        let mut fused_row = vec![f64::NAN; n];
         while features.next < fold.pred.end {
             let block = features.advance(fold.pred.end, Some(&mut window), &stopped)?;
             let samples = block.samples.clone();
-            let predictions = archived.predict_row_major_f32_with_threads(
-                &block.matrix(samples.clone()),
-                samples.len(),
-                feature_count,
-                summary.best_iteration,
-                Some(threads),
-            )?;
-            check_stop()?;
-            for (&cell, prediction) in features.layout.sample_cells[samples]
-                .iter()
-                .zip(predictions)
-            {
-                if pool
-                    .as_ref()
-                    .is_none_or(|p| p.predicts(cell + feature_start_idx * n))
-                {
-                    oos_signal[cell - oos_offset] = prediction;
-                    pred_samples_len += 1;
+            let matrix = block.matrix(samples.clone());
+            let mut all_preds = Vec::with_capacity(archived.len());
+            for &(iter, ref booster) in &archived {
+                all_preds.push(booster.predict_row_major_f32_with_threads(
+                    &matrix,
+                    samples.len(),
+                    feature_count,
+                    iter,
+                    Some(threads),
+                )?);
+                check_stop()?;
+            }
+            let mut offset = 0usize;
+            for r in block.rows.clone() {
+                let day_samples = features.layout.samples(r..r + 1);
+                let len = day_samples.len();
+                for mr in &mut member_rows {
+                    mr.fill(f64::NAN);
+                }
+                active_cols.clear();
+                for (local, &cell) in features.layout.sample_cells[day_samples].iter().enumerate() {
+                    let col = cell % n;
+                    if pool
+                        .as_ref()
+                        .is_none_or(|p| p.predicts(cell + feature_start_idx * n))
+                    {
+                        active_cols.push(col);
+                        for (m_idx, preds) in all_preds.iter().enumerate() {
+                            member_rows[m_idx][col] = preds[offset + local];
+                        }
+                    }
+                }
+                offset += len;
+                fuse_day_members(
+                    &member_rows,
+                    &active_cols,
+                    n,
+                    use_unit_rank,
+                    &mut rank_sorter,
+                    &mut rank_order,
+                    &mut fused_row,
+                );
+                if let Some(ema_state) = ema.as_mut() {
+                    ema_state.step_day(&mut fused_row);
+                }
+                let day_offset = r * n - oos_offset;
+                for col in 0..n {
+                    let val = fused_row[col];
+                    if val.is_finite() {
+                        oos_signal[day_offset + col] = val;
+                        pred_samples_len += 1;
+                    }
                 }
             }
         }
         drop(archived);
         let pred_start = dates[fold.pred.start];
         let pred_end = dates[fold.pred.end - 1];
-        fold_models.push(FoldModelSnapshot {
-            fold_index,
-            pred_start,
-            pred_end,
-            best_iteration: summary.best_iteration,
-            model_str,
-        });
+        let first_best_iter = member_best_iterations[0];
+        let snapshot = if is_ensemble {
+            FoldModelSnapshot {
+                fold_index,
+                pred_start,
+                pred_end,
+                best_iteration: first_best_iter,
+                model_str: String::new(),
+                members: member_models,
+            }
+        } else {
+            let only = member_models.pop().expect("single seed member");
+            FoldModelSnapshot {
+                fold_index,
+                pred_start,
+                pred_end,
+                best_iteration: only.best_iteration,
+                model_str: only.model_str,
+                members: Vec::new(),
+            }
+        };
+        fold_models.push(snapshot);
+        let neutralize_fallbacks: usize = fold
+            .train
+            .clone()
+            .chain(fold.valid.clone().into_iter().flatten())
+            .map(|r| fallbacks_per_row[r])
+            .sum();
         let fold_summary = FoldSummary {
             fold_index,
             train_start: dates[fold.train.start],
@@ -658,9 +1231,15 @@ fn run_inner<L>(
                     &usable,
                 )
             }),
-            iterations_run: summary.iterations_run,
-            best_iteration: summary.best_iteration,
-            best_valid_loss: summary.best_valid_loss,
+            iterations_run: first_iterations_run,
+            best_iteration: first_best_iter,
+            best_valid_loss: first_best_valid_loss,
+            neutralize_fallbacks,
+            member_best_iterations: if is_ensemble {
+                member_best_iterations
+            } else {
+                Vec::new()
+            },
         };
         if let Some(callback) = on_fold.as_mut() {
             callback(CombineFoldProgress {
@@ -676,7 +1255,7 @@ fn run_inner<L>(
                 total_folds,
                 line: format!(
                     "Fold {done_folds}/{total_folds}  {pred_start}..{pred_end}  best_iteration={}  train_samples={train_samples} valid_samples={valid_samples} {}\n",
-                    summary.best_iteration,
+                    first_best_iter,
                     fold_summary
                         .pool
                         .as_ref()
@@ -858,8 +1437,15 @@ fn predict_combo_signals_impl(
         .map(|factor| factor.warmup_days)
         .max()
         .unwrap_or(0);
+    let projection: crate::Projection = preprocess.into();
+    let earliest_model = fold_models.iter().map(|m| m.pred_start).min().unwrap();
+    let extend_for_ema = projection.signal_ema_halflife.is_some() && earliest_model < start;
     let view = store.prepare(&DataRequest {
-        eval_start: start,
+        eval_start: if extend_for_ema {
+            earliest_model
+        } else {
+            start
+        },
         eval_end: Some(end),
         warmup_days: warmup,
         universe: universe.clone(),
@@ -868,15 +1454,25 @@ fn predict_combo_signals_impl(
         fields: combine_fields(&checked),
         sim_context: None,
     })?;
-    predict_on_view_with_runtime(
+    let target_first = if extend_for_ema {
+        let idx = view.panel_view().dates.partition_point(|&d| d < start);
+        view.panel_view().dates.get(idx.saturating_sub(1)).copied()
+    } else {
+        None
+    };
+    let mut signals = predict_on_view_with_runtime(
         view,
-        preprocess,
+        projection,
         &checked,
         fold_models,
         library_path,
         compute_threads,
         || stop.load(Ordering::Acquire),
-    )
+    )?;
+    if let Some(first_date) = target_first {
+        signals.retain(|&date, _| date >= first_date);
+    }
+    Ok(signals)
 }
 pub fn predict_on_view(
     view: &DataView,
@@ -959,13 +1555,30 @@ pub fn predict_on_view_with_progress(
         threads,
         pool.as_ref(),
     )?;
+    validate_fold_models(fold_models)?;
     let mut models: Vec<_> = fold_models.iter().collect();
     models.sort_by_key(|model| model.pred_start);
     let folds: Vec<_> = models
         .iter()
         .map(|model| (model.pred_start, model.pred_end))
         .collect();
-    let mut boosters: Vec<Option<Booster>> = Vec::with_capacity(models.len());
+    let is_ensemble = !models[0].members.is_empty();
+    let use_unit_rank = is_ensemble || projection.signal_ema_halflife.is_some();
+    let n = panel.securities.len();
+    let mut ema = projection.signal_ema_halflife.map(|h| SignalEma::new(n, h));
+    let ema_start = if ema.is_some() && dates.iter().any(|&d| d >= models[0].pred_start) {
+        Some(models[0].pred_start)
+    } else {
+        None
+    };
+    let mut rank_sorter = RankSorter::default();
+    let mut rank_order = Vec::new();
+    let mut member_rows: Vec<Vec<f64>> = (0..models[0].member_models().len())
+        .map(|_| vec![f64::NAN; n])
+        .collect();
+    let mut active_cols = Vec::with_capacity(n);
+    let mut fused_row = vec![f64::NAN; n];
+    let mut boosters: Vec<Option<Vec<(usize, Booster)>>> = Vec::with_capacity(models.len());
     boosters.resize_with(models.len(), || None);
     let mut signals = BTreeMap::new();
     while features.next < dates.len() {
@@ -974,6 +1587,12 @@ pub fn predict_on_view_with_progress(
         while r < block.rows.end {
             check_stop(&stopped)?;
             if features.layout.samples(r..r + 1).is_empty() {
+                if let Some(ema_state) = ema.as_mut()
+                    && ema_start.is_none_or(|s| dates[r] >= s)
+                {
+                    fused_row.fill(f64::NAN);
+                    ema_state.step_day(&mut fused_row);
+                }
                 signals.insert(dates[r], Vec::new());
                 r += 1;
                 continue;
@@ -985,41 +1604,80 @@ pub fn predict_on_view_with_progress(
             }
             let batch_samples = features.layout.samples(r..r_end);
             let snapshot = models[fold_idx];
-            let booster = match &mut boosters[fold_idx] {
-                Some(booster) => booster,
-                slot => slot.insert(Booster::load_from_string(&library, &snapshot.model_str)?.0),
+            let member_boosters = match &mut boosters[fold_idx] {
+                Some(list) => list,
+                slot => {
+                    let loaded = snapshot
+                        .member_models()
+                        .into_iter()
+                        .map(|(_, best_iter, model_str)| {
+                            let (b, _) = Booster::load_from_string(&library, model_str)?;
+                            Ok::<_, CombineError>((best_iter, b))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    slot.insert(loaded)
+                }
             };
-            let scores = booster.predict_row_major_f32_with_threads(
-                &block.matrix(batch_samples.clone()),
-                batch_samples.len(),
-                checked.len(),
-                snapshot.best_iteration,
-                Some(threads),
-            )?;
+            let matrix = block.matrix(batch_samples.clone());
+            let mut all_scores = Vec::with_capacity(member_boosters.len());
+            for &(best_iter, ref booster) in member_boosters.iter() {
+                all_scores.push(booster.predict_row_major_f32_with_threads(
+                    &matrix,
+                    batch_samples.len(),
+                    checked.len(),
+                    best_iter,
+                    Some(threads),
+                )?);
+                check_stop(&stopped)?;
+            }
             let mut offset = 0usize;
             for (row, &date) in dates.iter().enumerate().take(r_end).skip(r) {
                 let day_samples = features.layout.samples(row..row + 1);
                 let len = day_samples.len();
                 let daily = if len == 0 {
+                    if let Some(ema_state) = ema.as_mut()
+                        && ema_start.is_none_or(|s| date >= s)
+                    {
+                        fused_row.fill(f64::NAN);
+                        ema_state.step_day(&mut fused_row);
+                    }
                     Vec::new()
                 } else {
-                    let row_scores = &scores[offset..offset + len];
+                    for mr in &mut member_rows {
+                        mr.fill(f64::NAN);
+                    }
+                    active_cols.clear();
+                    for (local, &cell) in
+                        features.layout.sample_cells[day_samples].iter().enumerate()
+                    {
+                        let col = cell % n;
+                        if pool.as_ref().is_none_or(|p| p.predicts(cell + first * n)) {
+                            active_cols.push(col);
+                            for (m_idx, scores) in all_scores.iter().enumerate() {
+                                member_rows[m_idx][col] = scores[offset + local];
+                            }
+                        }
+                    }
                     offset += len;
-                    features.layout.sample_cells[day_samples]
-                        .iter()
-                        .copied()
-                        .zip(row_scores.iter().copied())
-                        .filter(|(cell, score)| {
-                            score.is_finite()
-                                && pool.as_ref().is_none_or(|p| {
-                                    p.predicts(*cell + first * features.layout.securities)
-                                })
-                        })
-                        .map(|(cell, score)| {
-                            (
-                                panel.securities[cell % features.layout.securities].security_id,
-                                score,
-                            )
+                    fuse_day_members(
+                        &member_rows,
+                        &active_cols,
+                        n,
+                        use_unit_rank,
+                        &mut rank_sorter,
+                        &mut rank_order,
+                        &mut fused_row,
+                    );
+                    if let Some(ema_state) = ema.as_mut()
+                        && ema_start.is_none_or(|s| date >= s)
+                    {
+                        ema_state.step_day(&mut fused_row);
+                    }
+                    (0..n)
+                        .filter_map(|col| {
+                            let val = fused_row[col];
+                            val.is_finite()
+                                .then_some((panel.securities[col].security_id, val))
                         })
                         .collect()
                 };
@@ -1575,6 +2233,7 @@ fn predict_combo_signals_with_threads_validates_before_prepare() {
         pred_end: end,
         best_iteration: 1,
         model_str: String::new(),
+        members: Vec::new(),
     }];
 
     // Pre-cancelled stops before DataEngine::prepare (which would return Store/ManifestNotFound).
@@ -1632,4 +2291,178 @@ fn predict_combo_signals_with_threads_validates_before_prepare() {
     )
     .unwrap_err();
     assert!(matches!(err, CombineError::InvalidConfig(_)), "got {err:?}");
+}
+
+#[test]
+fn sector_and_sector_size_neutralize_matches_ols_and_tracks_fallbacks() {
+    use qsuite_core::{Board, RiskStatus, SecurityInfo, TradeStatus};
+    use qsuite_factor::{ColumnBuffer, LoadedColumns};
+
+    let d0: TradeDate = "2024-01-02".parse().unwrap();
+    let n = 10usize;
+    let securities: Vec<_> = (0..n as u32)
+        .map(|i| {
+            SecurityInfo::stock(
+                format!("6000{i:02}.SH").parse().unwrap(),
+                Board::Main,
+                "S",
+                d0,
+                None,
+            )
+            .unwrap()
+        })
+        .collect();
+    // 3 sectors: 0 (4 stocks), 1 (4 stocks), 2 (2 stocks -> merged with sector 2 fallback -> global)
+    let sectors = [0u16, 0, 0, 0, 1, 1, 1, 1, 2, 2];
+    let caps = [10.0, 20.0, 40.0, 80.0, 15.0, 30.0, 60.0, 120.0, 25.0, 50.0];
+    let raw_ret = [0.01, 0.03, 0.02, 0.06, -0.02, 0.00, 0.01, 0.05, 0.04, 0.02];
+    let mut numeric = HashMap::new();
+    numeric.insert(
+        BuiltinField::CircCap,
+        ColumnBuffer::contiguous(caps.to_vec(), n),
+    );
+    let panel = MarketPanel {
+        calendar_offset: 0,
+        loaded: LoadedColumns {
+            numeric,
+            boolean: HashMap::new(),
+        },
+        dates: vec![d0],
+        eval_start_idx: 0,
+        latest_trade_date: d0,
+        securities,
+        adj_factor: ColumnBuffer::contiguous(vec![1.0; n], n),
+        trade_status: ColumnBuffer::contiguous(vec![Some(TradeStatus::Trading); n], n),
+        risk_status: ColumnBuffer::contiguous(vec![Some(RiskStatus::Normal); n], n),
+        sector_group: ColumnBuffer::contiguous(sectors.to_vec(), n),
+        industry_group: ColumnBuffer::contiguous(vec![0; n], n),
+        subindustry_group: ColumnBuffer::contiguous(vec![0; n], n),
+    };
+
+    // Case 1: Only sectors 0 and 1 (each size 4 >= 3) -> 0 fallbacks, exact OLS match
+    let mut items_sec: Vec<_> = (0..8).map(|i| (i, i, raw_ret[i])).collect();
+    let fb = neutralize_day_returns(&mut items_sec, &panel, 0, LabelNeutralize::Sector);
+    assert_eq!(fb, 0);
+    let m0 = raw_ret[..4].iter().sum::<f64>() / 4.0;
+    let m1 = raw_ret[4..8].iter().sum::<f64>() / 4.0;
+    for &(i, _, r) in &items_sec {
+        let exp = raw_ret[i] - if i < 4 { m0 } else { m1 };
+        assert!((r - exp).abs() < 1e-12);
+    }
+
+    // SectorSize: residuals orthogonal to sector indicators and log1p(circ_cap)
+    let mut items_ss: Vec<_> = (0..8).map(|i| (i, i, raw_ret[i])).collect();
+    let fb = neutralize_day_returns(&mut items_ss, &panel, 0, LabelNeutralize::SectorSize);
+    assert_eq!(fb, 0);
+    let s0: f64 = items_ss[..4].iter().map(|v| v.2).sum();
+    let s1: f64 = items_ss[4..8].iter().map(|v| v.2).sum();
+    assert!(s0.abs() < 1e-12);
+    assert!(s1.abs() < 1e-12);
+    let dot_cap: f64 = items_ss.iter().map(|&(i, _, r)| r * caps[i].ln_1p()).sum();
+    assert!(dot_cap.abs() < 1e-12);
+
+    // Case 2: Sector 2 has only 2 stocks -> merged bucket < 3 -> global fallback counted
+    let mut items_fb: Vec<_> = (0..10).map(|i| (i, i, raw_ret[i])).collect();
+    let fb = neutralize_day_returns(&mut items_fb, &panel, 0, LabelNeutralize::Sector);
+    assert_eq!(fb, 1);
+    let mg = raw_ret.iter().sum::<f64>() / 10.0;
+    for &(i, _, r) in &items_fb {
+        assert!((r - (raw_ret[i] - mg)).abs() < 1e-12);
+    }
+
+    // Case 3: Constant CircCap -> zero variance fallback counted
+    let mut flat_panel = panel.clone();
+    flat_panel.loaded.numeric.insert(
+        BuiltinField::CircCap,
+        ColumnBuffer::contiguous(vec![100.0; n], n),
+    );
+    let mut items_flat: Vec<_> = (0..8).map(|i| (i, i, raw_ret[i])).collect();
+    let fb = neutralize_day_returns(&mut items_flat, &flat_panel, 0, LabelNeutralize::SectorSize);
+    assert_eq!(fb, 1);
+}
+
+#[test]
+fn top_heavy_weights_and_ranking_grades_handle_ties_and_degeneracy() {
+    // 10 items sorted descending: 0 is top 10% (pct=0.05 -> 3.0), 1 & 2 tied (pct=0.20 -> 1.5), rest 1.0
+    let section: Vec<(usize, f64)> = [10.0, 8.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0]
+        .into_iter()
+        .enumerate()
+        .collect();
+    let w = top_heavy_weights(&section);
+    assert_eq!(w, [3.0, 1.5, 1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+
+    let mut sorter = RankSorter::default();
+    let grades = discretize_ranking_grades(&section, &mut sorter).unwrap();
+    assert_eq!(grades[0], 4.0);
+    assert_eq!(grades[9], 0.0);
+    assert!(grades.iter().all(|&g| (0.0..=4.0).contains(&g)));
+
+    // Degenerate all-equal section skipped
+    let flat: Vec<(usize, f64)> = vec![(0, 1.0), (1, 1.0), (2, 1.0)];
+    assert!(discretize_ranking_grades(&flat, &mut sorter).is_none());
+}
+
+#[test]
+fn signal_ema_resets_on_missing_and_reduces_alternating_turnover() {
+    let mut ema = SignalEma::new(1, 2.0);
+    let mut raw_tv = 0.0_f64;
+    let mut ema_tv = 0.0_f64;
+    let mut prev_raw: Option<f64> = None;
+    let mut prev_ema: Option<f64> = None;
+    for t in 0..80 {
+        let r: f64 = if t % 2 == 0 { 1.0 } else { -1.0 };
+        let mut s = [r];
+        ema.step_day(&mut s);
+        if let Some(pr) = prev_raw {
+            raw_tv += (r - pr).abs();
+        }
+        if let Some(pe) = prev_ema {
+            ema_tv += (s[0] - pe).abs();
+        }
+        prev_raw = Some(r);
+        prev_ema = Some(s[0]);
+    }
+    assert_eq!(raw_tv, 158.0);
+    assert!(ema_tv < raw_tv * 0.25, "ema_tv={ema_tv} raw_tv={raw_tv}");
+
+    // Missing day outputs NaN and resets state so next valid day starts fresh
+    let mut gap = [f64::NAN];
+    ema.step_day(&mut gap);
+    assert!(gap[0].is_nan());
+    let mut resume = [0.75];
+    ema.step_day(&mut resume);
+    assert_eq!(resume[0], 0.75);
+}
+
+#[test]
+fn fuse_day_members_drops_incomplete_members_and_preserves_single_seed_raw() {
+    let mut sorter = RankSorter::default();
+    let mut order = Vec::new();
+    let mut out = vec![f64::NAN; 3];
+
+    // Single seed without EMA preserves raw values verbatim
+    fuse_day_members(
+        &[vec![10.0, 20.0, 30.0]],
+        &[0, 1, 2],
+        3,
+        false,
+        &mut sorter,
+        &mut order,
+        &mut out,
+    );
+    assert_eq!(out, [10.0, 20.0, 30.0]);
+
+    // Multi-seed drops col 1 where second member is NaN (never shrinks denominator)
+    fuse_day_members(
+        &[vec![1.0, 2.0, 3.0], vec![10.0, f64::NAN, 5.0]],
+        &[0, 1, 2],
+        3,
+        true,
+        &mut sorter,
+        &mut order,
+        &mut out,
+    );
+    assert_eq!(out[0], 0.5);
+    assert!(out[1].is_nan());
+    assert_eq!(out[2], 0.5);
 }

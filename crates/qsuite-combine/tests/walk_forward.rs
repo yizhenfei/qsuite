@@ -691,3 +691,170 @@ fn same_day_revision_invalidates_all_four_persistent_hashes() {
     assert_ne!(combo1, combo2);
     assert_ne!(gru1, gru2);
 }
+
+#[test]
+fn sector_size_top_heavy_multiseed_ema_and_holdout_replay_match_and_stay_causal() {
+    use qsuite_combine::{
+        LabelNeutralize, SampleWeightMode, decode_fold_models_blob, encode_fold_models_blob,
+    };
+    use qsuite_core::SecurityIndustry;
+    use qsuite_data_engine::DataEngine;
+
+    let publish_industries = |store: &qsuite_store::DataStore, dates: &[qsuite_core::TradeDate]| {
+        let industries: Vec<_> = (0..100u32)
+            .map(|i| SecurityIndustry {
+                security_id: format!("6000{i:02}.SH").parse().unwrap(),
+                sector: format!("S{}", i % 5),
+                industry: format!("I{}", i % 10),
+                subindustry: format!("U{}", i % 20),
+                in_date: dates[0],
+                out_date: None,
+            })
+            .collect();
+        store.publish_security_industry(&industries).unwrap();
+    };
+
+    let (_dir, store, dates) = common::market(false, 100, 1799);
+    publish_industries(&store, &dates);
+    let (mut eval, mut cfg) = configs(&dates);
+    eval.start = dates[580];
+    cfg.train_window = 480;
+    cfg.valid_window = 60;
+    cfg.label_horizon = 5;
+    cfg.embargo_days = Some(6);
+    cfg.retrain_every = 20;
+    cfg.label_neutralize = LabelNeutralize::SectorSize;
+    cfg.sample_weight_mode = SampleWeightMode::TopHeavy;
+    cfg.ensemble_seeds = Some(vec![42, 1024, 2025]);
+    cfg.signal_ema_halflife = Some(2.0);
+    cfg.sample_filter = Some(serde_json::from_str(
+        r#"{"min_circ_cap_yi":20.0,"min_avg_amount_20d_wan":3000.0,"min_price":2.0,"exclude_st":true,"exclude_star":true,"exclude_entry_limit_up":true}"#,
+    ).unwrap());
+    cfg.lgbm.num_boost_round = 3;
+    cfg.lgbm.early_stopping_rounds = 2;
+
+    let factors = inputs();
+    let specs = factors.clone().map(|f| f.spec);
+    let report = run_combine(&mut DataEngine::new(store.clone()), &factors, &eval, &cfg).unwrap();
+    assert_eq!(report.folds.len(), 61);
+    assert!(
+        report
+            .folds
+            .iter()
+            .all(|f| f.member_best_iterations.len() == 3)
+    );
+    assert!(report.fold_models.iter().all(|m| m.members.len() == 3));
+
+    // Bundle v2 round-trip preserves all 3 seeds per fold
+    let bundle = encode_fold_models_blob(&report.fold_models).unwrap();
+    let decoded = decode_fold_models_blob(&bundle).unwrap();
+    assert_eq!(decoded, report.fold_models);
+
+    // Reload prediction across full OOS matches training OOS bit-for-bit
+    let first_pred = report.folds[0].pred_start;
+    let last_pred = report.folds.last().unwrap().pred_end;
+    let full = predict_combo_signals(
+        &mut DataEngine::new(store.clone()),
+        first_pred,
+        last_pred,
+        &eval.universe,
+        None,
+        0,
+        cfg.projection(),
+        &specs,
+        &decoded,
+        None,
+    )
+    .unwrap();
+    let mid = dates[900];
+    let holdout = predict_combo_signals(
+        &mut DataEngine::new(store.clone()),
+        mid,
+        last_pred,
+        &eval.universe,
+        None,
+        0,
+        cfg.projection(),
+        &specs,
+        &decoded,
+        None,
+    )
+    .unwrap();
+    for (&date, actual) in holdout.iter().filter(|&(&d, _)| d >= mid) {
+        let expected = &full[&date];
+        assert_eq!(actual.len(), expected.len(), "date={date}");
+        for ((sa, va), (se, ve)) in actual.iter().zip(expected) {
+            assert_eq!(sa, se);
+            assert_eq!(va.to_bits(), ve.to_bits(), "date={date} sec={sa}");
+        }
+    }
+
+    // Causality: mutating future bars (t > T) does NOT alter day T score
+    let (_dir2, changed, dates2) = common::market(true, 100, 585);
+    publish_industries(&changed, &dates2);
+    let check_day = dates[577];
+    let causal = predict_combo_signals(
+        &mut DataEngine::new(changed),
+        first_pred,
+        check_day,
+        &eval.universe,
+        None,
+        0,
+        cfg.projection(),
+        &specs,
+        &decoded,
+        None,
+    )
+    .unwrap();
+    assert_eq!(causal[&check_day], full[&check_day]);
+
+    // Compare turnover vs EMA disabled on the same 3-seed model
+    let mut no_ema_cfg = cfg.clone();
+    no_ema_cfg.signal_ema_halflife = None;
+    let no_ema = run_combine(&mut DataEngine::new(store), &factors, &eval, &no_ema_cfg).unwrap();
+    assert!(
+        report.eval.portfolio.two_sided_turnover <= no_ema.eval.portfolio.two_sided_turnover,
+        "ema={:?} no_ema={:?}",
+        report.eval.portfolio.two_sided_turnover,
+        no_ema.eval.portfolio.two_sided_turnover
+    );
+}
+
+#[test]
+fn ranking_objectives_train_and_reload_bit_exact() {
+    use qsuite_combine::{Objective, decode_fold_models_blob, encode_fold_models_blob};
+    use qsuite_data_engine::DataEngine;
+
+    let (_dir, store, dates) = fixture(false);
+    let (eval, mut cfg) = configs(&dates);
+    cfg.ensemble_seeds = Some(vec![42, 1024]);
+    cfg.lgbm.num_boost_round = 4;
+    cfg.lgbm.early_stopping_rounds = 2;
+    let factors = inputs();
+    let specs = factors.clone().map(|f| f.spec);
+
+    for objective in [Objective::LambdaRank, Objective::RankXendcg] {
+        cfg.lgbm.objective = objective;
+        cfg.lgbm.lambdarank_truncation_level = (objective == Objective::LambdaRank).then_some(30);
+        let report =
+            run_combine(&mut DataEngine::new(store.clone()), &factors, &eval, &cfg).unwrap();
+        assert!(!report.folds.is_empty());
+        assert!(report.fold_models.iter().all(|m| m.members.len() == 2));
+        let blob = encode_fold_models_blob(&report.fold_models).unwrap();
+        let decoded = decode_fold_models_blob(&blob).unwrap();
+        let replayed = predict_combo_signals(
+            &mut DataEngine::new(store.clone()),
+            report.folds[0].pred_start,
+            report.folds.last().unwrap().pred_end,
+            &eval.universe,
+            None,
+            0,
+            cfg.projection(),
+            &specs,
+            &decoded,
+            None,
+        )
+        .unwrap();
+        assert!(replayed.values().any(|rows| !rows.is_empty()));
+    }
+}

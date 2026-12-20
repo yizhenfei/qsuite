@@ -8,6 +8,7 @@ pub(crate) type DatasetHandle = *mut c_void;
 pub(crate) type BoosterHandle = *mut c_void;
 
 pub(crate) const C_API_DTYPE_FLOAT32: c_int = 0;
+pub(crate) const C_API_DTYPE_INT32: c_int = 2;
 pub(crate) const C_API_PREDICT_NORMAL: c_int = 0;
 pub(crate) const C_API_FEATURE_IMPORTANCE_SPLIT: c_int = 0;
 pub(crate) const C_API_FEATURE_IMPORTANCE_GAIN: c_int = 1;

@@ -343,6 +343,7 @@ impl KernelSession<'_> {
                     WireBacktestFactorSource::Lgbm {
                         preprocess,
                         sampling,
+                        signal_ema_halflife,
                         train_universe,
                         train_benchmark,
                         train_min_list_days,
@@ -366,6 +367,7 @@ impl KernelSession<'_> {
                             end,
                             preprocess,
                             sampling.as_ref(),
+                            signal_ema_halflife,
                             &train_universe,
                             train_benchmark,
                             train_min_list_days,
@@ -400,9 +402,13 @@ impl KernelSession<'_> {
                                     .map_err(|e| ProtoError::Parse(e.to_string()))?;
                                 let warmup =
                                     checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
+                                let earliest =
+                                    fold_models.iter().map(|m| m.pred_start).min().unwrap();
+                                let extend_for_ema =
+                                    signal_ema_halflife.is_some() && earliest < start;
                                 let mut data = sessions.open();
                                 let view = data.prepare(&DataRequest {
-                                    eval_start: start,
+                                    eval_start: if extend_for_ema { earliest } else { start },
                                     eval_end: Some(end),
                                     warmup_days: warmup,
                                     universe: train_universe,
@@ -411,17 +417,25 @@ impl KernelSession<'_> {
                                     fields: qsuite_combine::combine_fields(&checked),
                                     sim_context: None,
                                 })?;
+                                let target_first = if extend_for_ema {
+                                    let idx =
+                                        view.panel_view().dates.partition_point(|&d| d < start);
+                                    view.panel_view().dates.get(idx.saturating_sub(1)).copied()
+                                } else {
+                                    None
+                                };
                                 check_stop(stop)?;
                                 let lease = self.lease_external(self.pool.num_threads(), stop)?;
                                 let threads = lease.as_ref().map_or_else(
                                     || self.pool.num_threads(),
                                     ExternalThreadLease::threads,
                                 );
-                                let rows = predict_on_view_with_progress(
+                                let mut rows = predict_on_view_with_progress(
                                     view,
                                     qsuite_combine::Projection {
                                         preprocess,
                                         sampling,
+                                        signal_ema_halflife,
                                     },
                                     &checked,
                                     &fold_models,
@@ -431,6 +445,9 @@ impl KernelSession<'_> {
                                     Some(&mut fold_cb),
                                 )
                                 .map_err(map_combine_error)?;
+                                if let Some(first_date) = target_first {
+                                    rows.retain(|&date, _| date >= first_date);
+                                }
                                 drop(lease);
                                 Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
                             })?;

@@ -2474,6 +2474,7 @@ mod broker_tests {
         let lgbm_source = |inputs: usize| WireBacktestFactorSource::Lgbm {
             preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
             sampling: None,
+            signal_ema_halflife: None,
             train_universe: qsuite_eval::UniverseSpec::AllStock,
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 0,
