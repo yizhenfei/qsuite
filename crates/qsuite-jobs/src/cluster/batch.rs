@@ -28,6 +28,7 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
             CurationInspected(v) => v.blobs.len(),
             FingerprintsComputed(v) | FingerprintsRefreshed(v) => v.blobs.len(),
             CandidatesEvaluated(v) => v.blobs.len(),
+            StrategyCompiled(v) => v.blobs.len(),
             _ => 0,
         })
 }
@@ -139,6 +140,10 @@ impl Input {
                 Vec::new()
             }
             EvalSingleFactor(_) => {
+                max_parallelism = 1;
+                Vec::new()
+            }
+            CompileStrategy(_) => {
                 max_parallelism = 1;
                 Vec::new()
             }
@@ -357,6 +362,12 @@ impl Input {
             | (RunBacktest(_), BacktestCompleted(_))
             | (EvalSingleFactor(_), SingleFactorEvaluated(_))
             | (EvalLgbm(_), LgbmEvaluated(_)) => true,
+            (CompileStrategy(req), StrategyCompiled(out)) => {
+                out.request_id == req.request_id
+                    && out.target_abi == req.target_abi
+                    && out.sdk_fingerprint == req.sdk_fingerprint
+                    && out.source_sha256.eq_ignore_ascii_case(&req.source_sha256)
+            }
             _ => false,
         };
         valid

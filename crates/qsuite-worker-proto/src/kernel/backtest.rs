@@ -88,6 +88,7 @@ impl KernelSession<'_> {
         library: Option<&Path>,
         market_cache: &MarketSnapshotCache,
         signal_cache: &Arc<BacktestSignalCache>,
+        plugin_cache: &Arc<plugin_cache::StrategyPluginCache>,
         admission: Option<Arc<ChunkAdmission>>,
         security_count_hint: usize,
         mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
@@ -108,9 +109,14 @@ impl KernelSession<'_> {
             .map_err(ProtoError::Eval)?;
         let panel_scope = req.affinity_scope();
         let blobs = Arc::new(req.blobs);
-        let bytes = req.plugin_blob.bytes(&blobs)?;
+        let plugin_bytes = match req.plugin_blob {
+            Some(blob_ref) => Some(blob_ref.bytes(&blobs)?),
+            None => None,
+        };
         let attachments = blobs.clone();
-        if format!("{:x}", Sha256::digest(bytes)) != req.plugin_sha256 {
+        if let Some(bytes) = plugin_bytes
+            && format!("{:x}", Sha256::digest(bytes)) != req.plugin_sha256.to_ascii_lowercase()
+        {
             return Err(ProtoError::Invalid("plugin SHA-256 mismatch"));
         }
         let pinned_store = self
@@ -593,16 +599,15 @@ impl KernelSession<'_> {
         let market_cache_status = cache_status(market_origin);
         check_stop(stop)?;
 
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join(format!(
-            "{}.{}",
-            req.plugin_sha256,
-            std::env::consts::DLL_EXTENSION
-        ));
-        let mut file = tempfile::NamedTempFile::new_in(dir.path())?;
-        file.write_all(bytes)?;
-        drop(file.persist(&path).map_err(|e| e.error)?);
         check_stop(stop)?;
+        // Acquire bounded plugin handle & fresh strategy instance BEFORE leasing compute threads
+        // so all-busy waits never hold thread permits or oversubscribe resources.
+        let mut strategy = plugin_cache.acquire_strategy(
+            &req.plugin_target_abi,
+            &req.plugin_sha256,
+            plugin_bytes,
+            stop,
+        )?;
         let _lease = self.lease_external(1, stop)?;
         emit_progress(
             &mut on_progress,
@@ -612,15 +617,6 @@ impl KernelSession<'_> {
             String::new(),
         );
         let engine_started = Instant::now();
-        let mut strategy = qsuite_plugin_loader::DynamicStrategy::load(&path).map_err(|err| {
-            use qsuite_plugin_loader::PluginLoadError::*;
-            match err {
-                AbiMismatch { .. } | LayoutMismatch { .. } | LibraryLoad(_) => {
-                    ProtoError::AbiMismatch(err.to_string())
-                }
-                other => config_error(other),
-            }
-        })?;
         let mut logs = Vec::new();
         let mut archive = archive::Archive::default();
         let mut last_sent_done = 0usize;
@@ -640,7 +636,7 @@ impl KernelSession<'_> {
         let result = BacktestEngine::run_with_outputs(
             market,
             config,
-            &mut strategy,
+            &mut *strategy,
             &req.params,
             (Some(&mut logs), Some(&mut archive)),
             Some(stop),

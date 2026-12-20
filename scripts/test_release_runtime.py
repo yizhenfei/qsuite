@@ -236,23 +236,124 @@ class ReleaseRuntimeTest(unittest.TestCase):
                     self.assertIn("--expected-previous", result.stdout)
 
     def test_build_only_never_connects_to_production(self):
+        log_file = self.root / "docker.log"
         docker = self.bin / "docker"
-        docker.write_text("#!/bin/sh\nexit 0\n")
+        docker.write_text(
+            f"""#!/bin/sh
+echo "$@" >> "{log_file}"
+for arg in "$@"; do
+  case "$arg" in
+    type=tar,dest=*)
+      dest="${{arg#type=tar,dest=}}"
+      printf 'tar' > "$dest"
+      ;;
+  esac
+done
+exit 0
+"""
+        )
+        docker.chmod(0o700)
         ssh = self.bin / "ssh"
         marker = self.root / "ssh-called"
         ssh.write_text('#!/bin/sh\ntouch "' + str(marker) + '"\nexit 91\n')
         ssh.chmod(0o700)
         script = Path(__file__).with_name("deploy-prod.sh")
-        result = subprocess.run(
-            ["bash", str(script), "--full-image", "--build-only", "--allow-dirty"],
-            env={**os.environ, "PATH": str(self.bin) + ":" + os.environ["PATH"]},
+        for args, expected_terms in (
+            (["--full-image", "--build-only", "--allow-dirty"], ("--target master-runtime", "--target worker-runtime")),
+            (["--build-only", "--allow-dirty"], ("--target artifacts",)),
+        ):
+            log_file.write_text("")
+            result = subprocess.run(
+                ["bash", str(script), *args],
+                env={**os.environ, "PATH": str(self.bin) + ":" + os.environ["PATH"]},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = log_file.read_text()
+            for term in expected_terms:
+                self.assertIn(term, calls)
+        self.assertFalse(marker.exists())
+
+    def test_remote_worker_launcher_exit_codes_and_pull_backoff(self):
+        launcher = Path(__file__).resolve().parent.parent / "deploy" / "run-remote-worker.sh"
+        cfg = self.root / "qworker.toml"
+        cfg.write_text("[node]\nmaster='127.0.0.1:7879'\nauth_token='t'\n")
+        state = self.root / "state"
+        log_file = self.root / "worker.log"
+        docker = self.bin / "docker"
+        docker.write_text(
+            f"""#!/bin/sh
+cmd="$1"
+echo "$*" >> "{log_file}"
+n=0
+if [ -f "{state}" ]; then n=$(cat "{state}"); fi
+n=$((n + 1))
+echo "$n" > "{state}"
+case "$cmd" in
+  pull)
+    if [ "${{FAIL_FIRST_PULL:-0}}" = "1" ] && [ "$n" = "1" ]; then exit 1; fi
+    exit 0
+    ;;
+  run)
+    if [ -n "${{RUN_SEQUENCE:-}}" ]; then
+      idx=$((n / 2))
+      code=$(printf '%s' "$RUN_SEQUENCE" | awk -v i="$idx" '{{print $i}}')
+      exit "${{code:-0}}"
+    fi
+    exit 0
+    ;;
+  stop)
+    exit 0
+    ;;
+esac
+"""
+        )
+        docker.chmod(0o700)
+        base_env = {
+            "PATH": str(self.bin) + ":" + os.environ["PATH"],
+            "MASTER_PRIVATE_IP": "10.0.0.1",
+            "QWORKER_CONFIG": str(cfg),
+            "QWORKER_CACHE_DIR": str(self.root / "cache"),
+            "QWORKER_PULL_DELAY_INIT": "1",
+            "QWORKER_RUN_DELAY_INIT": "1",
+            "QWORKER_PULL_BACKOFF_MAX": "1",
+            "QWORKER_RUN_BACKOFF_MAX": "1",
+            "QWORKER_MIN_HEALTHY_SECS": "0",
+        }
+        # Permanent config error (exit 1) stops retrying immediately.
+        state.unlink(missing_ok=True)
+        log_file.write_text("")
+        res = subprocess.run(
+            ["bash", str(launcher)],
+            env={**base_env, "RUN_SEQUENCE": "1"},
             capture_output=True,
             text=True,
-            check=False,
             timeout=10,
+            check=False,
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(marker.exists())
+        self.assertEqual(res.returncode, 1)
+        lines = log_file.read_text().splitlines()
+        self.assertEqual(sum(line.startswith("run ") for line in lines), 1)
+        self.assertIn("10.0.0.1:5000/qsuite-worker:latest", lines[0])
+
+        # Pull failure retries, exit 75 re-pulls, exit 0 drains cleanly.
+        state.unlink(missing_ok=True)
+        log_file.write_text("")
+        res = subprocess.run(
+            ["bash", str(launcher)],
+            env={**base_env, "FAIL_FIRST_PULL": "1", "RUN_SEQUENCE": "75 0"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = log_file.read_text().splitlines()
+        self.assertEqual(sum(line.startswith("pull ") for line in lines), 3)
+        self.assertEqual(sum(line.startswith("run ") for line in lines), 2)
 
     def test_direct_production_call_rejected_before_any_remote_or_build(self):
         marker = self.root / "external-called"

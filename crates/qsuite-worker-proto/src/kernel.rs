@@ -5,6 +5,8 @@ mod backtest_cache;
 mod combine;
 mod curation;
 mod gru;
+#[cfg(feature = "backtest")]
+pub mod plugin_cache;
 use crate::*;
 pub use curation::*;
 use qsuite_data_engine::{DataEngine, DataView, SharedDataEngine};
@@ -241,6 +243,8 @@ pub struct ComputeKernel {
     pub market_cache: Arc<backtest_cache::MarketSnapshotCache>,
     #[cfg(feature = "backtest")]
     pub signal_cache: Arc<backtest_cache::BacktestSignalCache>,
+    #[cfg(feature = "backtest")]
+    pub plugin_cache: Arc<plugin_cache::StrategyPluginCache>,
     shared_cache_budget_bytes: usize,
     explicit_field_cap: Option<usize>,
     explicit_panel_cap: Option<usize>,
@@ -395,6 +399,20 @@ impl ComputeKernel {
         self.lgbm_library_path = path;
         self
     }
+    #[cfg(feature = "backtest")]
+    pub fn with_plugin_cache(mut self, cache: Arc<plugin_cache::StrategyPluginCache>) -> Self {
+        self.plugin_cache = cache;
+        self
+    }
+    #[cfg(feature = "backtest")]
+    pub fn with_plugin_cache_dir(
+        mut self,
+        cache_dir: Option<PathBuf>,
+        limits: plugin_cache::PluginCacheLimits,
+    ) -> Result<Self, ProtoError> {
+        self.plugin_cache = Arc::new(plugin_cache::StrategyPluginCache::new(cache_dir, limits)?);
+        Ok(self)
+    }
     pub fn num_threads(&self) -> usize {
         self.pool.num_threads()
     }
@@ -421,6 +439,11 @@ impl ComputeKernel {
             market_cache: Default::default(),
             #[cfg(feature = "backtest")]
             signal_cache: Default::default(),
+            #[cfg(feature = "backtest")]
+            plugin_cache: Arc::new(
+                plugin_cache::StrategyPluginCache::new(None, Default::default())
+                    .expect("create private strategy plugin cache"),
+            ),
             shared_cache_budget_bytes,
             explicit_field_cap: None,
             explicit_panel_cap: None,
@@ -647,6 +670,7 @@ impl ComputeKernel {
                     self.lgbm_library_path.as_deref(),
                     &self.market_cache,
                     &self.signal_cache,
+                    &self.plugin_cache,
                     admission.clone(),
                     sec_hint,
                     on_progress,
@@ -667,6 +691,17 @@ impl ComputeKernel {
         let (bytes, entries) = self.curation.usage();
         stats.dedup_cache_used_mb = (self.panel_cache.used_bytes() + bytes) as u64 / 1048576;
         stats.dedup_cache_entries += entries;
+        #[cfg(feature = "backtest")]
+        {
+            let pm = self.plugin_cache.metrics();
+            stats.cached_plugins = self.plugin_cache.warm_plugin_hashes();
+            stats.plugin_cache_hits = pm.hits;
+            stats.plugin_cache_loads = pm.loads;
+            stats.plugin_cache_evictions = pm.evictions;
+            stats.plugin_cache_failures = pm.load_failures;
+            stats.plugin_cache_handles = pm.cached_handles;
+            stats.plugin_cache_mapped_libraries = pm.mapped_libraries;
+        }
         stats
     }
 }
@@ -870,6 +905,11 @@ impl KernelSession<'_> {
             ComputeRequest::EvalLgbm(req) => LgbmEvaluated(Box::new(self.eval_lgbm(req, stop)?)),
             ComputeRequest::RunBacktest(_) => {
                 return Err(ProtoError::Invalid("backtest requires qworker"));
+            }
+            ComputeRequest::CompileStrategy(_) => {
+                return Err(ProtoError::CapabilityUnavailable(
+                    "strategy compilation requires an authorized build qworker".into(),
+                ));
             }
             ComputeRequest::PrepareCuration(req) => CurationPrepared(self.prepare_curation(req)?),
             ComputeRequest::CurateInspect(req) => {
@@ -1976,7 +2016,7 @@ mod broker_tests {
             ComputeRequest::RunBacktest(Box::new(RunBacktestRequest {
                 plugin_sha256: "0".repeat(64),
                 plugin_target_abi: WorkerTargetAbi::current(),
-                plugin_blob: BlobRef { offset: 0, len: 0 },
+                plugin_blob: Some(BlobRef { offset: 0, len: 0 }),
                 blobs: vec![],
                 start_date: start,
                 end_date: Some(end),

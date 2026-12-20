@@ -291,7 +291,9 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         return Err(ProtoError::Invalid("hello"));
     };
     let hello = match WorkerToMaster::decode(&data) {
-        Ok(WorkerToMaster::Hello(h)) => validate_hello(h, kind),
+        Ok(WorkerToMaster::Hello(h)) => {
+            validate_hello(h, kind, &cluster.server.authorized_build_workers)
+        }
         _ => Err("invalid worker hello or unsupported protocol version"),
     };
     let hello = match hello {
@@ -470,7 +472,11 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
 }
 
-fn validate_hello(h: WorkerHello, kind: WorkerKind) -> Result<WorkerHello, &'static str> {
+fn validate_hello(
+    h: WorkerHello,
+    kind: WorkerKind,
+    authorized_build_workers: &[String],
+) -> Result<WorkerHello, &'static str> {
     if h.protocol_version != PROTOCOL_VERSION {
         return Err("qworker protocol version mismatch");
     }
@@ -503,6 +509,31 @@ fn validate_hello(h: WorkerHello, kind: WorkerKind) -> Result<WorkerHello, &'sta
     {
         return Err("incompatible qworker capabilities");
     }
+    if h.capabilities.target_abi.validate().is_err() {
+        return Err("invalid qworker target ABI");
+    }
+    let has_compile_kind = h
+        .capabilities
+        .compute_kinds
+        .contains(&ComputeKind::CompileStrategy);
+    if h.capabilities.supports_strategy_compile != has_compile_kind
+        || (h.capabilities.supports_strategy_compile
+            && h.capabilities.strategy_sdk_fingerprint.is_none())
+    {
+        return Err("inconsistent strategy compile capability");
+    }
+    if h.capabilities.supports_strategy_compile {
+        let authorized = kind == WorkerKind::Remote
+            && authorized_build_workers
+                .iter()
+                .any(|id| id.trim() == h.worker_id.trim());
+        let expected_sdk = qsuite_worker_proto::strategy_sdk_fingerprint();
+        if !authorized
+            || h.capabilities.strategy_sdk_fingerprint.as_deref() != Some(expected_sdk.as_str())
+        {
+            return Err("unauthorized strategy compile capability");
+        }
+    }
     Ok(h)
 }
 fn accept_report(h: &WorkerHello, current: &mut WorkerTelemetry, next: WorkerTelemetry) {
@@ -529,7 +560,7 @@ fn handshake_and_session_reports() {
         dedup_cache_limit_mb: 128,
         cas_disk_limit_mb: 0,
     };
-    let validate = |h| validate_hello(h, WorkerKind::Remote);
+    let validate = |h| validate_hello(h, WorkerKind::Remote, &[]);
     validate(hello.clone()).unwrap();
     assert!(
         validate(WorkerHello {
@@ -556,6 +587,65 @@ fn handshake_and_session_reports() {
             ..hello.clone()
         })
         .is_err()
+    );
+    let authorized = vec!["builder-1".to_owned()];
+    let compiler_hello = WorkerHello {
+        worker_id: "builder-1".into(),
+        capabilities: WorkerCapabilities::new(false).with_strategy_compile(true),
+        ..hello.clone()
+    };
+    // Ordinary/unauthorized worker spoofing supports_strategy_compile is rejected.
+    assert_eq!(
+        validate_hello(compiler_hello.clone(), WorkerKind::Remote, &[]).unwrap_err(),
+        "unauthorized strategy compile capability"
+    );
+    // Authorized remote worker with matching SDK fingerprint succeeds.
+    validate_hello(compiler_hello.clone(), WorkerKind::Remote, &authorized).unwrap();
+    // Local worker cannot claim strategy compile capability even if listed.
+    assert_eq!(
+        validate_hello(
+            WorkerHello {
+                kind: WorkerKind::Local,
+                ..compiler_hello.clone()
+            },
+            WorkerKind::Local,
+            &authorized
+        )
+        .unwrap_err(),
+        "unauthorized strategy compile capability"
+    );
+    // Mismatched SDK fingerprint is rejected.
+    assert_eq!(
+        validate_hello(
+            WorkerHello {
+                capabilities: WorkerCapabilities {
+                    strategy_sdk_fingerprint: Some("sdk-v0-deadbeef".into()),
+                    ..compiler_hello.capabilities.clone()
+                },
+                ..compiler_hello.clone()
+            },
+            WorkerKind::Remote,
+            &authorized
+        )
+        .unwrap_err(),
+        "unauthorized strategy compile capability"
+    );
+    // Inconsistent supports_strategy_compile vs compute_kinds is rejected.
+    assert_eq!(
+        validate_hello(
+            WorkerHello {
+                capabilities: WorkerCapabilities {
+                    supports_strategy_compile: true,
+                    strategy_sdk_fingerprint: Some(qsuite_worker_proto::strategy_sdk_fingerprint()),
+                    ..WorkerCapabilities::new(false)
+                },
+                ..compiler_hello
+            },
+            WorkerKind::Remote,
+            &authorized
+        )
+        .unwrap_err(),
+        "inconsistent strategy compile capability"
     );
     let mut current = WorkerTelemetry::default();
     for (id, seq, busy) in [("a", 2, 2), ("a", 1, 0), ("a", 2, 1), ("b", 3, 0)] {

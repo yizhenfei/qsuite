@@ -18,7 +18,10 @@ CONFIG = json.loads((HERE / "gateway.json").read_text())
 ROOT = Path("/data/qsuite")
 PROBE = HERE / "collector.py"
 SHORT = r"[0-9a-f]{12,64}"
+MASTER_REPO = "qsuite"
+WORKER_REPO = "qsuite-worker"
 BASE = "qsuite-runtime-base:latest"
+WORKER_BASE = "qsuite-worker-base:latest"
 COMPOSE = CONFIG["compose_sha256"]
 
 
@@ -177,18 +180,34 @@ def main(cmd):
     args = cmd[len("bash -s -- ") :].split(" ")
     if args == [str(ROOT)]:
         mode = "REGISTRY_PREP"
+    elif args == [WORKER_BASE, WORKER_REPO]:
+        mode = "CHECK_WORKER_BASE"
     else:
-        if len(args) == 2 and args[0] == str(ROOT):
+        if len(args) == 4 and args[0] == str(ROOT) and args[2] == MASTER_REPO and args[3] == WORKER_REPO:
             mode = "RESTART"
             rev = args[1]
-        elif len(args) == 2 and args[1] == BASE:
+        elif (
+            len(args) == 7
+            and args[1] == MASTER_REPO
+            and args[2] == WORKER_REPO
+            and args[3] == BASE
+            and args[4] == WORKER_BASE
+            and args[5] in ("0", "1")
+            and args[6] == "qsuite-worker-local:" + args[0]
+        ):
             mode = "PACK"
             rev = args[0]
         elif (
-            len(args) == 3 and args[2] == BASE and args[0] == "qsuite-local:" + args[1]
+            len(args) == 7
+            and args[0] == "qsuite-local:" + args[2]
+            and args[1] == "qsuite-worker-local:" + args[2]
+            and args[3] == MASTER_REPO
+            and args[4] == WORKER_REPO
+            and args[5] == BASE
+            and args[6] == WORKER_BASE
         ):
             mode = "FULL"
-            rev = args[1]
+            rev = args[2]
         else:
             require(False)
         require(re.fullmatch(SHORT, rev) and target.startswith(rev))

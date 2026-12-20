@@ -12,6 +12,7 @@ mining-config = ["dep:qsuite-llm-client"]
 [dependencies]
 qsuite-core.workspace = true
 qsuite-factor.workspace = true
+qsuite-strategy-sdk.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true

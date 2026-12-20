@@ -2385,6 +2385,7 @@ dependencies = [
  "qsuite-core",
  "qsuite-factor",
  "qsuite-llm-client",
+ "qsuite-strategy-sdk",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rust_decimal",
@@ -2611,7 +2612,7 @@ dependencies = [
 name = "qsuite-strategy-compiler"
 version = "0.1.0"
 dependencies = [
- "qsuite-backtest-store",
+ "qsuite-factor-types",
  "qsuite-storage",
  "qsuite-strategy-sdk",
  "serde",
@@ -2721,9 +2722,11 @@ dependencies = [
  "clap",
  "qsuite-data-engine",
  "qsuite-eval",
+ "qsuite-factor-types",
  "qsuite-plugin-loader",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-strategy-sdk",
  "qsuite-worker-proto",
  "serde",
  "serde_json",

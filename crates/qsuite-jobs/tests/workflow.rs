@@ -2295,6 +2295,7 @@ fn remote_fixture() -> (TempDir, JobsConfig) {
         auth_token: Some("secret".into()),
         heartbeat_interval_secs: 1,
         heartbeat_timeout_secs: 8,
+        ..Default::default()
     });
     (dir, cfg)
 }

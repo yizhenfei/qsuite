@@ -106,6 +106,7 @@ impl Cluster {
             auth_token: Some("secret".into()),
             heartbeat_interval_secs: 1,
             heartbeat_timeout_secs: 4,
+            ..Default::default()
         });
         cfg.qworker_bin = binary();
         cfg.max_concurrent_jobs = local;

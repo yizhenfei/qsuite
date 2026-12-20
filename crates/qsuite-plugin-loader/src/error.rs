@@ -3,6 +3,8 @@ use std::{error::Error, fmt, io};
 #[derive(Debug)]
 pub enum PluginLoadError {
     Io(io::Error),
+    InvalidFile(String),
+    DigestMismatch { expected: String, found: String },
     LibraryLoad(String),
     MissingSymbol(String),
     AbiMismatch { expected: u32, found: u32 },
@@ -15,6 +17,13 @@ impl fmt::Display for PluginLoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "plugin file I/O error: {err}"),
+            Self::InvalidFile(msg) => write!(f, "invalid plugin file: {msg}"),
+            Self::DigestMismatch { expected, found } => {
+                write!(
+                    f,
+                    "plugin SHA-256 mismatch: expected {expected}, found {found}"
+                )
+            }
             Self::LibraryLoad(err) => write!(f, "failed to load plugin library: {err}"),
             Self::MissingSymbol(err) => write!(f, "missing qbt_plugin_entry: {err}"),
             Self::AbiMismatch { expected, found } => {

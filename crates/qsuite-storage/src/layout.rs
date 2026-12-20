@@ -184,6 +184,10 @@ impl StorageLayout {
         self.cache_dir.join("strategies")
     }
 
+    pub fn worker_plugins_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("worker-plugins")
+    }
+
     pub fn backup_daily_dir(&self) -> PathBuf {
         self.backup_dir.join("daily")
     }

@@ -1,11 +1,18 @@
 use qsuite_storage::{PathSource, StorageLayout};
 use qsuite_strategy_compiler::{
-    CompileOutcome, StrategyCacheGcReport, StrategyCompiler, builtin_strategy_templates,
-    current_abi_cache_key,
+    CompileOutcome, StrategyCacheGcPolicy, StrategyCacheGcReport, StrategyCompiler,
+    WorkerTargetAbi, builtin_strategy_templates, current_abi_cache_key,
 };
 use qsuite_strategy_sdk::ABI_VERSION;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, env::consts::DLL_SUFFIX, fs, path::PathBuf, process::Command};
+use std::{
+    collections::BTreeSet,
+    env::consts::DLL_SUFFIX,
+    fs,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 fn compiler(dir: &tempfile::TempDir) -> StrategyCompiler {
     StrategyCompiler::new(
@@ -200,4 +207,111 @@ fn cache_gc_keeps_active_plugins_current_sdk_and_recent_writes() {
         c.gc_cache(&keep, false).unwrap(),
         StrategyCacheGcReport::default()
     );
+}
+
+#[test]
+fn cache_gc_cleans_expired_work_and_target_by_last_used_with_dry_run_parity() {
+    let root = tempfile::tempdir().unwrap();
+    let c = compiler(&root);
+    let active = "a".repeat(64);
+    let keep = BTreeSet::from([active.clone()]);
+
+    // Dry run on empty cache performs zero writes (no compile.lock created).
+    assert_eq!(
+        c.gc_cache(&keep, true).unwrap(),
+        StrategyCacheGcReport::default()
+    );
+    assert!(!c.layout.strategy_build_cache_dir().exists());
+
+    // Retain current-ABI foreign target dir as well as host dir.
+    let foreign = if cfg!(target_os = "linux") {
+        WorkerTargetAbi::for_target("macos", "aarch64")
+    } else {
+        WorkerTargetAbi::for_target("linux", "x86_64")
+    };
+    let foreign_plugin = c.cached_plugin_path_for(&foreign, &active).unwrap();
+    fs::create_dir_all(foreign_plugin.parent().unwrap()).unwrap();
+    fs::write(&foreign_plugin, b"foreign-bin").unwrap();
+
+    // Unknown file inside current ABI dir must be skipped.
+    let unknown = c.cached_plugin_path(&active).with_file_name("README.txt");
+    fs::create_dir_all(unknown.parent().unwrap()).unwrap();
+    fs::write(&unknown, b"keep-me").unwrap();
+
+    // Symlink inside strategies dir must be skipped.
+    #[cfg(unix)]
+    {
+        let sym = c.layout.strategies_cache_dir().join("abi-v0-symlink");
+        std::os::unix::fs::symlink(root.path(), &sym).unwrap();
+    }
+
+    // Create expired work/build-* and shared target/ with old target.last_used marker.
+    let build_root = c.layout.strategy_build_cache_dir();
+    let work_dir = build_root.join("work/build-old-1");
+    let target_dir = build_root.join("target/release");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(work_dir.join("Cargo.toml"), b"x").unwrap();
+    fs::write(target_dir.join("artifact"), b"12345").unwrap();
+    let old_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(10 * 24 * 3600);
+    fs::write(build_root.join("target.last_used"), old_epoch.to_string()).unwrap();
+
+    let policy = StrategyCacheGcPolicy {
+        recent_grace: Duration::from_secs(3600),
+        work_ttl: Duration::ZERO,
+        shared_target_ttl: Duration::from_secs(24 * 3600),
+    };
+    let dry = c.gc_cache_with_policy(&keep, policy, true).unwrap();
+    assert_eq!(dry.deleted_dirs, 2);
+    assert_eq!(dry.freed_bytes, 6);
+    assert!(work_dir.exists() && target_dir.exists() && !build_root.join("compile.lock").exists());
+
+    let real = c.gc_cache_with_policy(&keep, policy, false).unwrap();
+    assert_eq!(real, dry);
+    assert!(!work_dir.exists() && !build_root.join("target").exists());
+    assert!(foreign_plugin.exists() && unknown.exists());
+}
+
+#[test]
+fn foreign_target_compile_rejected_locally_and_timeout_kills_process() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = compiler(&root);
+    let foreign = if cfg!(target_os = "linux") {
+        WorkerTargetAbi::for_target("macos", "aarch64")
+    } else {
+        WorkerTargetAbi::for_target("linux", "x86_64")
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = rt
+        .block_on(c.compile_for_target_async(&foreign, "fn main() {}", None))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+
+    // Timeout kills a slow cargo subprocess cleanly and releases compile lock.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let slow_cargo = root.path().join("slow-cargo.sh");
+        fs::write(&slow_cargo, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&slow_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        c.cargo_bin = slow_cargo;
+        c.build_timeout = Duration::from_millis(200);
+        let outcome = c.compile("pub fn ok() {}").unwrap();
+        assert!(matches!(
+            outcome,
+            CompileOutcome::Failed { compiler_output, .. } if compiler_output.contains("timed out")
+        ));
+        // Subsequent GC acquires the lock immediately (lock was released).
+        assert_eq!(
+            c.gc_cache(&BTreeSet::new(), false).unwrap(),
+            StrategyCacheGcReport::default()
+        );
+    }
 }

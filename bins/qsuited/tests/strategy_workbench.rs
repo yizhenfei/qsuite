@@ -328,6 +328,7 @@ async fn strategy_workbench() {
         auth_token: Some("secret".into()),
         heartbeat_interval_secs: 1,
         heartbeat_timeout_secs: 8,
+        ..Default::default()
     });
     let worker_bin = build_bin("qworker");
     cfg.qworker_bin = worker_bin.clone();
@@ -1055,6 +1056,7 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
         auth_token: Some("secret".into()),
         heartbeat_interval_secs: 1,
         heartbeat_timeout_secs: 8,
+        ..Default::default()
     });
     let worker_bin = build_bin("qworker");
     cfg.qworker_bin = worker_bin.clone();

@@ -607,12 +607,32 @@ impl AliyunEcsClient {
     }
 }
 
+const RUN_REMOTE_WORKER_SH: &str = include_str!("../../../../deploy/run-remote-worker.sh");
+const RUN_REMOTE_WORKER_EOF: &str = "QSUITE_RUN_REMOTE_WORKER_EOF";
+const CLOUD_INIT_RAW_LIMIT_BYTES: usize = 12 * 1024;
+const CLOUD_INIT_B64_LIMIT_BYTES: usize = 16 * 1024;
+
 fn build_worker_userdata(
     cfg: &AliyunAutoscalerConfig,
     name: &str,
     port: u16,
     token: &str,
 ) -> Result<String> {
+    if port == 0 {
+        return Err(AliyunError::Invalid("无效的工作节点端口"));
+    }
+    if name.is_empty()
+        || name.len() > 63
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(AliyunError::Invalid("无效的工作节点主机名"));
+    }
+    if RUN_REMOTE_WORKER_SH
+        .lines()
+        .any(|line| line == RUN_REMOTE_WORKER_EOF)
+    {
+        return Err(AliyunError::Invalid("启动脚本包含保留分隔符"));
+    }
     let ip = cfg
         .master_private_ip
         .trim()
@@ -622,11 +642,12 @@ fn build_worker_userdata(
         IpAddr::V4(_) => ip.to_string(),
         IpAddr::V6(_) => format!("[{ip}]"),
     };
+    let image = format!("{host}:5000/qsuite-worker:latest");
     let token = serde_json::to_string(token).map_err(|_| AliyunError::Invalid("无效的节点令牌"))?;
     let script = format!(
         r#"#!/bin/bash
 set -eu
-install -d /etc/docker /etc/qsuite /var/cache/qworker/cas
+install -d /etc/docker /etc/qsuite /var/cache/qworker/cas /var/cache/qworker/plugins
 cat >/etc/docker/daemon.json <<'JSON'
 {{"insecure-registries":["{host}:5000"],"log-driver":"json-file","log-opts":{{"max-size":"50m","max-file":"3"}}}}
 JSON
@@ -655,30 +676,28 @@ auth_token = {token}
 cache_dir = "/var/cache/qworker/cas"
 max_cache_gb = {cache}
 TOML
-cat >/usr/local/bin/run-remote-worker.sh <<'WORKER'
-#!/bin/bash
-MASTER_PRIVATE_IP="{host}"
-while true; do
-  if docker pull "${{MASTER_PRIVATE_IP}}:5000/qsuite:latest"; then
-    docker run --rm --name qworker --network host --stop-timeout 300 -v /etc/qsuite/qworker.toml:/etc/qsuite/qworker.toml:ro -v /var/cache/qworker:/var/cache/qworker "${{MASTER_PRIVATE_IP}}:5000/qsuite:latest" qworker --config /etc/qsuite/qworker.toml
-    case $? in
-      0) break ;;
-      75) continue ;;
-    esac
-  fi
-  sleep 5
-done
-WORKER
+install -m 0644 /dev/null /etc/qsuite/qworker.env
+cat >/etc/qsuite/qworker.env <<'ENV'
+MASTER_PRIVATE_IP={host}
+QWORKER_IMAGE={image}
+QWORKER_CONFIG=/etc/qsuite/qworker.toml
+QWORKER_CACHE_DIR=/var/cache/qworker
+QWORKER_STOP_TIMEOUT=300
+ENV
+cat >/usr/local/bin/run-remote-worker.sh <<'{RUN_REMOTE_WORKER_EOF}'
+{RUN_REMOTE_WORKER_SH}{RUN_REMOTE_WORKER_EOF}
 chmod 0755 /usr/local/bin/run-remote-worker.sh
 cat >/etc/systemd/system/qworker.service <<'UNIT'
 [Unit]
 After=docker.service network-online.target
 Requires=docker.service
 [Service]
+EnvironmentFile=/etc/qsuite/qworker.env
 ExecStart=/usr/local/bin/run-remote-worker.sh
 ExecStop=-/usr/bin/docker stop -t 300 qworker
 TimeoutStopSec=310
 Restart=on-failure
+RestartPreventExitStatus=1
 RestartSec=5
 [Install]
 WantedBy=multi-user.target
@@ -688,7 +707,14 @@ systemctl enable --now qworker.service
 "#,
         cache = cfg.cas_max_cache_gb
     );
-    Ok(STANDARD.encode(script))
+    if script.len() > CLOUD_INIT_RAW_LIMIT_BYTES {
+        return Err(AliyunError::Invalid("cloud-init 脚本超过原始体积上限"));
+    }
+    let encoded = STANDARD.encode(script);
+    if encoded.len() > CLOUD_INIT_B64_LIMIT_BYTES {
+        return Err(AliyunError::Invalid("cloud-init 脚本超过编码体积上限"));
+    }
+    Ok(encoded)
 }
 
 #[cfg(test)]
@@ -763,7 +789,9 @@ mod tests {
         }
         let token = r#"a'b"$hello\x"#;
         let data = build_worker_userdata(&config(), "qsuite-worker-abcdef", 7879, token).unwrap();
+        assert!(data.len() <= CLOUD_INIT_B64_LIMIT_BYTES);
         let script = String::from_utf8(STANDARD.decode(data).unwrap()).unwrap();
+        assert!(script.len() <= CLOUD_INIT_RAW_LIMIT_BYTES);
         let (start, rest) = script
             .split_once("if ! command -v docker >/dev/null 2>&1; then")
             .unwrap();
@@ -782,16 +810,40 @@ mod tests {
         assert_eq!(file["node"]["auth_token"].as_str(), Some(token));
         assert_eq!(file["node"]["master"].as_str(), Some("10.0.0.1:7879"));
         assert_eq!(file["cas"]["max_cache_gb"].as_integer(), Some(20));
+        let env_block = fast
+            .split_once("<<'ENV'\n")
+            .unwrap()
+            .1
+            .split_once("\nENV")
+            .unwrap()
+            .0;
+        assert!(env_block.contains("QWORKER_IMAGE=10.0.0.1:5000/qsuite-worker:latest"));
+        assert!(!env_block.contains(token));
+        let embedded = fast
+            .split_once(&format!("<<'{RUN_REMOTE_WORKER_EOF}'\n"))
+            .unwrap()
+            .1
+            .split_once(&format!("\n{RUN_REMOTE_WORKER_EOF}"))
+            .unwrap()
+            .0;
+        assert_eq!(embedded, RUN_REMOTE_WORKER_SH.trim_end_matches('\n'));
+        assert!(!embedded.contains(token));
+        assert!(script.contains("/var/cache/qworker/plugins"));
         for part in [
             "0600",
+            "EnvironmentFile=/etc/qsuite/qworker.env",
+            "RestartPreventExitStatus=1",
             "docker pull",
-            "--network host --stop-timeout 300",
-            "0) break",
-            "75) continue",
+            "--network host --stop-timeout \"${QWORKER_STOP_TIMEOUT}\"",
+            "\"${code}\" -eq 0",
+            "\"${code}\" -eq 1",
+            "\"${code}\" -eq 75",
             "enable --now qworker.service",
         ] {
-            assert!(fast.contains(part));
+            assert!(fast.contains(part), "missing {part:?}");
         }
+        assert!(build_worker_userdata(&config(), "bad_host", 7879, token).is_err());
+        assert!(build_worker_userdata(&config(), "qsuite-worker-abcdef", 0, token).is_err());
     }
 
     #[test]

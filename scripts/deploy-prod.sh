@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Release Manager 的 linux/amd64 构建与受控传输入口。
+# Release Manager linux/amd64 dual-image build & controlled transfer entrypoint.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
@@ -9,7 +9,10 @@ SOURCE_DIR="${REPO_ROOT}"
 
 DEPLOY_SSH_TARGET="${DEPLOY_SSH_TARGET:-aliyun}"
 DEPLOY_COMPOSE_DIR="${DEPLOY_COMPOSE_DIR:-/data/qsuite}"
-BASE_IMAGE_TAG="qsuite-runtime-base:latest"
+MASTER_REPO="qsuite"
+WORKER_REPO="qsuite-worker"
+MASTER_BASE_IMAGE_TAG="qsuite-runtime-base:latest"
+WORKER_BASE_IMAGE_TAG="qsuite-worker-base:latest"
 ALLOW_DIRTY=0
 BUILD_ONLY=0
 FULL_IMAGE=0
@@ -29,7 +32,7 @@ usage() {
   --source-dir <dir>      构建源码目录（默认仓库根目录，供受管发布脚本隔离构建使用）
   --host <ssh_host>       SSH 目标（aliyun）
   --compose-dir <dir>     生产机 compose 目录（/data/qsuite）
-  --full-image            构建并传输完整 runtime 镜像（仅在修改 Node/Codex/LightGBM/Rust 等基础层时需要）
+  --full-image            构建并传输完整 master-runtime 与 worker-runtime 镜像
   --allow-dirty           仅本地构建允许未提交的变更（tag 会附加 -dirty）
   --build-only            仅在本地构建 linux/amd64 产物，不传输不重启
   --no-cache              禁用 Docker 层缓存全量重建
@@ -147,7 +150,6 @@ SSH_OPTS=(
 )
 
 # 3. 本地构建 linux/amd64 产物
-# 显式关闭 provenance / SBOM 附加层，避免生成多余的 unknown/unknown 证明子 manifest
 COMMON_BUILD_ARGS=(
   buildx build
   --platform linux/amd64
@@ -159,13 +161,21 @@ if [[ "${NO_CACHE}" -eq 1 ]]; then
   COMMON_BUILD_ARGS+=(--no-cache)
 fi
 
+LOCAL_MASTER_IMAGE="qsuite-local:${BUILD_SHA}"
+LOCAL_WORKER_IMAGE="qsuite-worker-local:${BUILD_SHA}"
+
+build_worker_full() {
+  log "开始构建完整 worker 镜像 (target=worker-runtime, QSUITE_BUILD_ID=${BUILD_ID})"
+  docker "${COMMON_BUILD_ARGS[@]}" --target worker-runtime --load -t "${LOCAL_WORKER_IMAGE}" .
+}
+
 if [[ "${FULL_IMAGE}" -eq 1 ]]; then
-  LOCAL_FULL_IMAGE="qsuite-local:${BUILD_SHA}"
-  log "开始构建完整生产镜像 (--full-image, platform=linux/amd64, QSUITE_BUILD_ID=${BUILD_ID})"
-  docker "${COMMON_BUILD_ARGS[@]}" --load -t "${LOCAL_FULL_IMAGE}" .
+  log "开始构建完整主镜像与 worker 镜像 (--full-image, platform=linux/amd64, QSUITE_BUILD_ID=${BUILD_ID})"
+  docker "${COMMON_BUILD_ARGS[@]}" --target master-runtime --load -t "${LOCAL_MASTER_IMAGE}" .
+  build_worker_full
 
   if [[ "${BUILD_ONLY}" -eq 1 ]]; then
-    log "已完成本地完整镜像构建 (--build-only): ${LOCAL_FULL_IMAGE}"
+    log "已完成本地完整双镜像构建 (--build-only): ${LOCAL_MASTER_IMAGE}, ${LOCAL_WORKER_IMAGE}"
     exit 0
   fi
 else
@@ -233,12 +243,14 @@ for _ in $(seq 1 30); do
 done
 REMOTE_REGISTRY_PREP
 
-# The offline gateway generator appends this exact suffix to both image scripts.
-registry_push_script() {
+registry_repair_and_push_script() {
   cat <<'REMOTE_PUSH'
-# 若目标 tag 曾被旧版 --delete-untagged 误删子 manifest，先移除残缺顶层 index 确保重推完整入库
-python3 - "${CURRENT_SHA}" "latest" <<'PY'
+registry_repair_and_push() {
+  local repo="$1"
+  shift
+  python3 - "${repo}" "$@" <<'PY'
 import json, sys, urllib.error, urllib.request
+repo, tags = sys.argv[1], sys.argv[2:]
 ACCEPT = ", ".join([
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -246,8 +258,8 @@ ACCEPT = ", ".join([
     "application/vnd.docker.distribution.manifest.v2+json",
 ])
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-BASE = "http://127.0.0.1:5000/v2/qsuite/manifests"
-for tag in dict.fromkeys(sys.argv[1:]):
+BASE = f"http://127.0.0.1:5000/v2/{repo}/manifests"
+for tag in dict.fromkeys(tags):
     try:
         req = urllib.request.Request(f"{BASE}/{tag}", headers={"Accept": ACCEPT})
         with opener.open(req, timeout=5) as resp:
@@ -278,82 +290,204 @@ for tag in dict.fromkeys(sys.argv[1:]):
             if e.code != 404:
                 raise
 PY
+  for tag in "$@"; do
+    docker push "127.0.0.1:5000/${repo}:${tag}"
+  done
+}
 
-docker push "127.0.0.1:5000/qsuite:${CURRENT_SHA}"
-docker push "127.0.0.1:5000/qsuite:latest"
+verify_repo_tags() {
+  local repo="$1"
+  shift
+  python3 - "${repo}" "$@" <<'PY'
+import json, sys, urllib.request
+repo, tags = sys.argv[1], sys.argv[2:]
+ACCEPT = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+REPO = f"http://127.0.0.1:5000/v2/{repo}"
+
+def get_manifest(ref):
+    req = urllib.request.Request(f"{REPO}/manifests/{ref}", headers={"Accept": ACCEPT})
+    with opener.open(req, timeout=5) as resp:
+        return resp.headers.get("Docker-Content-Digest", ""), json.loads(resp.read().decode("utf-8"))
+
+for tag in dict.fromkeys(tags):
+    digest, doc = get_manifest(tag)
+    if "manifests" in doc:
+        amd64 = [
+            m["digest"]
+            for m in doc["manifests"]
+            if m.get("platform", {}).get("os") == "linux"
+            and m.get("platform", {}).get("architecture") == "amd64"
+        ]
+        if not amd64:
+            raise SystemExit(f"registry 校验失败: {repo}:{tag} 缺少 linux/amd64 子 manifest")
+        digest, doc = get_manifest(amd64[0])
+    for item in [doc["config"], *(doc.get("layers") or [])]:
+        blob_digest, expected = item["digest"], item["size"]
+        req = urllib.request.Request(f"{REPO}/blobs/{blob_digest}", headers={"Range": "bytes=0-0"})
+        with opener.open(req, timeout=5) as resp:
+            cr = resp.headers.get("Content-Range", "")
+            actual = int(cr.split("/")[-1]) if "/" in cr else int(resp.headers.get("Content-Length", "0"))
+            body = resp.read()
+            if expected > 0 and (len(body) != 1 or actual != expected):
+                raise SystemExit(f"registry 校验失败: {repo} blob {blob_digest} 磁盘大小异常 (expected={expected}, actual={actual}, read={len(body)})")
+    print(f"verified {repo}:{tag} {digest}")
+PY
+}
 REMOTE_PUSH
 }
 
-# 5. 传输产物并在远端装配镜像 + 推入远端本地 registry
+# 5. 传输产物并在远端装配双镜像 + 先推不可变版本标签并校验
 if [[ "${FULL_IMAGE}" -eq 1 ]]; then
-  log "通过 SSH 流式传输完整镜像到 ${DEPLOY_SSH_TARGET}..."
-  docker save "${LOCAL_FULL_IMAGE}" | gzip -3 | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "gunzip | docker load"
+  log "通过 SSH 流式传输完整 master/worker 双镜像到 ${DEPLOY_SSH_TARGET}..."
+  docker save "${LOCAL_MASTER_IMAGE}" "${LOCAL_WORKER_IMAGE}" | gzip -3 | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "gunzip | docker load"
   {
+    registry_repair_and_push_script
     cat <<'REMOTE_FULL'
 set -euo pipefail
-SRC_IMG="$1"
-CURRENT_SHA="$2"
-BASE_TAG="$3"
-docker tag "${SRC_IMG}" "${BASE_TAG}"
-docker tag "${SRC_IMG}" "127.0.0.1:5000/qsuite:${CURRENT_SHA}"
-docker tag "${SRC_IMG}" "127.0.0.1:5000/qsuite:latest"
-docker rmi "${SRC_IMG}" >/dev/null 2>&1 || true
-
+MASTER_SRC="$1"
+WORKER_SRC="$2"
+CURRENT_SHA="$3"
+MASTER_REPO="$4"
+WORKER_REPO="$5"
+MASTER_BASE="$6"
+WORKER_BASE="$7"
+docker tag "${MASTER_SRC}" "${MASTER_BASE}"
+docker tag "${MASTER_SRC}" "127.0.0.1:5000/${MASTER_REPO}:${CURRENT_SHA}"
+docker tag "${WORKER_SRC}" "${WORKER_BASE}"
+docker tag "${WORKER_SRC}" "127.0.0.1:5000/${WORKER_REPO}:${CURRENT_SHA}"
+docker rmi "${MASTER_SRC}" "${WORKER_SRC}" >/dev/null 2>&1 || true
+registry_repair_and_push "${MASTER_REPO}" "${CURRENT_SHA}"
+registry_repair_and_push "${WORKER_REPO}" "${CURRENT_SHA}"
+verify_repo_tags "${MASTER_REPO}" "${CURRENT_SHA}"
+verify_repo_tags "${WORKER_REPO}" "${CURRENT_SHA}"
 REMOTE_FULL
-    registry_push_script
-  } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${LOCAL_FULL_IMAGE}" "${BUILD_SHA}" "${BASE_IMAGE_TAG}"
+  } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
+    "${LOCAL_MASTER_IMAGE}" "${LOCAL_WORKER_IMAGE}" "${BUILD_SHA}" \
+    "${MASTER_REPO}" "${WORKER_REPO}" "${MASTER_BASE_IMAGE_TAG}" "${WORKER_BASE_IMAGE_TAG}"
 else
+  # 若远端缺少独立 worker 基座，则从完整 worker-runtime 目标构建，严禁从主镜像裁剪
+  NEED_WORKER_FULL=0
+  if ! ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${WORKER_BASE_IMAGE_TAG}" "${WORKER_REPO}" <<'REMOTE_CHECK_WORKER_BASE'
+set -euo pipefail
+WORKER_BASE="$1"
+WORKER_REPO="$2"
+if docker image inspect "${WORKER_BASE}" >/dev/null 2>&1; then
+  exit 0
+fi
+if docker image inspect "127.0.0.1:5000/${WORKER_REPO}:latest" >/dev/null 2>&1; then
+  exit 0
+fi
+if docker pull "127.0.0.1:5000/${WORKER_REPO}:latest" >/dev/null 2>&1; then
+  exit 0
+fi
+exit 1
+REMOTE_CHECK_WORKER_BASE
+  then
+    NEED_WORKER_FULL=1
+    log "远端缺少 ${WORKER_BASE_IMAGE_TAG} 基座，改为本地完整构建 worker-runtime（不从主镜像裁剪）..."
+    build_worker_full
+  fi
+
   log "通过 SSH 传输增量产物包 (${PAYLOAD_SIZE}) 到 ${DEPLOY_SSH_TARGET}..."
   scp "${SSH_OPTS[@]}" "${PAYLOAD_TAR_GZ}" "${DEPLOY_SSH_TARGET}:/tmp/qsuite-payload-${BUILD_SHA}.tar.gz"
+  if [[ "${NEED_WORKER_FULL}" -eq 1 ]]; then
+    log "通过 SSH 流式传输完整 worker 镜像到 ${DEPLOY_SSH_TARGET}..."
+    docker save "${LOCAL_WORKER_IMAGE}" | gzip -3 | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "gunzip | docker load"
+  fi
 
-  log "在 ${DEPLOY_SSH_TARGET} 上基于基础层装配镜像并推入本地私有 registry..."
+  log "在 ${DEPLOY_SSH_TARGET} 上基于各自基座装配双镜像并推入本地私有 registry..."
   {
+    registry_repair_and_push_script
     cat <<'REMOTE_PACK'
 set -euo pipefail
 CURRENT_SHA="$1"
-BASE_TAG="$2"
+MASTER_REPO="$2"
+WORKER_REPO="$3"
+MASTER_BASE="$4"
+WORKER_BASE="$5"
+NEED_WORKER_FULL="$6"
+WORKER_SRC="$7"
 PAYLOAD="/tmp/qsuite-payload-${CURRENT_SHA}.tar.gz"
 WORK_DIR="$(mktemp -d /tmp/qsuite-assemble.XXXXXX)"
 trap 'rm -rf "${WORK_DIR}" "${PAYLOAD}"' EXIT
 
-# 首次使用时，从现有生产镜像初始化固定基础层，避免每次叠加层数增长
-if ! docker image inspect "${BASE_TAG}" >/dev/null 2>&1; then
-  if ! docker image inspect 127.0.0.1:5000/qsuite:latest >/dev/null 2>&1; then
-    docker pull 127.0.0.1:5000/qsuite:latest
+if ! docker image inspect "${MASTER_BASE}" >/dev/null 2>&1; then
+  if ! docker image inspect "127.0.0.1:5000/${MASTER_REPO}:latest" >/dev/null 2>&1; then
+    docker pull "127.0.0.1:5000/${MASTER_REPO}:latest"
   fi
-  docker tag 127.0.0.1:5000/qsuite:latest "${BASE_TAG}"
+  docker tag "127.0.0.1:5000/${MASTER_REPO}:latest" "${MASTER_BASE}"
 fi
 
 tar -xzf "${PAYLOAD}" -C "${WORK_DIR}"
-cat > "${WORK_DIR}/Dockerfile" <<DOCKERFILE
-FROM ${BASE_TAG}
+mkdir -p "${WORK_DIR}/master" "${WORK_DIR}/worker"
+cp -a "${WORK_DIR}/bin" "${WORK_DIR}/master/bin"
+cp -a "${WORK_DIR}/web" "${WORK_DIR}/master/web"
+cat > "${WORK_DIR}/master/Dockerfile" <<DOCKERFILE
+FROM ${MASTER_BASE}
 RUN rm -rf /app/web/dist
 COPY bin/ /usr/local/bin/
 COPY web/dist /app/web/dist
 DOCKERFILE
-
 docker buildx build \
   --platform linux/amd64 \
   --provenance=false \
   --sbom=false \
   --load \
   -q \
-  -t "127.0.0.1:5000/qsuite:${CURRENT_SHA}" \
-  -t "127.0.0.1:5000/qsuite:latest" \
-  "${WORK_DIR}"
+  -t "127.0.0.1:5000/${MASTER_REPO}:${CURRENT_SHA}" \
+  "${WORK_DIR}/master"
 
-REMOTE_PACK
-    registry_push_script
-  } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${BUILD_SHA}" "${BASE_IMAGE_TAG}"
+if [[ "${NEED_WORKER_FULL}" -eq 1 ]]; then
+  docker tag "${WORKER_SRC}" "${WORKER_BASE}"
+  docker tag "${WORKER_SRC}" "127.0.0.1:5000/${WORKER_REPO}:${CURRENT_SHA}"
+  docker rmi "${WORKER_SRC}" >/dev/null 2>&1 || true
+else
+  if ! docker image inspect "${WORKER_BASE}" >/dev/null 2>&1; then
+    docker tag "127.0.0.1:5000/${WORKER_REPO}:latest" "${WORKER_BASE}"
+  fi
+  cp "${WORK_DIR}/bin/qworker" "${WORK_DIR}/worker/qworker"
+  cat > "${WORK_DIR}/worker/Dockerfile" <<DOCKERFILE
+FROM ${WORKER_BASE}
+COPY qworker /usr/local/bin/qworker
+DOCKERFILE
+  docker buildx build \
+    --platform linux/amd64 \
+    --provenance=false \
+    --sbom=false \
+    --load \
+    -q \
+    -t "127.0.0.1:5000/${WORKER_REPO}:${CURRENT_SHA}" \
+    "${WORK_DIR}/worker"
 fi
 
-# 6. 远端拉取、平滑重启、健康检查与旧镜像 GC
+registry_repair_and_push "${MASTER_REPO}" "${CURRENT_SHA}"
+registry_repair_and_push "${WORKER_REPO}" "${CURRENT_SHA}"
+verify_repo_tags "${MASTER_REPO}" "${CURRENT_SHA}"
+verify_repo_tags "${WORKER_REPO}" "${CURRENT_SHA}"
+REMOTE_PACK
+  } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
+    "${BUILD_SHA}" "${MASTER_REPO}" "${WORKER_REPO}" \
+    "${MASTER_BASE_IMAGE_TAG}" "${WORKER_BASE_IMAGE_TAG}" \
+    "${NEED_WORKER_FULL}" "${LOCAL_WORKER_IMAGE}"
+fi
+
+# 6. 双不可变版本标签校验通过后再切换 latest、重启主节点与执行双仓库 GC
 verify_release_lock
-log "在 ${DEPLOY_SSH_TARGET} 上平滑重启 qsuited 并验证健康状态..."
-ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" "${BUILD_SHA}" <<'REMOTE_RESTART'
+log "在 ${DEPLOY_SSH_TARGET} 上切换 latest 标签、平滑重启 qsuited 并验证健康状态..."
+{
+  registry_repair_and_push_script
+  cat <<'REMOTE_RESTART'
 set -euo pipefail
 COMPOSE_DIR="$1"
 CURRENT_SHA="$2"
+MASTER_REPO="$3"
+WORKER_REPO="$4"
 cd "${COMPOSE_DIR}"
 
 prev_keep=""
@@ -361,12 +495,17 @@ if [ -f .last_deployed_sha ]; then
   prev_keep="$(cat .last_deployed_sha)"
 fi
 
+docker tag "127.0.0.1:5000/${MASTER_REPO}:${CURRENT_SHA}" "127.0.0.1:5000/${MASTER_REPO}:latest"
+docker tag "127.0.0.1:5000/${WORKER_REPO}:${CURRENT_SHA}" "127.0.0.1:5000/${WORKER_REPO}:latest"
+registry_repair_and_push "${MASTER_REPO}" "latest"
+registry_repair_and_push "${WORKER_REPO}" "latest"
+
 override=$(mktemp)
 trap 'rm -f "$override"' EXIT
-printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/qsuite:%s\n' "$CURRENT_SHA" > "$override"
+printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/%s:%s\n' "$MASTER_REPO" "$CURRENT_SHA" > "$override"
 docker compose -f docker-compose.yml -f "$override" pull qsuited
 docker compose -f docker-compose.yml -f "$override" up -d qsuited
-expected_image=$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/qsuite:$CURRENT_SHA")
+expected_image=$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/${MASTER_REPO}:${CURRENT_SHA}")
 actual_image=$(docker inspect --format '{{.Image}}' qsuited)
 running=$(docker inspect --format '{{.State.Running}}' qsuited)
 [[ "$actual_image" == "$expected_image" && "$running" == true ]] || exit 1
@@ -390,15 +529,12 @@ running=$(docker inspect --format '{{.State.Running}}' qsuited)
 printf '%s\n' "${CURRENT_SHA}" > .last_deployed_sha.tmp
 mv .last_deployed_sha.tmp .last_deployed_sha
 
-# 清理私有 registry 旧 tag（保留 latest + 当前 SHA + 上一个完好 SHA）
-# 注意：Docker 29 (containerd image store) 推送的顶层对象为 OCI Image Index，子 manifest 无独立 tag；
-# registry:2 (v2.8) 的 `garbage-collect --delete-untagged` 不识别 OCI Index 子引用，会误删有效子 manifest。
-# 因此这里通过 Registry HTTP API 显式按引用计数删除旧 tag 的顶层 Index 与孤儿子 manifest，
-# 再执行不带 `--delete-untagged` 的 `garbage-collect` 安全回收无主 blob，并在回收后校验算力机拉取完整性。
-python3 - "${CURRENT_SHA}" "${prev_keep}" <<'PY'
+# 按仓库引用计数清理旧 tag 的顶层 Index 与孤儿子 manifest，同时覆盖主镜像和 worker 镜像仓库
+python3 - "${CURRENT_SHA}" "${prev_keep}" "${MASTER_REPO}" "${WORKER_REPO}" <<'PY'
 import json, sys, urllib.error, urllib.request
 
 current_sha, prev_keep = sys.argv[1], sys.argv[2]
+repos = sys.argv[3:]
 ACCEPT = ", ".join([
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -406,80 +542,79 @@ ACCEPT = ", ".join([
     "application/vnd.docker.distribution.manifest.v2+json",
 ])
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-REPO = "http://127.0.0.1:5000/v2/qsuite"
 
-def fetch_manifest(ref):
-    req = urllib.request.Request(f"{REPO}/manifests/{ref}", headers={"Accept": ACCEPT})
-    with opener.open(req, timeout=5) as resp:
-        return resp.headers.get("Docker-Content-Digest"), json.loads(resp.read().decode("utf-8"))
+for repo_name in repos:
+    REPO = f"http://127.0.0.1:5000/v2/{repo_name}"
 
-def head_ok(path):
-    try:
-        with opener.open(urllib.request.Request(f"{REPO}/{path}", method="HEAD", headers={"Accept": ACCEPT}), timeout=5):
-            return True
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return False
-        raise
+    def fetch_manifest(ref):
+        req = urllib.request.Request(f"{REPO}/manifests/{ref}", headers={"Accept": ACCEPT})
+        with opener.open(req, timeout=5) as resp:
+            return resp.headers.get("Docker-Content-Digest"), json.loads(resp.read().decode("utf-8"))
 
-try:
-    with opener.open(urllib.request.Request(f"{REPO}/tags/list"), timeout=5) as resp:
-        tags = json.loads(resp.read().decode("utf-8")).get("tags") or []
-except urllib.error.HTTPError as e:
-    tags = [] if e.code == 404 else (_ for _ in ()).throw(e)
-
-keep_tags = {"latest", current_sha}
-if prev_keep and prev_keep in tags:
-    keep_tags.add(prev_keep)
-
-tag_info = {}
-for tag in tags:
-    try:
-        top_digest, doc = fetch_manifest(tag)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            continue
-        raise
-    children = [m["digest"] for m in (doc.get("manifests") or []) if m.get("digest")]
-    healthy = all(head_ok(f"manifests/{d}") for d in children)
-    tag_info[tag] = (top_digest, children, healthy)
-
-# 若上一个保留 tag 已残缺，不再保留以免残留无效引用
-if prev_keep in keep_tags and not tag_info.get(prev_keep, (None, [], False))[2]:
-    keep_tags.discard(prev_keep)
-
-protected = set()
-for tag in keep_tags:
-    info = tag_info.get(tag)
-    if not info:
-        continue
-    top_digest, children, _ = info
-    if top_digest:
-        protected.add(top_digest)
-    protected.update(children)
-
-to_delete = []
-for tag, (top_digest, children, _) in tag_info.items():
-    if tag in keep_tags:
-        continue
-    if top_digest and top_digest not in protected:
-        to_delete.append(top_digest)
-    for child in children:
-        if child not in protected:
-            to_delete.append(child)
-
-for digest in dict.fromkeys(to_delete):
-    try:
-        with opener.open(urllib.request.Request(f"{REPO}/manifests/{digest}", method="DELETE"), timeout=5):
-            pass
-    except urllib.error.HTTPError as e:
-        if e.code != 404:
+    def head_ok(path):
+        try:
+            with opener.open(urllib.request.Request(f"{REPO}/{path}", method="HEAD", headers={"Accept": ACCEPT}), timeout=5):
+                return True
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False
             raise
+
+    try:
+        with opener.open(urllib.request.Request(f"{REPO}/tags/list"), timeout=5) as resp:
+            tags = json.loads(resp.read().decode("utf-8")).get("tags") or []
+    except urllib.error.HTTPError as e:
+        tags = [] if e.code == 404 else (_ for _ in ()).throw(e)
+
+    keep_tags = {"latest", current_sha}
+    if prev_keep and prev_keep in tags:
+        keep_tags.add(prev_keep)
+
+    tag_info = {}
+    for tag in tags:
+        try:
+            top_digest, doc = fetch_manifest(tag)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                continue
+            raise
+        children = [m["digest"] for m in (doc.get("manifests") or []) if m.get("digest")]
+        healthy = all(head_ok(f"manifests/{d}") for d in children)
+        tag_info[tag] = (top_digest, children, healthy)
+
+    if prev_keep in keep_tags and not tag_info.get(prev_keep, (None, [], False))[2]:
+        keep_tags.discard(prev_keep)
+
+    protected = set()
+    for tag in keep_tags:
+        info = tag_info.get(tag)
+        if not info:
+            continue
+        top_digest, children, _ = info
+        if top_digest:
+            protected.add(top_digest)
+        protected.update(children)
+
+    to_delete = []
+    for tag, (top_digest, children, _) in tag_info.items():
+        if tag in keep_tags:
+            continue
+        if top_digest and top_digest not in protected:
+            to_delete.append(top_digest)
+        for child in children:
+            if child not in protected:
+                to_delete.append(child)
+
+    for digest in dict.fromkeys(to_delete):
+        try:
+            with opener.open(urllib.request.Request(f"{REPO}/manifests/{digest}", method="DELETE"), timeout=5):
+                pass
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
 PY
 
 docker exec qsuite-registry /bin/registry garbage-collect /etc/docker/registry/config.yml >/dev/null 2>&1 || true
-# registry:2 的 garbage-collect 仅删除 blobs/ 数据文件，不会同步清理 repositories/*/_layers/ 下的软索引及内存缓存；
-# 若不清理悬空 _layers 链接并刷新实例，后续重推复用同一层时 HEAD 会误判 Layer already exists 而 GET 返回 0 字节。
 removed_after_gc="$(docker exec qsuite-registry sh -c '
 root=/var/lib/registry/docker/registry/v2
 count=0
@@ -505,47 +640,10 @@ if [ "${removed_after_gc}" -gt 0 ]; then
 fi
 docker image prune -f >/dev/null 2>&1 || true
 
-# 端到端校验 latest 与当前 SHA 在 GC 后仍具备完整 linux/amd64 manifest 及全部真实磁盘层 blob，杜绝算力机拉取 404 或 0 字节空包
-python3 - "${CURRENT_SHA}" "latest" <<'PY'
-import json, sys, urllib.request
-
-ACCEPT = ", ".join([
-    "application/vnd.oci.image.index.v1+json",
-    "application/vnd.docker.distribution.manifest.list.v2+json",
-    "application/vnd.oci.image.manifest.v1+json",
-    "application/vnd.docker.distribution.manifest.v2+json",
-])
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-REPO = "http://127.0.0.1:5000/v2/qsuite"
-
-def get_manifest(ref):
-    req = urllib.request.Request(f"{REPO}/manifests/{ref}", headers={"Accept": ACCEPT})
-    with opener.open(req, timeout=5) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-for tag in dict.fromkeys(sys.argv[1:]):
-    doc = get_manifest(tag)
-    if "manifests" in doc:
-        amd64 = [
-            m["digest"]
-            for m in doc["manifests"]
-            if m.get("platform", {}).get("os") == "linux"
-            and m.get("platform", {}).get("architecture") == "amd64"
-        ]
-        if not amd64:
-            raise SystemExit(f"registry 校验失败: qsuite:{tag} 缺少 linux/amd64 子 manifest")
-        doc = get_manifest(amd64[0])
-    for item in [doc["config"], *(doc.get("layers") or [])]:
-        digest, expected = item["digest"], item["size"]
-        # 使用带 Range 的 GET 强制 registry:2 打开底层磁盘 blob 文件并校验真实长度，绕过仅查 _layers 索引的 HEAD 假阳性
-        req = urllib.request.Request(f"{REPO}/blobs/{digest}", headers={"Range": "bytes=0-0"})
-        with opener.open(req, timeout=5) as resp:
-            cr = resp.headers.get("Content-Range", "")
-            actual = int(cr.split("/")[-1]) if "/" in cr else int(resp.headers.get("Content-Length", "0"))
-            body = resp.read()
-            if expected > 0 and (len(body) != 1 or actual != expected):
-                raise SystemExit(f"registry 校验失败: blob {digest} 磁盘大小异常 (expected={expected}, actual={actual}, read={len(body)})")
-PY
+verify_repo_tags "${MASTER_REPO}" "${CURRENT_SHA}" "latest"
+verify_repo_tags "${WORKER_REPO}" "${CURRENT_SHA}" "latest"
 REMOTE_RESTART
+} | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
+  "${DEPLOY_COMPOSE_DIR}" "${BUILD_SHA}" "${MASTER_REPO}" "${WORKER_REPO}"
 
-log "部署完成！当前运行版本: ${BUILD_SHA}"
+log "部署完成！当前运行版本: ${BUILD_SHA} (repos: ${MASTER_REPO}, ${WORKER_REPO})"

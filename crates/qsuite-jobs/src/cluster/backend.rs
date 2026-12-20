@@ -167,6 +167,7 @@ fn wire_error(e: ComputeErrorWire) -> ProtoError {
         ErrorKind::InsufficientMemory => ProtoError::InsufficientMemory(e.message),
         ErrorKind::CapabilityUnavailable => ProtoError::CapabilityUnavailable(e.message),
         ErrorKind::AbiMismatch => ProtoError::AbiMismatch(e.message),
+        ErrorKind::PluginCacheMiss => ProtoError::PluginCacheMiss(e.message),
         ErrorKind::ManifestMismatch => ProtoError::ManifestMismatch(e.message),
         ErrorKind::Transient => ProtoError::Storage(e.message),
         ErrorKind::DeterministicInput if e.message == ProtoError::TooLarge.to_string() => {
@@ -910,7 +911,7 @@ impl ClusterComputeBackend {
     ) -> Result<ComputeResponse, ProtoError> {
         self.compute_on(req, None, progress_tx).await
     }
-    async fn compute_on(
+    pub(super) async fn compute_on(
         &mut self,
         req: ComputeRequest,
         pinned_worker: Option<u64>,

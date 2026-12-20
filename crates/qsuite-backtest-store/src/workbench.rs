@@ -26,26 +26,9 @@ pub enum BacktestTaskStatus {
     Failed,
     Cancelled,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StrategyFactorSlot {
-    pub slot: String,
-    pub description: String,
-    pub required: bool,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StrategyParamSpec {
-    pub key: String,
-    pub default_value: String,
-    pub description: String,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompilerDiagnostic {
-    pub level: String,
-    pub message: String,
-    pub line: Option<usize>,
-    pub column: Option<usize>,
-    pub rendered: String,
-}
+pub use qsuite_factor_types::backtest::{
+    CompilerDiagnostic, StrategyFactorSlot, StrategyParamSpec,
+};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyBuildSummary {
     pub id: i64,

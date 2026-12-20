@@ -1,5 +1,7 @@
+mod builder;
 mod cas;
 mod config;
+use builder::StrategyBuilder;
 use cas::CasMarketStore;
 use clap::Parser;
 use config::Config;
@@ -192,6 +194,7 @@ impl SessionReports {
 struct Worker {
     kernel: ComputeKernel,
     cas: Option<Arc<CasMarketStore>>,
+    builder: Option<StrategyBuilder>,
     warm: Mutex<Vec<String>>,
     guard: Arc<IncrementalMemoryGuard>,
     capabilities: WorkerCapabilities,
@@ -228,6 +231,18 @@ impl Worker {
             .explicit_dedup_cache_mb
             .map(|mb| (mb.min(hello.dedup_cache_limit_mb) as usize).saturating_mul(1048576));
         let screen_cap = (hello.dedup_cache_limit_mb as usize).saturating_mul(1048576);
+        let builder = match &cfg.strategy_builder {
+            Some(bc) => Some(
+                StrategyBuilder::new(
+                    bc.cargo_bin.clone(),
+                    std::env::current_exe().unwrap_or_else(|_| "qworker".into()),
+                    bc.work_dir.clone(),
+                    Duration::from_secs(bc.max_timeout_secs),
+                )
+                .map_err(|e| ProtoError::Config(format!("invalid strategy_builder config: {e}")))?,
+            ),
+            None => None,
+        };
         let kernel = ComputeKernel::new(
             Arc::new(SharedDataEngine::with_field_cache_bytes(
                 store,
@@ -240,12 +255,14 @@ impl Worker {
         )
         .with_shared_cache_budget(shared_cache_bytes)
         .with_explicit_cache_caps(field_cap, panel_cap, Some(screen_cap))
-        .with_lgbm_library_path(cfg.lightgbm_library_path.clone());
+        .with_lgbm_library_path(cfg.lightgbm_library_path.clone())
+        .with_plugin_cache_dir(cfg.plugin_cache_dir.clone(), cfg.plugin_cache_limits)?;
         Ok(Self {
             guard: kernel.memory_guard(hello),
             capabilities: hello.capabilities.clone(),
             kernel,
             cas,
+            builder,
             warm: Mutex::default(),
         })
     }
@@ -271,6 +288,19 @@ impl Worker {
                     "unsupported {:?}",
                     payload.kind()
                 )));
+            }
+            if let ComputeRequest::CompileStrategy(req) = payload {
+                let Some(builder) = &self.builder else {
+                    return Err(ProtoError::CapabilityUnavailable(
+                        "strategy compilation is disabled on this worker".into(),
+                    ));
+                };
+                if let Some(entry) = reports.estimates.lock().unwrap().get_mut(&req_id) {
+                    entry.last_update = Some(Instant::now());
+                }
+                return builder
+                    .compile(*req, &flag)
+                    .map(|out| ComputeResponse::StrategyCompiled(Box::new(out)));
             }
             let fetch = Instant::now();
             let _batch = self.cas.as_ref().map(|c| c.pin());
@@ -417,6 +447,8 @@ async fn session(
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recovery_refresh = tokio::time::interval(Duration::from_secs(5));
     recovery_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut plugin_gc = tokio::time::interval(Duration::from_secs(600));
+    plugin_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut incoming = Box::pin(read.recv());
     loop {
         if deadline.is_some_and(|d| active.0.is_empty() || Instant::now() >= d) {
@@ -440,6 +472,11 @@ async fn session(
                 let reports=reports.clone();
                 let worker=worker.clone();
                 tokio::task::spawn_blocking(move||{let _=reports.send(&worker,None);});
+                continue;
+            }
+            _ = plugin_gc.tick() => {
+                let worker = worker.clone();
+                tokio::task::spawn_blocking(move || worker.kernel.plugin_cache.cleanup_expired());
                 continue;
             }
             Some((id, result)) = rx.recv() => {
@@ -525,6 +562,7 @@ async fn session(
                         if let Some(flag) = active.0.get(&req_id) {
                             flag.store(true, Ordering::Release);
                             worker.guard.wake_waiters();
+                            worker.kernel.plugin_cache.wake_waiters();
                         }
                         continue;
                     }
@@ -539,6 +577,7 @@ async fn session(
         if deadline.is_none() {
             reports.drain.store(true, Ordering::Release);
             worker.guard.wake_waiters();
+            worker.kernel.plugin_cache.wake_waiters();
             deadline = Some(Instant::now() + Duration::from_secs(grace.min(u32::MAX.into())));
             let _ = output.send(WsMessage::Binary(WorkerToMaster::Draining.encode()?));
         }

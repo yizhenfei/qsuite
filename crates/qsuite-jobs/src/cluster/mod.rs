@@ -74,6 +74,7 @@ pub(crate) enum WorkloadId {
     GruRun(i64),
     SegmentLgbmEval(i64, i64, i32),
     FactorEval(u64),
+    StrategyCompile(u64),
 }
 
 struct Pending {
@@ -327,6 +328,7 @@ pub(crate) struct WorkerCluster {
     stale_child: AtomicBool,
     lightgbm: Option<PathBuf>,
     root: PathBuf,
+    local_plugin_cache_dir: PathBuf,
     local_config_path: PathBuf,
     bin: PathBuf,
     grace: u64,
@@ -394,6 +396,7 @@ impl WorkerCluster {
             worker: Mutex::new(cfg.worker),
             stale_child: AtomicBool::new(false),
             root: cfg.layout.market_dir(),
+            local_plugin_cache_dir: cfg.layout.worker_plugins_cache_dir(),
             lightgbm: cfg.lightgbm_library_path.clone(),
             local_config_path: cfg.layout.local_worker_config_path(),
             bin: cfg.qworker_bin.clone(),
@@ -781,13 +784,6 @@ impl WorkerCluster {
             .ok_or_else(|| ProtoError::Config("local worker listener unavailable".into()))?;
         let path = &self.local_config_path;
         #[derive(Serialize)]
-        struct LocalConfig<'a> {
-            node: LocalNode<'a>,
-            market: LocalMarket<'a>,
-            worker: WorkerConfig,
-            lightgbm: Option<LocalLightgbm<'a>>,
-        }
-        #[derive(Serialize)]
         struct LocalLightgbm<'a> {
             library_path: &'a std::path::Path,
         }
@@ -806,14 +802,30 @@ impl WorkerCluster {
             self.stale_child.store(false, Ordering::Release);
             *current
         };
-        let settings = toml::to_string(&LocalConfig {
+        #[derive(Serialize)]
+        struct LocalWorkerSettings<'a> {
+            #[serde(flatten)]
+            base: WorkerConfig,
+            plugin_cache_dir: &'a std::path::Path,
+        }
+        #[derive(Serialize)]
+        struct LocalConfigWithPluginCache<'a> {
+            node: LocalNode<'a>,
+            market: LocalMarket<'a>,
+            worker: LocalWorkerSettings<'a>,
+            lightgbm: Option<LocalLightgbm<'a>>,
+        }
+        let settings = toml::to_string(&LocalConfigWithPluginCache {
             node: LocalNode {
                 master: addr,
                 auth_token: &self.token,
                 kind: "local",
             },
             market: LocalMarket { dir: &self.root },
-            worker,
+            worker: LocalWorkerSettings {
+                base: worker,
+                plugin_cache_dir: &self.local_plugin_cache_dir,
+            },
             lightgbm: self
                 .lightgbm
                 .as_deref()
@@ -832,6 +844,190 @@ impl WorkerCluster {
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()?)
+    }
+
+    pub(crate) fn find_compile_provider(
+        &self,
+        target_abi: &WorkerTargetAbi,
+        sdk_fp: &str,
+    ) -> Option<u64> {
+        let local = self.local_limit() > 0;
+        let nodes = self.nodes.lock().unwrap();
+        nodes
+            .iter()
+            .filter(|(_, n)| {
+                n.usable(local)
+                    && n.remote()
+                    && n.hello.protocol_version == PROTOCOL_VERSION
+                    && n.hello.capabilities.supports_strategy_compile
+                    && n.hello
+                        .capabilities
+                        .compute_kinds
+                        .contains(&ComputeKind::CompileStrategy)
+                    && n.hello.capabilities.target_abi == *target_abi
+                    && n.hello.capabilities.strategy_sdk_fingerprint.as_deref() == Some(sdk_fp)
+                    && self
+                        .server
+                        .authorized_build_workers
+                        .iter()
+                        .any(|id| id.trim() == n.hello.worker_id.trim())
+            })
+            .min_by_key(|(_, n)| n.pending.len())
+            .map(|(&id, _)| id)
+    }
+
+    pub(crate) fn has_warm_plugin_for_abi(
+        &self,
+        target_abi: &WorkerTargetAbi,
+        plugin_sha256: &str,
+        requires_lightgbm: bool,
+    ) -> bool {
+        let normalized = plugin_sha256.to_ascii_lowercase();
+        let local = self.local_limit() > 0;
+        self.nodes.lock().unwrap().values().any(|n| {
+            n.usable(local)
+                && n.hello
+                    .capabilities
+                    .compute_kinds
+                    .contains(&ComputeKind::RunBacktest)
+                && n.hello.capabilities.target_abi == *target_abi
+                && (!requires_lightgbm || n.hello.capabilities.lightgbm_available)
+                && n.telemetry
+                    .cached_plugins
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&normalized))
+        })
+    }
+
+    pub(crate) fn select_backtest_target_abi(
+        &self,
+        source_sha256: &str,
+        compiler: &qsuite_strategy_compiler::StrategyCompiler,
+        requires_lightgbm: bool,
+        excluded_abis: &HashSet<WorkerTargetAbi>,
+    ) -> crate::Result<WorkerTargetAbi> {
+        let host = WorkerTargetAbi::current();
+        let sdk_fp = qsuite_worker_proto::strategy_sdk_fingerprint();
+        let local = self.local_limit() > 0;
+        let online_abis: Vec<WorkerTargetAbi> = {
+            let nodes = self.nodes.lock().unwrap();
+            let mut abis = Vec::new();
+            for n in nodes.values() {
+                if n.usable(local)
+                    && n.hello
+                        .capabilities
+                        .compute_kinds
+                        .contains(&ComputeKind::RunBacktest)
+                    && (!requires_lightgbm || n.hello.capabilities.lightgbm_available)
+                    && !excluded_abis.contains(&n.hello.capabilities.target_abi)
+                    && !abis.contains(&n.hello.capabilities.target_abi)
+                {
+                    abis.push(n.hello.capabilities.target_abi.clone());
+                }
+            }
+            abis
+        };
+        // 1. Prefer an online eligible ABI that already has a cached plugin artifact.
+        if online_abis.contains(&host) && compiler.has_cached_plugin_for(&host, source_sha256) {
+            return Ok(host);
+        }
+        if let Some(abi) = online_abis
+            .iter()
+            .find(|abi| compiler.has_cached_plugin_for(abi, source_sha256))
+        {
+            return Ok(abi.clone());
+        }
+        // 2. Next prefer local/online host ABI (compiled locally on host).
+        if !excluded_abis.contains(&host) && (local || online_abis.contains(&host)) {
+            return Ok(host);
+        }
+        // 3. If cloud autoscaler is enabled, consider its target ABIs (preferring cached artifacts).
+        let cloud_abis: Vec<WorkerTargetAbi> = if self.cloud_enabled.load(Ordering::Acquire) {
+            self.cloud_capabilities
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| {
+                    c.compute_kinds.contains(&ComputeKind::RunBacktest)
+                        && (!requires_lightgbm || c.lightgbm_available)
+                        && !excluded_abis.contains(&c.target_abi)
+                })
+                .map(|c| c.target_abi.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(abi) = cloud_abis
+            .iter()
+            .find(|abi| compiler.has_cached_plugin_for(abi, source_sha256))
+        {
+            return Ok(abi.clone());
+        }
+        // 4. Prefer an online foreign ABI with an authorized compile provider.
+        if let Some(abi) = online_abis
+            .iter()
+            .find(|abi| self.find_compile_provider(abi, &sdk_fp).is_some())
+        {
+            return Ok(abi.clone());
+        }
+        // 5. Otherwise check cloud target ABI with authorized compile provider (or fail explicitly).
+        if let Some(abi) = cloud_abis
+            .iter()
+            .find(|abi| abi.is_host() || self.find_compile_provider(abi, &sdk_fp).is_some())
+        {
+            return Ok(abi.clone());
+        }
+        if online_abis.is_empty() && cloud_abis.is_empty() {
+            if !excluded_abis.contains(&host) {
+                return Ok(host);
+            }
+            return Err(JobsError::External(format!(
+                "目标平台 {:?} 算力节点不可用且无其他可用 ABI",
+                excluded_abis
+            )));
+        }
+        Err(JobsError::External(format!(
+            "没有与当前可用算力节点匹配且具备授权编译能力的策略目标平台（在线节点 ABI: {:?}）",
+            online_abis
+        )))
+    }
+
+    pub(crate) async fn compile_strategy_remote(
+        self: &Arc<Self>,
+        worker_id: u64,
+        req: CompileStrategyRequest,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<CompileStrategyOutput, ProtoError> {
+        let mut backend = ClusterComputeBackend::new(
+            self.clone(),
+            WorkloadId::StrategyCompile(self.next_id()),
+            cancel,
+            Arc::default(),
+        );
+        let request_id = req.request_id.clone();
+        let target_abi = req.target_abi.clone();
+        let sdk_fp = req.sdk_fingerprint.clone();
+        let source_sha = req.source_sha256.clone();
+        let out = backend
+            .compute_on(
+                ComputeRequest::CompileStrategy(Box::new(req)),
+                Some(worker_id),
+                None,
+            )
+            .await?;
+        let ComputeResponse::StrategyCompiled(compiled) = out else {
+            return Err(ProtoError::Invalid("unexpected compile strategy response"));
+        };
+        if compiled.request_id != request_id
+            || compiled.target_abi != target_abi
+            || compiled.sdk_fingerprint != sdk_fp
+            || !compiled.source_sha256.eq_ignore_ascii_case(&source_sha)
+        {
+            return Err(ProtoError::Invalid(
+                "remote compile response metadata mismatch",
+            ));
+        }
+        Ok(*compiled)
     }
     pub(crate) fn start_forecast_local(self: &Arc<Self>) {
         if !self.serving.load(Ordering::Acquire)

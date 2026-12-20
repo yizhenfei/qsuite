@@ -1,12 +1,150 @@
 use qsuite_core::TradeDate;
+pub use qsuite_strategy_sdk::{
+    ABI_VERSION as STRATEGY_ABI_VERSION, ffi::LAYOUT_HASH as STRATEGY_LAYOUT_HASH,
+};
+use qsuite_strategy_sdk::{ABI_VERSION, ffi::LAYOUT_HASH};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::File,
     io::{self, BufWriter, Write},
     path::Path,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyFactorSlot {
+    pub slot: String,
+    pub description: String,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyParamSpec {
+    pub key: String,
+    pub default_value: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompilerDiagnostic {
+    pub level: String,
+    pub message: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub rendered: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WorkerTargetAbi {
+    pub os: String,
+    pub arch: String,
+    pub strategy_abi_key: String,
+}
+
+impl WorkerTargetAbi {
+    pub fn current() -> Self {
+        Self::for_target(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    pub fn for_target(os: &str, arch: &str) -> Self {
+        Self {
+            os: os.to_owned(),
+            arch: arch.to_owned(),
+            strategy_abi_key: format!("abi-v{ABI_VERSION}-{LAYOUT_HASH:016x}-{os}-{arch}"),
+        }
+    }
+
+    pub fn is_host(&self) -> bool {
+        *self == Self::current()
+    }
+
+    pub fn dll_extension(&self) -> Result<&'static str, String> {
+        match self.os.as_str() {
+            "linux" | "freebsd" | "netbsd" | "openbsd" => Ok("so"),
+            "macos" => Ok("dylib"),
+            "windows" => Ok("dll"),
+            other => Err(format!(
+                "unsupported target OS for strategy plugin: {other}"
+            )),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let valid_ident = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        };
+        if !valid_ident(&self.os) || !valid_ident(&self.arch) {
+            return Err(format!(
+                "invalid worker target ABI '{}/{}'",
+                self.os, self.arch
+            ));
+        }
+        let _ = self.dll_extension()?;
+        let expected = format!(
+            "abi-v{ABI_VERSION}-{LAYOUT_HASH:016x}-{}-{}",
+            self.os, self.arch
+        );
+        if self.strategy_abi_key != expected {
+            return Err(format!(
+                "worker target ABI key mismatch: expected '{expected}', found '{}'",
+                self.strategy_abi_key
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for WorkerTargetAbi {
+    fn default() -> Self {
+        Self::current()
+    }
+}
+
+impl fmt::Display for WorkerTargetAbi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{} ({})", self.os, self.arch, self.strategy_abi_key)
+    }
+}
+
+pub const EMBEDDED_STRATEGY_SDK_FILES: &[(&str, &str)] = &[
+    (
+        "Cargo.toml",
+        "[package]\nname = \"qsuite-strategy-sdk\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    ),
+    (
+        "src/lib.rs",
+        include_str!("../../qsuite-strategy-sdk/src/lib.rs"),
+    ),
+    (
+        "src/stats.rs",
+        include_str!("../../qsuite-strategy-sdk/src/stats.rs"),
+    ),
+    (
+        "src/tests.rs",
+        include_str!("../../qsuite-strategy-sdk/src/tests.rs"),
+    ),
+    (
+        "src/types.rs",
+        include_str!("../../qsuite-strategy-sdk/src/types.rs"),
+    ),
+    (
+        "src/context.rs",
+        include_str!("../../qsuite-strategy-sdk/src/context.rs"),
+    ),
+    (
+        "src/ffi.rs",
+        include_str!("../../qsuite-strategy-sdk/src/ffi.rs"),
+    ),
+];
+
+pub fn strategy_sdk_fingerprint() -> String {
+    format!("sdk-v{ABI_VERSION}-{LAYOUT_HASH:016x}")
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredTradeInput {

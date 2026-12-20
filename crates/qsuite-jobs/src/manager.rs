@@ -80,7 +80,7 @@ struct Inner {
     active: Mutex<HashMap<i64, watch::Sender<ControlSignal>>>,
     recovered: std::sync::atomic::AtomicUsize,
     bt_changes: watch::Sender<()>,
-    compile_lock: tokio::sync::Mutex<()>,
+    strategy_compiler: qsuite_strategy_compiler::StrategyCompiler,
     combine_changed: Notify,
     seed_shutdown: watch::Sender<bool>,
     retry_seq: std::sync::atomic::AtomicU64,
@@ -455,6 +455,11 @@ impl JobManager {
             inner: Arc::new(Inner {
                 base_pool: store.pool().clone(),
                 autoscaler: crate::autoscaler::CloudAutoscaler::new(&cfg, &store)?,
+                strategy_compiler: qsuite_strategy_compiler::StrategyCompiler::new(
+                    cfg.layout.clone(),
+                    &cfg.cargo_bin,
+                    &cfg.qworker_bin,
+                ),
                 cfg,
                 runtime: std::sync::RwLock::new(runtime),
                 provider_changes: Mutex::new(()),
@@ -468,7 +473,6 @@ impl JobManager {
                 active: Default::default(),
                 recovered: Default::default(),
                 bt_changes: watch::channel(()).0,
-                compile_lock: Default::default(),
                 combine_changed: Notify::new(),
                 seed_shutdown: watch::channel(false).0,
                 retry_seq: std::sync::atomic::AtomicU64::new(0),

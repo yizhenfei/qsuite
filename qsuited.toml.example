@@ -29,6 +29,7 @@ page_limit = 5000
 # auth_token = "replace-with-64-hex-random-token"
 # heartbeat_interval_secs = 10
 # heartbeat_timeout_secs = 30
+# authorized_build_workers = []
 
 # 云扩容默认关闭。启用前需配置内网 worker_server 与云资源，评估按量费用。
 # Web「全站配置」中的运行时设置可覆盖文件初值。

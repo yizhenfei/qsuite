@@ -58,6 +58,20 @@ pub struct WorkerTelemetry {
     pub dedup_cache_entries: usize,
     pub cas_disk_used_mb: u64,
     pub warm_scopes: Vec<String>,
+    #[serde(default)]
+    pub cached_plugins: Vec<String>,
+    #[serde(default)]
+    pub plugin_cache_hits: u64,
+    #[serde(default)]
+    pub plugin_cache_loads: u64,
+    #[serde(default)]
+    pub plugin_cache_evictions: u64,
+    #[serde(default)]
+    pub plugin_cache_failures: u64,
+    #[serde(default)]
+    pub plugin_cache_handles: usize,
+    #[serde(default)]
+    pub plugin_cache_mapped_libraries: usize,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeErrorWire {
@@ -74,6 +88,7 @@ impl From<ProtoError> for ComputeErrorWire {
             ProtoError::DrainingRejected => ErrorKind::DrainingRejected,
             ProtoError::CapabilityUnavailable(_) => ErrorKind::CapabilityUnavailable,
             ProtoError::AbiMismatch(_) => ErrorKind::AbiMismatch,
+            ProtoError::PluginCacheMiss(_) => ErrorKind::PluginCacheMiss,
             ProtoError::InsufficientMemory(_) => ErrorKind::InsufficientMemory,
             ProtoError::ManifestMismatch(_) => ErrorKind::ManifestMismatch,
             ProtoError::Storage(_)
@@ -89,10 +104,14 @@ impl From<ProtoError> for ComputeErrorWire {
                 | ProtoError::InsufficientMemory(message)
                 | ProtoError::CapabilityUnavailable(message)
                 | ProtoError::AbiMismatch(message)
+                | ProtoError::PluginCacheMiss(message)
                 | ProtoError::ManifestMismatch(message) => message,
                 _ => e.to_string(),
             },
-            retryable: matches!(kind, ErrorKind::Transient | ErrorKind::DrainingRejected),
+            retryable: matches!(
+                kind,
+                ErrorKind::Transient | ErrorKind::DrainingRejected | ErrorKind::PluginCacheMiss
+            ),
             cancelled: kind == ErrorKind::Cancelled,
         }
     }
@@ -103,6 +122,7 @@ pub enum ErrorKind {
     ManifestMismatch,
     CapabilityUnavailable,
     AbiMismatch,
+    PluginCacheMiss,
     DeterministicInput,
     DrainingRejected,
     Cancelled,
@@ -135,44 +155,12 @@ pub enum ComputeKind {
     ExactDedup,
     FinalizeRound,
     EvalSingleFactor,
+    CompileStrategy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct WorkerTargetAbi {
-    pub os: String,
-    pub arch: String,
-    pub strategy_abi_key: String,
-}
-
-impl WorkerTargetAbi {
-    pub fn current() -> Self {
-        Self::for_target(std::env::consts::OS, std::env::consts::ARCH)
-    }
-
-    pub fn for_target(os: &str, arch: &str) -> Self {
-        Self {
-            os: os.to_owned(),
-            arch: arch.to_owned(),
-            strategy_abi_key: format!(
-                "abi-v{}-{:016x}-{os}-{arch}",
-                qsuite_strategy_sdk::ABI_VERSION,
-                qsuite_strategy_sdk::ffi::LAYOUT_HASH
-            ),
-        }
-    }
-}
-
-impl Default for WorkerTargetAbi {
-    fn default() -> Self {
-        Self::current()
-    }
-}
-
-impl std::fmt::Display for WorkerTargetAbi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{} ({})", self.os, self.arch, self.strategy_abi_key)
-    }
-}
+pub use qsuite_factor_types::backtest::{
+    CompilerDiagnostic, WorkerTargetAbi, strategy_sdk_fingerprint,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerCapabilities {
@@ -182,6 +170,10 @@ pub struct WorkerCapabilities {
     pub lightgbm_available: bool,
     #[serde(default)]
     pub target_abi: WorkerTargetAbi,
+    #[serde(default)]
+    pub supports_strategy_compile: bool,
+    #[serde(default)]
+    pub strategy_sdk_fingerprint: Option<String>,
 }
 impl WorkerCapabilities {
     pub fn probe(path: Option<&std::path::Path>) -> Self {
@@ -218,7 +210,21 @@ impl WorkerCapabilities {
             compute_kinds,
             lightgbm_available,
             target_abi: WorkerTargetAbi::current(),
+            supports_strategy_compile: false,
+            strategy_sdk_fingerprint: None,
         }
+    }
+    pub fn with_strategy_compile(mut self, enabled: bool) -> Self {
+        self.supports_strategy_compile = enabled;
+        self.compute_kinds
+            .retain(|k| *k != ComputeKind::CompileStrategy);
+        if enabled {
+            self.compute_kinds.push(ComputeKind::CompileStrategy);
+            self.strategy_sdk_fingerprint = Some(strategy_sdk_fingerprint());
+        } else {
+            self.strategy_sdk_fingerprint = None;
+        }
+        self
     }
     pub fn supports(&self, req: &ComputeRequest) -> bool {
         self.compute_kinds.contains(&req.kind())
@@ -229,6 +235,12 @@ impl WorkerCapabilities {
                     _ => true,
                 },
                 ComputeRequest::RunBacktest(r) => self.target_abi == r.plugin_target_abi,
+                ComputeRequest::CompileStrategy(r) => {
+                    self.supports_strategy_compile
+                        && self.target_abi == r.target_abi
+                        && self.strategy_sdk_fingerprint.as_deref()
+                            == Some(r.sdk_fingerprint.as_str())
+                }
                 _ => true,
             }
             && (!req.requires_lightgbm() || self.lightgbm_available)
@@ -253,6 +265,7 @@ impl ComputeRequest {
             Self::RefreshFingerprints(_) => ComputeKind::RefreshFingerprints,
             Self::ExactDedup(_) => ComputeKind::ExactDedup,
             Self::FinalizeRound(_) => ComputeKind::FinalizeRound,
+            Self::CompileStrategy(_) => ComputeKind::CompileStrategy,
         }
     }
     pub fn requires_lightgbm(&self) -> bool {
@@ -557,6 +570,7 @@ pub enum ComputeRequest {
     ExactDedup(ExactDedupBatch),
     FinalizeRound(FinalizeRoundBatch),
     EvalSingleFactor(Box<EvalSingleFactorRequest>),
+    CompileStrategy(Box<CompileStrategyRequest>),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeResponse {
@@ -576,6 +590,49 @@ pub enum ComputeResponse {
     DedupCompleted(ExactDedupOutput),
     RoundFinalized,
     SingleFactorEvaluated(Box<EvalSingleFactorOutput>),
+    StrategyCompiled(Box<CompileStrategyOutput>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompileStrategyRequest {
+    pub request_id: String,
+    pub target_abi: WorkerTargetAbi,
+    pub sdk_fingerprint: String,
+    pub source_sha256: String,
+    pub source_code: String,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CompileStrategyOutcome {
+    Succeeded {
+        plugin_sha256: String,
+        plugin_blob: BlobRef,
+        abi_version: u32,
+        layout_hash: u64,
+        meta_name: String,
+        meta_version: String,
+        meta_description: String,
+        diagnostics: Vec<CompilerDiagnostic>,
+        compiler_output: String,
+        duration_ms: u64,
+    },
+    Failed {
+        diagnostics: Vec<CompilerDiagnostic>,
+        compiler_output: String,
+        duration_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompileStrategyOutput {
+    pub request_id: String,
+    pub target_abi: WorkerTargetAbi,
+    pub sdk_fingerprint: String,
+    pub source_sha256: String,
+    pub outcome: CompileStrategyOutcome,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct ContextMeta {
@@ -734,6 +791,7 @@ impl WorkerToMaster {
                 ComputeResponse::SeedsEvaluated(o) => Some(&mut o.blobs),
                 ComputeResponse::CurationInspected(o) => Some(&mut o.blobs),
                 ComputeResponse::CandidatesEvaluated(o) => Some(&mut o.blobs),
+                ComputeResponse::StrategyCompiled(o) => Some(&mut o.blobs),
                 _ => None,
             }
         } else {
@@ -969,7 +1027,8 @@ pub struct RunBacktestRequest {
     pub plugin_sha256: String,
     #[serde(default)]
     pub plugin_target_abi: WorkerTargetAbi,
-    pub plugin_blob: BlobRef,
+    #[serde(default)]
+    pub plugin_blob: Option<BlobRef>,
     #[serde(skip)]
     pub blobs: Vec<u8>,
     #[serde(with = "qsuite_eval::display_serde")]
@@ -1151,10 +1210,10 @@ fn backtest_request_uses_binary_plugin_attachment() {
         payload: ComputeRequest::RunBacktest(Box::new(RunBacktestRequest {
             plugin_sha256: "hash".into(),
             plugin_target_abi: WorkerTargetAbi::current(),
-            plugin_blob: BlobRef {
+            plugin_blob: Some(BlobRef {
                 offset: 0,
                 len: bytes.len() as u32,
-            },
+            }),
             blobs: bytes.clone(),
             start_date: "2024-01-02".parse().unwrap(),
             end_date: None,
@@ -1192,7 +1251,10 @@ fn backtest_request_uses_binary_plugin_attachment() {
     else {
         panic!("unexpected request")
     };
-    assert_eq!(decoded.plugin_blob.bytes(&decoded.blobs).unwrap(), bytes);
+    assert_eq!(
+        decoded.plugin_blob.unwrap().bytes(&decoded.blobs).unwrap(),
+        bytes
+    );
     assert_eq!(decoded.slippage_bps, Decimal::new(12345, 7));
     assert_eq!(decoded.slippage_ticks, 3);
     assert_eq!(decoded.risk_free_rate, Decimal::new(2, 2));
@@ -1328,7 +1390,7 @@ fn heterogeneous_backtest_abi_filtering_and_error_kind() {
     let bt_req = ComputeRequest::RunBacktest(Box::new(RunBacktestRequest {
         plugin_sha256: "hash".into(),
         plugin_target_abi: mac_abi,
-        plugin_blob: BlobRef { offset: 0, len: 0 },
+        plugin_blob: Some(BlobRef { offset: 0, len: 0 }),
         blobs: vec![],
         start_date: "2024-01-02".parse().unwrap(),
         end_date: None,
@@ -1377,7 +1439,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
     let base = RunBacktestRequest {
         plugin_sha256: "hash".into(),
         plugin_target_abi: WorkerTargetAbi::current(),
-        plugin_blob: BlobRef { offset: 0, len: 0 },
+        plugin_blob: Some(BlobRef { offset: 0, len: 0 }),
         blobs: vec![],
         start_date: "2024-01-02".parse().unwrap(),
         end_date: Some("2024-12-31".parse().unwrap()),

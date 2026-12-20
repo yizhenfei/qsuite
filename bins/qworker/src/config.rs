@@ -12,6 +12,8 @@ struct File {
     worker: Settings,
     #[serde(default)]
     lightgbm: qsuite_storage::config::LightgbmConfig,
+    #[serde(default)]
+    strategy_builder: StrategyBuilderSettings,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +43,26 @@ struct Settings {
     field_cache_mb: Option<u64>,
     dedup_panel_cache_mb: Option<u64>,
     idle_timeout_secs: Option<u64>,
+    plugin_cache_dir: Option<PathBuf>,
+    plugin_cache_max_handles: Option<usize>,
+    plugin_cache_max_mb: Option<u64>,
+    plugin_cache_disk_mb: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StrategyBuilderSettings {
+    enabled: bool,
+    cargo_bin: Option<PathBuf>,
+    work_dir: Option<PathBuf>,
+    max_build_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StrategyBuilderConfig {
+    pub cargo_bin: PathBuf,
+    pub work_dir: PathBuf,
+    pub max_timeout_secs: u64,
 }
 
 pub struct Config {
@@ -52,6 +74,9 @@ pub struct Config {
     pub lightgbm_library_path: Option<PathBuf>,
     pub explicit_field_cache_mb: Option<u64>,
     pub explicit_dedup_cache_mb: Option<u64>,
+    pub plugin_cache_dir: Option<PathBuf>,
+    pub plugin_cache_limits: qsuite_worker_proto::kernel::plugin_cache::PluginCacheLimits,
+    pub strategy_builder: Option<StrategyBuilderConfig>,
 }
 fn hostname() -> String {
     std::env::var("HOSTNAME")
@@ -82,6 +107,7 @@ impl Config {
             market,
             worker,
             lightgbm,
+            strategy_builder,
         } = toml::from_str(raw).map_err(|_| ProtoError::Config("invalid qworker.toml".into()))?;
         let (kind, root, limit) = match (node.kind.as_deref().unwrap_or("remote"), cas, market) {
             ("remote", Some(c), None) => (
@@ -139,13 +165,73 @@ impl Config {
             .name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(hostname);
+        let plugin_cache_dir = worker.plugin_cache_dir.or_else(|| {
+            (kind == WorkerKind::Remote).then(|| {
+                // Keep plugin cache in an isolated sibling dir outside the CAS blob tree.
+                root.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or_else(|| root.join("../plugins"), |p| p.join("plugins"))
+            })
+        });
+        let mut plugin_cache_limits =
+            qsuite_worker_proto::kernel::plugin_cache::PluginCacheLimits::default();
+        if let Some(h) = worker.plugin_cache_max_handles {
+            if h == 0 {
+                return Err(ProtoError::Config(
+                    "plugin_cache_max_handles must be positive".into(),
+                ));
+            }
+            plugin_cache_limits.max_handles = h;
+        }
+        if let Some(mb) = worker.plugin_cache_max_mb {
+            if mb == 0 {
+                return Err(ProtoError::Config(
+                    "plugin_cache_max_mb must be positive".into(),
+                ));
+            }
+            plugin_cache_limits.max_resident_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if let Some(mb) = worker.plugin_cache_disk_mb {
+            if mb == 0 {
+                return Err(ProtoError::Config(
+                    "plugin_cache_disk_mb must be positive".into(),
+                ));
+            }
+            plugin_cache_limits.max_disk_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        let strategy_builder = if strategy_builder.enabled {
+            if kind != WorkerKind::Remote {
+                return Err(ProtoError::Config(
+                    "strategy_builder can only be enabled on remote workers".into(),
+                ));
+            }
+            let work_dir = strategy_builder.work_dir.ok_or_else(|| {
+                ProtoError::Config("strategy_builder.work_dir is required when enabled".into())
+            })?;
+            if work_dir.as_os_str().is_empty() {
+                return Err(ProtoError::Config(
+                    "strategy_builder.work_dir must not be empty".into(),
+                ));
+            }
+            Some(StrategyBuilderConfig {
+                cargo_bin: strategy_builder.cargo_bin.unwrap_or_else(|| "cargo".into()),
+                work_dir,
+                max_timeout_secs: strategy_builder
+                    .max_build_timeout_secs
+                    .unwrap_or(120)
+                    .clamp(5, 600),
+            })
+        } else {
+            None
+        };
         let hello = WorkerHello {
             worker_id: node
                 .worker_id
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("{kind:?}/{name}")),
             session_id: session_id(),
-            capabilities: WorkerCapabilities::probe(lightgbm.library_path.as_deref()),
+            capabilities: WorkerCapabilities::probe(lightgbm.library_path.as_deref())
+                .with_strategy_compile(strategy_builder.is_some()),
             memory_limit_mb,
             name,
             kind,
@@ -174,6 +260,9 @@ impl Config {
                 .unwrap_or(if remote { 0 } else { 300 }),
             explicit_field_cache_mb,
             explicit_dedup_cache_mb,
+            plugin_cache_dir,
+            plugin_cache_limits,
+            strategy_builder,
         })
     }
 }
@@ -274,4 +363,58 @@ fn derived_config_and_capabilities() {
         .hello;
     assert_eq!(c.field_cache_limit_mb + c.dedup_cache_limit_mb, 9216);
     assert!(parse("memory_limit_mb=511").is_err());
+}
+
+#[test]
+fn strategy_builder_defaults_off_and_rejects_local_or_empty_workdir() {
+    let base = "[node]\nmaster='127.0.0.1:7879'\nauth_token='secret'\n";
+    let remote =
+        Config::parse_for_host(&format!("{base}[cas]\ncache_dir='/tmp/c'\n"), 10240).unwrap();
+    assert!(remote.strategy_builder.is_none());
+    assert!(!remote.hello.capabilities.supports_strategy_compile);
+    assert!(remote.hello.capabilities.strategy_sdk_fingerprint.is_none());
+    assert!(
+        !remote
+            .hello
+            .capabilities
+            .compute_kinds
+            .contains(&ComputeKind::CompileStrategy)
+    );
+
+    assert!(
+        Config::parse_for_host(
+            &format!("{base}kind='local'\n[market]\ndir='/tmp/m'\n[strategy_builder]\nenabled=true\nwork_dir='/tmp/b'\n"),
+            10240,
+        )
+        .is_err()
+    );
+    assert!(
+        Config::parse_for_host(
+            &format!("{base}[cas]\ncache_dir='/tmp/c'\n[strategy_builder]\nenabled=true\n"),
+            10240,
+        )
+        .is_err()
+    );
+    let enabled = Config::parse_for_host(
+        &format!("{base}[cas]\ncache_dir='/tmp/c'\n[strategy_builder]\nenabled=true\nwork_dir='/tmp/b'\ncargo_bin='cargo'\n"),
+        10240,
+    )
+    .unwrap();
+    assert!(enabled.strategy_builder.is_some());
+    assert!(enabled.hello.capabilities.supports_strategy_compile);
+    assert!(
+        enabled
+            .hello
+            .capabilities
+            .compute_kinds
+            .contains(&ComputeKind::CompileStrategy)
+    );
+    assert_eq!(
+        enabled
+            .hello
+            .capabilities
+            .strategy_sdk_fingerprint
+            .as_deref(),
+        Some(strategy_sdk_fingerprint().as_str())
+    );
 }

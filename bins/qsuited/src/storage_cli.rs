@@ -96,7 +96,10 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             }
         }
         Operation::Gc { paths, dry_run } => {
-            let (layout, settings) = config::resolve_with_settings(paths.config)?;
+            let (file, location) = config::load(paths.config)?;
+            let settings = file.storage.clone();
+            let layout = config::resolve_layout(location, file.paths)?;
+            let (cargo_bin, qworker_bin) = resolve_gc_compiler_bins(&layout, &file.binaries);
             let _instance_lock = if dry_run {
                 None
             } else {
@@ -207,8 +210,11 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             );
             let active_sources =
                 qsuite_backtest_store::BacktestStore::active_strategy_source_hashes_in(&db)?;
-            let compiler =
-                qsuite_strategy_compiler::StrategyCompiler::new(layout.clone(), "cargo", "qsuite");
+            let compiler = qsuite_strategy_compiler::StrategyCompiler::new(
+                layout.clone(),
+                cargo_bin,
+                qworker_bin,
+            );
             let strat_report = compiler.gc_cache(&active_sources, dry_run)?;
             println!(
                 "{prefix}strategy cache: {} plugins, {} dirs, {} bytes",
@@ -225,6 +231,17 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
         Operation::Migrate(options) => migrate::run(options)?,
     }
     Ok(())
+}
+
+fn resolve_gc_compiler_bins(
+    layout: &qsuite_storage::StorageLayout,
+    binaries: &config::BinariesConfig,
+) -> (PathBuf, PathBuf) {
+    let default_jobs = qsuite_jobs::JobsConfig::new(layout.clone());
+    (
+        binaries.cargo.clone().unwrap_or(default_jobs.cargo_bin),
+        binaries.qworker.clone().unwrap_or(default_jobs.qworker_bin),
+    )
 }
 
 fn nearest_existing_dir(path: &Path) -> Result<PathBuf> {
@@ -362,4 +379,31 @@ fn check_database_schema(db: &Connection, schema: &str) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gc_compiler_bins_use_configured_or_default_qworker_not_qsuite() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = qsuite_storage::StorageLayout::new(
+            dir.path().to_path_buf(),
+            qsuite_storage::PathSource::Derived,
+        );
+        let (_, default_qworker) =
+            resolve_gc_compiler_bins(&layout, &config::BinariesConfig::default());
+        assert_ne!(
+            default_qworker.file_stem().and_then(|s| s.to_str()),
+            Some("qsuite")
+        );
+        let custom = config::BinariesConfig {
+            qworker: Some(PathBuf::from("/opt/qsuite/qworker")),
+            cargo: Some(PathBuf::from("/opt/rust/cargo")),
+        };
+        let (cargo, qworker) = resolve_gc_compiler_bins(&layout, &custom);
+        assert_eq!(cargo, PathBuf::from("/opt/rust/cargo"));
+        assert_eq!(qworker, PathBuf::from("/opt/qsuite/qworker"));
+    }
 }

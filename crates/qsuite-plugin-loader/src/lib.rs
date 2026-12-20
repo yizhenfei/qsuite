@@ -5,4 +5,7 @@ mod loader;
 mod vtable;
 
 pub use error::PluginLoadError;
-pub use loader::{DynamicStrategy, PluginInspection, inspect_plugin};
+pub use loader::{
+    DynamicStrategy, PluginInspection, SharedPluginLibrary, VerifiedPluginFile, inspect_plugin,
+    library_load_count,
+};

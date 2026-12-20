@@ -99,13 +99,14 @@ def generate(output):
         "REMOTE_PUSH",
         "REMOTE_REGISTRY_PREP",
         "REMOTE_RESTART",
-    } or len(scripts) != 5:
+        "REMOTE_CHECK_WORKER_BASE",
+    } or len(scripts) != 6:
         raise ValueError("unsupported deployment protocol")
     payloads = dict(scripts)
     registry_push = payloads.pop("REMOTE_PUSH")
     for name, body in payloads.items():
-        if name in ("REMOTE_FULL", "REMOTE_PACK"):
-            body += "\n" + registry_push
+        if name in ("REMOTE_FULL", "REMOTE_PACK", "REMOTE_RESTART"):
+            body = registry_push + "\n" + body
         (output / (name + ".sh")).write_text(body + "\n")
     for template in ("qsuite-release@.service", "qsuite-release.socket"):
         text = (HERE.parent / "systemd" / template).read_text()

@@ -212,3 +212,132 @@ async fn reconnect_changes_session_and_preserves_identity() {
     .unwrap();
     child.kill().await.unwrap();
 }
+
+#[tokio::test]
+async fn remote_strategy_compile_requires_explicit_opt_in_and_returns_binary_attachment() {
+    use sha2::{Digest, Sha256};
+
+    let source =
+        include_str!("../../../crates/qsuite-strategy-compiler/src/templates/blank_skeleton.rs");
+    let source_sha = format!("{:x}", Sha256::digest(source.as_bytes()));
+    let make_req = |req_id: u64| MasterToWorker::Request {
+        req_id,
+        manifest_id: None,
+        estimated_core_secs: None,
+        payload: ComputeRequest::CompileStrategy(Box::new(CompileStrategyRequest {
+            request_id: format!("req-{req_id}"),
+            target_abi: WorkerTargetAbi::current(),
+            sdk_fingerprint: strategy_sdk_fingerprint(),
+            source_sha256: source_sha.clone(),
+            source_code: source.to_owned(),
+            timeout_secs: 60,
+        })),
+    };
+
+    // 1. Ordinary worker (strategy_builder disabled) does not advertise and rejects compile requests.
+    let (listener, mut child, _dir) = launch(0).await;
+    timeout(Duration::from_secs(10), async {
+        let mut ws = WebSocket::server(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let WsMessage::Binary(frame) = ws.recv().await.unwrap() else {
+            panic!()
+        };
+        let WorkerToMaster::Hello(h) = WorkerToMaster::decode(&frame).unwrap() else {
+            panic!()
+        };
+        assert!(!h.capabilities.supports_strategy_compile);
+        ws.send(WsMessage::Binary(make_req(1).encode().unwrap()))
+            .await
+            .unwrap();
+        let err = loop {
+            let WsMessage::Binary(resp_frame) = ws.recv().await.unwrap() else {
+                continue;
+            };
+            match WorkerToMaster::decode(&resp_frame).unwrap() {
+                WorkerToMaster::Telemetry(_)
+                | WorkerToMaster::Progress { .. }
+                | WorkerToMaster::Log { .. } => continue,
+                WorkerToMaster::Response { result, .. } => break result.unwrap_err(),
+                other => panic!("expected error Response, got {other:?}"),
+            }
+        };
+        assert_eq!(err.kind, ErrorKind::CapabilityUnavailable);
+    })
+    .await
+    .unwrap();
+    child.kill().await.unwrap();
+
+    // 2. Explicitly opted-in build worker compiles offline and returns verified binary attachment.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("builder.toml");
+    let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    qsuite_storage::fs::atomic_write_str(
+        &path,
+        &format!(
+            "[node]\nmaster='ws://{}'\nauth_token='secret'\nworker_id='builder-1'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads=2\n[strategy_builder]\nenabled=true\nwork_dir='{}'\ncargo_bin='{}'\n",
+            listener.local_addr().unwrap(),
+            dir.path().join("cas").display(),
+            dir.path().join("build").display(),
+            cargo_bin,
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qworker"))
+        .arg("--config")
+        .arg(&path)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(90), async {
+        let mut ws = WebSocket::server(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let WsMessage::Binary(frame) = ws.recv().await.unwrap() else {
+            panic!()
+        };
+        let WorkerToMaster::Hello(h) = WorkerToMaster::decode(&frame).unwrap() else {
+            panic!()
+        };
+        assert!(h.capabilities.supports_strategy_compile);
+        assert_eq!(
+            h.capabilities.strategy_sdk_fingerprint.as_deref(),
+            Some(strategy_sdk_fingerprint().as_str())
+        );
+        ws.send(WsMessage::Binary(make_req(2).encode().unwrap()))
+            .await
+            .unwrap();
+        let out = loop {
+            let WsMessage::Binary(resp_frame) = ws.recv().await.unwrap() else {
+                continue;
+            };
+            match WorkerToMaster::decode(&resp_frame).unwrap() {
+                WorkerToMaster::Telemetry(_)
+                | WorkerToMaster::Progress { .. }
+                | WorkerToMaster::Log { .. } => continue,
+                WorkerToMaster::Response {
+                    result: Ok(ComputeResponse::StrategyCompiled(out)),
+                    ..
+                } => break out,
+                other => panic!("expected StrategyCompiled response, got {other:?}"),
+            }
+        };
+        assert_eq!(out.request_id, "req-2");
+        assert_eq!(out.source_sha256, source_sha);
+        let CompileStrategyOutcome::Succeeded {
+            plugin_sha256,
+            plugin_blob,
+            ..
+        } = out.outcome
+        else {
+            panic!("expected compile success: {:?}", out.outcome)
+        };
+        let bytes = plugin_blob.bytes(&out.blobs).unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), plugin_sha256);
+    })
+    .await
+    .unwrap();
+    child.kill().await.unwrap();
+}

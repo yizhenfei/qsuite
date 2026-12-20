@@ -66,25 +66,47 @@ COPY --from=rust-builder \
 COPY --from=web-builder /src/web/dist /web/dist
 
 # -----------------------------------------------------------------------------
-# Stage 4: Unified Runtime Image (Master qsuited + Remote stateless qworker)
-# Ordered from lowest-change base environment to highest-change app layer
-# so daily SSH-tunnel `docker push` only transfers the ~15-25 MiB top layer.
+# Stage 4: Shared minimal runtime base (Master & Remote stateless Worker)
 # -----------------------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim AS runtime-base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    libgomp1 \
+    libstdc++6 \
+    tini \
+    tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=lgbm-fetcher /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
+RUN ldconfig
+
+# -----------------------------------------------------------------------------
+# Stage 5: Minimal stateless remote Worker image (qworker + LightGBM runtime only)
+# -----------------------------------------------------------------------------
+FROM runtime-base AS worker-runtime
+
+COPY --from=rust-builder /out/qworker /usr/local/bin/qworker
+
+ENV RUST_LOG=info
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["qworker", "--config", "/etc/qsuite/qworker.toml"]
+
+# -----------------------------------------------------------------------------
+# Stage 6: Master control-plane image (final default target)
+# Ordered from lowest-change base environment to highest-change app layer
+# so daily SSH-tunnel `docker push` only transfers the ~15-25 MiB top layer.
+# -----------------------------------------------------------------------------
+FROM runtime-base AS master-runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     gnupg \
     gcc \
     libc6-dev \
-    libgomp1 \
-    libstdc++6 \
     python3 \
     python3-pip \
     python3-venv \
-    tini \
-    tzdata \
     && mkdir -p /etc/apt/keyrings \
     && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
        | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
@@ -95,9 +117,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && npm install -g @openai/codex \
     && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
-
-COPY --from=lgbm-fetcher /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
-RUN ldconfig
 
 COPY --from=rust-builder /usr/local/rustup /usr/local/rustup
 COPY --from=rust-builder /usr/local/cargo/bin/cargo /usr/local/cargo/bin/rustc /usr/local/cargo/bin/

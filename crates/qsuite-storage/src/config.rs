@@ -218,6 +218,8 @@ pub struct WorkerServerConfig {
     pub auth_token: Option<String>,
     pub heartbeat_interval_secs: u64,
     pub heartbeat_timeout_secs: u64,
+    #[serde(default)]
+    pub authorized_build_workers: Vec<String>,
 }
 impl Default for WorkerServerConfig {
     fn default() -> Self {
@@ -226,6 +228,7 @@ impl Default for WorkerServerConfig {
             auth_token: None,
             heartbeat_interval_secs: 10,
             heartbeat_timeout_secs: 30,
+            authorized_build_workers: Vec::new(),
         }
     }
 }
@@ -238,8 +241,12 @@ impl WorkerServerConfig {
                     .auth_token
                     .as_deref()
                     .is_none_or(|t| t.trim().is_empty()))
+            || self
+                .authorized_build_workers
+                .iter()
+                .any(|id| id.trim().is_empty())
         {
-            return Err(StorageError::InvalidConfig {path: path.into(), location: " ([worker_server] requires a token when bound and 0 < heartbeat interval < timeout)".into()});
+            return Err(StorageError::InvalidConfig {path: path.into(), location: " ([worker_server] requires a token when bound, 0 < heartbeat interval < timeout, and non-empty authorized_build_workers)".into()});
         }
         Ok(())
     }

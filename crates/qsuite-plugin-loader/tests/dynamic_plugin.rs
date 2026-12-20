@@ -12,7 +12,10 @@ use qsuite_core::{
     CALENDAR_START_DATE, DailyBar, RiskStatus, SecurityInfo, SettlementCycle, TradeDate,
     TradeStatus, TradingCalendar,
 };
-use qsuite_plugin_loader::{DynamicStrategy, PluginLoadError, inspect_plugin};
+use qsuite_plugin_loader::{
+    DynamicStrategy, PluginLoadError, SharedPluginLibrary, VerifiedPluginFile, inspect_plugin,
+    library_load_count,
+};
 use qsuite_store::DataStore;
 use qsuite_strategy_sdk::{ABI_VERSION, FactorView, Side, Strategy, Symbol, ffi::LAYOUT_HASH};
 use rust_decimal::Decimal;
@@ -409,4 +412,74 @@ fn rejects_null_instance_and_invalid_metadata() {
         inspect_plugin(path),
         Err(PluginLoadError::MetadataError(message)) if message.starts_with("name:")
     ));
+}
+
+#[test]
+fn verified_plugin_file_rejects_symlinks_dirs_and_digest_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = example_plugin(&temp.path().join("target"));
+    let expected_sha = format!("{:x}", Sha256::digest(fs::read(&path).unwrap()));
+    assert!(VerifiedPluginFile::open_and_verify(&path, Some(&expected_sha)).is_ok());
+    assert!(matches!(
+        VerifiedPluginFile::open_and_verify(&path, Some(&"0".repeat(64))),
+        Err(PluginLoadError::DigestMismatch { .. })
+    ));
+    assert!(matches!(
+        VerifiedPluginFile::open_and_verify(temp.path(), None),
+        Err(PluginLoadError::InvalidFile(_))
+    ));
+    #[cfg(unix)]
+    {
+        let link = temp.path().join("plugin-link.so");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(matches!(
+            VerifiedPluginFile::open_and_verify(&link, None),
+            Err(PluginLoadError::InvalidFile(_))
+        ));
+    }
+}
+
+#[test]
+fn shared_library_supports_concurrent_isolated_instances_with_single_load() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = example_plugin(&temp.path().join("target"));
+    let (store, config) = backtest_data(&temp.path().join("market"));
+    let params = BTreeMap::from([
+        ("lookback".into(), "1".into()),
+        ("pool".into(), format!("{FIRST},{SECOND}")),
+    ]);
+    let before = library_load_count();
+    let verified = VerifiedPluginFile::open_and_verify(&path, None).unwrap();
+    let shared = SharedPluginLibrary::load_verified(verified).unwrap();
+    assert_eq!(library_load_count() - before, 1);
+
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let shared = std::sync::Arc::clone(&shared);
+                let config = config.clone();
+                let params = params.clone();
+                let store = &store;
+                scope.spawn(move || {
+                    let mut strategy = shared.instantiate().unwrap();
+                    BacktestEngine::run_with_log_writer(
+                        store,
+                        config,
+                        &mut strategy,
+                        &params,
+                        None::<&mut io::Sink>,
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(library_load_count() - before, 1);
+    for r in &results[1..] {
+        assert_eq!(r.orders, results[0].orders);
+        assert_eq!(r.fills, results[0].fills);
+        assert_eq!(r.equity_curve, results[0].equity_curve);
+        assert_metrics(&r.metrics, &results[0].metrics);
+    }
 }

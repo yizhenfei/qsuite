@@ -92,6 +92,7 @@ impl WorkloadId {
             | Self::CombineRun(id)
             | Self::SegmentLgbmEval(id, ..) => Some(id),
             Self::FactorEval(id) => Some(id as i64),
+            Self::StrategyCompile(_) => None,
         }
     }
 }
@@ -162,6 +163,7 @@ fn cold(kind: ComputeKind) -> (&'static str, f64) {
     use ComputeKind::*;
     match kind {
         RunBacktest => ("trading_day", 0.05),
+        CompileStrategy => ("build", 15.),
         RunGruTrain => ("fold_seed", 60.),
         EvalGru => ("segment", 5.),
         RunCombine => ("fold", 30.),
@@ -687,6 +689,7 @@ impl ComputeScheduler {
             ComputeRequest::RunBacktest(_)
                 | ComputeRequest::RunGruTrain(_)
                 | ComputeRequest::EvalSingleFactor(_)
+                | ComputeRequest::CompileStrategy(_)
         ) || matches!(
             &b.input.payload,
             ComputeRequest::EvalGru(r)
@@ -807,6 +810,7 @@ impl ComputeScheduler {
             };
             let required_target_abi = match &b.input.payload {
                 ComputeRequest::RunBacktest(r) => Some(r.plugin_target_abi.clone()),
+                ComputeRequest::CompileStrategy(r) => Some(r.target_abi.clone()),
                 _ => None,
             };
             let slice = |core_secs, parallelism: usize, min_memory_mb: u64| DemandSlice {

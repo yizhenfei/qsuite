@@ -415,7 +415,122 @@ impl JobManager {
         let (cancel, rx) = watch::channel(false);
         let abort = cancel.clone();
         let mut control = self.control.clone().unwrap();
-        let work = self.blocking(move |m| m.dispatch_backtest(task, rx, cancel));
+        let task_for_plan = task.clone();
+        let (build, requires_lgbm) = self
+            .blocking(move |m| {
+                let build = m.backtest_store().get_strategy_build(
+                    &task_for_plan.strategy_id.to_string(),
+                    task_for_plan.strategy_build_id,
+                )?;
+                let store = m.factor_store();
+                let mut requires_lgbm = false;
+                for b in &task_for_plan.request.factor_bindings {
+                    let detail = store.get_factor_detail_in_study(
+                        Some(task_for_plan.study_id),
+                        &b.factor_id.to_string(),
+                    )?;
+                    if detail.factor.kind == FactorKind::Lgbm {
+                        requires_lgbm = true;
+                        break;
+                    }
+                }
+                Ok((build, requires_lgbm))
+            })
+            .await?;
+        let compiler = self.strategy_compiler();
+        let mut excluded_abis = HashSet::new();
+        let work = async {
+            for attempt in 0..2 {
+                if *rx.borrow() {
+                    return Ok(None);
+                }
+                let target_abi = self.inner.cluster.select_backtest_target_abi(
+                    &build.source_sha256,
+                    &compiler,
+                    requires_lgbm,
+                    &excluded_abis,
+                )?;
+                let cached = match self
+                    .ensure_strategy_compiled_for_target(
+                        &target_abi,
+                        &build.source_sha256,
+                        &build.source_code,
+                        rx.clone(),
+                    )
+                    .await?
+                {
+                    Ok(cached) => cached,
+                    Err(CompileOutcome::Failed {
+                        compiler_output, ..
+                    }) => {
+                        return Err(JobsError::Invalid(format!(
+                            "策略构建版本 v{} 在目标平台 {target_abi}/SDK 下自动编译失败：\n{}",
+                            build.build_seq, compiler_output
+                        )));
+                    }
+                    Err(CompileOutcome::Succeeded { .. }) => unreachable!(),
+                };
+                if cached.recompiled {
+                    let _ = self.backtest_log(task.id).write_if(
+                        format!(
+                            "[qsuited] 未命中目标平台 {target_abi} 策略动态库缓存，已按构建快照源码透明编译\n"
+                        )
+                        .as_bytes(),
+                        || Ok(true),
+                    );
+                }
+                if *rx.borrow() {
+                    return Ok(None);
+                }
+                let warm = self.inner.cluster.has_warm_plugin_for_abi(
+                    &target_abi,
+                    &cached.plugin_sha256,
+                    requires_lgbm,
+                );
+                let dispatch_res = {
+                    let task_copy = task.clone();
+                    let cached_copy = cached.clone();
+                    let rx_copy = rx.clone();
+                    let cancel_copy = cancel.clone();
+                    self.blocking(move |m| {
+                        m.dispatch_backtest_with_plugin(
+                            task_copy,
+                            cached_copy,
+                            !warm,
+                            rx_copy,
+                            cancel_copy,
+                        )
+                    })
+                    .await
+                };
+                match dispatch_res {
+                    Err(JobsError::External(msg)) if msg.contains("PluginCacheMiss") && warm => {
+                        let task_copy = task.clone();
+                        let rx_copy = rx.clone();
+                        let cancel_copy = cancel.clone();
+                        return self
+                            .blocking(move |m| {
+                                m.dispatch_backtest_with_plugin(
+                                    task_copy,
+                                    cached,
+                                    true,
+                                    rx_copy,
+                                    cancel_copy,
+                                )
+                            })
+                            .await;
+                    }
+                    Err(JobsError::External(msg))
+                        if msg.contains("AbiMismatch") && attempt == 0 =>
+                    {
+                        excluded_abis.insert(target_abi);
+                        continue;
+                    }
+                    other => return other,
+                }
+            }
+            unreachable!("bounded 2-attempt pre-execution ABI selection")
+        };
         tokio::pin!(work);
         let result = tokio::select! {
             biased;
@@ -427,24 +542,29 @@ impl JobManager {
             _ = super::control_requested(&mut control) => {
                 abort.send_replace(true);
                 let _ = work.await;
-                append_log(&self.backtest_log(id),"[qsuited] 回测任务已取消");
+                append_log(&self.backtest_log(id), "[qsuited] 回测任务已取消");
                 return Ok(());
             }
-            result = &mut work => result
+            res = &mut work => res
         };
+        if *cancel.borrow() {
+            return Ok(());
+        }
         self.blocking(move |m| m.finish_backtest(id, result))
             .await?;
         Ok(())
     }
 
-    fn dispatch_backtest(
+    fn dispatch_backtest_with_plugin(
         &self,
         task: BacktestTaskRecord,
+        cached: qsuite_strategy_compiler::CachedPlugin,
+        include_plugin_bytes: bool,
         cancel: watch::Receiver<bool>,
         cancel_tx: watch::Sender<bool>,
     ) -> Result<Option<(String, Box<RunBacktestOutput>)>> {
         let log = self.backtest_log(task.id);
-        let req = self.backtest_request(&task)?;
+        let req = self.backtest_request_with_plugin(&task, cached, include_plugin_bytes)?;
         let hash = req.plugin_sha256.clone();
         let changes = self.inner.bt_changes.clone();
         let waiting = AtomicBool::new(false);
@@ -554,7 +674,12 @@ impl JobManager {
         Ok(())
     }
 
-    fn backtest_request(&self, task: &BacktestTaskRecord) -> Result<RunBacktestRequest> {
+    fn backtest_request_with_plugin(
+        &self,
+        task: &BacktestTaskRecord,
+        cached: qsuite_strategy_compiler::CachedPlugin,
+        include_plugin_bytes: bool,
+    ) -> Result<RunBacktestRequest> {
         let request = &task.request;
         let (slippage_bps, risk_free_rate) = cost_parameters(request)?;
         let study = self
@@ -564,44 +689,22 @@ impl JobManager {
             .current_segment()
             .filter(|s| s.seq == task.segment_seq)
             .ok_or_else(|| JobsError::Conflict("课题阶段已变更".into()))?;
-        let build = self
-            .backtest_store()
-            .get_strategy_build(&task.strategy_id.to_string(), task.strategy_build_id)?;
-        let cached = match self
-            .strategy_compiler()
-            .ensure_compiled(&build.source_sha256, &build.source_code)?
-        {
-            Ok(cached) => cached,
-            Err(CompileOutcome::Failed {
-                compiler_output, ..
-            }) => {
-                return Err(JobsError::Invalid(format!(
-                    "策略构建版本 v{} 在当前平台/SDK 下自动编译失败：\n{}",
-                    build.build_seq, compiler_output
-                )));
-            }
-            Err(CompileOutcome::Succeeded { .. }) => unreachable!(),
+        let (plugin_blob, mut blobs) = if include_plugin_bytes {
+            let len = cached
+                .bytes
+                .len()
+                .try_into()
+                .map_err(|_| JobsError::Invalid("plugin too large".into()))?;
+            (Some(BlobRef { offset: 0, len }), cached.bytes)
+        } else {
+            (None, Vec::new())
         };
-        if cached.recompiled {
-            self.backtest_log(task.id).write_if(
-                "[qsuited] 本地未命中当前平台/ABI 策略动态库缓存，已按构建快照源码透明编译\n"
-                    .as_bytes(),
-                || Ok(true),
-            )?;
-        }
-        let mut blobs = cached.bytes;
         let benchmark = Some(parse(&study.benchmark)?);
-        let plugin_len = blobs.len();
         let mounted_factors = self.mounted_factors(task, &mut blobs)?;
         Ok(RunBacktestRequest {
             plugin_sha256: cached.plugin_sha256,
-            plugin_target_abi: qsuite_worker_proto::WorkerTargetAbi::current(),
-            plugin_blob: BlobRef {
-                offset: 0,
-                len: plugin_len
-                    .try_into()
-                    .map_err(|_| JobsError::Invalid("plugin too large".into()))?,
-            },
+            plugin_target_abi: cached.target_abi,
+            plugin_blob,
             blobs,
             start_date: date(request.start_date.as_deref().unwrap_or(&segment.start_date))?,
             end_date: request
