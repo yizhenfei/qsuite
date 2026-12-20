@@ -996,6 +996,47 @@ fn check_backup_and_gc_run_offline() {
 }
 
 #[test]
+fn gc_dry_run_reads_live_wal_without_a_temporary_database() {
+    let legacy = Legacy::new();
+    success(legacy.migrate(&legacy.target, false));
+    let config = storage_config(legacy.root.path(), &legacy.target);
+    let db = legacy.target.join("db/qsuite.db");
+    let writer = Connection::open(&db).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE probe(n)",
+        )
+        .unwrap();
+    let version: i64 = value(&writer, "PRAGMA data_version");
+    let blobs = StorageLayout::new(legacy.target.clone(), PathSource::Cli).blobs_dir();
+    let sha = qsuite_storage::blobs::put_blob(&blobs, b"orphan").unwrap();
+    let orphan = qsuite_storage::blobs::blob_path(&blobs, &sha).unwrap();
+    File::open(&orphan)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let dry = success(
+        cli(legacy.root.path())
+            .args(["storage", "gc", "--dry-run", "--config"])
+            .arg(&config)
+            .env("TMPDIR", &db)
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        dry.contains("Dry run, job logs: 1 compressed, 0 deleted"),
+        "{dry}"
+    );
+    assert!(
+        dry.contains("Dry run, model blobs: 1 files, 6 bytes"),
+        "{dry}"
+    );
+    assert_eq!(value::<i64>(&writer, "PRAGMA data_version"), version);
+    assert!(orphan.exists());
+    assert!(legacy.target.join("logs/tasks/7/run.log").exists());
+}
+
+#[test]
 fn gc_skips_read_only_market_and_still_maintains_job_logs() {
     let legacy = Legacy::new();
     success(legacy.migrate(&legacy.target, false));
