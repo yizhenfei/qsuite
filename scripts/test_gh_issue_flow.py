@@ -337,6 +337,28 @@ class GhIssueFlowTest(unittest.TestCase):
     def read_state(self) -> dict:
         return json.loads(self.state_path.read_text(encoding="utf-8"))
 
+    def commit_sample(self):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.email=qa@example.org", "-c", "user.name=Test",
+                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                cwd=self.tmpdir, text=True,
+            ).strip()
+
+        git("add", "docs/design/sample.md")
+        git("commit", "--allow-empty", "-qm", "Test submission")
+        self.submission = git("rev-parse", "HEAD")
+        return self.submission
+
+    def test_commit_validation_cannot_be_disabled(self):
+        for action in ("ready-for-qa", "verify-pass", "verify-fail"):
+            with self.subTest(action=action):
+                required = ("--branch", "codex/test") if action == "ready-for-qa" else ("--claim", "test")
+                result = self.run_flow(action, "1", *required, "--commit", "HEAD", "--body", "test",
+                                       "--skip-commit-check")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("unrecognized arguments: --skip-commit-check", result.stderr)
+
     def legacy_handoff(self, number):
         state = self.read_state()
         issue = state['issues'][str(number)]
@@ -345,7 +367,7 @@ class GhIssueFlowTest(unittest.TestCase):
         revs = re.findall(r'design-proposal .*?rev=([0-9a-f]{12})', '\n'.join(c['body'] for c in issue['comments']))
         suffix = ' design_rev=' + revs[-1] if revs else ''
         issue['comments'].append({'id': f'IC_legacy_{len(issue["comments"])}', 'author': {'login': 'alice'},
-                                  'body': '<!-- issue-flow: ready-for-qa commit=abc1234' + suffix + ' -->'})
+                                  'body': f'<!-- issue-flow: ready-for-qa commit={self.commit_sample()}' + suffix + ' -->'})
         self.save_state(state)
         return subprocess.CompletedProcess([], 0, '', '')
 
@@ -373,8 +395,9 @@ class GhIssueFlowTest(unittest.TestCase):
         self.state_path.write_text(json.dumps(state), encoding="utf-8")
 
     def ready_qa(self, *numbers):
+        self.commit_sample()
         self.reset_state({str(n): make_issue(n, "Ready", ["bug", "status:ready-for-qa"], comments=[
-            "<!-- issue-flow: ready-for-qa commit=abc1234 -->\nReady"
+            f"<!-- issue-flow: ready-for-qa commit={self.submission} -->\nReady"
         ]) for n in numbers})
 
     def claim_qa(self, number):
@@ -386,8 +409,8 @@ class GhIssueFlowTest(unittest.TestCase):
         return token
 
     def qa_verify(self, number, token, action="verify-pass", **kwargs):
-        return self.run_flow(action, str(number), "--claim", token, "--commit", "abc1234",
-                             "--skip-commit-check", "--body", "Independent evidence", **kwargs)
+        return self.run_flow(action, str(number), "--claim", token, "--commit", "HEAD",
+                             "--body", "Independent evidence", **kwargs)
 
     def expire_qa(self, number):
         state = self.read_state()
@@ -451,7 +474,7 @@ class GhIssueFlowTest(unittest.TestCase):
 
     def test_qa_missing_wrong_and_expired_credentials_cannot_write(self):
         self.ready_qa(1)
-        missing = self.run_flow("verify-pass", "1", "--commit", "abc1234", "--skip-commit-check", "--body", "x")
+        missing = self.run_flow("verify-pass", "1", "--commit", "HEAD", "--body", "x")
         self.assertNotEqual(missing.returncode, 0)
         token = self.claim_qa(1)
         before = self.read_state()["issues"]["1"]
@@ -467,7 +490,7 @@ class GhIssueFlowTest(unittest.TestCase):
         state = self.read_state()
         state["issues"]["1"]["comments"].append({
             "id": "IC_new_round", "author": {"login": "alice"},
-            "body": "<!-- issue-flow: ready-for-qa commit=abc1234 -->\nRetest"})
+            "body": f"<!-- issue-flow: ready-for-qa commit={self.submission} -->\nRetest"})
         self.save_state(state)
         before = state["issues"]["1"]
         self.assertNotEqual(self.qa_verify(1, token).returncode, 0)
@@ -478,10 +501,10 @@ class GhIssueFlowTest(unittest.TestCase):
         self.ready_qa(1)
         token = self.claim_qa(1)
         wrong_sha = self.run_flow("verify-pass", "1", "--claim", token, "--commit", "def5678",
-                                  "--skip-commit-check", "--body", "evidence")
+                                  "--body", "evidence")
         self.assertNotEqual(wrong_sha.returncode, 0)
-        result = self.run_flow("verify-pass", "1", "--claim", token, "--commit", "abc1234",
-                               "--skip-commit-check", "--body-file", "-", input_text="stdin evidence\n")
+        result = self.run_flow("verify-pass", "1", "--claim", token, "--commit", "HEAD",
+                               "--body-file", "-", input_text="stdin evidence\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("stdin evidence", self.read_state()["issues"]["1"]["comments"][-1]["body"])
         self.assertEqual(self.read_state()["issues"]["1"]["state"], "CLOSED")
@@ -536,8 +559,8 @@ class GhIssueFlowTest(unittest.TestCase):
             result = self.run_flow(action, "1", "--claim", token, "--dry-run")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(before, self.read_state())
-        result = self.run_flow("verify-pass", "1", "--claim", token, "--commit", "abc1234",
-                               "--skip-commit-check", "--body", "evidence", "--dry-run")
+        result = self.run_flow("verify-pass", "1", "--claim", token, "--commit", "HEAD",
+                               "--body", "evidence", "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(before, self.read_state())
 
@@ -588,7 +611,7 @@ class GhIssueFlowTest(unittest.TestCase):
         before = self.read_state()["issues"]["1"]
         commands = [
             ("claim", "1", "--force"),
-            ("ready-for-qa", "1", "--commit", "abc1234", "--skip-commit-check", "--body", "replace"),
+            ("ready-for-qa", "1", "--branch", "codex/test", "--commit", "HEAD", "--body", "replace"),
             ("release", "1"),
             ("needs-human", "1", "--body", "blocked"),
         ]
@@ -847,8 +870,8 @@ class GhIssueFlowTest(unittest.TestCase):
         ready = self.legacy_handoff(10)
         self.assertEqual(ready.returncode, 0, ready.stderr)
         token = self.claim_qa(10)
-        passed = self.run_flow("verify-pass", "10", "--claim", token, "--commit", "abc1234",
-                               "--skip-commit-check", "--body", "Independent verification")
+        passed = self.run_flow("verify-pass", "10", "--claim", token, "--commit", "HEAD",
+                               "--body", "Independent verification")
         self.assertEqual(passed.returncode, 0, passed.stderr)
         self.assertEqual(self.read_state()["issues"]["10"]["state"], "CLOSED")
 
@@ -920,11 +943,12 @@ class GhIssueFlowTest(unittest.TestCase):
             self.assertNotEqual(self.run_flow("submit-design", "10", "--doc", path, "--body", "Plan").returncode, 0)
         for flag in ("--skip-doc-check", "--skip-design-check"):
             command = ("submit-design", "10", "--doc", "docs/design/sample.md") if flag == "--skip-doc-check" else (
-                "ready-for-qa", "10", "--commit", "abc1234", "--skip-commit-check")
+                "ready-for-qa", "10", "--branch", "codex/test", "--commit", "HEAD")
             self.assertNotEqual(self.run_flow(*command, flag, "--body", "bypass").returncode, 0)
         self.proposal(autonomous=True)
         (self.tmpdir / "docs/design/sample.md").write_text("# Changed after approval\n")
-        result = self.run_flow("ready-for-qa", "10", "--commit", "abc1234", "--skip-commit-check", "--body", "Done")
+        self.commit_sample()
+        result = self.run_flow("ready-for-qa", "10", "--branch", "codex/test", "--commit", "HEAD", "--body", "Done")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("status:in-progress", self.issue_labels(10))
 

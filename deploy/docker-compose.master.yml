@@ -10,7 +10,7 @@ services:
     environment:
       REGISTRY_STORAGE_DELETE_ENABLED: "true"
     ports:
-      # 仅绑定本机回环（供 GitHub Actions SSH 隧道推送）与主节点 VPC 私网网卡（供内网算力机拉取），严禁对公网开放
+      # 仅绑定本机回环（供 Release Manager 在主节点推送）与主节点 VPC 私网网卡（供内网算力机拉取），严禁对公网开放
       - "127.0.0.1:5000:5000"
       - "${MASTER_PRIVATE_IP:?请设置主节点私网 IP MASTER_PRIVATE_IP}:5000:5000"
     volumes:

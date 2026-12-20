@@ -1,5 +1,7 @@
 # 全局因子库双层治理：在线源头严进与离线全局精梳（`Factor Curation`）架构设计
 
+> **部分设计已被替代**。旧本地命令与任务提交方式以[远程 CLI](external-repo-cli.md)、[控制面与恢复](control-plane-and-recovery.md)、[组合使用指南](../guides/factor-combine.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 面向全局共享公式因子池（`factors`）的**「源头在线严进（`Ingress Firewall`）+ 旁路离线精梳（`Offline Curation`）+ 新课题漏斗选种（`Study Seed`）」**完整治理架构，涵盖跨课题解耦边界、在线挖掘入库准入与跨课题 `factor_id` 复用机制、离线四级漏斗打标算法、SQLite 表结构演进、计算性能预算，以及 CLI / `qsuited` / `qworker` / Web 控制台协同规范。
 
 底层表达式编译与求值遵循[因子表达与计算设计](factor-compute.md)，采样指纹与指标定义遵循[因子评测设计](factor-eval.md)，研究课题时间段隔离与生命周期遵循[研究课题（`Study`）与可配置「样本段 × 研究环节」架构设计](study-workflow.md)，后台计算工作进程复用[统一计算工作进程 `qworker` 架构设计](qworker.md)。

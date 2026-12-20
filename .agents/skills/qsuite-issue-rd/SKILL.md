@@ -13,7 +13,7 @@ description: Execute the QSuite GitHub issue RD workflow for trusted enhancement
 
 1. **运动员不做裁判**：
    - RD **严禁**自行执行 `gh issue close`，也严禁跳过 `status:ready-for-qa` 直接结束工单；一切工单的最终验证与关闭权归属 QA Agent（或人工）。
-   - **Commit Message 关键字禁令**：提交标题末尾统一使用 `(#<id>)`（如 `fix(qfactor): ... (#33)` 或 `feat(qfactor): ... (#51)`）或在正文中写 `Refs #<id>`；**绝对禁止**在 Commit Message 或合并说明中使用 `Fixes #<id>`、`Closes #<id>`、`Resolves #<id>`，防止推送 `main` 时触发 GitHub 自动关单绕过 QA 验收。
+   - **Commit Message 关键字禁令**：提交标题末尾统一使用 `(#<id>)`（如 `fix(qsuite): ... (#33)` 或 `feat(qsuite): ... (#51)`）或在正文中写 `Refs #<id>`；**绝对禁止**在 Commit Message 或合并说明中使用 `Fixes #<id>`、`Closes #<id>`、`Resolves #<id>`，防止推送 `main` 时触发 GitHub 自动关单绕过 QA 验收。
 2. 严禁替用户审批、把自主决策记录为用户同意、伪造批准、手工绕过状态流转或自行关单，不能仅凭提单角色放行，常规待审、人工裁决中及历史明确要求复审的方案一律不得自动转为自主审批，也不得为通过门禁跳过检查，发现越权须立即停止本单并交 QA 与人工复核，且本流程不包含部署或生产权限。
 3. **沙盒与架构红线**：
    - 本地复现与联调必须通过 [init-dev-home.sh](../../../scripts/init-dev-home.sh) 或独立临时目录隔离，严禁触碰 `~/.config/qsuite/prod.toml` 与生产数据库。

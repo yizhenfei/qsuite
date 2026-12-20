@@ -1,5 +1,7 @@
 # 研究课题（`Study`）与可配置「样本段 × 研究环节」架构设计
 
+> **部分设计已被替代**。旧本地课题命令与恢复流程以[远程 CLI](external-repo-cli.md)、[控制面与恢复](control-plane-and-recovery.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 贯穿**「因子挖掘 → 因子合成 → 交易策略回测 → 样本外定版验收」**研究闭环的顶层容器（`Study`）及声明式**「N 样本段（`Segment`） × 研究环节（`Phase`）」**工作流时间架构，涵盖领域模型、数据库驱动的工作流模板、单向推进可见性语义、SQLite 表结构与存量无损迁移、CLI 契约、HTTP API 及 Web 控制台交互规范。
 
 底层单因子求值与评测遵循[因子表达与计算设计](factor-compute.md)与[因子评测设计](factor-eval.md)，多因子滚动建模遵循[LightGBM 因子组合设计](factor-combine.md)，日线真实账本回测遵循[回测引擎与命令行工具 `qbacktest` 设计](backtest.md)，数据库治理遵循[常驻服务数据库与文件存储正式架构设计](storage-architecture.md)。

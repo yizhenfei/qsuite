@@ -329,7 +329,6 @@ class Release:
             self.target,
             "--expected-previous",
             self.previous,
-            "--skip-local-cli",
         ]
         if full_image:
             args.append("--full-image")

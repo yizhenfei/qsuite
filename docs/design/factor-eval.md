@@ -1,5 +1,7 @@
 # 因子评测设计
 
+> **部分设计已被替代**。旧程序入口与执行拓扑以[远程 CLI](external-repo-cli.md)、[任务与算力模型](task-compute-model.md)、[快照与缓存隔离](snapshot-isolation-and-equivalence.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 因子评测库（`crates/qsuite-eval`）的职责边界、评测股票池过滤规则、基于 WorldQuant 改造的 A 股纯多头固定本金模拟流程、开盘对开盘（Open-to-Open，可选 VWAP）收益率口径，以及 IC/IR 与组合超额指标计算公式。因子面板求值遵循[因子表达与计算设计](factor-compute.md)，评测成绩持久化与命令行编排见[因子存储与命令行工具 qfactor 设计](factor-store.md)。
 
 ## 设计状态与变更约定

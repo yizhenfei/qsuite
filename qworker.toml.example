@@ -1,20 +1,32 @@
+# 独立远端节点示例。配置文件仅对运行用户可读（0600）。
 [node]
-# 节点可读名称（可选；留空时默认取宿主机/容器 hostname，用于 Web 控制台展示）
-# name = "spot-ecs-01"
-# 主节点内网 Worker 服务地址（必填，支持 host:port 或 ws://host:port）
+kind = "remote"
+# name 留空时使用主机名，worker_id 留空时按种类与名称生成，例如 Remote/spot-01。
+# name = "spot-01"
+# worker_id = "pool-a-01"
+# 仅使用可信内网，支持 host:port、ws://host:port、http://host:port。
 master = "172.16.0.10:7879"
-# 与主节点 qsuited.toml 中 [worker_server].auth_token 一致的预共享接入密钥（权限须收紧至 0600）
+# 部署前替换为与主节点 worker_server.auth_token 相同的随机密钥。
 auth_token = "replace-with-64-hex-random-token"
 
 [cas]
-# 算力机本地 SSD 行情 CAS 按需缓存目录（必填）
+# remote 必填。local 模式改用 [market] 的 dir，不能同时配置两个段。
 cache_dir = "/var/cache/qworker/cas"
-# 本地磁盘缓存上限（GiB，默认 20，超出按 LRU 自动淘汰未引用的历史分片）
 max_cache_gb = 20
 
 [worker]
-# 可选覆写：默认自动探测容器/宿主机全部可见 CPU 核心数（100% 吃满按量算力机）
-# compute_threads = 32
-# 行情特征块与历史去重面板内存 LRU 上限（MiB，可选；未填时按探测到的物理内存各分配 25%，保底 2048 MiB）
-# field_cache_mb = 4096
-# dedup_panel_cache_mb = 4096
+# 远端默认使用全部可见核，本地默认留一核（至少使用一核）。
+# compute_threads = 8
+# 远端系统预留 min(总内存 / 10, 3072 MiB)，本地预留 min(总内存 / 8, 4096 MiB)。
+# 默认使用扣除预留后的容量。显式预算不超过此上限，有效值须至少 512 MiB。
+# memory_limit_mb = 8192
+# 特征缓存默认占有效预算的 40%，去重缓存默认占 25%，向下取整。
+# 显式上限以 MiB 计。先限制特征缓存，再按剩余容量限制去重缓存。
+# field_cache_mb = 3276
+# dedup_panel_cache_mb = 2048
+# 远端默认 0（不因空闲退出），本地默认 300 秒。
+idle_timeout_secs = 0
+
+[lightgbm]
+# 可选。显式指定本机共享库的位置。
+# library_path = "/usr/local/lib/lib_lightgbm.so"

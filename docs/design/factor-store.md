@@ -1,5 +1,7 @@
 # 因子存储与命令行工具 `qfactor` 设计
 
+> **部分设计已被替代**。旧本地命令与任务提交方式以[远程 CLI](external-repo-cli.md)、[控制面与恢复](control-plane-and-recovery.md)、[组合使用指南](../guides/factor-combine.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 因子存储库（`crates/qsuite-factor-store`）与命令行工具 `qfactor`（`bins/qfactor`）的职责边界、SQLite 表结构与父子谱系约束、因子状态流转规则，以及两步式创建评测与标准输入（`stdin`）命令行交互规范。因子语法与公式指纹遵循[因子表达与计算设计](factor-compute.md)，模拟流程与指标公式遵循[因子评测设计](factor-eval.md)。
 
 ## 设计状态与变更约定

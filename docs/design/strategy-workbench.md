@@ -1,5 +1,7 @@
 # 全局策略库、在线 Rust 策略编译与课题策略回测工作台设计
 
+> **部分设计已被替代**。旧回测命令与任务执行路径以[远程 CLI](external-repo-cli.md)、[任务与算力模型](task-compute-model.md)、[控制面与恢复](control-plane-and-recovery.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 贯穿**「全局策略库在线开发编译 → 研究课题因子槽位挂载与回测调参 → 多版本绩效与净值对比」**的完整架构设计，涵盖领域模型、内置 SDK 离线极速编译器、不可变构建版本溯源、因子槽位别名挂载、无状态 `qworker` 算力集群回测卸载、共享 `SqlitePool` 跨表原子状态机、HTTP API 契约及 Web 控制台交互规范。
 
 底层回测撮合制度与全定点账本遵循[回测引擎与命令行工具 `qbacktest` 设计](backtest.md)，策略生命周期与 `#[repr(C)]` FFI 协议遵循[策略回调函数与 SDK API 设计](strategy-sdk.md)，无状态算力节点协议与弹性调度遵循[`qworker` 无状态纯算力节点与分布式算力集群设计](qworker.md)，研究课题多样本段可见性防火墙遵循[研究课题（`Study`）与可配置「样本段 × 研究环节」架构设计](study-workflow.md)，目录与单库治理遵循[常驻服务数据库与文件存储正式架构设计](storage-architecture.md)。

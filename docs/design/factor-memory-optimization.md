@@ -1,5 +1,7 @@
 # 因子评测内存优化设计方案（Parquet 列裁剪与无损瘦身）
 
+> **部分设计已被替代**。早期调度和缓存预算以[任务与算力模型](task-compute-model.md)、[计量与调度](compute-accounting-and-scheduler.md)、[快照与缓存隔离](snapshot-isolation-and-equivalence.md)为准。历史示例仅供追溯。
+
 ## 1. 背景与实测基线
 
 在调大因子挖掘每批候选数量（`batch_size`）后，`qfactor` 进程内存占用迅速突破 16 GiB。

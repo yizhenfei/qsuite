@@ -1,5 +1,7 @@
 # LightGBM 因子组合设计
 
+> **部分设计已被替代**。旧本地命令与任务提交方式以[远程 CLI](external-repo-cli.md)、[控制面与恢复](control-plane-and-recovery.md)、[组合使用指南](../guides/factor-combine.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 基于 LightGBM C API 的多因子非线性组合模块（`crates/qsuite-lgbm`、`crates/qsuite-combine`）、统一因子表扩展（`factors.kind = 'expr' | 'lgbm'` 与 `factor_lgbm_specs`）、全折模型归档、`qfactor combine` 命令行规范，以及 `qbacktest` 中策略访问因子的统一接口。单因子表达式求值遵循[因子表达与计算设计](factor-compute.md)，样本外评测口径遵循[因子评测设计](factor-eval.md)，因子库与 CLI 基础约定遵循[因子存储与命令行工具 qfactor 设计](factor-store.md)。
 
 ## 设计状态与变更约定

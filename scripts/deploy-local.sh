@@ -134,7 +134,7 @@ install_release() {
 }
 
 restart_daemon() {
-    local service attempt restarted=false
+    local service deadline restarted=false
     if [[ $os == Darwin ]] && command -v launchctl >/dev/null; then
         service="gui/$(id -u)/com.qsuite.qsuited"
         if launchctl print "$service" >/dev/null 2>&1; then
@@ -159,11 +159,13 @@ restart_daemon() {
         return 0
     fi
     log "Checking qsuited health on port 7878"
-    for attempt in 1 2 3 4 5; do
+    # Allow the 300 s graceful shutdown plus startup time.
+    deadline=$((SECONDS + 360))
+    while (( SECONDS < deadline )); do
         if curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:7878/api/health >/dev/null 2>&1; then
             return 0
         fi
-        [[ $attempt == 5 ]] || sleep 1
+        sleep 1
     done
     log "qsuited did not pass its health check"
     return 1
@@ -184,7 +186,9 @@ done < <(git rev-parse --local-env-vars)
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 common_dir=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
 exec 8< <(git -C "$repo" worktree list --porcelain -z)
-IFS= read -r -d '' primary <&8 && [[ $primary == "worktree "* ]] || fail "Cannot locate the primary worktree"
+if ! IFS= read -r -d '' primary <&8 || [[ $primary != "worktree "* ]]; then
+    fail "Cannot locate the primary worktree"
+fi
 primary=$(canonical_path "${primary#worktree }")
 build_dir=$(canonical_path "${QSUITE_DEPLOY_BUILD_DIR:-$(dirname -- "$primary")/.qsuite-release-build}")
 bin_dir=$(canonical_path "${QSUITE_BIN_DIR:-$HOME/.local/bin}")

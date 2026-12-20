@@ -1,6 +1,8 @@
 # 策略回调函数与 SDK API 设计（`qsuite-strategy-sdk`）
 
-本文档详细定义 `qsuite-strategy-sdk` 面向策略开发者的生命周期回调函数、`StrategyContext` 零拷贝查询与交易 API、`#[repr(C)]` 数据结构与原生动态库（`cdylib`）ABI v1 协议。整体回测引擎架构与撮合制度见[回测引擎与命令行工具 `qbacktest` 设计](backtest.md)。
+> **部分设计已被替代**。旧插件 ABI 与本地回测入口以[SDK 源码](../../crates/qsuite-strategy-sdk/src/ffi.rs)、[远程 CLI](external-repo-cli.md)、[回测工作台](strategy-workbench.md)为准。历史示例仅供追溯。
+
+本文档详细定义 `qsuite-strategy-sdk` 面向策略开发者的生命周期回调函数、`StrategyContext` 零拷贝查询与交易 API、`#[repr(C)]` 数据结构与原生动态库（`cdylib`）ABI v2 协议。整体回测引擎架构与撮合制度见[策略工作台](strategy-workbench.md)。
 
 ## 设计状态与变更约定
 
@@ -79,11 +81,11 @@ pub struct StrategyMeta {
 }
 
 pub trait Strategy: Default {
-    /// 返回策略元信息，用于 `qbacktest inspect`、报告展示与入库归档。
+    /// 返回策略元信息，用于 `qworker inspect-strategy`、报告展示与入库归档。
     fn metadata(&self) -> StrategyMeta;
 
     /// 回测启动前调用一次（TradingPhase::Init）。
-    /// 接收 CLI `--param` / `--params-file` 透传的参数键值表，用于解析参数与初始化状态。
+    /// 接收 CLI `--param` 透传的参数键值表，用于解析参数与初始化状态。
     /// 此阶段不可下单，也不可查询未来行情。
     fn init(
         &mut self,
@@ -272,38 +274,18 @@ SDK 在 `StrategyContext` 之上通过扩展 trait `StrategyContextExt` 提供�
 
 ---
 
-## 5. 原生动态库 ABI v1 协议（`HostVTable` 与 `PluginDescriptor`）
+## 5. 原生动态库 ABI v2 协议（`HostVTable` 与 `PluginDescriptor`）
 
 ### 5.1 插件导出符号
 
-每个策略动态库通过 `export_strategy!(MyStrategy);` 仅导出一个 C 符号：
-
-```rust
-#[repr(C)]
-pub struct PluginDescriptor {
-    pub abi_version: u32,
-    pub layout_hash: u64,
-    pub create: extern "C" fn() -> *mut c_void,
-    pub destroy: extern "C" fn(*mut c_void),
-    pub metadata: extern "C" fn(*const c_void, *mut FfiMetaOut),
-    pub init: extern "C" fn(*mut c_void, *mut HostContextHandle, *const FfiParam, usize, *mut FfiErrorOut) -> i32,
-    pub on_before_trading: extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
-    pub on_bar_open: extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
-    pub on_bar_close: extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
-    pub on_after_trading: extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
-    pub on_finish: extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn qbt_plugin_entry() -> PluginDescriptor;
-```
+策略通过 `export_strategy!(MyStrategy)` 导出 `qbt_plugin_entry`，返回 `#[repr(C)] PluginDescriptor`。加载端同时核对 `ABI_VERSION = 2` 与 `LAYOUT_HASH`，不匹配时应按当前 SDK 重新编译。描述符包括创建、销毁、元信息、初始化和生命周期回调。涉及原始指针的回调由宿主在满足安全前提时调用。字段顺序与签名以 [FFI 定义](../../crates/qsuite-strategy-sdk/src/ffi.rs)为准。
 
 ### 5.2 宿主虚表（`HostVTable`）与零拷贝切片约定
 
 - `HostContextHandle` 内部持有 `*mut c_void`（宿主引擎上下文指针）与 `*const HostVTable`（固定 C 函数指针表）。
-- 所有返回切片的宿主函数返回 `#[repr(C)] pub struct FfiSlice<T> { pub ptr: *const T, pub len: usize }`，指向宿主引擎当前只读缓冲，**零拷贝、零跨库释放**。
+- 宿主返回的切片以指针和长度描述，借用宿主缓冲，插件不得跨回调保存指针或释放宿主内存。
 - 错误信息与策略元数据通过调用方栈上预分配的固定字节缓冲（`FfiErrorOut { buf: [u8; 512], len: usize }`）写回，彻底避免跨动态库堆分配器不匹配问题。
-- 所有 `extern "C"` 导出函数内部使用 `std::panic::catch_unwind` 兜底，捕获 panic 后写入 `FfiErrorOut` 并返回非零错误码，保证主进程绝对安全。
+- 生命周期回调捕获可展开的 panic，并通过错误缓冲和返回码通知宿主。原生插件仍须满足内存安全约束。
 
 ---
 
@@ -383,10 +365,8 @@ impl Strategy for EtfMomentum {
 export_strategy!(EtfMomentum);
 ```
 
-编译与运行方式（纯原生，无需额外工具链）：
+通过[策略工作台](strategy-workbench.md)编译后，以课题内可用的策略标识提交回测。日期范围须落在已解锁的样本段内。
 
 ```bash
-cargo build --release
-qbacktest run target/release/libetf_momentum.dylib \
-  --start 2020-01-01 --end 2025-12-31 --param lookback=20 --save
+qsuite backtest run --strategy "$STRATEGY" --param lookback=20 --wait
 ```

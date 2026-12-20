@@ -1,5 +1,7 @@
 # GRU 时序神经网络因子挖掘全栈设计（v2 · 对齐最新 `main` 架构）
 
+> **部分设计已被替代**。旧训练命令与资源调度约定以[GRU 使用指南](../guides/gru-mining.md)、[计量与调度](compute-accounting-and-scheduler.md)、[快照与缓存隔离](snapshot-isolation-and-equivalence.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 基于纯 Rust `candle` 的 GRU 时序神经网络因子训练、批量挖掘、分布式算力调度与 Web 控制台全栈接入方案，涵盖：
 
 1. **纯数据契约层（`qsuite-factor-types::gru`）**与核心训练/推理引擎（`qsuite-gru`）；

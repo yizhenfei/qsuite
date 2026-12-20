@@ -172,7 +172,12 @@ def copy_directory_tree(source_dir, target_dir, sandbox_root, label):
                 raise ValueError(f"{label} symlink would point outside the sandbox: {entry}")
 
 
-def verify_referenced_artifacts(db_path, target):
+def blob_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_referenced_blobs(db_path, target):
     uri = db_path.resolve().as_uri() + "?mode=ro"
     blobs_root = target / "blobs"
     missing = []
@@ -191,26 +196,17 @@ def verify_referenced_artifacts(db_path, target):
             for (sha,) in conn.execute(
                 f"SELECT DISTINCT {column} FROM {table} WHERE {column} != ''"
             ):
-                if not isinstance(sha, str) or len(sha) != 64:
+                if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
                     missing.append(f"{kind}:{sha}")
                     continue
                 blob = blobs_root / sha[:2] / sha
-                if not blob.is_file() or hashlib.sha256(blob.read_bytes()).hexdigest() != sha:
+                if not blob.is_file() or blob_digest(blob) != sha:
                     missing.append(f"{kind}:{sha}")
-
-        if has_column("factor_lgbm_specs", "model_artifacts_json"):
-            for (raw,) in conn.execute(
-                "SELECT model_artifacts_json FROM factor_lgbm_specs WHERE model_artifacts_json != ''"
-            ):
-                for item in json.loads(raw):
-                    rel = item.get("rel_path") if isinstance(item, dict) else None
-                    if not isinstance(rel, str) or not (target / rel).is_file():
-                        missing.append(f"artifact:{rel}")
 
     if missing:
         preview = ", ".join(missing[:3])
         raise ValueError(
-            f"sandbox is missing {len(missing)} database-referenced artifact(s) ({preview})"
+            f"sandbox is missing {len(missing)} database-referenced blob(s) ({preview})"
         )
 
 
@@ -276,7 +272,6 @@ def initialize(args):
     reserved = False
     db_created = False
     blobs_created = False
-    artifacts_created = False
     market_created = False
     published = False
     try:
@@ -297,10 +292,7 @@ def initialize(args):
             if prod_home is not None and (prod_home / "blobs").is_dir():
                 blobs_created = True
                 copy_blobs(prod_home, target / "blobs")
-            if prod_home is not None and (prod_home / "artifacts").is_dir():
-                artifacts_created = True
-                copy_directory_tree(prod_home / "artifacts", target / "artifacts", target, "artifact")
-            verify_referenced_artifacts(db / "qsuite.db", target)
+            verify_referenced_blobs(db / "qsuite.db", target)
 
         with tempfile.TemporaryDirectory(prefix=".qsuite-config.", dir=root) as stage:
             config = Path(stage) / "qsuited.toml"
@@ -310,8 +302,6 @@ def initialize(args):
             published = True
     finally:
         if not published:
-            if artifacts_created:
-                remove_copy(target / "artifacts")
             if blobs_created:
                 remove_copy(target / "blobs")
             if market_created:

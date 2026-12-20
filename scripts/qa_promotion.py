@@ -9,8 +9,7 @@ class PromotionError(RuntimeError):
 
 
 def git(*args):
-    env = dict(os.environ, SKIP_DEPLOY="1") if args and args[0] == "push" else None
-    result = subprocess.run(["git", *args], text=True, capture_output=True, check=False, timeout=60, env=env)
+    result = subprocess.run(["git", *args], text=True, capture_output=True, check=False, timeout=60)
     if result.returncode:
         raise PromotionError(result.stderr.strip() or result.stdout.strip())
     return result.stdout.strip()

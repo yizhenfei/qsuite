@@ -1,5 +1,7 @@
 # 声明式数据引擎架构设计（`qsuite-data-engine`）
 
+> **部分设计已被替代**。旧程序入口与执行拓扑以[远程 CLI](external-repo-cli.md)、[任务与算力模型](task-compute-model.md)、[快照与缓存隔离](snapshot-isolation-and-equivalence.md)为准。历史示例仅供追溯。
+
 ## 1. 背景与现状诊断
 
 在完成 [factor-memory-optimization.md](factor-memory-optimization.md) 后，单次批次评测的内存峰值已从 14.4~16.5 GiB 压至 3.2~4.4 GiB。但在排查 Gate 2 去重路径与审计全仓库调用点时，暴露出一个更深层的架构问题：**数据加载逻辑散落在多个计算 crate 中，计算层仍直接依赖存储层，数据需求无法在计算前统一声明与调度**。

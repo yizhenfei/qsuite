@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 在本地（如 Apple Silicon Mac + OrbStack）构建 linux/amd64 生产产物，
-# 通过纯 SSH 通道增量传输到生产主节点（默认仅传输 ~25-30 MiB 的二进制与前端静态资源），
-# 在远端基于缓存的基础镜像瞬间装配并推送到本地私有 registry，随后滚动重启、健康检查与 GC。
+# Release Manager 的 linux/amd64 构建与受控传输入口。
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
@@ -16,7 +14,6 @@ ALLOW_DIRTY=0
 BUILD_ONLY=0
 FULL_IMAGE=0
 NO_CACHE=0
-SKIP_LOCAL_CLI=0
 RELEASE_SHA=""
 EXPECTED_PREVIOUS=""
 RELEASE_TOKEN="${QSUITE_RELEASE_TOKEN:-}"
@@ -24,17 +21,18 @@ unset QSUITE_RELEASE_TOKEN
 
 usage() {
   cat <<'EOF'
-用法: scripts/deploy-prod.sh [选项]
+本地构建: scripts/deploy-prod.sh --build-only [选项]
+受控发布: Release Manager 调用时必须提供 --release-sha <完整提交哈希>、
+          --expected-previous <当前部署版本> 和有效发布锁。禁止直接发布。
 
 选项:
   --source-dir <dir>      构建源码目录（默认仓库根目录，供受管发布脚本隔离构建使用）
   --host <ssh_host>       SSH 目标（aliyun）
   --compose-dir <dir>     生产机 compose 目录（/data/qsuite）
   --full-image            构建并传输完整 runtime 镜像（仅在修改 Node/Codex/LightGBM/Rust 等基础层时需要）
-  --allow-dirty           --build-only（tag 会附加 -dirty）
+  --allow-dirty           仅本地构建允许未提交的变更（tag 会附加 -dirty）
   --build-only            仅在本地构建 linux/amd64 产物，不传输不重启
   --no-cache              禁用 Docker 层缓存全量重建
-  --skip-local-cli        部署完成后跳过自动更新本机 qsuite CLI
   -h, --help              显示此帮助信息
 
 示例:
@@ -95,10 +93,6 @@ while [[ $# -gt 0 ]]; do
       NO_CACHE=1
       shift
       ;;
-    --skip-local-cli)
-      SKIP_LOCAL_CLI=1
-      shift
-      ;;
     -h|--help)
       usage
       exit 0
@@ -121,28 +115,15 @@ if [[ "$BUILD_ONLY" -ne 1 ]]; then
 fi
 
 # 1. 检查 Docker 与 Buildx 环境
-if ! command -v docker >/dev/null 2>&1; then
-  export PATH="${HOME}/.orbstack/bin:/usr/local/bin:${PATH}"
-fi
-command -v docker >/dev/null 2>&1 || fail "未找到 docker 命令，请先安装并启动 OrbStack 或 Docker Desktop"
-if ! docker info >/dev/null 2>&1; then
-  if command -v orb >/dev/null 2>&1; then
-    log "Docker daemon 未运行，正在启动 OrbStack..."
-    orb start >/dev/null 2>&1 || true
-    for _ in $(seq 1 30); do
-      if docker info >/dev/null 2>&1; then break; fi
-      sleep 1
-    done
-  fi
-  docker info >/dev/null 2>&1 || fail "Docker daemon 仍未就绪，请先启动 OrbStack / Docker"
-fi
+command -v docker >/dev/null 2>&1 || fail "未找到 docker 命令"
+docker info >/dev/null 2>&1 || fail "Docker daemon 未就绪"
 
 # 2. 检查 Git 状态并计算 BUILD_SHA
 DIRTY_SUFFIX=""
 worktree_status=$(git status --porcelain) || fail "无法读取 Git 工作区状态"
 if [[ -n "$worktree_status" ]]; then
   if [[ "${ALLOW_DIRTY}" -ne 1 ]]; then
-    fail "当前工作区有未提交修改。请先提交，或传入 --allow-dirty 强制构建"
+    fail "当前工作区有未提交修改。请先提交，或仅在本地构建时使用 --build-only --allow-dirty"
   fi
   DIRTY_SUFFIX="-dirty"
 fi
@@ -252,20 +233,9 @@ for _ in $(seq 1 30); do
 done
 REMOTE_REGISTRY_PREP
 
-# 5. 传输产物并在远端装配镜像 + 推入远端本地 registry
-if [[ "${FULL_IMAGE}" -eq 1 ]]; then
-  log "通过 SSH 流式传输完整镜像到 ${DEPLOY_SSH_TARGET}..."
-  docker save "${LOCAL_FULL_IMAGE}" | gzip -3 | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "gunzip | docker load"
-  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${LOCAL_FULL_IMAGE}" "${BUILD_SHA}" "${BASE_IMAGE_TAG}" <<'REMOTE_FULL'
-set -euo pipefail
-SRC_IMG="$1"
-CURRENT_SHA="$2"
-BASE_TAG="$3"
-docker tag "${SRC_IMG}" "${BASE_TAG}"
-docker tag "${SRC_IMG}" "127.0.0.1:5000/qsuite:${CURRENT_SHA}"
-docker tag "${SRC_IMG}" "127.0.0.1:5000/qsuite:latest"
-docker rmi "${SRC_IMG}" >/dev/null 2>&1 || true
-
+# The offline gateway generator appends this exact suffix to both image scripts.
+registry_push_script() {
+  cat <<'REMOTE_PUSH'
 # 若目标 tag 曾被旧版 --delete-untagged 误删子 manifest，先移除残缺顶层 index 确保重推完整入库
 python3 - "${CURRENT_SHA}" "latest" <<'PY'
 import json, sys, urllib.error, urllib.request
@@ -311,13 +281,34 @@ PY
 
 docker push "127.0.0.1:5000/qsuite:${CURRENT_SHA}"
 docker push "127.0.0.1:5000/qsuite:latest"
+REMOTE_PUSH
+}
+
+# 5. 传输产物并在远端装配镜像 + 推入远端本地 registry
+if [[ "${FULL_IMAGE}" -eq 1 ]]; then
+  log "通过 SSH 流式传输完整镜像到 ${DEPLOY_SSH_TARGET}..."
+  docker save "${LOCAL_FULL_IMAGE}" | gzip -3 | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "gunzip | docker load"
+  {
+    cat <<'REMOTE_FULL'
+set -euo pipefail
+SRC_IMG="$1"
+CURRENT_SHA="$2"
+BASE_TAG="$3"
+docker tag "${SRC_IMG}" "${BASE_TAG}"
+docker tag "${SRC_IMG}" "127.0.0.1:5000/qsuite:${CURRENT_SHA}"
+docker tag "${SRC_IMG}" "127.0.0.1:5000/qsuite:latest"
+docker rmi "${SRC_IMG}" >/dev/null 2>&1 || true
+
 REMOTE_FULL
+    registry_push_script
+  } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${LOCAL_FULL_IMAGE}" "${BUILD_SHA}" "${BASE_IMAGE_TAG}"
 else
   log "通过 SSH 传输增量产物包 (${PAYLOAD_SIZE}) 到 ${DEPLOY_SSH_TARGET}..."
   scp "${SSH_OPTS[@]}" "${PAYLOAD_TAR_GZ}" "${DEPLOY_SSH_TARGET}:/tmp/qsuite-payload-${BUILD_SHA}.tar.gz"
 
   log "在 ${DEPLOY_SSH_TARGET} 上基于基础层装配镜像并推入本地私有 registry..."
-  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${BUILD_SHA}" "${BASE_IMAGE_TAG}" <<'REMOTE_PACK'
+  {
+    cat <<'REMOTE_PACK'
 set -euo pipefail
 CURRENT_SHA="$1"
 BASE_TAG="$2"
@@ -351,52 +342,9 @@ docker buildx build \
   -t "127.0.0.1:5000/qsuite:latest" \
   "${WORK_DIR}"
 
-# 若目标 tag 曾被旧版 --delete-untagged 误删子 manifest，先移除残缺顶层 index 确保重推完整入库
-python3 - "${CURRENT_SHA}" "latest" <<'PY'
-import json, sys, urllib.error, urllib.request
-ACCEPT = ", ".join([
-    "application/vnd.oci.image.index.v1+json",
-    "application/vnd.docker.distribution.manifest.list.v2+json",
-    "application/vnd.oci.image.manifest.v1+json",
-    "application/vnd.docker.distribution.manifest.v2+json",
-])
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-BASE = "http://127.0.0.1:5000/v2/qsuite/manifests"
-for tag in dict.fromkeys(sys.argv[1:]):
-    try:
-        req = urllib.request.Request(f"{BASE}/{tag}", headers={"Accept": ACCEPT})
-        with opener.open(req, timeout=5) as resp:
-            top_digest = resp.headers.get("Docker-Content-Digest")
-            doc = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            continue
-        raise
-    broken = False
-    for child in doc.get("manifests") or []:
-        d = child.get("digest")
-        if not d:
-            continue
-        try:
-            with opener.open(urllib.request.Request(f"{BASE}/{d}", method="HEAD", headers={"Accept": ACCEPT}), timeout=5):
-                pass
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                broken = True
-                break
-            raise
-    if broken and top_digest:
-        try:
-            with opener.open(urllib.request.Request(f"{BASE}/{top_digest}", method="DELETE"), timeout=5):
-                pass
-        except urllib.error.HTTPError as e:
-            if e.code != 404:
-                raise
-PY
-
-docker push "127.0.0.1:5000/qsuite:${CURRENT_SHA}"
-docker push "127.0.0.1:5000/qsuite:latest"
 REMOTE_PACK
+    registry_push_script
+  } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${BUILD_SHA}" "${BASE_IMAGE_TAG}"
 fi
 
 # 6. 远端拉取、平滑重启、健康检查与旧镜像 GC
@@ -599,14 +547,5 @@ for tag in dict.fromkeys(sys.argv[1:]):
                 raise SystemExit(f"registry 校验失败: blob {digest} 磁盘大小异常 (expected={expected}, actual={actual}, read={len(body)})")
 PY
 REMOTE_RESTART
-
-if [[ "${SKIP_LOCAL_CLI}" -eq 0 ]]; then
-  if command -v cargo >/dev/null 2>&1; then
-    log "同步更新本机 qsuite CLI（可使用 --skip-local-cli 跳过）..."
-    cargo install --path "${SOURCE_DIR}/bins/qsuite" --locked
-  else
-    log "未检测到本机 cargo，跳过自动更新本机 qsuite CLI"
-  fi
-fi
 
 log "部署完成！当前运行版本: ${BUILD_SHA}"

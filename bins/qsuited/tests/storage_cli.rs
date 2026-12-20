@@ -1262,6 +1262,8 @@ fn check_succeeds_on_active_wal_database_without_temp_snapshot() {
 fn init_dev_home_clones_blobs_and_rejects_missing_referenced_artifacts() {
     let legacy = Legacy::new();
     success(legacy.migrate(&legacy.target, false));
+    fs::create_dir_all(legacy.target.join("artifacts")).unwrap();
+    fs::write(legacy.target.join("artifacts/obsolete"), b"obsolete").unwrap();
     let dummy_lgbm = legacy.root.path().join("lib_lightgbm.dylib");
     fs::write(&dummy_lgbm, b"stub").unwrap();
     let source_cfg = legacy.root.path().join("prod_source.toml");
@@ -1305,6 +1307,7 @@ fn init_dev_home_clones_blobs_and_rejects_missing_referenced_artifacts() {
             .unwrap();
         success(out);
 
+        assert!(!ws.join(".dev-home/artifacts").exists());
         let dev_cfg = ws.join("qsuited.toml");
         let cfg_text = fs::read_to_string(&dev_cfg).unwrap();
         assert!(

@@ -14,7 +14,7 @@
 ### 第 1 梯队：零引擎改动，已完成（23 个 → 累计 `280 / 292`，95.9%）
 
 - [x] **使用 `to_raw_number(x)` 补齐 Alpha191 跨量纲因子**（`23` 个）
-  - **现状**：已全部编写并通过 `qfactor check`（其中 `to_raw_number(x)` 亦同步放宽至支持 `Series<numeric>` 以解锁 `#181`；`#86` 与 `wq101_alpha046` 的 `expr_hash` 等价）。
+  - **现状**：已全部编写并通过公式检查（其中 `to_raw_number(x)` 亦同步放宽至支持 `Series<numeric>` 以解锁 `#181`；`#86` 与 `wq101_alpha046` 的 `expr_hash` 等价）。
   - **涉及因子（Alpha191）**：`#9, #10, #13, #17, #26, #54, #68, #76, #86, #114, #122, #128, #144, #150, #154, #157, #163, #164, #170, #173, #180, #181, #191`
 
 ### 第 2 梯队：极小纯引擎字段/算子补充，已完成（5 个 → 累计 `285 / 292`，97.6%）
@@ -66,10 +66,10 @@
 
 ## 三、CLI 工具链与 Agent 研究体验优化
 
-- [x] **CLI 全局用户级配置与默认数据路径解析（`qfactor` / `qdata`）**
-  - **现状**：已由 `qsuite-storage` 架构统一收口为 `--config` / `qsuited.toml` 配置入口，并在 `qfactor capabilities --json` 的 `env` 字段中输出解析路径与生效来源（`cli` / `env` / `config` / `derived`）。
-- [x] **增强 `qfactor capabilities --json` 自省信息粒度**
-  - **现状**：已在 `factor_dsl` 中补齐 13 个中缀/一元语法运算符（`syntax_operators`）、逐算子 `type_rule` 与物理量纲推导规则（`typing_rules`），并在 `eval_options` 中补齐 `qfactor eval` 常用 `cli_flags` 与内置评测预处理口径（`preprocessing`）。
+- [x] **区分服务端存储配置与远程客户端身份**
+  - `qsuited` 和 `qdata` 通过 `--config` 或 `QSUITE_CONFIG` 指定服务配置。远程客户端从用户级 `client.toml` 读取连接配置，项目级 `.qsuite.toml` 可指定课题。
+- [x] **因子能力自省**
+  - 使用 `qsuite capabilities --json` 查看服务端支持的因子语法与评测选项，用 `qsuite factor eval --help` 核对客户端参数。
 
 ---
 
@@ -79,8 +79,8 @@
   - **现状**：已落地内置单用户登录方案（见 `docs/design/qsuited-auth.md`）：在 `qsuited.toml` 中通过可选 `[auth]` 段配置 `username` 与 Argon2id `password_hash`（配套 `qsuited auth hash-password` 生成命令）；采用 30 天长效 `HttpOnly; SameSite=Lax` 签名 Cookie（持久化密钥重启不掉线、改密码自动失效、半期滑动续期）、IP 维度登录防爆破限速（`429` + `Retry-After`）、非回环无鉴权启动告警、基础跨站 `Origin` 校验，以及 Web 登录页、401 自动退回登录与顶栏退出入口。本机未配置 `[auth]` 时保持免登兼容。
 - [ ] **盘后定时任务调度器（Cron / 交易日历触发）**
   - **目标**：内置基于交易日历的定时触发器，支持收盘后自动排队执行 `data_sync`、健康校验与失败告警。
-- [ ] **行情面板常驻内存与因子/回测直连加速**
-  - **目标**：在服务层引入常驻行情数据缓存，逐步减少重复冷启动加载开销（见 `docs/design/qworker.md`）。
+- [x] **行情共享缓存**
+  - `qworker` 在进程内复用行情和去重面板，按快照隔离并受节点内存预算约束。见[快照与缓存隔离](docs/design/snapshot-isolation-and-equivalence.md)。
 - [ ] **模拟盘与实盘策略托管**
   - **目标**：复用 `qsuite-plugin-loader` 接入实时行情与策略生命周期托管。
 - [ ] **移除 `MineConfig` 中旧版 `[gate0_complexity]` / `[gate1_quality]` / `[gate2_dedup]` TOML 段落兼容别名**
@@ -92,7 +92,7 @@
 
 - [ ] **算子内部分块工作窃取并行（消除批次尾声慢因子长尾）**
   - **背景**：`qworker` 一期仅按 `compute_threads` 在因子粒度共享全局线程池，不动算子内部逻辑，并在 `eval_breakdown` 中记录长尾空等时间 `tail_idle_ms`。
-  - **目标**：根据生产环境真实 `tail_idle_ms` 占比决定是否引入 `rayon` 两级工作窃取并行，使空闲核自动协助计算尾声慢因子（及手动单因子 `qfactor eval`）的内部分块。
+  - **目标**：根据生产环境真实 `tail_idle_ms` 占比决定是否引入 `rayon` 两级工作窃取并行，使空闲核自动协助计算尾声慢因子（及手动单因子 `qsuite factor eval`）的内部分块。
 - [x] **时序滚动算子按连续标的条带（Tile）纵向滑窗求值**
   - **现状**：已在 `crates/qsuite-factor/src/ts_ops.rs` 中将全部窗口型时序算子改为 `TILE = 16` 列分块转置 + 按窗口长度 `d` 分块的无减法前缀/后缀合并（`TsStd` / `TsCorr` 采用 Welford + Chan/Pébay 矩合并，`TsDelay` / `TsDelta` / `TsRet` 行级顺序扫描）；在 `5,568 标的 × 1,460 交易日` 基准下 `d = 20` 提速 **11x ~ 30x**、`d = 120` 提速 **15x ~ 161x**。
 - [ ] **事件驱动稀疏标的宽字段点查局部性评估**

@@ -102,6 +102,15 @@ class ReleaseTests(unittest.TestCase):
             ast.parse(path.read_text())
         for path in bundle.glob("*.sh"):
             subprocess.run(["bash", "-n", str(path)], check=True)
+        self.assertEqual(
+            {path.name for path in bundle.glob("*.sh")},
+            {"REMOTE_REGISTRY_PREP.sh", "REMOTE_FULL.sh", "REMOTE_PACK.sh", "REMOTE_RESTART.sh"},
+        )
+        for mode in ("FULL", "PACK"):
+            script = (bundle / f"REMOTE_{mode}.sh").read_text()
+            self.assertEqual(script.count('method="DELETE"'), 1)
+            self.assertEqual(script.count('docker push '), 2)
+            self.assertLess(script.index('method="DELETE"'), script.index('docker push '))
         self.assertIn("User=release", (bundle / "qsuite-release@.service").read_text())
         self.assertNotIn("@HOME@", (bundle / "qsuite-release@.service").read_text())
         self.assertTrue((bundle / "reader.py").exists())

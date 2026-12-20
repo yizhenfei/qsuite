@@ -1,5 +1,7 @@
 # 因子定向优化设计
 
+> **部分设计已被替代**。旧本地命令与任务提交方式以[远程 CLI](external-repo-cli.md)、[控制面与恢复](control-plane-and-recovery.md)、[组合使用指南](../guides/factor-combine.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 在 `v3` 阶段引入的因子定向优化库（`crates/qsuite-optimize`）及 `qfactor optimize` 子命令的职责范围、样本内外隔离与时间盲化原则、基于父子谱系树的择优迭代流程、`qsuite.db` 增量表结构与大语言模型（LLM）接口规范。底层公式检查、模拟评测与数据库存储分别遵循[因子表达与计算设计](factor-compute.md)、[因子评测设计](factor-eval.md)与[因子存储与命令行工具 `qfactor` 设计](factor-store.md)。
 
 ## 设计状态与变更约定

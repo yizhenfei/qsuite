@@ -1,18 +1,20 @@
 # Tushare Pro Phase 2 事件驱动、指数权重与 ETF 份额扩展数据设计
 
-本文档定义 QSuite 基于 Tushare Pro（5000 积分档位）二期扩展接入的 **4 个数据集分组（共 8 张业务表）** 的数据模型、Parquet 物理存储与定点精度规范、批量采集与冻结策略、不变量校验规则，以及 `qfactor` 因子引擎新增内置字段与 PIT 投影语义。
+> **部分设计已被替代**。原离线因子命令以[远程 CLI](external-repo-cli.md)、[项目首页](../../README.md)为准。历史示例仅供追溯。
+
+本文档定义 QSuite 基于 Tushare Pro（5000 积分档位）二期扩展接入的 **4 个数据集分组（共 9 张业务表）** 的数据模型、Parquet 物理存储与定点精度规范、批量采集与冻结策略、不变量校验规则，以及 `qsuite-factor` 因子引擎新增内置字段与 PIT 投影语义。
 
 Phase 1 架构、限流/自适应分页机制与安全规范遵循[Tushare Pro 基本面与资金面扩展数据设计](tushare-datasets.md)；基础行情与既有表遵循[回测历史数据结构设计](backtest-data.md)。
 
 ## 设计状态与变更约定
 
-本文档记录 QSuite Tushare Pro Phase 2 扩展数据的正式工程设计。**Phase 2 全部 4 个数据集分组（9 张新表）及 `qfactor` 14 个新增 PIT 事件/风控字段**已完成实现、全仓库测试与全历史数据实测校验。
+本文档记录 QSuite Tushare Pro Phase 2 扩展数据的正式工程设计。**Phase 2 全部 4 个数据集分组（9 张新表）及 `qsuite-factor` 14 个新增 PIT 事件/风控字段**已完成实现、全仓库测试与全历史数据实测校验。
 
 ---
 
 ## 1. 总体范围与数据集分组
 
-Phase 2 复用 Phase 1 的 `TushareClient`（默认 `130ms` 自适应限流、按实际返回行数推进 `offset`、`.done.json` 原子断点续抓与 Token 脱敏），在 `qdata` 中新增 **4 个 `--only` 分组**，对应 **8 张 Parquet 表**：
+Phase 2 复用 Phase 1 的 `TushareClient`（默认 `130ms` 自适应限流、按实际返回行数推进 `offset`、`.done.json` 原子断点续抓与 Token 脱敏），在 `qdata` 中新增 **4 个 `--only` 分组**，对应 **9 张 Parquet 表**：
 
 | 数据集分组（`qdata --only`） | 对应业务表 | Tushare 源接口 | 采集粒度 | 起始年份 | 物理存储方式 |
 | --- | --- | --- | --- | --- | --- |
@@ -200,7 +202,7 @@ Phase 2 复用 Phase 1 的 `TushareClient`（默认 `130ms` 自适应限流、�
 
 ---
 
-## 4. `qfactor` 新增内置字段与 PIT 投影设计
+## 4. `qsuite-factor` 新增内置字段与 PIT 投影设计
 
 保持按需懒加载（仅当公式引用对应字段时才读取对应 Parquet；旧版 `manifest.json` 缺失时输出 `NaN` 并在 `stderr` 给出警告），新增 **14 个高价值因子与风控内置字段**：
 
@@ -220,12 +222,12 @@ Phase 2 复用 Phase 1 的 `TushareClient`（默认 `130ms` 自适应限流、�
 | | `evt_holder_num_chg` | `Panel` | `Number` | 最新股东户数相对上一期的环比变化率（`curr / prev - 1`，负值代表筹码集中） |
 | **`FundShare`** | `etf_share` | `Panel` | `AdjVolume` | 场内 ETF 当日份额（份，同 `volume` 按 `raw / F(t)` 存算以消除拆合跳变，股票置 `NaN`） |
 
-*(注：`IndexWeight` 除存入 Parquet 供 `qsuite-eval` / `qbacktest` / 后续组合优化消费外，Phase 2 先完成数据采集、存储与校验闭环，后续做基准偏离约束或权重加权评测时直接读取 `store.read_index_weight()` 即可。)*
+*(注：`IndexWeight` 除存入 Parquet 供 `qsuite-eval` / `qsuite-backtest` / 后续组合优化消费外，Phase 2 先完成数据采集、存储与校验闭环，后续做基准偏离约束或权重加权评测时直接读取 `store.read_index_weight()` 即可。)*
 
 ---
 
 ## 5. 验收标准
 
 1. **代码质量**：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全量通过（含离线 JSON fixture 单测、PIT 未来函数拦截测试、`FundShare` 断层与 `--allow-coverage-lag` 测试）。
-2. **隔离沙盒全量实测**：在独立分支 `feat/tushare-phase2` 与 `git worktree` 中完成 4 个分组共 8 张表的全历史拉取、`qdata build`、`qdata verify` 零异常通过。
-3. **`qfactor` 端到端实测**：通过 `qfactor check` 与 `qfactor eval` 验证至少 4 个 Phase 2 代表性新因子（业绩预告增速 `evt_forecast_pchg`、股东户数筹码集中度 `-evt_holder_num_chg`、股权质押排雷 `-evt_pledge_ratio`、股东净增减持 `evt_holder_net_ratio_60d`）。
+2. **隔离沙盒全量实测**：在独立工作区按 4 个分组核对 9 张表，检查全历史拉取、`qdata build` 与 `qdata verify` 的结果。
+3. **`qsuite-factor` 端到端实测**：通过 `qsuite factor check` 与 `qsuite factor eval` 验证至少 4 个 Phase 2 代表性新因子（业绩预告增速 `evt_forecast_pchg`、股东户数筹码集中度 `-evt_holder_num_chg`、股权质押排雷 `-evt_pledge_ratio`、股东净增减持 `evt_holder_net_ratio_60d`）。

@@ -1,5 +1,7 @@
 # LLM Prompt 模块库、模板组装与效果评测设计
 
+> **部分设计已被替代**。旧命令、凭据示例与调度流程以[远程 CLI](external-repo-cli.md)、[主节点配置](../../qsuited.toml.example)、[控制面与恢复](control-plane-and-recovery.md)为准。历史示例仅供追溯。
+
 ## 1. 背景与目标
 
 当前因子挖掘每轮发给 LLM 的提示词（`System`、首轮 `Opening User`、后续轮次 `Follow-up User`）由 `qsuite-llm` 硬编码拼接而成，在实际迭代中暴露出三个痛点：

@@ -214,6 +214,27 @@ class ReleaseRuntimeTest(unittest.TestCase):
         self.assertEqual(paused["blocked_target"], self.target)
         self.assertRegex(paused["block_id"], r"^[0-9a-f]{32}$")
 
+    def test_retired_pull_deploy_and_release_help_are_offline(self):
+        for name, args, expected in (
+            ("pull-deploy.sh", [], 1),
+            ("deploy-prod.sh", ["--help"], 0),
+        ):
+            with self.subTest(script=name):
+                result = subprocess.run(
+                    ["bash", str(Path(__file__).resolve().with_name(name)), *args],
+                    cwd=self.root,
+                    env={"PATH": "/usr/bin:/bin"},
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, expected)
+                self.assertIn("Release Manager", result.stdout + result.stderr)
+                if args:
+                    self.assertIn("--release-sha", result.stdout)
+                    self.assertIn("--expected-previous", result.stdout)
+
     def test_build_only_never_connects_to_production(self):
         docker = self.bin / "docker"
         docker.write_text("#!/bin/sh\nexit 0\n")

@@ -14,6 +14,7 @@ RUNTIME = Path(".local/share/heartbeat")
 STATE = Path(".local/state/heartbeat")
 SCRIPTS = (
     "gh-issue-flow.sh",
+    "gh_issue_flow.py",
     "qa_promotion.py",
     "sre_inspect.py",
     "sre_probe.py",

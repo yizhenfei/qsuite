@@ -1,5 +1,7 @@
 # 常驻后台服务 `qsuited` 与 Web 控制台设计
 
+> **部分设计已被替代**。旧子进程编排与本地命令以[任务与算力模型](task-compute-model.md)、[控制面与恢复](control-plane-and-recovery.md)、[远程 CLI](external-repo-cli.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 常驻后台服务（`bins/qsuited`）、分时段模型定价模块（`crates/qsuite-pricing`）、异步任务与持续挖掘调度库（`crates/qsuite-jobs`）及配套 Web 控制台（`web/`）的一期架构设计、边际成本熔断口径、维护事件确认流、HTTP API 契约与对 `qfactor mine` 的协同改造清单。
 
 ## 设计状态与变更约定

@@ -1,5 +1,7 @@
 # LLM 接入领域模型设计（Provider / Model / 凭证隔离与多通道适配）
 
+> **部分设计已被替代**。旧命令、凭据示例与调度流程以[远程 CLI](external-repo-cli.md)、[主节点配置](../../qsuited.toml.example)、[控制面与恢复](control-plane-and-recovery.md)为准。历史示例仅供追溯。
+
 ## 1. 背景与目标
 
 当前 QSuite 中 LLM 相关的配置与概念分散在多处：

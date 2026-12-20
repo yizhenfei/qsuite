@@ -103,6 +103,26 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(default.bind.to_string(), "127.0.0.1:7878");
+        assert!(default.jobs.worker.local_enabled);
+        assert_eq!(default.jobs.worker.memory_limit_mb, None);
+        assert!(!default.jobs.autoscaler.enabled);
+        let autoscaler = config::AutoscalerConfig::default();
+        assert_eq!(
+            default.jobs.autoscaler.scale_up_debounce_secs,
+            autoscaler.scale_up_debounce_secs
+        );
+        assert_eq!(
+            default.jobs.autoscaler.target_backlog_secs,
+            autoscaler.target_backlog_secs
+        );
+        assert_eq!(
+            default.jobs.autoscaler.boot_estimate_secs,
+            autoscaler.boot_estimate_secs
+        );
+        let (file, _) = config::load(Some(path.clone())).unwrap();
+        let tushare = file.tushare.unwrap();
+        assert_eq!(tushare.min_interval_ms, Some(130));
+        assert_eq!(tushare.page_limit, Some(5000));
         assert_eq!(default.jobs.retry_backoff_secs, [30, 60, 120, 300, 600]);
         assert_eq!(
             default.jobs.layout.home_dir,

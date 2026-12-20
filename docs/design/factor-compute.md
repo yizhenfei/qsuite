@@ -1,5 +1,7 @@
 # 因子表达与计算设计
 
+> **部分设计已被替代**。旧程序入口与执行拓扑以[远程 CLI](external-repo-cli.md)、[任务与算力模型](task-compute-model.md)、[快照与缓存隔离](snapshot-isolation-and-equivalence.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 因子计算库（`crates/qsuite-factor`）的职责范围、因子 TOML 定义格式与公式指纹、内置数据字段与加载规则、表达式语法与类型检查，以及算子语义与顺序求值机制。底层历史数据遵循[回测历史数据结构设计](backtest-data.md)。
 
 ## 设计状态与变更约定

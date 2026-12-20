@@ -1,5 +1,7 @@
 # 回测引擎与命令行工具 `qbacktest` 设计
 
+> **部分设计已被替代**。旧回测命令与任务执行路径以[远程 CLI](external-repo-cli.md)、[任务与算力模型](task-compute-model.md)、[控制面与恢复](control-plane-and-recovery.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 日线事件驱动回测引擎（`crates/qsuite-backtest`）、原生动态库策略开发 SDK（`crates/qsuite-strategy-sdk`）、动态库插件加载器（`crates/qsuite-plugin-loader`）、回测记录存储（`crates/qsuite-backtest-store`）与命令行工具 `qbacktest`（`bins/qbacktest`）的架构、交易制度撮合口径、零拷贝 FFI 加载协议与命令行规范。策略生命周期回调函数、`StrategyContext` 完整 API 与 `#[repr(C)]` ABI 协议明细见[策略回调函数与 SDK API 设计](strategy-sdk.md)，底层行情与权益事件模型遵循[回测历史数据结构设计](backtest-data.md)，统一数据库共享规范遵循[因子存储与命令行工具 `qfactor` 设计](factor-store.md)。
 
 ## 设计状态与变更约定

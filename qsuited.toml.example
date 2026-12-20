@@ -1,3 +1,4 @@
+# 单机示例。按安装位置修改目录和程序路径。启用凭据时将文件权限收紧至 0600。
 [server]
 bind = "127.0.0.1:7878"
 web_dir = "/usr/local/share/qsuite/web/dist"
@@ -13,6 +14,14 @@ market_read_only = false
 
 [binaries]
 qworker = "/usr/local/bin/qworker"
+# 策略编译默认依次查找 CARGO、PATH 和用户 Cargo 目录。
+# cargo = "/usr/local/bin/cargo"
+
+[tushare]
+# 优先使用环境变量 TUSHARE_TOKEN。勿提交真实令牌。
+# token = "replace-with-tushare-token"
+min_interval_ms = 130
+page_limit = 5000
 
 # 可选：开启内网专用远程 qworker 集群接入与 CAS 行情分发服务（严禁对公网开放此端口）
 # [worker_server]
@@ -21,35 +30,44 @@ qworker = "/usr/local/bin/qworker"
 # heartbeat_interval_secs = 10
 # heartbeat_timeout_secs = 30
 
-# 可选：阿里云 ECS 弹性云算力自动扩缩容（需同时配置 [worker_server]；运行开关、最大台数、空闲释放时间可在 Web「全站配置」实时热调）
-# [autoscaler]
-# enabled = false
-# max_instances = 2
-# idle_shutdown_secs = 600
-# boot_timeout_secs = 420
-# reconcile_interval_secs = 20
-# allow_pay_as_you_go_fallback = true
-#
+# 云扩容默认关闭。启用前需配置内网 worker_server 与云资源，评估按量费用。
+# Web「全站配置」中的运行时设置可覆盖文件初值。
+[autoscaler]
+enabled = false
+max_instances = 2
+idle_shutdown_secs = 600
+boot_timeout_secs = 420
+reconcile_interval_secs = 20
+allow_pay_as_you_go_fallback = true
+# 扩容去抖、目标积压时长与预计启动耗时（秒）
+scale_up_debounce_secs = 60
+target_backlog_secs = 300
+boot_estimate_secs = 120
+
 # [autoscaler.aliyun]
-# access_key_id = "LTAI5t..."
+# access_key_id = "replace-with-ram-access-key-id"
+# endpoint = "https://ecs.cn-hangzhou.aliyuncs.com"
 # access_key_secret = "replace-with-ram-access-key-secret"
 # region_id = "cn-hangzhou"
 # vswitch_ids = ["vsw-xxx"]
 # security_group_id = "sg-xxx"
 # master_private_ip = "172.16.0.10"
-# # master_worker_port = 7879
+# master_worker_port = 7879
 # instance_types = ["ecs.c8a.4xlarge", "ecs.c8i.4xlarge", "ecs.c7.4xlarge"]
-# # image_id = "m-xxx"
+# image_id = "m-xxx"
 # system_disk_category = "cloud_essd"
 # system_disk_size_gb = 40
 # cas_max_cache_gb = 20
 # cluster_id = "default"
 
 [worker]
-# compute_threads = 7
+local_enabled = true
 idle_timeout_secs = 300
-field_cache_mb = 2048
-dedup_panel_cache_mb = 2048
+# 下列均为可选覆盖。线程数至少为 1，内存预算至少为 512 MiB。
+# compute_threads = 7
+# memory_limit_mb = 8192
+# field_cache_mb = 2048
+# dedup_panel_cache_mb = 2048
 
 # [lightgbm]
 # library_path = "/usr/local/lib/lib_lightgbm.so"
@@ -60,7 +78,7 @@ dedup_panel_cache_mb = 2048
 # bedrock = "ABSK..."
 
 [scheduler]
-# 最大挖掘并发数与 USD->CNY 汇率已在 Web「维护任务 -> 全站配置」中实时管理
+# 最大挖掘并发数与 USD->CNY 汇率已在 Web「全站配置」中实时管理
 cancel_grace_secs = 15
 shutdown_grace_secs = 300
 retry_backoff_secs = [30, 60, 120, 300, 600]
@@ -84,7 +102,7 @@ disk_warn_free_percent = 15
 # [auth]
 # username = "admin"
 # password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
-# session_secret = ""
+# session_secret = "replace-with-a-random-secret"
 # session_ttl_days = 30
 # cookie_secure = "auto"
 # max_failed_attempts = 5
@@ -93,7 +111,7 @@ disk_warn_free_percent = 15
 #
 # # 供外部研究仓库 `qsuite` CLI 使用的 Bearer API Token（通过 `qsuited auth gen-token` 生成）
 # [[auth.api_tokens]]
-# name = "agent-research-mac"
+# name = "research-client"
 # role = "research" # readonly | research | admin
 # token_hash = "sha256:replace-with-64-hex-sha256-digest"
 # enabled = true

@@ -1,5 +1,7 @@
 # QSuite 常驻服务数据库与文件存储正式架构设计
 
+> **部分设计已被替代**。早期子进程与配置示例以[主节点配置](../../qsuited.toml.example)、[远程 CLI](external-repo-cli.md)、[控制面与恢复](control-plane-and-recovery.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 从离线命令行工具演进为 7×24 常驻后台服务（`qsuited`）后的正式数据库治理规范、分层文件存储布局、统一配置与路径解析机制、在线热备份与全自动运维清理体系，以及存量环境的一次性迁移方案。
 
 ## 设计状态与变更约定
@@ -129,7 +131,7 @@ QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨�
 
 ### 4.1 统一配置查找顺序（唯一入口，零隐式默认）
 
-所有二进制程序（`qsuited`、`qdata`、`qfactor`、`qbacktest`）统一只认**配置文件**作为唯一环境入口，彻底移除 `--home`、`QSUITE_HOME` 及所有旧参数/旧环境变量；所有二进制行为 100% 一致，无任何编译期差异：
+`qsuited` 和 `qdata` 通过共享存储模块解析服务配置，按以下顺序查找。远程 `qsuite` 只读取客户端连接信息，独立算力节点使用 [qworker 配置](../../qworker.toml.example)。
 
 1. **CLI 显式参数**：`--config <PATH>`（文件不存在直接报错）
 2. **环境变量**：`QSUITE_CONFIG`（文件不存在直接报错）
@@ -138,72 +140,12 @@ QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨�
 5. **系统级配置**：`/etc/qsuite/qsuited.toml`（Linux）或 `/usr/local/etc/qsuite/qsuited.toml`（macOS）
 
 - **缺失即报错（Fail-Fast）**：若上述链路均未找到配置文件，或配置文件未填写 `[paths].home_dir`，程序直接返回清晰的错误提示并退出，**绝不静默回退到 `./data` 或用户主目录**。
-- **子进程传递统一**：`qsuited` 拉起 `qfactor` / `qdata` / `qbacktest` 时统一透传 `--config <config_path>`，使子进程天然继承完整的 `home_dir`、`market_dir`、`market_read_only` 与 `[storage]` 参数。
+- **计算隔离**。控制面向算力节点传递任务和快照引用，节点不直接打开业务数据库。
 - **本机生产与开发隔离约定**：本机常驻生产服务可将配置命名为非默认名（如 `~/.config/qsuite/prod.toml`）并由 `launchd` / `systemd` 通过 `--config` 显式传入，不占用默认的 `~/.config/qsuite/qsuited.toml`；由此任何未创建 `./qsuited.toml` 的开发分支执行命令时都会直接报错退出，从机制上杜绝误连生产库。
 
 ### 4.2 正式 `qsuited.toml` 配置规范（单一信源）
 
-采用严格 `deny_unknown_fields` 校验，不包含任何旧版 `[paths]` 兼容别名：
-
-```toml
-[server]
-bind = "127.0.0.1:7878"
-web_dir = "/usr/local/share/qsuite/web/dist"
-
-[paths]
-# 必填：持久化数据根目录（db/qsuite.db、artifacts/、jobs/ 及默认 market/ 全部由此派生）
-home_dir = "/var/lib/qsuite"
-# 可选：未配置时分别派生为 <home_dir>/market、<home_dir>/logs、<home_dir>/cache、<home_dir>/backups
-# market_dir = "/var/lib/qsuite/market"
-# market_read_only = false           # 设为 true 时禁止 qdata 写入与后台 Parquet GC（适用于开发沙盒只读共享行情）
-log_dir = "/var/log/qsuite"
-cache_dir = "/var/cache/qsuite"
-# backup_dir = "/mnt/backup/qsuite"
-
-[binaries]
-qfactor = "/usr/local/bin/qfactor"
-
-[llm]
-# 挖掘任务默认 API Key（所有 API Key 统一在此文件配置，禁止 Web 端修改）
-# api_key = "sk-..."
-
-[pricing_parser_llm]
-# 报价网页解析专用 LLM（endpoint / model / api_key 均只在此处配置，Web 端仅只读脱敏展示）
-# endpoint = "https://api.deepseek.com/v1"
-# model = "deepseek-flash"
-# api_key = "sk-..."
-
-[scheduler]
-max_concurrent_jobs = 1
-cancel_grace_secs = 15
-retry_backoff_secs = [30, 60, 120, 300, 600]
-seed_defaults = true
-
-[storage]
-# SQLite 连接与自维护参数
-sqlite_busy_timeout_ms = 10000
-sqlite_cache_size_kb = 65536       # 64 MiB
-maintenance_hour_utc = 19          # 每日低峰期（北京时间 03:00）执行维护、热备与清理
-quick_check_interval_days = 7      # 每周执行一次 PRAGMA quick_check
-
-# 在线热备保留策略（全自动轮转清理）
-backup_enabled = true
-backup_keep_daily = 7
-backup_keep_weekly = 4
-
-# 日志与快照全自动清理策略
-job_log_max_bytes = 52428800       # 单个任务活跃日志滚动阈值（50 MiB）
-job_log_compress_after_days = 3    # 任务终态 3 天后自动 gzip 压缩
-job_log_retain_days = 90           # 任务日志最长保留 90 天，超期自动清理
-market_snapshots_keep = 5          # 行情 Parquet 保留最近 5 个历史快照（外加当前生效版），其余孤立文件自动清理
-
-# 磁盘水位告警阈值（站内维护事件 + /api/status + 日志）
-disk_warn_free_bytes = 10737418240 # 剩余空间低于 10 GiB 触发告警
-disk_warn_free_percent = 15        # 或剩余比例低于 15% 触发告警
-```
-
-> [!NOTE]
-> 在 `qfactor capabilities --json` 与 `GET /api/status` 中，统一输出解析后的 `StorageLayout` 实际路径及其生效来源（`cli` / `env` / `config`），便于快速排障。
+配置解析器使用 `deny_unknown_fields` 拒绝未知字段。字段及示例见 [qsuited.toml.example](../../qsuited.toml.example)，默认值见[共享配置定义](../../crates/qsuite-storage/src/config.rs)。持久数据根目录由 `paths.home_dir` 指定，缓存、日志、行情与备份可单独设置。Web 中持久化的运行时设置与启动文件初值应分别核对。
 
 ---
 
@@ -219,14 +161,14 @@ disk_warn_free_percent = 15        # 或剩余比例低于 15% 触发告警
 
 ### 5.2 统一连接初始化与 PRAGMA 基线
 
-所有进程（`qsuited`、`qfactor`、`qbacktest`、`qdata`）打开 `db/qsuite.db` 时统一经由 `qsuite_storage::sqlite::open_connection` 施加以下 PRAGMA 基线：
+服务通过共享 `SqlitePool` 打开 `db/qsuite.db`，由存储模块统一设置连接参数。
 
 | PRAGMA | 设定值 | 作用说明 |
 | --- | --- | --- |
 | `journal_mode` | `WAL` | 支持多进程/多线程并发读与单写者写，大幅降低锁竞争。 |
 | `synchronous` | `NORMAL` | WAL 模式下保证进程崩溃安全且避免每次提交全盘 fsync 的高延迟。 |
 | `foreign_keys` | `ON` | 强制外键引用完整性。 |
-| `busy_timeout` | `10000`（可配置） | `qsuited` 与子进程 `qfactor mine` 短时写锁竞争自动退避等待，消除瞬时 `SQLITE_BUSY`。 |
+| `busy_timeout` | `10000`（可配置） | 短时锁竞争时等待重试，超时仍可能返回 `SQLITE_BUSY`。 |
 | `temp_store` | `MEMORY` | 排序与临时表优先使用内存，减少磁盘 I/O。 |
 | `cache_size` | `-65536`（64 MiB） | 提升常驻服务热数据命中率。 |
 
@@ -248,7 +190,7 @@ flowchart LR
 - **单写连接串行化（零 `SQLITE_BUSY`、零 `'static` 深拷贝）**：全进程所有写操作（任务调度、多波次并发挖掘落库、精选与种子检查点、Web 端元数据变更及后台 WAL 截断）统一经由 `SqlitePool` 内的唯一可写连接在 `TransactionBehavior::Immediate` 下短事务串行提交，持久复用 `prepare_cached` 预编译语句缓存，无需旁路互斥锁或 `'static` 闭包拷贝。
 - **池化只读并发**：维护固定容量的只读连接池（`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`，默认 4 条），高频 Web 轮询与后台落库完全并行互不阻塞。
 - **跨命名空间原子事务**：依托共享 `SqlitePool::write_tx`，跨模块联动（如研究课题单向推进 `advance_study`、课题作废 `update_study` 同步取消在途挖掘任务与种子批跑、后台治理任务绑定精选运行记录）均在同一个 `BEGIN IMMEDIATE ... COMMIT` 事务内原子校验并提交，任一前置校验失败自动整体回滚。
-- **离线 CLI 惰性兼容**：`qfactor`、`qbacktest` 等离线命令行工具使用显式带场景前缀的 `FactorStore::open_cli_lazy` / `BacktestStore::open_cli_with_config` 按路径打开连接，既保持“库文件不存在时只读命令不隐式创建空库、`--dry-run` 不触发迁移写盘”的体验，又在 API 命名上与常驻服务的无锁 `from_pool` 形成清晰阻力差。
+- **离线入口**。按路径开库的 `open_cli*` 仅供离线工具与独立测试。常驻服务通过 `from_pool` 复用统一连接池。
 
 ### 5.4 命名空间化 Schema 迁移引擎（`schema_migrations`）
 
@@ -273,11 +215,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 ### 5.5 敏感凭据与 Web 控制台权限边界
 
-- **单一密钥来源**：`[llm].api_key` 与 `[pricing_parser_llm].api_key` 仅允许在 `0600` 权限的 `qsuited.toml` 中配置；
-- **Web 控制台只读化**：
-  - `GET /api/settings/pricing-parser` 改为只读接口，返回当前生效的 `endpoint`、`model` 与掩码脱敏后的 `api_key`（以及 `configured: bool`）；
-  - 移除 `PUT /api/settings/pricing-parser` 写接口及前端密钥编辑保存表单，改为只读状态卡片并提示“请在 `qsuited.toml` 中修改并重启 `qsuited`”；
-  - `settings` 表中不再持久化任何明文 `api_key`，从源头确保 `db/qsuite.db` 与 `backups/` 天然零敏感密钥。
+外部模型密钥由控制面从 `qsuited.toml` 的 `[llm.api_keys]` 加载。文件权限收紧至 `0600`。密钥不得随任务发送给算力节点或写入响应、日志和备份报告。访问控制见[鉴权设计](qsuited-auth.md)。
 
 ---
 
@@ -292,10 +230,10 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 | 维护项 | 触发频率 | 执行动作 | 异常处置 |
 | --- | --- | --- | --- |
 | **WAL Checkpoint 与优化** | 每日低峰期（默认 UTC 19:00） | 对 `db/qsuite.db` 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 与 `PRAGMA optimize`。 | 连续 3 天无法截断 WAL 时生成 `storage_alert` 维护事件。 |
-| **在线一致性热备、CAS 增量镜像与轮转** | 每日低峰期（紧接 checkpoint 之后） | 执行 `VACUUM INTO` 生成当日/当周一致性数据库备份；汇总快照引用的全部存活 CAS 对象（`factor_lgbm_specs.model_blob_sha256 ∪ factor_fingerprints.blob_sha256`）增量同步至 `<backup_dir>/blobs/`（同盘优先硬链接、跨盘原子复制，对同 inode/同长度已同步对象跳过重复哈希，新增或长度异常对象先校验源 SHA-256 后落盘）；按 `backup_keep_daily` / `backup_keep_weekly` 轮转删除超期 `.db` 后，自动回收 `<backup_dir>/blobs/` 中不再被任何保留备份引用的对象。*（注：`qsuited storage backup --dest <FILE>` 外部单文件导出不改写生产 `storage_last_backup_at` 也不触碰 `backup_dir`。）* | 备份失败时不删除任何既有备份与镜像 Blob，立即生成 `backup_failed` 维护事件。 |
+| **在线一致性热备、CAS 增量镜像与轮转** | 每日低峰期（紧接 checkpoint 之后） | 执行 `VACUUM INTO` 生成当日/当周一致性数据库备份；汇总快照引用的全部存活 CAS 对象（`factor_lgbm_specs.model_blob_sha256 ∪ factor_gru_specs.model_blob_sha256 ∪ factor_fingerprints.blob_sha256`）增量同步至 `<backup_dir>/blobs/`（同盘优先硬链接、跨盘原子复制，对同 inode/同长度已同步对象跳过重复哈希，新增或长度异常对象先校验源 SHA-256 后落盘）；按 `backup_keep_daily` / `backup_keep_weekly` 轮转删除超期 `.db` 后，自动回收 `<backup_dir>/blobs/` 中不再被任何保留备份引用的对象。*（注：`qsuited storage backup --dest <FILE>` 外部单文件导出不改写生产 `storage_last_backup_at` 也不触碰 `backup_dir`。）* | 备份失败时不删除任何既有备份与镜像 Blob，立即生成 `backup_failed` 维护事件。 |
 | **数据库完整性巡检** | 每周一次（默认周日低峰期） | 执行 `PRAGMA quick_check` 校验 B-Tree 与索引完整性。 | 返回非 `"ok"` 时立即生成 `db_integrity_error` 维护事件并记录完整诊断。 |
 | **统一任务日志与守护进程日志压缩清理** | 每日低峰期 | 扫描 `tasks` 表全部终态任务对应的 `<log_dir>/tasks/<task_id>/` 及 `<log_dir>/qsuited.log.YYYY-MM-DD`：超过 `job_log_compress_after_days` 自动压缩为 `.gz`；超过 `job_log_retain_days` 自动删除日志分片，并在 `<task_id>/` 目录腾空后一并删除空目录。 | 单项失败记入日志并继续处理其余文件，不中断主维护循环。 |
-| **孤立 CAS Blobs 与策略构建缓存 GC** | 每日低峰期 | 1. 汇总 `factor_lgbm_specs.model_blob_sha256` 与 `factor_fingerprints.blob_sha256` 并集作为存活引用集，清理 `<home_dir>/blobs/` 中未引用且 `mtime` 超过安全宽限期（1 小时）的孤立 Blob 与空分片目录；<br>2. 汇总 `strategy_builds.source_sha256` 存活集，清理 `<cache_dir>/strategies/` 下过时的 `abi-v*` 目录、已删除策略的孤立动态库及 `<cache_dir>/strategy-build/` 下过时的 `sdk-v*` 目录。 | 任一查询或目录异常中止对应子项 GC 并上报 `storage_alert`。 |
+| **孤立 CAS Blobs 与策略构建缓存 GC** | 每日低峰期 | 1. 汇总 `factor_lgbm_specs.model_blob_sha256`、`factor_gru_specs.model_blob_sha256` 与 `factor_fingerprints.blob_sha256` 并集作为存活引用集，清理 `<home_dir>/blobs/` 中未引用且 `mtime` 超过安全宽限期（1 小时）的孤立 Blob 与空分片目录；<br>2. 汇总 `strategy_builds.source_sha256` 存活集，清理 `<cache_dir>/strategies/` 下过时的 `abi-v*` 目录、已删除策略的孤立动态库及 `<cache_dir>/strategy-build/` 下过时的 `sdk-v*` 目录。 | 任一查询或目录异常中止对应子项 GC 并上报 `storage_alert`。 |
 | **孤立 Parquet 快照 GC** | 每日低峰期 | 收集当前 `manifest.json` + 最近 `market_snapshots_keep` 份 `manifest.history/*.json` 引用的全部 Parquet 文件；自动删除未在引用集合中且 `mtime` 早于 24 小时的孤立 `.parquet` 文件，并裁剪超期历史 manifest。 | 校验 `manifest.json` 异常时中止本次 GC 并生成 `storage_alert` 维护事件，宁可不删也不误删。 |
 | **磁盘水位巡检** | 每小时一次 | 检查 `home_dir` 与 `backup_dir` 所在挂载点的可用空间与占比，刷新至 `GET /api/status`。 | 低于阈值时生成去重的 `disk_low_space` 维护事件；恢复正常后自动关闭旧事件。 |
 
@@ -365,7 +303,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 ### Phase 1：存储底座、目录规范与全栈 CLI/配置收口
 - 新建 `crates/qsuite-storage`：`StorageLayout`、`atomic_write_*`、`InstanceLock`（`flock`）、统一配置发现与路径解析（无隐式默认，彻底移除旧环境变量与旧 `[paths]` 字段）；
-- 更新 `bins/qsuited`、`bins/qdata`、`bins/qfactor`、`bins/qbacktest` 全部切至统一的 `--config` / `--home` 与 `StorageLayout`；
+- `bins/qsuited` 与 `bins/qdata` 统一使用 `--config` 与 `StorageLayout`。
 - `qsuited` 启动时加 `InstanceLock`，在 `GET /api/status` 返回解析后的路径、来源与磁盘状态；
 - 将 `jobs` 配置与日志落盘整理为 `<home_dir>/jobs/<job_id>/` 目录结构；
 - 移除 `PUT /api/settings/pricing-parser` 密钥写入接口，Web 模型报价页改为只读脱敏展示；
@@ -376,7 +314,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 - 在 `qsuite-storage::sqlite` 实现统一 PRAGMA 基线与命名空间化 `schema_migrations` 迁移引擎；
 - 将 `qsuite-factor-store`、`qsuite-backtest-store`、`qsuite-jobs` 全部接入同一 `db/qsuite.db` 与统一迁移引擎，彻底移除旧的 `PRAGMA user_version` 协调逻辑；
 - 将 `qsuite-jobs::Store` 升级为“专用 Writer 线程 + 只读连接池”，所有 DB 访问隔离至 `spawn_blocking`。
-- **验收**：单库内三模块协同初始化、幂等打开、校验和防篡改与防降级校验全部有离线单元测试覆盖；高并发读写及跨进程（`qsuited` + `qfactor` 模拟并发写）压测下无 `SQLITE_BUSY`。
+- **验收**：单库内三模块协同初始化、幂等打开、校验和防篡改与防降级校验全部有离线单元测试覆盖；高并发读写及跨进程（模拟多个存储连接并发写）压测下无 `SQLITE_BUSY`。
 
 ### Phase 3：全自动常驻运维（热备 + 自维护 + 日志/快照 GC + 一次性迁移工具）
 - 实现 `StorageMaintenanceWorker`：定时 `wal_checkpoint(TRUNCATE)`、`optimize`、`quick_check`、`VACUUM INTO` 在线热备与日/周轮转、磁盘水位巡检与站内 `maintenance_events` 去重/自动恢复联动；

@@ -1,12 +1,14 @@
 # Tushare Pro 基本面与资金面扩展数据设计
 
-本文档定义 QSuite 基于 Tushare Pro（5000 积分档位）扩展接入的新增 A 股数据集、业务数据结构、Parquet 物理存储与定点精度规范、限流与原始缓存策略、Point-in-Time（PIT）零未来函数投影口径，以及 `qfactor` 因子引擎新增内置字段与量纲设计。
+> **部分设计已被替代**。原离线因子命令以[远程 CLI](external-repo-cli.md)、[项目首页](../../README.md)为准。历史示例仅供追溯。
 
-底层基础行情与既有 8 张表遵循[回测历史数据结构设计](backtest-data.md)，采集架构与离线构建原则遵循[历史数据工具 qdata 设计](qdata.md)，因子类型与求值模型遵循[因子表达与计算设计](factor-compute.md)。
+本文档定义 QSuite 基于 Tushare Pro（5000 积分档位）扩展接入的新增 A 股数据集、业务数据结构、Parquet 物理存储与定点精度规范、限流与原始缓存策略、Point-in-Time（PIT）零未来函数投影口径，以及 `qsuite-factor` 因子引擎新增内置字段与量纲设计。
+
+底层基础行情与既有基础表遵循[回测历史数据结构设计](backtest-data.md)，采集架构与离线构建原则遵循[历史数据工具 qdata 设计](qdata.md)，因子类型与求值模型遵循[因子表达与计算设计](factor-compute.md)。
 
 ## 设计状态与变更约定
 
-本文档记录 QSuite Tushare Pro 扩展数据的正式工程设计。**Phase 1**（`DailyBasic`、`MarginTrading`、`MoneyFlow`、`FinancialReport` 及 `qfactor` 46 个新增内置字段与 PIT 投影）已完成实现、全仓库测试与全历史数据实测校验；**Phase 2**（业绩预告/快报、指数历史权重、事件风控表与 ETF 份额）待后续按需推进。
+以 [ManifestTables](../../crates/qsuite-store/src/manifest.rs) 的独立表项计数。Phase 1 的 4 张表为 `DailyBasic`、`MarginTrading`、`MoneyFlow`、`FinancialReport`。[Phase 2](tushare-phase2.md) 增加 4 组共 9 张表，其中业绩预告与快报分别存储。两期合计 13 张扩展表。
 
 ---
 
@@ -17,7 +19,7 @@
 1. **可选付费增强源，不锁死原有免费体系**：
    - Tushare Pro 作为可选增强 Provider 接入 `qsuite-ingest`，通过环境变量 `TUSHARE_TOKEN`（最高优先级）或 `qsuited.toml` 的 `[tushare].token` 注入。
    - **安全红线**：Token 严禁写入 `<data_root>/raw/` 下的任何 `*.meta.json`、审计日志（`logs/*.jsonl`）、错误信息或 Git 仓库。
-   - 未配置 Token 时，原有 8 张基础表及沪深官方两融源仍可完全离线/免费运行；已通过 Tushare 拉取并冻结在 `raw/tushare/` 与 `data/` 中的历史数据，即使未来不再续费也可永久离线重算与回测。
+   - 未配置 Token 时，基础行情表及沪深官方两融源仍可完全离线/免费运行；已通过 Tushare 拉取并冻结在 `raw/tushare/` 与 `data/` 中的历史数据，即使未来不再续费也可永久离线重算与回测。
 2. **网络采集与离线构建严格分离**：
    - `qdata fetch` 唯一发起外部请求，将原始 JSON 响应与元数据落盘 `<data_root>/raw/tushare/<dataset>/...`。
    - `qdata build` 与 `qdata verify` 为 100% 纯离线确定性计算，支持规则调整后零网络开销全量重算。
@@ -34,12 +36,12 @@
 | | `margin` | `MarginTrading` | `2010-03-31` | 融资融券余额与买卖偿还（杠杆资金因子） |
 | | `moneyflow` | `MoneyFlow` | `2010-01-04` | 小/中/大/超大单全历史资金流与净流入 |
 | | `financial` | `FinancialReport` | `2005-01-01`（报告期） | PIT 财报三表核心科目与指标（盈利/质量/成长/BM，同步解锁 `Alpha191 #30`） |
-| **Phase 2（二期扩展）** | `forecast` | `ForecastExpress` | `2005-01-01` | 业绩预告 + 业绩快报（PEAD 盈余漂移与排雷） |
+| **Phase 2（二期扩展）** | `forecast` | `Forecast` / `Express` | `2005-01-01` | 业绩预告 + 业绩快报（PEAD 盈余漂移与排雷） |
 | | `index-weight` | `IndexWeight` | `2005-05-31` | 沪深300/中证500/中证1000/创业板指/科创50 历史权重 |
 | | `events` | `ShareFloat` / `HolderTrade` / `Repurchase` / `PledgeStat` / `HolderNumber` | `2010+` | 限售解禁、增减持、回购、股权质押、股东户数（事件因子与风控黑名单） |
 | | `fund-share` | `FundShare` | `2010+` | 场内 ETF 每日份额变动（资金申赎轮动） |
 
-下文重点给出 **Phase 1 四张核心表**的完整工程设计，并同步明确 **Phase 2** 的扩展接口预留。
+下文重点给出 **Phase 1 四张核心表**的完整工程设计，二期数据口径见 [Phase 2](tushare-phase2.md)。
 
 ---
 
@@ -246,7 +248,7 @@ page_limit = 5000
 
 ---
 
-## 5. `qfactor` 因子引擎接入与 PIT 派生口径
+## 5. `qsuite-factor` 因子引擎接入与 PIT 派生口径
 
 ### 5.1 新增内置字段与物理量纲对齐
 
@@ -282,7 +284,7 @@ page_limit = 5000
 | `crates/qsuite-store` | 新增 4 张表的 Parquet 编解码、按年分区读写、`manifest.rs` 可选字段、`verify.rs` 不变量、`market_gc.rs` GC 引用 |
 | `crates/qsuite-ingest` | 新增 `tushare.rs` 统一限流/分页/脱敏客户端，及 `daily_basic/`、`margin/`、`money_flow/`、`financial/` 采集与离线构建模块 |
 | `bins/qdata` | 扩展 `--only` 枚举（`daily-basic` / `margin` / `moneyflow` / `financial`）及 `status` 摘要输出 |
-| `crates/qsuite-factor` | 扩展 `BuiltinField`、`MarketPanel` 按需加载与 `FinancialReport` PIT 投影（MRQ/SQ/TTM/YoY），同步更新 `qfactor capabilities --json` |
+| `crates/qsuite-factor` | 扩展 `BuiltinField`、`MarketPanel` 按需加载与 `FinancialReport` PIT 投影（MRQ/SQ/TTM/YoY），同步更新 `qsuite capabilities --json` |
 
 ---
 
@@ -290,4 +292,4 @@ page_limit = 5000
 
 1. **代码质量**：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全量通过（单元测试全部使用离线 JSON fixture，不依赖外网与真实 Token）。
 2. **隔离沙盒实测**：在独立 `git worktree` 中通过 `scripts/init-dev-home.sh --writable-market` 初始化沙盒，使用真实 `TUSHARE_TOKEN` 完成 4 张表全历史抓取、`qdata build`、`qdata verify` 零报错通过。
-3. **PIT 与因子实测**：使用 `qfactor check` 与 `qfactor eval` 验证至少 4 个代表性新因子（估值 `fin_equity / cap`、盈利质量 `fin_ocf_ttm / fin_net_profit_ttm`、两融杠杆 `margin_balance / circ_cap`、主力资金流 `mf_main_net_amount / amount`），并抽检财报公告日前后 1 个交易日的数值切换，确认严格无未来函数。
+3. **PIT 与因子实测**：使用 `qsuite factor check` 与 `qsuite factor eval` 验证至少 4 个代表性新因子（估值 `fin_equity / cap`、盈利质量 `fin_ocf_ttm / fin_net_profit_ttm`、两融杠杆 `margin_balance / circ_cap`、主力资金流 `mf_main_net_amount / amount`），并抽检财报公告日前后 1 个交易日的数值切换，确认严格无未来函数。

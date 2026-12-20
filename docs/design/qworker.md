@@ -1,5 +1,7 @@
 # `qworker` 无状态纯算力节点与分布式算力集群设计
 
+> **部分设计已被替代**。早期调度和缓存预算以[任务与算力模型](task-compute-model.md)、[计量与调度](compute-accounting-and-scheduler.md)、[快照与缓存隔离](snapshot-isolation-and-equivalence.md)为准。历史示例仅供追溯。
+
 本文档定义 QSuite 计算面（`bins/qworker` 与 `crates/qsuite-worker-proto`）与控制面（`bins/qsuited` / `crates/qsuite-jobs`）彻底解耦后的正式架构设计，涵盖职责边界、跨任务三维增量共享数据引擎（`SharedDataEngine`）、全局线程池（`ComputePool`）、两阶段分布式挖掘与严格去重流水线、内网双通道协议（WebSocket 多路复用 RPC + HTTP 流式 CAS 缓存）、硬件自省弹性调度与断线零损耗容错机制。
 
 ---
