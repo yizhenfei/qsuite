@@ -20,10 +20,13 @@ production_dir = "/data/qsuite"
 production_host = "192.0.2.10"
 source_ip = "192.0.2.20"
 
-# Replace all six placeholders. The human review window is never bound here.
+# Replace placeholders. Additional parallel RD roles rd2..rd8 must be contiguous.
+# The human review window is never bound here.
 [threads]
 rd      = "00000000-0000-4000-8000-000000000001"
 rd2     = "00000000-0000-4000-8000-000000000002"
+# rd3   = "00000000-0000-4000-8000-000000000007"
+# rd4   = "00000000-0000-4000-8000-000000000008"
 qa      = "00000000-0000-4000-8000-000000000003"
 sre     = "00000000-0000-4000-8000-000000000004"
 release = "00000000-0000-4000-8000-000000000005"

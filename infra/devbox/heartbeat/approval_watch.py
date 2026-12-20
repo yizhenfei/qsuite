@@ -21,7 +21,7 @@ PAST_LIMIT = 128
 ROLE_NAME = {
     "release": "Release Manager · 生产发布",
     "rd": "RD · 开发与提测",
-    "rd2": "RD 2 · 开发与提测",
+    **{f"rd{i}": f"RD {i} · 开发与提测" for i in range(2, 9)},
     "qa": "QA · 独立回归验收",
     "sre": "SRE · 生产巡检",
 }

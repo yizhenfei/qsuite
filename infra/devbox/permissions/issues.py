@@ -9,11 +9,11 @@ from ops import (
     GH,
     QA_ACTIONS,
     RD,
+    RD_THREADS,
     READ,
     REPO,
     ROOT,
     SCRIPT_ROOT,
-    SECONDARY,
     SRE_ACTIONS,
     STATE,
     git_config,
@@ -49,8 +49,9 @@ def report(name):
         "expected report basename",
     )
     directory = ROOT / ".dev-home" / "reports"
-    if RD == SECONDARY:
-        directory = directory / "rd2"
+    rd_role = RD_THREADS.get(RD)
+    if rd_role and rd_role != "rd":
+        directory = directory / rd_role
     p = directory / name
     data = secure_read(p)
     body = data.decode().strip()
