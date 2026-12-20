@@ -1229,8 +1229,17 @@ async fn background_tasks_lifecycle_http() {
         StatusCode::ACCEPTED,
     )
     .await;
-    let cancel = format!("{base}/{}/cancel", second["id"]);
-    let cancelled = api(&router, Method::POST, &cancel, None, StatusCode::OK).await;
+    let second_path = format!("{base}/{}", second["id"]);
+    let cancel = format!("{second_path}/cancel");
+    let mut cancelled = api(&router, Method::POST, &cancel, None, StatusCode::OK).await;
+    timeout(Duration::from_secs(5), async {
+        while cancelled["status"] == "cancelling" {
+            sleep(Duration::from_millis(10)).await;
+            cancelled = get(&router, &second_path).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(cancelled["status"], "cancelled");
     assert!(cancelled["finished_at"].is_string());
     let page = get(&router, &format!("{base}?status=completed&limit=1")).await;

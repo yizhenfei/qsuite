@@ -496,6 +496,56 @@ fn failed_submission_commit_leaves_no_task_or_config() {
 }
 
 #[test]
+fn deployed_jobs_v12_keeps_its_checksum_and_upgrades_background_statuses() {
+    let (_dir, config) = fixture(|_| 1);
+    let path = config.layout.db_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut db = Connection::open(&path).unwrap();
+    sqlite::migrate(
+        &mut db,
+        "factor",
+        &qsuite_factor_store::FACTOR_MIGRATIONS[..9],
+    )
+    .unwrap();
+    sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..12]).unwrap();
+    let checksum: String = db
+        .query_row(
+            "SELECT checksum_sha256 FROM schema_migrations WHERE namespace='jobs' AND version=12",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        checksum,
+        "1387573aff8caf7bf13f0efead9bf3ae209ea16b03a7f0f27f8e441fffcf4095"
+    );
+    db.execute_batch(
+        "INSERT INTO background_tasks(kind,title,status,progress_done,progress_total,active_ms,created_at,updated_at)
+         VALUES('curation','existing','paused',2,7,1234,'t','t')",
+    ).unwrap();
+    drop(db);
+
+    for status in ["pausing", "cancelling"] {
+        drop(Store::open(&config.layout, &config.storage, true).unwrap());
+        let mut db = Connection::open(&path).unwrap();
+        sqlite::validate_migrations(&mut db, "jobs", JOBS_MIGRATIONS).unwrap();
+        db.execute("UPDATE tasks SET status=? WHERE kind='curation'", [status])
+            .unwrap();
+        let row: (String, i64, i64, i64) = db.query_row(
+            "SELECT status,progress_done,progress_total,active_ms FROM background_tasks WHERE title='existing'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(row, (status.to_owned(), 2, 7, 1234));
+        assert!(
+            !db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+}
+
+#[test]
 fn manager_upgrades_populated_factor_v8_before_binding_v10_jobs() {
     let (_dir, config) = fixture(|_| 1);
     let path = config.layout.db_path();

@@ -2,7 +2,7 @@ CREATE TABLE background_tasks (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     kind            TEXT NOT NULL,
     title           TEXT NOT NULL,
-    status          TEXT NOT NULL CHECK (status IN ('queued', 'running', 'pausing', 'paused', 'cancelling', 'completed', 'failed', 'cancelled')),
+    status          TEXT NOT NULL CHECK (status IN ('queued', 'running', 'paused', 'completed', 'failed', 'cancelled')),
     stage           TEXT NOT NULL DEFAULT '',
     progress_done   INTEGER NOT NULL DEFAULT 0,
     progress_total  INTEGER NOT NULL DEFAULT 0,
