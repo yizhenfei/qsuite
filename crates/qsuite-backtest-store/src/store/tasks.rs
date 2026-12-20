@@ -76,6 +76,12 @@ impl BacktestStore {
         request: &BacktestTaskRequest,
     ) -> Result<BacktestTaskRecord> {
         use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+        if request.phase.is_some() && let Some(label) = name
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM backtest_runs WHERE name=?1)
+                    OR EXISTS(SELECT 1 FROM backtest_tasks WHERE name=?1 AND status IN ('queued','running'))",
+                    [label], |row|row.get::<_,bool>(0))? {
+                return Err(Error::Conflict(format!("相位名称 {label} 已占用")));
+            }
         let task_id = TaskStore::create_task_in(
             tx,
             TaskKind::Backtest,

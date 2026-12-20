@@ -80,7 +80,7 @@ fn remote(manager: &JobManager, bin: &std::path::Path) -> tokio::process::Child 
 
 async fn compile(router: &Router) -> (i64, i64, Value) {
     let templates = get(router, "/api/strategy-templates").await;
-    assert_eq!(templates.as_array().unwrap().len(), 3);
+    assert_eq!(templates.as_array().unwrap().len(), 4);
     let body = json!({"name":"momentum", "template_key":"factor_topk_rebalance"});
     let created = api(
         router,
@@ -327,6 +327,10 @@ async fn strategy_workbench() {
     let binding = json!({"slot":"signal","factor_id":factor.id});
     let body = |name: &str| json!({"name":name,"strategy_id":strategy,"factor_bindings":[binding]});
     for invalid in [
+        json!({"phase_sweep":1,"experiment":body("short")}),
+        json!({"phase_sweep":21,"experiment":body("long")}),
+        json!({"phase_sweep":5,"experiment":{"strategy_id":strategy,"factor_bindings":[binding],"end_date":dates[93].to_string()}}),
+        json!({"phase_sweep":5,"experiment":{"strategy_id":strategy,"factor_bindings":[binding],"start_date":dates[91].to_string()}}),
         json!({"strategy_id":strategy,"factor_bindings":[binding],"slippage_bps":"10000"}),
         json!({"strategy_id":strategy,"factor_bindings":[binding],"risk_free_rate":"-1"}),
         json!({"strategy_id":strategy,"request":{"factor_bindings":[binding],"slippage_bps":"-0.01"}}),

@@ -127,6 +127,8 @@ pub struct BacktestConfig {
     #[serde(with = "iso_date")]
     pub end_date: TradeDate,
     pub lookback_days: usize,
+    #[serde(default)]
+    pub holdings_attribution: bool,
     #[serde(with = "exact_decimal")]
     pub initial_cash: Decimal,
     #[serde(default, with = "optional_string")]
@@ -203,6 +205,7 @@ impl Default for BacktestConfig {
             start_date: CALENDAR_START_DATE,
             end_date: CALENDAR_START_DATE,
             lookback_days: 250,
+            holdings_attribution: false,
             initial_cash: Decimal::from(1_000_000),
             benchmark: Some(SecurityId::parse("000300.SH").expect("valid default benchmark")),
             commission_rate: Decimal::new(25, 5),

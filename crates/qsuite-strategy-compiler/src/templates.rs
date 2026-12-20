@@ -47,6 +47,19 @@ pub fn builtin_strategy_templates() -> Vec<StrategyTemplate> {
             ],
         },
         StrategyTemplate {
+            key: "factor_topk_staggered",
+            name: "因子选股分桶滚动调仓",
+            description: "每日开盘只调一个到期子桶，按前一交易日信号等权选股，按实际成交记账。",
+            is_default: false,
+            source_code: include_str!("templates/factor_topk_staggered.rs"),
+            factor_slots: vec![slot("signal", "主选股打分信号")],
+            param_specs: vec![
+                param("top_k", "20", "每桶目标持仓标的数"),
+                param("rebalance_days", "5", "等权子桶数和轮换周期（交易日）"),
+                param("max_total_weight_bps", "9500", "总目标仓位上限（万分比）"),
+            ],
+        },
+        StrategyTemplate {
             key: "dual_factor_filter",
             name: "双槽位过滤选股调仓",
             description: "盘前按前一交易日的 filter 排名筛选，再按 alpha 排名等权调仓。",

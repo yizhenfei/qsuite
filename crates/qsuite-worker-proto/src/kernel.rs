@@ -1928,6 +1928,8 @@ mod broker_tests {
                 slippage_bps: rust_decimal::Decimal::ZERO,
                 slippage_ticks: 0,
                 risk_free_rate: rust_decimal::Decimal::ZERO,
+                holdings_attribution: false,
+                phase_manifest: None,
                 max_volume_ratio: rust_decimal::Decimal::ONE,
                 mounted_factors,
                 params: BTreeMap::new(),

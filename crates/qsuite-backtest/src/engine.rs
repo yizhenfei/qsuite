@@ -30,6 +30,7 @@ pub struct BacktestResult {
     pub params: BTreeMap<String, String>,
     pub data_latest_date: TradeDate,
     pub metrics: BacktestMetrics,
+    pub holdings_attribution: Option<qsuite_factor_types::backtest::HoldingsAttribution>,
     pub equity_curve: Vec<DailyEquityRow>,
     pub orders: Vec<OrderRecord>,
     pub fills: Vec<FillRecord>,
@@ -144,6 +145,9 @@ impl BacktestEngine {
 
         let mut equity_curve = Vec::with_capacity(trading_days.len());
         let mut settlement_events = Vec::new();
+        let mut attribution = config.holdings_attribution.then(|| {
+            crate::attribution::Attribution::new(config.initial_cash, config.max_volume_ratio)
+        });
         let benchmark = config.benchmark.map(symbol);
         let benchmark_initial_close =
             benchmark.and_then(|sym| ctx.market.benchmark_initial_close(sym));
@@ -217,6 +221,15 @@ impl BacktestEngine {
                 turnover_amount,
             });
 
+            if let Some(stats) = attribution.as_mut() {
+                stats.observe(
+                    &ctx.market,
+                    &ctx.positions,
+                    &ctx.broker.fills[fill_start..],
+                    date,
+                    cash + market_value,
+                );
+            }
             let close = strategy.on_bar_close(&mut ctx);
             ctx.callback_result("on_bar_close", close)?;
 
@@ -249,6 +262,7 @@ impl BacktestEngine {
             params: params.clone(),
             data_latest_date: ctx.market.data_latest_date(),
             metrics,
+            holdings_attribution: attribution.map(|a| a.finish()),
             equity_curve,
             orders: ctx.broker.orders,
             fills: ctx.broker.fills,
