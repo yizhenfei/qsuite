@@ -51,8 +51,24 @@ macro_rules! modes {
         }
     }
 }
-modes!(NeutralizeMode {Sector=>"sector",Industry=>"industry",Market=>"market",None=>"none"});
+modes!(NeutralizeMode {
+    Sector=>"sector",
+    Industry=>"industry",
+    Market=>"market",
+    None=>"none",
+    MarketSize=>"market_size",
+    SectorSize=>"sector_size",
+    IndustrySize=>"industry_size"
+});
 modes!(ExecPriceMode {Open=>"open",Vwap=>"vwap"});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeutralizeGroupLevel {
+    None,
+    Sector,
+    Industry,
+}
+
 impl NeutralizeMode {
     pub fn default_for(u: &UniverseSpec) -> Self {
         if matches!(u, UniverseSpec::AllEtf) {
@@ -62,7 +78,26 @@ impl NeutralizeMode {
         }
     }
     pub fn grouped(self) -> bool {
-        matches!(self, Self::Sector | Self::Industry)
+        matches!(
+            self,
+            Self::Sector | Self::Industry | Self::SectorSize | Self::IndustrySize
+        )
+    }
+    pub fn uses_size(self) -> bool {
+        matches!(
+            self,
+            Self::MarketSize | Self::SectorSize | Self::IndustrySize
+        )
+    }
+    pub fn requires_stock_universe(self) -> bool {
+        self.grouped() || self.uses_size()
+    }
+    pub fn group_level(self) -> NeutralizeGroupLevel {
+        match self {
+            Self::Sector | Self::SectorSize => NeutralizeGroupLevel::Sector,
+            Self::Industry | Self::IndustrySize => NeutralizeGroupLevel::Industry,
+            Self::Market | Self::MarketSize | Self::None => NeutralizeGroupLevel::None,
+        }
     }
 }
 
@@ -133,7 +168,7 @@ impl EvalConfig {
             ),
             (!(1..=60).contains(&self.ic_horizon), "ic_horizon"),
             (
-                matches!(self.universe, UniverseSpec::AllEtf) && mode.grouped(),
+                matches!(self.universe, UniverseSpec::AllEtf) && mode.requires_stock_universe(),
                 "neutralize for all-etf",
             ),
         ] {
@@ -736,4 +771,79 @@ pub struct TimeSeriesFingerprint {
     pub position_q16: Vec<i16>,
     /// Bucketed net return series.
     pub net_return_f32: Vec<f32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neutralize_mode_helpers_and_all_etf_validation() {
+        for (mode, grouped, uses_size, stock_only, level) in [
+            (
+                NeutralizeMode::None,
+                false,
+                false,
+                false,
+                NeutralizeGroupLevel::None,
+            ),
+            (
+                NeutralizeMode::Market,
+                false,
+                false,
+                false,
+                NeutralizeGroupLevel::None,
+            ),
+            (
+                NeutralizeMode::Sector,
+                true,
+                false,
+                true,
+                NeutralizeGroupLevel::Sector,
+            ),
+            (
+                NeutralizeMode::Industry,
+                true,
+                false,
+                true,
+                NeutralizeGroupLevel::Industry,
+            ),
+            (
+                NeutralizeMode::MarketSize,
+                false,
+                true,
+                true,
+                NeutralizeGroupLevel::None,
+            ),
+            (
+                NeutralizeMode::SectorSize,
+                true,
+                true,
+                true,
+                NeutralizeGroupLevel::Sector,
+            ),
+            (
+                NeutralizeMode::IndustrySize,
+                true,
+                true,
+                true,
+                NeutralizeGroupLevel::Industry,
+            ),
+        ] {
+            assert_eq!(mode.grouped(), grouped, "{mode}");
+            assert_eq!(mode.uses_size(), uses_size, "{mode}");
+            assert_eq!(mode.requires_stock_universe(), stock_only, "{mode}");
+            assert_eq!(mode.group_level(), level, "{mode}");
+
+            let mut etf = EvalConfig::new("2024-01-02".parse().unwrap());
+            etf.universe = UniverseSpec::AllEtf;
+            etf.neutralize = Some(mode);
+            assert_eq!(etf.validate_mode().is_err(), stock_only, "all-etf {mode}");
+
+            let mut stock = EvalConfig::new("2024-01-02".parse().unwrap());
+            stock.universe = UniverseSpec::AllStock;
+            stock.neutralize = Some(mode);
+            assert_eq!(stock.validate_mode().unwrap(), mode);
+        }
+    }
 }

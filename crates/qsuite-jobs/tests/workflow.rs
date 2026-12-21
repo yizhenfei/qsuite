@@ -757,6 +757,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     23,
                     qsuite_factor_store::FACTOR_MIGRATIONS[22].name
                 ),
+                (
+                    "factor",
+                    24,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[23].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -3543,7 +3548,7 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
              created_at TEXT NOT NULL,
              updated_at TEXT NOT NULL
          );
-         DELETE FROM schema_migrations WHERE namespace='factor' AND version=23;
+         DELETE FROM schema_migrations WHERE namespace='factor' AND version>=23;
          DELETE FROM schema_migrations WHERE namespace='jobs' AND version=19;
          INSERT INTO studies(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,status,current_segment_seq,created_at,updated_at) VALUES
            (1,'cn_a','1d',0.0,'cna_s','','000300.SH','000300.SH',60,'industry','open',1,'active',1,'2025-01-01','2025-01-01'),

@@ -174,7 +174,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
         <dl className="combine-contract">
           {[
             ['股票池', labels.universe(study.universe)], ['基准指数', labels.benchmark(study.benchmark)],
-            ['行业中性化', labels.neutralize(study.neutralize)], ['成交价格', labels.exec_price(study.exec_price)],
+            ['中性化方式', labels.neutralize(study.neutralize)], ['成交价格', labels.exec_price(study.exec_price)],
             [segment.name, `${segment.start_date} ~ ${segment.end_date ?? '最新'}`],
           ].map(([label, value], i) => <div className="min-w-0" key={i}><dt className="muted">{label}</dt><dd>{value}</dd></div>)}
         </dl>

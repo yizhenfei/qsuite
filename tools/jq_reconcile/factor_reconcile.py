@@ -274,12 +274,24 @@ def qsuite_eval(args, config, report_path):
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         factor_id = json.loads(created.stdout)['id']
     except subprocess.CalledProcessError as error:
-        duplicate = re.search(
-            r'^HTTP 409 conflict: factor #(\d+) already has expression hash [0-9a-f]{64}$',
-            error.stderr or '', re.MULTILINE,
-        )
+        duplicate = None
+        if error.stdout:
+            try:
+                err_obj = json.loads(error.stdout).get('error')
+            except json.JSONDecodeError:
+                err_obj = None
+            if isinstance(err_obj, dict) and err_obj.get('status') == 409:
+                duplicate = re.search(
+                    r'^factor #(\d+) already has expression hash [0-9a-f]{64}$',
+                    err_obj.get('message') or '',
+                )
         if not duplicate:
-            raise RuntimeError(error.stderr or str(error)) from error
+            duplicate = re.search(
+                r'^HTTP 409 conflict: factor #(\d+) already has expression hash [0-9a-f]{64}$',
+                error.stderr or '', re.MULTILINE,
+            )
+        if not duplicate:
+            raise RuntimeError(error.stderr or error.stdout or str(error)) from error
         factor_id = int(duplicate[1])
     prefix = config['run_id']
     command = [*cli, 'factor', 'eval', str(factor_id), '--wait', '--poll-ms', '100', '--out', str(report_path),

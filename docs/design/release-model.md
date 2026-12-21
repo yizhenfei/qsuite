@@ -180,6 +180,8 @@ flowchart LR
 3. **基线裁判隔离与 Sticky 审计评论（`.github/workflows/ci.yml`）**：
    - `risk-gates` 从 `origin/${GITHUB_BASE_REF}` 提取基线版 `scripts/check-pr-risk.py` 运行分类、审计与强制校验，防止 PR 篡改自身裁判；
    - 命中任一审计项或破坏性 DDL 时，通过固定标记 `<!-- qsuite-anti-hack-audit -->` 在 PR 下创建或原地更新唯一一条置顶审计评论；修复清零后自动更新为 `clean` 态（平时零噪音）。
+4. **核心不变量属性测试（`proptest`，仅 `dev-dependencies`）**：
+   - 在 `qsuite-core`（定点小数、舍入与 `TradeDate`）、`qsuite-pricing`（计费非负/单调/可加性与跨日节假日费率窗口）和 `qsuite-backtest`（随机成交与冻结序列下的资金/持仓/费用双边守恒）引入 `proptest` 测试套件（`failure_persistence: None`），随 PR CI 常驻运行，防针对固定样例的硬编码拟合。
 
 ---
 
@@ -296,7 +298,8 @@ flowchart TD
   1. **覆盖率趋势**：使用 `cargo llvm-cov` + `nextest`（遵循 `AGENTS.md` 目录约定，临时数据放 `/data/build/coverage`，报告归档 `/data/reports/qsuite`），重点跟踪核心引擎与新增改动覆盖率；
   2. **依赖安全与重复版本**：`cargo audit` / `cargo deny` 巡检漏洞与重复大版本；
   3. **Shell 严格审阅**：`scripts/qa-check.sh shell-review`（检查额外 masked returns 与 `set -e` 抑制项）；
-  4. **性能微基准跟踪**：关键因子算子与回测核心路径耗时回归监测。
+  4. **性能微基准跟踪**：关键因子算子与回测核心路径耗时回归监测；
+  5. **核心变异测试（`mutation-test`）**：通过 `cargo-mutants`（配置文件 `.cargo/mutants.toml`）定期巡检 `qsuite-pricing` 与 `qsuite-core` 核心定点/日期文件，当前处于非阻塞观测态；本地可通过 `./scripts/qa-check.sh mutants [base_ref]` 仅对当前分支改动执行差量变异测试。
 
 ---
 

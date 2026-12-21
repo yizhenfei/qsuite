@@ -6,7 +6,7 @@ import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { UniverseSelect } from './UniverseSelect';
 import { phases } from './study';
 import { cryptoInstrumentOptions, cryptoIntervalOptions } from './crypto';
-import { execPriceLabel, neutralizeLabel } from './studyLabels';
+import { execPriceLabel, isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions } from './studyLabels';
 
 const holdout = ['2025-01-02', null];
 const validation = ['2023-01-03', '2024-12-31'];
@@ -138,7 +138,7 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
             <label>股票池<UniverseSelect options={universes.data} value={universe} onChange={value => {
               setUniverse(value);
               if (value.endsWith('.SH') || value.endsWith('.SZ')) setBenchmark(value);
-              if (value === 'all-etf' && (neutralize === 'sector' || neutralize === 'industry')) setNeutralize('none');
+              if (value === 'all-etf' && isStockOnlyNeutralize(neutralize)) setNeutralize('none');
             }} /></label>
             <label>基准指数<select value={benchmark} disabled={!benchmarks.data && !benchmarks.error}
               onChange={(e) => setBenchmark(e.target.value)}>
@@ -147,9 +147,9 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
                 <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>
               ))}
             </select></label>
-            <label>行业中性化<select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
-              {(['sector', 'industry', 'market', 'none'] as const).map((v) => (
-                <option key={v} value={v} disabled={universe === 'all-etf' && (v === 'sector' || v === 'industry')}>
+            <label>中性化方式<select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
+              {neutralizeOptions.map((v) => (
+                <option key={v} value={v} disabled={universe === 'all-etf' && isStockOnlyNeutralize(v)}>
                   {neutralizeLabel(v)}
                 </option>
               ))}

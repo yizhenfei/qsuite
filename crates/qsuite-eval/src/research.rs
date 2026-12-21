@@ -3,7 +3,8 @@
 use crate::{
     EvalConfig, EvalContext, IcSummary, QuantileSummary, health,
     metrics::{self, RankCorrelation},
-    sim::{self, GroupMeans, period_return},
+    neutralize::CrossSectionNeutralizer,
+    sim::{self, period_return},
     universe::{Observation, Sample},
 };
 use qsuite_factor::BuiltinField::{AdjClose, Amount, CircCap};
@@ -170,7 +171,7 @@ pub(crate) fn summarize(
     let [one, five, ten] = [1, 5, 10].map(ic);
     let days = &sample.observations[sample.first..];
     let width = sample.prices[0].len();
-    let mut means = GroupMeans::default();
+    let mut neutralizer = CrossSectionNeutralizer::default();
     let mut alpha = vec![0.; width];
     let mut returns = vec![0.; width];
     let mut sorted = Vec::with_capacity(width);
@@ -180,7 +181,7 @@ pub(crate) fn summarize(
     for (t, obs) in days.iter().enumerate() {
         pool.push(obs.members.len() as f64);
         exposure.observe(ctx, obs, sample.first, t);
-        sim::prepare_alpha(obs, ctx.mode(), &mut means, &mut alpha);
+        sim::prepare_alpha(obs, ctx.mode(), &mut neutralizer, &mut alpha);
         sorted.clone_from(&obs.members);
         sorted.sort_unstable_by(|&a, &b| alpha[b].total_cmp(&alpha[a]).then(a.cmp(&b)));
         for (h, pair) in [1, 5].into_iter().zip(&mut heads) {

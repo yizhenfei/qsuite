@@ -41,7 +41,10 @@ pub enum Factor {
         param: Vec<String>,
         #[arg(long)]
         exec_price: Option<String>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Neutralization mode: none, market, sector, industry, market_size, sector_size, industry_size"
+        )]
         neutralize: Option<String>,
         #[arg(long)]
         decay: Option<u32>,
@@ -562,7 +565,10 @@ pub enum Study {
         template: String,
         #[arg(long)]
         universe: String,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Neutralization mode: none, market, sector, industry, market_size, sector_size, industry_size"
+        )]
         neutralize: Option<String>,
         #[arg(long, value_name = "START:END", required = true)]
         segment: Vec<String>,
@@ -587,7 +593,10 @@ pub enum Study {
         universe: Option<String>,
         #[arg(long)]
         benchmark: Option<String>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Neutralization mode: none, market, sector, industry, market_size, sector_size, industry_size"
+        )]
         neutralize: Option<String>,
         #[arg(long)]
         exec_price: Option<String>,

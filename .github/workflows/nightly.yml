@@ -123,3 +123,75 @@ jobs:
             cat /tmp/cov-summary.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  mutation-test:
+    name: mutation-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@cargo-mutants
+      - uses: Swatinem/rust-cache@v2
+      - name: Run pilot mutation tests (advisory)
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/mutants-out
+          mkdir -p /tmp/mutants-out
+          set +e
+          cargo mutants \
+            -p qsuite-pricing -p qsuite-core \
+            --file crates/qsuite-pricing/src/calc.rs \
+            --file crates/qsuite-pricing/src/diff.rs \
+            --file crates/qsuite-core/src/decimal.rs \
+            --file crates/qsuite-core/src/date.rs \
+            --test-tool=nextest \
+            --no-shuffle \
+            -o /tmp/mutants-out 2>&1 | tee /tmp/mutants-out/run.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
+            echo "cargo-mutants failed unexpectedly with exit code $rc" >&2
+            exit "$rc"
+          fi
+          python3 - /tmp/mutants-out/mutants.out/outcomes.json <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          caught = data.get("caught", 0)
+          missed = data.get("missed", 0)
+          timeout = data.get("timeout", 0)
+          unviable = data.get("unviable", 0)
+          total = data.get("total_mutants", 0)
+          denom = caught + missed + timeout
+          rate = f"{(caught / denom * 100):.1f}%" if denom else "N/A"
+          print("## Mutation Test Pilot (advisory)")
+          print("")
+          print("| Metric | Count |")
+          print("| --- | ---: |")
+          print(f"| Total mutants | {total} |")
+          print(f"| Caught | {caught} |")
+          print(f"| Missed | {missed} |")
+          print(f"| Timeout | {timeout} |")
+          print(f"| Unviable | {unviable} |")
+          print(f"| Kill rate (caught / testable) | {rate} |")
+          missed_items = [
+              o["scenario"]["Mutant"]["name"]
+              for o in data.get("outcomes", [])
+              if o.get("summary") == "MissedMutant" and "Mutant" in o.get("scenario", {})
+          ]
+          if missed_items:
+              print("")
+              print(f"### Missed Mutants ({len(missed_items)} shown max 30)")
+              for name in missed_items[:30]:
+                  print(f"- `{name}`")
+          PY
