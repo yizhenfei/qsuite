@@ -590,3 +590,59 @@ impl LgbmFactorSpec {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::param_changes;
+    use qsuite_factor_types::combine::{CombineConfig, LinearMethod, LinearTrainParams};
+
+    #[test]
+    fn param_changes_reports_statistical_linear_diffs() {
+        let base = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::WinsorZscore,
+                clip_sigma: Some(2.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let current = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                shrinkage: Some(0.3),
+                non_negative: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let changes = param_changes(&base, &current);
+        let find = |path: &str| {
+            changes
+                .iter()
+                .find(|c| c.field == path)
+                .unwrap_or_else(|| panic!("missing diff for {path}: {changes:?}"))
+        };
+        assert_eq!(find("linear.method").before, "winsor_zscore");
+        assert_eq!(find("linear.method").after, "ic_ir_linear");
+        assert_eq!(find("linear.clip_sigma").before, "2.5");
+        assert_eq!(find("linear.clip_sigma").after, "默认");
+        assert_eq!(find("linear.shrinkage").before, "默认");
+        assert_eq!(find("linear.shrinkage").after, "0.3");
+        assert!(changes.iter().all(|c| c.field != "linear.non_negative"));
+
+        let default_icir = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let default_changes = param_changes(&base, &default_icir);
+        let nn = default_changes
+            .iter()
+            .find(|c| c.field == "linear.non_negative")
+            .unwrap();
+        assert_eq!(nn.before, "false");
+        assert_eq!(nn.after, "true");
+    }
+}

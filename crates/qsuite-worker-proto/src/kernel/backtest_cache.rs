@@ -1861,4 +1861,41 @@ mod tests {
         .unwrap();
         assert!(!sma.is_start_date_invariant());
     }
+
+    #[test]
+    fn combine_cache_key_tracks_winsor_clip_sigma() {
+        let start = TradeDate::from_ymd(2024, 1, 2).unwrap();
+        let end = TradeDate::from_ymd(2024, 1, 10).unwrap();
+        let bench: SecurityId = "000300.SH".parse().unwrap();
+        let expr = "[steps]\noutput = 'close'".to_string();
+        let checked = vec![
+            qsuite_factor::check_factor(&qsuite_factor::FactorSpec::parse_toml(&expr).unwrap())
+                .unwrap(),
+        ];
+        let exprs = vec![expr];
+        let key = |sigma: Option<f64>| {
+            BacktestSignalKey::for_combine(
+                "m1".into(),
+                start,
+                end,
+                qsuite_factor_types::combine::CombineModelKind::Linear,
+                FeaturePreprocess::CsZscore,
+                None,
+                Some(3.0),
+                sigma,
+                &UniverseSpec::AllStock,
+                bench,
+                60,
+                &checked,
+                &exprs,
+                "sha-1",
+            )
+        };
+        let k_none = key(None);
+        let k_25 = key(Some(2.5));
+        let k_30 = key(Some(3.0));
+        assert_ne!(k_none, k_25);
+        assert_ne!(k_25, k_30);
+        assert_eq!(k_25, key(Some(2.5)));
+    }
 }

@@ -1537,4 +1537,82 @@ mod bundle_tests {
             assert!(bad.validate(20).is_err());
         }
     }
+
+    #[test]
+    fn linear_method_roundtrip_and_statistical_validation_errors() {
+        use std::str::FromStr;
+
+        for (raw, expected) in [
+            ("regularized", LinearMethod::Regularized),
+            ("equal_rank", LinearMethod::EqualRank),
+            ("winsor_zscore", LinearMethod::WinsorZscore),
+            ("ic_ir_linear", LinearMethod::IcIrLinear),
+        ] {
+            assert_eq!(expected.to_string(), raw);
+            assert_eq!(LinearMethod::from_str(raw).unwrap(), expected);
+        }
+        assert!(LinearMethod::from_str("bogus_method").is_err());
+
+        for bad in [
+            LinearTrainParams {
+                method: LinearMethod::WinsorZscore,
+                clip_sigma: Some(0.0),
+                ..Default::default()
+            },
+            LinearTrainParams {
+                method: LinearMethod::WinsorZscore,
+                clip_sigma: Some(f64::NAN),
+                ..Default::default()
+            },
+            LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                shrinkage: Some(1.5),
+                ..Default::default()
+            },
+            LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                shrinkage: Some(-0.1),
+                ..Default::default()
+            },
+            LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                time_decay_halflife: Some(0.0),
+                ..Default::default()
+            },
+            LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                time_decay_halflife: Some(f64::INFINITY),
+                ..Default::default()
+            },
+            LinearTrainParams {
+                method: LinearMethod::EqualRank,
+                clip_sigma: Some(2.5),
+                ..Default::default()
+            },
+            LinearTrainParams {
+                method: LinearMethod::EqualRank,
+                non_negative: Some(true),
+                ..Default::default()
+            },
+            LinearTrainParams {
+                method: LinearMethod::Regularized,
+                shrinkage: Some(0.2),
+                ..Default::default()
+            },
+            LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                alpha_grid: Some(vec![1.0]),
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.validate(20).is_err(), "expected error for {bad:?}");
+        }
+
+        let overflow = CombineConfig {
+            train_window: usize::MAX,
+            embargo_days: Some(10),
+            ..Default::default()
+        };
+        assert!(overflow.validate().is_err());
+    }
 }

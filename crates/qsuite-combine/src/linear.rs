@@ -1814,5 +1814,84 @@ mod tests {
             &|| false,
         );
         assert!(matches!(bad_dc, Err(CombineError::Data(_))));
+
+        let cancelled = fit_linear_fold(
+            &LinearDataset {
+                x: &x_zero,
+                y: &y,
+                base_weights: None,
+                day_counts: Some(&day_counts),
+            },
+            None,
+            2,
+            &params,
+            &|| true,
+        );
+        assert!(matches!(cancelled, Err(CombineError::Cancelled)));
+
+        let too_few = fit_linear_fold(
+            &LinearDataset {
+                x: &x_zero[..y.len()],
+                y: &y,
+                base_weights: None,
+                day_counts: Some(&day_counts),
+            },
+            None,
+            1,
+            &params,
+            &|| false,
+        );
+        assert!(matches!(too_few, Err(CombineError::InvalidConfig(_))));
+
+        let empty_x = fit_linear_fold(
+            &LinearDataset {
+                x: &[],
+                y: &[],
+                base_weights: None,
+                day_counts: Some(&[]),
+            },
+            None,
+            2,
+            &params,
+            &|| false,
+        );
+        assert!(matches!(empty_x, Err(CombineError::Data(_))));
+
+        let eq_too_few = fit_linear_fold(
+            &LinearDataset {
+                x: &[],
+                y: &[],
+                base_weights: None,
+                day_counts: None,
+            },
+            None,
+            1,
+            &LinearTrainParams {
+                method: LinearMethod::EqualRank,
+                ..Default::default()
+            },
+            &|| false,
+        );
+        assert!(matches!(eq_too_few, Err(CombineError::InvalidConfig(_))));
+
+        let with_valid = fit_linear_fold(
+            &LinearDataset {
+                x: &x_zero,
+                y: &y,
+                base_weights: None,
+                day_counts: Some(&day_counts),
+            },
+            Some(&LinearDataset {
+                x: &x_zero,
+                y: &y,
+                base_weights: None,
+                day_counts: Some(&day_counts),
+            }),
+            2,
+            &params,
+            &|| false,
+        )
+        .unwrap();
+        assert!(with_valid.best_valid_metric.is_some());
     }
 }
