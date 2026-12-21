@@ -16,8 +16,6 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-import requests
-
 BINANCE_SPOT_REST = "https://api.binance.com/api/v3/klines"
 BINANCE_PERP_REST = "https://fapi.binance.com/fapi/v1/klines"
 BINANCE_MARK_REST = "https://fapi.binance.com/fapi/v1/markPriceKlines"
@@ -173,6 +171,8 @@ def fetch_binance_klines(
     url: str, symbol: str, interval: str, start_ms: int, end_ms: int, limit: int = 1000
 ) -> list[KlineBar]:
     """Fetch reference klines from Binance public REST API."""
+    import requests
+
     resp = requests.get(
         url,
         params={

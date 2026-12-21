@@ -304,7 +304,7 @@ class Factor:
                 if not sep or key not in params:
                     raise ValueError('Unknown or invalid parameter override ' + override)
                 result = numeric_literal(value)
-                if type(result) != type(params[key]):
+                if type(result) is not type(params[key]):
                     raise ValueError('Parameter {} expects {}'.format(key, type(params[key]).__name__))
                 params[key] = result
             nodes, self.output = compile_nodes(parsed, params)

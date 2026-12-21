@@ -11,3 +11,7 @@ qworker.toml
 .qsuited/
 .dev-home/
 /docs/decisions/pending/
+**/__pycache__/
+*.pyc
+/examples/*/target/
+/reconcile/*/target/

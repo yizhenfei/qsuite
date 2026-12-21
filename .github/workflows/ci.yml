@@ -9,12 +9,54 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  guards:
-    name: Format & Invariant Guards
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - name: Classify changed files
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "Non-PR event ($EVENT_NAME): running full CI checks."
+            exit 0
+          fi
+          files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename')"
+          if [[ -z "$files" ]]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "No changed files returned; running full CI checks."
+            exit 0
+          fi
+          docs_only=true
+          while IFS= read -r file; do
+            [[ -n "$file" ]] || continue
+            if ! [[ "$file" =~ ^(docs/|.*\.md$|LICENSE$) ]]; then
+              docs_only=false
+              break
+            fi
+          done <<< "$files"
+          echo "docs_only=${docs_only}" >> "$GITHUB_OUTPUT"
+          echo "Classified PR #${PR_NUMBER} docs_only=${docs_only}"
+
+  static-guards:
+    name: static-guards
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -37,7 +79,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - run: cargo fmt --check
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Ruff
+        run: python3 -m pip install --quiet ruff
       - name: Ensure ShellCheck is available
         run: |
           if ! command -v shellcheck >/dev/null; then
@@ -45,13 +91,18 @@ jobs:
             sudo apt-get install -y --no-install-recommends shellcheck
           fi
           shellcheck --version
-      - run: scripts/qa-check.sh guards
+      - run: scripts/qa-check.sh static
 
   web:
-    name: Web Typecheck & Build
+    name: web
+    needs: [changes]
     runs-on: ubuntu-latest
     steps:
+      - name: Skip on docs-only PR
+        if: needs.changes.outputs.docs_only == 'true'
+        run: echo "skipped (docs-only)"
       - name: Checkout repository (SHA-256 compatible)
+        if: needs.changes.outputs.docs_only != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -69,18 +120,26 @@ jobs:
             git checkout --detach "${GITHUB_SHA}"
           fi
       - uses: actions/setup-node@v4
+        if: needs.changes.outputs.docs_only != 'true'
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm --prefix web ci --no-audit --no-fund
-      - run: scripts/qa-check.sh web
+      - if: needs.changes.outputs.docs_only != 'true'
+        run: npm --prefix web ci --no-audit --no-fund
+      - if: needs.changes.outputs.docs_only != 'true'
+        run: scripts/qa-check.sh web
 
-  jq-reconcile:
-    name: JoinQuant Reconcile Offline Tests
+  reconcile:
+    name: reconcile
+    needs: [changes]
     runs-on: ubuntu-latest
     steps:
+      - name: Skip on docs-only PR
+        if: needs.changes.outputs.docs_only == 'true'
+        run: echo "skipped (docs-only)"
       - name: Checkout repository (SHA-256 compatible)
+        if: needs.changes.outputs.docs_only != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -98,22 +157,30 @@ jobs:
             git checkout --detach "${GITHUB_SHA}"
           fi
       - uses: actions/setup-python@v5
+        if: needs.changes.outputs.docs_only != 'true'
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: tools/jq_reconcile/requirements.txt
-      - run: python3 -m pip install -r tools/jq_reconcile/requirements.txt
-      - run: scripts/qa-check.sh reconcile
+      - if: needs.changes.outputs.docs_only != 'true'
+        run: python3 -m pip install -r tools/jq_reconcile/requirements.txt
+      - if: needs.changes.outputs.docs_only != 'true'
+        run: scripts/qa-check.sh reconcile
 
   rust-test:
-    name: Rust Clippy & Nextest (Linux x86_64)
+    name: rust-test
+    needs: [changes]
     runs-on: ubuntu-latest
     env:
       LIGHTGBM_VERSION: v4.6.0
       LIGHTGBM_SO_SHA256: 237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
       QSUITE_NEXTEST_PROFILE: ci
     steps:
+      - name: Skip on docs-only PR
+        if: needs.changes.outputs.docs_only == 'true'
+        run: echo "skipped (docs-only)"
       - name: Checkout repository (SHA-256 compatible)
+        if: needs.changes.outputs.docs_only != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -131,12 +198,15 @@ jobs:
             git checkout --detach "${GITHUB_SHA}"
           fi
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.docs_only != 'true'
         with:
           components: clippy
       - uses: taiki-e/install-action@nextest
+        if: needs.changes.outputs.docs_only != 'true'
       - uses: Swatinem/rust-cache@v2
-
+        if: needs.changes.outputs.docs_only != 'true'
       - name: Install LightGBM shared library (matches Dockerfile)
+        if: needs.changes.outputs.docs_only != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgomp1
@@ -145,14 +215,58 @@ jobs:
           echo "${LIGHTGBM_SO_SHA256}  /tmp/lib_lightgbm.so" | sha256sum -c -
           sudo install -m 0755 /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
           sudo ldconfig
-
-      - name: Run Clippy, build qworker, and run nextest
+      - name: Run Clippy, strategy checks, doctests, build qworker, and nextest
+        if: needs.changes.outputs.docs_only != 'true'
         run: scripts/qa-check.sh rust
-
       - name: Upload JUnit test report
-        if: always()
+        if: always() && needs.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: nextest-junit
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
+
+  risk-gates:
+    name: risk-gates
+    needs: [changes]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Report Phase 1 risk-gate status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+        run: |
+          set -euo pipefail
+          if [[ "$DOCS_ONLY" == "true" ]]; then
+            echo "skipped (docs-only)"
+            exit 0
+          fi
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "risk-gates: non-PR event ($EVENT_NAME) passed (Phase 1 placeholder; automated enforcement lands in Phase 3)."
+            exit 0
+          fi
+          files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename')"
+          hits=()
+          if echo "$files" | grep -Eq '^(crates/qsuite-(factor-store|jobs|backtest-store|storage)/)'; then
+            hits+=("schema-migration")
+          fi
+          if echo "$files" | grep -Eq '^(Dockerfile|\.dockerignore|deploy/)'; then
+            hits+=("container-runtime")
+          fi
+          if echo "$files" | grep -Eq '^(crates/qsuite-worker-proto/src/lib\.rs|bins/qsuited/src/http/|web/src/api/types\.ts|bins/qsuite/)'; then
+            hits+=("protocol-contract")
+          fi
+          if echo "$files" | grep -Eq '^(crates/qsuite-(factor|eval|backtest|combine)/)'; then
+            hits+=("quant-semantics")
+          fi
+          if (( ${#hits[@]} > 0 )); then
+            echo "risk-gates (Phase 1 advisory): detected risk domains: ${hits[*]}"
+            echo "Automated hard checks via scripts/check-pr-risk.py will be enforced in Phase 3."
+          else
+            echo "risk-gates: no elevated risk domains detected."
+          fi

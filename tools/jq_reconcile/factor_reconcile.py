@@ -438,19 +438,19 @@ def normalize_codes(values):
 
 def cross_section(left, right):
     out = {}
-    for date in sorted(left.keys() | right.keys()):
-        a, b = (normalize_codes(s.get(date, {})) for s in (left, right))
+    for day in sorted(left.keys() | right.keys()):
+        a, b = (normalize_codes(s.get(day, {})) for s in (left, right))
         overlap = sorted(a.keys() & b.keys())
         union = len(a.keys() | b.keys())
         x = np.array([a[k] for k in overlap])
         y = np.array([b[k] for k in overlap])
-        out[date] = dict(correlation(x, y), available=date in left and date in right,
-                         qsuite_available=date in left, joinquant_available=date in right,
-                         qsuite_pool=len(a), joinquant_pool=len(b),
-                         qsuite_only=sorted(a.keys() - b.keys()), joinquant_only=sorted(b.keys() - a.keys()),
-                         overlap=len(overlap), pool_jaccard=len(overlap) / union if union else None)
+        out[day] = dict(correlation(x, y), available=day in left and day in right,
+                        qsuite_available=day in left, joinquant_available=day in right,
+                        qsuite_pool=len(a), joinquant_pool=len(b),
+                        qsuite_only=sorted(a.keys() - b.keys()), joinquant_only=sorted(b.keys() - a.keys()),
+                        overlap=len(overlap), pool_jaccard=len(overlap) / union if union else None)
         largest = sorted(overlap, key=lambda k: (-abs(b[k] - a[k]), k))
-        out[date]['top_5_alpha_discrepancies'] = [
+        out[day]['top_5_alpha_discrepancies'] = [
             dict(security=k, qsuite=a[k], joinquant=b[k], joinquant_minus_qsuite=b[k] - a[k])
             for k in largest if a[k] != b[k]
         ][:5]

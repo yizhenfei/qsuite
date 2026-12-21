@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+MAX_BYTES=5242880 # 5 MiB
+
+staged=()
+while IFS= read -r -d '' path; do
+    staged+=("$path")
+done < <(git diff --cached --name-only --diff-filter=ACM -z)
+
+if (( ${#staged[@]} == 0 )); then
+    exit 0
+fi
+
+find_ruff() {
+    local candidate
+    for candidate in "${QSUITE_RUFF:-}" "$(command -v ruff 2>/dev/null || true)" /data/environments/quant/.venv/bin/ruff "$HOME/.local/bin/ruff"; do
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+failed=0
+rs_files=()
+py_files=()
+check_shell=0
+
+for path in "${staged[@]}"; do
+    # 1. Forbidden build/cache/database artifacts
+    if [[ "$path" == __pycache__/* || "$path" == */__pycache__/* || "$path" == *.pyc ]]; then
+        echo "pre-commit ERROR: forbidden Python cache artifact staged: $path" >&2
+        failed=1
+    fi
+    if [[ "$path" == target/* || "$path" == */target/* ]]; then
+        echo "pre-commit ERROR: forbidden build target artifact staged: $path" >&2
+        failed=1
+    fi
+    if [[ "$path" == *.db || "$path" == *.db-wal || "$path" == *.db-shm ]]; then
+        echo "pre-commit ERROR: forbidden SQLite database file staged: $path" >&2
+        failed=1
+    fi
+
+    # 2. Oversized files (> 5 MiB)
+    size="$(git cat-file -s ":$path")"
+    if (( size > MAX_BYTES )); then
+        echo "pre-commit ERROR: file exceeds 5 MiB limit ($size bytes): $path" >&2
+        failed=1
+    fi
+
+    # 3. Obvious private key headers in text files
+    if git show ":$path" | grep -Iq .; then
+        if git show ":$path" | grep -Eq -- '-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----'; then
+            echo "pre-commit ERROR: possible private key detected in staged file: $path" >&2
+            failed=1
+        fi
+    fi
+
+    # Collect incremental static-check targets
+    case "$path" in
+        *.rs)
+            if [[ -f "$path" ]]; then
+                rs_files+=("$path")
+            fi
+            ;;
+        *.sh|.githooks/*)
+            check_shell=1
+            ;;
+        scripts/*.py|tools/*.py)
+            if [[ -f "$path" ]]; then
+                py_files+=("$path")
+            fi
+            ;;
+    esac
+done
+
+if (( failed != 0 )); then
+    exit 1
+fi
+
+if (( ${#rs_files[@]} > 0 )) && command -v rustfmt >/dev/null 2>&1; then
+    rustfmt --edition 2024 --check "${rs_files[@]}"
+fi
+
+if (( check_shell == 1 )) && [[ -x "$ROOT/scripts/qa-check.sh" ]]; then
+    "$ROOT/scripts/qa-check.sh" shell
+fi
+
+if (( ${#py_files[@]} > 0 )); then
+    if ruff_bin="$(find_ruff)"; then
+        "$ruff_bin" check --no-cache "${py_files[@]}"
+    else
+        echo "pre-commit WARN: ruff not found; skipping incremental Python lint." >&2
+    fi
+fi

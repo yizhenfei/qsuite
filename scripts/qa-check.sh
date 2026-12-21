@@ -10,14 +10,16 @@ usage() {
 Usage: scripts/qa-check.sh <mode>
 
 Modes:
-  shell       Check shell syntax and ShellCheck (error/warning block QA)
+  shell         Check shell syntax and ShellCheck (error/warning block QA)
   shell-review  Also report optional exit-status and set -e diagnostics
-  guards      Run shell, architecture, script, doctest and strategy guards
-  web         Run Web console TypeScript typecheck and production Vite build
-  reconcile   Run offline unit tests in tools/jq_reconcile
-  fast        Run cargo fmt --check + guards + web + reconcile
-  rust        Run cargo clippy + build qworker + cargo nextest run
-  all         Run fast + rust (full pre-merge / CI gate)
+  ruff          Run Ruff static lint checks on scripts/ and tools/
+  guards        Run shell, invariant, hook/script guard tests, and ruff (no Rust compile)
+  static        Run cargo fmt --check + guards (fast zero-compile static gate)
+  web           Run Web console TypeScript typecheck and production Vite build
+  reconcile     Run offline unit tests in tools/jq_reconcile and tools/crypto_reconcile
+  fast          Run static + web + reconcile
+  rust          Run clippy + check_strategies + doctests + build qworker + nextest
+  all           Run fast + rust (full pre-merge / CI gate)
 EOF
 }
 
@@ -30,6 +32,18 @@ find_guard_python() {
         fi
     done
     echo "Guards require Python 3.11 or newer" >&2
+    return 1
+}
+
+find_ruff() {
+    local candidate
+    for candidate in "${QSUITE_RUFF:-}" "$(command -v ruff 2>/dev/null || true)" /data/environments/quant/.venv/bin/ruff "$HOME/.local/bin/ruff"; do
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    echo "Ruff is required. Install ruff (e.g. pip install ruff) or set QSUITE_RUFF." >&2
     return 1
 }
 
@@ -59,6 +73,13 @@ run_shell() {
     "$py" scripts/check-shell.py "$@"
 }
 
+run_ruff() {
+    echo "==> [ruff] Ruff check scripts/ tools/"
+    local ruff_bin
+    ruff_bin="$(find_ruff)"
+    "$ruff_bin" check --no-cache scripts/ tools/
+}
+
 run_guards() {
     local py
     py="$(find_guard_python)"
@@ -66,17 +87,19 @@ run_guards() {
     echo "==> [guards] Checking architectural invariants"
     "$py" scripts/check-invariants.py
     "$py" -m unittest discover -s scripts -p 'test_invariants.py' -v
-    echo "==> [guards] Testing ShellCheck policy and deployment guards"
-    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py -v
-    echo "==> [guards] Checking standalone strategy workspaces"
-    check_strategies
-    echo "==> [guards] Running workspace doctests"
-    cargo test --locked --workspace --doc
+    echo "==> [guards] Testing ShellCheck policy, deployment guards, and Git hooks"
+    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py -v
+    run_ruff
 }
 
 run_fmt() {
     echo "==> [fmt] cargo fmt --check"
     cargo fmt --check
+}
+
+run_static() {
+    run_fmt
+    run_guards
 }
 
 run_web() {
@@ -90,7 +113,7 @@ run_web() {
 
 find_reconcile_python() {
     local py
-    for py in "${QSUITE_RECONCILE_PYTHON:-}" python3 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11; do
+    for py in "${QSUITE_RECONCILE_PYTHON:-}" /data/environments/qsuite-reconcile/.venv/bin/python python3 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11; do
         [[ -n "$py" ]] || continue
         if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import tomllib, numpy' >/dev/null 2>&1; then
             printf '%s\n' "$py"
@@ -101,14 +124,15 @@ find_reconcile_python() {
 }
 
 run_reconcile() {
-    echo "==> [reconcile] tools/jq_reconcile offline unit tests"
+    echo "==> [reconcile] tools/jq_reconcile + tools/crypto_reconcile offline unit tests"
     local py
     if py="$(find_reconcile_python)"; then
         echo "Using Python: $py ($("$py" --version))"
         "$py" -m unittest discover -s tools/jq_reconcile -p "test_*.py" -v
+        "$py" -m unittest discover -s tools/crypto_reconcile -p "test_*.py" -v
     else
         if [[ "${CI:-}" == "true" ]]; then
-            echo "ERROR: Python 3.11+ with numpy is required in CI to run tools/jq_reconcile tests." >&2
+            echo "ERROR: Python 3.11+ with numpy is required in CI to run reconcile tests." >&2
             return 1
         fi
         echo "WARN: Python 3.11+ with numpy not found; running test_reconcile.py only (install tools/jq_reconcile/requirements.txt for full coverage)." >&2
@@ -135,6 +159,12 @@ run_rust() {
     cargo check --locked -p qsuite-worker-proto --lib
     cargo check --locked -p qsuited --bins
 
+    echo "==> [rust] Checking standalone strategy workspaces"
+    check_strategies
+
+    echo "==> [rust] Running workspace doctests"
+    cargo test --locked --workspace --doc
+
     echo "==> [rust] cargo build --bin qworker"
     cargo build --bin qworker
 
@@ -156,8 +186,14 @@ case "$MODE" in
     shell-review)
         run_shell --review
         ;;
+    ruff)
+        run_ruff
+        ;;
     guards)
         run_guards
+        ;;
+    static)
+        run_static
         ;;
     web)
         run_web
@@ -166,8 +202,7 @@ case "$MODE" in
         run_reconcile
         ;;
     fast)
-        run_fmt
-        run_guards
+        run_static
         run_web
         run_reconcile
         ;;
@@ -175,8 +210,7 @@ case "$MODE" in
         run_rust
         ;;
     all)
-        run_fmt
-        run_guards
+        run_static
         run_web
         run_reconcile
         run_rust

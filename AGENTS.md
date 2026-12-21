@@ -37,9 +37,8 @@
   - 涉及 **UI / 前端界面** 的需求，先给出可预览的界面原型供用户确认；
   - 涉及 **后台 / 引擎 / CLI** 的需求，先产出设计文档（及必要的用户手册）供用户审阅确认。
 - 向远端推送须经授权，推送仅触发 CI 流水线。
-- 根据需求规模与开发周期判断实现方式：
-  - 适合快速完成的小需求，直接在 `main` 分支上开发。
-  - 耗时较长或改动较大的需求，创建独立分支（起一个清晰反映主题的分支名），并配合独立的 Workspace（如 `git worktree`）进行开发。
+- **发布模型（Always-Shippable `main`）**：见 [docs/design/release-model.md](docs/design/release-model.md)。所有变更（含修复与特性）均在独立特性分支 / `git worktree` 中开发，通过 GitHub PR（统一 `Create a merge commit` + Required Checks + Up-to-date）合入 `main`，本地不直接 `git push origin main`。
+- 首次检出仓库后执行 `./scripts/install-hooks.sh` 启用 `.githooks/`（`pre-commit` 秒级防呆与增量校验，`pre-push` 拦截直推 `main` 并运行 `./scripts/qa-check.sh static`）。
 - 在独立 `git worktree` 中如需基于真实行情或数据库进行开发调试，通过 `scripts/init-dev-home.sh` 初始化本地隔离沙盒（`./.dev-home/` 与 `./qsuited.toml`；新行情接入加 `--writable-market` 或 `--empty-market`），禁止直接读写本机生产配置（如 `~/.config/qsuite/prod.toml`）与生产库。
 - 当用户在独立 `git worktree` 会话中要求合并回 `main` 分支时，主动执行合并回 `main`（含冲突处理与全量校验），校验通过后的收尾按 worktree 归属区分处理：
   - **会话托管 worktree**（位于 `~/.gemini/antigravity/worktrees/` 下，与当前对话环境绑定）：**保留 worktree 目录**不自动删除，将当前 worktree 快进/重置至最新 `main`（若期间另建了已合并的临时特性分支则顺手清理该分支名），以便在同一会话中无缝继续后续开发；仅在用户明确要求销毁当前工作区，或后续通过归档会话 GC 回收时再移除。
@@ -53,6 +52,6 @@
 
 ## 代码质量与测试
 
-- 提交或交付前通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo nextest run`（若涉及文档测试或未安装 `cargo-nextest` 则使用 `cargo test`）。
-- 在独立 `git worktree` 中隔离构建目录运行涉及 `qworker` 子进程的集成测试时，须确保 `CARGO_BUILD_BUILD_DIR` 与 `CARGO_TARGET_DIR` 指向同一目录并先执行 `cargo build --bin qworker`，避免测试进程找不到同级 `qworker` 二进制。
+- 提交或交付前按改动范围运行 `./scripts/qa-check.sh static`（零编译：fmt + ShellCheck + 不变量 + hook/脚本测试 + ruff）、`./scripts/qa-check.sh fast`（加 web + jq/crypto 对账）或 `./scripts/qa-check.sh all`（含 `clippy --all-targets -- -D warnings`、策略 workspace 检查、doctests、构建 `qworker` 与 `cargo nextest run`）。
+- 在独立 `git worktree` 中隔离构建目录运行涉及 `qworker` 子进程的集成测试时，`./scripts/qa-check.sh rust` 会自动对齐 `CARGO_BUILD_BUILD_DIR` 与 `CARGO_TARGET_DIR` 并先执行 `cargo build --bin qworker`，避免测试进程找不到同级 `qworker` 二进制。
 - 单元测试与集成测试默认离线可重复运行，不依赖外部实时网络；真实外部数据源探针或联调验收通过显式命令或 `#[ignore]` 隔离。

@@ -80,6 +80,15 @@ def main():
     paths = sorted(
         p for d in ("scripts", "deploy") for p in Path(d).rglob("*.sh") if p.is_file()
     )
+    hooks_dir = Path(".githooks")
+    if hooks_dir.is_dir():
+        paths.extend(
+            sorted(
+                p
+                for p in hooks_dir.iterdir()
+                if p.is_file() and not p.name.startswith(".") and p.suffix != ".md"
+            )
+        )
     if not paths:
         sys.exit("No shell scripts found")
     passed = True
