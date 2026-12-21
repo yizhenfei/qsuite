@@ -1173,13 +1173,25 @@ export interface StudySeedReport {
   study_name: string;
   segment_seq: number;
   candidates_eligible: number;
+  evaluated_count: number;
   eval_cache_hits: number;
-  signal_passed: number;
-  quality_passed: number;
-  corr_rejected: number;
-  accepted_count: number;
-  accepted_factor_ids: number[];
+  synced_count: number;
+  synced_factor_ids: number[];
+  already_in_study_count: number;
   elapsed_ms: number;
+}
+
+export interface LegacyStudySeedReport {
+  schema_version: number;
+  legacy_phase: string | null;
+  legacy_options_json: string;
+  signal_passed_count: number | null;
+  quality_passed_count: number | null;
+  deduped_count: number | null;
+  corr_rejected_count: number | null;
+  accepted_count: number | null;
+  flipped_count: number | null;
+  legacy_report_json: string | null;
 }
 
 export interface CurationTaskSummary {
@@ -1356,8 +1368,6 @@ export type StudySeedRunPhase =
   | 'curating'
   | 'selecting'
   | 'evaluating'
-  | 'deduping'
-  | 'admitting'
   | 'completed'
   | 'cancelled'
   | 'failed';
@@ -1372,16 +1382,14 @@ export interface StudySeedRunRecord {
   candidates_total: number;
   evaluated_count: number;
   eval_cache_hits: number;
-  signal_passed_count: number;
-  quality_passed_count: number;
-  deduped_count: number;
-  corr_rejected_count: number;
-  accepted_count: number;
-  flipped_count: number;
+  synced_count: number;
   already_in_study_count: number;
   consecutive_failures: number;
   resume_count: number;
+  curation_task_id: number | null;
+  curation_target_max_factor_id: number | null;
   report: StudySeedReport | null;
+  legacy_report: LegacyStudySeedReport | null;
   error_message: string | null;
   created_at: string;
   started_at: string | null;
@@ -1809,7 +1817,7 @@ export interface GruMiningAttemptRecord {
   run_id: number;
   trial_index: number;
   factor_id: number | null;
-  outcome: 'hash_dup' | 'train_failed' | 'gate1_failed' | 'gate2_dup' | 'accepted';
+  outcome: 'hash_dup' | 'train_failed' | 'quality_failed' | 'too_correlated' | 'accepted';
   spec_hash: string;
   candidate_json: string;
   diagnostic_json: string;
@@ -1858,13 +1866,13 @@ interface GruMineInput {
     extra_factors?: never[];
   };
   eval?: Partial<{ truncation: number; decay: number; booksize: number; ic_horizon: number; quantiles: boolean }>;
-  gate1?: Partial<{
+  quality_gate?: Partial<{
     auto_flip_sign: boolean; min_coverage_ratio: number; min_ic_periods: number; max_limit_up_blocked_ratio: number;
     min_rank_ic_mean: number; min_rank_ic_ann_ir: number; min_rank_ic_t_stat: number; min_monotonicity_corr: number;
     min_ir: number; min_fitness: number; min_margin_bps: number; max_two_sided_turnover: number | null;
     min_positive_year_ratio: number; max_single_year_pnl_share: number;
   }>;
-  gate2?: Partial<{
+  dedup_gate?: Partial<{
     max_abs_rank_corr: number; coarse_margin: number; sample_days: number; low_coverage_fallback: number;
     allow_replace: boolean; replace_min_fitness_gain: number; replace_max_turnover_ratio: number;
   }>;

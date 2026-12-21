@@ -9,9 +9,7 @@ pub use model::{
     ModelPriceSchedule, PriceRates, TierRule, TimeWindow, Weekday, default_deepseek_schedules,
     default_kimi_schedules,
 };
-pub use scrape::{
-    ParserLlmConfig, fetch_url_text, parse_pricing_with_known_models, parse_pricing_with_llm,
-};
+pub use scrape::{fetch_url_text, parse_pricing_with_known_models, parse_pricing_with_llm};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PricingError {

@@ -5,8 +5,9 @@ use std::time::{Duration, SystemTime};
 
 use qsuite_core::{CALENDAR_START_DATE, TradingCalendar};
 use qsuite_store::{
-    DataStore, GcReport, LOCK_FILE, LegacyGcReport, Manifest, StoreError, gc_unreferenced_parquet,
-    gc_unreferenced_parquet_with_pins, manifest_id_of_bytes, preview_unreferenced_parquet,
+    DataStore, GcReport, LOCK_FILE, MIN_MARKET_GC_AGE, Manifest, MarketGcConfig, StoreError,
+    execute_market_gc_at, gc_unreferenced_parquet, gc_unreferenced_parquet_with_pins,
+    manifest_id_of_bytes, plan_market_gc_at, preview_unreferenced_parquet,
     validate_market_manifest,
 };
 
@@ -156,7 +157,9 @@ fn invalid_current_manifest_leaves_orphans_and_history_untouched() {
     let root = dir.path();
     let store = DataStore::new(root);
     let previous = publish(&store, "1990-12-20");
+    let previous_bytes = fs::read(store.manifest_path()).unwrap();
     let current = publish(&store, "1990-12-21");
+    set_mtime(&archive_path(&root.join(HISTORY), &previous_bytes), 10);
     let history = root.join(HISTORY);
     let archived = fs::read_dir(&history)
         .unwrap()
@@ -182,7 +185,6 @@ fn invalid_current_manifest_leaves_orphans_and_history_untouched() {
         assert!(validate_market_manifest(root).is_err());
         assert!(preview_unreferenced_parquet(root, 0, MIN_AGE).is_err());
         assert!(gc_unreferenced_parquet(root, 0, MIN_AGE).is_err());
-        assert!(store.gc(MIN_AGE).is_err());
         assert!(!lock.exists());
         assert_eq!(fs::read_dir(&history).unwrap().count(), 1);
         assert_eq!(fs::read(&archived).unwrap(), archived_bytes);
@@ -289,7 +291,7 @@ fn invalid_histories_are_pruned_and_older_valid_histories_fill_the_retention_lim
 }
 
 #[test]
-fn legacy_gc_preserves_archives_and_referenced_parquet() {
+fn unified_gc_preserves_archives_and_referenced_staged_parquet_and_sweeps_stale_staging() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let store = DataStore::new(root);
@@ -324,19 +326,25 @@ fn legacy_gc_preserves_archives_and_referenced_parquet() {
         set_mtime(path, 10);
     }
 
-    let report = store.gc(MIN_AGE).unwrap();
-    assert_eq!(
-        report,
-        LegacyGcReport {
-            removed_files: 1,
-            reclaimed_bytes: 6
-        }
-    );
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+    let cfg = MarketGcConfig {
+        keep_history: 5,
+        min_age: MIN_AGE,
+    };
+    let pins = std::collections::HashSet::new();
+    let plan = plan_market_gc_at(root, cfg, now, &pins).unwrap();
+    let applied = execute_market_gc_at(root, cfg, now, &pins).unwrap();
+    assert_eq!(plan, applied);
+    assert_eq!(applied.parquet_orphans.count, 2);
+    assert_eq!(applied.parquet_orphans.bytes, 11);
+    assert_eq!(applied.stale_staging.count, 1);
+    assert_eq!(applied.expired_manifests.count, 0);
     assert_eq!(fs::read(&archive).unwrap(), previous_bytes);
     assert_eq!(fs::read(&staged_archive).unwrap(), staged_bytes);
-    assert!(previous_file.is_file() && patch.is_file());
+    assert!(previous_file.is_file());
     assert!(staged_file.is_file());
     assert!(!orphan.exists());
+    assert!(!patch.exists());
     assert!(!stale_stage.exists());
     assert_eq!(validate_market_manifest(root).unwrap(), current);
     assert_eq!(
@@ -384,7 +392,9 @@ fn sweeps_regular_entries_and_skips_symlinks() {
     fs::write(&target, b"outside").unwrap();
     set_mtime(&target, 10);
     let previous = publish(&store, "1990-12-20");
+    let previous_bytes = fs::read(store.manifest_path()).unwrap();
     let current = publish(&store, "1990-12-21");
+    set_mtime(&archive_path(&root.join(HISTORY), &previous_bytes), 10);
 
     let parquet_link = store.data_dir().join("linked.parquet");
     symlink(&target, &parquet_link).unwrap();
@@ -485,4 +495,97 @@ fn gc_unreferenced_parquet_with_pins_preserves_pinned_history_and_blobs() {
     assert!(m1_file.exists());
     assert!(!m2_archive.exists());
     assert!(!m2_file.exists());
+}
+
+#[test]
+fn fixed_clock_enforces_24h_boundary_extra_pins_future_mtime_and_idempotence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = DataStore::new(root);
+
+    let m1 = publish(&store, "1990-12-20");
+    let m1_bytes = fs::read(store.manifest_path()).unwrap();
+    let m1_id = manifest_id_of_bytes(&m1_bytes);
+    let m1_file = file(&store, &m1);
+
+    let m2 = publish(&store, "1990-12-21");
+    let m2_bytes = fs::read(store.manifest_path()).unwrap();
+    let m2_file = file(&store, &m2);
+
+    let m3 = publish(&store, "1990-12-24");
+    let m3_bytes = fs::read(store.manifest_path()).unwrap();
+    let m3_file = file(&store, &m3);
+
+    let _m4 = publish(&store, "1990-12-25");
+
+    let history = root.join(HISTORY);
+    let m1_hist = archive_path(&history, &m1_bytes);
+    let m2_hist = archive_path(&history, &m2_bytes);
+    let m3_hist = archive_path(&history, &m3_bytes);
+    let base_secs = 2_000_000_000u64;
+    let at_minus_1s = SystemTime::UNIX_EPOCH + Duration::from_secs(base_secs + 86_399);
+    let at_exact_24h = SystemTime::UNIX_EPOCH + Duration::from_secs(base_secs + 86_400);
+
+    for p in [&m1_hist, &m2_hist, &m3_hist, &m1_file, &m2_file, &m3_file] {
+        set_mtime(p, base_secs);
+    }
+    set_mtime(&m2_hist, base_secs);
+    set_mtime(&m3_hist, base_secs + 20);
+    set_mtime(&m1_hist, base_secs - 10);
+
+    let orphan = store.data_dir().join("orphan.parquet");
+    let future_orphan = store.data_dir().join("future.parquet");
+    let unknown_file = store.data_dir().join("notes.txt");
+    let unknown_hist = history.join("README.txt");
+    let staging_dir = store.staging_dir().join("abandoned");
+    fs::write(&orphan, b"orphan").unwrap();
+    fs::write(&future_orphan, b"future").unwrap();
+    fs::write(&unknown_file, b"keep-me").unwrap();
+    fs::write(&unknown_hist, b"keep-hist").unwrap();
+    fs::create_dir(&staging_dir).unwrap();
+    set_mtime(&orphan, base_secs);
+    set_mtime(&staging_dir, base_secs);
+    set_mtime(&future_orphan, base_secs + 90_000);
+
+    let mut pins = std::collections::HashSet::new();
+    pins.insert(m1_id);
+    // keep_history = 1 + pinned oldest (m1): m1 and m3 both survive; m2 is expired unpinned!
+    let cfg = MarketGcConfig {
+        keep_history: 1,
+        min_age: MIN_MARKET_GC_AGE,
+    };
+
+    // 1 second BEFORE 24h: orphan, expired manifest m2, and staging are ALL retained!
+    let before = plan_market_gc_at(root, cfg, at_minus_1s, &pins).unwrap();
+    assert_eq!(before.parquet_orphans.count, 0);
+    assert_eq!(before.expired_manifests.count, 0);
+    assert_eq!(before.stale_staging.count, 0);
+    assert!(before.retained_reasons.contains_key("within_min_age"));
+    assert!(
+        before
+            .retained_reasons
+            .contains_key("expired_manifest_within_min_age")
+    );
+    assert!(before.retained_reasons.contains_key("future_mtime"));
+    assert!(before.retained_reasons.contains_key("unknown_file"));
+    assert!(!before.warnings.is_empty());
+
+    // At EXACTLY 24h: plan and execute match identically!
+    let plan = plan_market_gc_at(root, cfg, at_exact_24h, &pins).unwrap();
+    let executed = execute_market_gc_at(root, cfg, at_exact_24h, &pins).unwrap();
+    assert_eq!(plan, executed);
+    assert_eq!(executed.expired_manifests.count, 1);
+    assert_eq!(executed.parquet_orphans.count, 2); // orphan + m2_file reclaimed in one pass
+    assert_eq!(executed.stale_staging.count, 1);
+    assert!(m1_hist.is_file() && m1_file.is_file());
+    assert!(m3_hist.is_file() && m3_file.is_file());
+    assert!(!m2_hist.exists());
+    assert!(!m2_file.exists());
+    assert!(future_orphan.is_file() && unknown_file.is_file() && unknown_hist.is_file());
+
+    // Consecutive GC pass is a strict no-op.
+    let second = execute_market_gc_at(root, cfg, at_exact_24h, &pins).unwrap();
+    assert_eq!(second.expired_manifests.count, 0);
+    assert_eq!(second.parquet_orphans.count, 0);
+    assert_eq!(second.stale_staging.count, 0);
 }

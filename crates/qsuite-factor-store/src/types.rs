@@ -161,10 +161,9 @@ impl fmt::Debug for CurateOptions {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StudySeedOptions {
     pub auto_curate: bool,
-    pub compute_threads: Option<usize>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StudySeedReport {
@@ -172,18 +171,30 @@ pub struct StudySeedReport {
     pub study_name: String,
     pub segment_seq: i32,
     pub candidates_eligible: usize,
+    pub evaluated_count: usize,
     pub eval_cache_hits: usize,
-    pub signal_passed: usize,
-    pub quality_passed: usize,
-    pub corr_rejected: usize,
-    pub accepted_count: usize,
-    pub accepted_factor_ids: Vec<i64>,
+    pub synced_count: usize,
+    pub synced_factor_ids: Vec<i64>,
+    pub already_in_study_count: usize,
     pub elapsed_ms: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyStudySeedReport {
+    pub schema_version: i64,
+    pub legacy_phase: Option<String>,
+    pub legacy_options_json: String,
+    pub signal_passed_count: Option<i64>,
+    pub quality_passed_count: Option<i64>,
+    pub deduped_count: Option<i64>,
+    pub corr_rejected_count: Option<i64>,
+    pub accepted_count: Option<i64>,
+    pub flipped_count: Option<i64>,
+    pub legacy_report_json: Option<String>,
 }
 controlled_enum!(StudySeedRunStatus, "snake_case", Queued => "queued", Running => "running",
     Completed => "completed", Cancelled => "cancelled", Failed => "failed");
 controlled_enum!(StudySeedRunPhase, "snake_case", Queued => "queued", Curating => "curating",
-    Selecting => "selecting", Evaluating => "evaluating", Deduping => "deduping", Admitting => "admitting",
+    Selecting => "selecting", Evaluating => "evaluating",
     Completed => "completed", Cancelled => "cancelled", Failed => "failed");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,16 +208,14 @@ pub struct StudySeedRunRecord {
     pub candidates_total: usize,
     pub evaluated_count: usize,
     pub eval_cache_hits: usize,
-    pub signal_passed_count: usize,
-    pub quality_passed_count: usize,
-    pub deduped_count: usize,
-    pub corr_rejected_count: usize,
-    pub accepted_count: usize,
-    pub flipped_count: usize,
+    pub synced_count: usize,
     pub already_in_study_count: usize,
     pub consecutive_failures: usize,
     pub resume_count: usize,
+    pub curation_task_id: Option<i64>,
+    pub curation_target_max_factor_id: Option<i64>,
     pub report: Option<StudySeedReport>,
+    pub legacy_report: Option<LegacyStudySeedReport>,
     pub error_message: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,
@@ -242,10 +251,7 @@ impl Default for CurateOptions {
 }
 impl Default for StudySeedOptions {
     fn default() -> Self {
-        Self {
-            auto_curate: true,
-            compute_threads: None,
-        }
+        Self { auto_curate: true }
     }
 }
 controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "evaluated", Accepted => "accepted", Rejected => "rejected");
@@ -1280,7 +1286,7 @@ pub struct CreateGruFactorInput<'a> {
     pub fingerprint: Option<&'a FactorFingerprint>,
 }
 
-controlled_enum!(GruMiningOutcome, "snake_case", HashDup => "hash_dup", TrainFailed => "train_failed", Gate1Failed => "gate1_failed", Gate2Dup => "gate2_dup", Accepted => "accepted");
+controlled_enum!(GruMiningOutcome, "snake_case", HashDup => "hash_dup", TrainFailed => "train_failed", QualityFailed => "quality_failed", TooCorrelated => "too_correlated", Accepted => "accepted");
 
 mining_record! {
     GruMiningRunRecord, status: GruMiningRunStatus,

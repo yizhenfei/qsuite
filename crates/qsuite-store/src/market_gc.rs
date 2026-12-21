@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 #[cfg(unix)]
@@ -7,15 +7,23 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use qsuite_storage::archive::ArchiveStore;
+use serde::Deserialize;
 
 use crate::manifest::{manifest_id_of_bytes, normalize_manifest_id};
 use crate::store::{
     MarketLock, daily_manifest, sync_dir, verify_file_integrity, write_manifest_atomic,
 };
-use crate::{DataStore, LOCK_FILE, LegacyGcReport, Manifest, StoreError};
+use crate::{DataStore, LOCK_FILE, LOGS_DIR, Manifest, RAW_DIR, STAGING_DIR, StoreError};
 
 const HISTORY_DIR: &str = "manifest.history";
 const ARCHIVE_TIMESTAMP_FORMAT: &str = "%Y%m%dT%H%M%S%.9fZ";
+const APPLY_BATCH_SIZE: usize = 64;
+const RAW_GENERATION_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+const AUDIT_LOG_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
+
+/// Minimum retention age enforced for market orphan Parquet files and expired history manifests.
+pub const MIN_MARKET_GC_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GcReport {
@@ -24,10 +32,162 @@ pub struct GcReport {
     pub pruned_manifests: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketGcConfig {
+    pub keep_history: usize,
+    pub min_age: Duration,
+}
+
+impl Default for MarketGcConfig {
+    fn default() -> Self {
+        Self {
+            keep_history: 5,
+            min_age: MIN_MARKET_GC_AGE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarketGcCategorySummary {
+    pub count: usize,
+    pub bytes: u64,
+}
+
+impl MarketGcCategorySummary {
+    fn add(&mut self, bytes: u64) {
+        self.count += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MarketGcSummary {
+    pub parquet_orphans: MarketGcCategorySummary,
+    pub expired_manifests: MarketGcCategorySummary,
+    pub stale_staging: MarketGcCategorySummary,
+    pub retained_reasons: BTreeMap<String, MarketGcCategorySummary>,
+    pub warnings: Vec<String>,
+}
+
+impl MarketGcSummary {
+    pub fn to_gc_report(&self) -> GcReport {
+        GcReport {
+            deleted_parquet_files: self.parquet_orphans.count,
+            freed_bytes: self.parquet_orphans.bytes,
+            pruned_manifests: self.expired_manifests.count,
+        }
+    }
+
+    fn retain(&mut self, reason: &str, bytes: u64) {
+        self.retained_reasons
+            .entry(reason.to_owned())
+            .or_default()
+            .add(bytes);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OnlineArchiveReclaimReport {
+    pub deleted_raw_generations: usize,
+    pub deleted_audit_segments: usize,
+    pub freed_bytes: u64,
+    pub uneligible_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: SystemTime,
+}
+
+impl FileIdentity {
+    fn from_meta(meta: &Metadata) -> Result<Self, StoreError> {
+        Ok(Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+
+    fn matches(&self, meta: &Metadata) -> bool {
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            self.dev == meta.dev()
+                && self.ino == meta.ino()
+                && self.len == meta.len()
+                && self.modified == modified
+        }
+        #[cfg(not(unix))]
+        {
+            self.len == meta.len() && self.modified == modified
+        }
+    }
+}
+
 pub fn validate_market_manifest(root: &Path) -> Result<Manifest, StoreError> {
     let store = DataStore::new(root);
     validate_market_root(&store)?;
     store.with_read_lock(|| verified_current(&store).map(|(manifest, _)| manifest))
+}
+
+/// Plans market GC on a fixed clock using an existing read lock (zero mutations).
+pub fn plan_market_gc_at(
+    root: &Path,
+    config: MarketGcConfig,
+    now: SystemTime,
+    pinned_manifest_ids: &HashSet<String>,
+) -> Result<MarketGcSummary, StoreError> {
+    let store = DataStore::new(root);
+    validate_market_root(&store)?;
+    let lock = store.acquire_existing_read_lock()?;
+    let summary = collect_gc(&store, config, now, pinned_manifest_ids)?.summary;
+    drop(lock);
+    Ok(summary)
+}
+
+/// Executes market GC on a fixed clock, re-planning fresh inside the market write lock.
+pub fn execute_market_gc_at(
+    root: &Path,
+    config: MarketGcConfig,
+    now: SystemTime,
+    pinned_manifest_ids: &HashSet<String>,
+) -> Result<MarketGcSummary, StoreError> {
+    let store = DataStore::new(root);
+    let _lock = acquire_gc_lock(&store)?;
+    collect_gc(&store, config, now, pinned_manifest_ids)?.apply(config.min_age, now)
+}
+
+/// Executes market GC following strict lock order:
+/// 1. `collect_pins_and_guard()` acquires pin coordination lock and snapshots persistent + active pins (NO DB write tx held across file lock).
+/// 2. Acquires the market write lock.
+/// 3. Drops the coordination guard.
+/// 4. Re-plans fresh inside the market lock and applies deletions with per-batch identity re-verification.
+pub fn execute_market_gc_coordinated<G, E, F>(
+    root: &Path,
+    config: MarketGcConfig,
+    now: SystemTime,
+    collect_pins_and_guard: F,
+) -> Result<MarketGcSummary, E>
+where
+    F: FnOnce() -> Result<(HashSet<String>, G), E>,
+    E: From<StoreError>,
+{
+    let store = DataStore::new(root);
+    let (pinned_manifest_ids, guard) = collect_pins_and_guard()?;
+    let _lock = acquire_gc_lock(&store)?;
+    drop(guard);
+    Ok(collect_gc(&store, config, now, &pinned_manifest_ids)?.apply(config.min_age, now)?)
 }
 
 pub fn gc_unreferenced_parquet(
@@ -44,9 +204,16 @@ pub fn gc_unreferenced_parquet_with_pins(
     min_age: Duration,
     pinned_manifest_ids: &HashSet<String>,
 ) -> Result<GcReport, StoreError> {
-    gc_unreferenced_parquet_locked(root, keep_history, min_age, || {
-        Ok(pinned_manifest_ids.clone())
-    })
+    execute_market_gc_at(
+        root,
+        MarketGcConfig {
+            keep_history,
+            min_age,
+        },
+        SystemTime::now(),
+        pinned_manifest_ids,
+    )
+    .map(|s| s.to_gc_report())
 }
 
 pub fn gc_unreferenced_parquet_locked<E, F>(
@@ -59,17 +226,16 @@ where
     F: FnOnce() -> Result<HashSet<String>, E>,
     E: From<StoreError>,
 {
-    let store = DataStore::new(root);
-    let _lock = acquire_gc_lock(&store)?;
-    let pinned_manifest_ids = collect_pins()?;
-    Ok(collect_gc(
-        &store,
-        GcMode::Market(keep_history),
-        min_age,
+    execute_market_gc_coordinated(
+        root,
+        MarketGcConfig {
+            keep_history,
+            min_age,
+        },
         SystemTime::now(),
-        &pinned_manifest_ids,
-    )?
-    .apply()?)
+        || Ok((collect_pins()?, ())),
+    )
+    .map(|s| s.to_gc_report())
 }
 
 pub fn preview_unreferenced_parquet(
@@ -86,9 +252,16 @@ pub fn preview_unreferenced_parquet_with_pins(
     min_age: Duration,
     pinned_manifest_ids: &HashSet<String>,
 ) -> Result<GcReport, StoreError> {
-    preview_unreferenced_parquet_locked(root, keep_history, min_age, || {
-        Ok(pinned_manifest_ids.clone())
-    })
+    plan_market_gc_at(
+        root,
+        MarketGcConfig {
+            keep_history,
+            min_age,
+        },
+        SystemTime::now(),
+        pinned_manifest_ids,
+    )
+    .map(|s| s.to_gc_report())
 }
 
 pub fn preview_unreferenced_parquet_locked<E, F>(
@@ -107,33 +280,292 @@ where
     let pinned_manifest_ids = collect_pins()?;
     let report = collect_gc(
         &store,
-        GcMode::Market(keep_history),
-        min_age,
+        MarketGcConfig {
+            keep_history,
+            min_age,
+        },
         SystemTime::now(),
         &pinned_manifest_ids,
     )?
-    .report();
+    .summary
+    .to_gc_report();
     drop(lock);
     Ok(report)
 }
 
-pub(crate) fn gc_legacy(
-    store: &DataStore,
-    min_age: Duration,
-) -> Result<LegacyGcReport, StoreError> {
-    let _lock = acquire_gc_lock(store)?;
-    let report = collect_gc(
-        store,
-        GcMode::Legacy,
-        min_age,
-        SystemTime::now(),
-        &HashSet::new(),
-    )?
-    .apply()?;
-    Ok(LegacyGcReport {
-        removed_files: report.deleted_parquet_files,
-        reclaimed_bytes: report.freed_bytes,
-    })
+#[derive(Deserialize)]
+struct RawGenMetaLite {
+    sha256: String,
+    #[serde(default)]
+    payload_file: Option<String>,
+    #[serde(default)]
+    compressed_size: Option<u64>,
+    #[serde(default)]
+    byte_size: u64,
+    #[serde(default)]
+    sealed_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AuditSegMetaLite {
+    uncompressed_sha256: String,
+    #[serde(default)]
+    compressed_size: u64,
+    sealed_at: String,
+}
+
+/// Control-plane-safe metadata-only reclamation of archived superseded `raw/` generations (>= 30d)
+/// and sealed `logs/*.jsonl.gz` segments (>= 90d). NEVER reads payload bytes or decompresses files.
+pub fn reclaim_archived_raw_and_logs_batch(
+    market_root: &Path,
+    now: DateTime<Utc>,
+    archive: Option<&ArchiveStore>,
+    max_deletions: usize,
+    dry_run: bool,
+) -> Result<OnlineArchiveReclaimReport, StoreError> {
+    let mut report = OnlineArchiveReclaimReport::default();
+    let mut deleted = 0usize;
+
+    let raw_root = market_root.join(RAW_DIR);
+    if optional_metadata(&raw_root)?.is_some_and(|m| m.is_dir()) {
+        reclaim_raw_generations_dir(
+            &raw_root,
+            now,
+            archive,
+            max_deletions,
+            dry_run,
+            &mut deleted,
+            &mut report,
+        )?;
+    }
+
+    if deleted < max_deletions {
+        let logs_root = market_root.join(LOGS_DIR);
+        if optional_metadata(&logs_root)?.is_some_and(|m| m.is_dir()) {
+            reclaim_audit_logs_dir(
+                &logs_root,
+                now,
+                archive,
+                max_deletions,
+                dry_run,
+                &mut deleted,
+                &mut report,
+            )?;
+        }
+    }
+
+    Ok(report)
+}
+
+fn reclaim_raw_generations_dir(
+    dir: &Path,
+    now: DateTime<Utc>,
+    archive: Option<&ArchiveStore>,
+    max_deletions: usize,
+    dry_run: bool,
+    deleted: &mut usize,
+    report: &mut OnlineArchiveReclaimReport,
+) -> Result<(), StoreError> {
+    let mut active_shas = HashSet::new();
+    let mut gen_dir = None;
+    for entry in fs::read_dir(dir)? {
+        if *deleted >= max_deletions {
+            return Ok(());
+        }
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            report
+                .warnings
+                .push(format!("skipped symlink in raw cache: {}", path.display()));
+            continue;
+        }
+        if meta.is_dir() {
+            if entry.file_name() == ".generations" {
+                gen_dir = Some(path);
+            } else {
+                reclaim_raw_generations_dir(
+                    &path,
+                    now,
+                    archive,
+                    max_deletions,
+                    dry_run,
+                    deleted,
+                    report,
+                )?;
+            }
+        } else if meta.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".meta.json"))
+            && let Ok(bytes) = fs::read(&path)
+            && let Ok(parsed) = serde_json::from_slice::<RawGenMetaLite>(&bytes)
+        {
+            active_shas.insert(parsed.sha256.to_ascii_lowercase());
+        }
+    }
+    let Some(gen_dir) = gen_dir else {
+        return Ok(());
+    };
+    let min_age = chrono::TimeDelta::seconds(RAW_GENERATION_RETENTION_SECS as i64);
+    for entry in fs::read_dir(&gen_dir)? {
+        if *deleted >= max_deletions {
+            return Ok(());
+        }
+        let entry = entry?;
+        let gpath = entry.path();
+        let gmeta = fs::symlink_metadata(&gpath)?;
+        if gmeta.file_type().is_symlink() || !gmeta.is_dir() {
+            continue;
+        }
+        let mut meta_file = None;
+        let mut total_bytes = 0u64;
+        for fentry in fs::read_dir(&gpath)? {
+            let fentry = fentry?;
+            let fp = fentry.path();
+            let fm = fs::symlink_metadata(&fp)?;
+            if fm.file_type().is_symlink() {
+                total_bytes = 0;
+                meta_file = None;
+                report.warnings.push(format!(
+                    "skipped raw generation containing symlink: {}",
+                    gpath.display()
+                ));
+                break;
+            }
+            if fm.is_file() {
+                total_bytes = total_bytes.saturating_add(fm.len());
+                if fp
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".meta.json"))
+                {
+                    meta_file = Some(fp);
+                }
+            }
+        }
+        let Some(meta_file) = meta_file else {
+            report.uneligible_bytes = report.uneligible_bytes.saturating_add(total_bytes);
+            continue;
+        };
+        let Ok(raw_bytes) = fs::read(&meta_file) else {
+            report.uneligible_bytes = report.uneligible_bytes.saturating_add(total_bytes);
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<RawGenMetaLite>(&raw_bytes) else {
+            report.uneligible_bytes = report.uneligible_bytes.saturating_add(total_bytes);
+            continue;
+        };
+        let sha = parsed.sha256.to_ascii_lowercase();
+        let sealed_ok = parsed
+            .sealed_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|dt| now.signed_duration_since(dt.with_timezone(&Utc)) >= min_age);
+        let archived_ok = match archive {
+            Some(store) => store
+                .has_verified_entry(&sha)
+                .map_err(|e| StoreError::InvariantViolation(format!("check archive entry: {e}")))?,
+            None => false,
+        };
+        if active_shas.contains(&sha) || !sealed_ok || !archived_ok {
+            let size = parsed
+                .compressed_size
+                .unwrap_or(parsed.byte_size)
+                .max(total_bytes);
+            report.uneligible_bytes = report.uneligible_bytes.saturating_add(size);
+            continue;
+        }
+        let _ = parsed.payload_file;
+        if !dry_run {
+            match fs::remove_dir_all(&gpath) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        *deleted += 1;
+        report.deleted_raw_generations += 1;
+        report.freed_bytes = report.freed_bytes.saturating_add(total_bytes);
+    }
+    Ok(())
+}
+
+fn reclaim_audit_logs_dir(
+    logs_root: &Path,
+    now: DateTime<Utc>,
+    archive: Option<&ArchiveStore>,
+    max_deletions: usize,
+    dry_run: bool,
+    deleted: &mut usize,
+    report: &mut OnlineArchiveReclaimReport,
+) -> Result<(), StoreError> {
+    let min_age = chrono::TimeDelta::seconds(AUDIT_LOG_RETENTION_SECS as i64);
+    for entry in fs::read_dir(logs_root)? {
+        if *deleted >= max_deletions {
+            return Ok(());
+        }
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(base) = name.strip_suffix(".jsonl.gz.meta.json") else {
+            continue;
+        };
+        let gz_path = logs_root.join(format!("{base}.jsonl.gz"));
+        let Ok(Some(gz_meta)) = optional_metadata(&gz_path) else {
+            continue;
+        };
+        if !gz_meta.is_file() {
+            continue;
+        }
+        let total_bytes = meta.len().saturating_add(gz_meta.len());
+        let Ok(raw_bytes) = fs::read(&path) else {
+            report.uneligible_bytes = report.uneligible_bytes.saturating_add(total_bytes);
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<AuditSegMetaLite>(&raw_bytes) else {
+            report.uneligible_bytes = report.uneligible_bytes.saturating_add(total_bytes);
+            continue;
+        };
+        let sealed_ok = DateTime::parse_from_rfc3339(&parsed.sealed_at)
+            .ok()
+            .is_some_and(|dt| now.signed_duration_since(dt.with_timezone(&Utc)) >= min_age);
+        let archived_ok = match archive {
+            Some(store) => store
+                .has_verified_entry(&parsed.uncompressed_sha256)
+                .map_err(|e| StoreError::InvariantViolation(format!("check archive entry: {e}")))?,
+            None => false,
+        };
+        if !sealed_ok || !archived_ok {
+            let size = parsed.compressed_size.max(gz_meta.len());
+            report.uneligible_bytes = report.uneligible_bytes.saturating_add(size);
+            continue;
+        }
+        if !dry_run {
+            match fs::remove_file(&gz_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        *deleted += 1;
+        report.deleted_audit_segments += 1;
+        report.freed_bytes = report.freed_bytes.saturating_add(total_bytes);
+    }
+    Ok(())
 }
 
 fn validate_market_root(store: &DataStore) -> Result<(), StoreError> {
@@ -226,7 +658,6 @@ pub(crate) fn archive_previous_manifest(
                     detail: "archived manifest digest mismatch".into(),
                 });
             }
-            // Refresh recency so re-archiving the same manifest keeps it at the head of history.
             if let Ok(file) = fs::OpenOptions::new().write(true).open(&dest) {
                 let _ = file.set_modified(SystemTime::now());
             }
@@ -284,7 +715,6 @@ pub(crate) fn resolve_local_manifest_bytes(
             }
             None => {}
         }
-        // Legacy fallback: scan only non-content-addressed (timestamp-named) files.
         for entry in fs::read_dir(&history)? {
             let entry = entry?;
             let path = entry.path();
@@ -428,26 +858,56 @@ pub(crate) fn validate_publish_references(
 }
 
 struct GcPlan {
+    root: PathBuf,
     history: Option<PathBuf>,
-    expired: Vec<PathBuf>,
+    references: References,
+    expired: Vec<(PathBuf, FileIdentity, bool)>,
     migrations: Vec<(PathBuf, String, PathBuf, SystemTime)>,
-    orphans: Vec<(PathBuf, u64)>,
-    stale_staging: Vec<PathBuf>,
+    orphans: Vec<(PathBuf, PathBuf, FileIdentity)>,
+    stale_staging: Vec<(PathBuf, FileIdentity)>,
+    summary: MarketGcSummary,
 }
 
 impl GcPlan {
-    fn report(&self) -> GcReport {
-        GcReport {
-            deleted_parquet_files: self.orphans.len(),
-            freed_bytes: self.orphans.iter().map(|(_, bytes)| bytes).sum(),
-            pruned_manifests: self.expired.len(),
-        }
-    }
+    fn apply(self, min_age: Duration, now: SystemTime) -> Result<MarketGcSummary, StoreError> {
+        let mut applied = MarketGcSummary {
+            retained_reasons: self.summary.retained_reasons,
+            warnings: self.summary.warnings,
+            ..MarketGcSummary::default()
+        };
 
-    fn apply(self) -> Result<GcReport, StoreError> {
-        for path in &self.expired {
-            fs::remove_file(path)?;
+        let mut deleted_any_manifest = false;
+        for chunk in self.expired.chunks(APPLY_BATCH_SIZE) {
+            for (path, ident, age_gated) in chunk {
+                let Some(meta) = optional_metadata(path)? else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() || !ident.matches(&meta) {
+                    applied.warnings.push(format!(
+                        "skipped changed manifest candidate during apply: {}",
+                        path.display()
+                    ));
+                    continue;
+                }
+                if *age_gated
+                    && !now
+                        .duration_since(meta.modified()?)
+                        .is_ok_and(|age| age >= min_age)
+                {
+                    applied.retain("expired_manifest_within_min_age", meta.len());
+                    continue;
+                }
+                match fs::remove_file(path) {
+                    Ok(()) => {
+                        applied.expired_manifests.add(ident.len);
+                        deleted_any_manifest = true;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
         }
+
         for (src, id, dst, ts) in &self.migrations {
             match optional_metadata(dst)? {
                 Some(meta) if meta.is_file() => {
@@ -480,31 +940,85 @@ impl GcPlan {
                 }
             }
         }
-        if (!self.expired.is_empty() || !self.migrations.is_empty())
+
+        if (deleted_any_manifest || !self.migrations.is_empty())
             && let Some(history) = &self.history
         {
             sync_dir(history)?;
         }
-        for (path, _) in &self.orphans {
-            fs::remove_file(path)?;
-        }
-        for path in &self.stale_staging {
-            fs::remove_dir_all(path)?;
-        }
-        Ok(self.report())
-    }
-}
 
-#[derive(Clone, Copy)]
-enum GcMode {
-    Market(usize),
-    Legacy,
+        for chunk in self.orphans.chunks(APPLY_BATCH_SIZE) {
+            for (path, rel, ident) in chunk {
+                let Some(meta) = optional_metadata(path)? else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() || !ident.matches(&meta) {
+                    applied.warnings.push(format!(
+                        "skipped changed orphan candidate during apply: {}",
+                        path.display()
+                    ));
+                    continue;
+                }
+                if self.references.contains(rel, &meta) {
+                    applied.retain("referenced", meta.len());
+                    continue;
+                }
+                if !now
+                    .duration_since(meta.modified()?)
+                    .is_ok_and(|age| age >= min_age)
+                {
+                    applied.retain("within_min_age", meta.len());
+                    continue;
+                }
+                match fs::remove_file(path) {
+                    Ok(()) => applied.parquet_orphans.add(ident.len),
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+
+        for chunk in self.stale_staging.chunks(APPLY_BATCH_SIZE) {
+            for (path, ident) in chunk {
+                let Some(meta) = optional_metadata(path)? else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() || !ident.matches(&meta) {
+                    applied.warnings.push(format!(
+                        "skipped changed staging candidate during apply: {}",
+                        path.display()
+                    ));
+                    continue;
+                }
+                let Ok(rel) = path.strip_prefix(&self.root) else {
+                    continue;
+                };
+                if self.references.paths.iter().any(|p| p.starts_with(rel)) {
+                    applied.retain("referenced", meta.len());
+                    continue;
+                }
+                if !now
+                    .duration_since(meta.modified()?)
+                    .is_ok_and(|age| age >= min_age)
+                {
+                    applied.retain("within_min_age", meta.len());
+                    continue;
+                }
+                match fs::remove_dir_all(path) {
+                    Ok(()) => applied.stale_staging.add(ident.len),
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+
+        Ok(applied)
+    }
 }
 
 fn collect_gc(
     store: &DataStore,
-    mode: GcMode,
-    min_age: Duration,
+    config: MarketGcConfig,
     now: SystemTime,
     pinned_manifest_ids: &HashSet<String>,
 ) -> Result<GcPlan, StoreError> {
@@ -523,111 +1037,173 @@ fn collect_gc(
         }
         let (_, bytes) = resolve_local_manifest_bytes(store.root(), pin_id)?;
         let manifest = parse_manifest(&bytes)?;
-        let pinned_refs =
-            active_references(store.root(), &manifest, matches!(mode, GcMode::Market(_)))?;
+        let pinned_refs = active_references(store.root(), &manifest, true)?;
         references.extend(pinned_refs);
     }
+
+    let mut summary = MarketGcSummary::default();
     let history = store.root().join(HISTORY_DIR);
-    let mut plan = GcPlan {
-        history: history_exists(&history)?.then_some(history),
-        expired: Vec::new(),
-        migrations: Vec::new(),
-        orphans: Vec::new(),
-        stale_staging: Vec::new(),
-    };
-    if let Some(history) = &plan.history {
-        let keep_history = match mode {
-            GcMode::Market(keep_history) => Some(keep_history),
-            GcMode::Legacy => None,
-        };
-        let (ordered, duplicates) = history_snapshots(history)?;
-        plan.expired.extend(duplicates);
+    let mut expired = Vec::new();
+    let mut migrations = Vec::new();
+
+    if history_exists(&history)? {
+        let (ordered, duplicates) = history_snapshots(&history, &mut summary)?;
+        for (dup_path, dup_meta) in duplicates {
+            expired.push((dup_path, FileIdentity::from_meta(&dup_meta)?, false));
+            summary.expired_manifests.add(dup_meta.len());
+        }
         let mut retained = 0;
         for (ts, id, path) in ordered.into_iter().rev() {
+            let meta = fs::symlink_metadata(&path)?;
             if id == current_id {
-                // Current ID never consumes a history retention slot.
+                summary.retain("current_manifest", meta.len());
                 continue;
             }
             let is_pinned = normalized_pins.contains(&id);
-            if !is_pinned && keep_history == Some(retained) {
-                plan.expired.push(path);
-                continue;
+            let within_keep = retained < config.keep_history;
+
+            if !is_pinned && !within_keep {
+                match history_references(store.root(), &path) {
+                    Ok(archived) => {
+                        let mtime = meta.modified()?;
+                        if mtime > now {
+                            references.extend(archived);
+                            summary.retain("future_mtime", meta.len());
+                            summary.warnings.push(format!(
+                                "preserved history manifest with future mtime: {}",
+                                path.display()
+                            ));
+                            continue;
+                        }
+                        if now
+                            .duration_since(mtime)
+                            .is_ok_and(|age| age < config.min_age)
+                        {
+                            references.extend(archived);
+                            summary.retain("expired_manifest_within_min_age", meta.len());
+                            continue;
+                        }
+                        expired.push((path, FileIdentity::from_meta(&meta)?, true));
+                        summary.expired_manifests.add(meta.len());
+                        continue;
+                    }
+                    Err(StoreError::Io(err)) => return Err(err.into()),
+                    Err(_) => {
+                        expired.push((path, FileIdentity::from_meta(&meta)?, false));
+                        summary.expired_manifests.add(meta.len());
+                        continue;
+                    }
+                }
             }
-            match history_references(store.root(), &path, mode) {
+
+            match history_references(store.root(), &path) {
                 Ok(archived) => {
                     references.extend(archived);
-                    if keep_history.is_some() {
-                        let is_hex = path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(is_hex_manifest_id);
-                        if !is_hex {
-                            let dst = history.join(format!("{id}.json"));
-                            plan.migrations.push((path, id, dst, SystemTime::from(ts)));
-                        }
+                    let is_hex = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(is_hex_manifest_id);
+                    if !is_hex {
+                        let dst = history.join(format!("{id}.json"));
+                        migrations.push((path, id, dst, SystemTime::from(ts)));
                     }
-                    if !is_pinned {
+                    if is_pinned {
+                        summary.retain("pinned_manifest", meta.len());
+                    } else {
                         retained += 1;
+                        summary.retain("retained_history", meta.len());
                     }
                 }
                 Err(StoreError::Io(err)) => return Err(err.into()),
                 Err(err) if is_pinned => return Err(err),
-                Err(_) if keep_history.is_some() => plan.expired.push(path),
-                Err(err) => return Err(err),
+                Err(_) => {
+                    expired.push((path, FileIdentity::from_meta(&meta)?, false));
+                    summary.expired_manifests.add(meta.len());
+                }
             }
         }
     }
 
-    let mut directories = Vec::new();
-    match mode {
-        GcMode::Market(_) => directories.push(store.root().to_path_buf()),
-        GcMode::Legacy => {
-            let data = store.data_dir();
-            if optional_metadata(&data)?.is_some_and(|meta| meta.is_dir()) {
-                directories.push(data);
-                for rel in [
-                    crate::DAILY_BAR_DIR,
-                    crate::DAILY_BASIC_DIR,
-                    crate::MARGIN_TRADING_DIR,
-                    crate::MONEY_FLOW_DIR,
-                    crate::PLEDGE_STAT_DIR,
-                    crate::FUND_SHARE_DIR,
-                ] {
-                    let partition_dir = store.root().join(rel);
-                    if optional_metadata(&partition_dir)?.is_some_and(|meta| meta.is_dir()) {
-                        directories.push(partition_dir);
-                    }
-                }
-            }
-            plan.stale_staging = stale_staging_dirs(store, &references, min_age, now)?;
-        }
-    }
+    let stale_staging = stale_staging_dirs(store, &references, config.min_age, now, &mut summary)?;
+
+    let mut orphans = Vec::new();
+    let mut directories = vec![store.root().to_path_buf()];
     while let Some(dir) = directories.pop() {
-        for entry in fs::read_dir(dir)? {
+        for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
             let file_type = entry.file_type()?;
-            if file_type.is_dir() && matches!(mode, GcMode::Market(_)) {
+            if file_type.is_symlink() {
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    summary.retain("symlink", meta.len());
+                }
+                summary
+                    .warnings
+                    .push(format!("skipped symlink: {}", path.display()));
+                continue;
+            }
+            if file_type.is_dir() {
+                if dir == store.root()
+                    && matches!(
+                        entry.file_name().to_str(),
+                        Some(HISTORY_DIR | STAGING_DIR | RAW_DIR | LOGS_DIR)
+                    )
+                {
+                    continue;
+                }
                 directories.push(path);
                 continue;
             }
-            if !file_type.is_file() || path.extension().is_none_or(|ext| ext != "parquet") {
+            if !file_type.is_file() {
                 continue;
             }
-            let meta = entry.metadata()?;
+            let meta = fs::symlink_metadata(&path)?;
+            if path.extension().is_none_or(|ext| ext != "parquet") {
+                if path.starts_with(store.data_dir()) {
+                    summary.retain("unknown_file", meta.len());
+                }
+                continue;
+            }
             let rel = path
                 .strip_prefix(store.root())
-                .expect("entry within market");
-            if !references.contains(rel, &meta)
-                && now
-                    .duration_since(meta.modified()?)
-                    .is_ok_and(|age| age >= min_age)
-            {
-                plan.orphans.push((path, meta.len()));
+                .expect("entry within market")
+                .to_path_buf();
+            if references.contains(&rel, &meta) {
+                summary.retain("referenced", meta.len());
+                continue;
             }
+            let mtime = meta.modified()?;
+            if mtime > now {
+                summary.retain("future_mtime", meta.len());
+                summary.warnings.push(format!(
+                    "preserved orphan parquet with future mtime: {}",
+                    path.display()
+                ));
+                continue;
+            }
+            if now
+                .duration_since(mtime)
+                .is_ok_and(|age| age < config.min_age)
+            {
+                summary.retain("within_min_age", meta.len());
+                continue;
+            }
+            let ident = FileIdentity::from_meta(&meta)?;
+            summary.parquet_orphans.add(ident.len);
+            orphans.push((path, rel, ident));
         }
     }
-    Ok(plan)
+
+    Ok(GcPlan {
+        root: store.root().to_path_buf(),
+        history: history_exists(&history)?.then_some(history),
+        references,
+        expired,
+        migrations,
+        orphans,
+        stale_staging,
+        summary,
+    })
 }
 
 fn stale_staging_dirs(
@@ -635,28 +1211,48 @@ fn stale_staging_dirs(
     references: &References,
     min_age: Duration,
     now: SystemTime,
-) -> Result<Vec<PathBuf>, StoreError> {
+    summary: &mut MarketGcSummary,
+) -> Result<Vec<(PathBuf, FileIdentity)>, StoreError> {
     let mut stale = Vec::new();
     let staging = store.staging_dir();
     if optional_metadata(&staging)?.is_some_and(|meta| meta.is_dir()) {
         for entry in fs::read_dir(staging)? {
             let entry = entry?;
-            let meta = entry.metadata()?;
             let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                summary.retain("symlink", meta.len());
+                summary
+                    .warnings
+                    .push(format!("skipped staging symlink: {}", path.display()));
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
             let relative = path
                 .strip_prefix(store.root())
                 .expect("entry within market");
-            if meta.is_dir()
-                && now
-                    .duration_since(meta.modified()?)
-                    .is_ok_and(|age| age >= min_age)
-                && !references
-                    .paths
-                    .iter()
-                    .any(|path| path.starts_with(relative))
-            {
-                stale.push(path);
+            if references.paths.iter().any(|p| p.starts_with(relative)) {
+                summary.retain("referenced", meta.len());
+                continue;
             }
+            let mtime = meta.modified()?;
+            if mtime > now {
+                summary.retain("future_mtime", meta.len());
+                summary.warnings.push(format!(
+                    "preserved staging directory with future mtime: {}",
+                    path.display()
+                ));
+                continue;
+            }
+            if now.duration_since(mtime).is_ok_and(|age| age < min_age) {
+                summary.retain("within_min_age", meta.len());
+                continue;
+            }
+            let ident = FileIdentity::from_meta(&meta)?;
+            summary.stale_staging.add(ident.len);
+            stale.push((path, ident));
         }
     }
     Ok(stale)
@@ -665,17 +1261,32 @@ fn stale_staging_dirs(
 #[allow(clippy::type_complexity)]
 fn history_snapshots(
     history: &Path,
-) -> Result<(Vec<(DateTime<Utc>, String, PathBuf)>, Vec<PathBuf>), StoreError> {
-    let mut by_id: HashMap<String, (DateTime<Utc>, PathBuf, bool)> = HashMap::new();
+    summary: &mut MarketGcSummary,
+) -> Result<
+    (
+        Vec<(DateTime<Utc>, String, PathBuf)>,
+        Vec<(PathBuf, Metadata)>,
+    ),
+    StoreError,
+> {
+    let mut by_id: HashMap<String, (DateTime<Utc>, PathBuf, Metadata, bool)> = HashMap::new();
     let mut duplicates = Vec::new();
     for entry in fs::read_dir(history)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            summary.retain("symlink", meta.len());
+            summary
+                .warnings
+                .push(format!("skipped history symlink: {}", path.display()));
             continue;
         }
-        let meta = fs::symlink_metadata(&path)?;
         if !meta.is_file() {
+            continue;
+        }
+        if path.extension().is_none_or(|ext| ext != "json") {
+            summary.retain("unknown_file", meta.len());
             continue;
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -695,7 +1306,7 @@ fn history_snapshots(
                 detail: "content-addressed manifest digest mismatch".into(),
             });
         }
-        if let Some((prev_ts, prev_path, prev_is_hex)) = by_id.get_mut(&actual_id) {
+        if let Some((prev_ts, prev_path, prev_meta, prev_is_hex)) = by_id.get_mut(&actual_id) {
             let newest_ts = (*prev_ts).max(timestamp);
             let replace_path = match (is_hex, *prev_is_hex) {
                 (true, false) => true,
@@ -705,40 +1316,28 @@ fn history_snapshots(
             *prev_ts = newest_ts;
             if replace_path {
                 let old_path = std::mem::replace(prev_path, path);
+                let old_meta = std::mem::replace(prev_meta, meta);
                 *prev_is_hex = is_hex;
-                duplicates.push(old_path);
+                duplicates.push((old_path, old_meta));
             } else {
-                duplicates.push(path);
+                duplicates.push((path, meta));
             }
         } else {
-            by_id.insert(actual_id, (timestamp, path, is_hex));
+            by_id.insert(actual_id, (timestamp, path, meta, is_hex));
         }
     }
     let mut snapshots: Vec<(DateTime<Utc>, String, PathBuf)> = by_id
         .into_iter()
-        .map(|(id, (ts, path, _))| (ts, id, path))
+        .map(|(id, (ts, path, _, _))| (ts, id, path))
         .collect();
     snapshots.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok((snapshots, duplicates))
 }
 
-fn history_references(root: &Path, path: &Path, mode: GcMode) -> Result<References, StoreError> {
+fn history_references(root: &Path, path: &Path) -> Result<References, StoreError> {
     let bytes = fs::read(path)?;
-    if matches!(mode, GcMode::Market(_)) {
-        let manifest = parse_manifest(&bytes)?;
-        return active_references(root, &manifest, true);
-    }
-
-    let manifest: Manifest = serde_json::from_slice(&bytes)?;
-    let mut references = References::default();
-    for rel in manifest.referenced_paths() {
-        match reference_file(root, rel) {
-            Ok((path, Some(meta))) => references.insert(path, &meta),
-            Err(StoreError::Io(err)) => return Err(err.into()),
-            _ => (),
-        }
-    }
-    Ok(references)
+    let manifest = parse_manifest(&bytes)?;
+    active_references(root, &manifest, true)
 }
 
 #[cfg(test)]

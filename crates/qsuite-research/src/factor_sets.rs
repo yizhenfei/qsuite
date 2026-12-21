@@ -48,10 +48,12 @@ fn backfill(
                 if !expected.remove(&id) || wire.fp_config_hash != prepared.fp_config_hash {
                     return Err(invalid("unexpected fingerprint"));
                 }
-                fps.push((id, wire.unpack(&out.blobs).map_err(proto_error)?));
+                fps.push((id, wire.to_compressed(&out.blobs).map_err(proto_error)?));
             }
             check_stop(stop)?;
-            store.upsert_fingerprints(&fps.iter().map(|(id, fp)| (*id, fp)).collect::<Vec<_>>())?;
+            store.upsert_compressed_fingerprints(
+                &fps.iter().map(|(id, fp)| (*id, fp)).collect::<Vec<_>>(),
+            )?;
             let left = total - range.end;
             backend.report_supply(ComputeKind::ComputeFingerprints, left, left);
             progress("补齐截面指纹", range.end, total)

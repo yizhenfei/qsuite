@@ -1002,11 +1002,6 @@ impl TaskManager {
                             "UPDATE tasks SET stage='cancelled', updated_at=?1 WHERE task_id=?2",
                             params![&stamp, id],
                         )?;
-                        tx.execute(
-                            "UPDATE factor_curation_runs SET status='failed',error_message='seed interrupted',finished_at=?1
-                             WHERE seed_run_id=?2 AND status='running'",
-                            params![&stamp, id],
-                        )?;
                     }
                     _ => {}
                 }
@@ -1082,6 +1077,7 @@ impl TaskManager {
     fn claim(&self) -> Result<Option<TaskRecord>> {
         let runtime = self.inner.runtime.read().unwrap();
         self.db_pool().write_tx(|tx| {
+            reconcile_seed_curation_prereqs_in(tx)?;
             Ok(TaskStore::claim_next_task_in(
                 tx,
                 runtime.max_active_tasks,
@@ -1181,6 +1177,7 @@ impl TaskManager {
                     }
                     manager.inner.combine_changed.notify_waiters();
                     manager.inner.bt_changes.send_replace(());
+                    manager.inner.wake.notify_one();
                     manager.inner.autoscaler.wake.notify_one();
                 });
             }
@@ -1276,7 +1273,11 @@ impl TaskManager {
                     )?;
                 }
                 (TaskKind::Curation, Cancelled | Failed) => {
-                    let msg = if next == Cancelled { "cancelled" } else { "failed" };
+                    let msg = if next == Cancelled {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
                     FactorStore::fail_curation_run_for_task_in(tx, id, msg)?;
                 }
                 (TaskKind::Seed, Cancelled) => {
@@ -1284,19 +1285,8 @@ impl TaskManager {
                         "UPDATE tasks SET stage='cancelled', updated_at=?1 WHERE task_id=?2",
                         params![&stamp, id],
                     )?;
-                    tx.execute(
-                        "UPDATE factor_curation_runs SET status='failed',error_message='seed interrupted',finished_at=?1
-                         WHERE seed_run_id=?2 AND status='running'",
-                        params![&stamp, id],
-                    )?;
                 }
-                (TaskKind::Seed, Failed) => {
-                    tx.execute(
-                        "UPDATE factor_curation_runs SET status='failed',error_message='seed failed',finished_at=?1
-                         WHERE seed_run_id=?2 AND status='running'",
-                        params![&stamp, id],
-                    )?;
-                }
+                (TaskKind::Seed, Failed) => {}
                 _ => {}
             }
             Ok(())
@@ -1828,4 +1818,190 @@ fn resolve_retry_name(
 
 fn backtest_inputs(task: &qsuite_backtest_store::BacktestTaskRecord) -> serde_json::Value {
     serde_json::json!({"build":task.strategy_build_id,"source_sha256":task.build_source_sha256,"segment":task.segment_seq,"request":task.request})
+}
+
+/// Reconciles queued `TaskKind::Seed` runs with `auto_curate = true` against managed
+/// single-flight `TaskKind::Curation` prerequisites BEFORE claiming execution slots,
+/// preventing single-slot deadlocks and never cancelling shared curation on seed cancel.
+fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
+    let stamp = now();
+    // 1. Inspect queued seeds already waiting on a prerequisite curation task.
+    let waiting: Vec<(i64, i64, i64, Option<i64>)> = tx
+        .prepare(
+            "SELECT r.task_id, t.state_version, r.curation_task_id, r.curation_target_max_factor_id
+             FROM study_seed_runs r
+             JOIN tasks t ON t.task_id = r.task_id
+             WHERE t.status = 'queued' AND r.curation_task_id IS NOT NULL
+             ORDER BY r.task_id ASC",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (seed_id, seed_version, cur_id, max_fid) in waiting {
+        let cur_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM tasks WHERE task_id = ?1",
+                [cur_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match cur_status.as_deref() {
+            Some("failed" | "cancelled") => {
+                let status_label = cur_status.as_deref().unwrap_or("unknown");
+                let msg = format!(
+                    "prerequisite curation task #{cur_id} ended with status '{status_label}'"
+                );
+                let _ = TaskStore::transition_task_state_in(
+                    tx,
+                    seed_id,
+                    seed_version,
+                    TaskStatus::Failed,
+                    &stamp,
+                )?;
+                tx.execute(
+                    "UPDATE tasks SET stage='failed', error_message=?1, wait_reason=NULL, wait_started_at=NULL, updated_at=?2
+                     WHERE task_id=?3",
+                    params![msg, &stamp, seed_id],
+                )?;
+            }
+            Some("completed") | None => {
+                let upper = max_fid.unwrap_or(i64::MAX);
+                let still_pending: i64 = tx.query_row(
+                    "SELECT count(*) FROM factors f
+                     WHERE f.kind = 'expr' AND f.id <= ?1
+                       AND NOT EXISTS (SELECT 1 FROM factor_curations fc WHERE fc.factor_id = f.id)",
+                    [upper],
+                    |r| r.get(0),
+                )?;
+                if still_pending == 0 {
+                    tx.execute(
+                        "UPDATE study_seed_runs SET curation_task_id = NULL WHERE task_id = ?1",
+                        [seed_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE tasks SET stage='queued', wait_reason=NULL, wait_started_at=NULL, updated_at=?1
+                         WHERE task_id=?2 AND status='queued'",
+                        params![&stamp, seed_id],
+                    )?;
+                } else {
+                    // Incompatible/partial curation finished; re-evaluate and bind a new one below.
+                    tx.execute(
+                        "UPDATE study_seed_runs SET curation_task_id = NULL, curation_target_max_factor_id = NULL WHERE task_id = ?1",
+                        [seed_id],
+                    )?;
+                }
+            }
+            _ => {
+                // Still active (queued/running/pausing/paused/cancelling); keep seed unclaimable.
+            }
+        }
+    }
+
+    // 2. Evaluate queued seeds with auto_curate=true that haven't yet checked pending curation.
+    let unchecked: Vec<(i64, String, Option<String>)> = tx
+        .prepare(
+            "SELECT r.task_id, r.options_json, t.submitted_by
+             FROM study_seed_runs r
+             JOIN tasks t ON t.task_id = r.task_id
+             WHERE t.status = 'queued'
+               AND r.curation_task_id IS NULL
+               AND r.curation_target_max_factor_id IS NULL
+             ORDER BY r.task_id ASC",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (seed_id, opts_json, submitted_by) in unchecked {
+        let auto_curate = serde_json::from_str::<serde_json::Value>(&opts_json)
+            .ok()
+            .and_then(|v| v.get("auto_curate").and_then(|b| b.as_bool()))
+            .unwrap_or(true);
+        if !auto_curate {
+            tx.execute(
+                "UPDATE study_seed_runs SET curation_target_max_factor_id = 0 WHERE task_id = ?1",
+                [seed_id],
+            )?;
+            continue;
+        }
+        let (pending_count, max_factor_id): (i64, i64) = tx.query_row(
+            "SELECT count(*), coalesce(max(f.id), 0) FROM factors f
+             WHERE f.kind = 'expr'
+               AND NOT EXISTS (SELECT 1 FROM factor_curations fc WHERE fc.factor_id = f.id)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if pending_count == 0 {
+            tx.execute(
+                "UPDATE study_seed_runs SET curation_target_max_factor_id = 0 WHERE task_id = ?1",
+                [seed_id],
+            )?;
+            continue;
+        }
+        let existing_curation: Option<i64> = tx
+            .query_row(
+                "SELECT task_id FROM tasks
+                 WHERE kind = 'curation' AND status IN ('queued','running','pausing','paused','cancelling')
+                 ORDER BY task_id ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let cur_task_id = match existing_curation {
+            Some(id) => id,
+            None => {
+                let options = crate::CurationParams {
+                    mode: qsuite_factor_store::CurationRunMode::Incremental,
+                    batch_size: None,
+                };
+                let summary = serde_json::json!({
+                    "mode": options.mode,
+                    "kept_count": 0,
+                    "dup_count": 0,
+                    "low_quality_count": 0,
+                    "detail": {},
+                });
+                let new_id = TaskStore::create_task_with_submitter_in(
+                    tx,
+                    TaskKind::Curation,
+                    "因子库增量治理",
+                    None,
+                    TaskPriority::Normal,
+                    None,
+                    submitted_by.as_deref(),
+                    &stamp,
+                )?;
+                tx.execute(
+                    "UPDATE tasks SET stage='排队等待执行', progress_total=?1, progress_unit='因子', updated_at=?2
+                     WHERE task_id=?3",
+                    params![pending_count, &stamp, new_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO curation_tasks(task_id, params_json, summary_json, active_ms)
+                     VALUES(?1, ?2, ?3, 0)",
+                    params![
+                        new_id,
+                        serde_json::to_string(&options)?,
+                        summary.to_string()
+                    ],
+                )?;
+                let cp =
+                    serde_json::json!({"initialized": false, "wave": null, "last_run_id": null})
+                        .to_string();
+                tx.execute(
+                    "INSERT INTO task_checkpoints(task_id, schema_version, cursor_json, artifacts_json, updated_at)
+                     VALUES(?1, 1, ?2, '[]', ?3)",
+                    params![new_id, cp, &stamp],
+                )?;
+                new_id
+            }
+        };
+        tx.execute(
+            "UPDATE study_seed_runs SET curation_task_id = ?1, curation_target_max_factor_id = ?2
+             WHERE task_id = ?3",
+            params![cur_task_id, max_factor_id, seed_id],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET stage='curating', updated_at=?1 WHERE task_id=?2 AND status='queued'",
+            params![&stamp, seed_id],
+        )?;
+    }
+    Ok(())
 }

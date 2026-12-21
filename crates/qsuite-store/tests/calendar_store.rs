@@ -180,7 +180,7 @@ fn write_lock_exclusion_tamper_detection_and_schema_version() {
             Err(StoreError::LockBusy(_))
         ));
         assert!(matches!(
-            store.gc(Duration::ZERO),
+            gc_unreferenced_parquet(store.root(), 0, Duration::ZERO),
             Err(StoreError::LockBusy(_))
         ));
         // Lock-free reader succeeds while writer holds .lock.

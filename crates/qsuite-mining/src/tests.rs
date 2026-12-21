@@ -37,7 +37,7 @@ fn config_defaults_and_conversion() {
     assert_eq!(eval.exec_price, ExecPriceMode::Open);
     assert!(eval.quantiles && eval.param_overrides.is_empty());
     assert_eq!(eval.ic_horizon, 1);
-    assert_eq!(cfg.llm.api_key_env, "QSUITE_DEEPSEEK_APIKEY");
+    assert_eq!(cfg.llm.api_key_env, "");
     assert_eq!(cfg.llm.max_tokens, Some(24_576));
     assert_eq!(cfg.llm.batch_size, 8);
     assert_eq!(cfg.budget.max_rounds, 100);
@@ -389,19 +389,22 @@ fn opening_prompt_includes_optional_guidance_and_coverage_without_factor_metadat
 }
 
 #[test]
-fn llm_extra_prompt_is_optional_and_legacy_mining_fields_still_parse() {
-    let legacy = CONFIG.replace(
-        "[eval]",
-        "library_sample_limit = 2\nfeedback_window_rounds = 1\nmax_repairs = 8\n[eval]",
-    );
-    let config = MineConfig::parse_toml(&legacy).unwrap();
+fn llm_extra_prompt_is_optional_and_legacy_mining_fields_are_rejected() {
+    for (field, line) in [
+        ("library_sample_limit", "library_sample_limit = 2\n"),
+        ("max_repairs", "max_repairs = 8\n"),
+    ] {
+        let legacy = CONFIG.replace("[eval]", &format!("{line}[eval]"));
+        let err = MineConfig::parse_toml(&legacy).unwrap_err();
+        assert!(err.to_string().contains(field), "got: {err}");
+    }
+    let cfg_toml = CONFIG.replace("[eval]", "feedback_window_rounds = 1\n[eval]");
+    let config = MineConfig::parse_toml(&cfg_toml).unwrap();
     assert_eq!(config.llm.extra_prompt, None);
-    assert_eq!(config.llm.library_sample_limit, 2);
     assert_eq!(config.llm.feedback_window_rounds, 1);
-    assert_eq!(config.llm.max_repairs, 8);
     assert!(!toml::to_string(&config).unwrap().contains("extra_prompt"));
 
-    let guided = legacy.replace("[eval]", "extra_prompt = 'Explore price trends.'\n[eval]");
+    let guided = cfg_toml.replace("[eval]", "extra_prompt = 'Explore price trends.'\n[eval]");
     let guided = MineConfig::parse_toml(&guided).unwrap();
     assert_eq!(
         guided.llm.extra_prompt.as_deref(),
@@ -902,7 +905,7 @@ impl MiningFixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let data = DataStore::new(dir.join("data"));
-        let store = FactorStore::open_cli_default(dir.join("factors.db"));
+        let store = FactorStore::open_pool_default(dir.join("factors.db")).unwrap();
         seed_study(&store, "default");
         let fixture = Self { dir, data, store };
         let start = "1990-12-19".parse().unwrap();
@@ -1048,8 +1051,6 @@ const WAVE_CONFIG: &str = r#"
 [llm]
 model = "mock"
 endpoint = "http://localhost"
-library_sample_limit = 1
-max_repairs = 0
 
 [eval]
 start_date = "2024-01-05"
@@ -1143,11 +1144,15 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
 }
 
 #[test]
-fn legacy_gate_aliases_serialize_and_hash_as_canonical_sections() {
-    let legacy = MineConfig::parse_toml(&format!(
+fn legacy_gate_aliases_are_rejected_and_upgrade_to_canonical_sections() {
+    let legacy_raw = format!(
         "{CONFIG}[gate0_complexity]\nmax_ast_nodes = 33\n[gate1_quality]\nmin_ir = 2.5\n[gate2_dedup]\nsample_days = 45"
-    ))
-    .unwrap();
+    );
+    let err = MineConfig::parse_toml(&legacy_raw).unwrap_err();
+    assert!(err.to_string().contains("complexity_gate"), "got: {err}");
+    let upgraded = qsuite_factor_types::mining::upgrade_mining_toml(&legacy_raw).unwrap();
+    assert!(upgraded.changed);
+    let legacy = MineConfig::parse_toml(&upgraded.toml).unwrap();
     let canonical = MineConfig::parse_toml(&format!(
         "{CONFIG}[complexity_gate]\nmax_ast_nodes = 33\n[quality_gate]\nmin_ir = 2.5\n[dedup_gate]\nsample_days = 45"
     ))

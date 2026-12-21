@@ -18,6 +18,8 @@ pub enum StorageError {
     InvalidInput(&'static str),
     #[error("task migration failed: {0}")]
     TaskMigration(String),
+    #[error("{0}")]
+    LegacySplitDatabases(String),
     #[error("task {0} version, epoch or state conflict")]
     TaskConflict(i64),
     #[error("invalid task snapshot pin: {0}")]

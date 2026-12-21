@@ -577,10 +577,6 @@ pub enum MasterToWorker {
 pub enum WorkerToMaster {
     Hello(WorkerHello),
     Telemetry(WorkerTelemetry),
-    Log {
-        req_id: u64,
-        line: String,
-    },
     Response {
         req_id: u64,
         result: Result<ComputeResponse, ComputeErrorWire>,

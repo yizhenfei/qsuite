@@ -98,6 +98,12 @@ fn read_only_market_can_be_read_without_audit_or_mutation() {
             "{stderr}"
         );
     }
+    let dry = run(&["gc", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "dry-run GC must succeed on read-only market: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
     assert_eq!(std::fs::read(store.manifest_path()).unwrap(), manifest);
     assert_eq!(std::fs::read_dir(store.logs_dir()).unwrap().count(), 0);
     assert!(!dir.path().join("sandbox").exists());

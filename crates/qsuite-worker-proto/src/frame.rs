@@ -124,19 +124,65 @@ pub struct WireFingerprint {
     pub coverage_ratio: f64,
     #[serde(default)]
     pub encoding: FingerprintEncoding,
+    #[serde(default)]
+    pub expanded_len: usize,
+    #[serde(default)]
+    pub blob_sha256: String,
     pub data: BlobRef,
 }
+
+fn sha256_hex_slice(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn valid_zlib_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 {
+        return false;
+    }
+    let cmf = bytes[0];
+    let flg = bytes[1];
+    // RFC 1950: compression method 8 (deflate), CINFO <= 7, (CMF*256 + FLG) % 31 == 0, no preset dict.
+    (cmf & 0x0f) == 8
+        && (cmf >> 4) <= 7
+        && (flg & 0x20) == 0
+        && ((u16::from(cmf) << 8 | u16::from(flg)) % 31 == 0)
+}
+
 impl WireFingerprint {
     pub fn attach(fp: FactorFingerprint, blobs: &mut Vec<u8>) -> Result<Self, ProtoError> {
-        let end = blobs.len().saturating_add(fp.data.len());
+        use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+        let expected = fp
+            .security_count
+            .checked_mul(fp.sample_days)
+            .filter(|&n| n == fp.data.len() && n <= MAX_MESSAGE_BYTES)
+            .ok_or(ProtoError::Invalid("fingerprint dimensions"))?;
+        let raw_bytes: Vec<u8> = fp.data.into_iter().map(|v| v as u8).collect();
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&raw_bytes)?;
+        let compressed = encoder.finish()?;
+        // Worker self-verification before producing wire attachment.
+        let mut decoder = Decompress::new(true);
+        let mut check = Vec::with_capacity(expected.saturating_add(1));
+        let status = decoder
+            .decompress_vec(&compressed, &mut check, FlushDecompress::Finish)
+            .map_err(|_| ProtoError::Invalid("compressed fingerprint"))?;
+        if status != Status::StreamEnd
+            || decoder.total_in() != compressed.len() as u64
+            || check.len() != expected
+        {
+            return Err(ProtoError::Invalid("compressed fingerprint length"));
+        }
+        let end = blobs.len().saturating_add(compressed.len());
         if end > MAX_MESSAGE_BYTES {
             return Err(ProtoError::TooLarge);
         }
+        let blob_sha256 = sha256_hex_slice(&compressed);
         let data = BlobRef {
-            offset: blobs.len() as u32,
-            len: fp.data.len() as u32,
+            offset: u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?,
+            len: u32::try_from(compressed.len()).map_err(|_| ProtoError::TooLarge)?,
         };
-        blobs.extend(fp.data.into_iter().map(|v| v as u8));
+        blobs.extend_from_slice(&compressed);
         Ok(Self {
             fp_config_hash: fp.fp_config_hash,
             data_latest_date: fp.data_latest_date.to_string(),
@@ -147,16 +193,130 @@ impl WireFingerprint {
             sample_days: fp.sample_days,
             security_count: fp.security_count,
             coverage_ratio: fp.coverage_ratio,
-            encoding: FingerprintEncoding::Raw,
+            encoding: FingerprintEncoding::Zlib,
+            expanded_len: expected,
+            blob_sha256,
             data,
         })
     }
+
     pub fn expanded_len(&self) -> Result<usize, ProtoError> {
         self.security_count
             .checked_mul(self.sample_days)
             .filter(|&n| n <= MAX_MESSAGE_BYTES)
             .ok_or(ProtoError::Invalid("fingerprint dimensions"))
     }
+
+    /// Control-plane fast structural & digest verification without decompressing.
+    pub fn verify_compressed_attachment<'a>(
+        &self,
+        blobs: &'a [u8],
+    ) -> Result<&'a [u8], ProtoError> {
+        if self.encoding != FingerprintEncoding::Zlib {
+            return Err(ProtoError::Invalid("fingerprint encoding must be zlib"));
+        }
+        let expected = self.expanded_len()?;
+        if self.expanded_len != expected {
+            return Err(ProtoError::Invalid("fingerprint expanded length mismatch"));
+        }
+        let bytes = self.data.bytes(blobs)?;
+        if !valid_zlib_header(bytes) {
+            return Err(ProtoError::Invalid("invalid zlib fingerprint header"));
+        }
+        if self.blob_sha256.len() != 64
+            || !sha256_hex_slice(bytes).eq_ignore_ascii_case(&self.blob_sha256)
+        {
+            return Err(ProtoError::Invalid("fingerprint blob digest mismatch"));
+        }
+        Ok(bytes)
+    }
+
+    /// Full bounded Zlib stream verification (for workers checking external/untrusted inputs).
+    pub fn verify_zlib_stream(&self, blobs: &[u8]) -> Result<(), ProtoError> {
+        use flate2::{Decompress, FlushDecompress, Status};
+        let bytes = self.verify_compressed_attachment(blobs)?;
+        let expected = self.expanded_len()?;
+        let mut decoder = Decompress::new(true);
+        let mut out = Vec::with_capacity(expected.saturating_add(1));
+        let status = decoder
+            .decompress_vec(bytes, &mut out, FlushDecompress::Finish)
+            .map_err(|_| ProtoError::Invalid("compressed fingerprint"))?;
+        if status != Status::StreamEnd
+            || decoder.total_in() != bytes.len() as u64
+            || out.len() != expected
+        {
+            return Err(ProtoError::Invalid("compressed fingerprint length"));
+        }
+        Ok(())
+    }
+
+    /// Attaches an already-compressed and verified Zlib fingerprint with zero recompression.
+    pub fn attach_compressed(
+        fp: &qsuite_factor_types::eval::CompressedFingerprint,
+        blobs: &mut Vec<u8>,
+    ) -> Result<Self, ProtoError> {
+        let expected = fp
+            .security_count
+            .checked_mul(fp.sample_days)
+            .filter(|&n| n == fp.expanded_len && n <= MAX_MESSAGE_BYTES)
+            .ok_or(ProtoError::Invalid("fingerprint dimensions"))?;
+        if !valid_zlib_header(&fp.blob_bytes) {
+            return Err(ProtoError::Invalid("invalid zlib fingerprint header"));
+        }
+        if fp.blob_sha256.len() != 64
+            || !sha256_hex_slice(&fp.blob_bytes).eq_ignore_ascii_case(&fp.blob_sha256)
+        {
+            return Err(ProtoError::Invalid("fingerprint blob digest mismatch"));
+        }
+        let end = blobs.len().saturating_add(fp.blob_bytes.len());
+        if end > MAX_MESSAGE_BYTES {
+            return Err(ProtoError::TooLarge);
+        }
+        let data = BlobRef {
+            offset: u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?,
+            len: u32::try_from(fp.blob_bytes.len()).map_err(|_| ProtoError::TooLarge)?,
+        };
+        blobs.extend_from_slice(&fp.blob_bytes);
+        Ok(Self {
+            fp_config_hash: fp.fp_config_hash.clone(),
+            data_latest_date: fp.data_latest_date.to_string(),
+            start_date: fp.start_date.to_string(),
+            end_date: fp.end_date.to_string(),
+            universe: fp.universe.clone(),
+            neutralize: fp.neutralize,
+            sample_days: fp.sample_days,
+            security_count: fp.security_count,
+            coverage_ratio: fp.coverage_ratio,
+            encoding: FingerprintEncoding::Zlib,
+            expanded_len: expected,
+            blob_sha256: fp.blob_sha256.clone(),
+            data,
+        })
+    }
+
+    /// Converts a wire-verified Zlib attachment into `CompressedFingerprint` without decompressing.
+    pub fn to_compressed(
+        self,
+        blobs: &[u8],
+    ) -> Result<qsuite_factor_types::eval::CompressedFingerprint, ProtoError> {
+        let bytes = self.verify_compressed_attachment(blobs)?.to_vec();
+        let date = |s: String| s.parse().map_err(|_| ProtoError::Invalid("date"));
+        Ok(qsuite_factor_types::eval::CompressedFingerprint {
+            fp_config_hash: self.fp_config_hash,
+            data_latest_date: date(self.data_latest_date)?,
+            start_date: date(self.start_date)?,
+            end_date: date(self.end_date)?,
+            universe: self.universe,
+            neutralize: self.neutralize,
+            sample_days: self.sample_days,
+            security_count: self.security_count,
+            coverage_ratio: self.coverage_ratio,
+            expanded_len: self.expanded_len,
+            blob_sha256: self.blob_sha256,
+            blob_bytes: bytes,
+        })
+    }
+
     pub fn unpack(self, blobs: &[u8]) -> Result<FactorFingerprint, ProtoError> {
         let raw = self.data.bytes(blobs)?;
         let expected = self.expanded_len()?;
@@ -164,9 +324,17 @@ impl WireFingerprint {
         let data = match self.encoding {
             FingerprintEncoding::Raw => raw,
             FingerprintEncoding::Zlib => {
+                if !self.blob_sha256.is_empty()
+                    && !sha256_hex_slice(raw).eq_ignore_ascii_case(&self.blob_sha256)
+                {
+                    return Err(ProtoError::Invalid("fingerprint blob digest mismatch"));
+                }
+                if self.expanded_len != 0 && self.expanded_len != expected {
+                    return Err(ProtoError::Invalid("fingerprint expanded length mismatch"));
+                }
                 use flate2::{Decompress, FlushDecompress, Status};
                 let mut decoder = Decompress::new(true);
-                expanded = Vec::with_capacity(expected + 1);
+                expanded = Vec::with_capacity(expected.saturating_add(1));
                 let status = decoder
                     .decompress_vec(raw, &mut expanded, FlushDecompress::Finish)
                     .map_err(|_| ProtoError::Invalid("compressed fingerprint"))?;
@@ -223,26 +391,54 @@ mod tests {
                 .unwrap()
             })
             .collect::<Vec<_>>();
-        let frame = encode_frame(&wires, &[&raw[..4], &[], &raw[4..]]).unwrap();
+        let frame = encode_frame(
+            &wires,
+            &[
+                &raw[..wires[0].data.len as usize],
+                &raw[wires[0].data.len as usize
+                    ..wires[0].data.len as usize + wires[1].data.len as usize],
+                &raw[wires[0].data.len as usize + wires[1].data.len as usize..],
+            ],
+        )
+        .unwrap();
         let (wires, raw) = decode_frame::<Vec<WireFingerprint>>(&frame).unwrap();
-        assert_eq!(raw, [128, 255, 0, 127, 1, 2]);
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        z.write_all(&raw[..4]).unwrap();
-        let mut compressed = z.finish().unwrap();
+        assert!(
+            wires
+                .iter()
+                .all(|w| w.encoding == FingerprintEncoding::Zlib)
+        );
+        assert!(
+            wires
+                .iter()
+                .all(|w| w.verify_compressed_attachment(&raw).is_ok())
+        );
+        assert!(wires.iter().all(|w| w.verify_zlib_stream(&raw).is_ok()));
         let mut wire = wires[0].clone();
-        wire.encoding = FingerprintEncoding::Zlib;
-        wire.data.len = compressed.len() as u32;
-        assert_eq!(wire.clone().unpack(&compressed).unwrap().data, fps[0]);
+        assert_eq!(wire.clone().unpack(&raw).unwrap().data, fps[0]);
+        assert_eq!(
+            wire.clone().to_compressed(&raw).unwrap().blob_bytes,
+            wire.verify_compressed_attachment(&raw).unwrap()
+        );
         for size in [0, 3, 5, usize::MAX] {
             let mut bad = wire.clone();
             bad.security_count = size;
-            assert!(bad.unpack(&compressed).is_err());
+            assert!(bad.verify_compressed_attachment(&raw).is_err());
+            assert!(bad.unpack(&raw).is_err());
         }
+        let mut bad_digest = wire.clone();
+        bad_digest.blob_sha256 = "0".repeat(64);
+        assert!(bad_digest.verify_compressed_attachment(&raw).is_err());
+        let mut truncated = raw.clone();
         wire.data.len -= 1;
-        assert!(wire.clone().unpack(&compressed).is_err());
+        assert!(
+            wire.clone()
+                .verify_compressed_attachment(&truncated)
+                .is_err()
+        );
+        assert!(wire.clone().unpack(&truncated).is_err());
         wire.data.len += 2;
-        compressed.push(0);
-        assert!(wire.unpack(&compressed).is_err());
+        truncated.push(0);
+        assert!(wire.verify_zlib_stream(&truncated).is_err());
         for (w, v) in wires.into_iter().zip(fps) {
             let fp = w.unpack(&raw).unwrap();
             assert_eq!(fp.data, v);

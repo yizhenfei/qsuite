@@ -153,7 +153,7 @@ fn both_stores_can_write_after_initializing_in_either_order() {
     for factors_first in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("db/qsuite.db");
-        let factors = FactorStore::open_cli_default(&path);
+        let factors = FactorStore::open_pool_default(&path).unwrap();
         let create_price = || {
             seed_study(&factors, "default");
             create_factor(&factors, "price", "[steps]\noutput = 'close'", &[])
@@ -197,7 +197,7 @@ const WRITES: usize = 32;
 const FACTOR_PROCESS_DB: &str = "QSUITE_TEST_FACTOR_PROCESS_DB";
 
 fn write_mining_runs(path: &Path, model: &str) {
-    let store = FactorStore::open_cli_default(path);
+    let store = FactorStore::open_pool_default(path).unwrap();
     for _ in 0..WRITES {
         store
             .create_mining_run(CreateMiningRunInput {
@@ -225,7 +225,7 @@ fn concurrent_readers_and_stores_share_one_database() {
     let path = layout.db_path();
     let jobs = JobManager::new(JobsConfig::new(layout)).unwrap();
     let backtests = BacktestStore::open_cli(&path).unwrap();
-    seed_study(&FactorStore::open_cli_default(&path), "default");
+    seed_study(&FactorStore::open_pool_default(&path).unwrap(), "default");
     let mut factor_process = Command::new(env::current_exe().unwrap())
         .args(["--ignored", "--exact", "tests::factor_writer_subprocess"])
         .env(FACTOR_PROCESS_DB, &path)

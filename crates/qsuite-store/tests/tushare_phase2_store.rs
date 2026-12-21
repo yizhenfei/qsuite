@@ -432,7 +432,12 @@ fn gc_retains_current_and_archived_phase2_files() {
     for partition_dir in [DATA_DIR, PLEDGE_STAT_DIR, FUND_SHARE_DIR] {
         fs::write(store.root().join(partition_dir).join("orphan.parquet"), []).unwrap();
     }
-    assert_eq!(store.gc(Duration::ZERO).unwrap().removed_files, 3);
+    assert_eq!(
+        gc_unreferenced_parquet(store.root(), usize::MAX, Duration::ZERO)
+            .unwrap()
+            .deleted_parquet_files,
+        3
+    );
     assert_eq!(
         gc_unreferenced_parquet(store.root(), 1, Duration::ZERO)
             .unwrap()

@@ -13,8 +13,6 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TimePartition {
     Year(i32),
-    YearMonth(i32, u8),
-    TradeDate(TradeDate),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AssetAxis {
@@ -334,9 +332,7 @@ impl ManifestSnapshot {
         }
     }
     pub fn dates(&self, part: TimePartition) -> &[TradeDate] {
-        let TimePartition::Year(y) = part else {
-            unreachable!()
-        };
+        let TimePartition::Year(y) = part;
         let d = self.calendar.dates();
         &d[d.partition_point(|t| t.year() < y)..d.partition_point(|t| t.year() <= y)]
     }

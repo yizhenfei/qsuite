@@ -63,6 +63,42 @@ impl StorageLayout {
         }
     }
 
+    /// Fails before creating an empty unified database when legacy split databases exist.
+    pub fn check_no_legacy_split_dbs(&self) -> Result<()> {
+        let db_path = self.db_path();
+        if db_path
+            .try_exists()
+            .map_err(|err| StorageError::io("inspect database path", &db_path, err))?
+        {
+            return Ok(());
+        }
+        let legacy_names = ["factors.db", "jobs.db", "backtest.db"];
+        let mut found = Vec::new();
+        for dir in [self.db_dir(), self.home_dir.clone()] {
+            for name in legacy_names {
+                let path = dir.join(name);
+                if path
+                    .try_exists()
+                    .map_err(|err| StorageError::io("inspect database path", &path, err))?
+                {
+                    found.push(path);
+                }
+            }
+        }
+        if !found.is_empty() {
+            let list = found
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(StorageError::LegacySplitDatabases(format!(
+                "legacy split database(s) detected ({list}) without unified {}; export and verify with the last version supporting split-DB migration, then upgrade a copy",
+                self.db_path().display()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         self.validate_writable_dirs()?;
         fs::ensure_dir(&self.home_dir, 0o750)?;
@@ -71,7 +107,6 @@ impl StorageLayout {
         }
         if !self.market_read_only {
             fs::ensure_dir(&self.market_manifest_history_dir(), 0o750)?;
-            fs::ensure_dir(&self.market_dir.join("patches"), 0o750)?;
         }
         Ok(())
     }
@@ -154,6 +189,10 @@ impl StorageLayout {
 
     pub fn backup_blobs_dir(&self) -> PathBuf {
         self.backup_dir.join("blobs")
+    }
+
+    pub fn backup_archive_dir(&self) -> PathBuf {
+        self.backup_dir.join("archive")
     }
 
     pub fn tasks_logs_dir(&self) -> PathBuf {
@@ -244,15 +283,10 @@ mod tests {
 
         layout.ensure_dirs().unwrap();
         layout.ensure_dirs().unwrap();
-        for relative in [
-            "db",
-            "market/manifest.history",
-            "market/patches",
-            "blobs",
-            "cache",
-        ] {
+        for relative in ["db", "market/manifest.history", "blobs", "cache"] {
             assert!(home.join(relative).is_dir(), "{relative}");
         }
+        assert!(!home.join("market/patches").exists());
         assert!(dir.path().join("external/backups/daily").is_dir());
         assert!(dir.path().join("external/backups/weekly").is_dir());
         assert!(dir.path().join("external/logs").is_dir());

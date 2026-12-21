@@ -452,7 +452,7 @@ impl JobManager {
         if cfg
             .retry_backoff_secs
             .iter()
-            .chain([&cfg.cancel_grace_secs, &cfg.shutdown_grace_secs])
+            .chain([&cfg.shutdown_grace_secs])
             .any(|&seconds| seconds > u32::MAX.into())
         {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
@@ -632,6 +632,9 @@ impl JobManager {
     }
     pub fn active_pinned_manifests(&self) -> std::collections::HashSet<String> {
         self.inner.cluster.active_pinned_manifests()
+    }
+    pub(crate) fn lock_market_pin_coord(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inner.cluster.lock_market_pin_coord()
     }
     pub fn active_workers(&self, job_id: i64) -> Vec<String> {
         self.inner.cluster.active_workers(job_id)

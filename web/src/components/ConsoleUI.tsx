@@ -65,8 +65,6 @@ export const seedPhases: Record<StudySeedRunPhase, string> = {
   curating: '全局治理',
   selecting: '扫描候选',
   evaluating: '样本段评测',
-  deduping: '整理指纹',
-  admitting: '归档入池',
   completed: statuses.completed,
   cancelled: statuses.cancelled,
   failed: statuses.failed,

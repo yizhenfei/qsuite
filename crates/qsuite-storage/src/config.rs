@@ -509,7 +509,6 @@ pub struct MiningLlmConfig {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SchedulerConfig {
-    pub cancel_grace_secs: Option<u64>,
     pub shutdown_grace_secs: Option<u64>,
     pub retry_backoff_secs: Option<Vec<u64>>,
     pub seed_defaults: Option<bool>,

@@ -2,7 +2,7 @@ use crate::{ModelPriceSchedule, PricingError};
 use qsuite_llm_client::LlmProvider;
 use rust_decimal::Decimal;
 use scraper::{Html, node::Node};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashSet},
@@ -12,38 +12,6 @@ use std::{
 
 const MAX_TEXT_BYTES: usize = 48 * 1024;
 const MAX_HTML_BYTES: u64 = 2 * 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ParserLlmConfig {
-    pub endpoint: String,
-    pub model: String,
-    pub api_key: String,
-}
-
-impl ParserLlmConfig {
-    pub fn masked(&self) -> Self {
-        const MASK: &str = "sk-***";
-        let tail: String = self
-            .api_key
-            .chars()
-            .rev()
-            .take(4)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let api_key = if self.api_key.chars().count() > 7 {
-            format!("{MASK}{tail}")
-        } else {
-            MASK.into()
-        };
-        Self {
-            api_key,
-            ..self.clone()
-        }
-    }
-}
 
 pub fn fetch_url_text(url: &str, timeout_secs: u64) -> Result<String, PricingError> {
     let agent: ureq::Agent = ureq::Agent::config_builder()

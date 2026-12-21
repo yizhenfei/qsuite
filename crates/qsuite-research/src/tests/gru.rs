@@ -290,9 +290,9 @@ epochs=1
 early_stopping_patience=1
 days_per_batch=2
 seeds_groups=[[42],[42],[43]]
-[gate1]
+[quality_gate]
 max_single_year_pnl_share=1.0
-[gate2]
+[dedup_gate]
 max_abs_rank_corr=0.0
 "#,
     )
@@ -325,7 +325,7 @@ fn gru_mining_rejects_before_cas_and_deduplicates_in_order() {
         assert!(!blobs.exists());
         assert_eq!(
             f.store.list_gru_mining_attempts(run.id).unwrap()[0].outcome,
-            GruMiningOutcome::Gate1Failed
+            GruMiningOutcome::QualityFailed
         );
         backend.pass = true;
         let id = queue(&f, &cfg);
@@ -344,7 +344,7 @@ fn gru_mining_rejects_before_cas_and_deduplicates_in_order() {
             [
                 GruMiningOutcome::Accepted,
                 GruMiningOutcome::HashDup,
-                GruMiningOutcome::Gate2Dup
+                GruMiningOutcome::TooCorrelated
             ]
         );
         assert_eq!(backend.exact, 1);
@@ -425,7 +425,7 @@ fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
         assert_eq!(run.total_accepted, 0);
         assert_eq!(
             f.store.list_gru_mining_attempts(run.id).unwrap()[0].outcome,
-            GruMiningOutcome::Gate2Dup
+            GruMiningOutcome::TooCorrelated
         );
         assert_eq!(f.store.active_model_blob_hashes().unwrap().len(), 1);
     });
@@ -491,7 +491,7 @@ fn gru_gate_two_logical_shard_stream_reuses_cached_history_across_trials() {
     let mut cfg = mine_config();
     cfg.mine.as_mut().unwrap().search.max_trials = 2;
     cfg.mine.as_mut().unwrap().search.seeds_groups = vec![vec![42], vec![43]];
-    cfg.mine.as_mut().unwrap().gate2.max_abs_rank_corr = 0.0;
+    cfg.mine.as_mut().unwrap().dedup_gate.max_abs_rank_corr = 0.0;
     let stop = AtomicBool::new(false);
     let screen_added_reps = Arc::new(Mutex::new(Vec::new()));
     KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |kernel| {

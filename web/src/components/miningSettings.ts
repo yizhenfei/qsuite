@@ -25,11 +25,9 @@ export const sections: { name: string; title: string; fields: Field[] }[] = [
     ...numericParameters.map(({ field, toml, label, min, max }) => field === 'temperature'
       ? decimal(toml, label, min, max)
       : integer(toml, label, min, max)),
-    integer('max_repairs', '最大修复次数'),
-    integer('library_sample_limit', '因子库采样上限'),
     integer('rejected_avoid_limit', '拒绝样本避让上限'),
     integer('crowded_library_limit', '拥挤因子样本上限'),
-    integer('feedback_window_rounds', '反馈窗口（轮）'),
+    integer('feedback_window_rounds', '反馈窗口（轮）', 1, 64),
     toggle('exclude_market_specific_fields', '排除特定市场专属字段'),
   ] },
   { name: 'eval', title: '评测范围与组合', fields: [
@@ -83,9 +81,7 @@ export const sections: { name: string; title: string; fields: Field[] }[] = [
   ] },
   { name: 'budget', title: '单波预算', fields: [
     integer('max_rounds', '最大轮次', 1),
-    integer('max_accepted', '最多入库因子数'),
     integer('max_total_tokens', 'Token 上限（留空不限）', 1, undefined, true),
-    integer('patience_rounds', '连续无新增容忍轮数'),
   ] },
 ];
 

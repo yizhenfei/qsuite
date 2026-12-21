@@ -43,10 +43,6 @@ impl Config {
         jobs.worker = file.worker;
         jobs.qworker_bin = file.binaries.qworker.unwrap_or(jobs.qworker_bin);
         jobs.cargo_bin = file.binaries.cargo.unwrap_or(jobs.cargo_bin);
-        jobs.cancel_grace_secs = file
-            .scheduler
-            .cancel_grace_secs
-            .unwrap_or(jobs.cancel_grace_secs);
         jobs.shutdown_grace_secs = file
             .scheduler
             .shutdown_grace_secs

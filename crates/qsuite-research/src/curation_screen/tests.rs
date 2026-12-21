@@ -90,11 +90,17 @@ fn fp(id: i64) -> FactorFingerprint {
     }
 }
 
+fn compressed_fp(id: i64) -> qsuite_factor_types::eval::CompressedFingerprint {
+    let mut blobs = Vec::new();
+    let wire = WireFingerprint::attach(fp(id), &mut blobs).unwrap();
+    wire.to_compressed(&blobs).unwrap()
+}
+
 #[test]
 fn logical_shard_delta_journal_computes_exact_net_transitions() {
     let mut lib = RepLibrary::with_logical_shards(1);
     for id in [1, 2, 3] {
-        lib.add(id, fp(id));
+        lib.add(id, compressed_fp(id));
     }
     let rev1 = compute_shard_revision(
         "fp",
@@ -107,7 +113,7 @@ fn logical_shard_delta_journal_computes_exact_net_transitions() {
     assert!(!lib.needs_flush());
 
     lib.remove(2);
-    lib.add(4, fp(4));
+    lib.add(4, compressed_fp(4));
     let rev2 = compute_shard_revision(
         "fp",
         0,
@@ -118,9 +124,9 @@ fn logical_shard_delta_journal_computes_exact_net_transitions() {
     lib.shards[0].record_commit(rev2);
 
     // Add 5, remove 4, re-add 2 -> net delta from rev1 should be +5, +2? No: rev1 had {1,2,3}, now {1,3,5} => +5, -2.
-    lib.add(5, fp(5));
+    lib.add(5, compressed_fp(5));
     lib.remove(4);
-    lib.add(2, fp(2));
+    lib.add(2, compressed_fp(2));
     lib.remove(2);
     let delta = lib.shards[0].delta_from(rev1).unwrap();
     assert_eq!(delta.base_revision, rev1);
@@ -132,7 +138,7 @@ fn logical_shard_delta_journal_computes_exact_net_transitions() {
 #[test]
 fn logical_screen_stream_supports_warm_hits_eviction_and_delta_updates() {
     let dir = tempfile::tempdir().unwrap();
-    let store = FactorStore::open_cli_default(dir.path().join("test.db"));
+    let store = FactorStore::open_pool_default(dir.path().join("test.db")).unwrap();
     let mut blobs = vec![];
     let candidates = (501..=516)
         .map(|factor_id| WireCurationRep {
@@ -147,7 +153,7 @@ fn logical_screen_stream_supports_warm_hits_eviction_and_delta_updates() {
     };
     let mut lib = RepLibrary::with_logical_shards(2);
     for id in 1..=64 {
-        lib.add(id, fp(id));
+        lib.add(id, compressed_fp(id));
     }
     let bits = |rows: Matches| {
         rows.into_iter()

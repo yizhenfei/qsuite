@@ -106,7 +106,7 @@ impl Shard {
 
 pub(super) struct RepLibrary {
     pub(super) active_ids: BTreeSet<i64>,
-    pub(super) unpersisted: BTreeMap<i64, FactorFingerprint>,
+    pub(super) unpersisted: BTreeMap<i64, qsuite_factor_types::eval::CompressedFingerprint>,
     pub(super) fingerprints: HashMap<i64, FactorSetFingerprint>,
     shards: Vec<Shard>,
     logical_shards: usize,
@@ -149,7 +149,7 @@ struct LibraryProvider<'a> {
     store: &'a FactorStore,
     hash: &'a str,
     groups: &'a [Vec<i64>],
-    unpersisted: &'a BTreeMap<i64, FactorFingerprint>,
+    unpersisted: &'a BTreeMap<i64, qsuite_factor_types::eval::CompressedFingerprint>,
     shards: &'a [Shard],
 }
 
@@ -210,17 +210,18 @@ impl ScreenShardProvider for LibraryProvider<'_> {
                 return Err(ProtoError::Cancelled);
             }
             if let Some(fp) = self.unpersisted.get(&id) {
-                let est = fp.data.len();
+                let est = fp.expanded_len;
+                let blob_len = fp.blob_bytes.len();
                 if consumed > 0
                     && (expanded.saturating_add(est) > max_expanded
-                        || blobs.len().saturating_add(est) > max_blob)
+                        || blobs.len().saturating_add(blob_len) > max_blob)
                 {
                     break;
                 }
-                if est > max_expanded || est > max_blob {
+                if est > max_expanded || blob_len > max_blob {
                     return Err(ProtoError::TooLarge);
                 }
-                let wire = WireFingerprint::attach(fp.clone(), &mut blobs)?;
+                let wire = WireFingerprint::attach_compressed(fp, &mut blobs)?;
                 expanded = expanded.saturating_add(est);
                 reps.push(WireCurationRep {
                     factor_id: id,
@@ -279,7 +280,7 @@ impl RepLibrary {
         }
     }
 
-    pub(super) fn add(&mut self, id: i64, fp: FactorFingerprint) {
+    pub(super) fn add(&mut self, id: i64, fp: qsuite_factor_types::eval::CompressedFingerprint) {
         self.unpersisted.insert(id, fp);
         self.add_persisted(id);
     }

@@ -494,8 +494,19 @@ fn validate_pair(
         (ComputeRequest::RunGruTrain(b), ComputeResponse::RunGruTrain(o)) => {
             let model = o.model_blob.bytes(&o.blobs)?;
             verify_blob_sha256(model, &o.model_sha256)?;
+            if o.model_blob.offset != 0 {
+                return Err(ProtoError::Invalid("GRU model blob must start at offset 0"));
+            }
+            let mut end = model.len();
             if let Some(fp) = &o.fingerprint {
-                fp.data.bytes(&o.blobs)?;
+                if fp.data.offset as usize != end {
+                    return Err(ProtoError::Invalid("GRU fingerprint offset mismatch"));
+                }
+                let fp_bytes = fp.verify_compressed_attachment(&o.blobs)?;
+                end += fp_bytes.len();
+            }
+            if end != o.blobs.len() {
+                return Err(ProtoError::Invalid("unclaimed GRU response bytes"));
             }
             !model.is_empty() && b.fingerprint.is_some() == o.fingerprint.is_some()
         }
@@ -557,19 +568,83 @@ fn check_blobs<'a>(
 ) -> Result<(), ProtoError> {
     let mut offset = 0;
     for fp in fps {
-        let bytes = fp.data.bytes(blobs)?;
         if fp.data.offset as usize != offset
-            || fp.encoding != FingerprintEncoding::Raw
-            || fp.security_count.checked_mul(fp.sample_days) != Some(bytes.len())
             || (fp.security_count, fp.sample_days) != meta.expected_dims
             || fp.fp_config_hash != meta.fp_config_hash
         {
             return Err(ProtoError::Invalid("fingerprint context or offset"));
         }
+        let bytes = fp.verify_compressed_attachment(blobs)?;
         offset += bytes.len();
     }
     if offset != blobs.len() {
         return Err(ProtoError::Invalid("unclaimed fingerprint bytes"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_meta() -> ContextMeta {
+        ContextMeta {
+            panel_scope: "scope".into(),
+            fp_config_hash: "fp-hash".into(),
+            expected_dims: (2, 2),
+            warmup_days: 0,
+        }
+    }
+
+    fn valid_fp() -> qsuite_factor_types::eval::FactorFingerprint {
+        let d = "2025-01-02".parse().unwrap();
+        qsuite_factor_types::eval::FactorFingerprint {
+            fp_config_hash: "fp-hash".into(),
+            data_latest_date: d,
+            start_date: d,
+            end_date: d,
+            universe: "all-stock".into(),
+            neutralize: qsuite_eval::NeutralizeMode::None,
+            sample_days: 2,
+            security_count: 2,
+            coverage_ratio: 1.0,
+            data: vec![1, -1, 0, 2],
+        }
+    }
+
+    #[test]
+    fn check_blobs_accepts_verified_zlib_and_rejects_corrupt_or_raw_attachments() {
+        let meta = valid_meta();
+        let mut blobs = Vec::new();
+        let wire = WireFingerprint::attach(valid_fp(), &mut blobs).unwrap();
+        check_blobs(&meta, &blobs, std::iter::once(&wire)).unwrap();
+
+        // Reject Raw encoding.
+        let mut raw = wire.clone();
+        raw.encoding = FingerprintEncoding::Raw;
+        assert!(check_blobs(&meta, &blobs, std::iter::once(&raw)).is_err());
+
+        // Reject digest mismatch.
+        let mut bad_sha = wire.clone();
+        bad_sha.blob_sha256 = "f".repeat(64);
+        assert!(check_blobs(&meta, &blobs, std::iter::once(&bad_sha)).is_err());
+
+        // Reject invalid zlib header.
+        let mut bad_hdr = blobs.clone();
+        bad_hdr[0] = 0x00;
+        assert!(check_blobs(&meta, &bad_hdr, std::iter::once(&wire)).is_err());
+
+        // Reject truncation / extra unclaimed bytes.
+        let mut extra = blobs.clone();
+        extra.push(0);
+        assert!(check_blobs(&meta, &extra, std::iter::once(&wire)).is_err());
+        let mut trunc = blobs.clone();
+        trunc.pop();
+        assert!(check_blobs(&meta, &trunc, std::iter::once(&wire)).is_err());
+
+        // Reject dimension mismatch / overflow.
+        let mut bad_dims = wire.clone();
+        bad_dims.security_count = usize::MAX;
+        assert!(check_blobs(&meta, &blobs, std::iter::once(&bad_dims)).is_err());
+    }
 }

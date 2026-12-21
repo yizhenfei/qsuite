@@ -149,7 +149,7 @@ fn physical_schema_publish_verify_tamper_gc() {
     }
     fs::write(&path, b"tamper").unwrap();
     assert!(store.verify_security_industry().is_err());
-    assert!(store.gc(Duration::ZERO).is_err());
+    assert!(gc_unreferenced_parquet(store.root(), 5, Duration::ZERO).is_err());
     store.publish_security_industry(&[]).unwrap();
     assert!(store.verify_security_industry().unwrap().is_empty());
     let report = gc_unreferenced_parquet(store.root(), usize::MAX, Duration::ZERO).unwrap();

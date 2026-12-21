@@ -150,6 +150,9 @@ impl RawStats {
             let entry = entry?;
             let kind = entry.file_type()?;
             if kind.is_dir() {
+                if entry.file_name() == ".generations" {
+                    continue;
+                }
                 self.scan(&entry.path())?;
             } else if kind.is_file() {
                 self.bytes += entry.metadata()?.len();
@@ -157,7 +160,11 @@ impl RawStats {
                 let name = name.as_encoded_bytes();
                 if name.ends_with(b".meta.json") {
                     self.meta += 1;
-                } else if name != b".write.lock" && !name.ends_with(b".done.json") {
+                } else if name != b".write.lock"
+                    && !name.ends_with(b".done.json")
+                    && !name.ends_with(b".lock")
+                    && !name.windows(5).any(|w| w == b".tmp.")
+                {
                     self.payloads += 1;
                 }
             }

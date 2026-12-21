@@ -298,27 +298,23 @@ async fn binary_fingerprints_preserve_bytes_and_offsets_across_nodes() {
                 .items
                 .into_iter()
                 .map(|(factor, _)| {
-                    let data = BlobRef {
-                        offset: blobs.len() as u32,
-                        len: 2,
-                    };
-                    blobs.extend([factor as u8, 255 - factor as u8]);
-                    (
-                        factor,
-                        WireFingerprint {
-                            encoding: FingerprintEncoding::Raw,
-                            data,
+                    let wire = WireFingerprint::attach(
+                        qsuite_factor_types::eval::FactorFingerprint {
                             fp_config_hash: "fp".into(),
-                            data_latest_date: "2025-01-02".into(),
-                            start_date: "2025-01-02".into(),
-                            end_date: "2025-01-02".into(),
+                            data_latest_date: "2025-01-02".parse().unwrap(),
+                            start_date: "2025-01-02".parse().unwrap(),
+                            end_date: "2025-01-02".parse().unwrap(),
                             universe: "all-stock".into(),
                             neutralize: qsuite_eval::NeutralizeMode::None,
                             sample_days: 1,
                             security_count: 2,
                             coverage_ratio: 1.,
+                            data: vec![factor as i8, (255 - factor) as i8],
                         },
+                        &mut blobs,
                     )
+                    .unwrap();
+                    (factor, wire)
                 })
                 .collect();
             let response = ComputeResponse::FingerprintsComputed(ComputeFingerprintsOutput {
@@ -351,14 +347,14 @@ async fn binary_fingerprints_preserve_bytes_and_offsets_across_nodes() {
     let ComputeResponse::FingerprintsComputed(o) = out.unwrap() else {
         panic!()
     };
-    assert_eq!(
-        o.blobs,
-        (0..7).flat_map(|i| [i, 255 - i]).collect::<Vec<u8>>()
-    );
+    let mut expected_offset = 0u32;
     for (i, (id, fp)) in o.fingerprints.iter().enumerate() {
-        assert_eq!((*id, fp.data.offset), (i as i64, 2 * i as u32));
-        assert_eq!(fp.data.bytes(&o.blobs).unwrap(), &[i as u8, 255 - i as u8]);
+        assert_eq!((*id, fp.data.offset), (i as i64, expected_offset));
+        let unpacked = fp.clone().unpack(&o.blobs).unwrap();
+        assert_eq!(unpacked.data, &[i as i8, -(i as i8) - 1]);
+        expected_offset += fp.data.len;
     }
+    assert_eq!(o.blobs.len(), expected_offset as usize);
 }
 
 #[tokio::test]

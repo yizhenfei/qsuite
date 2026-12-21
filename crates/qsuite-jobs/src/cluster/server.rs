@@ -490,7 +490,6 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                                 });
                             }
                         }
-                        WorkerToMaster::Log { .. } => {}
                         WorkerToMaster::Hello(_) => {
                             return Err(ProtoError::Invalid("duplicate hello"));
                         }

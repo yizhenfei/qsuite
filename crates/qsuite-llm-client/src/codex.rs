@@ -1,17 +1,17 @@
 use crate::{ChatMessage, CompletionResponse, LlmConfig, LlmError, LlmProvider, TokenUsage};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     env, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tempfile::TempDir;
 
@@ -248,8 +248,129 @@ pub fn probe_codex_login_status(endpoint: &str) -> CodexLoginProbe {
     }
 }
 
+const FEATURE_CACHE_OK_TTL: Duration = Duration::from_secs(300);
+const FEATURE_CACHE_ERR_TTL: Duration = Duration::from_secs(10);
+const CLEANUP_QUEUE_CAPACITY: usize = 64;
+const CLEANUP_MAX_RETRIES: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryIdentity {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn binary_identity(binary: &Path) -> BinaryIdentity {
+    let resolved = resolve_codex_binary(&binary.to_string_lossy());
+    let canonical = fs::canonicalize(&resolved).unwrap_or(resolved);
+    match fs::metadata(&canonical) {
+        Ok(meta) => BinaryIdentity {
+            path: canonical,
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        },
+        Err(_) => BinaryIdentity {
+            path: canonical,
+            modified: None,
+            len: 0,
+        },
+    }
+}
+
+struct FeatureCacheEntry {
+    features: Vec<String>,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct FeatureCacheState {
+    entries: HashMap<BinaryIdentity, FeatureCacheEntry>,
+    in_flight: HashMap<BinaryIdentity, ()>,
+}
+
+struct FeatureProbeCache {
+    state: Mutex<FeatureCacheState>,
+    cv: Condvar,
+}
+
+impl FeatureProbeCache {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(FeatureCacheState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn get_or_probe(
+        &self,
+        binary: &Path,
+        ok_ttl: Duration,
+        err_ttl: Duration,
+        probe: impl FnOnce(&Path) -> Option<Vec<String>>,
+    ) -> Vec<String> {
+        struct InFlightGuard<'a> {
+            cache: &'a FeatureProbeCache,
+            key: Option<BinaryIdentity>,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(key) = self.key.take() {
+                    let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.in_flight.remove(&key);
+                    self.cache.cv.notify_all();
+                }
+            }
+        }
+
+        let key = binary_identity(binary);
+        {
+            let mut state = self.state.lock().unwrap();
+            loop {
+                let now = Instant::now();
+                if let Some(entry) = state.entries.get(&key) {
+                    if entry.expires_at > now {
+                        return entry.features.clone();
+                    }
+                    state.entries.remove(&key);
+                }
+                if state.in_flight.contains_key(&key) {
+                    state = self.cv.wait(state).unwrap();
+                    continue;
+                }
+                state.in_flight.insert(key.clone(), ());
+                break;
+            }
+        }
+        let mut guard = InFlightGuard {
+            cache: self,
+            key: Some(key.clone()),
+        };
+        let result = probe(binary);
+        let (features, ttl) = match result {
+            Some(list) => (list, ok_ttl),
+            None => (Vec::new(), err_ttl),
+        };
+        let mut state = self.state.lock().unwrap();
+        state.in_flight.remove(&key);
+        guard.key = None;
+        state.entries.insert(
+            key,
+            FeatureCacheEntry {
+                features: features.clone(),
+                expires_at: Instant::now() + ttl,
+            },
+        );
+        self.cv.notify_all();
+        features
+    }
+}
+
+fn feature_cache() -> &'static FeatureProbeCache {
+    static CACHE: OnceLock<FeatureProbeCache> = OnceLock::new();
+    CACHE.get_or_init(FeatureProbeCache::new)
+}
+
 fn disabled_features(binary: &Path) -> Vec<String> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
     const FLAGS: &[&str] = &[
         "plugins",
         "apps",
@@ -265,21 +386,18 @@ fn disabled_features(binary: &Path) -> Vec<String> {
         "tool_suggest",
         "sleep_tool",
     ];
-    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap();
-    cache
-        .entry(binary.to_owned())
-        .or_insert_with(|| {
-            let Ok(out) = capture(
-                Command::new(binary).args(["features", "list"]),
-                None,
-                SHORT_TIMEOUT,
-                None,
-            ) else {
-                return vec![];
-            };
-            if !out.status.success() {
-                return vec![];
-            }
+    feature_cache().get_or_probe(binary, FEATURE_CACHE_OK_TTL, FEATURE_CACHE_ERR_TTL, |bin| {
+        let out = capture(
+            Command::new(bin).args(["features", "list"]),
+            None,
+            SHORT_TIMEOUT,
+            None,
+        )
+        .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(
             out.stdout
                 .lines()
                 .filter_map(|line| {
@@ -287,9 +405,183 @@ fn disabled_features(binary: &Path) -> Vec<String> {
                     (cols.len() >= 3 && cols[1] != "removed" && FLAGS.contains(&cols[0]))
                         .then(|| cols[0].to_owned())
                 })
-                .collect()
+                .collect(),
+        )
+    })
+}
+
+struct CleanupTask {
+    binary: PathBuf,
+    thread_id: String,
+    attempts: usize,
+}
+
+struct CleanerState {
+    reserved: usize,
+    in_flight: usize,
+    queue: VecDeque<CleanupTask>,
+}
+
+struct SessionCleaner {
+    capacity: usize,
+    timeout: Duration,
+    failures: AtomicU64,
+    state: Mutex<CleanerState>,
+    cv: Condvar,
+    worker: OnceLock<()>,
+}
+
+impl SessionCleaner {
+    fn new(capacity: usize, timeout: Duration) -> Self {
+        Self {
+            capacity,
+            timeout,
+            failures: AtomicU64::new(0),
+            state: Mutex::new(CleanerState {
+                reserved: 0,
+                in_flight: 0,
+                queue: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+            worker: OnceLock::new(),
+        }
+    }
+
+    fn ensure_worker(self: &Arc<Self>) {
+        self.worker.get_or_init(|| {
+            let cleaner = Arc::clone(self);
+            let _ = thread::Builder::new()
+                .name("codex-session-cleaner".into())
+                .spawn(move || cleaner.run_loop());
+        });
+    }
+
+    fn try_reserve(self: &Arc<Self>) -> Option<CleanupPermit> {
+        self.ensure_worker();
+        let mut state = self.state.lock().unwrap();
+        if state.reserved + state.queue.len() + state.in_flight >= self.capacity {
+            return None;
+        }
+        state.reserved += 1;
+        Some(CleanupPermit {
+            cleaner: Arc::clone(self),
+            active: true,
         })
-        .clone()
+    }
+
+    fn enqueue_with_permit(&self, binary: PathBuf, thread_id: String) {
+        if thread_id.is_empty() {
+            let mut state = self.state.lock().unwrap();
+            state.reserved = state.reserved.saturating_sub(1);
+            self.cv.notify_all();
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.reserved = state.reserved.saturating_sub(1);
+        state.queue.push_back(CleanupTask {
+            binary,
+            thread_id,
+            attempts: 0,
+        });
+        self.cv.notify_all();
+    }
+
+    fn release_permit(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.reserved = state.reserved.saturating_sub(1);
+        self.cv.notify_all();
+    }
+
+    fn try_enqueue_best_effort(self: &Arc<Self>, binary: PathBuf, thread_id: String) {
+        if let Some(mut permit) = self.try_reserve() {
+            permit.submit(binary, thread_id);
+        } else {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn run_loop(&self) {
+        loop {
+            let task = {
+                let mut state = self.state.lock().unwrap();
+                while state.queue.is_empty() {
+                    state = self.cv.wait(state).unwrap();
+                }
+                let task = state.queue.pop_front().unwrap();
+                state.in_flight += 1;
+                task
+            };
+            let ok = delete_thread_once(&task.binary, &task.thread_id, self.timeout);
+            let mut state = self.state.lock().unwrap();
+            state.in_flight = state.in_flight.saturating_sub(1);
+            if !ok {
+                if task.attempts < CLEANUP_MAX_RETRIES {
+                    state.queue.push_back(CleanupTask {
+                        binary: task.binary,
+                        thread_id: task.thread_id,
+                        attempts: task.attempts + 1,
+                    });
+                } else {
+                    self.failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.cv.notify_all();
+        }
+    }
+
+    fn drain(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        while !state.queue.is_empty() || state.in_flight > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self.cv.wait_timeout(state, deadline - now).unwrap();
+            state = next;
+        }
+        true
+    }
+
+    fn failure_count(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+}
+
+struct CleanupPermit {
+    cleaner: Arc<SessionCleaner>,
+    active: bool,
+}
+
+impl CleanupPermit {
+    fn submit(&mut self, binary: PathBuf, thread_id: String) {
+        if self.active {
+            self.active = false;
+            self.cleaner.enqueue_with_permit(binary, thread_id);
+        }
+    }
+}
+
+impl Drop for CleanupPermit {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.cleaner.release_permit();
+        }
+    }
+}
+
+fn global_cleaner() -> &'static Arc<SessionCleaner> {
+    static CLEANER: OnceLock<Arc<SessionCleaner>> = OnceLock::new();
+    CLEANER.get_or_init(|| Arc::new(SessionCleaner::new(CLEANUP_QUEUE_CAPACITY, SHORT_TIMEOUT)))
+}
+
+pub fn codex_cleanup_failures() -> u64 {
+    global_cleaner().failure_count()
+}
+
+pub fn drain_codex_cleanup(timeout: Duration) -> bool {
+    global_cleaner().drain(timeout)
 }
 
 struct CodexSession {
@@ -299,6 +591,7 @@ struct CodexSession {
     synced_conversation: Vec<ChatMessage>,
     cumulative_usage: TokenUsage,
     binary: PathBuf,
+    cleanup_permit: Option<CleanupPermit>,
 }
 
 fn turn_usage_delta(cumulative: &mut TokenUsage, reported: TokenUsage) -> TokenUsage {
@@ -323,21 +616,27 @@ fn turn_usage_delta(cumulative: &mut TokenUsage, reported: TokenUsage) -> TokenU
 
 impl Drop for CodexSession {
     fn drop(&mut self) {
-        delete_thread(&self.binary, &self.thread_id);
+        if let Some(mut permit) = self.cleanup_permit.take() {
+            let thread_id = std::mem::take(&mut self.thread_id);
+            permit.submit(self.binary.clone(), thread_id);
+        }
     }
 }
 
-fn delete_thread(binary: &Path, thread_id: &str) {
-    if !thread_id.is_empty()
-        && let Ok(mut child) = Command::new(binary)
-            .args(["delete", "--force", thread_id])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    {
-        let _ = wait(&mut child, SHORT_TIMEOUT, None);
+fn delete_thread_once(binary: &Path, thread_id: &str, timeout: Duration) -> bool {
+    if thread_id.is_empty() {
+        return true;
     }
+    let Ok(mut child) = Command::new(binary)
+        .args(["delete", "--force", thread_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    wait(&mut child, timeout, None).is_ok_and(|status| status.success())
 }
 
 pub struct CodexCliClient {
@@ -506,7 +805,7 @@ impl CodexCliClient {
             if matches!(mode, Mode::New)
                 && let Some(id) = thread_id
             {
-                delete_thread(&self.binary, &id);
+                global_cleaner().try_enqueue_best_effort(self.binary.clone(), id);
             }
             self.check_cancelled()?;
             if attempt == self.cfg.max_retries
@@ -575,6 +874,9 @@ impl LlmProvider for CodexCliClient {
             return Ok(response);
         }
         *slot = None;
+        let Some(cleanup_permit) = global_cleaner().try_reserve() else {
+            return Err(LlmError::Http("codex session cleanup queue full".into()));
+        };
         let work_dir = tempfile::tempdir()?;
         let prompt = if history.is_empty() && last.role == "user" {
             last.content.clone()
@@ -600,6 +902,7 @@ impl LlmProvider for CodexCliClient {
                 synced_conversation,
                 cumulative_usage: response.usage,
                 binary: self.binary.clone(),
+                cleanup_permit: Some(cleanup_permit),
             });
         }
         Ok(response)
@@ -720,5 +1023,176 @@ fn parse_output(out: Output, id: &mut Option<String>) -> Result<CompletionRespon
         ))
     } else {
         Err(LlmError::Http(detail))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_script(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn feature_probe_cache_invalidates_on_binary_change_and_expires_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-codex");
+        write_script(&bin, "#!/bin/sh\necho v1\n");
+        let cache = FeatureProbeCache::new();
+        let mut calls = 0usize;
+        let first = cache.get_or_probe(
+            &bin,
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+            |_| {
+                calls += 1;
+                Some(vec!["plugins".into()])
+            },
+        );
+        assert_eq!(first, vec!["plugins"]);
+        let second = cache.get_or_probe(
+            &bin,
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+            |_| {
+                calls += 1;
+                Some(vec!["apps".into()])
+            },
+        );
+        assert_eq!(second, vec!["plugins"]);
+        assert_eq!(calls, 1);
+
+        // Replacing binary with different size invalidates cache immediately.
+        write_script(&bin, "#!/bin/sh\necho version-2-longer\n");
+        let third = cache.get_or_probe(
+            &bin,
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+            |_| {
+                calls += 1;
+                Some(vec!["apps".into()])
+            },
+        );
+        assert_eq!(third, vec!["apps"]);
+        assert_eq!(calls, 2);
+
+        // Failed probe uses short error TTL.
+        let err_bin = dir.path().join("err-codex");
+        write_script(&err_bin, "#!/bin/sh\nexit 1\n");
+        let _ = cache.get_or_probe(
+            &err_bin,
+            Duration::from_secs(60),
+            Duration::from_millis(30),
+            |_| {
+                calls += 1;
+                None
+            },
+        );
+        thread::sleep(Duration::from_millis(45));
+        let recovered = cache.get_or_probe(
+            &err_bin,
+            Duration::from_secs(60),
+            Duration::from_millis(30),
+            |_| {
+                calls += 1;
+                Some(vec!["recovered".into()])
+            },
+        );
+        assert_eq!(recovered, vec!["recovered"]);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn session_cleaner_drop_is_non_blocking_and_enforces_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow_bin = dir.path().join("slow-delete");
+        write_script(&slow_bin, "#!/bin/sh\nsleep 2\nexit 0\n");
+        let cleaner = Arc::new(SessionCleaner::new(2, Duration::from_secs(3)));
+        let p1 = cleaner.try_reserve().unwrap();
+        let p2 = cleaner.try_reserve().unwrap();
+        assert!(
+            cleaner.try_reserve().is_none(),
+            "queue should be at capacity"
+        );
+
+        let t0 = Instant::now();
+        drop(CodexSession {
+            work_dir: tempfile::tempdir().unwrap(),
+            thread_id: "t1".into(),
+            system_prompt: String::new(),
+            synced_conversation: Vec::new(),
+            cumulative_usage: TokenUsage::default(),
+            binary: slow_bin.clone(),
+            cleanup_permit: Some(p1),
+        });
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "Drop must be non-blocking"
+        );
+        assert!(!cleaner.drain(Duration::from_millis(50)));
+        drop(p2);
+        // After permit released without submit, a new permit is available even while t1 runs.
+        assert!(cleaner.try_reserve().is_some());
+    }
+
+    #[test]
+    fn codex_client_rebuilds_session_when_sliding_window_changes_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("calls.log");
+        let fake = dir.path().join("fake-codex");
+        write_script(
+            &fake,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"features\" ]; then exit 0; fi\nif [ \"$1\" = \"delete\" ]; then exit 0; fi\necho \"$1 $2\" >> \"{}\"\necho '{{\"type\":\"thread.started\",\"thread_id\":\"tid-1\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ok\"}}}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":5,\"cached_input_tokens\":0,\"output_tokens\":2}}}}'\n",
+                log_path.display()
+            ),
+        );
+        let cfg = LlmConfig {
+            endpoint: fake.to_string_lossy().into_owned(),
+            model: "fake".into(),
+            timeout_secs: 5,
+            max_retries: 0,
+            ..LlmConfig::default()
+        };
+        let client = CodexCliClient::from_config(cfg).unwrap();
+        let r1 = client
+            .complete_messages(&[ChatMessage::system("sys"), ChatMessage::user("open")])
+            .unwrap();
+        assert_eq!(r1.content, "ok");
+        // Exact prefix match -> resume.
+        let r2 = client
+            .complete_messages(&[
+                ChatMessage::system("sys"),
+                ChatMessage::user("open"),
+                ChatMessage::assistant("ok"),
+                ChatMessage::user("round1-feedback"),
+            ])
+            .unwrap();
+        assert_eq!(r2.content, "ok");
+        // Window evicted round 1 -> must start a fresh session (no resume).
+        let r3 = client
+            .complete_messages(&[
+                ChatMessage::system("sys"),
+                ChatMessage::user("open"),
+                ChatMessage::assistant("a2"),
+                ChatMessage::user("round2-feedback"),
+            ])
+            .unwrap();
+        assert_eq!(r3.content, "ok");
+        let lines: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert!(!lines[0].contains("resume"));
+        assert!(lines[1].contains("resume"));
+        assert!(!lines[2].contains("resume"));
+        let _ = drain_codex_cleanup(Duration::from_secs(2));
     }
 }

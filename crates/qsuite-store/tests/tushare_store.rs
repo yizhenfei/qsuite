@@ -403,7 +403,12 @@ fn gc_protects_current_and_retained_dataset_files() {
     ] {
         fs::write(store.root().join(dataset).join("orphan.parquet"), []).unwrap();
     }
-    assert_eq!(store.gc(Duration::ZERO).unwrap().removed_files, 4);
+    assert_eq!(
+        gc_unreferenced_parquet(dir.path(), usize::MAX, Duration::ZERO)
+            .unwrap()
+            .deleted_parquet_files,
+        4
+    );
     assert!(
         historical
             .iter()

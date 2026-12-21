@@ -34,7 +34,7 @@ async fn scheduler_runs_curation_and_seed_without_llm() {
     let mut cfg =
         JobsConfig::new(qsuite_storage::config::resolve(Some(server.path.clone())).unwrap());
     cfg.qworker_bin = binary();
-    let store = FactorStore::open_cli_default(cfg.layout.db_path());
+    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
     let study = seed_study(&store, "baseline");
     let stale = store
         .start_curation_run(CurationRunMode::Incremental)
@@ -93,7 +93,7 @@ async fn wait(mut condition: impl FnMut() -> bool) {
 impl Cluster {
     async fn start(server: &Server, local: usize) -> Self {
         let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
-        let store = FactorStore::open_cli_default(layout.db_path());
+        let store = FactorStore::open_pool_default(layout.db_path()).unwrap();
         if matches!(
             store.resolve_study(Some("default")),
             Err(qsuite_factor_store::FactorStoreError::StudyNotFound(_))
@@ -768,7 +768,7 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":55,"cached_input_tokens
                 v.output_tokens
             ))
             .collect::<Vec<_>>(),
-        [(30, 25, 10), (50, 20, 14)]
+        [(30, 25, 10), (50, 20, 14), (30, 25, 10), (30, 25, 10)]
     );
     cluster.finish().await;
 }
@@ -847,7 +847,7 @@ async fn background_zero_slots_drain_while_waiting() {
         m.task_view(id).unwrap().stage.as_deref(),
         Some("服务重启待自动续跑")
     );
-    let store = FactorStore::open_cli_default(m.layout().db_path());
+    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
     let partial = &store.list_curation_runs(1).unwrap()[0];
     assert_eq!(partial.status, CurationRunStatus::Failed);
     assert_eq!(partial.error_message.as_deref(), Some("drain_requested"));
@@ -859,7 +859,7 @@ async fn two_workers_run_curation_with_forecast_and_core_accounting() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
     let manager = &cluster.manager;
-    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     add_expressions(&store, 64);
     let (_a, _b) = tokio::join!(cluster.remote("curate-a", 2), cluster.remote("curate-b", 2));
     let id = manager
@@ -919,7 +919,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = cluster.manager.clone();
-    let store = FactorStore::open_cli_default(m.layout().db_path());
+    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
     add_expressions(&store, TOTAL);
     let id = m
         .trigger_curation_with_batch_size(CurationRunMode::FullRebuild, Some(1), false)
@@ -1004,7 +1004,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         TOTAL - drained_done
     );
     check_cache(m, ["resume-a", "resume-b"]);
-    let reference = FactorStore::open_cli_default(server.dir.path().join("single.db"));
+    let reference = FactorStore::open_pool_default(server.dir.path().join("single.db")).unwrap();
     seed_study(&reference, "default");
     add_expressions(&reference, TOTAL);
     let mut data =
@@ -1042,7 +1042,7 @@ async fn failed_factor_set_retry_inherits_only_matching_committed_waves() {
     use qsuite_storage::tasks::TaskStatus;
     let server = Server::with_stocks(0, 40).await;
     let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
-    let store = FactorStore::open_cli_default(layout.db_path());
+    let store = FactorStore::open_pool_default(layout.db_path()).unwrap();
     let study = seed_study(&store, "default");
     store.write_tx(|tx| {
         for id in 1..=258 {
@@ -1143,7 +1143,7 @@ async fn factor_set_distributed_exact_matches_single_worker_history_and_fold_cou
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = FactorStore::open_cli_default(m.layout().db_path());
+    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
     add_expressions(&store, 24);
     seed_study(&store, "orthogonal");
     let (_a, _b) = tokio::join!(
@@ -1153,10 +1153,7 @@ async fn factor_set_distributed_exact_matches_single_worker_history_and_fold_cou
     let run = m
         .start_study_seed(
             "orthogonal".into(),
-            StudySeedOptions {
-                auto_curate: false,
-                ..Default::default()
-            },
+            StudySeedOptions { auto_curate: false },
             true,
         )
         .await
@@ -1240,7 +1237,7 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = FactorStore::open_cli_default(m.layout().db_path());
+    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
     const TOTAL: usize = 48;
     add_expressions(&store, TOTAL);
     seed_study(&store, "destination");
@@ -1248,10 +1245,7 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
     let run = m
         .start_study_seed(
             "destination".into(),
-            StudySeedOptions {
-                auto_curate: false,
-                ..Default::default()
-            },
+            StudySeedOptions { auto_curate: false },
             false,
         )
         .await
@@ -1280,7 +1274,7 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
     .await;
     let saved = store.get_study_seed_run(run.id).unwrap();
     assert_eq!(saved.status, StudySeedRunStatus::Completed, "{saved:?}");
-    assert!(saved.accepted_count > 0, "{saved:?}");
+    assert!(saved.synced_count > 0, "{saved:?}");
     assert_eq!(saved.evaluated_count, TOTAL);
     assert_eq!(saved.consecutive_failures, 0);
     let rows: usize = rusqlite::Connection::open(store.path())
@@ -1300,16 +1294,13 @@ async fn seed_task_records_worker_wait_reason_until_remote_worker_connects() {
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = FactorStore::open_cli_default(m.layout().db_path());
+    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
     add_expressions(&store, 12);
     seed_study(&store, "destination");
     let run = m
         .start_study_seed(
             "destination".into(),
-            StudySeedOptions {
-                auto_curate: false,
-                ..Default::default()
-            },
+            StudySeedOptions { auto_curate: false },
             false,
         )
         .await
@@ -1387,18 +1378,12 @@ async fn seed_batches_are_independent_of_thread_capacity() {
         }
     }
     let server = Server::with_stocks(0, 40).await;
-    let store = FactorStore::open_cli_default(server.dir.path().join("resize.db"));
+    let store = FactorStore::open_pool_default(server.dir.path().join("resize.db")).unwrap();
     seed_study(&store, "source");
     add_expressions(&store, 325);
     seed_study(&store, "target");
     let run = store
-        .create_study_seed_run(
-            Some("target"),
-            &StudySeedOptions {
-                auto_curate: false,
-                ..Default::default()
-            },
-        )
+        .create_study_seed_run(Some("target"), &StudySeedOptions { auto_curate: false })
         .unwrap();
     let mut backend = ResizingBackend {
         kernel: seed_kernel(&server),
@@ -1440,7 +1425,7 @@ async fn cached_sync_requests_only_missing_outputs() {
     }
 
     let server = Server::with_stocks(0, 40).await;
-    let store = FactorStore::open_cli_default(server.dir.path().join("cache.db"));
+    let store = FactorStore::open_pool_default(server.dir.path().join("cache.db")).unwrap();
     seed_study(&store, "source");
     add_expressions(&store, 4);
     let mut backend = Recording {
@@ -1493,13 +1478,7 @@ async fn cached_sync_requests_only_missing_outputs() {
     }
     seed_study(&store, "target");
     let run = store
-        .create_study_seed_run(
-            Some("target"),
-            &StudySeedOptions {
-                auto_curate: false,
-                ..Default::default()
-            },
-        )
+        .create_study_seed_run(Some("target"), &StudySeedOptions { auto_curate: false })
         .unwrap();
     let StudySeedExecutionOutcome::Completed(done) = store
         .execute_study_seed_run_with_backend(run.id, &mut backend, None)
@@ -1528,8 +1507,8 @@ async fn cached_sync_requests_only_missing_outputs() {
     );
     assert!(!backend.finalized);
     let db = rusqlite::Connection::open(store.path()).unwrap();
-    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=1 AND eval_cache_hit AND cached_eval_id IS NOT NULL AND eval_report_json IS NULL").unwrap().exists([run.id]).unwrap());
-    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=2 AND eval_cache_hit AND NOT flipped AND cached_eval_id IS NOT NULL AND eval_report_json IS NULL").unwrap().exists([run.id]).unwrap());
+    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=1 AND eval_cache_hit AND cached_eval_id IS NOT NULL").unwrap().exists([run.id]).unwrap());
+    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=2 AND eval_cache_hit AND cached_eval_id IS NOT NULL").unwrap().exists([run.id]).unwrap());
 }
 
 #[tokio::test]
@@ -1995,7 +1974,7 @@ async fn seed_stream_commits_prefix_while_second_worker_is_busy() {
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = FactorStore::open_cli_default(m.layout().db_path());
+    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
     let db = rusqlite::Connection::open(store.path()).unwrap();
     add_expressions(&store, 325);
     seed_study(&store, "stream");
@@ -2007,10 +1986,7 @@ async fn seed_stream_commits_prefix_while_second_worker_is_busy() {
     let run = m
         .start_study_seed(
             "stream".into(),
-            StudySeedOptions {
-                auto_curate: false,
-                ..Default::default()
-            },
+            StudySeedOptions { auto_curate: false },
             false,
         )
         .await

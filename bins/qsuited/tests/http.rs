@@ -467,7 +467,6 @@ fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager,
     let manager = JobManager::new(JobsConfig {
         wave_hook: hook,
         qworker_bin: worker::binary(),
-        cancel_grace_secs: 1,
         ..JobsConfig::new(layout)
     })
     .unwrap();
@@ -612,7 +611,7 @@ async fn create_study(router: &Router, name: &str) -> i64 {
 }
 
 fn factor_library(manager: &JobManager) -> (i64, i64) {
-    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let parent = store
         .create_factor(CreateFactorInput {
             name: Some("parent_factor"),
@@ -689,7 +688,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
 
 fn combine_study(manager: &JobManager, name: &str) -> i64 {
     use qsuite_factor_store::*;
-    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let study = store
         .create_study(CreateStudyInput {
             name,
@@ -777,7 +776,7 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
     let study = combine_study(&manager, "queue");
     let other = combine_study(&manager, "other");
     let url = format!("/api/studies/{study}/combine-runs");
-    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let active = store
         .create_study_combine_run(Some("queue"), &Default::default())
         .unwrap()
@@ -1661,7 +1660,7 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
         .trigger_curation(CurationRunMode::Incremental, true)
         .await
         .unwrap();
-    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     store
         .create_factor(CreateFactorInput {
             name: None,
@@ -1782,7 +1781,7 @@ async fn curation_and_seed_http() {
     .await;
     assert_eq!(initial["curation_version"], 0);
     assert_eq!(initial["factor_id"], id);
-    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let busy = store
         .start_curation_run(qsuite_factor_store::CurationRunMode::Incremental)
         .unwrap();
@@ -1953,10 +1952,15 @@ async fn curation_and_seed_http() {
     })
     .await
     .unwrap();
-    for body in [
-        None,
+    api(
+        &router,
+        Method::POST,
+        "/api/studies/baseline/seed?wait=true",
         Some(json!({"auto_curate":false,"min_rank_ic_mean":0.01})),
-    ] {
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    for body in [None, Some(json!({"auto_curate":false}))] {
         let report = api(
             &router,
             Method::POST,
@@ -1967,7 +1971,7 @@ async fn curation_and_seed_http() {
         .await;
         assert_eq!(report["study_id"], study);
         assert_eq!(report["status"], "completed");
-        assert_eq!(report["report"]["accepted_count"], 0);
+        assert_eq!(report["report"]["synced_count"], 0);
         assert_eq!(report["evaluated_count"], report["candidates_total"]);
     }
     let list = get(&router, &history).await;
@@ -2163,8 +2167,20 @@ async fn mining_settings_apply_to_new_jobs_only() {
         config["complexity_gate"]["max_ast_nodes"].as_integer(),
         Some(64)
     );
+    let legacy_err = api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[gate1_quality]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        legacy_err.to_string().contains("quality_gate"),
+        "expected legacy diagnostic mentioning quality_gate: {legacy_err}"
+    );
     let custom = api(&router,Method::POST,"/api/jobs",
-        Some(json!({"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[gate1_quality]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),StatusCode::ACCEPTED).await;
+        Some(json!({"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[quality_gate]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),StatusCode::ACCEPTED).await;
     assert_eq!(custom["window_secs"], 60);
     let explicit = read_config(&get(&router, &format!("/api/jobs/{}", custom["id"])).await);
     assert_eq!(explicit["quality_gate"]["min_ir"].as_float(), Some(0.8));
@@ -2335,7 +2351,10 @@ async fn site_settings_allow_control_plane_only() {
 async fn remote_worker_serves_job_between_model_requests() {
     let server = mining::Server::new(0).await;
     let layout = config::resolve(Some(server.path.clone())).unwrap();
-    mining::seed_study(&FactorStore::open_cli_default(layout.db_path()), "default");
+    mining::seed_study(
+        &FactorStore::open_pool_default(layout.db_path()).unwrap(),
+        "default",
+    );
     let mut cfg = JobsConfig::new(layout);
     cfg.worker.local_enabled = false;
     cfg.qworker_bin = server.dir.path().join("missing-local-worker");
@@ -2577,7 +2596,7 @@ async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
         json!({"job_id": job_id, "runs": []})
     );
 
-    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let create_run = |model| {
         store
             .create_mining_run(CreateMiningRunInput {
@@ -4190,7 +4209,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
 async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_reason() {
     let server = mining::Server::new(0).await;
     let layout = config::resolve(Some(server.path.clone())).unwrap();
-    let store = FactorStore::open_cli_default(layout.db_path());
+    let store = FactorStore::open_pool_default(layout.db_path()).unwrap();
     mining::seed_study(&store, "default");
     mining::seed_study(&store, "target_study");
     store
@@ -4302,7 +4321,7 @@ async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_r
         &router,
         Method::POST,
         "/api/studies/target_study/seed",
-        Some(json!({"auto_curate": true})),
+        Some(json!({"auto_curate": false})),
         StatusCode::ACCEPTED,
     )
     .await;
@@ -4804,7 +4823,7 @@ async fn design03_curation_and_factor_eval_managed_in_tasks() {
 async fn curation_task_does_not_resolve_a_same_numbered_history_record() {
     let (_dir, manager, router) = fixture(None);
     curation_market(&manager, 12);
-    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let previous = store
         .start_curation_run(qsuite_factor_store::CurationRunMode::FullRebuild)
         .unwrap();

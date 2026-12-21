@@ -56,7 +56,7 @@ fn verifies_optional_share_capital() {
 
     let entry = manifest.tables.share_capital.as_mut().unwrap();
     let path = dir.path().join(&entry.path);
-    store.gc(Duration::ZERO).unwrap();
+    qsuite_store::gc_unreferenced_parquet(store.root(), 5, Duration::ZERO).unwrap();
     let original = fs::read(&path).unwrap();
     fs::write(&path, []).unwrap();
     assert!(matches!(

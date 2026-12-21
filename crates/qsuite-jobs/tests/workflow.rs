@@ -90,7 +90,6 @@ fn fixture(run: fn(&mut Wave<'_>) -> i32) -> (TempDir, JobsConfig) {
             }
             code
         })),
-        cancel_grace_secs: 1,
 
         ..JobsConfig::new(layout)
     };
@@ -615,7 +614,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         let db_path = config.layout.db_path();
         let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
         let backtests = backtest_first.then(|| BacktestStore::open_cli(&db_path).unwrap());
-        let factors = FactorStore::open_cli_default(db_path.clone());
+        let factors = FactorStore::open_pool_default(db_path.clone()).unwrap();
         seed_study(&factors, "default");
         let run = factors
             .create_mining_run(CreateMiningRunInput {
@@ -691,6 +690,16 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     19,
                     qsuite_factor_store::FACTOR_MIGRATIONS[18].name
                 ),
+                (
+                    "factor",
+                    20,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[19].name
+                ),
+                (
+                    "factor",
+                    21,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[20].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -708,6 +717,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 15, "inline_job_config_and_maintenance_state"),
                 ("jobs", 16, "converge_task_lifecycle"),
                 ("jobs", 17, "task_resource_waits"),
+                ("jobs", 18, "semantic_mining_jobs_and_defaults"),
                 ("tasks", 1, "init_tasks"),
                 ("tasks", 2, "task_submitted_by"),
                 ("tasks", 3, "normalize_wait_reason_and_curation_stage"),
@@ -1541,12 +1551,11 @@ async fn restart_requeues_and_resumes_running_job() {
 
 #[tokio::test]
 async fn cancellation_with_zero_grace_stops_wave() {
-    let (_dir, mut config) = fixture(|w| {
+    let (_dir, config) = fixture(|w| {
         w.start(80);
         w.wait(|| false);
         0
     });
-    config.cancel_grace_secs = 0;
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
     let id = submit(&manager, 3600, None).id;
@@ -1994,7 +2003,7 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
 async fn combine_spill_failure_before_first_fold_reaches_only_the_owning_study() {
     use qsuite_factor_store::StudyCombineRunStatus;
     let (_dir, cfg) = remote_fixture();
-    let store = FactorStore::open_cli_default(cfg.layout.db_path());
+    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
     combine_study(&store);
     let run = store
         .create_study_combine_run(Some("fifo"), &Default::default())
@@ -2055,7 +2064,7 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
     let (_dir, mut cfg) = fixture(|_| panic!("unexpected wave"));
     cfg.qworker_bin = worker::binary();
     market::fixture(&cfg.layout.market_dir(), 40);
-    let store = FactorStore::open_cli_default(cfg.layout.db_path());
+    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
     let study = combine_study(&store);
     for id in 1..=3 {
         let mut input = CreateStudyCombineRunInput::default();
@@ -2229,7 +2238,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
 fn study_jobs_snapshot_filter_and_cancel() {
     let (_dir, cfg) = fixture(|_| 1);
     let manager = JobManager::new(cfg).unwrap();
-    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let a = seed_study(&store, "a");
     let b = seed_study(&store, "b");
     let default_job = submit(&manager, 3600, None);
@@ -2311,7 +2320,7 @@ fn remote_fixture() -> (TempDir, JobsConfig) {
 
 fn seed_fixture() -> (TempDir, JobManager, FactorStore, i64) {
     let (dir, cfg) = remote_fixture();
-    let store = FactorStore::open_cli_default(cfg.layout.db_path());
+    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
     seed_study(&store, "seed");
     let run = store
         .create_study_seed_run(Some("seed"), &Default::default())
@@ -3109,4 +3118,157 @@ fn task_migration_v3_normalizes_waits_and_recovers_curation_stage() {
         manager.task_view(ids.1).unwrap().wait_reason.as_deref(),
         Some("unknown")
     );
+}
+
+#[test]
+fn jobs_v18_upgrades_job_configs_and_saves_redacted_defaults_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("jobs_v17.db");
+    let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+    qsuite_jobs::store::initialize_shared_database(&mut conn, None, true).unwrap();
+    conn.execute(
+        "DELETE FROM schema_migrations WHERE namespace = 'jobs' AND version = 18",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tasks(task_id, kind, title, status, priority, run_epoch, state_version, enqueued_at, created_at, updated_at)
+         VALUES (1, 'mining', 'legacy-job', 'completed', 2, 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let model_id: i64 = conn
+        .query_row("SELECT id FROM llm_models ORDER BY id LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    conn.execute(
+        "INSERT INTO jobs(task_id, model_id, pricing_model, currency, max_cost_per_factor, window_secs, config_toml)
+         VALUES (1, ?1, 'm', 'CNY', '0', 3600, ?2)",
+        rusqlite::params![
+            model_id,
+            "[llm]\nmax_repairs = 1\n[eval]\nstart_date = '2024-01-01'\n[gate1_quality]\nmin_ir = 1.1\n[budget]\npatience_rounds = 3\n"
+        ],
+    )
+    .unwrap();
+    let legacy_defaults = serde_json::json!({
+        "config_toml": "[llm]\napi_key = 'SECRET-ABC'\nlibrary_sample_limit = 4\n[gate2_dedup]\nsample_days = 20\n",
+        "window_secs": 1800
+    });
+    conn.execute(
+        "INSERT INTO settings(key, value_json, updated_at) VALUES ('mining_defaults', ?1, '2026-01-01T00:00:00Z')
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        [legacy_defaults.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+    qsuite_jobs::store::initialize_shared_database(&mut conn, None, false).unwrap();
+    let job_toml: String = conn
+        .query_row("SELECT config_toml FROM jobs WHERE task_id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(job_toml.contains("[quality_gate]"));
+    assert!(!job_toml.contains("max_repairs"));
+    assert!(!job_toml.contains("patience_rounds"));
+    let defaults_json: String = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'mining_defaults'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(defaults_json.contains("[dedup_gate]"));
+    assert!(!defaults_json.contains("library_sample_limit"));
+    let backup_json: String = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'mining_defaults_legacy_backup'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(backup_json.contains("gate2_dedup"));
+    assert!(backup_json.contains("library_sample_limit"));
+    assert!(!backup_json.contains("SECRET-ABC"));
+}
+
+#[test]
+fn seed_auto_curate_single_slot_shares_curation_and_isolates_cancel() {
+    let (_dir, cfg) = fixture(|_| 1);
+    let manager = JobManager::new(cfg).unwrap();
+    let factors = manager.factor_store();
+    let study = factors
+        .create_study(qsuite_factor_store::CreateStudyInput {
+            name: "s-auto",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            set_default: false,
+            segments: &[qsuite_factor_store::StudySegmentInput {
+                name: "train".into(),
+                start_date: "2024-01-03".into(),
+                end_date: None,
+            }],
+            phases: &[qsuite_factor_store::StudyPhaseBinding {
+                phase_kind: qsuite_factor_store::PhaseKind::FactorMining,
+                segment_seq: 1,
+            }],
+        })
+        .unwrap();
+    // Add an uncurated expression factor so auto_curate=true creates a managed TaskKind::Curation.
+    factors
+        .create_factor(qsuite_factor_store::CreateFactorInput {
+            expr_toml: "[steps]\noutput = 'close'",
+            name: Some("f_pending"),
+            description: None,
+            parents: &[],
+            source: qsuite_factor_store::FactorSource::Manual,
+            source_model: None,
+        })
+        .unwrap();
+    let seed = factors
+        .create_study_seed_run(
+            Some(&study.name),
+            &qsuite_factor_store::StudySeedOptions { auto_curate: true },
+        )
+        .unwrap();
+    // On single slot, claim_next_task must claim prerequisite curation, NOT the waiting seed.
+    let claimed = manager
+        .db_pool()
+        .write_tx(|tx| {
+            let stamp = "2026-01-01T00:00:00Z";
+            let cur_id = qsuite_storage::tasks::TaskStore::create_task_with_submitter_in(
+                tx,
+                qsuite_storage::tasks::TaskKind::Curation,
+                "因子库增量治理",
+                None,
+                qsuite_storage::tasks::TaskPriority::Normal,
+                None,
+                None,
+                stamp,
+            )?;
+            tx.execute(
+                "UPDATE study_seed_runs SET curation_task_id = ?1, curation_target_max_factor_id = 1 WHERE task_id = ?2",
+                rusqlite::params![cur_id, seed.id],
+            )?;
+            let next = qsuite_storage::tasks::TaskStore::claim_next_task_in(tx, 1, stamp)?;
+            Ok::<_, qsuite_storage::StorageError>((cur_id, next))
+        })
+        .unwrap();
+    let (cur_id, next) = claimed;
+    assert_eq!(
+        next.as_ref().map(|t| t.task_id),
+        Some(cur_id),
+        "single slot must claim prerequisite curation, not waiting seed"
+    );
+    // Cancelling the waiting seed must NOT cancel the shared curation task.
+    let cancelled_seed = factors.cancel_study_seed_run(seed.id).unwrap();
+    assert_eq!(cancelled_seed.status, StudySeedRunStatus::Cancelled);
+    let cur_task = manager.task_view(cur_id).unwrap();
+    assert_eq!(cur_task.status, qsuite_storage::tasks::TaskStatus::Running);
 }

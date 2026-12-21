@@ -96,6 +96,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 Some(auth) => AuthService::from_config(auth, &config.jobs.layout.home_dir)?,
                 None => AuthService::disabled(),
             };
+            config.jobs.layout.check_no_legacy_split_dbs()?;
             let instance_lock = InstanceLock::acquire(
                 &config.jobs.layout,
                 started_at,

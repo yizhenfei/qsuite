@@ -14,7 +14,6 @@ api_key = "mock-toml-key"
 reasoning_effort = "medium"
 endpoint = "http://localhost"
 feedback_window_rounds = 1
-max_repairs = 1
 
 [eval]
 start_date = "2024-01-05"

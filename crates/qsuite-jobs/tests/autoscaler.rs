@@ -205,7 +205,10 @@ async fn fixture(server: &Server) -> (JobsConfig, Mock) {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let layout = config::resolve(Some(server.path.clone())).unwrap();
-    common::seed_study(&FactorStore::open_cli_default(layout.db_path()), "default");
+    common::seed_study(
+        &FactorStore::open_pool_default(layout.db_path()).unwrap(),
+        "default",
+    );
     let mut cfg = JobsConfig::new(layout);
     cfg.worker.local_enabled = false;
     cfg.shutdown_grace_secs = 1;

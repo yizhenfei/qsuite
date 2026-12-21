@@ -255,9 +255,7 @@ async fn remote_strategy_compile_requires_explicit_opt_in_and_returns_binary_att
                 continue;
             };
             match WorkerToMaster::decode(&resp_frame).unwrap() {
-                WorkerToMaster::Telemetry(_)
-                | WorkerToMaster::Progress { .. }
-                | WorkerToMaster::Log { .. } => continue,
+                WorkerToMaster::Telemetry(_) | WorkerToMaster::Progress { .. } => continue,
                 WorkerToMaster::Response { result, .. } => break result.unwrap_err(),
                 other => panic!("expected error Response, got {other:?}"),
             }
@@ -313,9 +311,7 @@ async fn remote_strategy_compile_requires_explicit_opt_in_and_returns_binary_att
                 continue;
             };
             match WorkerToMaster::decode(&resp_frame).unwrap() {
-                WorkerToMaster::Telemetry(_)
-                | WorkerToMaster::Progress { .. }
-                | WorkerToMaster::Log { .. } => continue,
+                WorkerToMaster::Telemetry(_) | WorkerToMaster::Progress { .. } => continue,
                 WorkerToMaster::Response {
                     result: Ok(ComputeResponse::StrategyCompiled(out)),
                     ..

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use qsuite_core::TradeDate;
 
-pub const DEFAULT_GC_MIN_AGE_SECS: u64 = 3600;
+pub const DEFAULT_GC_MIN_AGE_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Dataset {
@@ -99,10 +99,14 @@ pub enum Command {
     },
     /// Show the current manifest and raw cache usage.
     Status,
-    /// Remove unreferenced snapshot files.
+    /// Plan or execute unified market snapshot, raw cache, and audit log GC.
     Gc {
         #[arg(long, default_value_t = DEFAULT_GC_MIN_AGE_SECS)]
         min_age_secs: u64,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        keep_history: Option<usize>,
     },
     /// Fetch, build and verify a snapshot.
     Sync {

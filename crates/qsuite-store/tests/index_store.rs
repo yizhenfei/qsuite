@@ -357,7 +357,7 @@ fn union_intersects_coverage_and_merges_adjacent_memberships() {
             .referenced_paths()
             .contains(&manifest.tables.index_info.as_ref().unwrap().path.as_str())
     );
-    store.gc(Duration::ZERO).unwrap();
+    gc_unreferenced_parquet(store.root(), 5, Duration::ZERO).unwrap();
     assert_eq!(store.read_index_info().unwrap(), info);
     let mut legacy = manifest;
     legacy.tables.index_info = None;

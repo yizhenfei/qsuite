@@ -3,7 +3,7 @@ mod seed_runs;
 use CurationVerdict::*;
 use qsuite_core::TradeDate;
 use qsuite_factor::{CheckedFactor, measure_complexity};
-use qsuite_factor_types::eval::FactorFingerprint;
+use qsuite_factor_types::eval::{CompressedFingerprint, FactorFingerprint};
 pub(super) use seed_runs::cancel_study_seeds;
 use seed_runs::seed_run_by_id;
 use std::{
@@ -360,9 +360,6 @@ impl FactorStore {
         Ok(())
     }
     pub fn recover_stale_curation_runs(&self) -> Result<usize> {
-        if matches!(&self.backend, Backend::Lazy {path,..} if !path.exists()) {
-            return Ok(0);
-        }
         self.write_tx(|conn| {
             Ok(conn.execute("UPDATE factor_curation_runs SET status='failed',error_message='interrupted by restart',finished_at=? WHERE status='running'",[now()])?)
         })
@@ -449,14 +446,9 @@ fn require_running(db: &Connection, id: i64) -> Result<()> {
 }
 
 pub struct ResearchSession {
-    backend: SessionBackend,
+    pool: SqlitePool,
     blobs_dir: PathBuf,
     read_only: bool,
-}
-
-enum SessionBackend {
-    Local(Connection),
-    Shared(SqlitePool),
 }
 
 impl ResearchSession {
@@ -468,18 +460,12 @@ impl ResearchSession {
     }
 
     fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        match &self.backend {
-            SessionBackend::Local(conn) => work(conn),
-            SessionBackend::Shared(pool) => work(&pool.read()),
-        }
+        work(&self.pool.read())
     }
 
     fn write<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.ensure_writable()?;
-        match &self.backend {
-            SessionBackend::Local(conn) => work(conn),
-            SessionBackend::Shared(pool) => pool.write_tx(|tx| work(tx)),
-        }
+        self.pool.write_tx(|tx| work(tx))
     }
 
     fn write_tx<T>(
@@ -487,39 +473,22 @@ impl ResearchSession {
         work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         self.ensure_writable()?;
-        match &mut self.backend {
-            SessionBackend::Local(conn) => {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let out = work(&tx)?;
-                tx.commit()?;
-                Ok(out)
-            }
-            SessionBackend::Shared(pool) => pool.write_tx(work),
-        }
+        self.pool.write_tx(work)
     }
 }
 pub struct CurationBatch<'a> {
     pub records: &'a [FactorCurationRecord],
     pub demoted: &'a [FactorCurationRecord],
     pub redirects: &'a [(i64, i64)],
-    pub pending: &'a BTreeMap<i64, FactorFingerprint>,
+    pub pending: &'a BTreeMap<i64, CompressedFingerprint>,
 }
 impl FactorStore {
     pub fn timestamp() -> String {
         now()
     }
     pub fn research_session(&self, read_only: bool) -> Result<ResearchSession> {
-        let backend = match &self.backend {
-            Backend::Shared(pool) => SessionBackend::Shared(pool.clone()),
-            Backend::Lazy { path, config } => SessionBackend::Local(if read_only {
-                self.open_reader(path, config, false)?
-                    .ok_or_else(|| invalid("missing factor database"))?
-            } else {
-                self.open_rw(path, config)?
-            }),
-        };
         Ok(ResearchSession {
-            backend,
+            pool: self.pool.clone(),
             blobs_dir: self.blobs_dir(),
             read_only,
         })
@@ -715,7 +684,11 @@ impl ResearchSession {
         let mut prepared = Vec::with_capacity(batch.pending.len());
         for (&id, fp) in batch.pending {
             check_stop(opts.stop.as_deref())?;
-            let sha = FactorStore::prepare_fingerprint_blob_in(&self.blobs_dir, fp)?;
+            let sha = FactorStore::prepare_verified_zlib_blob_in(
+                &self.blobs_dir,
+                &fp.blob_bytes,
+                &fp.blob_sha256,
+            )?;
             prepared.push((id, fp, sha));
         }
         let refs: Vec<_> = prepared
@@ -740,7 +713,7 @@ impl ResearchSession {
                     [new, old],
                 )?;
             }
-            FactorStore::write_prepared_fingerprints_in(tx, &refs)?;
+            FactorStore::write_compressed_fingerprints_in(tx, &refs)?;
             run.elapsed_ms = start.elapsed().as_millis() as u64;
             tx.execute("UPDATE factor_curation_runs SET stock_anchor_range=?, etf_anchor_range=?, stock_fp_hash=?, etf_fp_hash=?,
                     scanned_from_id=?, scanned_to_id=?, scanned_count=?, kept_count=?, dup_count=?, low_quality_count=?, elapsed_ms=?, detail_json=? WHERE id=?",
@@ -825,7 +798,7 @@ pub struct SeedCheckpoint {
     pub factor_id: i64,
     pub cached_eval_id: Option<i64>,
     pub report: Option<qsuite_factor_types::eval::FactorEvalReport>,
-    pub fingerprint: Option<FactorFingerprint>,
+    pub fingerprint: Option<qsuite_factor_types::eval::CompressedFingerprint>,
 }
 impl ResearchSession {
     pub fn mining_study(&self, id: i64) -> Result<StudyRecord> {
@@ -1060,21 +1033,27 @@ impl SeedExecution<'_> {
             let sha = result
                 .fingerprint
                 .as_ref()
-                .map(|fp| FactorStore::prepare_fingerprint_blob_in(&db.blobs_dir, fp))
+                .map(|fp| {
+                    FactorStore::prepare_verified_zlib_blob_in(
+                        &db.blobs_dir,
+                        &fp.blob_bytes,
+                        &fp.blob_sha256,
+                    )
+                })
                 .transpose()?;
             prepared.push(sha);
         }
-        db.write_tx(|tx| {
+        let mut next_report = report.clone();
+        let committed = db.write_tx(|tx| {
             if self.should_stop(tx)? {
                 return Ok(false);
             }
             Self::verify(tx, study)?;
             let stamp = now();
-            let mut already = 0usize;
             let mut insert = tx.prepare_cached(
-                "INSERT INTO study_seed_run_items(run_id, factor_id, signal_passed,
-                quality_passed, flipped, eval_cache_hit, cached_eval_id,
-                eval_report_json, updated_at) VALUES(?, ?, 1, 1, 0, ?, ?, NULL, ?)",
+                "INSERT OR IGNORE INTO study_seed_run_items(
+                    run_id, factor_id, eval_cache_hit, cached_eval_id, updated_at
+                 ) VALUES(?, ?, ?, ?, ?)",
             )?;
             let mut pending_fps = Vec::new();
             for (result, sha) in results.iter().zip(&prepared) {
@@ -1087,18 +1066,34 @@ impl SeedExecution<'_> {
                     )?
                     .query_row([study.id, id], |r| r.get(0))
                     .optional()?;
+                if status.as_deref() == Some("rejected") {
+                    continue;
+                }
+                let inserted = insert.execute(params![
+                    self.id,
+                    id,
+                    cached_eval_id.is_some(),
+                    cached_eval_id,
+                    stamp
+                ])?;
+                if inserted == 0 {
+                    // Duplicate or replayed (run_id, factor_id) batch must never double-count.
+                    continue;
+                }
                 match status.as_deref() {
-                    Some("rejected") => continue,
-                    Some("accepted" | "evaluated") => already += 1,
+                    Some("accepted" | "evaluated") => {
+                        next_report.already_in_study_count += 1;
+                    }
                     None | Some("draft") => {
                         tx.execute(
                             "INSERT INTO study_factors(study_id, factor_id, status, origin,
-                added_at, updated_at) VALUES(?1, ?2, 'evaluated', 'seeded', ?3, ?3)
-                ON CONFLICT(study_id, factor_id) DO UPDATE SET status='evaluated',
-                updated_at=?3",
+                                added_at, updated_at) VALUES(?1, ?2, 'evaluated', 'seeded', ?3, ?3)
+                             ON CONFLICT(study_id, factor_id) DO UPDATE SET status='evaluated',
+                                updated_at=?3",
                             params![study.id, id, stamp],
                         )?;
-                        report.accepted_factor_ids.push(id);
+                        next_report.synced_factor_ids.push(id);
+                        next_report.synced_count += 1;
                     }
                     _ => return Err(invalid("unknown study factor status")),
                 }
@@ -1106,10 +1101,10 @@ impl SeedExecution<'_> {
                 if let Some(eid) = cached_eval_id {
                     tx.execute(
                         "INSERT OR REPLACE INTO study_segment_evals(study_id, factor_id,
-                segment_seq, eval_id) VALUES(?, ?, ?, ?)",
+                            segment_seq, eval_id) VALUES(?, ?, ?, ?)",
                         params![study.id, id, seq, eid],
                     )?;
-                    report.eval_cache_hits += 1;
+                    next_report.eval_cache_hits += 1;
                 } else {
                     eval::archive_seed_eval(
                         tx,
@@ -1126,35 +1121,24 @@ impl SeedExecution<'_> {
                 if let Some((fp, sha)) = result.fingerprint.as_ref().zip(sha.as_deref()) {
                     pending_fps.push((id, fp, sha));
                 }
-                insert.execute(params![
-                    self.id,
-                    id,
-                    cached_eval_id.is_some(),
-                    cached_eval_id,
-                    stamp
-                ])?;
-                report.signal_passed += 1;
-                report.quality_passed += 1;
+                next_report.evaluated_count += 1;
             }
             if !pending_fps.is_empty() {
-                FactorStore::write_prepared_fingerprints_in(tx, &pending_fps)?;
+                FactorStore::write_compressed_fingerprints_in(tx, &pending_fps)?;
             }
-            report.accepted_count = report.accepted_factor_ids.len();
             check_stop(self.stop)?;
             let stamp = now();
             let updated = tx.execute(
                 "UPDATE study_seed_runs SET
-                 signal_passed_count=?1, quality_passed_count=?1,
-                 eval_cache_hits=?2, accepted_count=?3,
-                 already_in_study_count=already_in_study_count+?4, report_json=?5
-                 WHERE task_id=?6 AND resume_count=?7
-                   AND EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=?6 AND t.status='running')",
+                 eval_cache_hits=?1, synced_count=?2,
+                 already_in_study_count=?3, report_json=?4
+                 WHERE task_id=?5 AND resume_count=?6
+                   AND EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=?5 AND t.status='running')",
                 params![
-                    report.signal_passed,
-                    report.eval_cache_hits,
-                    report.accepted_count,
-                    already,
-                    serde_json::to_string(report)?,
+                    next_report.eval_cache_hits,
+                    next_report.synced_count,
+                    next_report.already_in_study_count,
+                    serde_json::to_string(&next_report)?,
                     self.id,
                     self.resume_count
                 ],
@@ -1163,11 +1147,15 @@ impl SeedExecution<'_> {
                 tx.execute(
                     "UPDATE tasks SET progress_done=?1, progress_unit='因子', updated_at=?2
                      WHERE task_id=?3 AND status='running'",
-                    params![report.signal_passed as i64, &stamp, self.id],
+                    params![next_report.evaluated_count as i64, &stamp, self.id],
                 )?;
             }
             Ok(updated == 1)
-        })
+        })?;
+        if committed {
+            *report = next_report;
+        }
+        Ok(committed)
     }
     pub fn complete(
         &self,
@@ -1189,7 +1177,6 @@ impl SeedExecution<'_> {
                 .ok_or_else(|| FactorStoreError::NotFound(format!("study seed run {}", self.id)))?;
             tx.execute(
                 "UPDATE study_seed_runs SET
-                 flipped_count=0, corr_rejected_count=0, deduped_count=0,
                  report_json=?1, consecutive_failures=0 WHERE task_id=?2",
                 params![serde_json::to_string(&report)?, self.id],
             )?;

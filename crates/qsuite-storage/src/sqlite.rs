@@ -50,7 +50,7 @@ struct PoolInner {
     path: PathBuf,
     config: SqliteConfig,
     read_capacity: usize,
-    writer: Mutex<Connection>,
+    writer: Mutex<Option<Connection>>,
     readers: Mutex<Vec<Connection>>,
     reader_available: Condvar,
 }
@@ -146,12 +146,43 @@ impl SqlitePool {
                 path,
                 config: *cfg,
                 read_capacity,
-                writer: Mutex::new(writer),
+                writer: Mutex::new(Some(writer)),
                 readers: Mutex::new(readers),
                 reader_available: Condvar::new(),
             }),
             None,
         ))
+    }
+
+    /// Opens a read-only pool if and only if the database file already exists.
+    /// Never creates a database file or parent directory.
+    pub fn open_read_only_if_exists(
+        path: impl AsRef<Path>,
+        cfg: &SqliteConfig,
+        read_connections: usize,
+    ) -> Result<Option<Self>> {
+        let path = path.as_ref().to_path_buf();
+        if !path
+            .try_exists()
+            .map_err(|e| StorageError::io("stat SQLite database", &path, e))?
+        {
+            return Ok(None);
+        }
+        let read_capacity = read_connections.max(1);
+        let readers = (0..read_capacity)
+            .map(|_| open_read_only(&path, cfg))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(Self(
+            Arc::new(PoolInner {
+                path,
+                config: *cfg,
+                read_capacity,
+                writer: Mutex::new(None),
+                readers: Mutex::new(readers),
+                reader_available: Condvar::new(),
+            }),
+            None,
+        )))
     }
 
     pub fn for_task(&self, id: i64, epoch: i64) -> Self {
@@ -187,7 +218,7 @@ impl SqlitePool {
         work: impl FnOnce(&mut Connection) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
         let mut guard = self.0.writer.lock().unwrap_or_else(|e| e.into_inner());
-        work(&mut guard)
+        work(guard.as_mut().expect("writable SQLite pool"))
     }
 
     pub fn write_tx<T, E: From<rusqlite::Error>>(
@@ -209,23 +240,29 @@ impl SqlitePool {
         fence: TaskWriteFence,
         work: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        self.with_writer(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some((id, epoch)) = self.1 {
-                let sql = match fence {
-                    TaskWriteFence::ActiveMutating => {
-                        "SELECT 1 FROM tasks WHERE task_id=? AND run_epoch=? AND status IN ('running','pausing')"
-                    }
-                    TaskWriteFence::FinalizeOrAudit => {
-                        "SELECT 1 FROM tasks WHERE task_id=? AND run_epoch=? AND status IN ('running','pausing','cancelling')"
-                    }
-                };
-                tx.query_row(sql, [id, epoch], |_| Ok(()))?;
-            }
-            let out = work(&tx)?;
-            tx.commit()?;
-            Ok(out)
-        })
+        let mut guard = self.0.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = guard.as_mut() else {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                Some("SQLite pool is read-only".into()),
+            )
+            .into());
+        };
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((id, epoch)) = self.1 {
+            let sql = match fence {
+                TaskWriteFence::ActiveMutating => {
+                    "SELECT 1 FROM tasks WHERE task_id=? AND run_epoch=? AND status IN ('running','pausing')"
+                }
+                TaskWriteFence::FinalizeOrAudit => {
+                    "SELECT 1 FROM tasks WHERE task_id=? AND run_epoch=? AND status IN ('running','pausing','cancelling')"
+                }
+            };
+            tx.query_row(sql, [id, epoch], |_| Ok(()))?;
+        }
+        let out = work(&tx)?;
+        tx.commit()?;
+        Ok(out)
     }
 }
 

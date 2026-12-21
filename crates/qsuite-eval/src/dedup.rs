@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
 };
 
 pub use qsuite_factor_types::eval::{FactorFingerprint, FingerprintConfig};
@@ -187,7 +187,6 @@ impl CacheState {
 pub struct DedupPanelCache {
     max_bytes: usize,
     state: Mutex<CacheState>,
-    fingerprints: Mutex<HashMap<PanelKey, Weak<PreparedFingerprint>>>,
 }
 
 impl Default for DedupPanelCache {
@@ -201,7 +200,6 @@ impl DedupPanelCache {
         Self {
             max_bytes,
             state: Mutex::default(),
-            fingerprints: Mutex::default(),
         }
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
@@ -386,30 +384,6 @@ impl DedupPanelCache {
         state.trim(self.max_bytes);
     }
 
-    pub fn share_fingerprint(
-        &self,
-        factor_id: i64,
-        fingerprint: FactorFingerprint,
-    ) -> (Arc<PreparedFingerprint>, bool) {
-        let key = (fingerprint.fp_config_hash.clone(), factor_id);
-        let mut entries = self.fingerprints.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(current) = entries.get(&key).and_then(Weak::upgrade)
-            && current.matches(&fingerprint)
-        {
-            return (current, true);
-        }
-        let prepared = Arc::new(PreparedFingerprint::new(fingerprint));
-        entries.insert(key, Arc::downgrade(&prepared));
-        (prepared, false)
-    }
-
-    pub fn prune_fingerprints(&self) {
-        self.fingerprints
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, fp| fp.strong_count() > 0);
-    }
-
     pub fn invalidate_factor(&self, factor_id: i64) {
         let mut state = self.lock();
         let keys: Vec<_> = state
@@ -499,20 +473,6 @@ impl PreparedFingerprint {
             + self.norms.capacity() * size_of::<i64>()
             + self.raw.fp_config_hash.capacity()
             + self.raw.universe.capacity()
-    }
-
-    fn matches(&self, other: &FactorFingerprint) -> bool {
-        let fp = &self.raw;
-        fp.fp_config_hash == other.fp_config_hash
-            && fp.data_latest_date == other.data_latest_date
-            && fp.start_date == other.start_date
-            && fp.end_date == other.end_date
-            && fp.universe == other.universe
-            && fp.neutralize == other.neutralize
-            && fp.sample_days == other.sample_days
-            && fp.security_count == other.security_count
-            && fp.coverage_ratio.to_bits() == other.coverage_ratio.to_bits()
-            && fp.data == other.data
     }
 }
 
@@ -1731,38 +1691,6 @@ mod tests {
                 .abs_mean_rank_corr
                 < 0.05
         );
-    }
-
-    #[test]
-    fn shared_fingerprints_are_exact_and_released_with_sessions() {
-        let cache = DedupPanelCache::new(0);
-        let config = config();
-        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
-        let fp = ctx.fingerprint_from_panel(
-            &panel(3, vec![vec![(0, 3.), (2, 5.)]]),
-            &config,
-            &FingerprintConfig::default(),
-        );
-        let (first, hit) = cache.share_fingerprint(42, fp.clone());
-        assert!(!hit);
-        let (duplicate, hit) = cache.share_fingerprint(42, fp.clone());
-        assert!(hit && Arc::ptr_eq(&first, &duplicate));
-        let mut changed = fp.clone();
-        changed.data[0] = 0;
-        let (different, hit) = cache.share_fingerprint(42, changed);
-        assert!(!hit && !Arc::ptr_eq(&first, &different));
-        let mut revised = fp.clone();
-        revised.coverage_ratio = 0.2;
-        let (_, hit) = cache.share_fingerprint(42, fp.clone());
-        assert!(!hit);
-        let (again, _) = cache.share_fingerprint(42, fp);
-        let (latest, hit) = cache.share_fingerprint(42, revised);
-        assert!(!hit && !Arc::ptr_eq(&again, &latest));
-        let weak = Arc::downgrade(&latest);
-        drop(latest);
-        assert!(weak.upgrade().is_none());
-        cache.prune_fingerprints();
-        assert!(cache.fingerprints.lock().unwrap().is_empty());
     }
 
     fn coarse_bits(hits: &[CoarseMatch]) -> Vec<(i64, u64, bool)> {

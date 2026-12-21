@@ -33,9 +33,7 @@ pub struct LlmConfig {
     pub batch_size: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_prompt: Option<String>,
-    pub max_repairs: usize,
     pub exclude_market_specific_fields: bool,
-    pub library_sample_limit: usize,
     pub rejected_avoid_limit: usize,
     pub crowded_library_limit: usize,
     pub feedback_window_rounds: usize,
@@ -48,7 +46,7 @@ impl Default for LlmConfig {
             endpoint: String::new(),
             model: String::new(),
             api_key: None,
-            api_key_env: "QSUITE_DEEPSEEK_APIKEY".into(),
+            api_key_env: String::new(),
             temperature: Some(0.7),
             supports_json_object: true,
             reasoning_effort: None,
@@ -57,9 +55,7 @@ impl Default for LlmConfig {
             max_retries: 3,
             batch_size: 8,
             extra_prompt: None,
-            max_repairs: 2,
             exclude_market_specific_fields: true,
-            library_sample_limit: 40,
             rejected_avoid_limit: 36,
             crowded_library_limit: 12,
             feedback_window_rounds: 3,
@@ -90,6 +86,9 @@ impl LlmConfig {
         }
         if self.batch_size == 0 {
             return Err(LlmError::Config("llm.batch_size".into()));
+        }
+        if !(1..=64).contains(&self.feedback_window_rounds) {
+            return Err(LlmError::Config("llm.feedback_window_rounds".into()));
         }
         Ok(())
     }

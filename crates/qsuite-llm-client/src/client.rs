@@ -141,9 +141,16 @@ impl OpenAiCompatClient {
     pub fn from_config(cfg: LlmConfig) -> Result<Self, LlmError> {
         let api_key = match cfg.api_key.as_ref().filter(|key| !key.trim().is_empty()) {
             Some(key) => key.clone(),
-            None => std::env::var(&cfg.api_key_env).map_err(|_| {
-                LlmError::Config("API key environment variable is missing or invalid".into())
-            })?,
+            None => {
+                if cfg.api_key_env.trim().is_empty() {
+                    return Err(LlmError::Config(
+                        "API key or llm.api_key_env must be explicitly configured".into(),
+                    ));
+                }
+                std::env::var(&cfg.api_key_env).map_err(|_| {
+                    LlmError::Config("API key environment variable is missing or invalid".into())
+                })?
+            }
         };
         Self::with_api_key(cfg, api_key)
     }

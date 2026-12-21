@@ -145,6 +145,24 @@ impl TaskStore {
         } else {
             ""
         };
+        let has_seed_runs: bool = tx
+            .prepare_cached(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='study_seed_runs'",
+            )?
+            .exists([])?;
+        let seed_curation_gate =
+            if has_seed_runs && has_column_in(tx, "study_seed_runs", "curation_task_id")? {
+                "AND (
+                kind <> 'seed'
+                OR NOT EXISTS (
+                    SELECT 1 FROM study_seed_runs sr
+                    WHERE sr.task_id = tasks.task_id
+                      AND sr.curation_task_id IS NOT NULL
+                )
+            )"
+            } else {
+                ""
+            };
         let sql = format!(
             "UPDATE tasks SET status='running',started_at=coalesce(started_at,?1),updated_at=?1,run_epoch=run_epoch+1,state_version=state_version+1
              WHERE task_id=(
@@ -155,6 +173,7 @@ impl TaskStore {
                     OR (SELECT count(*) FROM tasks WHERE kind='factor_eval' AND status IN ('running','pausing','cancelling')) < ?3
                   )
                   {seg_eval_gate}
+                  {seed_curation_gate}
                 ORDER BY priority DESC,enqueued_at ASC,task_id ASC LIMIT 1
              )
              AND (SELECT count(*) FROM tasks WHERE status IN ('running','pausing','cancelling'))<?2 RETURNING *"

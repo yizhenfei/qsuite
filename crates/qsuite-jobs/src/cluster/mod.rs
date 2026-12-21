@@ -303,6 +303,7 @@ impl Drop for ManifestPin {
 
 pub(crate) struct WorkerCluster {
     scheduler: Mutex<ComputeScheduler>,
+    market_pin_coord: Mutex<()>,
     pinned_manifests: Mutex<HashMap<String, usize>>,
     pub(crate) scale_wake: Notify,
     pub(crate) cloud_enabled: AtomicBool,
@@ -364,6 +365,7 @@ impl WorkerCluster {
         let registry = WorkerRegistry::load(&pool)?;
         Ok(Arc::new(Self {
             scheduler: Mutex::new(scheduler),
+            market_pin_coord: Mutex::default(),
             pinned_manifests: Mutex::default(),
             pool,
             cost_writer: Mutex::default(),
@@ -568,7 +570,12 @@ impl WorkerCluster {
             parts.join("; ")
         }
     }
-    pub(crate) fn pin_manifest(self: &Arc<Self>, manifest_id: String) -> ManifestPin {
+    pub(crate) fn lock_market_pin_coord(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.market_pin_coord
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+    fn pin_manifest_coordinated(self: &Arc<Self>, manifest_id: String) -> ManifestPin {
         let normalized = manifest_id.to_ascii_lowercase();
         let mut pinned = self.pinned_manifests.lock().unwrap();
         *pinned.entry(normalized.clone()).or_insert(0) += 1;
@@ -577,14 +584,20 @@ impl WorkerCluster {
             manifest_id: normalized,
         }
     }
+    pub(crate) fn pin_manifest(self: &Arc<Self>, manifest_id: String) -> ManifestPin {
+        let _coord = self.lock_market_pin_coord();
+        self.pin_manifest_coordinated(manifest_id)
+    }
     pub(crate) fn pin_current_manifest(
         self: &Arc<Self>,
     ) -> Result<Option<ManifestPin>, ProtoError> {
+        // Strict lock order: market_pin_coord < market_file_lock < pinned_manifests.
+        let _coord = self.lock_market_pin_coord();
         let store = qsuite_store::DataStore::new(&self.root);
         let pin = store
             .with_market_read_lock(|| {
                 let id = store.current_manifest_id()?;
-                Ok(id.map(|id| self.pin_manifest(id)))
+                Ok(id.map(|id| self.pin_manifest_coordinated(id)))
             })
             .map_err(|e| ProtoError::Storage(e.to_string()))?;
         Ok(pin)

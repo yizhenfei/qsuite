@@ -206,10 +206,9 @@ async fn seed_study(
     State(manager): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
-    DefaultJson(mut options): DefaultJson<StudySeedOptions>,
+    DefaultJson(options): DefaultJson<StudySeedOptions>,
 ) -> Result<(StatusCode, Json<StudySeedRunRecord>), ApiError> {
     let wait = resolve_wait(query.wait, None)?;
-    options.compute_threads = None;
     let mut run = manager
         .start_study_seed_for_actor(&principal.task_actor(), target, options, wait)
         .await?;

@@ -1,7 +1,17 @@
 use super::*;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use qsuite_factor_types::eval::FactorFingerprint;
+use qsuite_factor_types::eval::{CompressedFingerprint, FactorFingerprint};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CONTROL_PLANE_CODEC_OPS: AtomicU64 = AtomicU64::new(0);
+
+/// Total control-plane fingerprint Zlib encode/decode operations executed in this process.
+/// Used by regression tests to verify worker->CAS zero-recompression pass-through.
+pub fn fingerprint_control_plane_codec_ops() -> u64 {
+    CONTROL_PLANE_CODEC_OPS.load(Ordering::Relaxed)
+}
 
 impl FactorStore {
     pub fn prepare_fingerprint_blob(&self, fp: &FactorFingerprint) -> Result<String> {
@@ -14,11 +24,101 @@ impl FactorStore {
                 "fingerprint dimensions do not match its data length".into(),
             ));
         }
+        CONTROL_PLANE_CODEC_OPS.fetch_add(1, Ordering::Relaxed);
         let bytes = fp.data.iter().map(|&b| b as u8).collect::<Vec<u8>>();
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(&bytes)?;
         let blob = encoder.finish()?;
         Ok(qsuite_storage::blobs::put_blob(blobs_dir, &blob)?)
+    }
+
+    /// Writes a worker-compressed, wire-verified Zlib fingerprint straight into CAS
+    /// with zero control-plane encoding or decoding.
+    pub fn prepare_verified_zlib_blob(
+        &self,
+        compressed: &[u8],
+        expected_sha256: &str,
+    ) -> Result<String> {
+        Self::prepare_verified_zlib_blob_in(&self.blobs_dir(), compressed, expected_sha256)
+    }
+
+    pub fn prepare_verified_zlib_blob_in(
+        blobs_dir: &Path,
+        compressed: &[u8],
+        expected_sha256: &str,
+    ) -> Result<String> {
+        let actual = format!("{:x}", Sha256::digest(compressed));
+        if expected_sha256.len() != 64 || !actual.eq_ignore_ascii_case(expected_sha256) {
+            return Err(FactorStoreError::InvalidInput(
+                "compressed fingerprint blob digest mismatch".into(),
+            ));
+        }
+        Ok(qsuite_storage::blobs::put_blob(blobs_dir, compressed)?)
+    }
+
+    pub fn upsert_compressed_fingerprints(
+        &self,
+        batch: &[(i64, &CompressedFingerprint)],
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let blobs_dir = self.blobs_dir();
+        let mut prepared = Vec::with_capacity(batch.len());
+        for &(factor_id, fp) in batch {
+            let sha =
+                Self::prepare_verified_zlib_blob_in(&blobs_dir, &fp.blob_bytes, &fp.blob_sha256)?;
+            prepared.push((factor_id, fp, sha));
+        }
+        let refs: Vec<(i64, &CompressedFingerprint, &str)> = prepared
+            .iter()
+            .map(|(id, fp, sha)| (*id, *fp, sha.as_str()))
+            .collect();
+        self.write_tx(|tx| Self::write_compressed_fingerprints_in(tx, &refs))
+    }
+
+    pub fn write_compressed_fingerprints_in(
+        tx: &Connection,
+        batch: &[(i64, &CompressedFingerprint, &str)],
+    ) -> Result<()> {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO factor_fingerprints (
+                factor_id, fp_config_hash, data_latest_date, start_date, end_date, universe,
+                neutralize, sample_days, security_count, coverage_ratio, blob_sha256, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(factor_id, fp_config_hash) DO UPDATE SET
+                data_latest_date = excluded.data_latest_date,
+                start_date = excluded.start_date,
+                end_date = excluded.end_date,
+                universe = excluded.universe,
+                neutralize = excluded.neutralize,
+                sample_days = excluded.sample_days,
+                security_count = excluded.security_count,
+                coverage_ratio = excluded.coverage_ratio,
+                blob_sha256 = excluded.blob_sha256",
+        )?;
+        for &(factor_id, fp, blob_sha256) in batch {
+            if fp.sample_days.checked_mul(fp.security_count) != Some(fp.expanded_len) {
+                return Err(FactorStoreError::InvalidInput(
+                    "compressed fingerprint dimensions mismatch".into(),
+                ));
+            }
+            stmt.execute(params![
+                factor_id,
+                fp.fp_config_hash,
+                fp.data_latest_date.to_string(),
+                fp.start_date.to_string(),
+                fp.end_date.to_string(),
+                fp.universe,
+                fp.neutralize.to_string(),
+                fp.sample_days,
+                fp.security_count,
+                fp.coverage_ratio,
+                blob_sha256,
+                now(),
+            ])?;
+        }
+        Ok(())
     }
 
     pub fn upsert_fingerprint(&self, factor_id: i64, fp: &FactorFingerprint) -> Result<()> {
@@ -338,6 +438,7 @@ impl RawFingerprintRow {
             FactorStoreError::Storage("stored fingerprint dimensions overflow".into())
         })?;
         let mut bytes = Vec::with_capacity(expected.min(1024 * 1024));
+        CONTROL_PLANE_CODEC_OPS.fetch_add(1, Ordering::Relaxed);
         ZlibDecoder::new(compressed_blob.as_slice())
             .take((expected as u64).saturating_add(1))
             .read_to_end(&mut bytes)?;
@@ -402,6 +503,7 @@ impl FactorStore {
                     "fingerprint dimensions do not match its data length".into(),
                 ));
             }
+            CONTROL_PLANE_CODEC_OPS.fetch_add(1, Ordering::Relaxed);
             let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
             encoder.write_all(bytes)?;
             let blob = encoder.finish()?;

@@ -32,6 +32,26 @@ use std::time::{Duration, Instant};
 const MAX_CONSECUTIVE_PARSE_ERRORS: usize = 3;
 const ACCEPTED_SCAN_PAGE: usize = 256;
 const MAX_GENERATION_RETRIES: usize = 8;
+
+/// Constructs the bounded LLM conversation window: fixed system + opening user prompts
+/// followed by the most recent `window_rounds` completed `(assistant, feedback_user)` pairs.
+pub fn build_feedback_window_messages(
+    system: &str,
+    opening: &str,
+    completed_rounds: &std::collections::VecDeque<(usize, String, String)>,
+    window_rounds: usize,
+) -> Vec<ChatMessage> {
+    let take = window_rounds.max(1);
+    let skip = completed_rounds.len().saturating_sub(take);
+    let mut messages = Vec::with_capacity(2 + 2 * completed_rounds.len().min(take));
+    messages.push(ChatMessage::system(system.to_owned()));
+    messages.push(ChatMessage::user(opening.to_owned()));
+    for (_, assistant, followup) in completed_rounds.iter().skip(skip) {
+        messages.push(ChatMessage::assistant(assistant.clone()));
+        messages.push(ChatMessage::user(followup.clone()));
+    }
+    messages
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryPerf {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,11 +69,9 @@ pub struct MemoryPerf {
 pub struct RoundTiming {
     pub total_ms: u64,
     pub llm_ms: u64,
-    pub repair_ms: u64,
     pub ctx_ms: u64,
     pub eval_ms: u64,
     pub dedup_ms: u64,
-    pub repairs: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_engine: Option<DataEnginePerf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,11 +88,9 @@ impl RoundTiming {
     pub fn add_assign(&mut self, other: &RoundTiming) {
         self.total_ms = self.total_ms.saturating_add(other.total_ms);
         self.llm_ms = self.llm_ms.saturating_add(other.llm_ms);
-        self.repair_ms = self.repair_ms.saturating_add(other.repair_ms);
         self.ctx_ms = self.ctx_ms.saturating_add(other.ctx_ms);
         self.eval_ms = self.eval_ms.saturating_add(other.eval_ms);
         self.dedup_ms = self.dedup_ms.saturating_add(other.dedup_ms);
-        self.repairs = self.repairs.saturating_add(other.repairs);
     }
 }
 
@@ -876,10 +892,13 @@ impl<'a> MineOrchestrator<'a> {
                 hashes: HashMap::new(),
             };
             let llm = &self.config.llm;
+            let window_rounds = self.config.llm.feedback_window_rounds.max(1);
+            let min_window_round = run.rounds_completed.saturating_sub(window_rounds) + 1;
             let mut rounds: BTreeMap<_, RecordedRound> = BTreeMap::new();
             let mut persisted_opening = None;
             if resume_run_id.is_some() {
-                for attempt in store.list_mining_attempts(run.id)? {
+                persisted_opening = store.first_mining_opening_prompt(run.id)?;
+                for attempt in store.list_mining_attempts_from_round(run.id, min_window_round)? {
                     let diagnostic: Value =
                         serde_json::from_str(&attempt.diagnostic_json).unwrap_or_default();
                     if let Some(opening) = diagnostic["conversation"]["opening_prompt"].as_str() {
@@ -941,10 +960,14 @@ impl<'a> MineOrchestrator<'a> {
                     llm_ms: None,
                 })
             };
-            let persisted_messages = if resume_run_id.is_some() {
-                store.list_mining_messages(run.id)?
+            let (persisted_messages, max_persisted_seq) = if resume_run_id.is_some() {
+                store.list_recent_mining_messages_for_resume(
+                    run.id,
+                    run.rounds_completed,
+                    window_rounds,
+                )?
             } else {
-                Vec::new()
+                (Vec::new(), 0)
             };
             let mut pending_assistant_by_round: HashMap<usize, (String, Vec<GeneratedCandidate>)> =
                 HashMap::new();
@@ -968,26 +991,26 @@ impl<'a> MineOrchestrator<'a> {
                 }
             }
             let mut next_seq = if resume_run_id.is_some() {
-                persisted_messages
-                    .last()
-                    .map_or(1, |message| message.seq + 1)
+                max_persisted_seq + 1
             } else {
                 record_prompt(0, 1, MiningMessageRole::System, &system)?;
                 record_prompt(0, 2, MiningMessageRole::User, &opening)?;
                 3
             };
-            let mut messages = vec![ChatMessage::system(system), ChatMessage::user(opening)];
-            for round_no in 1..=run.rounds_completed {
+            let mut completed_window: std::collections::VecDeque<(usize, String, String)> =
+                std::collections::VecDeque::with_capacity(window_rounds);
+            for round_no in min_window_round..=run.rounds_completed {
                 let Some(round) = rounds.remove(&round_no) else {
                     continue;
                 };
-                messages.push(ChatMessage::assistant(round.assistant_content()));
-                messages.push(ChatMessage::user(build_followup_user_prompt(
+                completed_window.push_back((
                     round_no,
-                    batch_size,
-                    &round.feedback,
-                )));
+                    round.assistant_content(),
+                    build_followup_user_prompt(round_no, batch_size, &round.feedback),
+                ));
             }
+            let mut messages =
+                build_feedback_window_messages(&system, &opening, &completed_window, window_rounds);
             let mut consecutive_parse_errors = 0usize;
             loop {
                 let reason = match () {
@@ -1261,12 +1284,20 @@ impl<'a> MineOrchestrator<'a> {
                     return Ok("stop_requested");
                 }
                 recorded.feedback.sort_by_key(|item| item.candidate_index);
-                messages.push(ChatMessage::assistant(assistant));
                 let followup =
                     build_followup_user_prompt(round.round_no, batch_size, &recorded.feedback);
                 record_prompt(round.round_no, next_seq, MiningMessageRole::User, &followup)?;
                 next_seq += 1;
-                messages.push(ChatMessage::user(followup));
+                completed_window.push_back((round.round_no, assistant, followup));
+                while completed_window.len() > window_rounds {
+                    completed_window.pop_front();
+                }
+                messages = build_feedback_window_messages(
+                    &system,
+                    &opening,
+                    &completed_window,
+                    window_rounds,
+                );
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage)?;
                 round.timing.total_ms = elapsed_ms(round_start);
@@ -1484,9 +1515,13 @@ impl<'a> MineOrchestrator<'a> {
         };
         let prepared_fp_sha = match &fingerprint {
             Some(raw) => {
-                let expanded = raw.expanded_len()?;
+                if !raw.is_zlib() {
+                    return Err(LlmError::Config(
+                        "fingerprint wire encoding must be zlib".into(),
+                    ));
+                }
                 Some(timed(&mut timing.dedup_ms, || {
-                    store.prepare_raw_fingerprint_blob(&raw.blob, raw.is_zlib(), expanded)
+                    store.prepare_verified_zlib_blob(&raw.blob, &raw.wire.blob_sha256)
                 })?)
             }
             None => None,
@@ -2276,12 +2311,12 @@ impl MiningSession<'_> {
                             return Err(invalid());
                         }
                         let raw = RawCandidateFingerprint::from_wire(wire, &out.blobs)?;
+                        if !raw.is_zlib() {
+                            return Err(invalid());
+                        }
                         let expanded = raw.expanded_len()?;
-                        let sha = store.prepare_raw_fingerprint_blob(
-                            &raw.blob,
-                            raw.is_zlib(),
-                            expanded,
-                        )?;
+                        let sha =
+                            store.prepare_verified_zlib_blob(&raw.blob, &raw.wire.blob_sha256)?;
                         prepared_rows.push((id, raw, sha, expanded));
                     }
                     if !prepared_rows.is_empty() {

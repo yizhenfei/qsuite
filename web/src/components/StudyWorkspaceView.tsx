@@ -196,8 +196,8 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
       query.retry();
       refreshStatus();
       notify(
-        completedRun.accepted_count > 0
-          ? `全局因子同步完成，新增入池 +${completedRun.accepted_count} 项`
+        completedRun.synced_count > 0
+          ? `全局因子同步完成，新增同步 +${completedRun.synced_count} 项`
           : '全局因子同步完成，当前课题原料池已是最新',
         'green',
       );

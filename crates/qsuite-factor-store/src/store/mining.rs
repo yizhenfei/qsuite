@@ -193,6 +193,56 @@ impl FactorStore {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn list_mining_attempts_from_round(
+        &self,
+        run_id: i64,
+        min_round_no: usize,
+    ) -> Result<Vec<MiningAttemptRecord>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let sql = "SELECT *
+             FROM mining_attempts
+             WHERE run_id=?1 AND round_no >= ?2
+             ORDER BY round_no,candidate_index,id";
+        let mut stmt = conn.prepare(sql)?;
+        Ok(stmt
+            .query_map(
+                params![run_id, min_round_no as i64],
+                MiningAttemptRecord::read,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn first_mining_opening_prompt(&self, run_id: i64) -> Result<Option<String>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(None);
+        };
+        let from_msg: Option<String> = conn
+            .query_row(
+                "SELECT content FROM mining_messages
+                 WHERE run_id=?1 AND round_no=0 AND role='user'
+                 ORDER BY seq ASC, id ASC LIMIT 1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if from_msg.is_some() {
+            return Ok(from_msg);
+        }
+        let from_attempt: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(diagnostic_json, '$.conversation.opening_prompt')
+                 FROM mining_attempts
+                 WHERE run_id=?1 AND json_extract(diagnostic_json, '$.conversation.opening_prompt') IS NOT NULL
+                 ORDER BY round_no ASC, candidate_index ASC, id ASC LIMIT 1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(from_attempt)
+    }
+
     pub fn record_mining_message(
         &self,
         input: CreateMiningMessageInput<'_>,
@@ -234,6 +284,39 @@ impl FactorStore {
         Ok(stmt
             .query_map([run_id], MiningMessageRecord::read)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Loads only the messages needed to resume a mining run with a bounded feedback window:
+    /// round 0 opening prompts, the last `window_rounds` completed rounds, and any incomplete
+    /// round (`round_no > rounds_completed`), plus the current maximum sequence number.
+    pub fn list_recent_mining_messages_for_resume(
+        &self,
+        run_id: i64,
+        rounds_completed: usize,
+        window_rounds: usize,
+    ) -> Result<(Vec<MiningMessageRecord>, usize)> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok((Vec::new(), 0));
+        };
+        let max_seq: i64 = conn.query_row(
+            "SELECT coalesce(max(seq), 0) FROM mining_messages WHERE run_id=?1",
+            [run_id],
+            |r| r.get(0),
+        )?;
+        let min_completed_round = rounds_completed.saturating_sub(window_rounds) + 1;
+        let sql = "SELECT *
+             FROM mining_messages
+             WHERE run_id=?1
+               AND (round_no = 0 OR round_no >= ?2 OR round_no > ?3)
+             ORDER BY seq ASC, id ASC";
+        let mut stmt = conn.prepare(sql)?;
+        let messages = stmt
+            .query_map(
+                params![run_id, min_completed_round as i64, rounds_completed as i64],
+                MiningMessageRecord::read,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((messages, max_seq.max(0) as usize))
     }
 
     pub fn list_recent_mining_attempts(
@@ -402,7 +485,7 @@ impl FactorStore {
         &self,
         canonical_hashes: &[&str],
     ) -> Result<std::collections::HashMap<String, Vec<CanonicalHistoryEntry>>> {
-        if !self.exists()? {
+        if self.open_ro_if_exists()?.is_none() {
             return Ok(std::collections::HashMap::new());
         }
         self.lookup_canonical_history_in_study(self.resolve_study(None)?.id, canonical_hashes)

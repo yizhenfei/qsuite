@@ -171,6 +171,13 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
              PRIMARY KEY (task_id, run_epoch, chunk_key)
          );",
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 18,
+        name: "semantic_mining_jobs_and_defaults",
+        sql: "",
+    },
 ];
 
 const JOB_SELECT: &str = "SELECT
@@ -1277,6 +1284,9 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
         if migration.version == 16 {
             converge_shared_db_in(tx)?;
         }
+        if migration.version == 18 {
+            upgrade_jobs_v18_in(tx)?;
+        }
         Ok::<_, JobsError>(())
     })?;
     // Apply any post-convergence domain migrations (e.g., factor v19+, backtest v8+).
@@ -1321,6 +1331,74 @@ fn seed_codex_defaults(tx: &Transaction<'_>) -> Result<()> {
          VALUES ('codex', 'OpenAI Codex', 'codex_cli', 'codex', ?1, ?1)",
         [now()],
     )?;
+    Ok(())
+}
+
+fn upgrade_jobs_v18_in(tx: &Transaction<'_>) -> Result<()> {
+    use qsuite_factor_types::mining::{redact_mining_toml, upgrade_mining_toml};
+    let mut job_updates = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT task_id, config_toml FROM jobs WHERE config_toml IS NOT NULL ORDER BY task_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let task_id: i64 = r.get(0)?;
+            let raw: String = r.get(1)?;
+            let upgraded = upgrade_mining_toml(&raw).map_err(|e| {
+                JobsError::Invalid(format!(
+                    "jobs.task_id={task_id}: failed to upgrade config_toml: {e}"
+                ))
+            })?;
+            if upgraded.changed {
+                job_updates.push((task_id, upgraded.toml));
+            }
+        }
+    }
+    for (task_id, new_toml) in job_updates {
+        tx.execute(
+            "UPDATE jobs SET config_toml = ?1 WHERE task_id = ?2",
+            params![new_toml, task_id],
+        )?;
+    }
+
+    let defaults_raw: Option<String> = tx
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'mining_defaults'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = defaults_raw {
+        let mut val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            JobsError::Invalid(format!("settings.mining_defaults: invalid JSON: {e}"))
+        })?;
+        let Some(cfg_raw) = val.get("config_toml").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let upgraded = upgrade_mining_toml(cfg_raw).map_err(|e| {
+            JobsError::Invalid(format!("settings.mining_defaults.config_toml: {e}"))
+        })?;
+        if upgraded.changed {
+            let stamp = now();
+            let redacted_backup = serde_json::json!({
+                "config_toml": redact_mining_toml(cfg_raw),
+                "window_secs": val.get("window_secs").cloned().unwrap_or(serde_json::Value::Null),
+                "renamed_sections": upgraded.renamed_sections,
+                "removed_keys": upgraded.removed_keys,
+            });
+            tx.execute(
+                "INSERT OR IGNORE INTO settings(key, value_json, updated_at)
+                 VALUES ('mining_defaults_legacy_backup', ?1, ?2)",
+                params![serde_json::to_string(&redacted_backup)?, &stamp],
+            )?;
+            val["config_toml"] = serde_json::Value::String(upgraded.toml);
+            tx.execute(
+                "UPDATE settings SET value_json = ?1, updated_at = ?2 WHERE key = 'mining_defaults'",
+                params![serde_json::to_string(&val)?, &stamp],
+            )?;
+        }
+    }
     Ok(())
 }
 

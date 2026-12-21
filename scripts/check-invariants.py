@@ -319,7 +319,6 @@ def check_fixed_point_float_allowlist() -> list[str]:
 # File-level exceptions are limited to offline CLI modules and a dedicated test module.
 DB_OPEN_EXCEPTIONS = {
     "bins/qsuited/src/storage_cli.rs": "offline storage CLI",
-    "bins/qsuited/src/storage_cli/migrate.rs": "offline storage migration",
     "crates/qsuite-jobs/src/maintenance_tests.rs": "WAL contention fixtures",
 }
 MONITOR = "crates/qsuite-jobs/src/manager/monitor.rs"
@@ -590,10 +589,6 @@ def task_literals() -> tuple[set[str], set[str]]:
                     re.DOTALL,
                 ):
                     stages.update(re.findall(r'=>\s*"([^"]+)"', block))
-                for block in re.findall(
-                    r"CHECK\s*\(\s*phase\s+IN\s*\(([^)]+)\)", source, re.IGNORECASE
-                ):
-                    stages.update(re.findall(r"'([^']+)'", block))
     return stages, waits
 
 

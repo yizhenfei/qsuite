@@ -11,18 +11,20 @@ use clap::{Args, Subcommand};
 use qsuite_jobs::{Store, maintain_job_logs, maintenance::backup_now, preview_job_logs_in};
 use qsuite_storage::{StorageError, config, fs::disk_usage, sqlite};
 use qsuite_store::{
-    gc_unreferenced_parquet_locked, preview_unreferenced_parquet_locked, validate_market_manifest,
+    MarketGcConfig, execute_market_gc_coordinated, plan_market_gc_at,
+    reclaim_archived_raw_and_logs_batch, validate_market_manifest,
 };
 use rusqlite::{Connection, OpenFlags};
-
-mod migrate;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MARKET_GC_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Subcommand)]
 pub enum Command {
-    #[command(subcommand, about = "Inspect, maintain, or migrate QSuite storage")]
+    #[command(
+        subcommand,
+        about = "Inspect, maintain, or upgrade QSuite storage configs"
+    )]
     Storage(Operation),
 }
 
@@ -44,8 +46,15 @@ pub enum Operation {
         #[arg(long)]
         dry_run: bool,
     },
-    #[command(about = "Migrate legacy research, scheduler, and market data")]
-    Migrate(migrate::Options),
+    #[command(about = "Check or upgrade legacy mining/GRU TOML configuration files")]
+    UpgradeConfig {
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        #[arg(long, value_parser = ["mining", "gru"])]
+        kind: String,
+    },
 }
 
 #[derive(Args)]
@@ -58,6 +67,7 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
     match operation {
         Operation::Check(paths) => {
             let (layout, settings) = config::resolve_with_settings(paths.config)?;
+            layout.check_no_legacy_split_dbs()?;
             let db = layout.db_path().canonicalize()?;
             let db_bytes = fs::metadata(&db)?.len();
             let wal_bytes = wal_size(&db)?;
@@ -91,6 +101,7 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
         }
         Operation::Backup { paths, dest } => {
             let (layout, settings) = config::resolve_with_settings(paths.config)?;
+            layout.check_no_legacy_split_dbs()?;
             for path in backup_now(&layout, &settings, Utc::now(), dest.as_deref())? {
                 println!("Backup: {}", path.display());
             }
@@ -99,6 +110,7 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             let (file, location) = config::load(paths.config)?;
             let settings = file.storage.clone();
             let layout = config::resolve_layout(location, file.paths)?;
+            layout.check_no_legacy_split_dbs()?;
             let (cargo_bin, qworker_bin) = resolve_gc_compiler_bins(&layout, &file.binaries);
             let _instance_lock = if dry_run {
                 None
@@ -143,21 +155,23 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                     },
                 )
             };
+            let now_sys = std::time::SystemTime::now();
+            let now_utc = Utc::now();
+            let gc_cfg = MarketGcConfig {
+                keep_history: keep,
+                min_age: MARKET_GC_MIN_AGE,
+            };
             let preview = if !market_read_only && has_market_manifest(&market)? {
-                Some(preview_unreferenced_parquet_locked(
-                    &market,
-                    keep,
-                    MARKET_GC_MIN_AGE,
-                    load_pins,
-                )?)
+                let pins = load_pins()?;
+                Some(plan_market_gc_at(&market, gc_cfg, now_sys, &pins)?)
             } else {
                 None
             };
             let jobs = if dry_run {
-                preview_job_logs_in(&db, &layout, &settings, Utc::now())?
+                preview_job_logs_in(&db, &layout, &settings, now_utc)?
             } else {
                 let store = Store::open(&layout, &settings, false)?;
-                maintain_job_logs(&store, &layout, &settings, Utc::now(), false)?
+                maintain_job_logs(&store, &layout, &settings, now_utc, false)?
             };
             println!(
                 "{}job logs: {} compressed, {} deleted",
@@ -180,12 +194,15 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                     market.display()
                 );
             }
-            let report = match (dry_run, preview) {
+            let summary = match (dry_run, preview) {
                 (false, Some(_)) => {
-                    gc_unreferenced_parquet_locked(&market, keep, MARKET_GC_MIN_AGE, load_pins)?
+                    execute_market_gc_coordinated(&market, gc_cfg, now_sys, || {
+                        Ok::<_, qsuite_store::StoreError>((load_pins()?, ()))
+                    })?
                 }
                 (_, preview) => preview.unwrap_or_default(),
             };
+            let report = summary.to_gc_report();
             println!(
                 "{}market Parquet: {} files, {} bytes, {} manifests pruned",
                 if dry_run { "Dry run, " } else { "" },
@@ -193,6 +210,42 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                 report.freed_bytes,
                 report.pruned_manifests
             );
+            if summary.stale_staging.count > 0 {
+                println!(
+                    "{}market staging: {} dirs removed",
+                    if dry_run { "Dry run, " } else { "" },
+                    summary.stale_staging.count
+                );
+            }
+            for warning in &summary.warnings {
+                tracing::warn!(%warning, "market GC warning");
+            }
+            if !market_read_only {
+                let archive = qsuite_storage::archive::ArchiveStore::new(&layout.backup_dir);
+                let reclaimed = reclaim_archived_raw_and_logs_batch(
+                    &market,
+                    now_utc,
+                    Some(&archive),
+                    usize::MAX,
+                    dry_run,
+                )?;
+                if reclaimed.deleted_raw_generations > 0
+                    || reclaimed.deleted_audit_segments > 0
+                    || reclaimed.uneligible_bytes > 0
+                {
+                    println!(
+                        "{}archived raw/logs: {} raw generations, {} log segments deleted, {} bytes freed, {} bytes retained",
+                        if dry_run { "Dry run, " } else { "" },
+                        reclaimed.deleted_raw_generations,
+                        reclaimed.deleted_audit_segments,
+                        reclaimed.freed_bytes,
+                        reclaimed.uneligible_bytes
+                    );
+                }
+                for warning in &reclaimed.warnings {
+                    tracing::warn!(%warning, "archived raw/logs GC warning");
+                }
+            }
             let prefix = if dry_run { "Dry run, " } else { "" };
             let active_blobs = {
                 let tx = db.transaction()?;
@@ -228,7 +281,41 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                 .into());
             }
         }
-        Operation::Migrate(options) => migrate::run(options)?,
+        Operation::UpgradeConfig {
+            input,
+            output,
+            kind,
+        } => {
+            let raw = fs::read_to_string(&input)?;
+            let outcome = match kind.as_str() {
+                "mining" => qsuite_factor_types::mining::upgrade_mining_toml(&raw)?,
+                "gru" => qsuite_factor_types::gru::upgrade_gru_toml(&raw)?,
+                other => return Err(format!("unsupported config kind: {other}").into()),
+            };
+            if let Some(dest) = output {
+                if dest.canonicalize().ok() == input.canonicalize().ok() {
+                    return Err("output path must differ from input path".into());
+                }
+                qsuite_storage::fs::atomic_write_str(&dest, &outcome.toml)?;
+                println!(
+                    "Upgraded {kind} config written to {} (changed={})",
+                    dest.display(),
+                    outcome.changed
+                );
+            } else {
+                println!(
+                    "Checked {kind} config {} (changed={})",
+                    input.display(),
+                    outcome.changed
+                );
+            }
+            for (old, new) in &outcome.renamed_sections {
+                println!("  renamed section [{old}] -> [{new}]");
+            }
+            for key in &outcome.removed_keys {
+                println!("  removed key {key}");
+            }
+        }
     }
     Ok(())
 }

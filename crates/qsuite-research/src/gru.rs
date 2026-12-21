@@ -227,9 +227,9 @@ fn run_trials(
             mine.expand_candidates().map_err(invalid)?,
             mine.search.max_accepted,
             FingerprintConfig {
-                sample_days: mine.gate2.sample_days,
-                low_coverage_fallback: mine.gate2.low_coverage_fallback,
-                coarse_margin: mine.gate2.coarse_margin,
+                sample_days: mine.dedup_gate.sample_days,
+                low_coverage_fallback: mine.dedup_gate.low_coverage_fallback,
+                coarse_margin: mine.dedup_gate.coarse_margin,
             },
         ),
         _ => {
@@ -581,13 +581,16 @@ impl Run<'_> {
         {
             return Err(invalid("GRU result does not match the trial context"));
         }
-        let fingerprint = fp.clone().unpack(&output.blobs).map_err(proto_error)?;
+        let fingerprint = fp
+            .clone()
+            .to_compressed(&output.blobs)
+            .map_err(proto_error)?;
         let mut diagnostic = json!({"oos_predicted_cells": output.oos_predicted_cells, "rank_ic": report.rank_ic, "portfolio": report.portfolio});
         if let Some(mine) = &self.cfg.mine {
-            let verdict = evaluate_quality_gate(report, self.universe_avg, &mine.gate1);
-            diagnostic["gate1"] = json!(verdict);
+            let verdict = evaluate_quality_gate(report, self.universe_avg, &mine.quality_gate);
+            diagnostic["quality_gate"] = json!(verdict);
             if !verdict.passed {
-                self.record(trial, started, Outcome::Gate1Failed, diagnostic)?;
+                self.record(trial, started, Outcome::QualityFailed, diagnostic)?;
                 return Ok(false);
             }
         }
@@ -608,16 +611,18 @@ impl Run<'_> {
                     &fingerprint,
                     bytes,
                     &history,
-                    mine.gate2.max_abs_rank_corr,
+                    mine.dedup_gate.max_abs_rank_corr,
                 )? {
-                    diagnostic["gate2"] = json!({"factor_id":id,"abs_mean_rank_corr":corr});
-                    self.record(trial, started, Outcome::Gate2Dup, diagnostic)?;
+                    diagnostic["dedup_gate"] = json!({"factor_id":id,"abs_mean_rank_corr":corr});
+                    self.record(trial, started, Outcome::TooCorrelated, diagnostic)?;
                     return Ok(false);
                 }
             }
             self.running()?;
             put_blob(self.blobs_dir, bytes)?;
-            let prepared_fp_sha = self.store.prepare_fingerprint_blob(&fingerprint)?;
+            let prepared_fp_sha = self
+                .store
+                .prepare_verified_zlib_blob(&fingerprint.blob_bytes, &fingerprint.blob_sha256)?;
             let result = self.store.write_tx(|tx| {
                 if self.cfg.mine.is_some()
                     && !FactorStore::accepted_factor_ids_match_in(tx, self.study_id, &history)?
@@ -655,9 +660,13 @@ impl Run<'_> {
                         folds: &output.folds,
                         oos_predicted_cells: output.oos_predicted_cells,
                         report,
-                        fingerprint: Some(&fingerprint),
+                        fingerprint: None,
                     },
-                    Some(&prepared_fp_sha),
+                    None,
+                )?;
+                FactorStore::write_compressed_fingerprints_in(
+                    tx,
+                    &[(factor.id, &fingerprint, &prepared_fp_sha)],
                 )?;
                 FactorStore::record_gru_mining_attempt_in(
                     tx,
@@ -801,7 +810,7 @@ impl Run<'_> {
         &self,
         backend: &mut dyn KernelBackend,
         trial: &Trial,
-        fp: &FactorFingerprint,
+        fp: &qsuite_factor_types::eval::CompressedFingerprint,
         model: &[u8],
         ids: &[i64],
         threshold: f64,
@@ -979,8 +988,8 @@ impl Run<'_> {
                 }
             }
             let mut candidate_blobs = Vec::new();
-            let candidate_wire =
-                WireFingerprint::attach(fp.clone(), &mut candidate_blobs).map_err(proto_error)?;
+            let candidate_wire = WireFingerprint::attach_compressed(fp, &mut candidate_blobs)
+                .map_err(proto_error)?;
             let req = LogicalScreenRequest {
                 domain: format!("gru:{}:{}", self.study_id, self.meta.panel_scope),
                 snapshot_ref: None,
@@ -1023,7 +1032,8 @@ impl Run<'_> {
             self.running()?;
             let mut blobs = Vec::new();
             let mut blob_index = HashMap::new();
-            let candidate = WireFingerprint::attach(fp.clone(), &mut blobs).map_err(proto_error)?;
+            let candidate =
+                WireFingerprint::attach_compressed(fp, &mut blobs).map_err(proto_error)?;
             let mut history = Vec::new();
             let mut json_bytes = 0usize;
             for &id in remaining {

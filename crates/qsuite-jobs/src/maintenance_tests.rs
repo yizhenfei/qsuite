@@ -1067,6 +1067,10 @@ fn market_gc_preserves_persistently_pinned_manifest_until_terminal() {
 
     // Restore v1: with keep=0, paused pin keeps v1 alive while orphan is removed.
     fs::write(&v1_hist, &v1_original_bytes).unwrap();
+    File::open(&v1_hist)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
     worker.run_at(at(5, 19));
     assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
     assert!(!orphan.exists());
@@ -1093,4 +1097,48 @@ fn market_gc_preserves_persistently_pinned_manifest_until_terminal() {
     assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
     assert!(!v1_hist.exists());
     assert!(!v1_parquet.exists());
+}
+
+#[test]
+fn backup_rotation_preserves_archive_manifest_blobs() {
+    use qsuite_storage::archive::{ArchiveKind, ArchiveStore};
+
+    let (_root, worker) = fixture(StorageSettings {
+        backup_enabled: true,
+        backup_keep_daily: 1,
+        backup_keep_weekly: 0,
+        disk_warn_free_bytes: 0,
+        disk_warn_free_percent: 0,
+        ..StorageSettings::default()
+    });
+    let layout = worker.manager.layout();
+    let archive_src = layout.home_dir.join("archived_raw.gz");
+    fs::write(&archive_src, b"unique-archived-raw-bytes").unwrap();
+    let sha = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(b"unique-archived-raw-bytes")
+    );
+    let archive = ArchiveStore::new(&layout.backup_dir);
+    let entry = archive
+        .archive_file(
+            &archive_src,
+            ArchiveKind::RawGeneration,
+            "calendar/sina.gz",
+            &sha,
+            25,
+            true,
+            at(1, 0),
+        )
+        .unwrap();
+    assert!(archive.has_verified_entry(&sha).unwrap());
+
+    // Run two consecutive daily backups (keep_daily = 1 triggers rotation + prune_backup_blobs).
+    worker.run_at(at(1, 19));
+    worker.run_at(at(2, 19));
+    assert!(archive.has_verified_entry(&sha).unwrap());
+    assert!(archive.verify_entry_readback(&sha).unwrap().is_some());
+    let restored = layout.home_dir.join("restored_raw.gz");
+    let restored_entry = archive.restore_file(&sha, &restored).unwrap();
+    assert_eq!(restored_entry.stored_sha256, entry.stored_sha256);
+    assert_eq!(fs::read(&restored).unwrap(), b"unique-archived-raw-bytes");
 }

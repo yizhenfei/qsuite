@@ -23,8 +23,6 @@ PHASES = {
         "curating",
         "selecting",
         "evaluating",
-        "deduping",
-        "admitting",
         "completed",
         "cancelled",
         "failed",

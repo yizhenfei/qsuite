@@ -469,6 +469,14 @@ impl ScreenShardProvider for MiningShardProvider<'_> {
                 offset: u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?,
                 len: u32::try_from(blob_len).map_err(|_| ProtoError::TooLarge)?,
             };
+            let expanded_len = row
+                .sample_days
+                .checked_mul(row.security_count)
+                .ok_or(ProtoError::Invalid("fingerprint dimensions"))?;
+            let blob_sha256 = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(&row.compressed_blob))
+            };
             let wire = WireFingerprint {
                 fp_config_hash: row.fp_config_hash,
                 data_latest_date: row.data_latest_date,
@@ -480,6 +488,8 @@ impl ScreenShardProvider for MiningShardProvider<'_> {
                 security_count: row.security_count,
                 coverage_ratio: row.coverage_ratio,
                 encoding: FingerprintEncoding::Zlib,
+                expanded_len,
+                blob_sha256,
                 data,
             };
             wire.expanded_len()?;

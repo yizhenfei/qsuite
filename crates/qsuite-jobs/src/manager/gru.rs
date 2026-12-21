@@ -2,8 +2,8 @@ use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_factor_store::{CreateGruMiningRunInput, GruMiningRunRecord as Run};
 use qsuite_factor_types::gru::{
-    DevicePreference, GruGate1Config, GruGate2Config, GruMineConfig, GruMineEvalConfig,
-    GruSearchConfig, GruTrainConfig, GruWalkForwardConfig,
+    DedupGateConfig, DevicePreference, GruMineConfig, GruMineEvalConfig, GruSearchConfig,
+    GruTrainConfig, GruWalkForwardConfig, QualityGateConfig,
 };
 use qsuite_research::gru::{self, RunConfig};
 use sha2::{Digest, Sha256};
@@ -78,10 +78,10 @@ struct MineInput {
     eval: EvalOptions,
     search: GruSearchConfig,
     walk_forward: GruWalkForwardConfig,
-    #[serde(default, alias = "quality_gate")]
-    gate1: GruGate1Config,
-    #[serde(default, alias = "dedup_gate")]
-    gate2: GruGate2Config,
+    #[serde(default)]
+    quality_gate: QualityGateConfig,
+    #[serde(default)]
+    dedup_gate: DedupGateConfig,
 }
 
 impl MineInput {
@@ -104,8 +104,8 @@ impl MineInput {
             },
             search: self.search,
             walk_forward: self.walk_forward,
-            gate1: self.gate1,
-            gate2: self.gate2,
+            quality_gate: self.quality_gate,
+            dedup_gate: self.dedup_gate,
         }
     }
 }

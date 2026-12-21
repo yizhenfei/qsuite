@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::combine::{CombineConfig, display_serde};
 pub use crate::combine::{FeaturePreprocess, LabelMode, WindowMode};
 use crate::eval::{EvalConfig, ExecPriceMode, NeutralizeMode, UniverseSpec};
-pub use crate::gate::{DedupGateConfig as GruGate2Config, QualityGateConfig as GruGate1Config};
+pub use crate::gate::{DedupGateConfig, QualityGateConfig};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GruTypeError {
@@ -644,10 +644,10 @@ pub struct GruMineConfig {
     pub eval: GruMineEvalConfig,
     pub walk_forward: GruWalkForwardConfig,
     pub search: GruSearchConfig,
-    #[serde(default, alias = "quality_gate")]
-    pub gate1: GruGate1Config,
-    #[serde(default, alias = "dedup_gate")]
-    pub gate2: GruGate2Config,
+    #[serde(default)]
+    pub quality_gate: QualityGateConfig,
+    #[serde(default)]
+    pub dedup_gate: DedupGateConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -821,8 +821,8 @@ impl GruMineConfig {
                 "search.extra_factors must be nonempty names or IDs",
             ),
         ])?;
-        self.gate1.validate().map_err(invalid)?;
-        self.gate2.validate().map_err(invalid)?;
+        self.quality_gate.validate().map_err(invalid)?;
+        self.dedup_gate.validate().map_err(invalid)?;
         self.space_size()?;
         for (dimension, length) in lengths.into_iter().enumerate() {
             for choice in 0..length {
@@ -969,6 +969,41 @@ fn validate_fields(fields: &[(bool, &str)]) -> Result<(), GruTypeError> {
     }
 }
 
+pub fn check_legacy_gru_toml_keys(table: &toml::Table) -> Result<(), String> {
+    for (old, new) in [("gate1", "quality_gate"), ("gate2", "dedup_gate")] {
+        if table.contains_key(old) {
+            return Err(format!(
+                "legacy GRU section [{old}] has been replaced by [{new}]"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn upgrade_gru_toml(raw: &str) -> Result<crate::gate::UpgradeTomlOutcome, String> {
+    let mut table: toml::Table =
+        toml::from_str(raw).map_err(|e| format!("invalid GRU TOML: {}", e.message()))?;
+    let mut renamed_sections = Vec::new();
+    for (old, new) in [("gate1", "quality_gate"), ("gate2", "dedup_gate")] {
+        if crate::gate::rename_toml_section_strict(&mut table, old, new)? {
+            renamed_sections.push((old.to_owned(), new.to_owned()));
+        }
+    }
+    let changed = !renamed_sections.is_empty();
+    let upgraded_toml = if changed {
+        toml::to_string(&table)
+            .map_err(|e| format!("failed to serialize upgraded GRU TOML: {e}"))?
+    } else {
+        raw.to_owned()
+    };
+    Ok(crate::gate::UpgradeTomlOutcome {
+        toml: upgraded_toml,
+        changed,
+        renamed_sections,
+        removed_keys: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1016,11 +1051,11 @@ days_per_batch = 4
 seeds_groups = [[42, 43], [44]]
 extra_factors = ["mom"]
 
-[gate1]
+[quality_gate]
 min_ic_periods = 60
 max_two_sided_turnover = 1.5
 
-[gate2]
+[dedup_gate]
 max_abs_rank_corr = 0.70
 sample_days = 60
 "#;
@@ -1033,8 +1068,8 @@ sample_days = 60
         assert!(eval.quantiles);
         assert_eq!(eval.resolved_benchmark().to_string(), "000852.SH");
         assert_eq!(cfg.search.extra_factors, ["mom"]);
-        assert_eq!(cfg.gate1.min_ic_periods, 60);
-        assert_eq!(cfg.gate2.coarse_margin.to_bits(), 0.1_f64.to_bits());
+        assert_eq!(cfg.quality_gate.min_ic_periods, 60);
+        assert_eq!(cfg.dedup_gate.coarse_margin.to_bits(), 0.1_f64.to_bits());
         for (before, after) in [
             ("sample_days = 60", "sample_days = 0"),
             ("min_list_days = 60", "min_list_days = -1"),

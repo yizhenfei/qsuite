@@ -2,7 +2,6 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use chrono::Utc;
@@ -32,7 +31,7 @@ use crate::manifest::{
     hash_and_size_file, immutable_rel_path, manifest_id_of_bytes, normalize_manifest_id,
 };
 use crate::market_gc::{
-    archive_previous_manifest, gc_legacy, optional_metadata, resolve_local_manifest_bytes,
+    archive_previous_manifest, optional_metadata, resolve_local_manifest_bytes,
     validate_publish_references,
 };
 use crate::{
@@ -65,13 +64,6 @@ pub const LOGS_DIR: &str = "logs";
 pub const STAGING_DIR: &str = ".staging";
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Summary of files reclaimed by [`DataStore::gc`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LegacyGcReport {
-    pub removed_files: usize,
-    pub reclaimed_bytes: u64,
-}
 
 /// Result of resolving a content-addressed market file.
 #[derive(Debug)]
@@ -1364,11 +1356,6 @@ impl DataStore {
             }
             Ok(())
         })
-    }
-
-    /// Reclaims unreferenced immutable Parquet files and stale `.staging/` runs older than `min_age`.
-    pub fn gc(&self, min_age: Duration) -> Result<LegacyGcReport, StoreError> {
-        gc_legacy(self, min_age)
     }
 }
 

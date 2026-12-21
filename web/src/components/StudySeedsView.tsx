@@ -170,7 +170,7 @@ export default function StudySeedsView({
               <th scope="col">任务</th>
               <th scope="col">状态 / 阶段</th>
               <th scope="col">同步进度</th>
-              <th className="numeric" scope="col">新增入池</th>
+              <th className="numeric" scope="col">新增同步</th>
               <th className="numeric" scope="col">操作</th>
             </tr>
           </thead>
@@ -227,8 +227,8 @@ export default function StudySeedsView({
                     {prog.sub && <div className="mono muted">{prog.sub}</div>}
                   </td>
                   <td className="numeric">
-                    <div className={`mono ${run.accepted_count > 0 ? 'green strong' : 'muted'}`}>
-                      +{run.accepted_count}
+                    <div className={`mono ${run.synced_count > 0 ? 'green strong' : 'muted'}`}>
+                      +{run.synced_count}
                     </div>
                     {run.already_in_study_count > 0 && (
                       <div className="mono muted">已存在 {run.already_in_study_count}</div>

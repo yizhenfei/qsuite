@@ -144,8 +144,24 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
     );
     let orphan = store.data_dir().join("orphan.parquet");
     fs::copy(&prior_calendar_path, &orphan).unwrap();
+    let older_than_24h = std::time::SystemTime::from(now()) - Duration::from_secs(25 * 3600);
+    fs::File::open(&orphan)
+        .unwrap()
+        .set_modified(older_than_24h)
+        .unwrap();
     assert!(
-        run(&["gc", "--min-age-secs", "0"])
+        run_with_client(
+            cli(root.path(), &["gc", "--min-age-secs", "0"]),
+            now(),
+            &client,
+            &mut Vec::new()
+        )
+        .unwrap_err()
+        .contains("86400")
+    );
+    assert!(orphan.is_file());
+    assert!(
+        run(&["gc"])
             .split_whitespace()
             .any(|s| s == "removed_files=1")
     );
@@ -167,20 +183,19 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
     let mut passed = Vec::new();
     for entry in fs::read_dir(store.logs_dir()).unwrap() {
         let path = entry.unwrap().path();
-        assert_eq!(path.extension().unwrap(), "jsonl");
-        let log = fs::read_to_string(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.ends_with(".jsonl") && !name.ends_with(".jsonl.gz") {
+            continue;
+        }
+        let log = qsuite_ingest::read_audit_log_text(&path).unwrap();
         let start = log.lines().next().unwrap();
         let finish = log.lines().last().unwrap();
         assert!(start.contains("\"run_started\"") && finish.contains("\"run_finished\""));
-        let command = path
-            .file_stem()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .rsplit('_')
-            .next()
-            .unwrap()
-            .to_owned();
+        let stem = name
+            .strip_suffix(".jsonl.gz")
+            .or_else(|| name.strip_suffix(".jsonl"))
+            .unwrap();
+        let command = stem.rsplit('_').next().unwrap().to_owned();
         if finish.contains("\"ok\":true") {
             passed.push(command);
         } else {

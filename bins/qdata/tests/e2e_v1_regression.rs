@@ -396,13 +396,22 @@ fn offline_v1_lifecycle() {
     let prior_calendar = store.root().join(prior_calendar);
     let orphan = store.data_dir().join("orphan.parquet");
     std::fs::copy(&prior_calendar, &orphan).unwrap();
-    run(&["gc", "--min-age-secs", "0"]);
+    std::fs::File::open(&orphan)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    run(&["gc"]);
     assert!(prior_calendar.is_file());
     assert!(!orphan.exists());
     run(&["verify"]);
     let mut events = vec![];
     for file in std::fs::read_dir(store.logs_dir()).unwrap() {
-        let log = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if !name.ends_with(".jsonl") && !name.ends_with(".jsonl.gz") {
+            continue;
+        }
+        let log = qsuite_ingest::read_audit_log_text(&path).unwrap();
         let rows: Vec<serde_json::Value> = log
             .lines()
             .map(|s| serde_json::from_str(s).unwrap())

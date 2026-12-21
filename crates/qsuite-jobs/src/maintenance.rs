@@ -296,11 +296,22 @@ impl StorageMaintenanceWorker {
             tracing::info!(path = %path.display(), "market Parquet GC skipped (read-only market)");
             return None;
         }
-        qsuite_store::gc_unreferenced_parquet_locked(
+        let now = std::time::SystemTime::now();
+        let gc_res = qsuite_store::execute_market_gc_coordinated(
             path,
-            self.settings.market_snapshots_keep,
-            MARKET_GC_MIN_AGE,
-            || -> std::result::Result<std::collections::HashSet<String>, qsuite_store::StoreError> {
+            qsuite_store::MarketGcConfig {
+                keep_history: self.settings.market_snapshots_keep,
+                min_age: MARKET_GC_MIN_AGE,
+            },
+            now,
+            || -> std::result::Result<
+                (
+                    std::collections::HashSet<String>,
+                    std::sync::MutexGuard<'_, ()>,
+                ),
+                qsuite_store::StoreError,
+            > {
+                let guard = self.manager.lock_market_pin_coord();
                 let mut pins = {
                     let db = self.manager.db_pool().read();
                     let tx = db.unchecked_transaction().map_err(|e| {
@@ -317,16 +328,33 @@ impl StorageMaintenanceWorker {
                     )?
                 };
                 pins.extend(self.manager.active_pinned_manifests());
-                Ok(pins)
+                Ok((pins, guard))
             },
-        )
-        .err()
-        .map(|error| {
-            format!(
+        );
+        if let Err(error) = gc_res {
+            return Some(format!(
                 "Market snapshot maintenance failed at {}: {error}",
                 path.display()
-            )
-        })
+            ));
+        }
+        let archive = qsuite_storage::archive::ArchiveStore::new(&layout.backup_dir);
+        match qsuite_store::reclaim_archived_raw_and_logs_batch(
+            path,
+            Utc::now(),
+            Some(&archive),
+            256,
+            false,
+        ) {
+            Ok(report) => {
+                for warning in report.warnings {
+                    tracing::warn!(%warning, "online archive reclamation warning");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "online archive reclamation failed");
+            }
+        }
+        None
     }
 }
 
@@ -593,6 +621,9 @@ fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<(
             }
         }
     }
+    keep.extend(
+        qsuite_storage::archive::ArchiveStore::new(&layout.backup_dir).referenced_blob_hashes()?,
+    );
     qsuite_storage::blobs::gc_unreferenced_blobs(
         &layout.backup_blobs_dir(),
         &keep,

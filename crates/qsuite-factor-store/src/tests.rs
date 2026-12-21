@@ -1,12 +1,20 @@
 use super::*;
+use std::path::Path;
 
-fn populated_v8() -> (Fixture, Connection) {
-    let f = Fixture::empty();
-    let db = legacy_db(&f, 8);
+struct DirGuard(PathBuf);
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn populated_v8() -> (DirGuard, Connection) {
+    let dir = Fixture::empty_dir();
+    let db = legacy_db_at(&dir, 8);
     db.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,status,status_note,source,created_at,updated_at,canonical_hash) VALUES(7,'expr','formula','h','accepted','keep','llm','old','new','h');
  INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
  VALUES(11,7,'hash','d','s','e',1,'all-stock','000905.SH',30,'market','vwap',0,0,1,1,'{}',1,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}','d');").unwrap();
-    (f, db)
+    (DirGuard(dir), db)
 }
 
 #[test]
@@ -77,15 +85,19 @@ impl Fixture {
         seed_test_study(&fixture.store, "test", false);
         fixture
     }
-    fn empty() -> Self {
+    fn empty_dir() -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        std::env::temp_dir().join(format!(
             "qsuite-factor-store-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        ))
+    }
+    fn empty() -> Self {
+        let dir = Self::empty_dir();
+        std::fs::create_dir_all(&dir).unwrap();
         Self {
-            store: FactorStore::open_cli_default(dir.join("factors.db")),
+            store: FactorStore::open_pool_default(dir.join("factors.db")).unwrap(),
             dir,
         }
     }
@@ -202,7 +214,18 @@ fn factor_version(conn: &Connection) -> i32 {
 }
 
 #[test]
-fn lazy_creation_and_version_checks() {
+fn read_only_missing_db_never_creates_file_and_open_pool_validates_schema() {
+    let missing_dir = Fixture::empty_dir();
+    assert!(
+        FactorStore::open_read_only_if_exists(
+            missing_dir.join("factors.db"),
+            &qsuite_storage::sqlite::SqliteConfig::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(!missing_dir.exists());
+
     let fixture = Fixture::empty();
     let s = &fixture.store;
     assert!(s.list_factors(&Default::default()).unwrap().is_empty());
@@ -215,6 +238,11 @@ fn lazy_creation_and_version_checks() {
     assert!(s.find_factor_by_hash("unknown").unwrap().is_none());
     assert!(matches!(
         s.get_factor("1"),
+        Err(FactorStoreError::StudyNotFound(_))
+    ));
+    seed_test_study(s, "test", false);
+    assert!(matches!(
+        s.get_factor("1"),
         Err(FactorStoreError::NotFound(_))
     ));
     assert!(matches!(
@@ -225,8 +253,6 @@ fn lazy_creation_and_version_checks() {
         status(s, "1", FactorStatus::Rejected),
         Err(FactorStoreError::NotFound(_))
     ));
-    assert!(!fixture.dir.exists());
-    seed_test_study(s, "test", false);
     create(s, "a", "close", &[]).unwrap();
     let conn = Connection::open(s.path()).unwrap();
     assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
@@ -270,8 +296,8 @@ fn lazy_creation_and_version_checks() {
     )
     .unwrap();
     for error in [
-        s.get_factor("a").unwrap_err(),
-        status(s, "a", FactorStatus::Rejected).unwrap_err(),
+        FactorStore::open_read_only_if_exists(s.path(), &Default::default()).unwrap_err(),
+        FactorStore::open_pool_default(s.path()).unwrap_err(),
     ] {
         assert_eq!(error.exit_code(), 3);
         assert!(matches!(
@@ -288,8 +314,8 @@ fn lazy_creation_and_version_checks() {
     )
     .unwrap();
     for error in [
-        s.get_factor("a").unwrap_err(),
-        status(s, "a", FactorStatus::Rejected).unwrap_err(),
+        FactorStore::open_read_only_if_exists(s.path(), &Default::default()).unwrap_err(),
+        FactorStore::open_pool_default(s.path()).unwrap_err(),
     ] {
         assert_eq!(error.exit_code(), 3);
         assert_eq!(
@@ -335,10 +361,10 @@ fn assert_fingerprint_eq(actual: &FactorFingerprint, expected: &FactorFingerprin
 
 #[test]
 fn baselined_v1_preserves_factors_during_migration() {
-    let fixture = Fixture::empty();
-    let s = &fixture.store;
-    std::fs::create_dir_all(&fixture.dir).unwrap();
-    let mut conn = Connection::open(s.path()).unwrap();
+    let dir = Fixture::empty_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("factors.db");
+    let mut conn = Connection::open(&db_path).unwrap();
     conn.execute_batch(include_str!("schema.sql")).unwrap();
     conn.execute_batch(
         "INSERT INTO factors (id, name, expr_toml, expr_hash, status, source, created_at, updated_at)
@@ -351,13 +377,18 @@ fn baselined_v1_preserves_factors_during_migration() {
     .unwrap();
 
     assert!(matches!(
-        s.list_factors(&ListFactorsQuery::default()),
+        FactorStore::open_read_only_if_exists(&db_path, &Default::default()),
         Err(FactorStoreError::Storage(message)) if message.contains("Record a migration baseline")
     ));
 
     record_baseline(&mut conn, "factor", FACTOR_MIGRATIONS, 1).unwrap();
     assert_eq!(factor_version(&conn), 1);
 
+    let fixture = Fixture {
+        store: FactorStore::open_pool_default(&db_path).unwrap(),
+        dir,
+    };
+    let s = &fixture.store;
     let legacy = s.get_factor("legacy").unwrap();
     assert_eq!(legacy.id, 7);
     assert_eq!(legacy.status, FactorStatus::Accepted);
@@ -450,19 +481,37 @@ fn fingerprints_round_trip_update_and_filter() {
 fn curation_prepares_blobs_before_writer_and_reuses_them_after_contention() {
     let f = Fixture::new();
     let id = create_accepted(&f.store, "first", "close").id;
-    let store = FactorStore::open_cli_lazy(
+    let store = FactorStore::open_pool(
         f.store.path(),
         &qsuite_storage::sqlite::SqliteConfig {
             busy_timeout_ms: 0,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let options = CurateOptions::default();
     let mut run = store.prepare_curation_run(&options, None).unwrap();
     let fp = fingerprint("batch");
     let sha = FactorStore::prepare_fingerprint_blob_in(&f.dir.join("expected"), &fp).unwrap();
+    let blob_bytes =
+        std::fs::read(qsuite_storage::blobs::blob_path(&f.dir.join("expected"), &sha).unwrap())
+            .unwrap();
+    let compressed = qsuite_factor_types::eval::CompressedFingerprint {
+        fp_config_hash: fp.fp_config_hash,
+        data_latest_date: fp.data_latest_date,
+        start_date: fp.start_date,
+        end_date: fp.end_date,
+        universe: fp.universe,
+        neutralize: fp.neutralize,
+        sample_days: fp.sample_days,
+        security_count: fp.security_count,
+        coverage_ratio: fp.coverage_ratio,
+        expanded_len: fp.data.len(),
+        blob_sha256: sha.clone(),
+        blob_bytes,
+    };
     let path = qsuite_storage::blobs::blob_path(&store.blobs_dir(), &sha).unwrap();
-    let pending = std::collections::BTreeMap::from([(id, fp)]);
+    let pending = std::collections::BTreeMap::from([(id, compressed)]);
     let mut commit = |session: &mut curation::ResearchSession| {
         session.commit_curation_batch(
             &mut run,
@@ -1034,6 +1083,13 @@ fn lists_factors_by_timestamp_and_filters_by_source_and_since() {
 
 #[test]
 fn factor_page_handles_missing_and_empty_databases() {
+    let missing = Fixture::empty_dir();
+    assert!(
+        FactorStore::open_read_only_if_exists(missing.join("factors.db"), &Default::default())
+            .unwrap()
+            .is_none()
+    );
+    assert!(!missing.exists());
     let fixture = Fixture::empty();
     let store = &fixture.store;
     let check_empty = || {
@@ -1045,12 +1101,6 @@ fn factor_page_handles_missing_and_empty_databases() {
         assert!(page.universes.is_empty());
         assert_eq!(page.status_counts, FactorStatusCounts::default());
     };
-    check_empty();
-    assert!(!store.path().exists());
-    std::fs::create_dir_all(&fixture.dir).unwrap();
-    let mut conn = Connection::open(store.path()).unwrap();
-    check_empty();
-    migrate_factor_namespace(&mut conn).unwrap();
     check_empty();
 }
 
@@ -1100,8 +1150,8 @@ fn v7_backfills_only_llm_factors_from_the_earliest_attempt() {
          (2,'b','hash2','draft','manual','start','end'),
          (3,'c','hash3','draft','llm','start','end');
          INSERT INTO mining_runs (id,model,endpoint,config_hash,config_toml,status,started_at,updated_at) VALUES
-         (1,'later','endpoint','hash','config','completed','start','end'),
-         (2,'glm-5.4','endpoint','hash','config','completed','start','end');
+         (1,'later','endpoint','hash','','completed','start','end'),
+         (2,'glm-5.4','endpoint','hash','','completed','start','end');
          INSERT INTO mining_attempts (id,run_id,round_no,candidate_index,factor_id,raw_expr_toml,outcome,diagnostic_json,created_at) VALUES
          (1,2,1,0,1,'a','accepted','{}','start'),
          (2,1,1,0,1,'a','hash_dup','{}','end'),
@@ -1324,6 +1374,16 @@ fn update_factor_edits_and_clears_metadata_and_validates_changes() {
 
 #[test]
 fn rejects_invalid_since_without_a_database() {
+    let dir = Fixture::empty_dir();
+    assert!(
+        FactorStore::open_read_only_if_exists(
+            dir.join("factors.db"),
+            &qsuite_storage::sqlite::SqliteConfig::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(!dir.exists());
     let fixture = Fixture::empty();
     for since in [
         "",
@@ -1341,14 +1401,12 @@ fn rejects_invalid_since_without_a_database() {
             "{since:?}: {result:?}"
         );
     }
-    assert!(!fixture.dir.exists());
 }
 
 #[test]
 fn v2_migrates_and_persists_mining_audit() {
-    let fixture = Fixture::empty();
-    let store = &fixture.store;
-    let conn = legacy_db(&fixture, 2);
+    let dir = Fixture::empty_dir();
+    let conn = legacy_db_at(&dir, 2);
     conn.execute_batch("INSERT INTO factors(id,name,expr_toml,expr_hash,status,source,created_at,updated_at) VALUES(1,'legacy','expr','hash','accepted','manual','start','end');").unwrap();
     let fp = fingerprint("config");
     use std::io::Write;
@@ -1372,6 +1430,9 @@ fn v2_migrates_and_persists_mining_audit() {
         ],
     )
     .unwrap();
+    let store = FactorStore::open_pool_default(dir.join("factors.db")).unwrap();
+    let fixture = Fixture { dir, store };
+    let store = &fixture.store;
     let legacy = store.get_factor("legacy").unwrap();
     let check_fingerprint = || {
         let rows = store.list_accepted_fingerprints("config").unwrap();
@@ -1465,17 +1526,17 @@ fn migrates_v4_and_archives_lgbm_factor() {
         CombineConfig, CombineFactorMeta, CombineReport, FeatureImportanceRow, FoldSummary,
     };
 
-    let fixture = Fixture::empty();
-    let store = &fixture.store;
-    let query = ListFactorsQuery {
-        kind: Some(FactorKind::Lgbm),
-        ..Default::default()
-    };
-    assert!(store.list_factors(&query).unwrap().is_empty());
-    assert!(!fixture.dir.exists());
+    let dir = Fixture::empty_dir();
+    let db_path = dir.join("factors.db");
+    assert!(
+        FactorStore::open_read_only_if_exists(&db_path, &Default::default())
+            .unwrap()
+            .is_none()
+    );
+    assert!(!dir.exists());
 
-    std::fs::create_dir_all(&fixture.dir).unwrap();
-    let mut conn = Connection::open(store.path()).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut conn = Connection::open(&db_path).unwrap();
     qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..4]).unwrap();
     conn.execute(
         "INSERT INTO factors (id, name, expr_toml, expr_hash, status, source, created_at, updated_at)
@@ -1491,6 +1552,15 @@ fn migrates_v4_and_archives_lgbm_factor() {
     )
     .unwrap();
     assert_eq!(factor_version(&conn), 4);
+    let fixture = Fixture {
+        store: FactorStore::open_pool_default(&db_path).unwrap(),
+        dir,
+    };
+    let store = &fixture.store;
+    let query = ListFactorsQuery {
+        kind: Some(FactorKind::Lgbm),
+        ..Default::default()
+    };
 
     let legacy = store.get_factor("legacy").unwrap();
     assert_eq!(legacy.kind, FactorKind::Expr);
@@ -1710,9 +1780,8 @@ fn mining_run(store: &FactorStore) -> i64 {
 
 #[test]
 fn v3_migration_preserves_runs_with_empty_conversations() {
-    let fixture = Fixture::empty();
-    let store = &fixture.store;
-    let conn = legacy_db(&fixture, 3);
+    let dir = Fixture::empty_dir();
+    let conn = legacy_db_at(&dir, 3);
     conn.execute_batch("INSERT INTO mining_runs (id,model,endpoint,config_hash,config_toml,status,started_at,updated_at) VALUES(1,'mock','http://localhost','hash','','running','start','end');").unwrap();
     let run_id = 1;
     let run = MiningRunRecord {
@@ -1732,6 +1801,9 @@ fn v3_migration_preserves_runs_with_empty_conversations() {
         completion_tokens: 0,
     };
     assert_eq!(factor_version(&conn), 3);
+    let store = FactorStore::open_pool_default(dir.join("factors.db")).unwrap();
+    let fixture = Fixture { dir, store };
+    let store = &fixture.store;
     assert!(store.list_mining_messages(run_id).unwrap().is_empty());
     assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
     assert_eq!(store.get_mining_run(run_id).unwrap(), run);
@@ -1742,7 +1814,6 @@ fn mining_messages_round_trip_by_sequence_then_id() {
     let fixture = Fixture::empty();
     let store = &fixture.store;
     assert!(store.list_mining_messages(1).unwrap().is_empty());
-    assert!(!store.path().exists());
     seed_test_study(store, "test", false);
     let run_id = mining_run(store);
     let other_run = mining_run(store);
@@ -1816,7 +1887,6 @@ fn recent_mining_attempts_selects_distinct_rounds_by_latest_attempt() {
     let fixture = Fixture::empty();
     let store = &fixture.store;
     assert!(store.list_recent_mining_attempts(2).unwrap().is_empty());
-    assert!(!store.path().exists());
     seed_test_study(store, "test", false);
     let first_run = mining_run(store);
     let second_run = mining_run(store);
@@ -1867,7 +1937,6 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
     let fixture = Fixture::empty();
     let store = &fixture.store;
     assert!(store.list_frequent_rejected_factors(2).unwrap().is_empty());
-    assert!(!store.path().exists());
     seed_test_study(store, "test", false);
     let run_id = mining_run(store);
     let create = |expr, source, new_status| {
@@ -2115,11 +2184,8 @@ fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
     use qsuite_factor::{FactorSpec, check_factor};
     use qsuite_storage::sqlite::migrate;
     for raw in [false, true] {
-        let fixture = Fixture::empty();
-        std::fs::create_dir_all(&fixture.dir).unwrap();
-        let store = &fixture.store;
-        let mut db = Connection::open(store.path()).unwrap();
-        migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..7]).unwrap();
+        let dir = Fixture::empty_dir();
+        let mut db = legacy_db_at(&dir, 7);
         let a = "[steps]\noutput='ts_corr(close, volume, 3)'";
         let b = "[steps]\noutput='ts_corr(volume, close, 3)'";
         let check = |raw| check_factor(&FactorSpec::parse_toml(raw).unwrap()).unwrap();
@@ -2134,7 +2200,7 @@ fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
             (4,'[','legacy','expr','draft','manual','a','b')",
             [a, &ca.expr_hash, b, &cb.expr_hash]).unwrap();
         db.execute_batch("INSERT INTO mining_runs (id,model,endpoint,config_hash,config_toml,status,started_at,updated_at)
-            VALUES (1,'model','endpoint','hash','config','completed','a','b');").unwrap();
+            VALUES (1,'model','endpoint','hash','','completed','a','b');").unwrap();
         db.execute("INSERT INTO mining_attempts (run_id,round_no,candidate_index,expr_hash,raw_expr_toml,outcome,diagnostic_json,created_at) VALUES
             (1,1,0,?1,?2,'quality_failed','{}','a'),
             (1,1,1,'fallback','[','complexity_exceeded','{}','a'),
@@ -2144,6 +2210,11 @@ fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
         } else {
             migrate_factor_schema(&mut db).unwrap();
         }
+        let fixture = Fixture {
+            store: FactorStore::open_pool_default(dir.join("factors.db")).unwrap(),
+            dir,
+        };
+        let store = &fixture.store;
         let history = store
             .lookup_canonical_history(&[&ca.canonical_hash])
             .unwrap();
@@ -2170,9 +2241,9 @@ fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
         assert!(store.list_frequent_rejected_factors(10).unwrap().is_empty());
     }
 }
-fn legacy_db(fixture: &Fixture, version: usize) -> Connection {
-    std::fs::create_dir_all(&fixture.dir).unwrap();
-    let mut db = Connection::open(fixture.store.path()).unwrap();
+fn legacy_db_at(dir: &Path, version: usize) -> Connection {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut db = Connection::open(dir.join("factors.db")).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     qsuite_storage::sqlite::migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..version]).unwrap();
     db
@@ -2244,10 +2315,14 @@ fn assert_fk(db: &Connection) {
 #[test]
 fn templates_on_fresh_install_and_empty_v7() {
     for migrate in [false, true] {
-        let f = Fixture::empty();
+        let dir = Fixture::empty_dir();
         if migrate {
-            legacy_db(&f, 7);
+            legacy_db_at(&dir, 7);
+        } else {
+            std::fs::create_dir_all(&dir).unwrap();
         }
+        let store = FactorStore::open_pool_default(dir.join("factors.db")).unwrap();
+        let f = Fixture { dir, store };
         let s = &f.store;
         let templates = s.list_study_templates().unwrap();
         assert_eq!(templates.len(), 4);
@@ -2291,11 +2366,13 @@ fn templates_on_fresh_install_and_empty_v7() {
 
 #[test]
 fn populated_v8_preserves_hash_and_backfills_missing_hash() {
-    let f = Fixture::empty();
-    let db = legacy_db(&f, 8);
+    let dir = Fixture::empty_dir();
+    let db = legacy_db_at(&dir, 8);
     db.execute_batch("INSERT INTO factors(id,expr_toml,expr_hash,canonical_hash,status,source,created_at,updated_at) VALUES
     (7,'formula','h','canonical','accepted','llm','old','new'),
     (8,'[','fallback',NULL,'draft','manual','old','new');").unwrap();
+    let store = FactorStore::open_pool_default(dir.join("factors.db")).unwrap();
+    let f = Fixture { dir, store };
     let study = f.store.resolve_study(None).unwrap();
     assert_eq!(study.name, "legacy_baseline");
     assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
@@ -2309,11 +2386,11 @@ fn populated_v8_preserves_hash_and_backfills_missing_hash() {
     assert_fk(&db);
 }
 
-fn migrate_legacy_model_fixture(f: &Fixture, db: &mut Connection) {
+fn migrate_legacy_model_fixture(dir: &Path, db: &mut Connection) {
     use sha2::{Digest, Sha256};
 
-    let legacy = f.dir.join("artifacts/models");
-    let blobs = f.dir.join("blobs");
+    let legacy = dir.join("artifacts/models");
+    let blobs = dir.join("blobs");
     let text = b"tree\nversion=v4\n";
     std::fs::create_dir_all(legacy.join("combo")).unwrap();
     std::fs::write(legacy.join("combo/fold_0.txt"), text).unwrap();
@@ -2335,8 +2412,8 @@ fn migrate_legacy_model_fixture(f: &Fixture, db: &mut Connection) {
 
 #[test]
 fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
-    let f = Fixture::empty();
-    let mut db = legacy_db(&f, 7);
+    let dir = Fixture::empty_dir();
+    let mut db = legacy_db_at(&dir, 7);
     db.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,status,status_note,source,created_at,updated_at) VALUES
  (7,'expr','formula','h','accepted','keep','llm','old','new'),
  (9,'lgbm','','combo','rejected','drop','manual','old','new'),
@@ -2344,13 +2421,17 @@ fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
  INSERT INTO factor_parents VALUES(9,7);
  INSERT INTO factor_lgbm_specs VALUES(9,'all-stock','000300.SH',30,'2020-01-01','2021-01-01','{}','[]','[]','[]','[]',123);
  INSERT INTO factor_fingerprints VALUES(4,7,'fp','d','s','e','u','sector',1,1,1,X'02','created');
- INSERT INTO mining_runs(id,model,endpoint,config_hash,config_toml,status,started_at,updated_at) VALUES(5,'m','e','h','t','completed','s','e');
+ INSERT INTO mining_runs(id,model,endpoint,config_hash,config_toml,status,started_at,updated_at) VALUES(5,'m','e','h','','completed','s','e');
  INSERT INTO mining_attempts VALUES(6,5,1,1,7,'h','idea','raw',0,'accepted','{}','created');
  INSERT INTO mining_messages(id,run_id,round_no,seq,role,content,created_at) VALUES(8,5,1,1,'user','msg','created');
  WITH data(id,fid,u,d) AS (VALUES(11,7,'all-etf','2019-01-01'),(12,7,'all-etf','2020-01-01'),(13,7,'all-etf','2021-01-01'),(14,7,'all-stock','2022-01-01'),(15,9,'all-stock','2023-01-01'))
  INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
  SELECT id,fid,id,d,d,d,1,u,'000905.SH',30,'market','vwap',0,0,1,1,'{}',1,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}',d FROM data;").unwrap();
-    migrate_legacy_model_fixture(&f, &mut db);
+    migrate_legacy_model_fixture(&dir, &mut db);
+    let f = Fixture {
+        store: FactorStore::open_pool_default(dir.join("factors.db")).unwrap(),
+        dir,
+    };
     let fp_hashes = active_fingerprint_blob_hashes_in(&db).unwrap();
     assert_eq!(fp_hashes.len(), 1);
     assert_eq!(
@@ -2936,12 +3017,16 @@ fn seed_run_cancellation_survives_late_failure_and_study_transitions() {
 
 #[test]
 fn v12_preserves_model_specs_and_allows_queued_runs() {
-    let f = Fixture::empty();
-    let mut db = legacy_db(&f, 11);
+    let dir = Fixture::empty_dir();
+    let mut db = legacy_db_at(&dir, 11);
     db.execute_batch("INSERT INTO factors(id,name,expr_toml,expr_hash,kind,source,created_at,updated_at) VALUES(1,'old','','old','lgbm','manual','d','d');
  INSERT INTO factor_lgbm_specs VALUES(1,'all-stock','000300.SH',30,'s','e','{}','[]','[]','[]','[]',17);").unwrap();
-    migrate_legacy_model_fixture(&f, &mut db);
+    migrate_legacy_model_fixture(&dir, &mut db);
     migrate_factor_schema(&mut db).unwrap();
+    let _f = Fixture {
+        store: FactorStore::open_pool_default(dir.join("factors.db")).unwrap(),
+        dir,
+    };
     assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert_eq!(
         db.query_row(
@@ -3206,8 +3291,8 @@ fn study_changes_and_seed_cancellation_roll_back_together() {
 
 #[test]
 fn v13_backfills_only_completed_accepted_expression_members() {
-    let f = Fixture::empty();
-    let mut db = legacy_db(&f, 12);
+    let dir = Fixture::empty_dir();
+    let mut db = legacy_db_at(&dir, 12);
     db.execute_batch(r#"
  INSERT INTO studies(id,name,universe,benchmark,neutralize,exec_price,created_at,updated_at) VALUES(1,'study','all-stock','index','sector','open','d','d');
  INSERT INTO factors(id,kind,expr_toml,expr_hash,source,canonical_hash,created_at,updated_at)
@@ -3219,6 +3304,10 @@ fn v13_backfills_only_completed_accepted_expression_members() {
  (1,1,'completed','{}','{"accepted_factor_ids":[2]}','d','d');
  "#).unwrap();
     migrate_factor_schema(&mut db).unwrap();
+    let _f = Fixture {
+        store: FactorStore::open_pool_default(dir.join("factors.db")).unwrap(),
+        dir,
+    };
     assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert_eq!(
         db.query_row("SELECT count(*) FROM study_seed_runs", [], |r| r
@@ -3724,7 +3813,8 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), text);
     assert_eq!(
-        FactorStore::open_cli_default(db_path)
+        FactorStore::open_pool_default(db_path)
+            .unwrap()
             .active_model_blob_hashes()
             .unwrap(),
         std::collections::BTreeSet::from([sha])
@@ -4131,8 +4221,9 @@ fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
 
-    let f = Fixture::empty();
-    let mut db = legacy_db(&f, 8);
+    let dir = Fixture::empty_dir();
+    let db_path = dir.join("factors.db");
+    let mut db = legacy_db_at(&dir, 8);
     db.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,status,source,created_at,updated_at,canonical_hash)
         VALUES(7,'expr','formula','h','accepted','manual','old','new','h')").unwrap();
     qsuite_storage::sqlite::migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..15]).unwrap();
@@ -4162,10 +4253,14 @@ fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
         db.prepare("SELECT blob_sha256 FROM factor_fingerprints")
             .is_err()
     );
-    let size = || std::fs::metadata(f.store.path()).unwrap().len();
+    let size = || std::fs::metadata(&db_path).unwrap().len();
     let before = size();
     migrate_factor_namespace(&mut db).unwrap();
     assert!(size() < before / 2);
+    let f = Fixture {
+        store: FactorStore::open_pool_default(db_path.clone()).unwrap(),
+        dir,
+    };
     assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert!(
         db.prepare("SELECT fingerprint_blob FROM factor_fingerprints")
@@ -5071,8 +5166,12 @@ fn standalone_migrate_factor_schema_rejects_partial_shared_upgrade() {
 
 #[test]
 fn migration_v19_tracks_accepted_expr_generation_and_caches_legacy_warmup() {
-    let fixture = Fixture::empty();
-    let _legacy = legacy_db(&fixture, 12);
+    let dir = Fixture::empty_dir();
+    let _legacy = legacy_db_at(&dir, 12);
+    let fixture = Fixture {
+        store: FactorStore::open_pool_default(dir.join("factors.db")).unwrap(),
+        dir,
+    };
     let store = &fixture.store;
     let segments = test_segments();
     let phases = [
@@ -5318,4 +5417,301 @@ fn declarative_factor_set_spec_alias_margin_priority_and_validation() {
             .collect::<Vec<_>>(),
         vec![b, c]
     );
+}
+
+#[test]
+fn factor_v20_upgrades_gru_and_mining_contracts_and_rolls_back_conflicts() {
+    let f = Fixture::empty();
+    std::fs::create_dir_all(&f.dir).unwrap();
+    let db_path = f.dir.join("v19.db");
+    let conflict_path = f.dir.join("v19_conflict.db");
+    let seed_v19 = |path: &std::path::Path, conflicting: bool| {
+        let mut conn = Connection::open(path).unwrap();
+        qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+        qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+        qsuite_storage::sqlite::migrate_with(
+            &mut conn,
+            "factor",
+            &FACTOR_MIGRATIONS[..19],
+            |tx, m| -> Result<(), FactorStoreError> {
+                if m.version == 18 {
+                    crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+                    qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO studies(id, name, status, current_segment_seq, universe, benchmark, min_list_days, neutralize, exec_price, created_at, updated_at)
+             VALUES (1, 'default', 'active', 1, 'all-stock', '000300.SH', 60, 'none', 'open', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks(task_id, kind, title, study_id, status, priority, run_epoch, state_version, enqueued_at, created_at, updated_at)
+             VALUES (100, 'gru', 'gru-run', 1, 'completed', 2, 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let gru_toml = if conflicting {
+            "[search]\nmax_trials = 2\n[gate1]\nmax_single_year_pnl_share = 0.5\n[quality_gate]\nmax_single_year_pnl_share = 0.8\n"
+        } else {
+            "[search]\nmax_trials = 2\n[gate1]\nmax_single_year_pnl_share = 0.5\n[quality_gate]\nmax_single_year_pnl_share = 0.5\n[gate2]\nmax_abs_rank_corr = 0.7\n"
+        };
+        conn.execute(
+            "INSERT INTO gru_mining_runs(task_id, study_id, segment_seq, config_hash, config_toml, trials_total, total_accepted)
+             VALUES (100, 1, 0, 'old-gru-hash', ?1, 5, 1)",
+            [gru_toml],
+        )
+        .unwrap();
+        for (idx, (id, outcome, diag)) in [
+            (10, "hash_dup", r#"{"note":"ok"}"#),
+            (11, "train_failed", r#"{"err":"oom"}"#),
+            (12, "gate1_failed", r#"{"gate1":{"ir":0.1}}"#),
+            (
+                13,
+                "gate2_dup",
+                r#"{"gate2":{"corr":0.95},"dedup_gate":{"corr":0.95}}"#,
+            ),
+            (
+                14,
+                "accepted",
+                r#"{"gate1":{"ir":1.2},"gate2":{"corr":0.1}}"#,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO gru_mining_attempts(id, run_id, trial_index, factor_id, spec_hash, candidate_json, outcome, diagnostic_json, elapsed_ms, created_at)
+                 VALUES (?1, 100, ?2, NULL, ?3, '{}', ?4, ?5, 1, '2026-01-01T00:00:00Z')",
+                rusqlite::params![id, idx as i64, format!("spec-{id}"), outcome, diag],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO mining_runs(id, study_id, model, endpoint, config_hash, config_toml, status, rounds_completed, total_generated, total_accepted, prompt_tokens, completion_tokens, started_at, updated_at)
+             VALUES (7, 1, 'm', 'http://localhost', 'old-mining-hash', ?1, 'completed', 0, 0, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            ["[llm]\nmodel='m'\napi_key='TOPSECRET-KEY-123'\nmax_repairs=2\nlibrary_sample_limit=5\n[eval]\nstart_date='2024-01-01'\n[gate0_complexity]\nmax_ast_nodes=40\n[gate1_quality]\nmin_ir=1.5\n[gate2_dedup]\nsample_days=30\n[budget]\nmax_rounds=10\nmax_accepted=3\npatience_rounds=4\n"],
+        )
+        .unwrap();
+        let _ = conn.execute(
+            "UPDATE sqlite_sequence SET seq = 99 WHERE name = 'gru_mining_attempts'",
+            [],
+        );
+    };
+
+    // 1. Conflicting synonym aborts upgrade and rolls back leaving original v19 DB readable.
+    seed_v19(&conflict_path, true);
+    {
+        let mut conn = Connection::open(&conflict_path).unwrap();
+        let err = migrate_factor_schema(&mut conn).unwrap_err();
+        assert!(err.to_string().contains("conflicting"), "got: {err}");
+        let ver: i64 = conn
+            .query_row(
+                "SELECT max(version) FROM schema_migrations WHERE namespace='factor'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, 19);
+        let outcomes: Vec<String> = conn
+            .prepare("SELECT outcome FROM gru_mining_attempts ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            outcomes,
+            vec![
+                "hash_dup",
+                "train_failed",
+                "gate1_failed",
+                "gate2_dup",
+                "accepted"
+            ]
+        );
+    }
+
+    // 2. Clean v19 -> v20 upgrade preserves rows, sequence, merges equal keys, redacts audit.
+    seed_v19(&db_path, false);
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        migrate_factor_schema(&mut conn).unwrap();
+        // Idempotent reopen.
+        migrate_factor_schema(&mut conn).unwrap();
+        let seq: i64 = conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name='gru_mining_attempts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seq, 99);
+        let rows: Vec<(i64, String, String)> = conn
+            .prepare("SELECT id, outcome, diagnostic_json FROM gru_mining_attempts ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
+            vec![
+                "hash_dup",
+                "train_failed",
+                "quality_failed",
+                "too_correlated",
+                "accepted"
+            ]
+        );
+        assert!(rows[2].2.contains("\"quality_gate\""));
+        assert!(rows[3].2.contains("\"dedup_gate\""));
+        assert!(!rows[4].2.contains("\"gate1\"") && !rows[4].2.contains("\"gate2\""));
+        let audit_dump: String = conn
+            .prepare("SELECT coalesce(old_digest,'') || '|' || coalesce(new_digest,'') || '|' || audit_json FROM schema_upgrade_audit")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(audit_dump.contains("old-gru-hash"));
+        assert!(audit_dump.contains("old-mining-hash"));
+        assert!(!audit_dump.contains("TOPSECRET-KEY-123"));
+        let mining_toml: String = conn
+            .query_row("SELECT config_toml FROM mining_runs WHERE id=7", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(mining_toml.contains("[complexity_gate]"));
+        assert!(mining_toml.contains("[quality_gate]"));
+        assert!(mining_toml.contains("[dedup_gate]"));
+        assert!(!mining_toml.contains("max_repairs"));
+        assert!(!mining_toml.contains("library_sample_limit"));
+        assert!(!mining_toml.contains("max_accepted"));
+        assert!(!mining_toml.contains("patience_rounds"));
+    }
+}
+
+#[test]
+fn factor_v21_archives_legacy_seed_reports_and_rejects_unrecoverable_phase() {
+    let f = Fixture::empty();
+    std::fs::create_dir_all(&f.dir).unwrap();
+    let seed_v20 = |path: &std::path::Path, bad_active_phase: bool| {
+        let mut conn = Connection::open(path).unwrap();
+        qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+        qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+        qsuite_storage::sqlite::migrate_with(
+            &mut conn,
+            "factor",
+            &FACTOR_MIGRATIONS[..20],
+            |tx, m| -> Result<(), FactorStoreError> {
+                if m.version == 18 {
+                    crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+                    qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+                }
+                if m.version == 20 {
+                    crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+                    qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO studies(id, name, status, current_segment_seq, universe, benchmark, min_list_days, neutralize, exec_price, created_at, updated_at)
+             VALUES (1, 'default', 'active', 1, 'all-stock', '000300.SH', 60, 'none', 'open', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let (status, stage) = if bad_active_phase {
+            ("running", "deduping")
+        } else {
+            ("completed", "completed")
+        };
+        conn.execute(
+            "INSERT INTO tasks(task_id, kind, title, study_id, status, stage, priority, run_epoch, state_version, progress_done, enqueued_at, created_at, updated_at)
+             VALUES (50, 'seed', 'seed-run', 1, ?1, ?2, 2, 1, 1, 99, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            rusqlite::params![status, stage],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO study_seed_runs(
+                 task_id, study_id, segment_seq, options_json, eval_cache_hits,
+                 signal_passed_count, quality_passed_count, deduped_count, corr_rejected_count,
+                 accepted_count, flipped_count, already_in_study_count, report_json
+             ) VALUES (50, 1, 1, '{\"auto_curate\":true,\"compute_threads\":4}', 1, 5, 4, 2, 1, 3, 1, 1, '{\"accepted_count\":3}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO study_seed_run_items(run_id, factor_id, signal_passed, quality_passed, flipped, eval_cache_hit, cached_eval_id, eval_report_json, updated_at)
+             VALUES (50, 10, 1, 1, 0, 1, 7, NULL, '2026-01-01T00:00:00Z'),
+                    (50, 11, 0, 0, 1, 0, NULL, '{\"ic\":0.01}', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    };
+
+    // 1. Active run in removed 'deduping' phase without checkpoint aborts and rolls back.
+    let bad_path = f.dir.join("v20_bad.db");
+    seed_v20(&bad_path, true);
+    {
+        let mut conn = Connection::open(&bad_path).unwrap();
+        let err = migrate_factor_schema(&mut conn).unwrap_err();
+        assert!(err.to_string().contains("deduping"), "got: {err}");
+        let ver: i64 = conn
+            .query_row(
+                "SELECT max(version) FROM schema_migrations WHERE namespace='factor'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, 20);
+    }
+
+    // 2. Completed run migrates cleanly, archives legacy report & item row-by-row, recomputes progress_done.
+    let ok_path = f.dir.join("v20_ok.db");
+    seed_v20(&ok_path, false);
+    {
+        let mut conn = Connection::open(&ok_path).unwrap();
+        migrate_factor_schema(&mut conn).unwrap();
+        migrate_factor_schema(&mut conn).unwrap();
+        let (opts, synced, has_legacy): (String, i64, i64) = conn
+            .query_row(
+                "SELECT options_json, synced_count, has_legacy_report FROM study_seed_runs WHERE task_id=50",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(!opts.contains("compute_threads"));
+        assert_eq!((synced, has_legacy), (3, 1));
+        let progress_done: i64 = conn
+            .query_row(
+                "SELECT progress_done FROM tasks WHERE task_id=50",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(progress_done, 2);
+        let legacy_items: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM study_seed_run_legacy_items WHERE run_id=50 AND factor_id=11",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_items, 1);
+        let legacy_corr: i64 = conn
+            .query_row(
+                "SELECT corr_rejected_count FROM study_seed_run_legacy_reports WHERE task_id=50",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_corr, 1);
+    }
 }

@@ -17,7 +17,7 @@ pub(crate) mod factor_sets;
 mod fingerprint;
 pub use fingerprint::{
     AcceptedExprFpMeta, PreparedRawFingerprint, RawFingerprintRow, active_blob_hashes_in,
-    active_fingerprint_blob_hashes_in,
+    active_fingerprint_blob_hashes_in, fingerprint_control_plane_codec_ops,
 };
 pub const EXPR_ANALYSIS_VERSION: i64 = 1;
 mod gru;
@@ -27,41 +27,13 @@ pub use lgbm::active_model_blob_hashes_in;
 #[cfg(test)]
 pub(crate) use lgbm::enqueue_segment_eval_in;
 pub(crate) mod mining;
-
-#[derive(Debug, Clone)]
-enum Backend {
-    Lazy { path: PathBuf, config: SqliteConfig },
-    Shared(SqlitePool),
-}
+pub(crate) mod upgrade_v20;
+mod upgrade_v21;
 
 #[derive(Debug, Clone)]
 pub struct FactorStore {
-    backend: Backend,
+    pool: SqlitePool,
     blobs_dir: Option<PathBuf>,
-}
-
-enum Reader<'a> {
-    Local(Connection),
-    Shared(PooledReader<'a>),
-}
-
-impl std::ops::Deref for Reader<'_> {
-    type Target = Connection;
-    fn deref(&self) -> &Connection {
-        match self {
-            Self::Local(conn) => conn,
-            Self::Shared(conn) => conn,
-        }
-    }
-}
-
-impl std::ops::DerefMut for Reader<'_> {
-    fn deref_mut(&mut self) -> &mut Connection {
-        match self {
-            Self::Local(conn) => conn,
-            Self::Shared(conn) => conn,
-        }
-    }
 }
 
 type Result<T> = std::result::Result<T, FactorStoreError>;
@@ -201,6 +173,20 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "study_accepted_expr_generation",
         sql: include_str!("schema_v19.sql"),
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 20,
+        name: "semantic_gru_and_mining_contracts",
+        sql: include_str!("schema_v20.sql"),
+    },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 21,
+        name: "study_seed_contract_convergence",
+        sql: include_str!("schema_v21.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -244,6 +230,14 @@ pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
         |tx, migration| -> Result<()> {
             if migration.version == 18 {
                 convergence::converge_factor_tasks_in(tx, false)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 20 {
+                upgrade_v20::upgrade_factor_v20_in(tx)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 21 {
+                upgrade_v21::upgrade_factor_v21_in(tx)?;
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             Ok(())
@@ -300,6 +294,14 @@ pub fn migrate_factor_namespace_with_paths(
         |tx, migration| -> Result<()> {
             if migration.version == 18 {
                 convergence::converge_factor_tasks_in(tx, false)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 20 {
+                upgrade_v20::upgrade_factor_v20_in(tx)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 21 {
+                upgrade_v21::upgrade_factor_v21_in(tx)?;
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             Ok(())
@@ -605,24 +607,64 @@ impl FactorStore {
         }
         Ok(records)
     }
-    pub fn open_cli_default(path: impl Into<PathBuf>) -> Self {
-        Self::open_cli_lazy(path, &SqliteConfig::default())
+    pub fn open_pool_default(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_pool(path, &SqliteConfig::default())
     }
 
-    pub fn open_cli_lazy(path: impl Into<PathBuf>, config: &SqliteConfig) -> Self {
-        Self {
+    pub fn open_pool(path: impl Into<PathBuf>, config: &SqliteConfig) -> Result<Self> {
+        let path = path.into();
+        let pool = SqlitePool::open_with_init(&path, config, 4, |conn| {
+            reject_partial_shared_upgrade(conn)?;
+            migrate_factor_namespace(conn)
+        })?;
+        Ok(Self {
+            pool,
             blobs_dir: None,
-            backend: Backend::Lazy {
-                path: path.into(),
-                config: *config,
-            },
-        }
+        })
+    }
+
+    /// Opens a read-only `FactorStore` pool if and only if the database file already exists and is migrated.
+    /// Returns `Ok(None)` without creating any file or directory when missing.
+    pub fn open_read_only_if_exists(
+        path: impl AsRef<Path>,
+        config: &SqliteConfig,
+    ) -> Result<Option<Self>> {
+        let Some(pool) = SqlitePool::open_read_only_if_exists(path, config, 2)? else {
+            return Ok(None);
+        };
+        let valid = {
+            let mut conn = pool.read();
+            let has_factors: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factors')",
+                [],
+                |row| row.get(0),
+            )?;
+            match sqlite::validate_migrations(&mut conn, NAMESPACE, FACTOR_MIGRATIONS)? {
+                0 if has_factors => {
+                    return Err(FactorStoreError::Storage(
+                        "factor schema has no migration metadata. Record a migration baseline before reading.".into(),
+                    ));
+                }
+                0 => false,
+                version if version == i64::from(CURRENT_DB_VERSION) => true,
+                found => {
+                    return Err(FactorStoreError::UnsupportedVersion {
+                        found,
+                        supported: i64::from(CURRENT_DB_VERSION),
+                    });
+                }
+            }
+        };
+        Ok(valid.then_some(Self {
+            pool,
+            blobs_dir: None,
+        }))
     }
 
     pub fn from_pool(pool: SqlitePool) -> Self {
         Self {
             blobs_dir: None,
-            backend: Backend::Shared(pool),
+            pool,
         }
     }
 
@@ -638,115 +680,23 @@ impl FactorStore {
     }
 
     pub fn path(&self) -> &Path {
-        match &self.backend {
-            Backend::Lazy { path, .. } => path,
-            Backend::Shared(pool) => pool.path(),
-        }
+        self.pool.path()
     }
 
-    fn exists(&self) -> Result<bool> {
-        match &self.backend {
-            Backend::Lazy { path, .. } => Ok(path.try_exists()?),
-            Backend::Shared(_) => Ok(true),
-        }
-    }
-
-    fn require_database(&self, target: &str) -> Result<()> {
-        if !self.exists()? {
-            return Err(FactorStoreError::NotFound(target.into()));
-        }
+    fn require_database(&self, _target: &str) -> Result<()> {
         Ok(())
     }
 
-    fn open_rw(&self, path: &Path, config: &SqliteConfig) -> Result<Connection> {
-        let mut conn = sqlite::open_read_write(path, config)?;
-        reject_partial_shared_upgrade(&conn)?;
-        let blobs = self
-            .blobs_dir
-            .clone()
-            .or_else(|| Some(blobs_dir_for_db(path)));
-        let legacy = home_for_db(path).map(|p| p.join("artifacts/models"));
-        migrate_factor_pre_convergence_with_paths(&mut conn, legacy.as_deref(), blobs.as_deref())?;
-        qsuite_storage::tasks::migrate_task_schema(&mut conn)?;
-        sqlite::migrate_with(
-            &mut conn,
-            NAMESPACE,
-            FACTOR_MIGRATIONS,
-            |tx, migration| -> Result<()> {
-                if migration.version == 18 {
-                    convergence::converge_factor_tasks_in(tx, false)?;
-                    qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-                }
-                Ok(())
-            },
-        )?;
-        Ok(conn)
-    }
-
     pub fn write_tx<T>(&self, work: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        match &self.backend {
-            Backend::Lazy { path, config } => {
-                let mut conn = self.open_rw(path, config)?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let out = work(&tx)?;
-                tx.commit()?;
-                Ok(out)
-            }
-            Backend::Shared(pool) => pool.write_tx(work),
-        }
+        self.pool.write_tx(work)
     }
 
-    fn initialized_reader(&self) -> Result<Reader<'_>> {
-        match &self.backend {
-            Backend::Lazy { path, config } => Ok(Reader::Local(self.open_rw(path, config)?)),
-            Backend::Shared(pool) => Ok(Reader::Shared(pool.read())),
-        }
+    fn initialized_reader(&self) -> Result<PooledReader<'_>> {
+        Ok(self.pool.read())
     }
 
-    fn open_ro_if_exists(&self) -> Result<Option<Reader<'_>>> {
-        match &self.backend {
-            Backend::Lazy { path, config } => {
-                Ok(self.open_reader(path, config, true)?.map(Reader::Local))
-            }
-            Backend::Shared(pool) => Ok(Some(Reader::Shared(pool.read()))),
-        }
-    }
-
-    fn open_reader(
-        &self,
-        path: &Path,
-        config: &SqliteConfig,
-        allow_migration: bool,
-    ) -> Result<Option<Connection>> {
-        if !path.try_exists()? {
-            return Ok(None);
-        }
-        let mut conn = sqlite::open_read_only(path, config)?;
-        let has_factors: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1
-             FROM sqlite_schema
-             WHERE type = 'table' AND name = 'factors')",
-            [],
-            |row| row.get(0),
-        )?;
-        match sqlite::validate_migrations(&mut conn, NAMESPACE, FACTOR_MIGRATIONS)? {
-            0 if has_factors => Err(FactorStoreError::Storage(
-                "factor schema has no migration metadata. Record a migration baseline before reading."
-                    .into(),
-            )),
-            0 => Ok(None),
-            version if version == i64::from(CURRENT_DB_VERSION)
-                && (!allow_migration || (!needs_backfill(&conn)? && conn.prepare("SELECT 1 FROM pragma_table_info('study_seed_runs') WHERE name='task_id'
-                       AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='study_factor_set_tasks')")?.exists([])?)) => Ok(Some(conn)),
-            _ if !allow_migration => Err(FactorStoreError::InvalidInput(
-                "dry run requires the current factor schema".into(),
-            )),
-            _ => {
-                drop(conn);
-                self.open_rw(path, config)?;
-                Ok(Some(sqlite::open_read_only(path, config)?))
-            }
-        }
+    fn open_ro_if_exists(&self) -> Result<Option<PooledReader<'_>>> {
+        Ok(Some(self.pool.read()))
     }
     pub fn create_factor(&self, input: CreateFactorInput<'_>) -> Result<FactorRecord> {
         self.create_factor_in_study(self.resolve_study(None)?.id, input)

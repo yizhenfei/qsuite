@@ -17,9 +17,7 @@ const LLM_FIELDS: &[&str] = &[
     "timeout_secs",
     "max_retries",
     "batch_size",
-    "max_repairs",
     "exclude_market_specific_fields",
-    "library_sample_limit",
     "rejected_avoid_limit",
     "crowded_library_limit",
     "feedback_window_rounds",
@@ -68,6 +66,8 @@ impl MiningDefaults {
         }
         let table: Table = toml::from_str(&self.config_toml)
             .map_err(|e| JobsError::Invalid(e.message().into()))?;
+        qsuite_factor_types::mining::check_legacy_mining_toml_keys(&table)
+            .map_err(JobsError::Invalid)?;
         let llm = table
             .get("llm")
             .and_then(Value::as_table)
@@ -91,17 +91,8 @@ impl MiningDefaults {
     }
 
     pub(crate) fn fill_missing(&self, task: &mut Table) -> Result<()> {
-        for (legacy, current) in [
-            ("gate0_complexity", "complexity_gate"),
-            ("gate1_quality", "quality_gate"),
-            ("gate2_dedup", "dedup_gate"),
-        ] {
-            if let Some(value) = task.remove(legacy)
-                && task.insert(current.into(), value).is_some()
-            {
-                return Err(JobsError::Invalid(format!("duplicate section {current}")));
-            }
-        }
+        qsuite_factor_types::mining::check_legacy_mining_toml_keys(task)
+            .map_err(JobsError::Invalid)?;
         let defaults: Table = toml::from_str(&self.config_toml)
             .map_err(|_| JobsError::Invalid("invalid stored mining defaults".into()))?;
         for (name, values) in defaults {

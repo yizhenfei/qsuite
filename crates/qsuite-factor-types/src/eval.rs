@@ -398,6 +398,23 @@ pub struct FactorFingerprint {
     pub data: Vec<i8>,
 }
 
+/// Wire-verified Zlib-compressed fingerprint ready for zero-recompression CAS persistence.
+#[derive(Debug, Clone)]
+pub struct CompressedFingerprint {
+    pub fp_config_hash: String,
+    pub data_latest_date: TradeDate,
+    pub start_date: TradeDate,
+    pub end_date: TradeDate,
+    pub universe: String,
+    pub neutralize: NeutralizeMode,
+    pub sample_days: usize,
+    pub security_count: usize,
+    pub coverage_ratio: f64,
+    pub expanded_len: usize,
+    pub blob_sha256: String,
+    pub blob_bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSummaryConfig {
     #[serde(with = "crate::display_serde")]

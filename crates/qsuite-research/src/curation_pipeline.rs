@@ -160,7 +160,7 @@ impl Checkpoints<'_, '_, '_> {
                         .unwrap()
                         .fingerprint
                         .clone()
-                        .unpack(&result.blobs)
+                        .to_compressed(&result.blobs)
                         .map_err(proto_error)?;
                     records.push(self.reps.cluster_with_hits(
                         cand,

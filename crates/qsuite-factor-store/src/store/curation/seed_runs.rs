@@ -3,9 +3,19 @@ use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 
 const SEED_SELECT: &str = "SELECT
     r.task_id, r.study_id, r.segment_seq, r.options_json,
-    r.eval_cache_hits, r.signal_passed_count, r.quality_passed_count,
-    r.deduped_count, r.corr_rejected_count, r.accepted_count, r.flipped_count,
-    r.already_in_study_count, r.consecutive_failures, r.resume_count, r.report_json,
+    r.eval_cache_hits, r.synced_count,
+    r.already_in_study_count, r.consecutive_failures, r.resume_count,
+    r.curation_task_id, r.curation_target_max_factor_id, r.has_legacy_report, r.report_json,
+    lr.schema_version AS legacy_schema_version,
+    lr.legacy_phase AS legacy_phase,
+    lr.legacy_options_json AS legacy_options_json,
+    lr.signal_passed_count AS legacy_signal_passed_count,
+    lr.quality_passed_count AS legacy_quality_passed_count,
+    lr.deduped_count AS legacy_deduped_count,
+    lr.corr_rejected_count AS legacy_corr_rejected_count,
+    lr.accepted_count AS legacy_accepted_count,
+    lr.flipped_count AS legacy_flipped_count,
+    lr.legacy_report_json AS legacy_report_json,
     CASE t.status
         WHEN 'pausing' THEN 'running'
         WHEN 'paused' THEN 'running'
@@ -21,7 +31,8 @@ const SEED_SELECT: &str = "SELECT
     t.updated_at,
     t.finished_at
     FROM study_seed_runs r
-    INNER JOIN tasks t ON t.task_id = r.task_id";
+    INNER JOIN tasks t ON t.task_id = r.task_id
+    LEFT JOIN study_seed_run_legacy_reports lr ON lr.task_id = r.task_id";
 
 fn parse_seed_phase(raw: Option<String>, status: StudySeedRunStatus) -> StudySeedRunPhase {
     raw.as_deref()
@@ -37,6 +48,27 @@ fn parse_seed_phase(raw: Option<String>, status: StudySeedRunStatus) -> StudySee
 
 fn read_seed_run(r: &rusqlite::Row<'_>) -> Result<StudySeedRunRecord> {
     let status: StudySeedRunStatus = parse_stored(r.get("status")?)?;
+    let has_legacy: i64 = r.get("has_legacy_report")?;
+    let legacy_report = if has_legacy != 0 {
+        r.get::<_, Option<i64>>("legacy_schema_version")?
+            .map(|schema_version| -> Result<LegacyStudySeedReport> {
+                Ok(LegacyStudySeedReport {
+                    schema_version,
+                    legacy_phase: r.get("legacy_phase")?,
+                    legacy_options_json: r.get("legacy_options_json")?,
+                    signal_passed_count: r.get("legacy_signal_passed_count")?,
+                    quality_passed_count: r.get("legacy_quality_passed_count")?,
+                    deduped_count: r.get("legacy_deduped_count")?,
+                    corr_rejected_count: r.get("legacy_corr_rejected_count")?,
+                    accepted_count: r.get("legacy_accepted_count")?,
+                    flipped_count: r.get("legacy_flipped_count")?,
+                    legacy_report_json: r.get("legacy_report_json")?,
+                })
+            })
+            .transpose()?
+    } else {
+        None
+    };
     Ok(StudySeedRunRecord {
         id: r.get("task_id")?,
         study_id: r.get("study_id")?,
@@ -47,20 +79,18 @@ fn read_seed_run(r: &rusqlite::Row<'_>) -> Result<StudySeedRunRecord> {
         candidates_total: r.get("candidates_total")?,
         evaluated_count: r.get("evaluated_count")?,
         eval_cache_hits: r.get("eval_cache_hits")?,
-        signal_passed_count: r.get("signal_passed_count")?,
-        quality_passed_count: r.get("quality_passed_count")?,
-        deduped_count: r.get("deduped_count")?,
-        corr_rejected_count: r.get("corr_rejected_count")?,
-        accepted_count: r.get("accepted_count")?,
-        flipped_count: r.get("flipped_count")?,
+        synced_count: r.get("synced_count")?,
         already_in_study_count: r.get("already_in_study_count")?,
         consecutive_failures: r.get("consecutive_failures")?,
         resume_count: r.get("resume_count")?,
+        curation_task_id: r.get("curation_task_id")?,
+        curation_target_max_factor_id: r.get("curation_target_max_factor_id")?,
         report: r
             .get::<_, Option<String>>("report_json")?
             .as_deref()
             .map(serde_json::from_str)
             .transpose()?,
+        legacy_report,
         error_message: r.get("error_message")?,
         created_at: r.get("created_at")?,
         started_at: r.get("started_at")?,
@@ -76,15 +106,6 @@ pub(super) fn seed_run_by_id(db: &Connection, id: i64) -> Result<StudySeedRunRec
         rows.next()?
             .ok_or_else(|| FactorStoreError::NotFound(format!("study seed run {id}")))?,
     )
-}
-
-fn close_curation(db: &Connection, id: i64) -> Result<()> {
-    db.execute(
-        "UPDATE factor_curation_runs SET status='failed',error_message='seed interrupted',
-         finished_at=? WHERE seed_run_id=? AND status='running'",
-        params![now(), id],
-    )?;
-    Ok(())
 }
 
 pub(in crate::store) fn cancel_study_seeds(
@@ -121,7 +142,6 @@ fn cancel_run_in(tx: &rusqlite::Transaction<'_>, id: i64, reason: Option<&str>) 
             "UPDATE tasks SET stage='cancelled', updated_at=?1 WHERE task_id=?2",
             params![stamp, id],
         )?;
-        close_curation(tx, id)?;
     }
     Ok(1)
 }
@@ -276,7 +296,6 @@ impl FactorStore {
                         [run_id],
                     )?;
                 }
-                close_curation(db, run_id)?;
             }
             Ok(run_id)
         })
@@ -306,7 +325,6 @@ impl FactorStore {
                         "UPDATE tasks SET stage='cancelled', updated_at=?1 WHERE task_id=?2",
                         params![stamp, run_id],
                     )?;
-                    close_curation(db, run_id)?;
                 }
                 return Ok(run_id);
             }
@@ -353,7 +371,6 @@ impl FactorStore {
                         params![message, stamp, run_id],
                     )?;
                 }
-                close_curation(db, run_id)?;
             }
             Ok(run_id)
         })

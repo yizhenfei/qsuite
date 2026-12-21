@@ -3,7 +3,6 @@ use CurationVerdict::*;
 use qsuite_core::TradeDate;
 use qsuite_eval::*;
 use qsuite_factor_store::{curation::*, *};
-use qsuite_factor_types::eval::FactorFingerprint;
 use qsuite_worker_proto::{CURATION_FP as FP, *};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -26,6 +25,7 @@ fn invalid(msg: impl ToString) -> FactorStoreError {
 }
 
 fn attach_stored(row: RawFingerprintRow, blobs: &mut Vec<u8>) -> Result<WireFingerprint> {
+    use sha2::{Digest, Sha256};
     let len = row.compressed_blob.len();
     if blobs.len().saturating_add(len) > MAX_MESSAGE_BYTES {
         return Err(proto_error(ProtoError::TooLarge));
@@ -34,6 +34,11 @@ fn attach_stored(row: RawFingerprintRow, blobs: &mut Vec<u8>) -> Result<WireFing
         offset: blobs.len() as u32,
         len: len as u32,
     };
+    let expanded_len = row
+        .sample_days
+        .checked_mul(row.security_count)
+        .ok_or_else(|| proto_error(ProtoError::Invalid("fingerprint dimensions")))?;
+    let blob_sha256 = format!("{:x}", Sha256::digest(&row.compressed_blob));
     let fp = WireFingerprint {
         fp_config_hash: row.fp_config_hash,
         data_latest_date: row.data_latest_date,
@@ -45,6 +50,8 @@ fn attach_stored(row: RawFingerprintRow, blobs: &mut Vec<u8>) -> Result<WireFing
         security_count: row.security_count,
         coverage_ratio: row.coverage_ratio,
         encoding: FingerprintEncoding::Zlib,
+        expanded_len,
+        blob_sha256,
         data,
     };
     fp.expanded_len().map_err(proto_error)?;
@@ -372,10 +379,7 @@ pub mod test_support {
             pool: Option<&ComputePool>,
             stop: Option<&AtomicBool>,
         ) -> Result<StudySeedExecutionOutcome> {
-            let owned = temp_pool(
-                pool,
-                self.get_study_seed_run(run_id)?.options.compute_threads,
-            );
+            let owned = temp_pool(pool, None);
             KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
                 execute_study_seed_run_with_backend(self, run_id, backend, stop)
             })
@@ -535,7 +539,7 @@ struct Representatives {
     canon: HashMap<String, i64>,
     rank: HashMap<String, i64>,
     libraries: HashMap<String, RepLibrary>,
-    pending: BTreeMap<i64, FactorFingerprint>,
+    pending: BTreeMap<i64, qsuite_factor_types::eval::CompressedFingerprint>,
     redirects: Vec<(i64, i64)>,
     demoted: Vec<FactorCurationRecord>,
 }
@@ -562,7 +566,11 @@ impl Representatives {
         }
         self.active.insert(id, cand);
     }
-    fn register_new(&mut self, cand: Candidate, fp: FactorFingerprint) {
+    fn register_new(
+        &mut self,
+        cand: Candidate,
+        fp: qsuite_factor_types::eval::CompressedFingerprint,
+    ) {
         let id = cand.c.factor_id;
         self.libraries
             .entry(fp.fp_config_hash.clone())
@@ -588,7 +596,7 @@ impl Representatives {
     fn cluster_with_hits(
         &mut self,
         mut cand: Candidate,
-        fp: FactorFingerprint,
+        fp: qsuite_factor_types::eval::CompressedFingerprint,
         hits: &[CoarseMatchWire],
     ) -> Result<FactorCurationRecord> {
         let id = cand.c.factor_id;
@@ -964,7 +972,7 @@ fn execute_seed_inner(
         StudySeedRunStatus::Running => {}
         _ => return Ok(Interrupted),
     }
-    let opts = &run.options;
+    let _opts = &run.options;
     let execution = SeedExecution {
         id: run_id,
         resume_count: run.resume_count,
@@ -977,22 +985,6 @@ fn execute_seed_inner(
         return Err(FactorStoreError::StudyBoundaryViolation(
             "mining segment changed".into(),
         ));
-    }
-    if opts.auto_curate && store.curation_stats()?.pending_factors > 0 {
-        if !execution.phase(&db, Phase::Curating)? {
-            return Ok(Interrupted);
-        }
-        let result = curate(
-            store,
-            backend,
-            &CurateOptions::default(),
-            Some(&execution),
-            None,
-        );
-        if execution.interrupted(&db)? {
-            return Ok(Interrupted);
-        }
-        result?;
     }
     if !execution.phase(&db, Phase::Selecting)? {
         return Ok(Interrupted);
@@ -1007,14 +999,19 @@ fn execute_seed_inner(
     if execution.interrupted(&db)? {
         return Ok(Interrupted);
     }
+    let done = db.seed_items(run_id)?;
     let mut report = run.report.unwrap_or_else(|| StudySeedReport {
         study_id: study.id,
         study_name: study.name.clone(),
         segment_seq: seq,
         candidates_eligible: seeds.len(),
-        ..Default::default()
+        evaluated_count: done.len(),
+        eval_cache_hits: run.eval_cache_hits,
+        synced_count: run.synced_count,
+        synced_factor_ids: Vec::new(),
+        already_in_study_count: run.already_in_study_count,
+        elapsed_ms: 0,
     });
-    let done = db.seed_items(run_id)?;
     if !execution.start_evaluating(&db, seeds.len())? {
         return Ok(Interrupted);
     }
@@ -1107,7 +1104,7 @@ fn execute_seed_inner(
                     checkpoint.report = item.report;
                     checkpoint.fingerprint = item
                         .fingerprint
-                        .map(|fp| fp.unpack(&out.blobs))
+                        .map(|fp| fp.to_compressed(&out.blobs))
                         .transpose()
                         .map_err(proto_error)?;
                 }

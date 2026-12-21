@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use qsuite_core::{SecurityId, SecurityInfo, SecurityType, TradeDate, TradingCalendar};
@@ -1303,6 +1303,143 @@ fn dispatch<'a>(
     let layout = config::resolve_layout(location, config_file.paths)?;
     let store = DataStore::new(layout.market_dir());
     match cli.command {
+        Command::Gc {
+            min_age_secs,
+            dry_run,
+            keep_history,
+        } => {
+            if min_age_secs < crate::cli::DEFAULT_GC_MIN_AGE_SECS {
+                return Err(format!(
+                    "--min-age-secs must be at least {} (24 hours)",
+                    crate::cli::DEFAULT_GC_MIN_AGE_SECS
+                )
+                .into());
+            }
+            if !dry_run {
+                layout.require_writable_market()?;
+            }
+            layout.check_no_legacy_split_dbs()?;
+            let _instance_lock = if dry_run {
+                None
+            } else {
+                Some(qsuite_storage::fs::InstanceLock::acquire(
+                    &layout,
+                    now,
+                    env!("CARGO_PKG_VERSION"),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                )?)
+            };
+            let db_path = layout.db_path();
+            let sqlite_cfg = qsuite_storage::sqlite::SqliteConfig::from(&config_file.storage);
+            let load_pins =
+                || -> Result<std::collections::HashSet<String>, qsuite_store::StoreError> {
+                    if db_path.try_exists().map_err(qsuite_store::StoreError::Io)? {
+                        let mut conn =
+                            qsuite_storage::sqlite::open_read_only(&db_path, &sqlite_cfg).map_err(
+                                |e| {
+                                    qsuite_store::StoreError::InvariantViolation(format!(
+                                        "open read-only db for GC pins: {e}"
+                                    ))
+                                },
+                            )?;
+                        let version = qsuite_storage::sqlite::validate_migrations(
+                            &mut conn,
+                            "tasks",
+                            qsuite_storage::tasks::TASK_MIGRATIONS,
+                        )
+                        .map_err(|e| {
+                            qsuite_store::StoreError::InvariantViolation(format!(
+                                "validate tasks schema for GC pins: {e}"
+                            ))
+                        })?;
+                        if version != qsuite_storage::tasks::TASK_MIGRATIONS.len() as i64 {
+                            return Err(qsuite_store::StoreError::InvariantViolation(
+                                "tasks storage schema is not up to date".into(),
+                            ));
+                        }
+                        let tx = conn.unchecked_transaction().map_err(|e| {
+                            qsuite_store::StoreError::InvariantViolation(format!(
+                                "begin read tx for GC pins: {e}"
+                            ))
+                        })?;
+                        qsuite_storage::tasks::TaskStore::persistent_pinned_manifests_in(&tx)
+                            .map_err(|e| {
+                                qsuite_store::StoreError::InvariantViolation(format!(
+                                    "read persistent market pins: {e}"
+                                ))
+                            })
+                    } else if layout.market_source != qsuite_storage::PathSource::Derived
+                        && !dry_run
+                    {
+                        Err(qsuite_store::StoreError::InvariantViolation(
+                        "cannot run offline GC on explicit market_dir without a corresponding qsuite.db".into(),
+                    ))
+                    } else {
+                        Ok(std::collections::HashSet::new())
+                    }
+                };
+            let cfg = qsuite_store::MarketGcConfig {
+                keep_history: keep_history.unwrap_or(config_file.storage.market_snapshots_keep),
+                min_age: Duration::from_secs(min_age_secs),
+            };
+            let now_sys = SystemTime::from(now);
+            let summary = if dry_run {
+                let pins = load_pins()?;
+                qsuite_store::plan_market_gc_at(store.root(), cfg, now_sys, &pins)?
+            } else {
+                qsuite_store::execute_market_gc_coordinated(store.root(), cfg, now_sys, || {
+                    Ok::<_, qsuite_store::StoreError>((load_pins()?, ()))
+                })?
+            };
+            let archive = config_file
+                .storage
+                .backup_enabled
+                .then(|| qsuite_store::ArchiveStore::new(&layout.backup_dir));
+            let raw_report = qsuite_ingest::maintain_raw_cache(
+                &store.raw_dir(),
+                now,
+                archive.as_ref(),
+                true,
+                dry_run,
+            )?;
+            let log_report = qsuite_ingest::maintain_audit_logs(
+                &store.logs_dir(),
+                now,
+                archive.as_ref(),
+                true,
+                dry_run,
+            )?;
+            writeln!(
+                out,
+                "command=gc dry_run={dry_run} removed_files={} reclaimed_bytes={} pruned_manifests={} removed_staging={} raw_compressed={} raw_deleted={} raw_uneligible_bytes={} logs_sealed={} logs_deleted={} logs_uneligible_bytes={}",
+                summary.parquet_orphans.count,
+                summary.parquet_orphans.bytes,
+                summary.expired_manifests.count,
+                summary.stale_staging.count,
+                raw_report.compressed_files,
+                raw_report.deleted_generations,
+                raw_report.uneligible_bytes,
+                log_report.sealed_segments,
+                log_report.deleted_segments,
+                log_report.uneligible_bytes,
+            )?;
+            for (reason, cat) in &summary.retained_reasons {
+                writeln!(
+                    out,
+                    "retained reason={reason} count={} bytes={}",
+                    cat.count, cat.bytes
+                )?;
+            }
+            for warning in summary
+                .warnings
+                .iter()
+                .chain(&raw_report.warnings)
+                .chain(&log_report.warnings)
+            {
+                writeln!(out, "warning: {warning}")?;
+            }
+            Ok(())
+        }
         Command::Verify {
             only,
             allow_coverage_lag,
@@ -1685,15 +1822,7 @@ fn run_command<'a>(
             })
         }
         Command::Status => status(store, out),
-        Command::Gc { min_age_secs } => {
-            let r = store.gc(Duration::from_secs(min_age_secs))?;
-            writeln!(
-                out,
-                "command=gc removed_files={} reclaimed_bytes={}",
-                r.removed_files, r.reclaimed_bytes
-            )?;
-            Ok(())
-        }
+        Command::Gc { .. } => unreachable!("handled in dispatch"),
     }
 }
 

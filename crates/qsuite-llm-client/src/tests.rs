@@ -570,6 +570,7 @@ fi"#;
         assert_eq!(resumed.usage.completion_tokens, 3);
         assert_eq!(read("input"), "second");
         drop(client);
+        assert!(crate::drain_codex_cleanup(Duration::from_secs(2)));
         let dirs = read("dirs");
         let dirs: Vec<_> = dirs.lines().collect();
         assert_eq!(dirs[0], dirs[2]);

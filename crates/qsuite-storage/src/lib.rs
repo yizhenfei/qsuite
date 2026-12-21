@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod blobs;
 pub mod config;
 pub mod error;

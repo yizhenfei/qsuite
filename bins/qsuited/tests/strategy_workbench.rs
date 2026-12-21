@@ -349,7 +349,8 @@ async fn strategy_workbench() {
     let (strategy, build, source) = compile(&router).await;
     let study_id = study(&router, "primary", &dates).await;
     let other = study(&router, "other", &dates).await;
-    let factor = FactorStore::open_cli_default(manager.layout().db_path())
+    let factor = FactorStore::open_pool_default(manager.layout().db_path())
+        .unwrap()
         .create_factor_in_study(
             study_id,
             CreateFactorInput {
@@ -756,7 +757,7 @@ async fn strategy_workbench() {
     .await;
     let cli_adv_study = self::study(&router, "cli_adv", &dates).await;
     let cli_void_study = self::study(&router, "cli_void", &dates).await;
-    let cli_store = FactorStore::open_cli_default(manager.layout().db_path());
+    let cli_store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     for sid in [cli_adv_study, cli_void_study] {
         cli_store
             .create_factor_in_study(
@@ -1076,7 +1077,8 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
     let router = build_router(manager.clone(), dir.path().join("web"));
     let (strategy, _build, _source) = compile(&router).await;
     let study_id = study(&router, "telemetry", &dates).await;
-    let factor = FactorStore::open_cli_default(manager.layout().db_path())
+    let factor = FactorStore::open_pool_default(manager.layout().db_path())
+        .unwrap()
         .create_factor_in_study(
             study_id,
             CreateFactorInput {
@@ -1461,7 +1463,7 @@ async fn factor_score_export_isolation_bit_exact_and_cli() {
     let seg2_end = dates[115].to_string();
     let study_id = study(&router, "export-study", &dates).await;
     let other_study_id = study(&router, "other-export-study", &dates).await;
-    let fs = FactorStore::open_cli_default(manager.layout().db_path());
+    let fs = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let factor = fs
         .create_factor_in_study(
             study_id,
@@ -1827,7 +1829,7 @@ async fn declarative_factor_set_and_exact_corr_cli_end_to_end() {
 
     let study_id = study(&router, "corr-study", &dates).await;
     let other_study_id = study(&router, "other-corr-study", &dates).await;
-    let fs = FactorStore::open_cli_default(manager.layout().db_path());
+    let fs = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let add_eval = |sid: i64, name: &str, expr: &str, margin: f64| {
         let f = fs
             .create_factor_in_study(

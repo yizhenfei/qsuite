@@ -10,13 +10,13 @@ use sha2::{Digest, Sha256};
 pub struct MineConfig {
     pub llm: LlmConfig,
     pub eval: MineEvalConfig,
-    #[serde(default, alias = "gate0_complexity")]
+    #[serde(default)]
     pub complexity_gate: ComplexityGateConfig,
-    #[serde(default, alias = "gate1_quality")]
+    #[serde(default)]
     pub quality_gate: QualityGateConfig,
     #[serde(default)]
     pub window_probe: WindowProbeConfig,
-    #[serde(default, alias = "gate2_dedup")]
+    #[serde(default)]
     pub dedup_gate: DedupGateConfig,
     #[serde(default)]
     pub budget: BudgetConfig,
@@ -78,10 +78,8 @@ impl WindowProbeConfig {
 
 section! { BudgetConfig, "budget",
     max_rounds: usize = 100 => |v| *v > 0,
-    max_accepted: usize = 20,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_total_tokens: Option<u64> = None => |v| v.is_none_or(|n| n > 0),
-    patience_rounds: usize = 5,
 }
 
 impl MineEvalConfig {
@@ -146,16 +144,6 @@ impl MineConfig {
         if self.llm.model.trim().is_empty() {
             return Err(LlmError::Config("llm.model".into()));
         }
-        if self.llm.protocol == "openai_compat"
-            && self.llm.api_key_env.trim().is_empty()
-            && self
-                .llm
-                .api_key
-                .as_ref()
-                .is_none_or(|key| key.trim().is_empty())
-        {
-            return Err(LlmError::Config("llm.api_key_env".into()));
-        }
         self.validate_parameters()
     }
 
@@ -205,3 +193,8 @@ impl From<crate::eval::EvalTypeError> for LlmError {
         Self::ConfigValue(err.to_string())
     }
 }
+
+pub use crate::gate::{
+    UpgradeTomlOutcome, check_legacy_mining_toml_keys, redact_mining_toml,
+    rename_toml_section_strict, upgrade_mining_toml,
+};
