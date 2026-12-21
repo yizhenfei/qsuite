@@ -187,7 +187,14 @@ impl OrderedRequestSource for GruTrialSource<'_> {
         OrderedItemSpec {
             kind: ComputeKind::RunGruTrain,
             work_units,
-            max_parallelism: 1,
+            max_parallelism: if matches!(
+                self.ctx.cfg.device,
+                DevicePreference::Cuda | DevicePreference::Metal
+            ) {
+                1
+            } else {
+                work_units.max(1)
+            },
             requires_lightgbm: false,
             device_preference: Some(self.ctx.cfg.device),
             required_gru_backend: self.required_gru_backend,
@@ -374,12 +381,15 @@ fn run_trials(
         required_target_abi: None,
         min_memory_mb: 0,
     };
-    backend.report_supply_spec(
-        "gru_train",
-        gru_demand_spec.clone(),
-        units,
-        remaining_non_dup,
-    );
+    let supply_par = if matches!(
+        ctx.cfg.device,
+        DevicePreference::Cuda | DevicePreference::Metal
+    ) {
+        remaining_non_dup
+    } else {
+        units.max(remaining_non_dup)
+    };
+    backend.report_supply_spec("gru_train", gru_demand_spec.clone(), units, supply_par);
 
     let mut next_commit = 0usize;
     let mut callback_err: Option<FactorStoreError> = None;

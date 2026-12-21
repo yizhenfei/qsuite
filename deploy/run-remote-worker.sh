@@ -91,6 +91,8 @@ while [[ "${stopping}" -eq 0 ]]; do
     started_at="$(date +%s)"
     set +e
     docker run --rm --name qworker --network host --stop-timeout "${QWORKER_STOP_TIMEOUT}" \
+        -e CANDLE_NUM_THREADS="${CANDLE_NUM_THREADS:-1}" \
+        -e RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-1}" \
         -v "${QWORKER_CONFIG}:/etc/qsuite/qworker.toml:ro" \
         -v "${QWORKER_CACHE_DIR}:/var/cache/qworker" \
         "${QWORKER_IMAGE}" \
