@@ -165,8 +165,8 @@ fn check_duplicates(
  FROM study_combine_runs r INNER JOIN tasks t ON t.task_id=r.task_id
  WHERE r.study_id=?1 AND t.status IN ('queued','running','pausing','paused')
  UNION ALL SELECT f.id,f.name,s.input_factors_json,s.combine_config_json,1 FROM study_factors sf
- JOIN factors f ON f.id=sf.factor_id JOIN factor_lgbm_specs s ON s.factor_id=f.id
- WHERE sf.study_id=?1 AND f.kind='lgbm'",
+ JOIN factors f ON f.id=sf.factor_id JOIN factor_combine_specs s ON s.factor_id=f.id
+ WHERE sf.study_id=?1 AND f.kind IN ('lgbm','linear')",
     )?;
     let mut rows = stmt.query([study_id])?;
     while let Some(r) = rows.next()? {
@@ -752,7 +752,7 @@ impl FactorStore {
         let ids = db
             .prepare(
                 "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-             WHERE sf.study_id=?1 AND sf.status='accepted' AND f.kind='lgbm'
+             WHERE sf.study_id=?1 AND sf.status='accepted' AND f.kind IN ('lgbm','linear')
              AND NOT EXISTS(
                 SELECT 1 FROM study_segment_evals
                 WHERE study_id=?1 AND factor_id=f.id AND segment_seq=?2

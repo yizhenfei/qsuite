@@ -56,6 +56,7 @@ impl LegacyStoredModelArtifact {
             best_iteration: self.best_iteration,
             model_str: String::from_utf8(bytes).map_err(|_| failure("invalid UTF-8"))?,
             members: Vec::new(),
+            linear: None,
         })
     }
 }
@@ -109,7 +110,11 @@ pub(super) fn migrate_model_blobs(
 
 pub fn active_model_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
     let mut hashes = BTreeSet::new();
-    for table in ["factor_lgbm_specs", "factor_gru_specs"] {
+    for table in [
+        "factor_combine_specs",
+        "factor_lgbm_specs",
+        "factor_gru_specs",
+    ] {
         let has_col = conn
             .prepare(&format!(
                 "SELECT 1 FROM pragma_table_info('{table}') WHERE name='model_blob_sha256'"
@@ -204,9 +209,13 @@ fn register(
         }
     }
 
-    let id = if let Some(id) = reusable(tx, study_id, &report.combo_hash, FactorKind::Lgbm)? {
+    let target_kind = match report.combine_config.model_kind() {
+        qsuite_factor_types::combine::CombineModelKind::Lgbm => FactorKind::Lgbm,
+        qsuite_factor_types::combine::CombineModelKind::Linear => FactorKind::Linear,
+    };
+    let id = if let Some(id) = reusable(tx, study_id, &report.combo_hash, target_kind)? {
         let train_end: String = tx.query_row(
-            "SELECT train_end_date FROM factor_lgbm_specs WHERE factor_id=?",
+            "SELECT train_end_date FROM factor_combine_specs WHERE factor_id=?",
             [id],
             |r| r.get(0),
         )?;
@@ -217,8 +226,15 @@ fn register(
         check_name(tx, &study.market, input.name, 0)?;
         tx.execute(
             "INSERT INTO factors (market,name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
-             VALUES (?1,?2,?3,'',?4,'lgbm','manual',?5,?5)",
-            params![study.market, input.name, input.description, report.combo_hash, now()],
+             VALUES (?1,?2,?3,'',?4,?5,'manual',?6,?6)",
+            params![
+                study.market,
+                input.name,
+                input.description,
+                report.combo_hash,
+                target_kind.to_string(),
+                now()
+            ],
         )?;
         let id = tx.last_insert_rowid();
         for parent_id in parents {
@@ -229,7 +245,7 @@ fn register(
         }
         let config = &report.eval.config;
         tx.execute(
-            "INSERT INTO factor_lgbm_specs (
+            "INSERT INTO factor_combine_specs (
                 factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date,
                 train_end_date, combine_config_json, input_factors_json, model_blob_sha256,
                 folds_json, feature_importance_json, oos_predicted_cells,base_factor_id,factor_set_id
@@ -260,7 +276,7 @@ fn register(
 pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<LgbmFactorSpec> {
     let mut stmt = conn.prepare(
         "SELECT l.*,s.id AS study_set_id,s.name AS factor_set_name
-         FROM factor_lgbm_specs l
+         FROM factor_combine_specs l
          LEFT JOIN study_factor_sets s ON s.study_id=?2 AND s.id=coalesce(
             (SELECT r.factor_set_id FROM study_combine_runs r
              INNER JOIN tasks t ON t.task_id=r.task_id
@@ -318,6 +334,11 @@ fn display_param(field: &str, value: String) -> String {
         "sector_size" => "行业市值双中性",
         "uniform" => "均匀权重",
         "top_heavy" => "多头头部加权",
+        "lgbm" => "LightGBM",
+        "linear" => "正则化线性",
+        "squared" => "平方损失",
+        "rank_ic" => "截面 RankIC",
+        "loss" => "加权损失",
         _ => return value,
     }
     .into()
@@ -386,29 +407,100 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
         base.resolved_embargo().to_string(),
         current.resolved_embargo().to_string(),
     );
-    change!(lgbm.objective, "损失函数");
     compare(
-        "lgbm.lambdarank_truncation_level",
-        "排序截断深度",
-        base.lgbm
-            .lambdarank_truncation_level
-            .map_or_else(|| "默认".into(), |v| v.to_string()),
-        current
-            .lgbm
-            .lambdarank_truncation_level
-            .map_or_else(|| "默认".into(), |v| v.to_string()),
+        "model_kind",
+        "模型类型",
+        base.model_kind().to_string(),
+        current.model_kind().to_string(),
     );
-    change!(lgbm.num_boost_round, "最大迭代树数");
-    change!(lgbm.early_stopping_rounds, "早停耐心轮数");
-    change!(lgbm.learning_rate, "学习率");
-    change!(lgbm.num_leaves, "最大叶子数");
-    change!(lgbm.max_depth, "最大树深");
-    change!(lgbm.min_data_in_leaf, "叶最小样本数");
-    change!(lgbm.feature_fraction, "特征列采样");
-    change!(lgbm.bagging_fraction, "样本行采样");
-    change!(lgbm.lambda_l1, "L1 正则系数");
-    change!(lgbm.lambda_l2, "L2 正则系数");
-    change!(lgbm.seed, "随机种子");
+    if let (Some(bl), Some(cl)) = (&base.linear, &current.linear) {
+        compare(
+            "linear.loss",
+            "线性损失函数",
+            bl.loss.to_string(),
+            cl.loss.to_string(),
+        );
+        compare(
+            "linear.alpha",
+            "正则强度",
+            bl.alpha.to_string(),
+            cl.alpha.to_string(),
+        );
+        compare(
+            "linear.alpha_grid",
+            "正则网格",
+            bl.alpha_grid
+                .as_ref()
+                .map_or_else(|| "固定".into(), |g| format!("{g:?}")),
+            cl.alpha_grid
+                .as_ref()
+                .map_or_else(|| "固定".into(), |g| format!("{g:?}")),
+        );
+        compare(
+            "linear.valid_metric",
+            "验证选参指标",
+            bl.valid_metric.to_string(),
+            cl.valid_metric.to_string(),
+        );
+        compare(
+            "linear.l1_ratio",
+            "L1 比例",
+            bl.l1_ratio.to_string(),
+            cl.l1_ratio.to_string(),
+        );
+        compare(
+            "linear.huber_delta",
+            "Huber 阈值倍数",
+            bl.huber_delta
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+            cl.huber_delta
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+        );
+        compare(
+            "linear.non_negative",
+            "非负权重约束",
+            bl.non_negative.to_string(),
+            cl.non_negative.to_string(),
+        );
+        compare(
+            "linear.time_decay_halflife",
+            "时间衰减半衰期",
+            bl.time_decay_halflife
+                .map_or_else(|| "关闭".into(), |v| v.to_string()),
+            cl.time_decay_halflife
+                .map_or_else(|| "关闭".into(), |v| v.to_string()),
+        );
+        compare(
+            "linear.min_valid_feature_ratio",
+            "有效特征最小占比",
+            bl.min_valid_feature_ratio.to_string(),
+            cl.min_valid_feature_ratio.to_string(),
+        );
+    } else if !base.is_linear() && !current.is_linear() {
+        change!(lgbm.objective, "损失函数");
+        compare(
+            "lgbm.lambdarank_truncation_level",
+            "排序截断深度",
+            base.lgbm
+                .lambdarank_truncation_level
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+            current
+                .lgbm
+                .lambdarank_truncation_level
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+        );
+        change!(lgbm.num_boost_round, "最大迭代树数");
+        change!(lgbm.early_stopping_rounds, "早停耐心轮数");
+        change!(lgbm.learning_rate, "学习率");
+        change!(lgbm.num_leaves, "最大叶子数");
+        change!(lgbm.max_depth, "最大树深");
+        change!(lgbm.min_data_in_leaf, "叶最小样本数");
+        change!(lgbm.feature_fraction, "特征列采样");
+        change!(lgbm.bagging_fraction, "样本行采样");
+        change!(lgbm.lambda_l1, "L1 正则系数");
+        change!(lgbm.lambda_l2, "L2 正则系数");
+        change!(lgbm.seed, "随机种子");
+    }
     changes
 }
 
@@ -428,7 +520,7 @@ fn combine_diff(
     let Some((base_factor_name, inputs, params)) = db
         .query_row(
             "SELECT f.name,s.input_factors_json,s.combine_config_json
-         FROM factor_lgbm_specs s JOIN factors f ON f.id=s.factor_id WHERE s.factor_id=?",
+         FROM factor_combine_specs s JOIN factors f ON f.id=s.factor_id WHERE s.factor_id=?",
             [base_factor_id],
             |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
         )

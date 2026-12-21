@@ -54,7 +54,7 @@ const countLabel = new Intl.NumberFormat('zh-CN');
 const dateRange = (start: string | null, end: string | null) => start && end ? `${start} – ${end}` : '—';
 
 export function FactorKindPill({ kind }: { kind: FactorKind }) {
-  return <span className={`factor-kind mono ${kind === 'gru' ? 'cyan' : kind === 'lgbm' ? 'blue' : 'muted'}`}>
+  return <span className={`factor-kind mono ${kind === 'gru' ? 'cyan' : kind === 'lgbm' ? 'blue' : kind === 'linear' ? 'green' : 'muted'}`}>
     {kind.toUpperCase()}
   </span>;
 }
@@ -512,16 +512,20 @@ function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate:
         </>],
       ]} />
       <section className="surface factor-card">
-        <h3>特征重要性</h3>
+        <h3>{config.linear ? '特征权重与稳定性' : '特征重要性'}</h3>
         {!spec.feature_importance.length && <p className="muted">暂无特征重要性数据</p>}
         <ul className="factor-bars factor-importance">
           {(() => {
             const maxGain = Math.max(0.0001, ...spec.feature_importance.map((r) => r.gain_share ?? 0));
             return spec.feature_importance.slice(0, 15).map((row) => <li key={row.expr_hash}>
               <span className="mono" title={row.name}>{row.name}</span>
-              <FactorBar share={(row.gain_share ?? 0) / maxGain} tone="blue" />
+              <FactorBar share={(row.gain_share ?? 0) / maxGain} tone={config.linear ? 'green' : 'blue'} />
               <span className="mono numeric">{percent(row.gain_share)}</span>
-              <span className="mono muted numeric">分裂 {metric(row.split, 0)}</span>
+              {config.linear
+                ? <span className="mono muted numeric" title={`跨折标准差 ${metric(row.coef_std, 4)}`}>
+                    {row.mean_coef != null ? `${row.mean_coef >= 0 ? '+' : ''}${metric(row.mean_coef, 4)} ± ${metric(row.coef_std, 4)}` : '—'}
+                  </span>
+                : <span className="mono muted numeric">分裂 {metric(row.split, 0)}</span>}
             </li>);
           })()}
         </ul>
@@ -529,7 +533,7 @@ function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate:
       <section className="surface">
         <div className="panel-heading bordered">
           <h3 className="strong">逐折训练记录</h3>
-          {spec.folds.length > 0 && (() => {
+          {spec.folds.length > 0 && !config.linear && (() => {
             const iters = spec.folds.map((f) => f.best_iteration).sort((a, b) => a - b);
             const mid = Math.floor(iters.length / 2);
             const median = iters.length % 2 ? iters[mid] : Math.round((iters[mid - 1] + iters[mid]) / 2);
@@ -549,14 +553,17 @@ function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate:
               <th scope="col" className="numeric">折序号</th><th scope="col">训练期</th>
               <th scope="col">验证期</th><th scope="col">预测期</th>
               <th scope="col" className="numeric" title="训练 / 验证 / 预测">样本数</th>
-              <th scope="col" className="numeric">早停轮次</th><th scope="col" className="numeric">验证集误差</th>
+              <th scope="col" className="numeric">{config.linear ? '选中 α / 活跃特征' : '早停轮次'}</th>
+              <th scope="col" className="numeric">{config.linear && config.linear.valid_metric === 'rank_ic' ? '验证 −RankIC' : '验证集误差'}</th>
             </tr></thead>
             <tbody>{spec.folds.map((fold) => <tr key={fold.fold_index} className="mono">
               <td className="numeric">{fold.fold_index}</td>
               <td>{dateRange(fold.train_start, fold.train_end)}</td><td>{dateRange(fold.valid_start, fold.valid_end)}</td>
               <td>{dateRange(fold.pred_start, fold.pred_end)}</td>
               <td className="numeric">{[fold.train_samples, fold.valid_samples, fold.pred_samples].map((n) => countLabel.format(n)).join(' / ')}</td>
-              <td className="numeric" title={`共运行 ${fold.iterations_run} 轮`}>{fold.best_iteration}</td>
+              {config.linear
+                ? <td className="numeric">{fold.selected_alpha != null ? fold.selected_alpha : '—'} / {fold.active_features ?? '—'}</td>
+                : <td className="numeric" title={`共运行 ${fold.iterations_run} 轮`}>{fold.best_iteration}</td>}
               <td className="numeric">{metric(fold.best_valid_loss, 6)}</td>
             </tr>)}</tbody>
           </table>
@@ -679,7 +686,7 @@ export default function FactorDrawer({
   const [feedback, setFeedback] = useState('');
   const data = detail.data;
   const factor = data?.factor;
-  const spec = factor?.kind === 'lgbm' ? data?.lgbm_spec : null;
+  const spec = factor && (factor.kind === 'lgbm' || factor.kind === 'linear') ? data?.lgbm_spec : null;
 
   const tab = requestedTab === 'overview' || requestedTab === 'evals' ? requestedTab
     : data?.gru_spec ? 'gru' : spec ? 'lgbm' : 'overview';
@@ -816,7 +823,7 @@ export default function FactorDrawer({
               <span>更新 <time className="mono" dateTime={data.factor.updated_at} title={data.factor.updated_at}>{dateLabel(data.factor.updated_at)}</time></span>
             </div>
           </div>
-          {isGlobal && activeRanges.length > 0 && data.factor.kind !== 'lgbm' && (
+          {isGlobal && activeRanges.length > 0 && data.factor.kind !== 'lgbm' && data.factor.kind !== 'linear' && (
             <div className="surface factor-card toolbar" style={{ gap: 8 }}>
               <select
                 aria-label="选择评测靶场"

@@ -6,7 +6,7 @@ use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport, Neutrali
 use qsuite_factor_store::*;
 use qsuite_storage::blobs::{put_blob, read_blob};
 use qsuite_worker_proto::{
-    BlobRef, ComputeDemandSpec, ComputeKind, ComputeRequest, ComputeResponse, EvalLgbmRequest,
+    BlobRef, ComputeDemandSpec, ComputeKind, ComputeRequest, ComputeResponse, EvalCombineRequest,
     FinalizeCombineRequest, KernelBackend, KernelProgress, MAX_MESSAGE_BYTES, OrderedItemSpec,
     OrderedRequestSource, PrepareCombineRequest, ProtoError, RequestStream, RunCombineRequest,
     RunCombineShardRequest, StreamDecision, WireCombineInputFactor, WireCombineShardPart,
@@ -87,7 +87,7 @@ impl OrderedRequestSource for CombineShardSource {
             kind: ComputeKind::RunCombine,
             work_units: units,
             max_parallelism: units,
-            requires_lightgbm: true,
+            requires_lightgbm: !self.combine_config.is_linear(),
             device_preference: None,
             required_gru_backend: None,
             required_target_abi: None,
@@ -555,11 +555,12 @@ pub fn lgbm_eval_request(
             expr_toml: f.expr_toml,
         })
         .collect();
-    Ok(ComputeRequest::EvalLgbm(EvalLgbmRequest {
+    Ok(ComputeRequest::EvalCombine(EvalCombineRequest {
         segment_start: eval_template.start,
         segment_end: eval_template.end,
         eval_template,
         factor_expr_hash,
+        model_kind: spec.combine_config.model_kind(),
         preprocess: spec.combine_config.preprocess,
         sampling: spec.combine_config.sampling(),
         signal_ema_halflife: spec.combine_config.signal_ema_halflife,
@@ -655,8 +656,8 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let ComputeResponse::LgbmEvaluated(output) = result.map_err(combine_error)? else {
-            return Err(invalid("expected LgbmEvaluated"));
+        let ComputeResponse::CombineEvaluated(output) = result.map_err(combine_error)? else {
+            return Err(invalid("expected CombineEvaluated"));
         };
         if !on_model(factor.id, already_done + idx + 1, total, &output.report)? {
             break;

@@ -361,8 +361,9 @@ fn derived_config_and_capabilities() {
         a.capabilities.gru_backend,
         WorkerCapabilities::probe(None).gru_backend
     );
+    assert!(!a.capabilities.lightgbm_available);
     assert!(
-        !a.capabilities
+        a.capabilities
             .compute_kinds
             .contains(&ComputeKind::RunCombine)
     );

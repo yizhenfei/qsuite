@@ -75,8 +75,14 @@ function CombineJobDrawer({ run, action, onClose, busy, error }: {
         <div className="surface factor-card"><dt className="muted">{windows[c.window_mode]}</dt>
           <dd>训练 {c.train_window} 天，验证 {c.valid_window} 天</dd>
           <dd>每 {c.retrain_every} 天重训，隔离 {c.embargo_days ?? c.label_horizon + 1} 天</dd></div>
-        <div className="surface factor-card"><dt className="muted">{objectives[t.objective]}</dt>
-          <dd>{t.num_leaves}叶 / 深{t.max_depth}</dd><dd>学习率 {t.learning_rate}，{t.num_boost_round}轮</dd></div>
+        <div className="surface factor-card">{c.linear ? <>
+          <dt className="muted">正则化线性 · {c.linear.loss === 'huber' ? 'Huber' : '平方损失'}</dt>
+          <dd>L1 比例 {c.linear.l1_ratio}{c.linear.non_negative ? ' · 非负' : ''}</dd>
+          <dd>{c.linear.alpha_grid?.length ? `网格 ${c.linear.alpha_grid.length} 档` : `α = ${c.linear.alpha}`}</dd>
+        </> : <>
+          <dt className="muted">{objectives[t.objective]}</dt>
+          <dd>{t.num_leaves}叶 / 深{t.max_depth}</dd><dd>学习率 {t.learning_rate}，{t.num_boost_round}轮</dd>
+        </>}</div>
       </dl>
       <ErrorText message={detail.error} retry={detail.retry} />
       <section className="surface factor-card"><h3>训练日志</h3>

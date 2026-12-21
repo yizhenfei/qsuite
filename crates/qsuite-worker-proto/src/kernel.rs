@@ -727,7 +727,7 @@ impl ComputeKernel {
                     sec,
                 ))
             }
-            ComputeRequest::EvalLgbm(r) => {
+            ComputeRequest::EvalCombine(r) => {
                 let days = trading_days(r.segment_start, r.segment_end);
                 let features = r.inputs.len().max(1) as u64;
                 days.saturating_mul(sec)
@@ -1041,7 +1041,7 @@ fn should_release_idle_data(request: &ComputeRequest) -> bool {
             | ComputeRequest::RunCombine(_)
             | ComputeRequest::RunCombineShard(_)
             | ComputeRequest::FinalizeCombine(_)
-            | ComputeRequest::EvalLgbm(_)
+            | ComputeRequest::EvalCombine(_)
             | ComputeRequest::EvalSingleFactor(_)
             | ComputeRequest::RunGruTrain(_)
             | ComputeRequest::RunGruShard(_)
@@ -1289,7 +1289,9 @@ impl KernelSession<'_> {
                 }
                 SingleFactorEvaluated(Box::new(EvalSingleFactorOutput { report }))
             }
-            ComputeRequest::EvalLgbm(req) => LgbmEvaluated(Box::new(self.eval_lgbm(req, stop)?)),
+            ComputeRequest::EvalCombine(req) => {
+                CombineEvaluated(Box::new(self.eval_combine(req, stop)?))
+            }
             ComputeRequest::RunBacktest(_) | ComputeRequest::RunCryptoBacktest(_) => {
                 return Err(ProtoError::Invalid("backtest requires qworker"));
             }
@@ -2155,7 +2157,7 @@ fn estimate_source_recompute_bytes(
     let signal_f64 = checked_mul(cells, 8, "signal_f64")?;
     match source {
         WireBacktestFactorSource::Expr { .. } => Ok(signal_f64),
-        WireBacktestFactorSource::Lgbm { input_exprs, .. } => {
+        WireBacktestFactorSource::Combine { input_exprs, .. } => {
             let features = (input_exprs.len().max(1)) as u64;
             let raw_grid =
                 checked_mul(checked_mul(cells, features, "lgbm_cells")?, 4, "lgbm_grid")?;
@@ -2300,7 +2302,7 @@ pub(crate) fn estimate_factor_signal_bytes(
     const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
     let retained_signals = eval_days.saturating_mul(sec).saturating_mul(24);
     let signal_gen = match source {
-        WireBacktestFactorSource::Lgbm { input_exprs, .. } => eval_days
+        WireBacktestFactorSource::Combine { input_exprs, .. } => eval_days
             .saturating_mul(sec)
             .saturating_mul(input_exprs.len().max(1) as u64)
             .saturating_mul(4)
@@ -2326,7 +2328,7 @@ pub(crate) fn estimate_factor_signal_bytes(
         WireBacktestFactorSource::Expr { .. } => eval_days.saturating_mul(sec).saturating_mul(16),
     };
     let filtered = match source {
-        WireBacktestFactorSource::Lgbm { sampling, .. } => sampling.is_some(),
+        WireBacktestFactorSource::Combine { sampling, .. } => sampling.is_some(),
         WireBacktestFactorSource::Gru { gru_config, .. } => gru_config.sample_filter.is_some(),
         _ => false,
     };
@@ -2670,7 +2672,8 @@ mod broker_tests {
         // and mounted factor signals are reserved on-demand exclusively by single-flight Leaders.
         assert_eq!(plain_bytes, 64 * 1024 * 1024);
 
-        let lgbm_source = |inputs: usize| WireBacktestFactorSource::Lgbm {
+        let lgbm_source = |inputs: usize| WireBacktestFactorSource::Combine {
+            model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
             preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
             sampling: None,
             signal_ema_halflife: None,

@@ -115,7 +115,7 @@ fn dedup_panel_and_fp(
             values.truncate(ctx.obs_dates().len() * ctx.0.securities().len());
             (ctx, values)
         }
-        WireBacktestFactorSource::Lgbm {
+        WireBacktestFactorSource::Combine {
             preprocess,
             sampling,
             signal_ema_halflife,

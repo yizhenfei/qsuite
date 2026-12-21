@@ -22,17 +22,52 @@ pub enum DividendTaxMode {
     None,
 }
 
-/// Immutable, strictly sorted (by `trade_date` ASC, `symbol` ASC) daily mounted factor table.
-/// Backed by a single contiguous CSR slice to eliminate per-day `Vec` heap fragmentation and allow
-/// zero-copy `Arc` sharing across factor slots and concurrent backtests.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DailyFactorTable {
+#[derive(Debug, PartialEq)]
+struct DailyFactorStorage {
     dates: Box<[TradeDate]>,
     offsets: Box<[usize]>,
     entries: Box<[FactorView]>,
 }
 
+/// Immutable, strictly sorted (by `trade_date` ASC, `symbol` ASC) daily mounted factor table.
+/// Backed by a shared contiguous CSR slice to eliminate per-day `Vec` heap fragmentation and allow
+/// zero-copy `Arc` sharing (and date-windowed views) across factor slots and concurrent backtests.
+#[derive(Debug, Clone)]
+pub struct DailyFactorTable {
+    storage: Arc<DailyFactorStorage>,
+    window: Option<(TradeDate, TradeDate)>,
+}
+
+impl PartialEq for DailyFactorTable {
+    fn eq(&self, other: &Self) -> bool {
+        if self.window.is_none() && other.window.is_none() {
+            return Arc::ptr_eq(&self.storage, &other.storage) || self.storage == other.storage;
+        }
+        let (s_start, s_end) = self.date_index_range();
+        let (o_start, o_end) = other.date_index_range();
+        if self.storage.dates[s_start..s_end] != other.storage.dates[o_start..o_end] {
+            return false;
+        }
+        (s_start..s_end).zip(o_start..o_end).all(|(si, oi)| {
+            self.storage.entries[self.storage.offsets[si]..self.storage.offsets[si + 1]]
+                == other.storage.entries[other.storage.offsets[oi]..other.storage.offsets[oi + 1]]
+        })
+    }
+}
+
 impl DailyFactorTable {
+    fn date_index_range(&self) -> (usize, usize) {
+        let dates = &self.storage.dates;
+        match self.window {
+            None => (0, dates.len()),
+            Some((min_d, max_d)) => {
+                let start = dates.partition_point(|&d| d < min_d);
+                let end = dates.partition_point(|&d| d <= max_d);
+                (start, end.max(start))
+            }
+        }
+    }
+
     pub fn from_daily_rows(rows: BTreeMap<TradeDate, Vec<(SecurityId, f64)>>) -> Self {
         let day_count = rows.len();
         let total: usize = rows.values().map(Vec::len).sum();
@@ -54,9 +89,12 @@ impl DailyFactorTable {
             offsets.push(entries.len());
         }
         Self {
-            dates: dates.into_boxed_slice(),
-            offsets: offsets.into_boxed_slice(),
-            entries: entries.into_boxed_slice(),
+            storage: Arc::new(DailyFactorStorage {
+                dates: dates.into_boxed_slice(),
+                offsets: offsets.into_boxed_slice(),
+                entries: entries.into_boxed_slice(),
+            }),
+            window: None,
         }
     }
 
@@ -78,34 +116,61 @@ impl DailyFactorTable {
             offsets.push(entries.len());
         }
         Self {
-            dates: dates.into_boxed_slice(),
-            offsets: offsets.into_boxed_slice(),
-            entries: entries.into_boxed_slice(),
+            storage: Arc::new(DailyFactorStorage {
+                dates: dates.into_boxed_slice(),
+                offsets: offsets.into_boxed_slice(),
+                entries: entries.into_boxed_slice(),
+            }),
+            window: None,
         }
     }
 
+    /// Returns a zero-copy view restricted to `[min_date, max_date]` inclusive.
+    pub fn windowed(&self, min_date: TradeDate, max_date: TradeDate) -> Self {
+        let window = match self.window {
+            Some((cur_min, cur_max)) => Some((cur_min.max(min_date), cur_max.min(max_date))),
+            None => Some((min_date, max_date)),
+        };
+        Self {
+            storage: Arc::clone(&self.storage),
+            window,
+        }
+    }
+
+    /// Returns `true` when both tables share the exact same backing CSR allocation.
+    pub fn shares_storage_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.storage, &other.storage)
+    }
+
     pub fn slice_on(&self, date: TradeDate) -> &[FactorView] {
-        self.dates
-            .binary_search(&date)
-            .map_or(&[], |i| &self.entries[self.offsets[i]..self.offsets[i + 1]])
+        if let Some((min_d, max_d)) = self.window
+            && (date < min_d || date > max_d)
+        {
+            return &[];
+        }
+        self.storage.dates.binary_search(&date).map_or(&[], |i| {
+            &self.storage.entries[self.storage.offsets[i]..self.storage.offsets[i + 1]]
+        })
     }
 
     pub fn heap_bytes(&self) -> usize {
-        std::mem::size_of_val(&*self.dates)
-            + std::mem::size_of_val(&*self.offsets)
-            + std::mem::size_of_val(&*self.entries)
+        std::mem::size_of_val(&*self.storage.dates)
+            + std::mem::size_of_val(&*self.storage.offsets)
+            + std::mem::size_of_val(&*self.storage.entries)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries_len() == 0
     }
 
     pub fn dates_len(&self) -> usize {
-        self.dates.len()
+        let (start, end) = self.date_index_range();
+        end - start
     }
 
     pub fn entries_len(&self) -> usize {
-        self.entries.len()
+        let (start, end) = self.date_index_range();
+        self.storage.offsets[end] - self.storage.offsets[start]
     }
 }
 

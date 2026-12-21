@@ -231,11 +231,12 @@ fn gru_train_archive_replay_and_cancel() {
         };
         assert_eq!(report.expr_hash, detail.factor.expr_hash);
         let day = cfg.eval.start;
-        let request = ComputeRequest::EvalLgbm(EvalLgbmRequest {
+        let request = ComputeRequest::EvalCombine(EvalCombineRequest {
             segment_start: day,
             segment_end: Some(day),
             eval_template: cfg.eval.clone(),
             factor_expr_hash: String::new(),
+            model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
             preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsZscore,
             sampling: None,
             signal_ema_halflife: None,
@@ -245,7 +246,7 @@ fn gru_train_archive_replay_and_cancel() {
             model_blob: BlobRef { offset: 0, len: 0 },
             blobs: vec![],
         });
-        let result = ComputeResponse::LgbmEvaluated(Box::new(EvalLgbmOutput {
+        let result = ComputeResponse::CombineEvaluated(Box::new(EvalCombineOutput {
             panel_scope: String::new(),
             report: *report,
         }));
@@ -259,15 +260,15 @@ fn gru_train_archive_replay_and_cancel() {
             rank_within_filtered: true,
             predict_scope: qsuite_factor_types::combine::PredictScope::Filtered,
         };
-        let ComputeRequest::EvalLgbm(mut filtered_req) = request.clone() else {
+        let ComputeRequest::EvalCombine(mut filtered_req) = request.clone() else {
             panic!()
         };
         filtered_req.sampling = Some(filtered_sampling.clone());
-        let roundtrip: EvalLgbmRequest =
+        let roundtrip: EvalCombineRequest =
             serde_json::from_str(&serde_json::to_string(&filtered_req).unwrap()).unwrap();
         assert_eq!(roundtrip.sampling, Some(filtered_sampling));
         assert_eq!(
-            result.completed_units(ComputeRequest::EvalLgbm(roundtrip).estimated_units()),
+            result.completed_units(ComputeRequest::EvalCombine(roundtrip).estimated_units()),
             3
         );
         let duplicate = queue(&f, &cfg);

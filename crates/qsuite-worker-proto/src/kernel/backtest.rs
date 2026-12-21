@@ -1,7 +1,7 @@
 pub(super) mod archive;
 use super::backtest_cache::{
     BacktestSignalCache, BacktestSignalKey, CacheOrigin, MarketSnapshotCache, MarketSnapshotKey,
-    SignalClaim, SignalLeaderGuard,
+    SignalClaim, SignalLeaderGuard, align_calendar_month_window,
 };
 use super::*;
 use qsuite_backtest::{
@@ -11,6 +11,7 @@ use qsuite_backtest::{
 use qsuite_combine::{
     CombineError, compute_factor_signals_cancellable, predict_on_view_with_progress,
 };
+use qsuite_core::TradeDate;
 use qsuite_data_engine::DataRequest;
 use qsuite_factor_types::backtest::{
     BacktestRunInput, BacktestTiming, CacheLookupStatus, FactorSignalTiming,
@@ -58,9 +59,25 @@ fn emit_progress(
     }
 }
 
+fn calendar_days_in(calendar: &[TradeDate], first: TradeDate, last: TradeDate) -> usize {
+    if first > last {
+        return 0;
+    }
+    let start = calendar.partition_point(|&d| d < first);
+    let end = calendar.partition_point(|&d| d <= last);
+    end.saturating_sub(start)
+}
+
+fn previous_calendar_date(calendar: &[TradeDate], date: TradeDate) -> Option<TradeDate> {
+    let idx = calendar.partition_point(|&d| d < date);
+    idx.checked_sub(1).and_then(|i| calendar.get(i).copied())
+}
+
 struct PreparedExprItem {
     slots: Vec<String>,
     key: BacktestSignalKey,
+    sig_start: TradeDate,
+    sig_end: TradeDate,
     expr_toml: String,
     reserve_bytes: u64,
 }
@@ -127,16 +144,16 @@ impl KernelSession<'_> {
             .open_pinned_store(manifest_id_pinned.as_str())
             .map_err(ProtoError::Eval)?;
         let store = &pinned_store;
+        let latest_trade_date: TradeDate = store
+            .read_manifest()
+            .map_err(config_error)?
+            .latest_trade_date
+            .parse()
+            .map_err(config_error)?;
+        let calendar = store.read_trading_calendar().map_err(config_error)?;
+        let cal_dates = calendar.dates();
         let start = req.start_date;
-        let end = match req.end_date {
-            Some(d) => d,
-            None => store
-                .read_manifest()
-                .map_err(config_error)?
-                .latest_trade_date
-                .parse()
-                .map_err(config_error)?,
-        };
+        let end = req.end_date.unwrap_or(latest_trade_date);
         let mut config = BacktestConfig {
             benchmark: req.benchmark,
             lookback_days: req.lookback_days,
@@ -173,7 +190,12 @@ impl KernelSession<'_> {
             return Err(ProtoError::Invalid("backtest market snapshot changed"));
         }
         let total_days = window.eval_trading_days;
-        let eval_days = total_days.max(1) as u64;
+        let eval_first = cal_dates[cal_dates.partition_point(|&d| d < start)];
+        let eval_last = cal_dates[cal_dates.partition_point(|&d| d <= end) - 1];
+        // `DataEngine::prepare` with `sim_context: None` sets `lookback() = 1`, so signal
+        // tables always include the prior trading session (`T-1`) for Day-0 `BeforeTrading` /
+        // `OnBarOpen` lookups. Keep that session when slicing aligned cache entries.
+        let prev_before_start = previous_calendar_date(cal_dates, eval_first).unwrap_or(eval_first);
         let sec_hint = security_count_hint as u64;
         let gru_backend = qsuite_gru::probe_gru_backend();
         let sessions = self.data.session_factory();
@@ -196,15 +218,33 @@ impl KernelSession<'_> {
             let mut pending_exprs = Vec::new();
             let mut model_items = Vec::new();
             for item in req.mounted_factors {
-                let reserve_bytes = estimate_factor_signal_bytes(&item.source, eval_days, sec_hint);
                 match item.source {
                     WireBacktestFactorSource::Expr { expr_toml } => {
                         let spec = FactorSpec::parse_toml(&expr_toml)?;
                         let checked = check_factor(&spec)?;
+                        let (sig_start, sig_end) = if checked.is_start_date_invariant() {
+                            align_calendar_month_window(
+                                cal_dates,
+                                eval_first,
+                                eval_last,
+                                latest_trade_date,
+                            )
+                        } else {
+                            (start, end)
+                        };
+                        let aligned_days =
+                            calendar_days_in(cal_dates, sig_start, sig_end).max(1) as u64;
+                        let reserve_bytes = estimate_factor_signal_bytes(
+                            &WireBacktestFactorSource::Expr {
+                                expr_toml: String::new(),
+                            },
+                            aligned_days,
+                            sec_hint,
+                        );
                         let key = BacktestSignalKey::for_expr(
                             manifest_id.clone(),
-                            start,
-                            end,
+                            sig_start,
+                            sig_end,
                             &checked,
                             &expr_toml,
                             &req.study_universe,
@@ -214,11 +254,13 @@ impl KernelSession<'_> {
                         pending_exprs.push(PreparedExprItem {
                             slots: item.slots,
                             key,
+                            sig_start,
+                            sig_end,
                             expr_toml,
                             reserve_bytes,
                         });
                     }
-                    other => model_items.push((item.slots, other, reserve_bytes)),
+                    other => model_items.push((item.slots, other)),
                 }
             }
 
@@ -233,7 +275,11 @@ impl KernelSession<'_> {
                     match signal_cache.claim_or_probe(item.key.clone()) {
                         SignalClaim::Hit(table) => {
                             let slots = item.slots.clone();
-                            bind_slots(&mut config.factors, item.slots, table)?;
+                            bind_slots(
+                                &mut config.factors,
+                                item.slots,
+                                Arc::new(table.windowed(prev_before_start, eval_last)),
+                            )?;
                             factor_cache_hits += 1;
                             factor_details.push(FactorSignalTiming {
                                 slots,
@@ -271,8 +317,8 @@ impl KernelSession<'_> {
                             let spec = FactorSpec::parse_toml(&item.expr_toml)?;
                             let rows = match compute_factor_signals_cancellable(
                                 &mut data,
-                                start,
-                                end,
+                                item.sig_start,
+                                item.sig_end,
                                 &study_universe,
                                 study_benchmark,
                                 study_min_list_days,
@@ -302,7 +348,11 @@ impl KernelSession<'_> {
                     for output in outputs {
                         let (slots, table, duration_ms) = output?;
                         let detail_slots = slots.clone();
-                        bind_slots(&mut config.factors, slots, table)?;
+                        bind_slots(
+                            &mut config.factors,
+                            slots,
+                            Arc::new(table.windowed(prev_before_start, eval_last)),
+                        )?;
                         factor_details.push(FactorSignalTiming {
                             slots: detail_slots,
                             kind: "expr".into(),
@@ -318,7 +368,11 @@ impl KernelSession<'_> {
                 for (item, flight, wait_started) in waiting {
                     if let Some(table) = flight.wait(stop, admission.as_deref())? {
                         let slots = item.slots.clone();
-                        bind_slots(&mut config.factors, item.slots, table)?;
+                        bind_slots(
+                            &mut config.factors,
+                            item.slots,
+                            Arc::new(table.windowed(prev_before_start, eval_last)),
+                        )?;
                         factor_single_flight_waits += 1;
                         factor_details.push(FactorSignalTiming {
                             slots,
@@ -335,12 +389,13 @@ impl KernelSession<'_> {
             // Phase 1b: Resolve LGBM / GRU factors outside ComputePool with dynamic multi-core
             // burst leasing (0 leased threads during DataEngine::prepare; lease dropped before
             // strategy loop).
-            for (slots, source, reserve_bytes) in model_items {
+            for (slots, source) in model_items {
                 check_stop(stop)?;
                 let item_started = Instant::now();
                 let slots_copy = slots.clone();
                 let (kind, table, origin) = match source {
-                    WireBacktestFactorSource::Lgbm {
+                    WireBacktestFactorSource::Combine {
+                        model_kind,
                         preprocess,
                         sampling,
                         signal_ema_halflife,
@@ -361,10 +416,40 @@ impl KernelSession<'_> {
                             .iter()
                             .map(check_factor)
                             .collect::<Result<Vec<_>, _>>()?;
-                        let key = BacktestSignalKey::for_lgbm(
+                        let (sig_start, sig_end) =
+                            if checked.iter().all(CheckedFactor::is_start_date_invariant) {
+                                align_calendar_month_window(
+                                    cal_dates,
+                                    eval_first,
+                                    eval_last,
+                                    latest_trade_date,
+                                )
+                            } else {
+                                (start, end)
+                            };
+                        let aligned_days =
+                            calendar_days_in(cal_dates, sig_start, sig_end).max(1) as u64;
+                        let reserve_bytes = estimate_factor_signal_bytes(
+                            &WireBacktestFactorSource::Combine {
+                                model_kind,
+                                preprocess,
+                                sampling: sampling.clone(),
+                                signal_ema_halflife,
+                                train_universe: train_universe.clone(),
+                                train_benchmark,
+                                train_min_list_days,
+                                input_exprs: Vec::new(),
+                                model_sha256: String::new(),
+                                model_blob,
+                            },
+                            aligned_days,
+                            sec_hint,
+                        );
+                        let key = BacktestSignalKey::for_combine(
                             manifest_id.clone(),
-                            start,
-                            end,
+                            sig_start,
+                            sig_end,
+                            model_kind,
                             preprocess,
                             sampling.as_ref(),
                             signal_ema_halflife,
@@ -405,11 +490,11 @@ impl KernelSession<'_> {
                                 let earliest =
                                     fold_models.iter().map(|m| m.pred_start).min().unwrap();
                                 let extend_for_ema =
-                                    signal_ema_halflife.is_some() && earliest < start;
+                                    signal_ema_halflife.is_some() && earliest < sig_start;
                                 let mut data = sessions.open();
                                 let view = data.prepare(&DataRequest {
-                                    eval_start: if extend_for_ema { earliest } else { start },
-                                    eval_end: Some(end),
+                                    eval_start: if extend_for_ema { earliest } else { sig_start },
+                                    eval_end: Some(sig_end),
                                     warmup_days: warmup,
                                     universe: train_universe,
                                     benchmark: Some(train_benchmark),
@@ -419,7 +504,7 @@ impl KernelSession<'_> {
                                 })?;
                                 let target_first = if extend_for_ema {
                                     let dates = view.panel_view().cn_a_dates();
-                                    let idx = dates.partition_point(|&d| d < start);
+                                    let idx = dates.partition_point(|&d| d < sig_start);
                                     dates.get(idx.saturating_sub(1)).copied()
                                 } else {
                                     None
@@ -465,10 +550,42 @@ impl KernelSession<'_> {
                     } => {
                         let model_bytes = model_blob.bytes(&attachments)?;
                         verify_blob_sha256(model_bytes, &model_sha256)?;
+                        let extra_specs = extra_factors
+                            .iter()
+                            .map(|f| FactorSpec::parse_toml(&f.expr_toml))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let extras = qsuite_gru::check_gru_extras(&extra_specs)?;
+                        let (sig_start, sig_end) =
+                            if extras.iter().all(CheckedFactor::is_start_date_invariant) {
+                                align_calendar_month_window(
+                                    cal_dates,
+                                    eval_first,
+                                    eval_last,
+                                    latest_trade_date,
+                                )
+                            } else {
+                                (start, end)
+                            };
+                        let aligned_days =
+                            calendar_days_in(cal_dates, sig_start, sig_end).max(1) as u64;
+                        let reserve_bytes = estimate_factor_signal_bytes(
+                            &WireBacktestFactorSource::Gru {
+                                spec_hash: String::new(),
+                                train_universe: train_universe.clone(),
+                                train_benchmark,
+                                train_min_list_days,
+                                gru_config: gru_config.clone(),
+                                extra_factors: Vec::new(),
+                                model_sha256: String::new(),
+                                model_blob,
+                            },
+                            aligned_days,
+                            sec_hint,
+                        );
                         let key = BacktestSignalKey::for_gru(
                             manifest_id.clone(),
-                            start,
-                            end,
+                            sig_start,
+                            sig_end,
                             &spec_hash,
                             &train_universe,
                             train_benchmark,
@@ -500,11 +617,6 @@ impl KernelSession<'_> {
                                     .transpose()?;
                                 let models = qsuite_gru::decode_gru_models_blob(model_bytes)
                                     .map_err(GruError::from)?;
-                                let extra_specs = extra_factors
-                                    .iter()
-                                    .map(|f| FactorSpec::parse_toml(&f.expr_toml))
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                let extras = qsuite_gru::check_gru_extras(&extra_specs)?;
                                 gru_config.validate(extras.len()).map_err(GruError::from)?;
                                 let warmup = gru_inference_warmup(
                                     &gru_config,
@@ -512,8 +624,8 @@ impl KernelSession<'_> {
                                 );
                                 let mut data = sessions.open();
                                 let view = data.prepare(&DataRequest {
-                                    eval_start: start,
-                                    eval_end: Some(end),
+                                    eval_start: sig_start,
+                                    eval_end: Some(sig_end),
                                     universe: train_universe,
                                     benchmark: Some(train_benchmark),
                                     min_list_days: train_min_list_days,
@@ -562,7 +674,11 @@ impl KernelSession<'_> {
                     CacheOrigin::SingleFlightShared => factor_single_flight_waits += 1,
                     CacheOrigin::Miss => enforce_budget(),
                 }
-                bind_slots(&mut config.factors, slots, table)?;
+                bind_slots(
+                    &mut config.factors,
+                    slots,
+                    Arc::new(table.windowed(prev_before_start, eval_last)),
+                )?;
                 factor_details.push(FactorSignalTiming {
                     slots: slots_copy,
                     kind: kind.into(),
@@ -583,16 +699,23 @@ impl KernelSession<'_> {
             String::new(),
         );
         let market_started = Instant::now();
+        let (mkt_first, mkt_last) = align_calendar_month_window(
+            cal_dates,
+            window.first_date,
+            window.last_date,
+            latest_trade_date,
+        );
+        let mkt_loaded_days = calendar_days_in(cal_dates, mkt_first, mkt_last).max(1);
         let market_key = MarketSnapshotKey {
             manifest_id,
-            first_date: window.first_date,
-            last_date: window.last_date,
+            first_date: mkt_first,
+            last_date: mkt_last,
         };
         let (base, market_origin) =
             market_cache.get_or_load(market_key, admission.as_deref(), stop, || {
                 // ABI v3 compact SoA base uses ~166 B/cell (self-describing Price/Money/Qty + time_ms);
-                // reserve 192 B/cell for transient load buffers using the exact trading-day count.
-                let reserve = (window.loaded_trading_days.max(1) as u64)
+                // reserve 192 B/cell for transient load buffers using the aligned trading-day count.
+                let reserve = (mkt_loaded_days as u64)
                     .saturating_mul(sec_hint)
                     .saturating_mul(192);
                 let _held = admission
@@ -600,8 +723,7 @@ impl KernelSession<'_> {
                     .filter(|_| reserve > 0)
                     .map(|a| a.reserve_private(reserve))
                     .transpose()?;
-                MarketSnapshotBase::load_range(store, window.first_date, window.last_date)
-                    .map_err(config_error)
+                MarketSnapshotBase::load_range(store, mkt_first, mkt_last).map_err(config_error)
             })?;
         if market_origin == CacheOrigin::Miss {
             enforce_budget();

@@ -1159,10 +1159,10 @@ impl Run<'_> {
             FactorKind::Expr => Ok(WireBacktestFactorSource::Expr {
                 expr_toml: factor.expr_toml,
             }),
-            FactorKind::Lgbm => {
+            FactorKind::Lgbm | FactorKind::Linear => {
                 let spec = detail()?
                     .lgbm_spec
-                    .ok_or_else(|| invalid("missing LightGBM specification"))?;
+                    .ok_or_else(|| invalid("missing combine specification"))?;
                 let bytes = read_blob(self.blobs_dir, &spec.model_blob_sha256)?;
                 let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
                 qsuite_worker_proto::verify_blob_sha256(&bytes, &model_sha256)
@@ -1174,7 +1174,8 @@ impl Run<'_> {
                     &bytes,
                 )
                 .map_err(proto_error)?;
-                Ok(WireBacktestFactorSource::Lgbm {
+                Ok(WireBacktestFactorSource::Combine {
+                    model_kind: spec.combine_config.model_kind(),
                     preprocess: spec.combine_config.preprocess,
                     sampling: spec.combine_config.sampling(),
                     signal_ema_halflife: spec.combine_config.signal_ema_halflife,

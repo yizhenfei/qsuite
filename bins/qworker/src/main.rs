@@ -516,7 +516,7 @@ impl Worker {
                 Ok(ComputeResponse::CombinePrepared(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::CombineShardCompleted(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::CombineCompleted(out)) => Some(&out.panel_scope),
-                Ok(ComputeResponse::LgbmEvaluated(out)) => Some(&out.panel_scope),
+                Ok(ComputeResponse::CombineEvaluated(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::CurationPrepared(out)) => Some(&out.stock_panel_scope),
                 Ok(ComputeResponse::CurationInspected(out)) => Some(&out.meta.panel_scope),
                 Ok(ComputeResponse::SeedEvalPrepared(out)) => Some(&out.panel_scope),
