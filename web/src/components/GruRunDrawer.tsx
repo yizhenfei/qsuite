@@ -1,7 +1,6 @@
 import { useCallback, useState } from 'react';
 import { api } from '../api/client';
 import type { GruMiningAttemptRecord, GruMiningRunRecord, GruTrainConfig } from '../api/types';
-import { label } from './ConsoleUI';
 import FactorDrawer from './FactorDrawer';
 import { features, losses, runStates, runTab } from './gru';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
@@ -25,19 +24,41 @@ function candidate(attempt: GruMiningAttemptRecord) {
   }
 }
 
-export default function GruRunDrawer({ studyId, id, onClose, onChanged, notify, canEdit }: {
-  studyId: number; id: number; onClose: () => void; onChanged: () => void; notify: Notify; canEdit: boolean;
+export default function GruRunDrawer({
+  rangeId,
+  studyId,
+  id,
+  onClose,
+  onChanged,
+  notify,
+  canEdit,
+}: {
+  rangeId?: number;
+  studyId?: number;
+  id: number;
+  onClose: () => void;
+  onChanged: () => void;
+  notify: Notify;
+  canEdit: boolean;
 }) {
-  const { data, error, retry, loading } = useQuery(useCallback((signal: AbortSignal) =>
-    api.studyGruRunDetail(studyId, id, signal), [studyId, id]), { interval });
+  const isRange = rangeId != null;
+  const read = useCallback(
+    (signal: AbortSignal) => isRange
+      ? api.rangeGruRunDetail(rangeId, id, signal)
+      : api.studyGruCombineDetail(studyId!, id, signal),
+    [isRange, rangeId, studyId, id],
+  );
+  const { data, error, retry, loading } = useQuery(read, { interval });
   const [selected, select] = useState<number>();
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
+
   async function stop() {
     setBusy(true);
     setFailure(undefined);
     try {
-      await api.cancelStudyGruRun(studyId, id);
+      if (isRange) await api.cancelRangeGruRun(rangeId, id);
+      else await api.cancelStudyGruCombine(studyId!, id);
       retry();
       onChanged();
     } catch (e) {
@@ -46,44 +67,69 @@ export default function GruRunDrawer({ studyId, id, onClose, onChanged, notify, 
       setBusy(false);
     }
   }
-  return <Dialog drawer title={'GRU 任务 #' + id} onClose={onClose} busy={busy}>
-    <div className="drawer-body view">
-      <ErrorText message={error} retry={retry} />
-      <ErrorText message={failure ?? data?.error_message ?? undefined} />
-      {loading && <Empty>正在加载任务…</Empty>}
-      {data && <>
-        <div className="toolbar">
-          <span>{runStates[data.status]}　尝试进度 <span className="mono">{data.trials_completed} / {data.trials_total}</span></span>
-          {runTab(data) !== 'ended' && <button className="button red" disabled={busy} onClick={stop}>
-            {busy ? '停止中…' : '停止任务'}</button>}
-        </div>
-        {runTab(data) !== 'ended' && data.live_progress && (
-          <div className="surface gru-contract">
-            <span>{label(data.live_progress.stage)}</span>
-            <span className="muted">试验 #{data.live_progress.trial_index + 1} · {data.live_progress.detail}</span>
+  return (
+    <Dialog drawer title={(isRange ? 'GRU 挖掘 #' : 'GRU 合成 #') + id} onClose={onClose} busy={busy}>
+      <div className="drawer-body view">
+        <ErrorText message={error} retry={retry} />
+        <ErrorText message={failure ?? data?.error_message ?? undefined} />
+        {loading && <Empty>正在加载任务…</Empty>}
+        {data && <>
+          <div className="toolbar">
+            <span>{runStates[data.status]}　尝试进度 <span className="mono">{data.trials_completed} / {data.trials_total}</span></span>
+            {runTab(data) !== 'ended' && (
+              <button className="button red" disabled={busy} onClick={stop}>
+                {busy ? '停止中…' : '停止任务'}
+              </button>
+            )}
           </div>
-        )}
-        <div className="surface gru-contract">{Object.entries(outcomes).map(([key, label]) =>
-          <span className="muted" key={key}>{label}　<strong className={key === 'accepted' ? 'green mono' : 'mono'}>
-            {key === 'accepted' ? data.total_accepted : data.attempts.filter(a => a.outcome === key).length}
-          </strong></span>)}</div>
-        <div className="surface table-scroll"><table className="data-table">
-          <thead><tr><th>序号</th><th>训练参数</th><th>结果</th><th className="numeric">耗时（秒）</th></tr></thead>
-          <tbody>
-            {!data.attempts.length && <tr><td colSpan={4}><Empty>暂无尝试记录</Empty></td></tr>}
-            {data.attempts.map(a => {
-              const factor = a.outcome === 'accepted' ? a.factor_id : null;
-              return <tr key={a.id} className={factor ? 'clickable-row' : undefined} onClick={() => factor && select(factor)}>
-                <td className="mono">{a.trial_index + 1}</td><td>{candidate(a)}</td>
-                <td>{factor ? <button className="text-button green">已采纳 #{factor}</button> : outcomes[a.outcome]}</td>
-                <td className="numeric mono">{(a.elapsed_ms / 1000).toFixed(2)}</td>
-              </tr>;
-            })}
-          </tbody>
-        </table></div>
-      </>}
-    </div>
-    {selected !== undefined && <FactorDrawer studyId={studyId} id={selected} canEditStatus={canEdit} notify={notify}
-      onNavigate={select} onClose={() => select(undefined)} onUpdated={onChanged} />}
-  </Dialog>;
+          {runTab(data) !== 'ended' && data.live_progress && (
+            <div className="surface gru-contract">
+              <span>{data.live_progress.stage}</span>
+              <span className="muted">试验 #{data.live_progress.trial_index + 1} · {data.live_progress.detail}</span>
+            </div>
+          )}
+          <div className="surface gru-contract">
+            {Object.entries(outcomes).map(([key, label]) => (
+              <span className="muted" key={key}>
+                {label}　<strong className={key === 'accepted' ? 'green mono' : 'mono'}>
+                  {key === 'accepted' ? data.total_accepted : data.attempts.filter((a) => a.outcome === key).length}
+                </strong>
+              </span>
+            ))}
+          </div>
+          <div className="surface table-scroll">
+            <table className="data-table">
+              <thead><tr><th>序号</th><th>训练参数</th><th>结果</th><th className="numeric">耗时（秒）</th></tr></thead>
+              <tbody>
+                {!data.attempts.length && <tr><td colSpan={4}><Empty>暂无尝试记录</Empty></td></tr>}
+                {data.attempts.map((a) => {
+                  const factor = a.outcome === 'accepted' ? a.factor_id : null;
+                  return (
+                    <tr key={a.id} className={factor ? 'clickable-row' : undefined} onClick={() => factor && select(factor)}>
+                      <td className="mono">{a.trial_index + 1}</td>
+                      <td>{candidate(a)}</td>
+                      <td>{factor ? <button className="text-button green">已采纳 #{factor}</button> : outcomes[a.outcome]}</td>
+                      <td className="numeric mono">{(a.elapsed_ms / 1000).toFixed(2)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>}
+      </div>
+      {selected !== undefined && (
+        <FactorDrawer
+          studyId={isRange ? undefined : studyId}
+          rangeContext={isRange ? { rangeId, rangeName: `靶场 #${rangeId}` } : undefined}
+          id={selected}
+          canEditStatus={!isRange && canEdit}
+          notify={notify}
+          onNavigate={select}
+          onClose={() => select(undefined)}
+          onUpdated={onChanged}
+        />
+      )}
+    </Dialog>
+  );
 }

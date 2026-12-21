@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../api/client';
-import type { StudyCombineRunRecord as Run } from '../api/types';
+import type { GruMiningRunRecord, StudyCombineRunRecord as Run } from '../api/types';
 import type { JobTab } from '../routes';
 import { AppLink } from './AppLink';
 import { statuses } from './taskLabels';
@@ -9,6 +9,11 @@ import { Dialog, Empty, ErrorText, dateLabel, durationLabel, errorMessage, useQu
 import { objectives, preprocessing, targets, windows } from './combine';
 import type { CombineViewProps } from './combine';
 import CombineDiffCard from './CombineDiffCard';
+import GruRunDrawer from './GruRunDrawer';
+import NewGruRunModal from './NewGruRunModal';
+import { runStates, runTab } from './gru';
+
+type EngineFilter = 'all' | 'lgbm' | 'gru';
 
 const tabs: JobTab[] = ['running', 'queued', 'ended'];
 const active = (r: Run) => r.status === 'running' || r.status === 'queued';
@@ -81,16 +86,22 @@ function CombineJobDrawer({ run, action, onClose, busy, error }: {
   </Dialog>;
 }
 
-export default function CombineJobsView({ study, canCombine, onMutated, onCreate, onModel, submitted }: CombineViewProps & {
+export default function CombineJobsView({ study, canCombine, notify, onMutated, onCreate, onModel, submitted }: CombineViewProps & {
   onModel: (id: number) => void; submitted?: Run;
 }) {
+  const [engine, setEngine] = useState<EngineFilter>('all');
   const [tab, setTab] = useState<JobTab>();
   const [opened, setOpened] = useState<number>();
+  const [gruId, setGruId] = useState<number>();
+  const [creatingGru, setCreatingGru] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const previous = useRef(new Set(submitted && active(submitted) ? [submitted.id] : []));
   const query = useQuery(useCallback((signal: AbortSignal) =>
     api.studyCombineRuns(study.id, { limit: 200 }, signal), [study.id]), { interval: listInterval });
+  const gruQuery = useQuery(useCallback((signal: AbortSignal) =>
+    api.studyGruCombines(study.id, signal), [study.id]), { interval: 3000 });
+  const gruRuns = engine === 'lgbm' ? [] : gruQuery.data ?? [];
   useEffect(() => {
     if (!query.data) return;
     const completed = query.data.some((r) => previous.current.has(r.id) && r.status === 'completed');
@@ -99,11 +110,17 @@ export default function CombineJobsView({ study, canCombine, onMutated, onCreate
   }, [query.data, onMutated]);
 
   const groups: Record<JobTab, Run[]> = { running: [], queued: [], ended: [] };
-  for (const r of query.data ?? []) {
-    groups[r.status === 'queued' || r.status === 'running' ? r.status : 'ended'].push(r);
+  if (engine !== 'gru') {
+    for (const r of query.data ?? []) {
+      groups[r.status === 'queued' || r.status === 'running' ? r.status : 'ended'].push(r);
+    }
+  }
+  const gruGroups: Record<JobTab, GruMiningRunRecord[]> = { running: [], queued: [], ended: [] };
+  for (const r of gruRuns) {
+    gruGroups[runTab(r)].push(r);
   }
   const selected = tab ?? tabs.find((key) => groups[key].some((r) => r.id === submitted?.id))
-    ?? tabs.find((key) => groups[key].length) ?? 'running';
+    ?? tabs.find((key) => groups[key].length || gruGroups[key].length) ?? 'running';
   const linkedId = Number(new URLSearchParams(location.search).get('task')) || undefined;
   const handledLinked = useRef<number>();
   useEffect(() => {
@@ -153,19 +170,57 @@ export default function CombineJobsView({ study, canCombine, onMutated, onCreate
 
   return <section className="view combine-view" aria-label="合成任务">
     <div className="toolbar">
-      <div className="filter-list">{tabs.map((key) => <button key={key} aria-pressed={selected === key}
-        className={`filter ${selected === key ? 'selected' : ''}`} onClick={() => setTab(key)}>
-        {key === 'ended' ? '已结束' : statuses[key]}<span className="mono muted">{groups[key].length}</span>
-      </button>)}</div>
-      {canCombine && <button className="button primary" onClick={() => onCreate({})}>新建合成任务</button>}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
+        <div className="filter-list" role="group" aria-label="合成引擎筛选">
+          {([['all', '全部'], ['lgbm', 'LightGBM'], ['gru', 'GRU 合成']] as const).map(([key, label]) => (
+            <button key={key} aria-pressed={engine === key}
+              className={`filter ${engine === key ? 'selected' : ''}`}
+              onClick={() => setEngine(key)}>{label}</button>
+          ))}
+        </div>
+        <div className="filter-list">{tabs.map((key) => <button key={key} aria-pressed={selected === key}
+          className={`filter ${selected === key ? 'selected' : ''}`} onClick={() => setTab(key)}>
+          {key === 'ended' ? '已结束' : statuses[key]}
+          <span className="mono muted">{groups[key].length + gruGroups[key].length}</span>
+        </button>)}</div>
+      </div>
+      {canCombine && (
+        <div className="toolbar-actions">
+          <button className="button" onClick={() => setCreatingGru(true)}>新建 GRU 合成</button>
+          <button className="button primary" onClick={() => onCreate({})}>新建 LightGBM 合成</button>
+        </div>
+      )}
     </div>
     <ErrorText message={query.error} retry={query.retry} />
+    <ErrorText message={gruQuery.error} retry={gruQuery.retry} />
     {!drawer && <ErrorText message={error} />}
     <div className="surface table-scroll">
       <table className="data-table compact factor-table">
         <thead><tr><th className="numeric">任务 ID</th><th>目标模型名称 / 实验说明</th><th>状态</th><th className="numeric">特征数</th>
-          <th>预测与滚动设置</th><th>折训练进度</th><th className="numeric">耗时</th><th className="numeric">操作</th></tr></thead>
-        <tbody>{groups[selected].map((r) => {
+          <th>预测与滚动设置</th><th>折 / 试验进度</th><th className="numeric">耗时</th><th className="numeric">操作</th></tr></thead>
+        <tbody>
+          {gruGroups[selected].map((r) => (
+            <tr className="clickable-row" key={'gru-' + r.id} onClick={() => setGruId(r.id)}>
+              <td className="numeric mono">
+                <div><a className="text-button" onClick={(e) => e.stopPropagation()} href={'/tasks/' + r.id}>#{r.id}</a></div>
+                <div className="muted nowrap">{dateLabel(r.started_at)}</div>
+              </td>
+              <td className="factor-name">
+                <div className="inline-actions">
+                  <span className="factor-kind cyan mono">GRU</span>
+                  <button className="text-button mono">GRU 合成 #{r.id}</button>
+                </div>
+                {r.error_message && <div className="truncate red" title={r.error_message}>{r.error_message}</div>}
+              </td>
+              <td>{runStates[r.status]}</td>
+              <td className="numeric mono">—</td>
+              <td className="muted">因子集 + 行情序列</td>
+              <td className="mono">{r.trials_completed} / {r.trials_total} 试验</td>
+              <td className="numeric mono muted">—</td>
+              <td className="numeric nowrap"><button className="text-button muted">详情</button></td>
+            </tr>
+          ))}
+          {groups[selected].map((r) => {
           const c = r.combine_config;
           const elapsed = r.started_at ? Math.max(0, Math.floor(((r.finished_at ? Date.parse(r.finished_at) : Date.now())
             - Date.parse(r.started_at)) / 1000)) : null;
@@ -190,8 +245,34 @@ export default function CombineJobsView({ study, canCombine, onMutated, onCreate
           </tr>;
         })}</tbody>
       </table>
-      {!groups[selected].length && <Empty>{query.loading ? '正在加载任务…' : '暂无合成任务'}</Empty>}
+      {!groups[selected].length && !gruGroups[selected].length && (
+        <Empty>{query.loading || gruQuery.loading ? '正在加载任务…' : '暂无合成任务'}</Empty>
+      )}
     </div>
     {drawer && <CombineJobDrawer run={drawer} onClose={() => setOpened(undefined)} action={action} busy={busy} error={error} />}
+    {gruId !== undefined && (
+      <GruRunDrawer
+        id={gruId}
+        studyId={study.id}
+        canEdit={canCombine}
+        notify={notify}
+        onClose={() => setGruId(undefined)}
+        onChanged={() => { gruQuery.retry(); onMutated(); }}
+      />
+    )}
+    {creatingGru && canCombine && (
+      <NewGruRunModal
+        study={study}
+        onClose={() => setCreatingGru(false)}
+        onCreated={(run) => {
+          setCreatingGru(false);
+          gruQuery.retry();
+          setTab(runTab(run));
+          setGruId(run.id);
+          onMutated();
+          notify(`已提交 GRU 合成任务 #${run.id}`, 'green');
+        }}
+      />
+    )}
   </section>;
 }

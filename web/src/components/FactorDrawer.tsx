@@ -3,9 +3,11 @@ import type { FormEvent, ReactNode } from 'react';
 import { api } from '../api/client';
 import type {
   CurationAssetScope, CurationOverride, CurationVerdict, FactorCurationRecord,
-  FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorRecord, FactorSource,
-  FactorStatus, GruFactorSpec, LgbmFactorSpec, QuantileSummary, RelatedFactorSummary, UpdateFactor,
+  FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorRangeMembership, FactorRecord, FactorSource,
+  FactorStatus, GruFactorSpec, LgbmFactorSpec, MarketDomain, MiningRangeFactorStatus, QuantileSummary,
+  RelatedFactorSummary, UpdateFactor,
 } from '../api/types';
+import { miningRangeFactorOriginLabels, miningRangeFactorStatusLabels } from './ConsoleUI';
 import { Dialog, Empty, ErrorText, dateLabel, errorMessage, useQuery } from './ui';
 import CombineDiffCard from './CombineDiffCard';
 import { features, losses } from './gru';
@@ -181,11 +183,60 @@ function CurationCard({ curation, navigate, busy, setOverride }: {
   );
 }
 
-function Overview({ detail, navigate, busy, setOverride }: {
+function RangeMembershipsCard({
+  memberships,
+  busy,
+  onToggle,
+}: {
+  memberships: FactorRangeMembership[];
+  busy: boolean;
+  onToggle: (rangeId: number, next: MiningRangeFactorStatus) => void;
+}) {
+  if (!memberships.length) return null;
+  return (
+    <section className="surface factor-card" aria-label="所属挖掘靶场">
+      <h3>所属挖掘靶场（排斥圈）</h3>
+      <div style={{ display: 'grid', gap: 8 }}>
+        {memberships.map((m) => {
+          const next: MiningRangeFactorStatus = m.status === 'accepted' ? 'rejected' : 'accepted';
+          return (
+            <div key={m.range_id} className="toolbar" style={{ padding: 0 }}>
+              <span>
+                <strong className="mono">{m.range_name}</strong>
+                <span className="muted mono"> ({m.start_date} ~ {m.end_date})</span>
+                <span className="muted"> · {miningRangeFactorOriginLabels[m.origin]} · </span>
+                <span className={m.status === 'accepted' ? 'green' : 'muted'}>
+                  {miningRangeFactorStatusLabels[m.status]}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="button"
+                disabled={busy}
+                onClick={() => onToggle(m.range_id, next)}
+              >
+                {m.status === 'accepted' ? '移出排斥圈' : '纳入排斥圈'}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function Overview({
+  detail,
+  navigate,
+  busy,
+  setOverride,
+  onToggleRange,
+}: {
   detail: FactorFullDetail;
   navigate: (id: number) => void;
   busy: boolean;
   setOverride: (value: CurationOverride | null) => void;
+  onToggleRange: (rangeId: number, next: MiningRangeFactorStatus) => void;
 }) {
   const { factor, parents, children, evals } = detail;
   const [copyFeedback, setCopyFeedback] = useState('');
@@ -198,10 +249,16 @@ function Overview({ detail, navigate, busy, setOverride }: {
       {factor.kind === 'expr' && (
         <CurationCard curation={detail.curation} navigate={navigate} busy={busy} setOverride={setOverride} />
       )}
+      <RangeMembershipsCard
+        memberships={detail.range_memberships ?? []}
+        busy={busy}
+        onToggle={onToggleRange}
+      />
       <FactGrid items={[
         ['来源', factor.source_model
           ? <>{factorSources[factor.source]}　<span className="mono">{factor.source_model}</span></>
           : factorSources[factor.source]],
+        ['发现截止水印', <span className="mono">{factor.discovery_end_date || '免检'}</span>],
         [factor.kind === 'gru' ? '配置哈希' : '表达式哈希', <span className="mono">{factor.expr_hash || '—'}</span>],
         ['历史评估数', <span className="mono">{evals.length}</span>],
         ['血缘统计', `${parents.length} 个父因子 / ${children.length} 个子因子`],
@@ -555,12 +612,16 @@ function MetadataForm({ canEditStatus, factor, busy, error, save, cancel }: {
       <fieldset className="form-stack" disabled={busy}>
         <div className="field-grid two">
           <label>名称<input name="name" className="mono" defaultValue={factor.name ?? ''} /></label>
-          <label>状态<select disabled={!canEditStatus} name="status" defaultValue={factor.status}>
-            {Object.entries(factorStatuses).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}
-          </select></label>
+          {canEditStatus && (
+            <label>状态<select name="status" defaultValue={factor.status}>
+              {Object.entries(factorStatuses).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}
+            </select></label>
+          )}
         </div>
         <label>描述<textarea name="description" rows={2} defaultValue={factor.description ?? ''} /></label>
-        <label>状态备注<textarea disabled={!canEditStatus} name="status_note" rows={2} defaultValue={factor.status_note ?? ''} /></label>
+        {canEditStatus && (
+          <label>状态备注<textarea name="status_note" rows={2} defaultValue={factor.status_note ?? ''} /></label>
+        )}
         <ErrorText message={error} />
         <div className="row-buttons">
           <button type="submit" className="button primary">{busy ? '保存中…' : '保存'}</button>
@@ -571,21 +632,46 @@ function MetadataForm({ canEditStatus, factor, busy, error, save, cancel }: {
   );
 }
 
-export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClose, onNavigate, onUpdated,
-  initialTab, onDeriveCombine, onOpenImportance }: {
+export default function FactorDrawer({
+  studyId,
+  market,
+  rangeContext,
+  canEditStatus = false,
+  id,
+  notify,
+  onClose,
+  onNavigate,
+  onUpdated,
+  initialTab,
+  onDeriveCombine,
+  onOpenImportance,
+}: {
   initialTab?: 'overview' | 'evals' | 'lgbm' | 'gru';
   onDeriveCombine?: (detail: FactorFullDetail) => void;
   onOpenImportance?: (factorId: number) => void;
-  studyId: number;
-  canEditStatus: boolean;
+  studyId?: number;
+  market?: MarketDomain;
+  rangeContext?: { rangeId: number; rangeName: string };
+  canEditStatus?: boolean;
   id: number;
   notify: Notify;
   onClose: () => void;
   onNavigate: (id: number) => void;
   onUpdated: () => void;
 }) {
+  const isGlobal = studyId == null;
+  const effectiveCanEditStatus = !isGlobal && canEditStatus;
   const readFactor = useCallback((signal: AbortSignal) => api.factor(id, signal, studyId), [id, studyId]);
   const detail = useQuery(readFactor);
+  const readRanges = useCallback(
+    (signal: AbortSignal) => api.miningRanges({ market: market ?? 'cn_a', status: 'active', limit: 200 }, signal),
+    [market],
+  );
+  const rangesQuery = useQuery(readRanges, { enabled: isGlobal });
+  const activeRanges = rangesQuery.data?.items.map((item) => item.range) ?? [];
+  const [evalRangeId, setEvalRangeId] = useState<string>(rangeContext ? String(rangeContext.rangeId) : '');
+  const [registerInRange, setRegisterInRange] = useState(true);
+  const [stampWatermark, setStampWatermark] = useState(false);
   const [requestedTab, setTab] = useState(initialTab);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -617,11 +703,53 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
     setActionError(undefined);
     setFeedback('');
     try {
-      const updated = await api.updateFactor(id, input, studyId);
+      const payload = isGlobal ? { name: input.name, description: input.description } : input;
+      const updated = await api.updateFactor(id, payload, studyId);
       detail.update(() => updated);
       setEditing(false);
       setFeedback(message);
       onUpdated();
+      notify(message);
+    } catch (error) {
+      setActionError(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleRangeMembership(rangeId: number, next: MiningRangeFactorStatus) {
+    if (busy) return;
+    setBusy(true);
+    setActionError(undefined);
+    setFeedback('');
+    try {
+      await api.updateMiningRangeFactorStatus(rangeId, id, { status: next });
+      detail.retry();
+      onUpdated();
+      const message = next === 'accepted' ? `已将因子 #${id} 纳入靶场 #${rangeId} 排斥圈` : `已将因子 #${id} 移出靶场 #${rangeId} 排斥圈`;
+      setFeedback(message);
+      notify(message);
+    } catch (error) {
+      setActionError(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitRangeEval() {
+    const target = evalRangeId || (activeRanges[0] ? String(activeRanges[0].id) : '');
+    if (!target || busy) return;
+    setBusy(true);
+    setActionError(undefined);
+    setFeedback('');
+    try {
+      const job = await api.submitRangeFactorEval(target, {
+        factor: String(id),
+        register_in_range: registerInRange,
+        stamp_watermark: stampWatermark,
+      });
+      const message = `已提交靶场评测任务 #${job.task_id}`;
+      setFeedback(message);
       notify(message);
     } catch (error) {
       setActionError(errorMessage(error));
@@ -670,7 +798,7 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
                 onClick={() => onDeriveCombine(data)}>以此派生任务</button>}
               {spec && onOpenImportance && <button className="button" disabled={busy || editing}
                 onClick={() => onOpenImportance(id)}>查看特征重要性 →</button>}
-              {canEditStatus && <>
+              {effectiveCanEditStatus && <>
                 <span title={!data.evals.length ? '至少完成一次评估后才能采纳' : undefined}>
                   <button type="button" className="button success" disabled={busy || editing || data.factor.status === 'accepted' || !data.evals.length}
                     aria-describedby={!data.evals.length ? 'factor-accept-help' : undefined}
@@ -688,7 +816,32 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
               <span>更新 <time className="mono" dateTime={data.factor.updated_at} title={data.factor.updated_at}>{dateLabel(data.factor.updated_at)}</time></span>
             </div>
           </div>
-          {editing ? <MetadataForm canEditStatus={canEditStatus} factor={data.factor} busy={busy} error={actionError}
+          {isGlobal && activeRanges.length > 0 && data.factor.kind !== 'lgbm' && (
+            <div className="surface factor-card toolbar" style={{ gap: 8 }}>
+              <select
+                aria-label="选择评测靶场"
+                style={{ maxWidth: 220 }}
+                value={evalRangeId || String(activeRanges[0].id)}
+                onChange={(e) => setEvalRangeId(e.target.value)}
+              >
+                {activeRanges.map((r) => (
+                  <option key={r.id} value={r.id}>{r.name} ({r.start_date} ~ {r.end_date})</option>
+                ))}
+              </select>
+              <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <input type="checkbox" checked={registerInRange} onChange={(e) => setRegisterInRange(e.target.checked)} />
+                登记入排斥圈
+              </label>
+              <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <input type="checkbox" checked={stampWatermark} onChange={(e) => setStampWatermark(e.target.checked)} />
+                绑定发现水印
+              </label>
+              <button type="button" className="button primary" disabled={busy} onClick={() => void submitRangeEval()}>
+                在靶场中评测
+              </button>
+            </div>
+          )}
+          {editing ? <MetadataForm canEditStatus={effectiveCanEditStatus} factor={data.factor} busy={busy} error={actionError}
             save={(input) => void save(input, `已更新因子 #${id}`)} cancel={() => toggleEditor(false)} /> :
             <ErrorText message={actionError} />}
           {feedback && <div className="job-state green" role="status"><span className="dot" aria-hidden="true" />{feedback}</div>}
@@ -700,7 +853,9 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
               {spec && <button type="button" aria-pressed={tab === 'lgbm'} onClick={() => setTab('lgbm')}>因子合成</button>}
             </div>
           </div>
-          {tab === 'overview' && <Overview detail={data} navigate={navigate} busy={busy} setOverride={(v) => void saveOverride(v)} />}
+          {tab === 'overview' && <Overview detail={data} navigate={navigate} busy={busy}
+            setOverride={(v) => void saveOverride(v)}
+            onToggleRange={(rid, next) => void toggleRangeMembership(rid, next)} />}
           {tab === 'evals' && <Evaluations items={data.evals} />}
           {tab === 'gru' && data.gru_spec && <GruModel spec={data.gru_spec} />}
           {tab === 'lgbm' && spec && <Combination spec={spec} navigate={navigate} busy={busy} />}

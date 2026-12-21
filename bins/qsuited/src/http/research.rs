@@ -105,6 +105,8 @@ pub(super) struct Check {
     market: Option<String>,
     #[serde(default)]
     study: Option<String>,
+    #[serde(default, alias = "range")]
+    mining_range: Option<String>,
 }
 
 pub(super) async fn check(
@@ -123,6 +125,20 @@ pub(super) async fn check(
                     StatusCode::BAD_REQUEST,
                     "invalid_market",
                     format!("invalid market {raw:?}"),
+                )
+            })?
+        } else if let Some(target) = body
+            .mining_range
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let range = manager.factor_store().get_mining_range(target)?.range;
+            range.market.parse::<MarketDomain>().map_err(|_| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_market",
+                    format!("invalid mining range market {:?}", range.market),
                 )
             })?
         } else if let Some(target) = body
@@ -176,6 +192,11 @@ pub(super) async fn check(
 #[serde(deny_unknown_fields)]
 pub(super) struct Create {
     study: Option<String>,
+    market: Option<String>,
+    #[serde(alias = "range")]
+    mining_range: Option<String>,
+    #[serde(default)]
+    stamp_watermark: bool,
     toml: String,
     name: Option<String>,
     description: Option<String>,
@@ -188,21 +209,62 @@ pub(super) async fn create(
     State(manager): State<JobManager>,
     ApiJson(body): ApiJson<Create>,
 ) -> Result<(StatusCode, Json<qsuite_factor_store::FactorRecord>), ApiError> {
-    let factor = blocking(move || {
-        let store = manager.factor_store();
-        store.create_factor_in_study(
-            store.resolve_study(body.study.as_deref())?.id,
-            CreateFactorInput {
+    let factor =
+        blocking(move || -> Result<_, ApiError> {
+            let store = manager.factor_store();
+            let input = CreateFactorInput {
                 expr_toml: &body.toml,
                 name: body.name.as_deref(),
                 description: body.description.as_deref(),
                 parents: &body.parents,
                 source: body.source.unwrap_or(FactorSource::Manual),
                 source_model: None,
-            },
-        )
-    })
-    .await?;
+            };
+            if let Some(study_target) = body
+                .study
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(store
+                    .create_factor_in_study(store.resolve_study(Some(study_target))?.id, input)?);
+            }
+            let range = body
+                .mining_range
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|target| store.get_mining_range(target).map(|d| d.range))
+                .transpose()?;
+            let market = if let Some(raw) = body
+                .market
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                raw.parse::<MarketDomain>()
+                    .map_err(|_| {
+                        ApiError(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_market",
+                            format!("invalid market {raw:?}"),
+                        )
+                    })?
+                    .as_str()
+                    .to_owned()
+            } else if let Some(ref r) = range {
+                r.market.clone()
+            } else {
+                "cn_a".to_owned()
+            };
+            Ok(store.create_global_factor(
+                &market,
+                input,
+                range.map(|r| r.id),
+                body.stamp_watermark,
+            )?)
+        })
+        .await?;
     Ok((StatusCode::CREATED, Json(factor)))
 }
 

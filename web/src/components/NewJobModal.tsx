@@ -6,26 +6,32 @@ import {
 } from './JobConfigForm';
 import type { ConfigMode, MiningFormState } from './JobConfigForm';
 import { ModelOptions } from './LlmOptions';
-import { phaseSeq } from './study';
-import type { Job, StudyRecord } from '../api/types';
+import type { Job, MiningRangeRecord } from '../api/types';
 import { DEFAULT_USD_TO_CNY, Dialog, ErrorText, cnyToUsd, decimalInput, errorMessage, isUsd, useQuery } from './ui';
 import { loadMiningSettings } from './miningSettings';
 import type { MiningConfig } from './miningSettings';
 
 export default function NewJobModal({
-  study,
+  range,
+  ranges,
   usdToCny = DEFAULT_USD_TO_CNY,
   onClose,
   onCreated,
 }: {
-  study: StudyRecord;
+  range?: MiningRangeRecord;
+  ranges?: MiningRangeRecord[];
   usdToCny?: string;
   onClose: () => void;
   onCreated: (job: Job) => void;
 }) {
+  const activeRanges = (ranges ?? (range ? [range] : [])).filter((r) => r.status === 'active');
+  const [selectedRangeId, setSelectedRangeId] = useState<number | undefined>(range?.id ?? activeRanges[0]?.id);
+  const targetRange = range ?? activeRanges.find((r) => r.id === selectedRangeId) ?? activeRanges[0];
+  const isCrypto = targetRange?.market === 'crypto';
+
   const settings = useQuery(loadMiningSettings);
   const providers = useQuery(api.providers);
-  const universes = useQuery(api.miningUniverses);
+  const universes = useQuery(api.miningUniverses, { enabled: !isCrypto });
   const models = useQuery(api.models);
   const [title, setTitle] = useState('');
   const [chosenModel, setChosenModel] = useState<number>();
@@ -41,7 +47,7 @@ export default function NewJobModal({
   const [error, setError] = useState<string>();
 
   if (!settings.data) return (
-    <Dialog title="新建持续挖掘任务" wide onClose={onClose}>
+    <Dialog title="新建 LLM 挖掘任务" wide onClose={onClose}>
       <div className="dialog-body">
         {settings.loading && <span className="muted">正在加载挖矿默认配置…</span>}
         <ErrorText message={settings.error && `挖矿默认配置 · ${settings.error}`} retry={settings.retry} />
@@ -49,18 +55,32 @@ export default function NewJobModal({
     </Dialog>
   );
 
+  if (!targetRange) return (
+    <Dialog title="新建 LLM 挖掘任务" onClose={onClose}>
+      <div className="dialog-body">
+        <p className="muted">当前市场暂无启用中的挖掘靶场，请先在「挖掘靶场」中创建一个闭合靶场。</p>
+      </div>
+      <footer className="dialog-footer">
+        <button type="button" className="button" onClick={onClose}>关闭</button>
+      </footer>
+    </Dialog>
+  );
+
   const activeConfig = parsedBaseConfig ?? settings.data.config;
   const minutes = customMinutes ?? settings.data.minutes;
   const selectedModel = chosenModel === undefined ? models.data?.[0] : models.data?.find((item) => item.id === chosenModel);
   const defaults = jobDefaults(activeConfig, selectedModel);
-  const miningSeq = phaseSeq(study, 'factor_mining');
-  const mining = (miningSeq ? study.segments.find((s) => s.seq === miningSeq) : undefined) ?? study.segments[0];
   const form = {
-    ...defaults, ...overrides,
-    startDate: mining.start_date, endDate: mining.end_date ?? '', universe: study.universe,
-    neutralize: study.neutralize, execPrice: study.exec_price, minListDays: String(study.min_list_days),
+    ...defaults,
+    ...overrides,
+    startDate: targetRange.start_date,
+    endDate: targetRange.end_date,
+    universe: targetRange.universe,
+    neutralize: targetRange.neutralize,
+    execPrice: targetRange.exec_price,
+    minListDays: String(targetRange.min_list_days),
   };
-  const available = universes.data?.some(item => item.id === study.universe);
+  const available = isCrypto || !universes.data || universes.data.some((item) => item.id === targetRange.universe);
   const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
   const currency = selectedModel?.schedule.currency;
   const usdModel = currency ? isUsd(currency) : false;
@@ -72,7 +92,7 @@ export default function NewJobModal({
     setChosenModel(id);
     setOverrides((current) => {
       const next = { ...current };
-      const model = models.data?.find(item => item.id === id);
+      const model = models.data?.find((item) => item.id === id);
       if (next.reasoningEffort && !model?.reasoning_efforts.includes(next.reasoningEffort)) delete next.reasoningEffort;
       return next;
     });
@@ -137,7 +157,7 @@ export default function NewJobModal({
 
     setBusy(true);
     try {
-      if (!available) return setError('课题股票池当前不可用');
+      if (!available) return setError(`靶场标的池 ${targetRange.universe} 当前不可用`);
       const maxCostInModelCurrency = maxCost.trim()
         ? (usdModel ? cnyToUsd(maxCost.trim(), usdToCny, 4) : maxCost.trim())
         : undefined;
@@ -145,7 +165,7 @@ export default function NewJobModal({
         ? (usdModel ? cnyToUsd(total.trim(), usdToCny, 4) : total.trim())
         : undefined;
       const job = await api.submitJob({
-        study_id: study.id,
+        mining_range_id: targetRange.id,
         title: title.trim() || selectedModel.display_name,
         model_id: selectedModel.id,
         config_toml: configToml,
@@ -165,9 +185,20 @@ export default function NewJobModal({
   }
 
   return (
-    <Dialog title="新建持续挖掘任务" wide onClose={onClose} busy={busy}>
+    <Dialog title="新建 LLM 挖掘任务" wide onClose={onClose} busy={busy}>
       <form className="dialog-form" onSubmit={submit}>
         <div className="dialog-body form-stack">
+          {!range && (
+            <label>目标挖掘靶场 *
+              <select value={targetRange.id} onChange={(e) => setSelectedRangeId(Number(e.target.value))}>
+                {activeRanges.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name}（{r.universe} · {r.start_date} ~ {r.end_date}）
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <div className="field-grid two">
             <label>任务名称（可选）
               <input value={title} onChange={(event) => setTitle(event.target.value)} />
@@ -217,9 +248,9 @@ export default function NewJobModal({
             </label>
           </div>
 
-          <ErrorText message={universes.error} retry={universes.retry} />
-          {universes.data && !available && <ErrorText message={`课题股票池 ${study.universe} 当前不可用`} />}
-          <MiningConfigBody study={study}
+          {!isCrypto && <ErrorText message={universes.error} retry={universes.retry} />}
+          {!isCrypto && universes.data && !available && <ErrorText message={`靶场股票池 ${targetRange.universe} 当前不可用`} />}
+          <MiningConfigBody range={targetRange}
             universes={universes.data}
             mode={mode}
             onModeChange={switchMode}

@@ -2373,6 +2373,7 @@ dependencies = [
  "qsuite-factor-types",
  "qsuite-storage",
  "rusqlite",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2",

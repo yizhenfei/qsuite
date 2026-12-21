@@ -293,9 +293,17 @@ impl Scheduler {
         ));
     }
     fn submit(&self) -> i64 {
+        let store = self.manager.factor_store();
+        let range_id = store
+            .get_mining_range("1")
+            .map(|d| d.range.id)
+            .unwrap_or_else(|_| {
+                common::seed_range(&store, "autoscaler_range", "2024-01-05", "2024-01-24").id
+            });
         self.manager
             .submit_mining_job(
                 serde_json::from_value(json!({
+                    "mining_range_id": range_id,
                     "config_toml":common::CONFIG.replace("reasoning_effort = \"medium\"",""),
                     "model_id":1,"max_cost_per_factor":"1","max_total_output_tokens":10
                 }))

@@ -7,6 +7,8 @@ pub enum Factor {
         param: Vec<String>,
         #[arg(long)]
         market: Option<String>,
+        #[arg(long)]
+        range: Option<String>,
     },
     Create {
         file: PathBuf,
@@ -18,9 +20,21 @@ pub enum Factor {
         parent: Vec<String>,
         #[arg(long,value_parser=["manual","llm"])]
         source: Option<String>,
+        #[arg(long)]
+        market: Option<String>,
+        #[arg(long)]
+        range: Option<String>,
+        #[arg(long)]
+        stamp_watermark: bool,
     },
     Eval {
         target: String,
+        #[arg(long)]
+        range: Option<String>,
+        #[arg(long)]
+        register: bool,
+        #[arg(long)]
+        stamp_watermark: bool,
         #[arg(long)]
         segment: Option<i32>,
         #[arg(long)]
@@ -65,6 +79,12 @@ pub enum Factor {
         apply: bool,
     },
     List {
+        #[arg(long)]
+        market: Option<String>,
+        #[arg(long)]
+        range: Option<i64>,
+        #[arg(long)]
+        verdict: Option<String>,
         #[arg(long)]
         filter: Option<String>,
         #[arg(long, value_parser = ["asc", "desc"])]
@@ -155,12 +175,14 @@ impl Factor {
                 file,
                 param,
                 market,
+                range,
             } => c.post(
                 "factors/check",
                 compact(json!({
                     "toml": input(file)?,
                     "params": pairs(param)?,
                     "market": market,
+                    "mining_range": range,
                     "study": c.cfg.study
                 })),
             ),
@@ -170,19 +192,31 @@ impl Factor {
                 desc,
                 parent,
                 source,
-            } => c.post(
-                "factors",
-                compact(json!({
-                    "study": c.cfg.study,
-                    "toml": input(file)?,
-                    "name": name,
-                    "description": desc,
-                    "parents": parent,
-                    "source": source
-                })),
-            ),
+                market,
+                range,
+                stamp_watermark,
+            } => {
+                let global = market.is_some() || range.is_some() || stamp_watermark;
+                c.post(
+                    "factors",
+                    compact(json!({
+                        "study": (!global).then(|| c.cfg.study.clone()).flatten(),
+                        "market": market,
+                        "mining_range": range,
+                        "stamp_watermark": stamp_watermark.then_some(true),
+                        "toml": input(file)?,
+                        "name": name,
+                        "description": desc,
+                        "parents": parent,
+                        "source": source
+                    })),
+                )
+            }
             Self::Eval {
                 target,
+                range,
+                register,
+                stamp_watermark,
                 segment,
                 param,
                 exec_price,
@@ -198,7 +232,17 @@ impl Factor {
                 ic_csv,
                 out,
             } => {
-                let path = format!("{}/factor-evals", c.cfg.study_path(None)?);
+                let path = if let Some(range_target) = &range {
+                    if segment.is_some() {
+                        return Err("--range and --segment are mutually exclusive".into());
+                    }
+                    format!("mining-ranges/{}/factor-evals", encode(range_target))
+                } else {
+                    if register || stamp_watermark {
+                        return Err("--register and --stamp-watermark require --range".into());
+                    }
+                    format!("{}/factor-evals", c.cfg.study_path(None)?)
+                };
                 let overrides = compact(json!({
                     "exec_price": exec_price,
                     "neutralize": neutralize,
@@ -207,36 +251,49 @@ impl Factor {
                     "min_list_days":min_list_days, "booksize":booksize,"ic_horizon":ic_horizon,
                     "quantiles":no_quantiles.then_some(false)
                 }));
-                let job = c.post(
-                    &path,
-                    json!({
-                        "factor": target,
-                        "segment_seq": segment,
-                        "params": pairs(param)?,
-                        "overrides": overrides,
-                        "include_series": daily_csv.is_some()||ic_csv.is_some()
-                    }),
-                )?;
+                let body = compact(json!({
+                    "factor": target,
+                    "segment_seq": segment,
+                    "params": pairs(param)?,
+                    "overrides": overrides,
+                    "include_series": daily_csv.is_some()||ic_csv.is_some(),
+                    "register_in_range": register.then_some(true),
+                    "stamp_watermark": stamp_watermark.then_some(true)
+                }));
+                let job = c.post(&path, body)?;
                 if !wait {
                     return Ok(job);
                 }
                 let v = c.poll(&format!("{path}/{}", id(&job, "eval_id")?), job)?;
-                let report = v["report"].as_object().ok_or("missing factor evaluation report")?;
-                if let Some(path) = daily_csv {
-                    csv(path, report, "daily")?
+                if let Some(report) = v["report"].as_object() {
+                    if let Some(path) = daily_csv {
+                        csv(path, report, "daily")?
+                    }
+                    if let Some(path) = ic_csv {
+                        csv(path, report, "ic_series")?
+                    }
+                    if let Some(path) = out {
+                        fs::write(path, serde_json::to_vec_pretty(&v)?)?
+                    }
+                    if raw {
+                        return Ok(v);
+                    }
+                    let mut metrics = report.clone();
+                    metrics.retain(|k, _| {
+                        matches!(k.as_str(), "portfolio" | "ic" | "rank_ic" | "constraints")
+                    });
+                    Ok(json!({"factor":target,"status":v["status"],"summary":metrics}))
+                } else if !v["ts_report"].is_null() {
+                    if let Some(path) = out {
+                        fs::write(path, serde_json::to_vec_pretty(&v)?)?
+                    }
+                    if raw {
+                        return Ok(v);
+                    }
+                    Ok(json!({"factor":target,"status":v["status"],"ts_report":v["ts_report"]}))
+                } else {
+                    Err("missing factor evaluation report".into())
                 }
-                if let Some(path) = ic_csv {
-                    csv(path, report, "ic_series")?
-                }
-                if let Some(path) = out {
-                    fs::write(path, serde_json::to_vec_pretty(&v)?)?
-                }
-                if raw {
-                    return Ok(v);
-                }
-                let mut metrics = report.clone();
-                metrics.retain(|k,_| matches!(k.as_str(),"portfolio"|"ic"|"rank_ic"|"constraints"));
-                Ok(json!({"factor":target,"status":v["status"],"summary":metrics}))
             }
             Self::EvalBackfill {segment, kind, after, limit, apply} => {
                 let study = study_id(c)?.ok_or("backfill requires a study")?;
@@ -271,6 +328,9 @@ impl Factor {
                 Ok(json!({"applied":apply,"missing_before":page["total"],"items":selected,"next_after":cursor}))
             }
             Self::List {
+                market,
+                range,
+                verdict,
                 filter,
                 order,
                 segment,
@@ -281,22 +341,28 @@ impl Factor {
                 sort,
                 limit,
                 offset,
-            } => c.get(&query(
-                "factors",
-                json!({
-                    "study_id": study_id(c)?,
-                    "segment_seq": segment,
-                    "filter": filter,
-                    "order": order,
-                    "kind": kind,
-                    "status": status,
-                    "source": source,
-                    "q": q,
-                    "sort": sort,
-                    "limit": limit,
-                    "offset": offset,
-                }),
-            )),
+            } => {
+                let global = market.is_some() || range.is_some() || verdict.is_some();
+                c.get(&query(
+                    "factors",
+                    json!({
+                        "study_id": if global { None } else { study_id(c)? },
+                        "market": market,
+                        "mining_range_id": range,
+                        "verdict": verdict,
+                        "segment_seq": segment,
+                        "filter": filter,
+                        "order": order,
+                        "kind": kind,
+                        "status": status,
+                        "source": source,
+                        "q": q,
+                        "sort": sort,
+                        "limit": limit,
+                        "offset": offset,
+                    }),
+                ))
+            }
             Self::EvalShow { eval_id } => c.get(&format!(
                 "{}/factor-evals/{}",
                 c.cfg.study_path(None)?,
@@ -686,6 +752,29 @@ impl Study {
                 });
                 c.post("studies", compact(body))
             }
+        }
+    }
+}
+#[derive(Subcommand)]
+pub enum Range {
+    List {
+        #[arg(long)]
+        market: Option<String>,
+        #[arg(long, value_parser = ["active", "archived"])]
+        status: Option<String>,
+    },
+    Show {
+        target: String,
+    },
+}
+impl Range {
+    pub fn run(self, c: &Client) -> Result<Value> {
+        match self {
+            Self::List { market, status } => c.get(&query(
+                "mining-ranges",
+                json!({ "market": market, "status": status }),
+            )),
+            Self::Show { target } => c.get(&format!("mining-ranges/{}", encode(&target))),
         }
     }
 }

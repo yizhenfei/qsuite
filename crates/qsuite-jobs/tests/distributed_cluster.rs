@@ -100,6 +100,9 @@ impl Cluster {
         ) {
             seed_study(&store, "default");
         }
+        if store.get_mining_range("default").is_err() {
+            common::seed_range(&store, "default", "2024-01-05", "2024-01-24");
+        }
         let mut cfg = JobsConfig::new(layout);
         cfg.worker_server = Some(WorkerServerConfig {
             bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -197,7 +200,7 @@ impl Cluster {
 
         manager
             .submit_mining_job(SubmitMiningJobRequest {
-                study_id: None,
+                mining_range_id: 1,
                 title: None,
                 model_id,
                 config_toml: Some(
@@ -1545,7 +1548,7 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
             ],
             phases: &[
                 StudyPhaseBinding {
-                    phase_kind: PhaseKind::FactorMining,
+                    phase_kind: PhaseKind::FactorScreening,
                     segment_seq: 1,
                 },
                 StudyPhaseBinding {
@@ -1804,7 +1807,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
             ],
             phases: &[
                 StudyPhaseBinding {
-                    phase_kind: PhaseKind::FactorMining,
+                    phase_kind: PhaseKind::FactorScreening,
                     segment_seq: 1,
                 },
                 StudyPhaseBinding {
@@ -2097,7 +2100,7 @@ async fn auto_flip_sign_negative_rank_ic_completes_over_worker_cluster() {
     let id = cluster
         .manager
         .submit_mining_job(SubmitMiningJobRequest {
-            study_id: None,
+            mining_range_id: 1,
             title: None,
             model_id: 1,
             config_toml: Some(
@@ -2168,7 +2171,7 @@ async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
                 }],
                 phases: &[
                     StudyPhaseBinding {
-                        phase_kind: PhaseKind::FactorMining,
+                        phase_kind: PhaseKind::FactorScreening,
                         segment_seq: 1,
                     },
                     StudyPhaseBinding {

@@ -6,8 +6,7 @@ import { applyEdits, serializeConfig } from './miningSettings';
 import type { Edits, MiningConfig } from './miningSettings';
 import { modelParameters, numericParameters, validateParameters } from './llmParameters';
 import type { NumericParameters } from './llmParameters';
-import { phaseSeq } from './study';
-import type { LlmModel, MiningUniverse, StudyRecord } from '../api/types';
+import type { LlmModel, MiningRangeRecord, MiningUniverse } from '../api/types';
 
 export type ConfigMode = 'ui' | 'toml';
 
@@ -328,7 +327,7 @@ export function parseTomlToForm(raw: string | null | undefined, base?: MiningCon
 }
 
 export function MiningConfigBody({
-  study,
+  range,
   mode,
   universes,
   onModeChange,
@@ -343,7 +342,7 @@ export function MiningConfigBody({
   locked = false,
   busy = false,
 }: {
-  study?: StudyRecord;
+  range?: MiningRangeRecord;
   universes?: MiningUniverse[];
   mode: ConfigMode;
   onModeChange: (next: ConfigMode) => void;
@@ -359,8 +358,7 @@ export function MiningConfigBody({
   busy?: boolean;
 }) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const mining = study?.segments.find((s) => s.seq === phaseSeq(study, 'factor_mining'));
-  const modifiedAdvancedCount = countModifiedAdvanced(form, study ? { ...(defaults ?? LEGACY_SNAPSHOT_DEFAULTS), minListDays: form.minListDays } : defaults);
+  const modifiedAdvancedCount = countModifiedAdvanced(form, range ? { ...(defaults ?? LEGACY_SNAPSHOT_DEFAULTS), minListDays: form.minListDays } : defaults);
   const parsedRounds = num(form.maxRounds);
   const parsedTokens = num(form.maxTokens);
   const recommendedTokens = Number.isInteger(parsedRounds) && parsedRounds > 0
@@ -426,8 +424,8 @@ export function MiningConfigBody({
             </div>
           </section>
 
-          {study && mining ? <section className="surface job-section">
-            继承课题口径：{mining.name} ({mining.start_date} ~ {mining.end_date ?? '最新'}) · {study.universe} · {study.neutralize} · {study.exec_price}
+          {range ? <section className="surface job-section">
+            继承靶场口径：{range.name} ({range.start_date} ~ {range.end_date}) · {range.universe} · {range.bar_interval} · {range.neutralize} · {range.exec_price}
           </section> : <section className="surface job-section">
             <div className="section-heading">
               <h3>评测范围</h3>
@@ -546,7 +544,7 @@ export function MiningConfigBody({
                   <div className="muted">评测细节</div>
                   <div className="field-grid four">
                     <label>最小上市天数
-                      <input className="mono" type="number" min={0} step={1} disabled={locked || !!study} value={form.minListDays}
+                      <input className="mono" type="number" min={0} step={1} disabled={locked || !!range} value={form.minListDays}
                         onChange={(event) => patchForm?.('minListDays', event.target.value)} />
                     </label>
                     <label>单票权重上限
@@ -578,7 +576,7 @@ export function MiningConfigBody({
             )}
           </div>
           {!locked && manualToml !== undefined && (
-            <p className="toml-notice amber">评测范围以课题为准，缺省参数由后端按所选模型和全站默认值补齐。</p>
+            <p className="toml-notice amber">评测范围以挖掘靶场为准，缺省参数由后端按所选模型和全站默认值补齐。</p>
           )}
           <textarea id={locked ? 'job-toml-readonly' : 'mining-toml'} className="mono" required={!locked} disabled={locked}
             rows={14} spellCheck={false}

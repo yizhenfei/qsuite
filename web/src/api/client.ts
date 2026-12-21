@@ -1,5 +1,8 @@
 import type {
   MarketDomain,
+  MiningRangeStatus, MiningRangeFactorStatus, MiningRangeRecord, CreateMiningRangeInput, UpdateMiningRangeInput,
+  MiningRangePage, MiningRangeDetail, MiningRangeFactorPage, MiningRangeFactorQuery, MiningRangeModelStatsItem,
+  CreateGlobalFactorInput, FactorCheckResult, SubmitFactorEvalInput, FactorEvalJobRecord, FactorRecord,
   GruMiningRunRecord, GruMiningRunDetail, StartGruRunRequest,
   StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
   CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
@@ -145,14 +148,49 @@ export const api = {
   study: (id: number, signal: AbortSignal) => request<StudyDetail>(`/studies/${id}`, { signal }),
   updateStudy: (id: number, input: UpdateStudyInput) => write<StudyDetail>(`/studies/${id}`, 'PUT', input),
   advanceStudy: (id: number) => write<StudyDetail>(`/studies/${id}/advance`, 'POST'),
-  studyGruRuns: (id: number, signal?: AbortSignal) =>
-    request<GruMiningRunRecord[]>(`/studies/${id}/gru-runs`, { signal }),
-  startStudyGruRun: (id: number, input: StartGruRunRequest) =>
-    write<GruMiningRunRecord>(`/studies/${id}/gru-runs`, 'POST', input),
-  studyGruRunDetail: (id: number, run: number, signal?: AbortSignal) =>
-    request<GruMiningRunDetail>(`/studies/${id}/gru-runs/${run}`, { signal }),
-  cancelStudyGruRun: (id: number, run: number) =>
-    write<GruMiningRunRecord>(`/studies/${id}/gru-runs/${run}/cancel`, 'POST'),
+  studyGruCombines: (id: number, signal?: AbortSignal) =>
+    request<GruMiningRunRecord[]>(`/studies/${id}/gru-combines`, { signal }),
+  startStudyGruCombine: (id: number, input: StartGruRunRequest) =>
+    write<GruMiningRunRecord>(`/studies/${id}/gru-combines`, 'POST', input),
+  studyGruCombineDetail: (id: number, run: number, signal?: AbortSignal) =>
+    request<GruMiningRunDetail>(`/studies/${id}/gru-combines/${run}`, { signal }),
+  cancelStudyGruCombine: (id: number, run: number) =>
+    write<GruMiningRunRecord>(`/studies/${id}/gru-combines/${run}/cancel`, 'POST'),
+  miningRanges: (
+    params: { market?: MarketDomain; status?: MiningRangeStatus; universe?: string; q?: string; limit?: number; offset?: number },
+    signal?: AbortSignal,
+  ) => request<MiningRangePage>(`/mining-ranges${queryString(params)}`, { signal }),
+  createMiningRange: (input: CreateMiningRangeInput) =>
+    write<MiningRangeRecord>('/mining-ranges', 'POST', input),
+  miningRange: (target: number | string, signal?: AbortSignal) =>
+    request<MiningRangeDetail>(`/mining-ranges/${encodeURIComponent(String(target))}`, { signal }),
+  updateMiningRange: (target: number | string, input: UpdateMiningRangeInput) =>
+    write<MiningRangeDetail>(`/mining-ranges/${encodeURIComponent(String(target))}`, 'PUT', input),
+  miningRangeFactors: (target: number | string, params: MiningRangeFactorQuery, signal?: AbortSignal) =>
+    request<MiningRangeFactorPage>(`/mining-ranges/${encodeURIComponent(String(target))}/factors${queryString({ ...params })}`, { signal }),
+  updateMiningRangeFactorStatus: (
+    target: number | string,
+    factor: number | string,
+    input: { status: MiningRangeFactorStatus; status_note?: string },
+  ) => write<{ ok: boolean }>(`/mining-ranges/${encodeURIComponent(String(target))}/factors/${encodeURIComponent(String(factor))}`, 'PUT', input),
+  miningRangeModelStats: (target: number | string, signal?: AbortSignal) =>
+    request<MiningRangeModelStatsItem[]>(`/mining-ranges/${encodeURIComponent(String(target))}/model-stats`, { signal }),
+  submitRangeFactorEval: (target: number | string, input: SubmitFactorEvalInput) =>
+    write<FactorEvalJobRecord>(`/mining-ranges/${encodeURIComponent(String(target))}/factor-evals`, 'POST', input),
+  rangeFactorEval: (target: number | string, evalId: number | string, signal?: AbortSignal) =>
+    request<FactorEvalJobRecord>(`/mining-ranges/${encodeURIComponent(String(target))}/factor-evals/${encodeURIComponent(String(evalId))}`, { signal }),
+  cancelRangeFactorEval: (target: number | string, evalId: number | string) =>
+    write<FactorEvalJobRecord>(`/mining-ranges/${encodeURIComponent(String(target))}/factor-evals/${encodeURIComponent(String(evalId))}/cancel`, 'POST'),
+  allRangeGruRuns: (params: { mining_range_id?: number; market?: MarketDomain } = {}, signal?: AbortSignal) =>
+    request<GruMiningRunRecord[]>(`/gru-runs${queryString(params)}`, { signal }),
+  rangeGruRuns: (target: number | string, signal?: AbortSignal) =>
+    request<GruMiningRunRecord[]>(`/mining-ranges/${encodeURIComponent(String(target))}/gru-runs`, { signal }),
+  startRangeGruRun: (target: number | string, input: StartGruRunRequest) =>
+    write<GruMiningRunRecord>(`/mining-ranges/${encodeURIComponent(String(target))}/gru-runs`, 'POST', input),
+  rangeGruRunDetail: (target: number | string, runId: number, signal?: AbortSignal) =>
+    request<GruMiningRunDetail>(`/mining-ranges/${encodeURIComponent(String(target))}/gru-runs/${runId}`, { signal }),
+  cancelRangeGruRun: (target: number | string, runId: number) =>
+    write<GruMiningRunRecord>(`/mining-ranges/${encodeURIComponent(String(target))}/gru-runs/${runId}/cancel`, 'POST'),
   studyFactorSets: (studyId: number, signal?: AbortSignal) =>
     request<StudyFactorSetRecord[]>(`/studies/${studyId}/factor-sets`, { signal }),
   studyFactorSetsPage: (
@@ -174,8 +212,6 @@ export const api = {
     write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}/cancel`, 'POST'),
   retryStudyFactorSet: (studyId: number, setId: number) =>
     write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}/retry`, 'POST'),
-  acceptStudyFactorSet: (studyId: number, setId: number) =>
-    write<{ accepted_count: number }>(`/studies/${studyId}/factor-sets/${setId}/accept`, 'POST'),
   studyCombineRuns: (studyId: number, params: { status?: CombineRunListFilter; limit?: number } = {}, signal?: AbortSignal) =>
     request<StudyCombineRunRecord[]>(`/studies/${studyId}/combine-runs${queryString(params)}`, { signal }),
   startStudyCombineRun: (studyId: number, input: CreateStudyCombineRunInput) =>
@@ -202,6 +238,7 @@ export const api = {
       status?: string;
       kind?: string;
       study_id?: string | number;
+      mining_range_id?: string | number;
       priority?: string | number;
       q?: string;
       limit?: number;
@@ -234,14 +271,21 @@ export const api = {
     signal: AbortSignal,
     sort?: JobSortField,
     order?: JobSortOrder,
-    studyId?: number,
+    miningRangeId?: number,
+    market?: MarketDomain,
   ) =>
-    request<Job[]>(`/jobs${queryString({ status, sort, order, limit, offset, study_id: studyId })}`, { signal }),
+    request<Job[]>(`/jobs${queryString({ status, sort, order, limit, offset, mining_range_id: miningRangeId, market })}`, { signal }),
   job: (id: number, signal: AbortSignal) => request<JobDetail>(`/jobs/${id}`, { signal }),
   factors: (params: FactorQuery, signal: AbortSignal) =>
     request<FactorPage>(`/factors${queryString({ ...params })}`, { signal }),
-  factor: (id: number, signal: AbortSignal, studyId?: number) => request<FactorFullDetail>(`/factors/${id}${queryString({ study_id: studyId })}`, { signal }),
-  updateFactor: (id: number, input: UpdateFactor, studyId?: number) => write<FactorFullDetail>(`/factors/${id}${queryString({ study_id: studyId })}`, 'PUT', input),
+  createGlobalFactor: (input: CreateGlobalFactorInput) =>
+    write<FactorRecord>('/factors', 'POST', input),
+  checkFactor: (input: { toml: string; market?: MarketDomain; mining_range?: string }) =>
+    write<FactorCheckResult>('/factors/check', 'POST', input),
+  factor: (id: number, signal: AbortSignal, studyId?: number) =>
+    request<FactorFullDetail>(`/factors/${id}${studyId != null ? queryString({ study_id: studyId }) : ''}`, { signal }),
+  updateFactor: (id: number, input: UpdateFactor, studyId?: number) =>
+    write<FactorFullDetail>(`/factors/${id}${studyId != null ? queryString({ study_id: studyId }) : ''}`, 'PUT', input),
   submitJob: (input: SubmitJobInput) => write<Job>('/jobs', 'POST', input),
   updateJobCostPolicy: (id: number, input: UpdateCostPolicyInput) => write<Job>(`/jobs/${id}/cost-policy`, 'PUT', input),
   cancelJob: (id: number) => write<Job>(`/jobs/${id}/cancel`, 'POST'),

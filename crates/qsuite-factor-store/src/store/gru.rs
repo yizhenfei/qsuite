@@ -4,7 +4,7 @@ use qsuite_storage::blobs::validate_sha256;
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 
 const GRU_RUN_SELECT: &str = "SELECT
-    r.task_id, r.study_id, r.segment_seq, r.config_hash, r.config_toml,
+    r.task_id, r.mining_range_id, r.study_id, r.segment_seq, r.config_hash, r.config_toml,
     r.trials_total, r.total_accepted,
     CASE t.status
         WHEN 'pausing' THEN 'running'
@@ -20,19 +20,27 @@ const GRU_RUN_SELECT: &str = "SELECT
     FROM gru_mining_runs r
     INNER JOIN tasks t ON t.task_id = r.task_id";
 
-const ACCEPTED_IDS: &str =
+const ACCEPTED_IDS_STUDY: &str =
     "SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted' ORDER BY factor_id";
+const ACCEPTED_IDS_RANGE: &str = "SELECT factor_id FROM mining_range_factors WHERE range_id=? AND status='accepted' ORDER BY factor_id";
 
-fn mining_study(tx: &Connection, id: Option<i64>, seq: Option<i32>) -> Result<StudyRecord> {
-    let study = load_study(tx, id)?;
-    require_phase(&study, PhaseKind::FactorMining)?;
+fn combine_study(tx: &Connection, id: i64, seq: Option<i32>) -> Result<StudyRecord> {
+    let study = load_study(tx, Some(id))?;
+    require_phase(&study, PhaseKind::FactorCombine)?;
     if seq.is_some_and(|seq| seq != study.current_segment_seq) {
         return Err(FactorStoreError::StudyBoundaryViolation(
-            "inactive GRU mining segment".into(),
+            "inactive GRU combine segment".into(),
         ));
     }
     Ok(study)
 }
+
+fn active_range(tx: &Connection, id: i64) -> Result<MiningRangeRecord> {
+    let range = mining_ranges::load_mining_range(tx, id)?;
+    mining_ranges::require_active_range(&range)?;
+    Ok(range)
+}
+
 impl FactorStore {
     pub fn create_gru_factor(
         &self,
@@ -47,11 +55,36 @@ impl FactorStore {
         })
     }
 
+    pub fn accepted_factor_ids_in_range(&self, range_id: i64) -> Result<Vec<i64>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(ACCEPTED_IDS_RANGE)?;
+        Ok(stmt
+            .query_map([range_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn accepted_factor_ids_match_in_range(
+        tx: &Transaction<'_>,
+        range_id: i64,
+        expected: &[i64],
+    ) -> Result<bool> {
+        let mut stmt = tx.prepare(ACCEPTED_IDS_RANGE)?;
+        let mut rows = stmt.query([range_id])?;
+        for &id in expected {
+            if rows.next()?.map(|row| row.get::<_, i64>(0)).transpose()? != Some(id) {
+                return Ok(false);
+            }
+        }
+        Ok(rows.next()?.is_none())
+    }
+
     pub fn accepted_factor_ids_in_study(&self, study_id: i64) -> Result<Vec<i64>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
-        let mut stmt = conn.prepare(ACCEPTED_IDS)?;
+        let mut stmt = conn.prepare(ACCEPTED_IDS_STUDY)?;
         Ok(stmt
             .query_map([study_id], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -62,7 +95,7 @@ impl FactorStore {
         study_id: i64,
         expected: &[i64],
     ) -> Result<bool> {
-        let mut stmt = tx.prepare(ACCEPTED_IDS)?;
+        let mut stmt = tx.prepare(ACCEPTED_IDS_STUDY)?;
         let mut rows = stmt.query([study_id])?;
         for &id in expected {
             if rows.next()?.map(|row| row.get::<_, i64>(0)).transpose()? != Some(id) {
@@ -82,108 +115,222 @@ impl FactorStore {
             .gru_config
             .validate(input.extra_factors.len())
             .map_err(|e| InvalidInput(e.to_string()))?;
-        let study = mining_study(tx, input.study_id, input.segment_seq)?;
-        let sid = study.id;
-        let seq = study.current_segment_seq;
-        factor_sets::validate_link(tx, sid, input.factor_set_id)?;
         let report = input.report;
         let c = &report.config;
-        eval::check_range(
-            &study,
-            seq,
-            &c.start_date.to_string(),
-            &c.end_date.to_string(),
-        )?;
-        let origin = match input.source {
-            FactorSource::Manual => StudyFactorOrigin::Manual,
-            FactorSource::Gru => StudyFactorOrigin::Mined,
-            FactorSource::Llm => return Err(InvalidInput("invalid GRU source".into())),
-        };
-        if !matches!(
-            input.status,
-            FactorStatus::Evaluated | FactorStatus::Accepted
-        ) {
-            return Err(InvalidInput("invalid trained factor status".into()));
-        }
-        if let Some(name) = input.name {
-            validate_factor_name(name)?;
-        }
-        let id = if let Some(id) = reusable(tx, sid, &report.expr_hash, FactorKind::Gru)? {
-            eval::check_end(&study, seq, &load_spec(tx, id)?.train_end_date)?;
-            id
-        } else {
-            check_name(tx, &study.market, input.name, 0)?;
-            const INSERT_FACTOR: &str =
-                "INSERT INTO factors(market, name, description, expr_toml, expr_hash, kind, source,
-                 created_at, updated_at) VALUES(?1, ?2, ?3, '', ?4, 'gru', ?5, ?6, ?6)";
-            tx.execute(
-                INSERT_FACTOR,
-                params![
-                    study.market,
-                    input.name,
-                    input.description,
-                    report.expr_hash,
-                    input.source.to_string(),
-                    now()
-                ],
-            )?;
-            let id = tx.last_insert_rowid();
-            let mut parents = BTreeSet::new();
-            for extra in input.extra_factors {
-                if let Some(parent) = extra.id {
-                    const CHECK_PARENT: &str =
-                        "SELECT 1 FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
-                         WHERE f.id=? AND f.kind='expr' AND f.expr_hash=? AND sf.study_id=?";
-                    if !tx
-                        .prepare(CHECK_PARENT)?
-                        .exists(params![parent, extra.expr_hash, sid])?
-                    {
-                        return Err(InvalidInput(format!("invalid GRU parent #{parent}")));
-                    }
-                    if parents.insert(parent) {
-                        tx.execute(
-                            "INSERT INTO factor_parents(child_id,parent_id) VALUES(?,?)",
-                            [id, parent],
-                        )?;
-                    }
+        match (input.mining_range_id, input.study_id) {
+            (Some(range_id), None) => {
+                if input.segment_seq.is_some() {
+                    return Err(InvalidInput(
+                        "range GRU factor cannot specify segment_seq".into(),
+                    ));
                 }
-            }
-            const INSERT_SPEC: &str =
-                "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark,
-                 train_min_list_days, train_start_date, train_end_date, gru_config_json,
-                 extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells,
-                 factor_set_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-            tx.execute(
-                INSERT_SPEC,
-                params![
+                if input.factor_set_id.is_some() {
+                    return Err(InvalidInput(
+                        "global range GRU factor cannot specify factor_set_id".into(),
+                    ));
+                }
+                let range = active_range(tx, range_id)?;
+                if c.start_date.to_string() < range.start_date
+                    || c.end_date.to_string() > range.end_date
+                {
+                    return Err(InvalidInput(format!(
+                        "GRU eval window {}..{} exceeds mining range {}..{}",
+                        c.start_date, c.end_date, range.start_date, range.end_date
+                    )));
+                }
+                if !matches!(
+                    input.status,
+                    FactorStatus::Evaluated | FactorStatus::Accepted
+                ) {
+                    return Err(InvalidInput("invalid trained factor status".into()));
+                }
+                if let Some(name) = input.name {
+                    validate_factor_name(name)?;
+                }
+                let existing: Option<(i64, String, bool)> = tx
+                    .query_row(
+                        "SELECT f.id, f.kind, rf.factor_id IS NOT NULL
+                         FROM factors f
+                         LEFT JOIN mining_range_factors rf ON rf.factor_id=f.id AND rf.range_id=?1
+                         WHERE f.market=?2 AND f.expr_hash=?3",
+                        params![range_id, range.market, report.expr_hash],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let id = match existing {
+                    Some((existing_id, k, attached)) if attached || k != "gru" => {
+                        return Err(FactorStoreError::DuplicateExprHash {
+                            existing_id,
+                            expr_hash: report.expr_hash.clone(),
+                        });
+                    }
+                    Some((id, _, _)) => {
+                        mining_ranges::tighten_discovery_watermark_in(
+                            tx,
+                            id,
+                            &range.end_date,
+                            false,
+                        )?;
+                        id
+                    }
+                    None => {
+                        check_name(tx, &range.market, input.name, 0)?;
+                        tx.execute(
+                            "INSERT INTO factors(market, name, description, expr_toml, expr_hash, kind, source, discovery_end_date, created_at, updated_at)
+                             VALUES(?1, ?2, ?3, '', ?4, 'gru', 'gru', ?5, ?6, ?6)",
+                            params![
+                                range.market,
+                                input.name,
+                                input.description,
+                                report.expr_hash,
+                                range.end_date,
+                                now()
+                            ],
+                        )?;
+                        let id = tx.last_insert_rowid();
+                        tx.execute(
+                            "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark,
+                             train_min_list_days, train_start_date, train_end_date, gru_config_json,
+                             extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells,
+                             factor_set_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                            params![
+                                id,
+                                c.universe,
+                                c.benchmark,
+                                c.min_list_days,
+                                c.start_date.to_string(),
+                                c.end_date.to_string(),
+                                serde_json::to_string(input.gru_config)?,
+                                serde_json::to_string(input.extra_factors)?,
+                                input.model_blob_sha256,
+                                serde_json::to_string(input.folds)?,
+                                input.oos_predicted_cells,
+                            ],
+                        )?;
+                        id
+                    }
+                };
+                let eval_id =
+                    eval::archive_range_eval(tx, &range, &global_record(tx, id)?, report)?;
+                let rf_status = MiningRangeFactorStatus::Accepted;
+                mining_ranges::upsert_mining_range_factor_in(
+                    tx,
+                    range_id,
                     id,
-                    c.universe,
-                    c.benchmark,
-                    c.min_list_days,
-                    c.start_date.to_string(),
-                    c.end_date.to_string(),
-                    serde_json::to_string(input.gru_config)?,
-                    serde_json::to_string(input.extra_factors)?,
-                    input.model_blob_sha256,
-                    serde_json::to_string(input.folds)?,
-                    input.oos_predicted_cells,
-                    input.factor_set_id,
-                ],
-            )?;
-            id
-        };
-        attach(tx, sid, id, origin)?;
-        let eval_id = eval::archive_eval(tx, &study, seq, &record(tx, sid, id)?, report)?;
-        if input.status == FactorStatus::Accepted {
-            tx.execute(
-                "UPDATE study_factors SET status='accepted' WHERE study_id=? AND factor_id=?",
-                [sid, id],
-            )?;
+                    eval_id,
+                    rf_status,
+                    None,
+                    MiningRangeFactorOrigin::Gru,
+                    false,
+                )?;
+                if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
+                    Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
+                }
+                Ok((range_record(tx, range_id, id)?, eval_id))
+            }
+            (None, Some(study_id)) => {
+                let study = combine_study(tx, study_id, input.segment_seq)?;
+                let sid = study.id;
+                let seq = study.current_segment_seq;
+                if input.factor_set_id.is_none() {
+                    return Err(InvalidInput(
+                        "study GRU combine requires factor_set_id".into(),
+                    ));
+                }
+                factor_sets::validate_link(tx, sid, input.factor_set_id)?;
+                eval::check_range(
+                    &study,
+                    seq,
+                    &c.start_date.to_string(),
+                    &c.end_date.to_string(),
+                )?;
+                if !matches!(
+                    input.status,
+                    FactorStatus::Evaluated | FactorStatus::Accepted
+                ) {
+                    return Err(InvalidInput("invalid trained factor status".into()));
+                }
+                if let Some(name) = input.name {
+                    validate_factor_name(name)?;
+                }
+                let id = if let Some(id) = reusable(tx, sid, &report.expr_hash, FactorKind::Gru)? {
+                    eval::check_end(&study, seq, &load_spec(tx, id)?.train_end_date)?;
+                    id
+                } else {
+                    check_name(tx, &study.market, input.name, 0)?;
+                    tx.execute(
+                        "INSERT INTO factors(market, name, description, expr_toml, expr_hash, kind, source,
+                         discovery_end_date, created_at, updated_at) VALUES(?1, ?2, ?3, '', ?4, 'gru', 'manual', NULL, ?5, ?5)",
+                        params![
+                            study.market,
+                            input.name,
+                            input.description,
+                            report.expr_hash,
+                            now()
+                        ],
+                    )?;
+                    let id = tx.last_insert_rowid();
+                    let mut parents = BTreeSet::new();
+                    for extra in input.extra_factors {
+                        if let Some(parent) = extra.id {
+                            const CHECK_PARENT: &str =
+                                "SELECT 1 FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
+                                 WHERE f.id=? AND f.kind='expr' AND f.expr_hash=? AND sf.study_id=?";
+                            if !tx.prepare(CHECK_PARENT)?.exists(params![
+                                parent,
+                                extra.expr_hash,
+                                sid
+                            ])? {
+                                return Err(InvalidInput(format!("invalid GRU parent #{parent}")));
+                            }
+                            if parents.insert(parent) {
+                                tx.execute(
+                                    "INSERT INTO factor_parents(child_id,parent_id) VALUES(?,?)",
+                                    [id, parent],
+                                )?;
+                            }
+                        }
+                    }
+                    tx.execute(
+                        "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark,
+                         train_min_list_days, train_start_date, train_end_date, gru_config_json,
+                         extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells,
+                         factor_set_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        params![
+                            id,
+                            c.universe,
+                            c.benchmark,
+                            c.min_list_days,
+                            c.start_date.to_string(),
+                            c.end_date.to_string(),
+                            serde_json::to_string(input.gru_config)?,
+                            serde_json::to_string(input.extra_factors)?,
+                            input.model_blob_sha256,
+                            serde_json::to_string(input.folds)?,
+                            input.oos_predicted_cells,
+                            input.factor_set_id,
+                        ],
+                    )?;
+                    id
+                };
+                attach(tx, sid, id, StudyFactorOrigin::Combined)?;
+                let eval_id = eval::archive_eval(tx, &study, seq, &record(tx, sid, id)?, report)?;
+                if input.status == FactorStatus::Accepted {
+                    tx.execute(
+                        "UPDATE study_factors SET status='accepted' WHERE study_id=? AND factor_id=?",
+                        [sid, id],
+                    )?;
+                }
+                if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
+                    Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
+                }
+                Ok((record(tx, sid, id)?, eval_id))
+            }
+            _ => Err(InvalidInput(
+                "GRU factor must specify either mining_range_id or study_id (mutually exclusive)"
+                    .into(),
+            )),
         }
-        if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
-            Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
-        }
-        Ok((record(tx, sid, id)?, eval_id))
     }
 
     pub fn create_gru_mining_run(
@@ -205,12 +352,35 @@ impl FactorStore {
         input: CreateGruMiningRunInput<'_>,
         submitted_by: Option<&str>,
     ) -> Result<GruMiningRunRecord> {
-        let seq = if input.study_id.is_some() {
-            Some(mining_study(tx, input.study_id, input.segment_seq)?.current_segment_seq)
-        } else if input.segment_seq.is_some() {
-            return Err(InvalidInput("segment requires study".into()));
-        } else {
-            None
+        let (range_id, study_id, seq, default_title) = match (input.mining_range_id, input.study_id)
+        {
+            (Some(rid), None) => {
+                if input.segment_seq.is_some() {
+                    return Err(InvalidInput(
+                        "range GRU run cannot specify segment_seq".into(),
+                    ));
+                }
+                active_range(tx, rid)?;
+                let t = match input.trials_total {
+                    1 => "GRU 定向训练".into(),
+                    n => format!("GRU 因子挖掘 ({n} 次试验)"),
+                };
+                (Some(rid), None, None, t)
+            }
+            (None, Some(sid)) => {
+                let seq = combine_study(tx, sid, input.segment_seq)?.current_segment_seq;
+                let t = match input.trials_total {
+                    1 => "GRU 组合训练".into(),
+                    n => format!("GRU 组合搜索 ({n} 次试验)"),
+                };
+                (None, Some(sid), Some(seq), t)
+            }
+            _ => {
+                return Err(InvalidInput(
+                    "GRU run must specify either mining_range_id or study_id (mutually exclusive)"
+                        .into(),
+                ));
+            }
         };
         let config = toml::from_str::<toml::Table>(input.config_toml).ok();
         let title = config
@@ -220,16 +390,13 @@ impl FactorStore {
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| match input.trials_total {
-                1 => "GRU 定向训练".into(),
-                n => format!("GRU 因子挖掘 ({n} 次试验)"),
-            });
+            .unwrap_or(default_title);
         let stamp = now();
         let task_id = TaskStore::create_task_with_submitter_in(
             tx,
             TaskKind::Gru,
             &title,
-            input.study_id,
+            study_id,
             TaskPriority::Normal,
             None,
             submitted_by,
@@ -240,11 +407,12 @@ impl FactorStore {
             params![task_id, input.trials_total as i64],
         )?;
         tx.execute(
-            "INSERT INTO gru_mining_runs(task_id, study_id, segment_seq, config_hash, config_toml, trials_total, total_accepted)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            "INSERT INTO gru_mining_runs(task_id, mining_range_id, study_id, segment_seq, config_hash, config_toml, trials_total, total_accepted)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
             params![
                 task_id,
-                input.study_id,
+                range_id,
+                study_id,
                 seq,
                 input.config_hash,
                 input.config_toml,
@@ -260,6 +428,54 @@ impl FactorStore {
             [id],
             GruMiningRunRecord::read,
         )?)
+    }
+
+    pub fn gru_run_in_range(tx: &Connection, range_id: i64, id: i64) -> Result<GruMiningRunRecord> {
+        tx.query_row(
+            &format!("{GRU_RUN_SELECT} WHERE r.task_id=?1 AND r.mining_range_id=?2"),
+            [id, range_id],
+            GruMiningRunRecord::read,
+        )
+        .optional()?
+        .ok_or_else(|| FactorStoreError::NotFound(format!("GRU run #{id}")))
+    }
+
+    pub fn gru_run_detail_in_range(
+        &self,
+        range_target: &str,
+        id: i64,
+    ) -> Result<(GruMiningRunRecord, Vec<GruMiningAttemptRecord>)> {
+        let mut db = self.initialized_reader()?;
+        let tx = db.transaction()?;
+        let range = Self::resolve_mining_range_in(&tx, range_target)?;
+        let run = Self::gru_run_in_range(&tx, range.id, id)?;
+        let attempts = Self::gru_attempts_in(&tx, id)?;
+        Ok((run, attempts))
+    }
+
+    pub fn list_gru_mining_runs_in_range(
+        &self,
+        range_id: Option<i64>,
+    ) -> Result<Vec<GruMiningRunRecord>> {
+        self.list_gru_mining_runs_in_range_filtered(range_id, None)
+    }
+
+    pub fn list_gru_mining_runs_in_range_filtered(
+        &self,
+        range_id: Option<i64>,
+        market: Option<&str>,
+    ) -> Result<Vec<GruMiningRunRecord>> {
+        let conn = self.initialized_reader()?;
+        Ok(conn
+            .prepare(&format!(
+                "{GRU_RUN_SELECT}
+                 JOIN mining_ranges mr ON mr.id = r.mining_range_id
+                 WHERE (?1 IS NULL OR r.mining_range_id = ?1)
+                   AND (?2 IS NULL OR mr.market = ?2)
+                 ORDER BY r.task_id DESC"
+            ))?
+            .query_map(params![range_id, market], GruMiningRunRecord::read)?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn gru_run_in(tx: &Connection, study_id: i64, id: i64) -> Result<GruMiningRunRecord> {
@@ -379,9 +595,17 @@ impl FactorStore {
         let accepted = input.outcome == GruMiningOutcome::Accepted;
         const CHECK_ACCEPTED: &str =
             "SELECT 1 FROM factors f JOIN gru_mining_runs r ON r.task_id=? WHERE f.id=? AND
-             f.expr_hash=? AND f.kind='gru' AND (r.study_id IS NULL OR EXISTS(SELECT 1 FROM
-             study_factors WHERE factor_id=f.id AND study_id=r.study_id AND (status='accepted' OR
-             (status='evaluated' AND f.source='manual' AND r.trials_total=1))))";
+             f.expr_hash=? AND f.kind='gru' AND (
+                 (r.mining_range_id IS NOT NULL AND EXISTS(
+                     SELECT 1 FROM mining_range_factors
+                     WHERE range_id=r.mining_range_id AND factor_id=f.id AND status='accepted'
+                 ))
+                 OR (r.study_id IS NOT NULL AND EXISTS(
+                     SELECT 1 FROM study_factors
+                     WHERE factor_id=f.id AND study_id=r.study_id
+                       AND (status='accepted' OR (status='evaluated' AND f.source='manual' AND r.trials_total=1))
+                 ))
+             )";
         if accepted
             && !tx.prepare(CHECK_ACCEPTED)?.exists(params![
                 input.run_id,
@@ -419,7 +643,7 @@ impl FactorStore {
             tx.execute(
                 "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, cursor_json, updated_at)
                  SELECT task_id, 1, 1,
-                        json_object('segment', segment_seq, 'config_hash', config_hash, 'trials_total', trials_total),
+                        json_object('mining_range_id', mining_range_id, 'segment', segment_seq, 'config_hash', config_hash, 'trials_total', trials_total),
                         ?2
                  FROM gru_mining_runs WHERE task_id = ?1
                  ON CONFLICT(task_id) DO UPDATE SET

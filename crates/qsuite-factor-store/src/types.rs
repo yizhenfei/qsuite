@@ -172,6 +172,8 @@ pub struct StudySeedReport {
     pub segment_seq: i32,
     pub candidates_eligible: usize,
     pub evaluated_count: usize,
+    #[serde(default)]
+    pub firewall_blocked_count: usize,
     pub eval_cache_hits: usize,
     pub synced_count: usize,
     pub synced_factor_ids: Vec<i64>,
@@ -206,6 +208,8 @@ pub struct StudySeedRunRecord {
     pub phase: StudySeedRunPhase,
     pub options: StudySeedOptions,
     pub candidates_total: usize,
+    #[serde(default)]
+    pub firewall_blocked_count: usize,
     pub evaluated_count: usize,
     pub eval_cache_hits: usize,
     pub synced_count: usize,
@@ -515,6 +519,8 @@ pub struct FactorRecord {
     pub status_note: Option<String>,
     pub source: FactorSource,
     pub source_model: Option<String>,
+    #[serde(default)]
+    pub discovery_end_date: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub parent_ids: Vec<i64>,
@@ -526,6 +532,9 @@ pub struct ListFactorsQuery {
     pub missing_research_after: Option<i64>,
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
+    pub market: Option<String>,
+    pub range_id: Option<i64>,
+    pub verdict: Option<String>,
     pub kind: Option<FactorKind>,
     pub kinds: Vec<FactorKind>,
     pub status: Option<FactorStatus>,
@@ -543,6 +552,9 @@ impl Default for ListFactorsQuery {
         Self {
             study_id: None,
             segment_seq: None,
+            market: None,
+            range_id: None,
+            verdict: None,
             kind: None,
             kinds: Vec::new(),
             status: None,
@@ -573,6 +585,12 @@ pub struct FactorListItem {
     pub eval: Option<FactorEvalSummary>,
     #[serde(default)]
     pub segment_evals: Vec<FactorSegmentEval>,
+    #[serde(default)]
+    pub curation: Option<FactorCurationRecord>,
+    #[serde(default)]
+    pub market: String,
+    #[serde(default)]
+    pub range_ids: Vec<i64>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactorStatusCounts {
@@ -658,6 +676,8 @@ pub struct FactorDetail {
     pub lgbm_spec: Option<LgbmFactorSpec>,
     #[serde(default)]
     pub gru_spec: Option<FactorGruSpec>,
+    #[serde(default)]
+    pub range_memberships: Vec<FactorRangeMembership>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -680,6 +700,8 @@ pub struct FactorFullDetail {
     pub lgbm_spec: Option<LgbmFactorSpec>,
     #[serde(default)]
     pub gru_spec: Option<FactorGruSpec>,
+    #[serde(default)]
+    pub range_memberships: Vec<FactorRangeMembership>,
 }
 
 fn default_benchmark() -> String {
@@ -787,12 +809,12 @@ eval_summary! {
 }
 
 controlled_enum!(StudyStatus, "lowercase", Active => "active", Completed => "completed", Voided => "voided");
-controlled_enum!(PhaseKind, "snake_case", FactorMining => "factor_mining", FactorCombine => "factor_combine", StrategyBacktest => "strategy_backtest", HoldoutAudit => "holdout_audit");
+controlled_enum!(PhaseKind, "snake_case", FactorScreening => "factor_screening", FactorCombine => "factor_combine", StrategyBacktest => "strategy_backtest", HoldoutAudit => "holdout_audit");
 controlled_enum!(StudyFactorOrigin, "lowercase", Mined => "mined", Manual => "manual", Combined => "combined", Seeded => "seeded");
 
 impl PhaseKind {
     pub const ALL: [Self; 4] = [
-        Self::FactorMining,
+        Self::FactorScreening,
         Self::FactorCombine,
         Self::StrategyBacktest,
         Self::HoldoutAudit,
@@ -927,11 +949,15 @@ pub struct AdvanceWarning {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StudyDetail {
     pub pending_sync_count: usize,
+    #[serde(default)]
+    pub firewall_blocked_count: usize,
     pub study: StudyRecord,
     pub evaluated_expr_count: usize,
     pub accepted_expr_count: usize,
     #[serde(default)]
     pub accepted_lgbm_count: usize,
+    #[serde(default)]
+    pub accepted_gru_count: usize,
     pub total_factor_count: usize,
     pub advance_warnings: Vec<AdvanceWarning>,
     pub is_draft: bool,
@@ -993,8 +1019,8 @@ impl StudyRecord {
     pub fn can_sync_factors(&self) -> bool {
         self.status == StudyStatus::Active
             && self.is_phase_active(
-                if self.phase_segment_seq(PhaseKind::FactorMining).is_some() {
-                    PhaseKind::FactorMining
+                if self.phase_segment_seq(PhaseKind::FactorScreening).is_some() {
+                    PhaseKind::FactorScreening
                 } else {
                     PhaseKind::FactorCombine
                 },
@@ -1304,6 +1330,7 @@ pub struct CreateGruFactorInput<'a> {
     pub description: Option<&'a str>,
     pub status: FactorStatus,
     pub source: FactorSource,
+    pub mining_range_id: Option<i64>,
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
     pub model_blob_sha256: &'a str,
@@ -1320,7 +1347,7 @@ controlled_enum!(GruMiningOutcome, "snake_case", HashDup => "hash_dup", TrainFai
 
 mining_record! {
     GruMiningRunRecord, status: GruMiningRunStatus,
-    id: i64 => "task_id", study_id: Option<i64>, segment_seq: Option<i32>, trials_total: usize,
+    id: i64 => "task_id", mining_range_id: Option<i64>, study_id: Option<i64>, segment_seq: Option<i32>, trials_total: usize,
     error_message: Option<String>, finished_at: Option<String>, config_hash: String,
     config_toml: String, trials_completed: usize,
     total_accepted: usize, started_at: String, updated_at: String,
@@ -1332,6 +1359,7 @@ mining_record! {
 }
 
 pub struct CreateGruMiningRunInput<'a> {
+    pub mining_range_id: Option<i64>,
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
     pub trials_total: usize,
@@ -1355,4 +1383,203 @@ pub struct CreateGruMiningAttemptInput<'a> {
     pub outcome: GruMiningOutcome,
     pub diagnostic_json: &'a str,
     pub elapsed_ms: u64,
+}
+
+controlled_enum!(MiningRangeStatus, "lowercase", Active => "active", Archived => "archived");
+controlled_enum!(MiningRangeFactorStatus, "lowercase", Accepted => "accepted", Rejected => "rejected");
+controlled_enum!(MiningRangeFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Manual => "manual");
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MiningRangeRecord {
+    pub id: i64,
+    pub market: String,
+    pub bar_interval: String,
+    pub fee_bps: f64,
+    pub name: String,
+    pub description: String,
+    pub universe: String,
+    pub benchmark: String,
+    pub min_list_days: i32,
+    pub neutralize: String,
+    pub exec_price: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub status: MiningRangeStatus,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CreateMiningRangeInput<'a> {
+    pub market: &'a str,
+    pub bar_interval: &'a str,
+    pub fee_bps: f64,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub universe: &'a str,
+    pub benchmark: &'a str,
+    pub min_list_days: i32,
+    pub neutralize: &'a str,
+    pub exec_price: &'a str,
+    pub start_date: &'a str,
+    pub end_date: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpdateMiningRangeInput<'a> {
+    pub bar_interval: Option<&'a str>,
+    pub fee_bps: Option<f64>,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub universe: Option<&'a str>,
+    pub benchmark: Option<&'a str>,
+    pub min_list_days: Option<i32>,
+    pub neutralize: Option<&'a str>,
+    pub exec_price: Option<&'a str>,
+    pub start_date: Option<&'a str>,
+    pub end_date: Option<&'a str>,
+    pub status: Option<MiningRangeStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListMiningRangesQuery {
+    pub market: Option<String>,
+    pub status: Option<MiningRangeStatus>,
+    pub universe: Option<String>,
+    pub query: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl Default for ListMiningRangesQuery {
+    fn default() -> Self {
+        Self {
+            market: None,
+            status: None,
+            universe: None,
+            query: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct MiningRangeStatusCounts {
+    pub total: usize,
+    pub active: usize,
+    pub archived: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MiningRangeListItem {
+    pub range: MiningRangeRecord,
+    pub accepted_factor_count: usize,
+    pub rejected_factor_count: usize,
+    pub job_count: usize,
+    pub gru_run_count: usize,
+    pub active_task_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct MiningRangePage {
+    pub items: Vec<MiningRangeListItem>,
+    pub total: usize,
+    pub universes: Vec<String>,
+    pub status_counts: MiningRangeStatusCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MiningRangeDetail {
+    pub range: MiningRangeRecord,
+    pub is_locked: bool,
+    pub active_task_count: usize,
+    pub accepted_factor_count: usize,
+    pub rejected_factor_count: usize,
+    pub job_count: usize,
+    pub gru_run_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiningRangeFactorItem {
+    pub range_id: i64,
+    pub factor_id: i64,
+    pub kind: FactorKind,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub expr_toml: String,
+    pub source: FactorSource,
+    pub source_model: Option<String>,
+    pub discovery_end_date: Option<String>,
+    pub status: MiningRangeFactorStatus,
+    pub status_note: Option<String>,
+    pub origin: MiningRangeFactorOrigin,
+    pub eval: FactorEvalSummary,
+    pub added_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListMiningRangeFactorsQuery {
+    pub kind: Option<FactorKind>,
+    pub status: Option<MiningRangeFactorStatus>,
+    pub origin: Option<MiningRangeFactorOrigin>,
+    pub query: Option<String>,
+    pub sort: FactorSortField,
+    pub order: Option<FactorSortOrder>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl Default for ListMiningRangeFactorsQuery {
+    fn default() -> Self {
+        Self {
+            kind: None,
+            status: None,
+            origin: None,
+            query: None,
+            sort: FactorSortField::Id,
+            order: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MiningRangeFactorPage {
+    pub items: Vec<MiningRangeFactorItem>,
+    pub total: usize,
+    pub accepted_count: usize,
+    pub rejected_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiningRangeModelStatsItem {
+    pub model_id: Option<i64>,
+    pub pricing_model: String,
+    pub model_display_name: Option<String>,
+    pub provider_name: Option<String>,
+    pub currency: String,
+    pub job_count: usize,
+    pub total_rounds: u64,
+    pub total_generated: u64,
+    pub total_accepted: u64,
+    pub pass_rate: Option<f64>,
+    pub total_cost: String,
+    pub cost_per_factor: Option<String>,
+    pub total_fitness: Option<f64>,
+    pub fitness_cost: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorRangeMembership {
+    pub range_id: i64,
+    pub range_name: String,
+    pub market: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub status: MiningRangeFactorStatus,
+    pub origin: MiningRangeFactorOrigin,
+    pub eval_id: i64,
 }

@@ -37,10 +37,37 @@ fn config() -> RunConfig {
 }
 
 fn queue(f: &Fixture, cfg: &RunConfig) -> i64 {
+    let range = f
+        .store
+        .list_mining_ranges(&Default::default())
+        .unwrap()
+        .items
+        .into_iter()
+        .next()
+        .map(|i| i.range)
+        .unwrap_or_else(|| {
+            f.store
+                .create_mining_range(qsuite_factor_store::CreateMiningRangeInput {
+                    market: "cn_a",
+                    bar_interval: "1d",
+                    fee_bps: 0.0,
+                    name: "gru_test_range",
+                    description: "",
+                    universe: "all-stock",
+                    benchmark: "000300.SH",
+                    min_list_days: 0,
+                    neutralize: "none",
+                    exec_price: "open",
+                    start_date: "2024-01-01",
+                    end_date: "2024-12-31",
+                })
+                .unwrap()
+        });
     f.store
         .create_gru_mining_run(CreateGruMiningRunInput {
-            study_id: Some(f.store.resolve_study(None).unwrap().id),
-            segment_seq: Some(1),
+            mining_range_id: Some(range.id),
+            study_id: None,
+            segment_seq: None,
             trials_total: cfg
                 .mine
                 .as_ref()
@@ -169,8 +196,12 @@ fn gru_train_archive_replay_and_cancel() {
         let run = execute(&f.store, run_id, &mut backend, &blobs, &stop).unwrap();
         assert_eq!(run.status, GruMiningRunStatus::Completed);
         assert_eq!((run.total_accepted, run.trials_completed), (1, 1));
-        let detail = f.store.get_factor_detail("gru_test").unwrap();
-        assert_eq!(detail.factor.status, FactorStatus::Evaluated);
+        let detail = f.store.get_global_factor_detail("gru_test").unwrap();
+        assert_eq!(detail.range_memberships.len(), 1);
+        assert_eq!(
+            detail.range_memberships[0].status,
+            qsuite_factor_store::MiningRangeFactorStatus::Accepted
+        );
         let spec = detail.gru_spec.unwrap();
         let bytes = read_blob(&blobs, &spec.model_blob_sha256).unwrap();
         let source = WireBacktestFactorSource::Gru {
@@ -356,7 +387,7 @@ fn gru_mining_rejects_before_cas_and_deduplicates_in_order() {
 fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
     let f = Fixture::empty();
     let phases = [
-        binding(PhaseKind::FactorMining, 1),
+        binding(PhaseKind::FactorScreening, 1),
         binding(PhaseKind::FactorCombine, 1),
     ];
     let segments = [StudySegmentInput {
@@ -391,7 +422,7 @@ fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
     };
     accept();
     let mut input = CreateStudyCombineRunInput {
-        input_factor_ids: Some(ids),
+        input_factor_ids: Some(ids.clone()),
         combine_config: qsuite_combine::CombineConfig {
             train_window: 4,
             valid_window: 0,
@@ -420,7 +451,38 @@ fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
             pass: true,
             exact: 0,
         };
-        let run = execute(&f.store, queue(&f, &cfg), &mut backend, &blobs, &stop).unwrap();
+        let study_id = f.store.resolve_study(None).unwrap().id;
+        let fset = f
+            .store
+            .create_study_factor_set(
+                None,
+                &CreateStudyFactorSetInput {
+                    name: "gru_combine_set".into(),
+                    description: None,
+                    source_kind: FactorSetSourceKind::Manual,
+                    source_model_id: None,
+                    spec: Default::default(),
+                    factor_ids: Some(ids.clone()),
+                },
+            )
+            .unwrap();
+        cfg.factor_set_id = Some(fset.set.id);
+        let run_id = f
+            .store
+            .create_gru_mining_run(CreateGruMiningRunInput {
+                mining_range_id: None,
+                study_id: Some(study_id),
+                segment_seq: Some(1),
+                trials_total: cfg
+                    .mine
+                    .as_ref()
+                    .map_or(1, |m| m.expand_candidates().unwrap().len()),
+                config_hash: "test",
+                config_toml: &toml::to_string(&cfg).unwrap(),
+            })
+            .unwrap()
+            .id;
+        let run = execute(&f.store, run_id, &mut backend, &blobs, &stop).unwrap();
         assert_eq!(backend.exact, 3);
         assert_eq!(run.total_accepted, 0);
         assert_eq!(
@@ -477,7 +539,7 @@ fn gru_gate_two_logical_shard_stream_reuses_cached_history_across_trials() {
     }
 
     let f = Fixture::empty();
-    let phases = [binding(PhaseKind::FactorMining, 1)];
+    let phases = [binding(PhaseKind::FactorScreening, 1)];
     let segments = [StudySegmentInput {
         name: "train".into(),
         start_date: "2024-01-17".into(),

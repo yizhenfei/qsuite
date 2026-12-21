@@ -335,7 +335,6 @@ fn is_draft(db: &Connection, s: &StudyRecord) -> Result<bool> {
     let factor_draft: bool = db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM study_factors WHERE study_id=?1)
       AND NOT EXISTS(SELECT 1 FROM study_factor_sets WHERE study_id=?1)
-      AND NOT EXISTS(SELECT 1 FROM mining_runs WHERE study_id=?1)
       AND NOT EXISTS(SELECT 1 FROM gru_mining_runs r INNER JOIN tasks t ON t.task_id=r.task_id WHERE r.study_id=?1 AND (t.status IN ('queued','running','pausing','paused','cancelling') OR t.progress_done>0))
       AND NOT EXISTS(SELECT 1 FROM study_seed_runs r INNER JOIN tasks t ON t.task_id=r.task_id WHERE r.study_id=?1 AND (t.status IN ('queued','running','pausing','paused','cancelling') OR (t.status='failed' AND t.progress_done>0)))
       AND NOT EXISTS(SELECT 1 FROM study_combine_runs r INNER JOIN tasks t ON t.task_id=r.task_id WHERE r.study_id=?1 AND (t.status IN ('queued','running','pausing','paused','cancelling') OR (t.status='failed' AND t.progress_done>0)))",
@@ -561,6 +560,15 @@ impl FactorStore {
             [study.id],
             |r| r.get(0),
         )?;
+        let accepted_gru_count: usize = tx.query_row(
+            "SELECT count(*) FROM study_factors sf
+             JOIN factors f ON f.id=sf.factor_id
+             JOIN factor_gru_specs g ON g.factor_id=f.id
+             WHERE sf.study_id=? AND sf.status='accepted' AND f.kind='gru' AND g.factor_set_id IS NOT NULL",
+            [study.id],
+            |r| r.get(0),
+        )?;
+        let accepted_combo_count = accepted_lgbm_count + accepted_gru_count;
         let is_draft = is_draft(tx, &study)?;
         let mut advance_warnings = Vec::new();
         let next = study.current_segment_seq + 1;
@@ -631,9 +639,9 @@ impl FactorStore {
                     ),
                 });
             }
-            if has_table(tx, "study_factor_eval_tasks")? && has_table(tx, "tasks")? {
+            if has_table(tx, "factor_eval_tasks")? && has_table(tx, "tasks")? {
                 let n: usize = tx.query_row(
-                    "SELECT count(*) FROM study_factor_eval_tasks fe JOIN tasks t USING(task_id)
+                    "SELECT count(*) FROM factor_eval_tasks fe JOIN tasks t USING(task_id)
                      WHERE fe.study_id=? AND t.status IN ('queued','running','pausing','paused')",
                     [study.id],
                     |r| r.get(0),
@@ -649,28 +657,30 @@ impl FactorStore {
             }
             if study.phase_segment_seq(PhaseKind::FactorCombine) == Some(study.current_segment_seq)
             {
-                if accepted_lgbm_count == 0 {
+                if accepted_combo_count == 0 {
                     advance_warnings.push(AdvanceWarning {
                         code: "no_accepted_combo_models".into(),
                         message: "当前尚未采纳任何组合模型，推进后组合准入名单将转为只读，且不会自动触发后置样本段的组合推理评测。".into(),
                     });
-                } else if accepted_lgbm_count > 1
+                } else if accepted_combo_count > 1
                     && study.phase_segment_seq(PhaseKind::HoldoutAudit) == Some(next)
                 {
                     advance_warnings.push(AdvanceWarning {
                         code: "multiple_accepted_combo_models".into(),
-                        message: format!("当前共采纳了 {accepted_lgbm_count} 个组合模型，推进至样本外留出段后将同步对其执行样本外推理评测，请注意控制多重检验自由度。"),
+                        message: format!("当前共采纳了 {accepted_combo_count} 个组合模型，推进至样本外留出段后将同步对其执行样本外推理评测，请注意控制多重检验自由度。"),
                     });
                 }
             }
         }
         Ok(StudyDetail {
             pending_sync_count: curation::pending_sync_count(tx, &study)?,
+            firewall_blocked_count: curation::firewall_blocked_count(tx, &study)?,
             study,
             accepted_expr_count,
             evaluated_expr_count,
             total_factor_count,
             accepted_lgbm_count,
+            accepted_gru_count,
             is_draft,
             advance_warnings,
         })
@@ -683,7 +693,7 @@ impl FactorStore {
         if !saved.can_sync_factors() {
             curation::cancel_study_seeds(tx, id, Some("课题阶段推进或状态变更，自动取消在途同步"))?;
         }
-        if !saved.is_phase_active(PhaseKind::FactorMining) {
+        if !saved.is_phase_active(PhaseKind::FactorCombine) {
             let ids: Vec<i64> = tx
                 .prepare(
                     "SELECT r.task_id FROM gru_mining_runs r INNER JOIN tasks t USING(task_id)
@@ -701,8 +711,6 @@ impl FactorStore {
                     &stamp,
                 )?;
             }
-        }
-        if !saved.is_phase_active(PhaseKind::FactorCombine) {
             lgbm::cancel_runs(
                 tx,
                 id,
@@ -738,10 +746,10 @@ impl FactorStore {
                 )?;
             }
         }
-        if has_table(tx, "study_factor_eval_tasks")? && has_table(tx, "tasks")? {
+        if has_table(tx, "factor_eval_tasks")? && has_table(tx, "tasks")? {
             let mut stmt = tx.prepare(
                 "SELECT t.task_id
-                 FROM study_factor_eval_tasks fe JOIN tasks t USING(task_id)
+                 FROM factor_eval_tasks fe JOIN tasks t USING(task_id)
                  WHERE fe.study_id=? AND t.status IN ('queued','running','pausing','paused')
                    AND (? OR fe.segment_seq<>?)",
             )?;
@@ -818,29 +826,6 @@ impl FactorStore {
                     None,
                     Some("课题阶段推进或状态变更，自动取消在途回测"),
                     Some("cancelled"),
-                    &stamp,
-                )?;
-            }
-        }
-        if (saved.status != StudyStatus::Active || !saved.is_phase_active(PhaseKind::FactorMining))
-            && has_table(tx, "tasks")?
-        {
-            // Cancel study-scoped mining jobs when FactorMining ends or study closes/voids; never touch global curation (study_id IS NULL).
-            let mut stmt = tx.prepare(
-                "SELECT task_id FROM tasks
-                 WHERE study_id=?1 AND kind='mining'
-                   AND status IN ('queued','running','pausing','paused')",
-            )?;
-            let task_ids: Vec<i64> = stmt
-                .query_map([id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for tid in task_ids {
-                TaskStore::cancel_task_in(
-                    tx,
-                    tid,
-                    None,
-                    Some("课题阶段推进或状态变更，自动取消在途挖掘"),
-                    Some("user_stopped"),
                     &stamp,
                 )?;
             }

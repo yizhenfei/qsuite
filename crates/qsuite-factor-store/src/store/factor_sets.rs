@@ -70,7 +70,7 @@ fn editable(db: &Connection, target: Option<&str>) -> Result<StudyRecord> {
 
 pub fn is_editable_study(s: &StudyRecord) -> bool {
     s.status == StudyStatus::Active
-        && [PhaseKind::FactorMining, PhaseKind::FactorCombine]
+        && [PhaseKind::FactorScreening, PhaseKind::FactorCombine]
             .into_iter()
             .any(|k| {
                 s.phase_segment_seq(k)
@@ -227,7 +227,7 @@ fn load_best_evals(
     set_id: Option<i64>,
     stop: Option<&AtomicBool>,
 ) -> Result<HashMap<i64, EvalScalar>> {
-    let preferred: Vec<i32> = [PhaseKind::FactorMining, PhaseKind::FactorCombine]
+    let preferred: Vec<i32> = [PhaseKind::FactorScreening, PhaseKind::FactorCombine]
         .into_iter()
         .filter_map(|k| s.phase_segment_seq(k))
         .collect();
@@ -783,30 +783,6 @@ impl FactorStore {
         evaluate_set(&tx, &study, spec, &all, stop)
     }
 
-    pub fn accept_study_factor_set(&self, target: Option<&str>, set_id: i64) -> Result<usize> {
-        self.write_tx(|db| {
-            let study = resolve(db, target)?;
-            if study.status != StudyStatus::Active
-                || !study.is_phase_active(PhaseKind::FactorMining)
-            {
-                return Err(StudyBoundaryViolation(
-                    "factor mining phase is locked or inactive".into(),
-                ));
-            }
-            if !exists(db, study.id, set_id)? {
-                return Err(NotFound(format!("set #{set_id}")));
-            }
-            require_ready(db, set_id)?;
-            Ok(db.execute(
-                "UPDATE study_factors SET status='accepted', updated_at=?1 WHERE
-                study_id=?2 AND status='evaluated' AND factor_id IN (SELECT
-                i.factor_id FROM study_factor_set_items i JOIN factors f ON
-                f.id=i.factor_id WHERE i.set_id=?3 AND f.kind='expr')",
-                params![now(), study.id, set_id],
-            )?)
-        })
-    }
-
     pub fn list_study_factor_sets(&self, study_id: i64) -> Result<Vec<StudyFactorSetRecord>> {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
@@ -883,6 +859,13 @@ impl FactorStore {
     ) -> Result<StudyFactorSetDetail> {
         self.write_tx(|db| {
             let study = editable(db, target)?;
+            if !study.is_phase_active(PhaseKind::FactorScreening)
+                && input.source_kind != FactorSetSourceKind::ModelPrune
+            {
+                return Err(StudyBoundaryViolation(
+                    "after factor_screening locks, only model_prune factor sets may be saved".into(),
+                ));
+            }
             let sid = study.id;
             let name = check_name(db, sid, &input.name, 0)?;
             let spec = &input.spec;

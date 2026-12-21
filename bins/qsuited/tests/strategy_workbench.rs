@@ -1746,7 +1746,7 @@ async fn factor_score_export_isolation_bit_exact_and_cli() {
         let live = qsuite_jobs::maintenance::active_blob_hashes_in(&conn).unwrap();
         let res_json: String = conn
             .query_row(
-                "SELECT result_summary_json FROM study_factor_eval_tasks WHERE task_id = ?1",
+                "SELECT result_summary_json FROM factor_eval_tasks WHERE task_id = ?1",
                 [task_id],
                 |r| r.get(0),
             )
@@ -1764,7 +1764,7 @@ async fn factor_score_export_isolation_bit_exact_and_cli() {
             "expires_at": "2020-01-01T00:00:00Z"
         });
         conn.execute(
-            "UPDATE study_factor_eval_tasks SET result_summary_json = ?1 WHERE task_id = ?2",
+            "UPDATE factor_eval_tasks SET result_summary_json = ?1 WHERE task_id = ?2",
             rusqlite::params![expired.to_string(), task_id],
         )
         .unwrap();

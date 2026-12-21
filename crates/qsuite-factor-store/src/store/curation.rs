@@ -759,6 +759,19 @@ fn sync_scope(study: &StudyRecord) -> &'static str {
         "stock_only"
     }
 }
+const SYNC_BASE_FILTER: &str = "FROM factors f LEFT JOIN factor_curations c ON c.factor_id=f.id
+                LEFT JOIN study_factors sf ON sf.study_id=?1 AND sf.factor_id=f.id
+                WHERE f.market=(SELECT market FROM studies WHERE id=?1)
+                AND f.kind='expr' AND COALESCE(sf.status, '')!='rejected'  AND
+                (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?2))  AND
+                COALESCE(c.manual_override, '')!='force_skip'  AND (c.factor_id IS
+                NULL OR c.manual_override='force_keep' OR c.verdict='keep'  OR
+                (c.verdict='empirical_deadwood' AND c.evidence_end_date>?3))  AND
+                (sf.factor_id IS NULL OR NOT EXISTS(SELECT 1 FROM
+                study_segment_evals e WHERE e.study_id=?1 AND e.factor_id=f.id AND
+                e.segment_seq=?4)  OR (?5 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM
+                factor_fingerprints p WHERE p.factor_id=f.id AND
+                p.fp_config_hash=?5)))";
 const SYNC_FILTER: &str = "FROM factors f LEFT JOIN factor_curations c ON c.factor_id=f.id
                 LEFT JOIN study_factors sf ON sf.study_id=?1 AND sf.factor_id=f.id
                 WHERE f.market=(SELECT market FROM studies WHERE id=?1)
@@ -767,6 +780,7 @@ const SYNC_FILTER: &str = "FROM factors f LEFT JOIN factor_curations c ON c.fact
                 COALESCE(c.manual_override, '')!='force_skip'  AND (c.factor_id IS
                 NULL OR c.manual_override='force_keep' OR c.verdict='keep'  OR
                 (c.verdict='empirical_deadwood' AND c.evidence_end_date>?3))  AND
+                (f.discovery_end_date IS NULL OR ?3 IS NULL OR f.discovery_end_date<=?3) AND
                 (sf.factor_id IS NULL OR NOT EXISTS(SELECT 1 FROM
                 study_segment_evals e WHERE e.study_id=?1 AND e.factor_id=f.id AND
                 e.segment_seq=?4)  OR (?5 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM
@@ -788,6 +802,25 @@ pub(super) fn pending_sync_count(db: &Connection, study: &StudyRecord) -> Result
         |r| r.get(0),
     )?)
 }
+pub(super) fn firewall_blocked_count(db: &Connection, study: &StudyRecord) -> Result<usize> {
+    if !study.can_sync_factors() {
+        return Ok(0);
+    }
+    let Some(end) = study.current_segment().and_then(|s| s.end_date.as_deref()) else {
+        return Ok(0);
+    };
+    Ok(db.query_row(
+        &format!("SELECT count(*) {SYNC_BASE_FILTER} AND f.discovery_end_date IS NOT NULL AND f.discovery_end_date > ?3"),
+        params![
+            study.id,
+            sync_scope(study),
+            end,
+            study.current_segment_seq,
+            None::<String>
+        ],
+        |r| r.get(0),
+    )?)
+}
 pub struct SeedExecution<'a> {
     pub id: i64,
     pub resume_count: usize,
@@ -802,11 +835,6 @@ pub struct SeedCheckpoint {
     pub fingerprint: Option<qsuite_factor_types::eval::CompressedFingerprint>,
 }
 impl ResearchSession {
-    pub fn mining_study(&self, id: i64) -> Result<StudyRecord> {
-        let study = self.read(|db| load_study(db, Some(id)))?;
-        require_phase(&study, PhaseKind::FactorMining)?;
-        Ok(study)
-    }
     pub fn sync_study(&self, id: i64) -> Result<StudyRecord> {
         let study = self.read(|db| load_study(db, Some(id)))?;
         require_sync_phase(&study)?;
@@ -862,15 +890,29 @@ impl ResearchSession {
                 Ok(seeds)
             });
         }
-        let seeds = self.read(|db| {
+        let (seeds, blocked) = self.read(|db| {
             let scope = sync_scope(study);
+            let end_s = end.to_string();
+            let blocked: usize = db.query_row(
+                &format!(
+                    "SELECT count(*) {SYNC_BASE_FILTER} AND f.discovery_end_date IS NOT NULL AND f.discovery_end_date > ?3"
+                ),
+                params![
+                    study.id,
+                    scope,
+                    &end_s,
+                    study.current_segment_seq,
+                    fp_config_hash
+                ],
+                |r| r.get(0),
+            )?;
             let mut stmt = db.prepare(&format!(
                 "SELECT f.id, f.expr_toml, f.source, f.expr_hash {SYNC_FILTER} ORDER BY f.id"
             ))?;
             let mut rows = stmt.query(params![
                 study.id,
                 scope,
-                end.to_string(),
+                &end_s,
                 study.current_segment_seq,
                 fp_config_hash
             ])?;
@@ -892,7 +934,7 @@ impl ResearchSession {
                     });
                 }
             }
-            Ok(seeds)
+            Ok((seeds, blocked))
         })?;
         check_stop(execution.stop)?;
         let ids = serde_json::to_string(&seeds.iter().map(|s| s.id).collect::<Vec<_>>())?;
@@ -900,6 +942,10 @@ impl ResearchSession {
             if !execution.is_current(db)? {
                 return Err(invalid("inactive seed run"));
             }
+            db.execute(
+                "UPDATE study_seed_runs SET firewall_blocked_count=?1 WHERE task_id=?2",
+                params![blocked, execution.id],
+            )?;
             db.execute(
                 "INSERT INTO study_seed_inputs(task_id, candidate_ids_json,
                 end_date) VALUES(?, ?, ?)",

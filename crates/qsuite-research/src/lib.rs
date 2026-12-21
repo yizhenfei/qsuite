@@ -1005,6 +1005,7 @@ fn execute_seed_inner(
         study_name: study.name.clone(),
         segment_seq: seq,
         candidates_eligible: seeds.len(),
+        firewall_blocked_count: run.firewall_blocked_count,
         evaluated_count: done.len(),
         eval_cache_hits: run.eval_cache_hits,
         synced_count: run.synced_count,

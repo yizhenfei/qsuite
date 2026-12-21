@@ -214,7 +214,7 @@ Ok(tx.last_insert_rowid())
             "exec_price": "open",
             "segments": [{"name": "S1", "start_date": "2024-01-02", "end_date": "2024-12-31"}],
             "phases": [
-                {"phase_kind": "factor_mining", "segment_seq": 1},
+                {"phase_kind": "factor_screening", "segment_seq": 1},
                 {"phase_kind": "strategy_backtest", "segment_seq": 1}
             ]
         })),
@@ -426,20 +426,21 @@ Ok(tx.last_insert_rowid())
         "web_combo_retry_2"
     );
 
+    let range_id = create_mining_range(&r, "tasks_range", "all-stock").await;
     let (cny_job_id, usd_job_id) = m
         .db_pool()
         .write_tx(|tx| -> Result<(i64, i64), qsuite_jobs::JobsError> {
             let insert_job = |title: &str, currency: &str| -> rusqlite::Result<i64> {
                 tx.execute(
                     "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at)
-                     VALUES('mining',?1,?2,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
-                    params![title, study_id],
+                     VALUES('mining',?1,NULL,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                    params![title],
                 )?;
                 let tid = tx.last_insert_rowid();
                 tx.execute(
-                    "INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,total_cost,total_rounds,study_id,config_toml)
+                    "INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,total_cost,total_rounds,mining_range_id,config_toml)
                      VALUES(?1,'deepseek-chat',?2,'',3600,'0.25','0.296',2,?3,'[llm]')",
-                    params![tid, currency, study_id],
+                    params![tid, currency, range_id],
                 )?;
                 Ok(tid)
             };
@@ -597,7 +598,7 @@ async fn create_study(router: &Router, name: &str) -> i64 {
                 {"name":"验证","start_date":"2025-01-03","end_date":"2025-12-31"},
                 {"name":"留出","start_date":"2026-01-02"}
             ],
-            "phases":[{"phase_kind":"factor_mining","segment_seq":1},
+            "phases":[{"phase_kind":"factor_screening","segment_seq":1},
                       {"phase_kind":"factor_combine","segment_seq":2},
                       {"phase_kind":"holdout_audit","segment_seq":3}]
         })),
@@ -716,7 +717,7 @@ fn combine_study(manager: &JobManager, name: &str) -> i64 {
             ],
             phases: &[
                 StudyPhaseBinding {
-                    phase_kind: PhaseKind::FactorMining,
+                    phase_kind: PhaseKind::FactorScreening,
                     segment_seq: 1,
                 },
                 StudyPhaseBinding {
@@ -1759,10 +1760,7 @@ async fn factor_set_accept_promotes_evaluated_members_once() {
     .await;
     assert_eq!(set["factor_ids"], json!([id]));
     let action = format!("{url}/{}/accept", set["id"]);
-    for count in [1, 0] {
-        let result = api(&router, Method::POST, &action, None, StatusCode::OK).await;
-        assert_eq!(result["accepted_count"], count);
-    }
+    api(&router, Method::POST, &action, None, StatusCode::NOT_FOUND).await;
 }
 
 #[tokio::test]
@@ -2003,8 +2001,16 @@ async fn curation_and_seed_http() {
 #[tokio::test]
 async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
     let (_dir, manager, router) = study_fixture();
-    create_study(&router, "研究").await;
+    let study = create_study(&router, "研究").await;
     let (parent, child) = factor_library(&manager);
+    let global_all = get(&router, "/api/factors?market=cn_a&sort=id").await;
+    let global_ids: Vec<_> = global_all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["factor"]["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(global_ids, vec![parent, child]);
     for (query, expected) in [
         ("status=evaluated", vec![parent]),
         ("kind=lgbm", vec![]),
@@ -2014,7 +2020,7 @@ async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
         ("q=PARENT%5Ffactor", vec![parent]),
         ("q=10%25", vec![parent]),
     ] {
-        let page = get(&router, &format!("/api/factors?{query}")).await;
+        let page = get(&router, &format!("/api/factors?study_id={study}&{query}")).await;
         let ids: Vec<_> = page["items"]
             .as_array()
             .unwrap()
@@ -2044,7 +2050,7 @@ async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
     let page = get(&router, "/api/factors?universe=stocks").await;
     assert_eq!(page["items"][0]["eval"]["universe"], "stocks");
 
-    let full = get(&router, &format!("/api/factors/{parent}")).await;
+    let full = get(&router, &format!("/api/factors/{parent}?study_id={study}")).await;
     assert_eq!(full["factor"]["id"], parent);
     assert_eq!(full["parents"], json!([]));
     assert_eq!(full["children"][0]["id"], child);
@@ -2070,12 +2076,22 @@ async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
 #[tokio::test]
 async fn factors_http_updates_metadata_and_rejects_invalid_changes() {
     let (_dir, manager, router) = study_fixture();
-    create_study(&router, "研究").await;
+    let study = create_study(&router, "研究").await;
     let (parent, child) = factor_library(&manager);
     let child_url = format!("/api/factors/{child}");
+    // Global PUT rejects status changes.
+    let err = api(
+        &router,
+        Method::PUT,
+        &child_url,
+        Some(json!({"status": "accepted"})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(err["error"]["code"], "invalid_request");
     for (body, status, code) in [
         (
-            json!({"status": "accepted"}),
+            json!({"study_id": study, "status": "accepted"}),
             StatusCode::BAD_REQUEST,
             "invalid_request",
         ),
@@ -2090,6 +2106,7 @@ async fn factors_http_updates_metadata_and_rejects_invalid_changes() {
     }
 
     let body = json!({
+        "study_id": study,
         "status": "accepted",
         "name": "renamed_factor",
         "description": "New description",
@@ -2114,7 +2131,7 @@ async fn factors_http_updates_metadata_and_rejects_invalid_changes() {
         &router,
         Method::PUT,
         &format!("/api/factors/{parent}"),
-        Some(json!({"name": null, "description": "  \t"})),
+        Some(json!({"study_id": study, "name": null, "description": "  \t"})),
         StatusCode::OK,
     )
     .await;
@@ -2143,11 +2160,12 @@ async fn mining_settings_apply_to_new_jobs_only() {
     let mut model = manager.store().get_model(1).unwrap().input;
     model.default_batch_size = Some(7);
     manager.store().update_model(1, &model).unwrap();
+    let range = create_mining_range(&router, "defaults_range", "all-stock").await;
     let job = api(
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"model_id":1,"config_toml":"[llm]","cost_policy":{"max_total_cost":"10"}})),
+        Some(json!({"mining_range_id":range,"model_id":1,"config_toml":"[llm]","cost_policy":{"max_total_cost":"10"}})),
         StatusCode::ACCEPTED,
     )
     .await;
@@ -2174,7 +2192,7 @@ async fn mining_settings_apply_to_new_jobs_only() {
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[gate1_quality]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),
+        Some(json!({"mining_range_id":range,"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[gate1_quality]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),
         StatusCode::BAD_REQUEST,
     )
     .await;
@@ -2183,13 +2201,13 @@ async fn mining_settings_apply_to_new_jobs_only() {
         "expected legacy diagnostic mentioning quality_gate: {legacy_err}"
     );
     let custom = api(&router,Method::POST,"/api/jobs",
-        Some(json!({"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[quality_gate]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),StatusCode::ACCEPTED).await;
+        Some(json!({"mining_range_id":range,"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[quality_gate]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),StatusCode::ACCEPTED).await;
     assert_eq!(custom["window_secs"], 60);
     let explicit = read_config(&get(&router, &format!("/api/jobs/{}", custom["id"])).await);
     assert_eq!(explicit["quality_gate"]["min_ir"].as_float(), Some(0.8));
     assert_eq!(explicit["llm"]["batch_size"].as_integer(), Some(8));
     assert_eq!(explicit["window_probe"]["enabled"].as_bool(), Some(true));
-    assert!(explicit["eval"].get("end_date").is_none());
+    assert_eq!(explicit["eval"]["end_date"].as_str(), Some("2025-01-02"));
     assert!(explicit["budget"].get("max_total_tokens").is_none());
     let restored = api(
         &router,
@@ -2242,12 +2260,51 @@ async fn invalid_mining_defaults_do_not_replace_saved_values() {
     assert_eq!(get(&router, url).await, original);
 }
 
+async fn create_mining_range(router: &Router, name: &str, universe: &str) -> i64 {
+    let range = api(
+        router,
+        Method::POST,
+        "/api/mining-ranges",
+        Some(json!({
+            "market": "cn_a",
+            "bar_interval": "1d",
+            "fee_bps": 0.0,
+            "name": name,
+            "description": "",
+            "universe": universe,
+            "benchmark": "000905.SH",
+            "min_list_days": 60,
+            "neutralize": "sector",
+            "exec_price": "open",
+            "start_date": "2020-01-02",
+            "end_date": "2025-01-02"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    range["id"].as_i64().unwrap()
+}
+
+async fn ensure_default_range(router: &Router) -> i64 {
+    let page = get(router, "/api/mining-ranges").await;
+    if let Some(id) = page["items"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|item| item["range"]["id"].as_i64())
+    {
+        return id;
+    }
+    create_mining_range(router, "default_http_range", "all-stock").await
+}
+
 async fn submit(router: &Router) -> i64 {
+    let range_id = ensure_default_range(router).await;
     let job = api(
         router,
         Method::POST,
         "/api/jobs",
         Some(json!({
+            "mining_range_id": range_id,
             "title": "HTTP mining task",
             "config_toml": "[llm]\nmodel='old-model'\napi_key='never-show-this-key'\n",
             "model_id":1,"cost_policy": { "max_cost_per_factor": "2", "window_secs": 60
@@ -2401,7 +2458,31 @@ async fn remote_worker_serves_job_between_model_requests() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let range_id = api(
+        &router,
+        Method::POST,
+        "/api/mining-ranges",
+        Some(json!({
+            "market": "cn_a",
+            "bar_interval": "1d",
+            "fee_bps": 0.0,
+            "name": "remote_worker_range",
+            "description": "",
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "min_list_days": 60,
+            "neutralize": "none",
+            "exec_price": "open",
+            "start_date": "2024-01-05",
+            "end_date": "2024-01-24"
+        })),
+        StatusCode::CREATED,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
     let job = api(&router, Method::POST, "/api/jobs", Some(json!({
+        "mining_range_id": range_id,
         "model_id":1,
         "config_toml": mining::CONFIG.replace("[eval]", "[eval]\nend_date = ''").replace("reasoning_effort = \"medium\"", ""),
         "cost_policy":{"max_cost_per_factor":"1","window_secs":3600}
@@ -2602,12 +2683,15 @@ async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
     let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let create_run = |model| {
         store
-            .create_mining_run(CreateMiningRunInput {
-                model,
-                endpoint: "http://localhost",
-                config_hash: "hash",
-                config_toml: "",
-            })
+            .create_mining_run_in_range(
+                1,
+                CreateMiningRunInput {
+                    model,
+                    endpoint: "http://localhost",
+                    config_hash: "hash",
+                    config_toml: "",
+                },
+            )
             .unwrap()
     };
     let legacy = create_run("legacy-model");
@@ -3324,7 +3408,7 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
     let (factor, _) = factor_library(&manager);
     let other_url = format!("/api/studies/{other}/set-default");
     api(&router, Method::POST, &other_url, None, StatusCode::OK).await;
-    let other_job = submit(&router).await;
+    let _other_job = submit(&router).await;
     let factor_url = format!("/api/factors/{factor}?study_id={id}");
     let updated = api(
         &router,
@@ -3335,8 +3419,19 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
     )
     .await;
     assert_eq!(updated["factor"]["status"], "accepted");
-    let body =
-        json!({"study_id":id,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}});
+    let range_a = create_mining_range(&router, "http_range_a", "000905.SH").await;
+    let range_b = create_mining_range(&router, "http_range_b", "000905.SH").await;
+    let other_job = api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({"mining_range_id":range_b,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}})),
+        StatusCode::ACCEPTED,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    let body = json!({"mining_range_id":range_a,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}});
     let job = api(
         &router,
         Method::POST,
@@ -3345,7 +3440,7 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
         StatusCode::ACCEPTED,
     )
     .await;
-    assert_eq!(job["study_id"], id);
+    assert_eq!(job["mining_range_id"], range_a);
     let job_url = format!("/api/jobs/{}", job["id"]);
     let snapshot = get(&router, &job_url).await;
     let config = snapshot["config_toml"]
@@ -3357,15 +3452,34 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
     assert_eq!(config["eval"]["end_date"].as_str(), Some("2025-01-02"));
     assert_eq!(config["eval"]["universe"].as_str(), Some("000905.SH"));
     assert_eq!(
-        get(&router, &format!("/api/jobs?study_id={id}")).await[0]["id"],
+        get(&router, &format!("/api/jobs?mining_range_id={range_a}")).await[0]["id"],
         job["id"]
     );
-    let other_jobs = get(&router, &format!("/api/jobs?study_id={other}")).await;
+    let other_jobs = get(&router, &format!("/api/jobs?mining_range_id={range_b}")).await;
     assert_eq!(other_jobs.as_array().unwrap().len(), 1);
     assert_eq!(other_jobs[0]["id"], other_job);
-    let detail = get(&router, &url).await;
-    assert_eq!(detail["job_counts"]["queued"], 1);
-    assert_eq!(detail["advance_warnings"][0]["code"], "active_jobs");
+    // Archiving range_a cancels range_a's job without affecting range_b's job.
+    api(
+        &router,
+        Method::PUT,
+        &format!("/api/mining-ranges/{range_a}"),
+        Some(json!({"status": "archived"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(get(&router, &job_url).await["status"], "cancelled");
+    assert_eq!(
+        get(&router, &format!("/api/jobs/{other_job}")).await["status"],
+        "queued"
+    );
+    api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(body),
+        StatusCode::CONFLICT,
+    )
+    .await;
     let advanced = api(
         &router,
         Method::POST,
@@ -3380,20 +3494,6 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
         Method::POST,
         &format!("{url}/seed"),
         None,
-        StatusCode::CONFLICT,
-    )
-    .await;
-    assert_eq!(get(&router, &job_url).await["status"], "cancelled");
-    let other_status = get(&router, &format!("/api/jobs/{other_job}")).await;
-    assert!(
-        matches!(other_status["status"].as_str(), Some("queued" | "running")),
-        "other study job must remain active after advancing study 1: {other_status}"
-    );
-    api(
-        &router,
-        Method::POST,
-        "/api/jobs",
-        Some(body),
         StatusCode::CONFLICT,
     )
     .await;
@@ -3442,7 +3542,7 @@ async fn advancing_past_the_final_segment_keeps_mining_queued() {
         Some(json!({
             "name":"single","universe":"000905.SH","neutralize":"sector","set_default":true,
             "segments":[{"name":"训练","start_date":"2020-01-02","end_date":"2025-01-02"}],
-            "phases":[{"phase_kind":"factor_mining","segment_seq":1}]
+            "phases":[{"phase_kind":"factor_screening","segment_seq":1}]
         })),
         StatusCode::CREATED,
     )
@@ -3462,7 +3562,7 @@ async fn advancing_past_the_final_segment_keeps_mining_queued() {
         "already at final segment; mark study completed instead"
     );
     let queued = get(&router, &format!("/api/jobs/{job}")).await;
-    assert_eq!(queued["study_id"], study["id"]);
+    assert_eq!(queued["mining_range_id"], 1);
     assert_eq!(queued["status"], "queued");
     assert!(queued["stop_reason"].is_null());
 }
@@ -3470,39 +3570,42 @@ async fn advancing_past_the_final_segment_keeps_mining_queued() {
 #[tokio::test]
 async fn failed_job_cancellation_rolls_back_study_transitions() {
     let (_dir, manager, router) = study_fixture();
-    let id = create_study(&router, "rollback").await;
-    let url = format!("/api/studies/{id}");
-    let job = submit(&router).await;
+    let range = create_mining_range(&router, "rollback_range", "000905.SH").await;
+    let url = format!("/api/mining-ranges/{range}");
+    let job = api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({"mining_range_id":range,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}})),
+        StatusCode::ACCEPTED,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
     manager
         .db_pool()
         .with_writer(|db| {
             db.execute_batch(
                 "CREATE TEMP TRIGGER reject_cancel BEFORE UPDATE OF stop_reason ON tasks
-                 WHEN NEW.stop_reason='user_stopped'
+                 WHEN NEW.stop_reason='range_archived'
                  BEGIN SELECT RAISE(ABORT, 'cancellation failed'); END;",
             )
         })
         .unwrap();
-    for (method, path, body) in [
-        (Method::POST, format!("{url}/advance"), None),
-        (Method::PUT, url.clone(), Some(json!({"status":"voided"}))),
-    ] {
-        api(
-            &router,
-            method,
-            &path,
-            body,
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-        .await;
-        let detail = get(&router, &url).await;
-        assert_eq!(detail["study"]["status"], "active");
-        assert_eq!(detail["study"]["current_segment_seq"], 1);
-        assert_eq!(
-            get(&router, &format!("/api/jobs/{job}")).await["status"],
-            "queued"
-        );
-    }
+    api(
+        &router,
+        Method::PUT,
+        &url,
+        Some(json!({"status":"archived"})),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    let detail = get(&router, &url).await;
+    assert_eq!(detail["range"]["status"], "active");
+    assert_eq!(
+        get(&router, &format!("/api/jobs/{job}")).await["status"],
+        "queued"
+    );
 }
 
 #[tokio::test]
@@ -3546,9 +3649,10 @@ async fn voiding_study_cancels_its_jobs() {
         StatusCode::CONFLICT,
     )
     .await;
+    // Global mining job is decoupled from study lifecycle and stays queued.
     assert_eq!(
         get(&router, &format!("/api/jobs/{job}")).await["status"],
-        "cancelled"
+        "queued"
     );
 }
 
@@ -3577,10 +3681,12 @@ async fn mining_universes_without_market_preserve_defaults_and_reject_unavailabl
     );
     let path = dir.path().join("job.toml");
     fs::write(&path, raw).unwrap();
+    let bad_range = create_mining_range(&router, "bad_index_range", "000852.SH").await;
+    let good_range = create_mining_range(&router, "good_all_stock_range", "all-stock").await;
     for body in [
-        json!({"model_id":1,"config_toml":"[llm]"}),
-        json!({"model_id":1,"config_toml":raw}),
-        json!({"model_id":1,"config_path":path}),
+        json!({"mining_range_id":bad_range,"model_id":1,"config_toml":"[llm]"}),
+        json!({"mining_range_id":bad_range,"model_id":1,"config_toml":raw}),
+        json!({"mining_range_id":bad_range,"model_id":1,"config_path":path}),
     ] {
         let reply = api(
             &router,
@@ -3601,7 +3707,7 @@ async fn mining_universes_without_market_preserve_defaults_and_reject_unavailabl
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='all-stock'"})),
+        Some(json!({"mining_range_id":good_range,"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='all-stock'"})),
         StatusCode::ACCEPTED,
     )
     .await;
@@ -3691,11 +3797,12 @@ async fn mining_universes_use_published_coverage_and_legacy_tables() {
     )
     .unwrap();
     assert_eq!(get(&router, url).await, options);
+    let monthly_range = create_mining_range(&router, "monthly_range", "000852.SH").await;
     api(
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='000852.SH'"})),
+        Some(json!({"mining_range_id":monthly_range,"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='000852.SH'"})),
         StatusCode::ACCEPTED,
     )
     .await;
@@ -4004,8 +4111,8 @@ async fn gru_queue_fixture() -> (TempDir, JobManager, Router) {
 #[tokio::test]
 async fn gru_tasks_share_progress_cancellation_and_retry_with_study_runs() {
     let (_dir, manager, r) = gru_queue_fixture().await;
-    let study = create_study(&r, "gru_tasks").await;
-    let runs = format!("/api/studies/{study}/gru-runs");
+    let range = create_mining_range(&r, "gru_range", "all-stock").await;
+    let runs = format!("/api/mining-ranges/{range}/gru-runs");
     let run = api(
         &r,
         Method::POST,
@@ -4023,6 +4130,9 @@ async fn gru_tasks_share_progress_cancellation_and_retry_with_study_runs() {
         assert_eq!(item["kind"], "gru");
         assert_eq!(item["task_id"], id);
         assert_eq!(item["title"], "test_gru");
+        assert_eq!(item["scope_kind"], "mining_range");
+        assert_eq!(item["scope_id"], range);
+        assert_eq!(item["scope_name"], "gru_range");
         assert_eq!(item["detail_route"], format!("{runs}/{id}"));
         assert_eq!(item["progress"]["total"], 1);
         assert_eq!(item["progress"]["unit"], "试验");
@@ -4098,9 +4208,9 @@ async fn gru_tasks_share_progress_cancellation_and_retry_with_study_runs() {
 #[tokio::test]
 async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     let (_dir, m, r) = gru_queue_fixture().await;
-    let study = create_study(&r, "gru_study").await;
-    let other = create_study(&r, "gru_other").await;
-    let url = format!("/api/studies/{study}/gru-runs");
+    let range = create_mining_range(&r, "gru_range_a", "all-stock").await;
+    let other = create_mining_range(&r, "gru_range_b", "all-stock").await;
+    let url = format!("/api/mining-ranges/{range}/gru-runs");
     let train = api(
         &r,
         Method::POST,
@@ -4118,7 +4228,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     let (status, _, _) = request(
         &r,
         Method::POST,
-        &format!("/api/studies/{other}/gru-runs/{id}/cancel"),
+        &format!("/api/mining-ranges/{other}/gru-runs/{id}/cancel"),
         None,
     )
     .await;
@@ -4140,7 +4250,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     assert_eq!(mine["trials_total"], 2);
     let run_id = mine["id"].as_i64().unwrap();
     let store = m.factor_store();
-    assert!(!store.get_study_detail("gru_study").unwrap().is_draft);
+    assert!(store.get_mining_range("gru_range_a").unwrap().is_locked);
     store
         .update_gru_mining_run(qsuite_factor_store::UpdateGruMiningRunInput {
             run_id,
@@ -4183,14 +4293,15 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     assert_eq!(
         serde_json::from_str::<Value>(&cursor).unwrap(),
         json!({
-            "segment":1,"config_hash":mine["config_hash"],"trials_total":2
+            "mining_range_id":range,"segment":null,"config_hash":mine["config_hash"],"trials_total":2
         })
     );
     let cfg: toml::Value = toml::from_str(mine["config_toml"].as_str().unwrap()).unwrap();
     assert_eq!(cfg["eval"]["start"].as_str(), Some("2020-01-02"));
     assert_eq!(cfg["eval"]["end"].as_str(), Some("2025-01-02"));
-    assert_eq!(cfg["mine"]["eval"]["universe"].as_str(), Some("000905.SH"));
+    assert_eq!(cfg["mine"]["eval"]["universe"].as_str(), Some("all-stock"));
     assert_eq!(cfg["eval"]["exec_price"].as_str(), Some("open"));
+    let study = create_study(&r, "gru_factor_study").await;
     let factor_id=m.db_pool().write_tx(|tx|->Result<i64,qsuite_jobs::JobsError>{
  tx.execute("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru','','gru-http','gru','2024-01-01','2024-01-01')",[])?;
  let id=tx.last_insert_rowid();
@@ -4413,7 +4524,7 @@ async fn design03_study_completed_cancels_jobs_and_advance_warnings() {
                 { "name": "训练", "start_date": "2020-01-02", "end_date": "2025-01-02" }
             ],
             "phases": [
-                { "phase_kind": "factor_mining", "segment_seq": 1 }
+                { "phase_kind": "factor_screening", "segment_seq": 1 }
             ]
         })),
         StatusCode::CREATED,
@@ -4453,7 +4564,7 @@ async fn design03_study_completed_cancels_jobs_and_advance_warnings() {
     .await;
     let eval_task_id = eval_job["task_id"].as_i64().unwrap();
 
-    // Mark study Completed -> must cascade-cancel BOTH mining job AND factor_eval task!
+    // Mark study Completed -> must cancel factor_eval task, while decoupled global mining job stays queued!
     api(
         &router,
         Method::PUT,
@@ -4464,16 +4575,6 @@ async fn design03_study_completed_cancels_jobs_and_advance_warnings() {
     .await;
     timeout(Duration::from_secs(5), async {
         loop {
-            if get(&router, &format!("/api/jobs/{job_id}")).await["status"] == "cancelled" {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    timeout(Duration::from_secs(5), async {
-        loop {
             if get(&router, &format!("/api/tasks/{eval_task_id}")).await["status"] == "cancelled" {
                 break;
             }
@@ -4482,10 +4583,18 @@ async fn design03_study_completed_cancels_jobs_and_advance_warnings() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        manager.task(job_id).unwrap().status,
-        qsuite_storage::tasks::TaskStatus::Cancelled
+    let global_status = get(&router, &format!("/api/jobs/{job_id}")).await["status"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        matches!(global_status.as_str(), "queued" | "running"),
+        "expected global mining job to stay active, got {global_status}"
     );
+    assert!(matches!(
+        manager.task(job_id).unwrap().status,
+        qsuite_storage::tasks::TaskStatus::Queued | qsuite_storage::tasks::TaskStatus::Running
+    ));
 
     // Also verify GET study detail exposes active_factor_evals advance_warning on an advanceable study!
     let adv_study = create_study(&router, "d03_adv_warn").await;
@@ -4744,7 +4853,7 @@ async fn design03_curation_and_factor_eval_managed_in_tasks() {
     .await["task_id"]
         .as_i64()
         .unwrap();
-    // Advance -> cancels active factor_eval + mining job
+    // Advance cancels study-scoped factor_eval while leaving global mining_id active.
     api(
         &router,
         Method::POST,
@@ -4763,6 +4872,35 @@ async fn design03_curation_and_factor_eval_managed_in_tasks() {
     })
     .await
     .unwrap();
+    let mining_status = get(&router, &format!("/api/tasks/{mining_id}")).await["status"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        matches!(mining_status.as_str(), "queued" | "running"),
+        "expected global mining job to stay active after study advance, got {mining_status}"
+    );
+    // Submitting factor_eval targeting frozen segment 1 must return 409 Conflict
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{multi}/factor-evals"),
+        Some(json!({ "factor": "d03_adv_f", "segment_seq": 1 })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    // Archiving the owning mining range cancels mining_id and blocks retry with 409 Conflict.
+    let mining_range_id = get(&router, &format!("/api/tasks/{mining_id}")).await["mining_range_id"]
+        .as_i64()
+        .unwrap();
+    api(
+        &router,
+        Method::PUT,
+        &format!("/api/mining-ranges/{mining_range_id}"),
+        Some(json!({ "status": "archived" })),
+        StatusCode::OK,
+    )
+    .await;
     timeout(Duration::from_secs(5), async {
         loop {
             if get(&router, &format!("/api/tasks/{mining_id}")).await["status"] == "cancelled" {
@@ -4773,16 +4911,6 @@ async fn design03_curation_and_factor_eval_managed_in_tasks() {
     })
     .await
     .unwrap();
-    // Submitting factor_eval targeting frozen segment 1 must return 409 Conflict
-    api(
-        &router,
-        Method::POST,
-        &format!("/api/studies/{multi}/factor-evals"),
-        Some(json!({ "factor": "d03_adv_f", "segment_seq": 1 })),
-        StatusCode::CONFLICT,
-    )
-    .await;
-    // AC-3.7: Retrying mining task after FactorMining phase ended must return 409 Conflict!
     let mining_ver = get(&router, &format!("/api/tasks/{mining_id}")).await["state_version"]
         .as_i64()
         .unwrap();
@@ -5077,7 +5205,7 @@ async fn issue93_factors_multi_kinds_pagination_factor_sets_page_and_reconcile_s
     api(
         &router,
         Method::POST,
-        &format!("/api/studies/{study}/gru-runs"),
+        &format!("/api/studies/{study}/gru-combines"),
         Some(json!({"mode":"train","device":"cpu","factor_set_id":unready_id})),
         StatusCode::CONFLICT,
     )
@@ -5111,10 +5239,27 @@ async fn issue93_factors_multi_kinds_pagination_factor_sets_page_and_reconcile_s
     assert!(job_detail.get("digest").is_none());
     assert!(job_detail.get("response_json").is_none());
 
+    // Study active_task_counts reflects study-owned tasks (e.g., seed), not global mining jobs.
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            qsuite_storage::tasks::TaskStore::create_task_in(
+                tx,
+                qsuite_storage::tasks::TaskKind::Seed,
+                "study_seed_http",
+                Some(study),
+                qsuite_storage::tasks::TaskPriority::Normal,
+                None,
+                "2026-01-01T00:00:00Z",
+            )
+        })
+        .unwrap();
     let study_detail = get(&router, &format!("/api/studies/{study}")).await;
-    assert_eq!(study_detail["active_task_counts"]["mining"], 1);
+    assert_eq!(study_detail["active_task_counts"]["seed"], 1);
+    assert!(study_detail["active_task_counts"].get("mining").is_none());
+    assert!(study_detail.get("job_counts").is_none());
 
-    // Move to failed so advance doesn't cancel it, then advance past mining -> only abort remains allowed.
+    // Move to failed and archive the range so only abort remains allowed.
     manager
         .db_pool()
         .write_tx(|tx| {
@@ -5122,17 +5267,277 @@ async fn issue93_factors_multi_kinds_pagination_factor_sets_page_and_reconcile_s
                 "UPDATE tasks SET status='failed' WHERE task_id=?1",
                 [job_id],
             )?;
+            tx.execute(
+                "UPDATE mining_ranges SET status='archived'
+                 WHERE id=(SELECT mining_range_id FROM jobs WHERE task_id=?1)",
+                [job_id],
+            )?;
             Ok::<_, rusqlite::Error>(())
         })
         .unwrap();
-    api(
+    let job_detail_after = get(&router, &format!("/api/jobs/{job_id}")).await;
+    assert_eq!(job_detail_after["reconcile_actions"], json!(["abort"]));
+}
+
+#[tokio::test]
+async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
+    let (_dir, manager, router) = gru_queue_fixture().await;
+    let cna_range = api(
         &router,
         Method::POST,
-        &format!("/api/studies/{study}/advance"),
-        None,
+        "/api/mining-ranges",
+        Some(json!({
+            "market": "cn_a",
+            "bar_interval": "1d",
+            "fee_bps": 0.0,
+            "name": "cna_2024",
+            "description": "draft",
+            "universe": "all-stock",
+            "benchmark": "000905.SH",
+            "min_list_days": 60,
+            "neutralize": "sector",
+            "exec_price": "open",
+            "start_date": "2020-01-02",
+            "end_date": "2024-12-31"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let rid = cna_range["id"].as_i64().unwrap();
+    let crypto_range = api(
+        &router,
+        Method::POST,
+        "/api/mining-ranges",
+        Some(json!({
+            "market": "crypto",
+            "bar_interval": "1h",
+            "fee_bps": 5.0,
+            "name": "btc_2024",
+            "universe": "BTCUSDT-PERP.BINANCE",
+            "benchmark": "BTCUSDT-PERP.BINANCE",
+            "min_list_days": 0,
+            "neutralize": "none",
+            "exec_price": "open",
+            "start_date": "2023-01-01",
+            "end_date": "2024-12-31"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let crypto_rid = crypto_range["id"].as_i64().unwrap();
+
+    // Draft range contract can be edited before first task or factor.
+    let updated = api(
+        &router,
+        Method::PUT,
+        &format!("/api/mining-ranges/{rid}"),
+        Some(json!({"end_date": "2024-06-30", "description": "updated"})),
         StatusCode::OK,
     )
     .await;
-    let job_detail_after = get(&router, &format!("/api/jobs/{job_id}")).await;
-    assert_eq!(job_detail_after["reconcile_actions"], json!(["abort"]));
+    assert_eq!(updated["range"]["end_date"], "2024-06-30");
+    assert_eq!(updated["is_locked"], false);
+
+    // Pure-market range GRU forbids factor_set_id and feature_set = "none".
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/mining-ranges/{rid}/gru-runs"),
+        Some(json!({"mode":"train","factor_set_id":1})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/mining-ranges/{rid}/gru-runs"),
+        Some(json!({"mode":"train","gru_config":{"feature_set":"none"}})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // Submit a global mining job + pure-market GRU run -> locks range contract.
+    let job = api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({"mining_range_id":rid,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let gru = api(
+        &router,
+        Method::POST,
+        &format!("/api/mining-ranges/{rid}/gru-runs"),
+        Some(json!({"mode":"train","device":"cpu","name":"range_gru"})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let gru_id = gru["id"].as_i64().unwrap();
+    api(
+        &router,
+        Method::PUT,
+        &format!("/api/mining-ranges/{rid}"),
+        Some(json!({"end_date": "2025-01-01"})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+
+    // Market filters on global jobs and gru-runs.
+    assert_eq!(
+        get(&router, "/api/jobs?market=cn_a")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get(&router, "/api/jobs?market=crypto")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        get(&router, "/api/gru-runs?market=cn_a")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get(&router, "/api/gru-runs?market=crypto")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // TaskCenter exposes scope metadata, API detail_route, and Web ui_route.
+    let tasks = get(&router, &format!("/api/tasks?mining_range_id={rid}")).await;
+    let items = tasks["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let gru_task = items.iter().find(|t| t["task_id"] == gru_id).unwrap();
+    assert_eq!(gru_task["scope_kind"], "mining_range");
+    assert_eq!(gru_task["scope_id"], rid);
+    assert_eq!(gru_task["scope_name"], "cna_2024");
+    assert_eq!(
+        gru_task["detail_route"],
+        format!("/api/mining-ranges/{rid}/gru-runs/{gru_id}")
+    );
+    assert_eq!(
+        gru_task["ui_route"],
+        format!("/factor-library/mining?tab=gru&range={rid}&run={gru_id}")
+    );
+
+    // Global factor creation & range factor-eval submission (no study required).
+    let factor = api(
+        &router,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "market": "cn_a",
+            "name": "global_alpha",
+            "toml": "[steps]\noutput = 'close / open'"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let fid = factor["id"].as_i64().unwrap();
+    let fe = api(
+        &router,
+        Method::POST,
+        &format!("/api/mining-ranges/{rid}/factor-evals"),
+        Some(json!({"factor":fid.to_string(),"register_in_range":true,"stamp_watermark":true})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(fe["mining_range_id"], rid);
+    assert!(fe["study_id"].is_null());
+
+    // Study-combine GRU requires active factor_combine and factor_set_id.
+    let study = create_study(&router, "combine_gru_study").await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/gru-combines"),
+        Some(json!({"mode":"train","device":"cpu"})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/gru-combines"),
+        Some(json!({"mode":"train","device":"cpu","factor_set_id":1})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+
+    // Seed firewall blocks factor with discovery_end_date > study segment end_date.
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factors(market,kind,name,expr_toml,expr_hash,source,discovery_end_date,created_at,updated_at)
+                 VALUES('cn_a','expr','future_f','[steps]\noutput=\"high\"','fh1','llm','2026-01-01','2025-01-01','2025-01-01')",
+                [],
+            )?;
+            let future_fid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO factor_evals(factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                 VALUES(?1,'feh','2026-01-01','2020-01-02','2026-01-01',200,'000905.SH','000905.SH',60,'sector','open',0.1,1,1.0,5,'{}',200,0.1,0.1,0.1,0.1,0.05,10,0.5,10.0,100.0,0,0.0,0,0,'{}','2025-01-01')",
+                [future_fid],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let study_detail = get(&router, &format!("/api/studies/{study}")).await;
+    assert_eq!(study_detail["firewall_blocked_count"], 1);
+    let seed = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/seed"),
+        Some(json!({})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert!(seed["id"].as_i64().is_some());
+
+    // Archiving the range cancels all active jobs, GRU runs, and range factor evals.
+    api(
+        &router,
+        Method::PUT,
+        &format!("/api/mining-ranges/{rid}"),
+        Some(json!({"status": "archived"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        get(&router, &format!("/api/jobs/{}", job["id"])).await["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        get(&router, &format!("/api/tasks/{gru_id}")).await["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        get(&router, &format!("/api/tasks/{}", fe["task_id"])).await["status"],
+        "cancelled"
+    );
+    // Crypto range remains active and untouched.
+    assert_eq!(
+        get(&router, &format!("/api/mining-ranges/{crypto_rid}")).await["range"]["status"],
+        "active"
+    );
+    let model_stats = get(&router, &format!("/api/mining-ranges/{rid}/model-stats")).await;
+    let stats_rows = model_stats.as_array().unwrap();
+    assert_eq!(stats_rows.len(), 1);
+    assert_eq!(stats_rows[0]["job_count"], 1);
+    assert_eq!(stats_rows[0]["total_accepted"], 0);
+    assert_eq!(stats_rows[0]["currency"], "CNY");
 }

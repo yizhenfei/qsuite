@@ -25,10 +25,6 @@ pub(super) fn routes() -> Router<JobManager> {
             post(retry_factor_set),
         )
         .route(
-            "/studies/{target}/factor-sets/{set_id}/accept",
-            post(accept_study_factor_set),
-        )
-        .route(
             "/studies/{target}/factor-sets/{set_id}",
             get(get_factor_set)
                 .put(update_factor_set)
@@ -42,6 +38,11 @@ struct ListFactorsParams {
     missing_research_after: Option<i64>,
     study_id: Option<i64>,
     segment_seq: Option<i32>,
+    market: Option<String>,
+    #[serde(alias = "range")]
+    mining_range_id: Option<i64>,
+    #[serde(alias = "curation")]
+    verdict: Option<String>,
     kind: Option<FactorKind>,
     kinds: Option<String>,
     status: Option<FactorStatus>,
@@ -91,6 +92,17 @@ async fn list_factors(
             .unwrap_or_default(),
         study_id: params.study_id,
         segment_seq: params.segment_seq,
+        market: params
+            .market
+            .as_deref()
+            .and_then(non_blank)
+            .map(str::to_owned),
+        range_id: params.mining_range_id,
+        verdict: params
+            .verdict
+            .as_deref()
+            .and_then(non_blank)
+            .map(str::to_owned),
         kind: params.kind,
         kinds,
         status: params.status,
@@ -108,7 +120,15 @@ async fn list_factors(
         ..Default::default()
     };
     Ok(Json(
-        blocking(move || factor_store(&manager).list_factors_page(&query)).await?,
+        blocking(move || {
+            let store = factor_store(&manager);
+            if query.study_id.is_some() {
+                store.list_factors_page(&query)
+            } else {
+                store.list_global_factors_page(&query)
+            }
+        })
+        .await?,
     ))
 }
 
@@ -124,7 +144,12 @@ async fn get_factor(
 ) -> Result<Json<FactorFullDetail>, ApiError> {
     Ok(Json(
         blocking(move || {
-            factor_store(&manager).get_factor_full_detail_in_study(params.study_id, &target)
+            let store = factor_store(&manager);
+            if params.study_id.is_some() {
+                store.get_factor_full_detail_in_study(params.study_id, &target)
+            } else {
+                store.get_global_factor_full_detail(&target)
+            }
         })
         .await?,
     ))
@@ -179,8 +204,13 @@ async fn update_factor(
                 let updated = store.update_factor_in_study(id, input)?;
                 store.get_factor_full_detail_in_study(Some(id), &updated.id.to_string())
             } else {
-                let updated = store.update_factor(input)?;
-                store.get_factor_full_detail(&updated.id.to_string())
+                if body.status.is_some() || body.status_note.is_some() {
+                    return Err(FactorStoreError::InvalidInput(
+                        "global factor update only supports name and description; use mining range or study endpoints for status".into(),
+                    ));
+                }
+                let updated = store.update_global_factor(&target, input.name, input.description)?;
+                store.get_global_factor_full_detail(&updated.id.to_string())
             }
         })
         .await?,
@@ -310,15 +340,6 @@ async fn retry_factor_set(
         .await?;
     sanitize_error_opt(&principal, &mut result.set.error_message);
     Ok(Json(result))
-}
-
-async fn accept_study_factor_set(
-    State(manager): State<JobManager>,
-    ApiPath((target, id)): ApiPath<(String, i64)>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let count =
-        blocking(move || factor_store(&manager).accept_study_factor_set(Some(&target), id)).await?;
-    Ok(Json(serde_json::json!({"accepted_count":count})))
 }
 
 async fn get_factor_set(

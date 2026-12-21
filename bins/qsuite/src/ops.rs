@@ -48,7 +48,7 @@ pub enum Gru {
 
 impl Gru {
     pub fn run(self, c: &Client) -> Result<Value> {
-        let path = format!("{}/gru-runs", c.cfg.study_path(None)?);
+        let path = format!("{}/gru-combines", c.cfg.study_path(None)?);
         match self {
             Self::List => c.get(&path),
             Self::Show { run_id } => c.get(&format!("{path}/{run_id}")),

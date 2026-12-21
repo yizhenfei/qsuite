@@ -26,9 +26,11 @@ pub use lgbm::SegmentEvalTaskRecord;
 pub use lgbm::active_model_blob_hashes_in;
 #[cfg(test)]
 pub(crate) use lgbm::enqueue_segment_eval_in;
+mod migrate_v23;
 pub(crate) mod mining;
+pub mod mining_ranges;
 pub(crate) mod upgrade_v20;
-mod upgrade_v21;
+pub(crate) mod upgrade_v21;
 
 #[derive(Debug, Clone)]
 pub struct FactorStore {
@@ -194,6 +196,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "multi_market_crypto",
         sql: include_str!("schema_v22.sql"),
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 23,
+        name: "global_factor_mining",
+        sql: include_str!("schema_v23.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -245,6 +254,10 @@ pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
             }
             if migration.version == 21 {
                 upgrade_v21::upgrade_factor_v21_in(tx)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 23 {
+                migrate_v23::apply(tx)?;
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             Ok(())
@@ -309,6 +322,10 @@ pub fn migrate_factor_namespace_with_paths(
             }
             if migration.version == 21 {
                 upgrade_v21::upgrade_factor_v21_in(tx)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 23 {
+                migrate_v23::apply(tx)?;
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             Ok(())
@@ -441,6 +458,41 @@ fn resolve_in_market(conn: &Connection, market: &str, raw: &str) -> Result<i64> 
     id.optional()?
         .ok_or_else(|| FactorStoreError::NotFound(raw.into()))
 }
+fn global_record(conn: &Connection, id: i64) -> Result<FactorRecord> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.*, 'draft' AS status, NULL AS status_note FROM factors f WHERE f.id=?1",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let r = rows
+        .next()?
+        .ok_or_else(|| FactorStoreError::NotFound(id.to_string()))?;
+    let mut parents = conn.prepare_cached(
+        "SELECT parent_id FROM factor_parents WHERE child_id=?1 ORDER BY parent_id",
+    )?;
+    let parent_ids = parents
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    record_from_row(r, parent_ids)
+}
+fn range_record(conn: &Connection, range_id: i64, id: i64) -> Result<FactorRecord> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.*, COALESCE(rf.status, 'draft') AS status, rf.status_note AS status_note
+         FROM factors f
+         LEFT JOIN mining_range_factors rf ON rf.factor_id=f.id AND rf.range_id=?2
+         WHERE f.id=?1",
+    )?;
+    let mut rows = stmt.query([id, range_id])?;
+    let r = rows
+        .next()?
+        .ok_or_else(|| FactorStoreError::NotFound(id.to_string()))?;
+    let mut parents = conn.prepare_cached(
+        "SELECT parent_id FROM factor_parents WHERE child_id=?1 ORDER BY parent_id",
+    )?;
+    let parent_ids = parents
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    record_from_row(r, parent_ids)
+}
 fn record(conn: &Connection, study_id: i64, id: i64) -> Result<FactorRecord> {
     let mut stmt = conn.prepare_cached(
         "SELECT f.*,sf.status,sf.status_note
@@ -477,6 +529,7 @@ fn record_from_row(r: &rusqlite::Row<'_>, parent_ids: Vec<i64>) -> Result<Factor
         status_note: r.get("status_note")?,
         source: parse_stored(r.get("source")?)?,
         source_model: r.get("source_model")?,
+        discovery_end_date: r.get("discovery_end_date")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
         parent_ids,
@@ -548,10 +601,29 @@ fn attach(db: &Connection, study_id: i64, id: i64, origin: StudyFactorOrigin) ->
     )?;
     Ok(())
 }
-fn production_phase(kind: FactorKind) -> PhaseKind {
+fn production_phase_for_factor(
+    db: &Connection,
+    kind: FactorKind,
+    factor_id: i64,
+) -> Result<PhaseKind> {
     match kind {
-        FactorKind::Expr | FactorKind::Gru => PhaseKind::FactorMining,
-        FactorKind::Lgbm => PhaseKind::FactorCombine,
+        FactorKind::Expr => Ok(PhaseKind::FactorScreening),
+        FactorKind::Lgbm => Ok(PhaseKind::FactorCombine),
+        FactorKind::Gru => {
+            let is_combine: bool = db
+                .query_row(
+                    "SELECT factor_set_id IS NOT NULL FROM factor_gru_specs WHERE factor_id=?1",
+                    [factor_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            Ok(if is_combine {
+                PhaseKind::FactorCombine
+            } else {
+                PhaseKind::FactorScreening
+            })
+        }
     }
 }
 impl FactorStore {
@@ -602,6 +674,62 @@ impl FactorStore {
             }
         }
         Ok(found)
+    }
+    pub fn lookup_factor_hashes_in_range(
+        &self,
+        range_id: i64,
+        hashes: &[&str],
+    ) -> Result<std::collections::HashMap<String, (i64, FactorStatus)>> {
+        let mut found = std::collections::HashMap::new();
+        if hashes.is_empty() {
+            return Ok(found);
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(found);
+        };
+        for chunk in hashes.chunks(900) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT f.expr_hash, f.id, rf.status
+                 FROM factors f
+                 JOIN mining_range_factors rf ON rf.factor_id = f.id
+                 WHERE rf.range_id = {range_id} AND f.expr_hash IN ({placeholders})"
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            while let Some(row) = rows.next()? {
+                found.insert(row.get(0)?, (row.get(1)?, parse_stored(row.get(2)?)?));
+            }
+        }
+        Ok(found)
+    }
+    pub fn list_accepted_expressions_in_range(&self, range_id: i64) -> Result<Vec<FactorRecord>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(
+            "SELECT f.*, rf.status, rf.status_note, p.parent_id
+             FROM factors f
+             JOIN mining_range_factors rf ON rf.factor_id = f.id
+             LEFT JOIN factor_parents p ON p.child_id = f.id
+             WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+             ORDER BY f.id, p.parent_id",
+        )?;
+        let mut rows = stmt.query([range_id])?;
+        let mut records = Vec::<FactorRecord>::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get("id")?;
+            if records.last().is_none_or(|r| r.id != id) {
+                records.push(record_from_row(row, Vec::new())?);
+            }
+            if let Some(parent) = row.get::<_, Option<i64>>("parent_id")? {
+                records
+                    .last_mut()
+                    .expect("current record")
+                    .parent_ids
+                    .push(parent);
+            }
+        }
+        Ok(records)
     }
     pub fn list_accepted_expressions(&self) -> Result<Vec<FactorRecord>> {
         let Some(study_id) = self.default_id_if_any()? else {
@@ -736,13 +864,166 @@ impl FactorStore {
         self.write_tx(|tx| Self::create_factor_in_study_in(tx, study_id, input))
     }
 
+    pub fn create_global_factor(
+        &self,
+        market: &str,
+        input: CreateFactorInput<'_>,
+        mining_range_id: Option<i64>,
+        stamp_watermark: bool,
+    ) -> Result<FactorRecord> {
+        self.write_tx(|tx| {
+            Self::create_global_factor_in(tx, market, input, mining_range_id, stamp_watermark)
+        })
+    }
+
+    pub fn create_global_factor_in(
+        tx: &Transaction<'_>,
+        market: &str,
+        input: CreateFactorInput<'_>,
+        mining_range_id: Option<i64>,
+        stamp_watermark: bool,
+    ) -> Result<FactorRecord> {
+        let range = mining_range_id
+            .map(|id| mining_ranges::load_mining_range(tx, id))
+            .transpose()?;
+        if let Some(ref r) = range {
+            mining_ranges::require_active_range(r)?;
+            if r.market != market {
+                return Err(FactorStoreError::InvalidInput(format!(
+                    "mining range market ({}) does not match factor market ({market})",
+                    r.market
+                )));
+            }
+        }
+        let market_domain = market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+        let spec = FactorSpec::parse_toml(input.expr_toml).map_err(FactorStoreError::Factor)?;
+        let checked = qsuite_factor::check_factor_for_market(&spec, market_domain)
+            .map_err(FactorStoreError::Factor)?;
+        let hash = checked.expr_hash;
+        if input.source == FactorSource::Gru {
+            return Err(FactorStoreError::InvalidInput(
+                "expression factors cannot use GRU source".into(),
+            ));
+        }
+        let found: Option<(i64, String, bool)> = if let Some(rid) = mining_range_id {
+            tx.query_row(
+                "SELECT f.id, f.kind, rf.factor_id IS NOT NULL
+                 FROM factors f
+                 LEFT JOIN mining_range_factors rf ON rf.factor_id=f.id AND rf.range_id=?1
+                 WHERE f.market=?2 AND f.expr_hash=?3",
+                params![rid, market, hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        } else {
+            tx.query_row(
+                "SELECT f.id, f.kind, 1 FROM factors f WHERE f.market=?1 AND f.expr_hash=?2",
+                params![market, hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        };
+        let mut reuse = match found {
+            Some((existing_id, k, attached)) if attached || k != "expr" => {
+                return Err(FactorStoreError::DuplicateExprHash {
+                    existing_id,
+                    expr_hash: hash,
+                });
+            }
+            Some((id, _, _)) => Some(id),
+            None => None,
+        };
+        if reuse.is_none()
+            && input.source == FactorSource::Llm
+            && let Some(rid) = mining_range_id
+        {
+            let mut stmt = tx.prepare(
+                "SELECT f.id, f.expr_toml, rf.factor_id IS NOT NULL
+                 FROM factors f
+                 LEFT JOIN mining_range_factors rf ON rf.factor_id=f.id AND rf.range_id=?1
+                 WHERE f.market=?2 AND f.kind='expr' AND f.canonical_hash=?3
+                 ORDER BY (f.source='manual') DESC, f.id ASC",
+            )?;
+            let mut rows = stmt.query(params![rid, market, checked.canonical_hash])?;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(1)?;
+                if FactorSpec::parse_toml(&raw)
+                    .and_then(|s| qsuite_factor::check_factor_for_market(&s, market_domain))
+                    .is_ok_and(|c| c.oriented_canonical_hash == checked.oriented_canonical_hash)
+                {
+                    let existing_id = row.get(0)?;
+                    if row.get::<_, bool>(2)? {
+                        return Err(FactorStoreError::DuplicateExprHash {
+                            existing_id,
+                            expr_hash: hash,
+                        });
+                    }
+                    reuse = Some(existing_id);
+                    break;
+                }
+            }
+        }
+        let discovery_end = range
+            .as_ref()
+            .filter(|_| input.source == FactorSource::Llm || stamp_watermark)
+            .map(|r| r.end_date.as_str());
+        let id = if let Some(id) = reuse {
+            tx.execute(
+                "UPDATE factors SET canonical_hash=?1 WHERE id=?2 AND canonical_hash IS NULL",
+                params![checked.canonical_hash, id],
+            )?;
+            if let Some(end) = discovery_end {
+                mining_ranges::tighten_discovery_watermark_in(tx, id, end, stamp_watermark)?;
+            }
+            id
+        } else {
+            if let Some(name) = input.name {
+                validate_factor_name(name)?;
+            }
+            check_name(tx, market, input.name, 0)?;
+            let parents = input
+                .parents
+                .iter()
+                .map(|p| resolve_in_market(tx, market, p))
+                .collect::<Result<BTreeSet<_>>>()?;
+            let source_model = input.source_model.map(str::trim).filter(|s| !s.is_empty());
+            tx.execute(
+                "INSERT INTO factors (market,name,description,expr_toml,expr_hash,source,source_model,discovery_end_date,created_at,updated_at,canonical_hash)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10)",
+                params![
+                    market,
+                    input.name,
+                    input.description,
+                    input.expr_toml,
+                    hash,
+                    input.source.to_string(),
+                    source_model,
+                    discovery_end,
+                    now(),
+                    checked.canonical_hash
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            for parent in parents {
+                tx.execute(
+                    "INSERT INTO factor_parents(child_id,parent_id) VALUES (?1,?2)",
+                    [id, parent],
+                )?;
+            }
+            id
+        };
+        global_record(tx, id)
+    }
+
     pub fn create_factor_in_study_in(
         tx: &Transaction<'_>,
         study_id: i64,
         input: CreateFactorInput<'_>,
     ) -> Result<FactorRecord> {
         let study = load_study(tx, Some(study_id))?;
-        require_phase(&study, PhaseKind::FactorMining)?;
+        require_phase(&study, PhaseKind::FactorScreening)?;
         let market_domain = study
             .market
             .parse::<qsuite_core::MarketDomain>()
@@ -827,7 +1108,6 @@ impl FactorStore {
         )?;
         record(tx, study_id, id)
     }
-
     pub fn study_accepted_generation(&self, study_id: i64) -> Result<i64> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(0);
@@ -846,6 +1126,24 @@ impl FactorStore {
             .unwrap_or(0))
     }
 
+    pub fn range_accepted_generation(&self, range_id: i64) -> Result<i64> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(0);
+        };
+        Self::range_accepted_generation_in(&conn, range_id)
+    }
+
+    pub fn range_accepted_generation_in(tx: &Connection, range_id: i64) -> Result<i64> {
+        Ok(tx
+            .query_row(
+                "SELECT accepted_expr_generation FROM mining_ranges WHERE id = ?1",
+                [range_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
     pub fn is_factor_accepted_in(tx: &Connection, study_id: i64, factor_id: i64) -> Result<bool> {
         Ok(tx.query_row(
             "SELECT EXISTS(
@@ -855,6 +1153,23 @@ impl FactorStore {
                        AND sf.status = 'accepted' AND f.kind = 'expr'
                  )",
             params![study_id, factor_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0)
+    }
+
+    pub fn is_factor_accepted_in_range(
+        tx: &Connection,
+        range_id: i64,
+        factor_id: i64,
+    ) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(
+                     SELECT 1 FROM mining_range_factors rf
+                     JOIN factors f ON f.id = rf.factor_id
+                     WHERE rf.range_id = ?1 AND rf.factor_id = ?2
+                       AND rf.status = 'accepted' AND f.kind = 'expr'
+                 )",
+            params![range_id, factor_id],
             |row| row.get::<_, i64>(0),
         )? != 0)
     }
@@ -882,6 +1197,35 @@ impl FactorStore {
         )?;
         let rows = stmt
             .query_map(params![study_id, after_id, limit as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn scan_accepted_expr_page_in_range(
+        &self,
+        range_id: i64,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.id, f.expr_toml
+             FROM mining_range_factors rf
+             JOIN factors f ON f.id = rf.factor_id
+             WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+               AND f.id > ?2
+             ORDER BY f.id ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![range_id, after_id, limit as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -916,6 +1260,45 @@ impl FactorStore {
                  WHERE sf.study_id = ?1 AND f.kind = 'expr' AND f.id IN ({placeholders})"
             ))?;
             stmt.raw_bind_parameter(1, study_id)?;
+            for (idx, id) in chunk.iter().enumerate() {
+                stmt.raw_bind_parameter(idx + 2, id)?;
+            }
+            let mut rows = stmt.raw_query();
+            while let Some(row) = rows.next()? {
+                out.insert(row.get(0)?, row.get(1)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load_factor_exprs_by_ids_in_range(
+        &self,
+        range_id: i64,
+        ids: &[i64],
+    ) -> Result<std::collections::BTreeMap<i64, String>> {
+        let mut out = std::collections::BTreeMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(out);
+        };
+        let mut unique: Vec<i64> = ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        unique.sort_unstable();
+        for chunk in unique.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT f.id, f.expr_toml
+                 FROM mining_range_factors rf
+                 JOIN factors f ON f.id = rf.factor_id
+                 WHERE rf.range_id = ?1 AND f.kind = 'expr' AND f.id IN ({placeholders})"
+            ))?;
+            stmt.raw_bind_parameter(1, range_id)?;
             for (idx, id) in chunk.iter().enumerate() {
                 stmt.raw_bind_parameter(idx + 2, id)?;
             }
@@ -989,6 +1372,108 @@ impl FactorStore {
             |row| row.get(0),
         )?;
         Ok(usize::try_from(max_warmup.max(0)).unwrap_or(0))
+    }
+
+    pub fn max_accepted_expr_warmup_in_range(&self, range_id: i64) -> Result<usize> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(0);
+        };
+        let mut after_id = i64::MIN;
+        let mut missing_to_write: Vec<(String, i64)> = Vec::new();
+        loop {
+            let page: Vec<(i64, String, String)> = {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT f.id, f.expr_hash, f.expr_toml
+                     FROM mining_range_factors rf
+                     JOIN factors f ON f.id = rf.factor_id
+                     LEFT JOIN factor_expr_analysis a
+                       ON a.expr_hash = f.expr_hash AND a.analysis_version = ?2
+                     WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+                       AND f.id > ?3 AND a.warmup_days IS NULL
+                     ORDER BY f.id ASC
+                     LIMIT 256",
+                )?;
+                stmt.query_map(params![range_id, EXPR_ANALYSIS_VERSION, after_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if page.is_empty() {
+                break;
+            }
+            for (id, expr_hash, expr_toml) in page {
+                after_id = id;
+                let spec = FactorSpec::parse_toml(&expr_toml).map_err(FactorStoreError::Factor)?;
+                let checked = check_factor(&spec).map_err(FactorStoreError::Factor)?;
+                missing_to_write.push((expr_hash, checked.warmup_days as i64));
+            }
+        }
+        drop(conn);
+        if !missing_to_write.is_empty() {
+            self.write_tx(|tx| {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO factor_expr_analysis(expr_hash, analysis_version, warmup_days)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(expr_hash, analysis_version) DO UPDATE SET warmup_days = excluded.warmup_days",
+                )?;
+                for (expr_hash, warmup_days) in &missing_to_write {
+                    stmt.execute(params![expr_hash, EXPR_ANALYSIS_VERSION, warmup_days])?;
+                }
+                Ok(())
+            })?;
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(0);
+        };
+        let max_warmup: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(a.warmup_days), 0)
+             FROM mining_range_factors rf
+             JOIN factors f ON f.id = rf.factor_id
+             JOIN factor_expr_analysis a
+               ON a.expr_hash = f.expr_hash AND a.analysis_version = ?2
+             WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'",
+            params![range_id, EXPR_ANALYSIS_VERSION],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(max_warmup.max(0)).unwrap_or(0))
+    }
+
+    pub fn get_global_factor(&self, target: &str) -> Result<FactorRecord> {
+        let conn = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| FactorStoreError::NotFound(target.into()))?;
+        let tx = conn.unchecked_transaction()?;
+        global_record(&tx, resolve(&tx, target)?)
+    }
+
+    pub fn update_global_factor(
+        &self,
+        target: &str,
+        name: Option<Option<&str>>,
+        description: Option<Option<&str>>,
+    ) -> Result<FactorRecord> {
+        self.write_tx(|tx| {
+            let id = resolve(tx, target)?;
+            let existing = global_record(tx, id)?;
+            if let Some(Some(n)) = name {
+                validate_factor_name(n)?;
+                let market: String =
+                    tx.query_row("SELECT market FROM factors WHERE id=?1", [id], |r| r.get(0))?;
+                check_name(tx, &market, Some(n), id)?;
+            }
+            if name.is_some() || description.is_some() {
+                tx.execute(
+                    "UPDATE factors SET name=?, description=?, updated_at=? WHERE id=?",
+                    params![
+                        name.unwrap_or(existing.name.as_deref()),
+                        description.unwrap_or(existing.description.as_deref()),
+                        now(),
+                        id
+                    ],
+                )?;
+            }
+            global_record(tx, id)
+        })
     }
     pub fn get_factor(&self, target: &str) -> Result<FactorRecord> {
         self.get_factor_in_study(None, target)
@@ -1072,7 +1557,7 @@ impl FactorStore {
         let study = load_study(tx, Some(study_id))?;
         let existing = record(tx, study_id, id)?;
         if input.status.is_some() || input.status_note.is_some() {
-            require_phase(&study, production_phase(existing.kind))?;
+            require_phase(&study, production_phase_for_factor(tx, existing.kind, id)?)?;
         }
         let status = input.status.unwrap_or(existing.status).to_string();
         if matches!(

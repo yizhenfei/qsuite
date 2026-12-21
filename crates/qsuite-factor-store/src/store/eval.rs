@@ -42,6 +42,66 @@ struct FactorDetailParts<E> {
     segment_evals: Vec<FactorSegmentEval>,
     gru_spec: Option<FactorGruSpec>,
     lgbm_spec: Option<LgbmFactorSpec>,
+    range_memberships: Vec<FactorRangeMembership>,
+}
+
+fn range_ids_for_factor(conn: &Connection, factor_id: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT range_id FROM mining_range_factors WHERE factor_id=?1 ORDER BY range_id",
+    )?;
+    Ok(stmt
+        .query_map([factor_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn range_memberships_for_factor(
+    conn: &Connection,
+    factor_id: i64,
+) -> Result<Vec<FactorRangeMembership>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT rf.range_id, mr.name, mr.market, mr.start_date, mr.end_date,
+                rf.status, rf.origin, rf.eval_id
+         FROM mining_range_factors rf
+         JOIN mining_ranges mr ON mr.id = rf.range_id
+         WHERE rf.factor_id = ?1
+         ORDER BY rf.range_id DESC",
+    )?;
+    let mut rows = stmt.query([factor_id])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(FactorRangeMembership {
+            range_id: r.get(0)?,
+            range_name: r.get(1)?,
+            market: r.get(2)?,
+            start_date: r.get(3)?,
+            end_date: r.get(4)?,
+            status: parse_stored(r.get(5)?)?,
+            origin: parse_stored(r.get(6)?)?,
+            eval_id: r.get(7)?,
+        });
+    }
+    Ok(out)
+}
+
+fn check_mining_range_window(range: &MiningRangeRecord, start: &str, end: &str) -> Result<()> {
+    if start < range.start_date.as_str() {
+        return Err(FactorStoreError::InvalidInput(format!(
+            "evaluation start {start} precedes mining range {:?} start {}",
+            range.name, range.start_date
+        )));
+    }
+    if end < start {
+        return Err(FactorStoreError::InvalidInput(format!(
+            "evaluation end {end} precedes start {start}"
+        )));
+    }
+    if end > range.end_date.as_str() {
+        return Err(FactorStoreError::InvalidInput(format!(
+            "evaluation end {end} exceeds mining range {:?} end {}",
+            range.name, range.end_date
+        )));
+    }
+    Ok(())
 }
 
 impl FactorStore {
@@ -199,7 +259,7 @@ impl FactorStore {
                         Ok((r.get(0)?, r.get(1)?))
                     })?;
                 let kind = parse_stored(kind)?;
-                require_phase(&study, production_phase(kind))?;
+                require_phase(&study, production_phase_for_factor(tx, kind, id)?)?;
                 let origin = match kind {
                     FactorKind::Lgbm => {
                         check_end(
@@ -293,7 +353,7 @@ impl FactorStore {
                         Ok((r.get(0)?, r.get(1)?))
                     })?;
                 let kind = parse_stored(kind)?;
-                require_phase(&study, production_phase(kind))?;
+                require_phase(&study, production_phase_for_factor(tx, kind, id)?)?;
                 let origin = match kind {
                     FactorKind::Lgbm => StudyFactorOrigin::Combined,
                     FactorKind::Gru if source == "gru" => StudyFactorOrigin::Mined,
@@ -383,7 +443,7 @@ impl FactorStore {
             params![study.id, id, seq, eval_id],
         )?;
         if factor.status == FactorStatus::Draft
-            && study.is_phase_active(production_phase(factor.kind))
+            && study.is_phase_active(production_phase_for_factor(tx, factor.kind, id)?)
         {
             tx.execute(
                 "UPDATE study_factors SET status='evaluated',updated_at=?
@@ -536,13 +596,17 @@ impl FactorStore {
         ))?;
         let mut page = FactorPage::default();
         while let Some(row) = rows.next()? {
+            let listed_id: i64 = row.get("listed_id")?;
             let eval = row
                 .get::<_, Option<i64>>("id")?
                 .map(|_| FactorEvalSummary::from_row(row))
                 .transpose()?;
             page.items.push(FactorListItem {
-                factor: record(&tx, study.id, row.get("listed_id")?)?,
-                segment_evals: segment_evals(&tx, &study, row.get("listed_id")?)?,
+                factor: record(&tx, study.id, listed_id)?,
+                segment_evals: segment_evals(&tx, &study, listed_id)?,
+                curation: curation::lookup(&tx, listed_id)?,
+                market: study.market.clone(),
+                range_ids: range_ids_for_factor(&tx, listed_id)?,
                 eval,
             });
         }
@@ -591,6 +655,7 @@ impl FactorStore {
             segment_evals: parts.segment_evals,
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
+            range_memberships: parts.range_memberships,
         })
     }
 
@@ -618,6 +683,7 @@ impl FactorStore {
             segment_evals: parts.segment_evals,
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
+            range_memberships: parts.range_memberships,
         })
     }
 
@@ -657,6 +723,7 @@ impl FactorStore {
         let gru_spec = (factor.kind == FactorKind::Gru)
             .then(|| gru::load_spec(&tx, id))
             .transpose()?;
+        let range_memberships = range_memberships_for_factor(&tx, id)?;
         Ok(FactorDetailParts {
             gru_spec,
             curation: curation::lookup(&tx, id)?,
@@ -666,6 +733,482 @@ impl FactorStore {
             children: related(&tx, &study, id, "parent_id", "child_id")?,
             evals,
             segment_evals,
+            range_memberships,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_factor_eval_in_range(
+        &self,
+        range_id: i64,
+        target: &str,
+        report: &FactorEvalReport,
+        register_in_range: bool,
+        range_status: MiningRangeFactorStatus,
+        origin: MiningRangeFactorOrigin,
+        stamp_manual_watermark: bool,
+    ) -> Result<(FactorRecord, i64)> {
+        self.require_database(target)?;
+        self.write_tx(|tx| {
+            Self::save_factor_eval_in_range_in(
+                tx,
+                range_id,
+                target,
+                report,
+                register_in_range,
+                range_status,
+                origin,
+                stamp_manual_watermark,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_factor_eval_in_range_in(
+        tx: &Transaction<'_>,
+        range_id: i64,
+        target: &str,
+        report: &FactorEvalReport,
+        register_in_range: bool,
+        range_status: MiningRangeFactorStatus,
+        origin: MiningRangeFactorOrigin,
+        stamp_manual_watermark: bool,
+    ) -> Result<(FactorRecord, i64)> {
+        let range = mining_ranges::load_mining_range(tx, range_id)?;
+        mining_ranges::require_active_range(&range)?;
+        let id = resolve_in_market(tx, &range.market, target)?;
+        let factor = global_record(tx, id)?;
+        let eval_id = archive_range_eval(tx, &range, &factor, report)?;
+        if register_in_range {
+            mining_ranges::upsert_mining_range_factor_in(
+                tx,
+                range_id,
+                id,
+                eval_id,
+                range_status,
+                None,
+                origin,
+                stamp_manual_watermark,
+            )?;
+        }
+        Ok((range_record(tx, range_id, id)?, eval_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_time_series_eval_in_range(
+        &self,
+        range_id: i64,
+        target: &str,
+        report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
+        register_in_range: bool,
+        range_status: MiningRangeFactorStatus,
+        origin: MiningRangeFactorOrigin,
+        stamp_manual_watermark: bool,
+    ) -> Result<(FactorRecord, i64)> {
+        self.require_database(target)?;
+        self.write_tx(|tx| {
+            Self::save_time_series_eval_in_range_in(
+                tx,
+                range_id,
+                target,
+                report,
+                register_in_range,
+                range_status,
+                origin,
+                stamp_manual_watermark,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_time_series_eval_in_range_in(
+        tx: &Transaction<'_>,
+        range_id: i64,
+        target: &str,
+        report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
+        register_in_range: bool,
+        range_status: MiningRangeFactorStatus,
+        origin: MiningRangeFactorOrigin,
+        stamp_manual_watermark: bool,
+    ) -> Result<(FactorRecord, i64)> {
+        let range = mining_ranges::load_mining_range(tx, range_id)?;
+        mining_ranges::require_active_range(&range)?;
+        if range.market != "crypto" {
+            return Err(FactorStoreError::InvalidInput(format!(
+                "mining range {:?} is market {:?}, not crypto",
+                range.name, range.market
+            )));
+        }
+        let fmt_ms = |ms: i64| -> Result<String> {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .ok_or_else(|| FactorStoreError::InvalidInput(format!("invalid epoch ms {ms}")))
+        };
+        let start = fmt_ms(report.start_time_ms)?;
+        let end = fmt_ms(report.end_time_ms)?;
+        let cutoff = fmt_ms(report.data_cutoff_time_ms)?;
+        check_mining_range_window(&range, &start, &end)?;
+        let id = resolve_in_market(tx, &range.market, target)?;
+        let factor = global_record(tx, id)?;
+        if factor.expr_hash != report.expr_hash {
+            return Err(FactorStoreError::Storage(format!(
+                "evaluation expression hash differs from factor #{id}"
+            )));
+        }
+        let ts_json = serde_json::to_string(report)?;
+        let m = &report.metrics;
+        let detail = serde_json::to_string(&StoredEvalDetail {
+            research: Default::default(),
+            yearly_breakdown: Vec::new(),
+            quantiles: None,
+        })?;
+        let timestamp = now();
+        let eval_id = archive!(tx, id, report.eval_config_hash,
+            market => "crypto",
+            bar_interval => report.interval.as_str(),
+            fee_bps => report.fee_bps,
+            ts_metrics_json => Some(ts_json),
+            data_latest_date => cutoff,
+            start_date => start,
+            end_date => end,
+            trading_days => m.days.round().max(0.0) as i64,
+            universe => range.universe.as_str(),
+            benchmark => range.benchmark.as_str(),
+            min_list_days => 0i64,
+            neutralize => "none",
+            exec_price => range.exec_price.as_str(),
+            truncation => 0.0f64,
+            decay => 0i64,
+            booksize => 1.0f64,
+            ic_horizon => 1i64,
+            param_overrides_json => "{}",
+            ic_periods => 0i64,
+            ic_mean => Option::<f64>::None,
+            ic_std => Option::<f64>::None,
+            ic_ir => Option::<f64>::None,
+            ic_ann_ir => Option::<f64>::None,
+            ic_t_stat => Option::<f64>::None,
+            ic_win_rate => Option::<f64>::None,
+            rank_ic_mean => Option::<f64>::None,
+            rank_ic_std => Option::<f64>::None,
+            rank_ic_ir => Option::<f64>::None,
+            rank_ic_ann_ir => Option::<f64>::None,
+            rank_ic_t_stat => Option::<f64>::None,
+            rank_ic_win_rate => Option::<f64>::None,
+            excess_pnl => m.excess_vs_hodl,
+            total_excess_return => m.total_net_return,
+            ann_excess_return => m.ann_net_return,
+            ann_raw_return => m.ann_net_return,
+            ann_excess_vol => Option::<f64>::None,
+            ir => m.net_sharpe.unwrap_or(0.0),
+            max_drawdown => m.max_drawdown,
+            max_dd_days => m.max_dd_duration_days.round().max(0.0) as i64,
+            calmar => m.net_calmar.unwrap_or(0.0),
+            win_days_ratio => m.positive_subperiod_ratio,
+            fitness => m.net_sharpe,
+            avg_long_count => m.active_exposure_ratio,
+            avg_pool_count => report.instruments.len() as f64,
+            one_sided_turnover => Some(m.daily_turnover),
+            two_sided_turnover => Some(m.daily_turnover),
+            margin_bps => m.net_bps_per_turnover,
+            limit_up_blocked_count => 0i64,
+            limit_up_blocked_ratio => 0.0f64,
+            limit_down_blocked_count => 0i64,
+            suspended_blocked_count => 0i64,
+            monotonicity_corr => Option::<f64>::None,
+            top_bottom_spread_ann => Option::<f64>::None,
+            detail_json => detail,
+            evaluated_at => timestamp,
+        )?;
+        if register_in_range {
+            mining_ranges::upsert_mining_range_factor_in(
+                tx,
+                range_id,
+                id,
+                eval_id,
+                range_status,
+                None,
+                origin,
+                stamp_manual_watermark,
+            )?;
+        }
+        Ok((range_record(tx, range_id, id)?, eval_id))
+    }
+
+    pub fn list_global_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
+        query.research.validate()?;
+        let since = query.since.as_deref().map(normalize_since).transpose()?;
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(FactorPage::default());
+        };
+        let tx = conn.transaction()?;
+        let direction = match query.order.unwrap_or(match query.sort {
+            FactorSortField::Id => FactorSortOrder::Asc,
+            _ => FactorSortOrder::Desc,
+        }) {
+            FactorSortOrder::Asc => "ASC",
+            FactorSortOrder::Desc => "DESC",
+        };
+        let mut conditions = String::from(
+            r"
+            FROM factors f
+            LEFT JOIN factor_curations c ON c.factor_id = f.id
+            LEFT JOIN mining_range_factors rf_sel ON rf_sel.range_id = ?7 AND rf_sel.factor_id = f.id
+            LEFT JOIN factor_evals e ON e.id = COALESCE(
+                rf_sel.eval_id,
+                (SELECT v.id FROM factor_evals v
+                 WHERE v.factor_id = f.id AND (?1 IS NULL OR v.universe = ?1)
+                 ORDER BY v.evaluated_at DESC, v.id DESC LIMIT 1)
+            )
+            WHERE (?8 IS NULL OR f.market = ?8)
+              AND (?7 IS NULL OR rf_sel.factor_id IS NOT NULL)
+              AND (?1 IS NULL OR e.id IS NOT NULL)
+              AND (?3 IS NULL OR f.source = ?3)
+              AND (?4 IS NULL OR f.created_at >= ?4)
+              AND (?5 IS NULL OR f.kind = ?5)
+              AND (?6 IS NULL OR CAST(f.id AS TEXT) LIKE ?6 ESCAPE '\'
+                   OR coalesce(f.name, '') LIKE ?6 ESCAPE '\'
+                   OR coalesce(f.description, '') LIKE ?6 ESCAPE '\'
+                   OR lower(coalesce(f.source_model, '')) LIKE ?6 ESCAPE '\'
+                   OR f.expr_toml LIKE ?6 ESCAPE '\')
+              AND (?2 IS NULL OR rf_sel.status = ?2)
+            ",
+        );
+        let mut values = Vec::new();
+        if let Some(verdict) = query
+            .verdict
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match verdict {
+                "pending" => conditions.push_str(" AND c.factor_id IS NULL"),
+                "dup" => conditions.push_str(" AND c.verdict LIKE 'dup_%'"),
+                "low_quality" => conditions.push_str(
+                    " AND c.verdict IN ('low_coverage','degenerate_ties','untradable_flicker','mixed_invalid','empirical_deadwood')",
+                ),
+                other => {
+                    conditions.push_str(" AND c.verdict = ?");
+                    values.push(rusqlite::types::Value::Text(other.to_owned()));
+                }
+            }
+        }
+        for bound in query.research.bounds(&Default::default(), None) {
+            let mut field = if bound.field == "margin_bps" {
+                "e.margin_bps".to_owned()
+            } else {
+                format!("json_extract(e.detail_json, '$.research.{}')", bound.field)
+            };
+            if bound.absolute {
+                field = format!("abs({field})");
+            }
+            let op = if bound.upper { "<=" } else { ">=" };
+            conditions.push_str(&format!(" AND {field} {op} ?"));
+            values.push(rusqlite::types::Value::Real(bound.limit));
+        }
+        let order = match query.sort {
+            FactorSortField::Id => format!("f.id {direction}"),
+            FactorSortField::Ir => format!("e.ir {direction} NULLS LAST, f.id"),
+            FactorSortField::Fitness => format!("e.fitness {direction} NULLS LAST, f.id"),
+            FactorSortField::RankIcIr => format!("e.rank_ic_ir {direction} NULLS LAST, f.id"),
+            FactorSortField::AnnExcessReturn => {
+                format!("e.ann_excess_return {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::MaxDrawdown => {
+                format!("e.max_drawdown {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::TwoSidedTurnover => {
+                format!("e.two_sided_turnover {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::CreatedAt => format!("f.created_at {direction}, f.id {direction}"),
+            FactorSortField::UpdatedAt => format!("f.updated_at {direction}, f.id {direction}"),
+            field => format!(
+                "json_extract(e.detail_json, '$.research.{field}') {direction} NULLS LAST, f.id"
+            ),
+        };
+        let filters: [&dyn rusqlite::ToSql; 8] = [
+            &query.universe,
+            &query.status.map(|s| s.to_string()),
+            &query.source.map(|s| s.to_string()),
+            &since,
+            &query.kind.map(|k| k.to_string()),
+            &query.query.as_deref().and_then(like_pattern),
+            &query.range_id,
+            &query.market,
+        ];
+        let bindings = || {
+            filters
+                .into_iter()
+                .chain(values.iter().map(|v| v as &dyn rusqlite::ToSql))
+        };
+        let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
+        let limit = i64::try_from(query.limit.clamp(1, 200)).unwrap_or(50);
+        let mut stmt = tx.prepare(&format!(
+            "SELECT f.id AS listed_id, f.market AS listed_market, e.* {conditions}
+             ORDER BY {order}
+             LIMIT ? OFFSET ?"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(
+            bindings().chain([&limit as &dyn rusqlite::ToSql, &offset]),
+        ))?;
+        let mut page = FactorPage::default();
+        while let Some(row) = rows.next()? {
+            let listed_id: i64 = row.get("listed_id")?;
+            let listed_market: String = row.get("listed_market")?;
+            let eval = row
+                .get::<_, Option<i64>>("id")?
+                .map(|_| FactorEvalSummary::from_row(row))
+                .transpose()?;
+            let factor = match query.range_id {
+                Some(rid) => range_record(&tx, rid, listed_id)?,
+                None => global_record(&tx, listed_id)?,
+            };
+            page.items.push(FactorListItem {
+                factor,
+                eval,
+                segment_evals: Vec::new(),
+                curation: curation::lookup(&tx, listed_id)?,
+                market: listed_market,
+                range_ids: range_ids_for_factor(&tx, listed_id)?,
+            });
+        }
+        page.total = tx.query_row(
+            &format!("SELECT count(*) {conditions}"),
+            rusqlite::params_from_iter(bindings()),
+            |row| row.get(0),
+        )?;
+        page.universes = tx
+            .prepare(
+                "SELECT DISTINCT e.universe
+                 FROM factor_evals e
+                 WHERE (?1 IS NULL OR e.market = ?1)
+                 ORDER BY e.universe",
+            )?
+            .query_map(params![query.market.as_deref()], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let (total_all, accepted_all, rejected_all): (usize, usize, usize) = match query.range_id {
+            Some(rid) => tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(status='accepted'), 0), COALESCE(SUM(status='rejected'), 0)
+                 FROM mining_range_factors WHERE range_id=?1",
+                [rid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?,
+            None => (
+                tx.query_row(
+                    "SELECT COUNT(*) FROM factors WHERE (?1 IS NULL OR market=?1) AND (?2 IS NULL OR kind=?2)",
+                    params![query.market.as_deref(), query.kind.map(|k| k.to_string())],
+                    |r| r.get(0),
+                )?,
+                0,
+                0,
+            ),
+        };
+        page.status_counts = FactorStatusCounts {
+            total: total_all,
+            draft: total_all.saturating_sub(accepted_all + rejected_all),
+            evaluated: 0,
+            accepted: accepted_all,
+            rejected: rejected_all,
+        };
+        Ok(page)
+    }
+
+    pub fn get_global_factor_detail(&self, target: &str) -> Result<FactorDetail> {
+        let parts =
+            self.read_global_factor_detail(target, |row| Ok(FactorEvalSummary::from_row(row)?))?;
+        Ok(FactorDetail {
+            curation: parts.curation,
+            factor: parts.factor,
+            parents: parts.parents,
+            children: parts.children,
+            evals: parts.evals,
+            segment_evals: Vec::new(),
+            lgbm_spec: parts.lgbm_spec,
+            gru_spec: parts.gru_spec,
+            range_memberships: parts.range_memberships,
+        })
+    }
+
+    pub fn get_global_factor_full_detail(&self, target: &str) -> Result<FactorFullDetail> {
+        let parts = self.read_global_factor_detail(target, |row| {
+            let detail_json: String = row.get("detail_json")?;
+            Ok(FactorEvalWithDetail {
+                summary: FactorEvalSummary::from_row(row)?,
+                detail: serde_json::from_str(&detail_json)?,
+            })
+        })?;
+        Ok(FactorFullDetail {
+            curation: parts.curation,
+            factor: parts.factor,
+            parents: parts.parents,
+            children: parts.children,
+            evals: parts.evals,
+            segment_evals: Vec::new(),
+            lgbm_spec: parts.lgbm_spec,
+            gru_spec: parts.gru_spec,
+            range_memberships: parts.range_memberships,
+        })
+    }
+
+    fn read_global_factor_detail<E>(
+        &self,
+        target: &str,
+        read_eval: impl Fn(&rusqlite::Row<'_>) -> Result<E>,
+    ) -> Result<FactorDetailParts<E>> {
+        let mut conn = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| FactorStoreError::NotFound(target.into()))?;
+        let tx = conn.transaction()?;
+        let id = resolve(&tx, target)?;
+        let factor = global_record(&tx, id)?;
+        let mut stmt = tx.prepare(
+            "SELECT e.* FROM factor_evals e WHERE e.factor_id=?1 ORDER BY e.evaluated_at DESC, e.id DESC",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let mut evals = Vec::new();
+        while let Some(row) = rows.next()? {
+            evals.push(read_eval(row)?);
+        }
+        let gru_spec = (factor.kind == FactorKind::Gru)
+            .then(|| gru::load_spec(&tx, id))
+            .transpose()?;
+        let related_global = |from: &str, to: &str| -> Result<Vec<RelatedFactorSummary>> {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT f.id, f.name, 'draft', e.universe, e.ir, e.fitness, f.kind
+                 FROM factor_parents link
+                 JOIN factors f ON f.id = link.{to}
+                 LEFT JOIN factor_evals e ON e.id = (
+                     SELECT v.id FROM factor_evals v
+                     WHERE v.factor_id = f.id
+                     ORDER BY v.evaluated_at DESC, v.id DESC LIMIT 1
+                 )
+                 WHERE link.{from} = ?1 ORDER BY f.id"
+            ))?;
+            let mut rows = stmt.query([id])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(RelatedFactorSummary {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    status: FactorStatus::Draft,
+                    universe: row.get(3)?,
+                    ir: row.get(4)?,
+                    fitness: row.get(5)?,
+                    kind: parse_stored(row.get(6)?)?,
+                });
+            }
+            Ok(items)
+        };
+        Ok(FactorDetailParts {
+            curation: curation::lookup(&tx, id)?,
+            factor,
+            parents: related_global("child_id", "parent_id")?,
+            children: related_global("parent_id", "child_id")?,
+            evals,
+            segment_evals: Vec::new(),
+            lgbm_spec: None,
+            gru_spec,
+            range_memberships: range_memberships_for_factor(&tx, id)?,
         })
     }
 }
@@ -786,6 +1329,87 @@ fn status_counts(
     Ok(counts)
 }
 
+pub(super) fn archive_range_eval(
+    tx: &Connection,
+    range: &MiningRangeRecord,
+    factor: &FactorRecord,
+    report: &FactorEvalReport,
+) -> Result<i64> {
+    if factor.expr_hash != report.expr_hash {
+        return Err(FactorStoreError::Storage(format!(
+            "evaluation expression hash differs from factor #{}",
+            factor.id
+        )));
+    }
+    let c = &report.config;
+    check_mining_range_window(range, &c.start_date.to_string(), &c.end_date.to_string())?;
+    let detail = serde_json::to_string(&StoredEvalDetail {
+        research: report.research,
+        yearly_breakdown: report.yearly_breakdown.clone(),
+        quantiles: report.quantiles.clone(),
+    })?;
+    let p = &report.portfolio;
+    let timestamp = now();
+    let eval_id = archive!(tx, factor.id, report.eval_config_hash,
+        market => "cn_a",
+        bar_interval => "1d",
+        fee_bps => 0.0f64,
+        ts_metrics_json => Option::<String>::None,
+        data_latest_date => c.data_latest_date.to_string(),
+        start_date => c.start_date.to_string(),
+        end_date => c.end_date.to_string(),
+        trading_days => c.trading_days,
+        universe => c.universe,
+        benchmark => c.benchmark,
+        min_list_days => c.min_list_days,
+        neutralize => c.neutralize.to_string(),
+        exec_price => c.exec_price.to_string(),
+        truncation => c.truncation,
+        decay => c.decay,
+        booksize => c.booksize,
+        ic_horizon => c.ic_horizon,
+        param_overrides_json => report.param_overrides_json,
+        ic_periods => report.ic.periods,
+        ic_mean => report.ic.mean,
+        ic_std => report.ic.std,
+        ic_ir => report.ic.ir,
+        ic_ann_ir => report.ic.annualized_ir,
+        ic_t_stat => report.ic.t_stat,
+        ic_win_rate => report.ic.win_rate,
+        rank_ic_mean => report.rank_ic.mean,
+        rank_ic_std => report.rank_ic.std,
+        rank_ic_ir => report.rank_ic.ir,
+        rank_ic_ann_ir => report.rank_ic.annualized_ir,
+        rank_ic_t_stat => report.rank_ic.t_stat,
+        rank_ic_win_rate => report.rank_ic.win_rate,
+        excess_pnl => p.excess_pnl,
+        total_excess_return => p.total_excess_return,
+        ann_excess_return => p.ann_excess_return,
+        ann_raw_return => p.ann_raw_return,
+        ann_excess_vol => p.ann_excess_vol,
+        ir => p.ir,
+        max_drawdown => p.max_drawdown,
+        max_dd_days => p.max_dd_days,
+        calmar => p.calmar,
+        win_days_ratio => p.win_days_ratio,
+        fitness => p.fitness,
+        avg_long_count => p.avg_long_count,
+        avg_pool_count => p.avg_pool_count,
+        one_sided_turnover => p.one_sided_turnover,
+        two_sided_turnover => p.two_sided_turnover,
+        margin_bps => p.margin_bps,
+        limit_up_blocked_count => report.constraints.limit_up_blocked_count,
+        limit_up_blocked_ratio => report.constraints.limit_up_blocked_ratio,
+        limit_down_blocked_count => report.constraints.limit_down_blocked_count,
+        suspended_blocked_count => report.constraints.suspended_blocked_count,
+        monotonicity_corr => report.quantiles.as_ref().and_then(|q| q.monotonicity_corr),
+        top_bottom_spread_ann => report.quantiles.as_ref().map(|q| q.top_bottom_spread_ann),
+        detail_json => detail,
+        evaluated_at => timestamp,
+    )?;
+    Ok(eval_id)
+}
+
 pub(super) fn archive_eval(
     tx: &Connection,
     study: &StudyRecord,
@@ -795,7 +1419,8 @@ pub(super) fn archive_eval(
 ) -> Result<i64> {
     let id = factor.id;
     let eval_id = archive_seed_eval(tx, study, seq, id, &factor.expr_hash, report)?;
-    if factor.status == FactorStatus::Draft && study.is_phase_active(production_phase(factor.kind))
+    if factor.status == FactorStatus::Draft
+        && study.is_phase_active(production_phase_for_factor(tx, factor.kind, id)?)
     {
         tx.execute(
             "UPDATE study_factors SET status='evaluated',updated_at=?

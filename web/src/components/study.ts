@@ -1,11 +1,12 @@
 import type { PhaseKind, StudyRecord } from '../api/types';
 import type { StudySubview } from '../routes';
+import { phaseKindLabels } from './ConsoleUI';
 
 export const phases: { kind: PhaseKind; label: string; views: [StudySubview, string][] }[] = [
-  { kind: 'factor_mining', label: '因子挖掘', views: [['mining-jobs', '挖掘任务'], ['mining-seeds', '因子同步'], ['mining-factors', '研究因子']] },
-  { kind: 'factor_combine', label: '因子合成', views: [['combine-sets', '因子集'], ['combine-jobs', '合成任务'], ['combine-models', '组合模型'], ['combine-importance', '特征重要性']] },
-  { kind: 'strategy_backtest', label: '策略回测', views: [['backtest-runs', '回测记录'], ['backtest-compare', '回测对比']] },
-  { kind: 'holdout_audit', label: '样本外验收', views: [['audit', '样本外验收']] },
+  { kind: 'factor_screening', label: phaseKindLabels.factor_screening, views: [['screening-seeds', '因子同步'], ['screening-factors', '候选因子'], ['screening-sets', '因子集']] },
+  { kind: 'factor_combine', label: phaseKindLabels.factor_combine, views: [['combine-jobs', '合成任务'], ['combine-models', '组合模型'], ['combine-importance', '特征重要性']] },
+  { kind: 'strategy_backtest', label: phaseKindLabels.strategy_backtest, views: [['backtest-runs', '回测记录'], ['backtest-compare', '回测对比']] },
+  { kind: 'holdout_audit', label: phaseKindLabels.holdout_audit, views: [['audit', '样本外验收']] },
 ];
 
 export function phaseSeq(study: StudyRecord, kind: PhaseKind) {
@@ -14,8 +15,8 @@ export function phaseSeq(study: StudyRecord, kind: PhaseKind) {
 
 export function canSyncStudyFactors(study: StudyRecord) {
   if (study.status !== 'active') return false;
-  const miningSeq = phaseSeq(study, 'factor_mining');
-  if (miningSeq != null) return miningSeq === study.current_segment_seq;
+  const screeningSeq = phaseSeq(study, 'factor_screening');
+  if (screeningSeq != null) return screeningSeq === study.current_segment_seq;
   return phaseSeq(study, 'factor_combine') === study.current_segment_seq;
 }
 

@@ -1,0 +1,380 @@
+use super::*;
+use qsuite_factor_store::{
+    CreateMiningRangeInput, FactorKind, FactorSortField, FactorSortOrder, GruMiningAttemptRecord,
+    GruMiningRunRecord, ListMiningRangeFactorsQuery, ListMiningRangesQuery, MiningRangeDetail,
+    MiningRangeFactorOrigin, MiningRangeFactorPage, MiningRangeFactorStatus, MiningRangePage,
+    MiningRangeRecord, MiningRangeStatus, UpdateMiningRangeInput,
+};
+use qsuite_jobs::{FactorEvalJobRecord, StartGruRun, SubmitFactorEval};
+
+pub(super) fn routes() -> Router<JobManager> {
+    Router::new()
+        .route("/mining-ranges", get(list).post(create))
+        .route("/mining-ranges/{target}", get(detail).put(update))
+        .route("/mining-ranges/{target}/factors", get(list_factors))
+        .route(
+            "/mining-ranges/{target}/factors/{factor}",
+            put(update_factor_status),
+        )
+        .route("/mining-ranges/{target}/model-stats", get(model_stats))
+        .route("/mining-ranges/{target}/factor-evals", post(submit_eval))
+        .route(
+            "/mining-ranges/{target}/factor-evals/{eval_id}",
+            get(get_eval),
+        )
+        .route(
+            "/mining-ranges/{target}/factor-evals/{eval_id}/cancel",
+            post(cancel_eval),
+        )
+        .route(
+            "/mining-ranges/{target}/gru-runs",
+            get(list_gru_runs).post(start_gru_run),
+        )
+        .route(
+            "/mining-ranges/{target}/gru-runs/{run_id}",
+            get(gru_run_detail),
+        )
+        .route(
+            "/mining-ranges/{target}/gru-runs/{run_id}/cancel",
+            post(cancel_gru_run),
+        )
+        .route("/gru-runs", get(list_all_range_gru_runs))
+}
+
+#[derive(Deserialize, Default)]
+struct ListRangesParams {
+    market: Option<String>,
+    status: Option<MiningRangeStatus>,
+    universe: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list(
+    State(manager): State<JobManager>,
+    ApiQuery(params): ApiQuery<ListRangesParams>,
+) -> Result<Json<MiningRangePage>, ApiError> {
+    let limit = page_limit(params.limit)?;
+    let query = ListMiningRangesQuery {
+        market: params
+            .market
+            .as_deref()
+            .and_then(non_blank)
+            .map(str::to_owned),
+        status: params.status,
+        universe: params
+            .universe
+            .as_deref()
+            .and_then(non_blank)
+            .map(str::to_owned),
+        query: params.q.as_deref().and_then(non_blank).map(str::to_owned),
+        limit,
+        offset: params.offset.unwrap_or(0),
+    };
+    Ok(Json(
+        blocking(move || factor_store(&manager).list_mining_ranges(&query)).await?,
+    ))
+}
+
+fn default_market() -> String {
+    "cn_a".into()
+}
+fn default_bar_interval() -> String {
+    "1d".into()
+}
+fn default_min_list_days() -> i32 {
+    120
+}
+fn default_neutralize() -> String {
+    "industry".into()
+}
+fn default_exec_price() -> String {
+    "open".into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateRangeBody {
+    #[serde(default = "default_market")]
+    market: String,
+    #[serde(default = "default_bar_interval")]
+    bar_interval: String,
+    #[serde(default)]
+    fee_bps: f64,
+    name: String,
+    #[serde(default)]
+    description: String,
+    universe: String,
+    benchmark: String,
+    #[serde(default = "default_min_list_days")]
+    min_list_days: i32,
+    #[serde(default = "default_neutralize")]
+    neutralize: String,
+    #[serde(default = "default_exec_price")]
+    exec_price: String,
+    start_date: String,
+    end_date: String,
+}
+
+async fn create(
+    State(manager): State<JobManager>,
+    ApiJson(body): ApiJson<CreateRangeBody>,
+) -> Result<(StatusCode, Json<MiningRangeRecord>), ApiError> {
+    let record = blocking(move || {
+        factor_store(&manager).create_mining_range(CreateMiningRangeInput {
+            market: &body.market,
+            bar_interval: &body.bar_interval,
+            fee_bps: body.fee_bps,
+            name: &body.name,
+            description: &body.description,
+            universe: &body.universe,
+            benchmark: &body.benchmark,
+            min_list_days: body.min_list_days,
+            neutralize: &body.neutralize,
+            exec_price: &body.exec_price,
+            start_date: &body.start_date,
+            end_date: &body.end_date,
+        })
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn detail(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<MiningRangeDetail>, ApiError> {
+    Ok(Json(
+        blocking(move || factor_store(&manager).get_mining_range(&target)).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRangeBody {
+    bar_interval: Option<String>,
+    fee_bps: Option<f64>,
+    name: Option<String>,
+    description: Option<String>,
+    universe: Option<String>,
+    benchmark: Option<String>,
+    min_list_days: Option<i32>,
+    neutralize: Option<String>,
+    exec_price: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    status: Option<MiningRangeStatus>,
+}
+
+async fn update(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<UpdateRangeBody>,
+) -> Result<Json<MiningRangeDetail>, ApiError> {
+    Ok(Json(
+        blocking(move || {
+            manager.update_mining_range(
+                &target,
+                UpdateMiningRangeInput {
+                    bar_interval: body.bar_interval.as_deref(),
+                    fee_bps: body.fee_bps,
+                    name: body.name.as_deref(),
+                    description: body.description.as_deref(),
+                    universe: body.universe.as_deref(),
+                    benchmark: body.benchmark.as_deref(),
+                    min_list_days: body.min_list_days,
+                    neutralize: body.neutralize.as_deref(),
+                    exec_price: body.exec_price.as_deref(),
+                    start_date: body.start_date.as_deref(),
+                    end_date: body.end_date.as_deref(),
+                    status: body.status,
+                },
+            )
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct ListRangeFactorsParams {
+    kind: Option<FactorKind>,
+    status: Option<MiningRangeFactorStatus>,
+    origin: Option<MiningRangeFactorOrigin>,
+    q: Option<String>,
+    sort: Option<FactorSortField>,
+    order: Option<FactorSortOrder>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_factors(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(params): ApiQuery<ListRangeFactorsParams>,
+) -> Result<Json<MiningRangeFactorPage>, ApiError> {
+    let limit = page_limit(params.limit)?;
+    let query = ListMiningRangeFactorsQuery {
+        kind: params.kind,
+        status: params.status,
+        origin: params.origin,
+        query: params.q.as_deref().and_then(non_blank).map(str::to_owned),
+        sort: params.sort.unwrap_or(FactorSortField::UpdatedAt),
+        order: params.order,
+        limit,
+        offset: params.offset.unwrap_or(0),
+    };
+    Ok(Json(
+        blocking(move || factor_store(&manager).list_mining_range_factors(&target, &query)).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRangeFactorBody {
+    status: MiningRangeFactorStatus,
+    status_note: Option<String>,
+}
+
+async fn update_factor_status(
+    State(manager): State<JobManager>,
+    ApiPath((target, factor)): ApiPath<(String, String)>,
+    ApiJson(body): ApiJson<UpdateRangeFactorBody>,
+) -> Result<Json<Value>, ApiError> {
+    blocking(move || {
+        factor_store(&manager).update_mining_range_factor_status(
+            &target,
+            &factor,
+            body.status,
+            body.status_note.as_deref(),
+        )
+    })
+    .await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn model_stats(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<Vec<qsuite_factor_store::MiningRangeModelStatsItem>>, ApiError> {
+    Ok(Json(
+        blocking(move || factor_store(&manager).list_mining_range_model_stats(&target)).await?,
+    ))
+}
+
+async fn submit_eval(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(input): ApiJson<SubmitFactorEval>,
+) -> Result<(StatusCode, Json<FactorEvalJobRecord>), ApiError> {
+    let job = blocking(move || manager.submit_range_factor_eval(&target, input)).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn get_eval(
+    State(manager): State<JobManager>,
+    ApiPath((target, eval_id)): ApiPath<(String, String)>,
+) -> Result<Json<FactorEvalJobRecord>, ApiError> {
+    blocking(move || manager.get_range_factor_eval(&target, &eval_id).map(Json)).await
+}
+
+async fn cancel_eval(
+    State(manager): State<JobManager>,
+    ApiPath((target, eval_id)): ApiPath<(String, String)>,
+) -> Result<Json<FactorEvalJobRecord>, ApiError> {
+    Ok(Json(
+        manager.cancel_range_factor_eval(target, eval_id).await?,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct GruRunsQuery {
+    mining_range_id: Option<i64>,
+    market: Option<String>,
+}
+
+async fn list_all_range_gru_runs(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiQuery(query): ApiQuery<GruRunsQuery>,
+) -> Result<Json<Vec<GruMiningRunRecord>>, ApiError> {
+    let mut runs = blocking(move || {
+        let market = query.market.as_deref().and_then(non_blank);
+        factor_store(&manager).list_gru_mining_runs_in_range_filtered(query.mining_range_id, market)
+    })
+    .await?;
+    for run in &mut runs {
+        sanitize_error_opt(&principal, &mut run.error_message);
+    }
+    Ok(Json(runs))
+}
+
+async fn list_gru_runs(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<Vec<GruMiningRunRecord>>, ApiError> {
+    let mut runs = blocking(move || {
+        let store = factor_store(&manager);
+        let range = store.get_mining_range(&target)?.range;
+        store.list_gru_mining_runs_in_range(Some(range.id))
+    })
+    .await?;
+    for run in &mut runs {
+        sanitize_error_opt(&principal, &mut run.error_message);
+    }
+    Ok(Json(runs))
+}
+
+async fn start_gru_run(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<StartGruRun>,
+) -> Result<(StatusCode, Json<GruMiningRunRecord>), ApiError> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(
+            manager
+                .start_range_gru_run_for_actor(&principal.task_actor(), target, body)
+                .await?,
+        ),
+    ))
+}
+
+#[derive(Serialize)]
+struct GruRunDetail {
+    #[serde(flatten)]
+    run: GruMiningRunRecord,
+    attempts: Vec<GruMiningAttemptRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_progress: Option<qsuite_jobs::GruLiveProgress>,
+}
+
+async fn gru_run_detail(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<GruRunDetail>, ApiError> {
+    let live_progress = manager.gru_live_progress(run_id);
+    let (mut run, attempts) =
+        blocking(move || factor_store(&manager).gru_run_detail_in_range(&target, run_id)).await?;
+    sanitize_error_opt(&principal, &mut run.error_message);
+    Ok(Json(GruRunDetail {
+        run,
+        attempts,
+        live_progress,
+    }))
+}
+
+async fn cancel_gru_run(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<GruMiningRunRecord>, ApiError> {
+    let mut run = manager
+        .cancel_range_gru_run_for_actor(&principal.task_actor(), target, run_id)
+        .await?;
+    sanitize_error_opt(&principal, &mut run.error_message);
+    Ok(Json(run))
+}

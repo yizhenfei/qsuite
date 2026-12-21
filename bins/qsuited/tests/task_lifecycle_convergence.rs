@@ -577,7 +577,7 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
             ],
             phases: &[
                 StudyPhaseBinding {
-                    phase_kind: PhaseKind::FactorMining,
+                    phase_kind: PhaseKind::FactorScreening,
                     segment_seq: 1,
                 },
                 StudyPhaseBinding {
@@ -646,6 +646,11 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
                         "INSERT INTO curation_tasks(task_id,params_json,summary_json,active_ms) VALUES (?1,'{\"mode\":\"incremental\"}','{}',0)",
                         [task_id],
                     )?;
+                } else if kind == TaskKind::Seed {
+                    tx.execute(
+                        "INSERT INTO study_seed_runs(task_id,study_id,segment_seq,options_json,firewall_blocked_count) VALUES (?1,?2,1,'{}',0)",
+                        params![task_id, study_id.unwrap_or(study.id)],
+                    )?;
                 } else if kind == TaskKind::SegmentEval {
                     tx.execute(
                         "INSERT INTO study_segment_eval_tasks(task_id,study_id,segment_seq,after_combine_task_id,factor_ids_json,consecutive_failures) VALUES (?1,?2,1,0,'[]',0)",
@@ -658,7 +663,7 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
                     )?;
                 } else if kind == TaskKind::FactorEval {
                     tx.execute(
-                        "INSERT INTO study_factor_eval_tasks(task_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at) VALUES (?1,?2,2,1,'expr','{}','2025-01-01','2025-01-01')",
+                        "INSERT INTO factor_eval_tasks(task_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at) VALUES (?1,?2,2,1,'expr','{}','2025-01-01','2025-01-01')",
                         params![task_id, study_id.unwrap_or(study.id)],
                     )?;
                 } else if kind == TaskKind::Backtest {
@@ -695,7 +700,7 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
     for kind in all_kinds {
         let tid = create_kind(
             kind,
-            (kind != TaskKind::Curation).then_some(study.id),
+            (kind != TaskKind::Curation && kind != TaskKind::Mining).then_some(study.id),
             TaskStatus::Queued,
         );
         let (st, view) = call(Method::GET, &format!("/api/tasks/{tid}"), None).await;
@@ -743,14 +748,16 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
         "late write from stale run_epoch must be fenced"
     );
 
-    // 3. Advance study cancels invalidated tasks while keeping global curation untouched.
-    let adv_mine = create_kind(TaskKind::Mining, Some(study.id), TaskStatus::Queued);
+    // 3. Advance study cancels invalidated study-scoped tasks while keeping global tasks untouched.
+    let adv_mine = create_kind(TaskKind::Mining, None, TaskStatus::Queued);
+    let adv_seed = create_kind(TaskKind::Seed, Some(study.id), TaskStatus::Queued);
     let adv_comb = create_kind(TaskKind::Combine, Some(study.id), TaskStatus::Queued);
     let global_cur = pausing_id;
     let advanced = manager.advance_study(&study.id.to_string()).unwrap();
     assert_eq!(advanced.current_segment_seq, 2);
+    assert_eq!(manager.task(adv_mine).unwrap().status, TaskStatus::Queued);
     assert_eq!(
-        manager.task(adv_mine).unwrap().status,
+        manager.task(adv_seed).unwrap().status,
         TaskStatus::Cancelled
     );
     assert_eq!(

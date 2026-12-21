@@ -19,7 +19,7 @@ fn strip_compute_threads(raw: &str) -> String {
     serde_json::to_string(&val).unwrap_or_else(|_| raw.to_owned())
 }
 
-pub(super) fn upgrade_factor_v21_in(tx: &Transaction<'_>) -> Result<()> {
+pub(crate) fn upgrade_factor_v21_in(tx: &Transaction<'_>) -> Result<()> {
     if !table_exists_in(tx, "study_seed_runs")? {
         return Ok(());
     }

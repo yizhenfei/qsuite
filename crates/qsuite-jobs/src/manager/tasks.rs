@@ -625,7 +625,7 @@ impl TaskExecutor for FactorEvalExecutor {
         cp: &TaskCheckpoint,
     ) -> Result<()> {
         let expected: String = db.query_row(
-            "SELECT json_object('segment',segment_seq,'factor_id',factor_id,'target_kind',target_kind) FROM study_factor_eval_tasks WHERE task_id=?",
+            "SELECT json_object('segment',segment_seq,'factor_id',factor_id,'target_kind',target_kind) FROM factor_eval_tasks WHERE task_id=?",
             [task_id],
             |r| r.get(0),
         )?;
@@ -1397,7 +1397,7 @@ pub(crate) fn initial_checkpoint_cursor_in(
             |r| r.get(0),
         ),
         TaskKind::FactorEval => tx.query_row(
-            "SELECT json_object('segment',segment_seq,'factor_id',factor_id,'target_kind',target_kind) FROM study_factor_eval_tasks WHERE task_id=?",
+            "SELECT json_object('segment',segment_seq,'factor_id',factor_id,'target_kind',target_kind) FROM factor_eval_tasks WHERE task_id=?",
             [task_id],
             |r| r.get(0),
         ),
@@ -1524,13 +1524,14 @@ impl TaskManager {
             }
             match action {
                 MiningLlmReconcileAction::DiscardAndResume => {
-                    if let Some(study_id) = task.study_id {
-                        let study = FactorStore::resolve_study_in(tx, Some(&study_id.to_string()))?;
-                        if study.status != StudyStatus::Active
-                            || !study.is_phase_active(PhaseKind::FactorMining)
-                        {
-                            return Err(conflict(task_id));
-                        }
+                    let range_id: i64 = tx.query_row(
+                        "SELECT mining_range_id FROM jobs WHERE task_id = ?1",
+                        [task_id],
+                        |r| r.get(0),
+                    )?;
+                    let range = FactorStore::resolve_mining_range_in(tx, &range_id.to_string())?;
+                    if range.status != qsuite_factor_store::MiningRangeStatus::Active {
+                        return Err(conflict(task_id));
                     }
                     tx.execute(
                         "UPDATE tasks
@@ -1629,31 +1630,44 @@ impl TaskManager {
             if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
             if !matches!(old.status,Cancelled|Completed|Failed){return Err(conflict(id))}
             if old.kind==TaskKind::FactorSet && (!matches!(old.status,Cancelled|Failed)||old.study_id.is_none()){return Err(conflict(id))}
-            if old.kind==TaskKind::Gru && old.study_id.is_none(){return Err(conflict(id))}
             let stamp=now();
             let new=TaskStore::create_task_with_submitter_in(tx,old.kind,&old.title,old.study_id,old.priority,Some(id),actor.submitted_by(),&stamp)?;
             if let Some(study)=old.study_id{
                 let study=FactorStore::resolve_study_in(tx,Some(&study.to_string()))?;
                 if study.status!=StudyStatus::Active{return Err(conflict(id))}
                 if old.kind==TaskKind::FactorSet && !qsuite_factor_store::is_editable_study(&study){return Err(conflict(id))}
-                if matches!(old.kind, TaskKind::Gru | TaskKind::Mining) && !study.is_phase_active(PhaseKind::FactorMining){return Err(conflict(id))}
-                if old.kind==TaskKind::Combine && !study.is_phase_active(PhaseKind::FactorCombine){return Err(conflict(id))}
+                if matches!(old.kind, TaskKind::Gru | TaskKind::Combine) && !study.is_phase_active(PhaseKind::FactorCombine){return Err(conflict(id))}
                 let table = match old.kind {
                     TaskKind::Gru => Some("gru_mining_runs"),
                     TaskKind::FactorSet => Some("study_factor_set_tasks"),
                     TaskKind::Seed => Some("study_seed_runs"),
                     TaskKind::Combine => Some("study_combine_runs"),
                     TaskKind::Backtest => Some("backtest_tasks"),
-                    TaskKind::FactorEval => Some("study_factor_eval_tasks"),
+                    TaskKind::FactorEval => Some("factor_eval_tasks"),
                     _ => None,
                 };
                 if let Some(table)=table && !tx.prepare(&format!("SELECT 1 FROM {table} WHERE task_id=? AND segment_seq=?"))?.exists(params![id,study.current_segment_seq])?{return Err(conflict(id))}
+            } else {
+                let range_id: Option<i64> = match old.kind {
+                    TaskKind::Mining => tx.query_row("SELECT mining_range_id FROM jobs WHERE task_id=?", [id], |r| r.get(0)).optional()?,
+                    TaskKind::Gru => tx.query_row("SELECT mining_range_id FROM gru_mining_runs WHERE task_id=?", [id], |r| r.get(0)).optional()?.flatten(),
+                    TaskKind::FactorEval => tx.query_row("SELECT mining_range_id FROM factor_eval_tasks WHERE task_id=?", [id], |r| r.get(0)).optional()?.flatten(),
+                    _ => None,
+                };
+                if let Some(rid) = range_id {
+                    let range = FactorStore::resolve_mining_range_in(tx, &rid.to_string())?;
+                    if range.status != qsuite_factor_store::MiningRangeStatus::Active {
+                        return Err(conflict(id));
+                    }
+                } else if matches!(old.kind, TaskKind::Mining | TaskKind::Gru | TaskKind::FactorEval) {
+                    return Err(conflict(id));
+                }
             }
             let sql=match old.kind{
                 TaskKind::Gru=>{
                     tx.execute("UPDATE tasks SET progress_unit='试验', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
-                    Some("INSERT INTO gru_mining_runs(task_id,study_id,segment_seq,config_hash,config_toml,trials_total,total_accepted)
-                          SELECT ?1,study_id,segment_seq,config_hash,config_toml,trials_total,0 FROM gru_mining_runs WHERE task_id=?3")
+                    Some("INSERT INTO gru_mining_runs(task_id,mining_range_id,study_id,segment_seq,config_hash,config_toml,trials_total,total_accepted)
+                          SELECT ?1,mining_range_id,study_id,segment_seq,config_hash,config_toml,trials_total,0 FROM gru_mining_runs WHERE task_id=?3")
                 }
                 TaskKind::FactorSet=>{
                     if tx.execute("INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
@@ -1672,8 +1686,8 @@ impl TaskManager {
                 }
                 TaskKind::Mining=>{
                     tx.execute("UPDATE tasks SET progress_unit='轮' WHERE task_id=?",[new])?;
-                    tx.execute("INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,study_id,config_toml)
-                    SELECT ?1,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,study_id,config_toml FROM jobs WHERE task_id=?3",params![new,stamp,id])?;
+                    tx.execute("INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,mining_range_id,config_toml)
+                    SELECT ?1,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,mining_range_id,config_toml FROM jobs WHERE task_id=?3",params![new,stamp,id])?;
                     None
                 }
                 TaskKind::Curation=>{
@@ -1719,8 +1733,8 @@ impl TaskManager {
                         SELECT ?1,study_id,segment_seq,?4,strategy_id,strategy_build_id,request_json FROM backtest_tasks WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
                     None
                 }
-                TaskKind::FactorEval=>Some("INSERT INTO study_factor_eval_tasks(task_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
-                    SELECT ?1,study_id,segment_seq,factor_id,target_kind,request_json,?2,?2 FROM study_factor_eval_tasks WHERE task_id=?3"),
+                TaskKind::FactorEval=>Some("INSERT INTO factor_eval_tasks(task_id,mining_range_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
+                    SELECT ?1,mining_range_id,study_id,segment_seq,factor_id,target_kind,request_json,?2,?2 FROM factor_eval_tasks WHERE task_id=?3"),
                 TaskKind::SegmentEval=>{
                     let (study_id, segment_seq, raw_ids): (i64, i32, String) = tx.query_row(
                         "SELECT study_id, segment_seq, factor_ids_json FROM study_segment_eval_tasks WHERE task_id=?1",

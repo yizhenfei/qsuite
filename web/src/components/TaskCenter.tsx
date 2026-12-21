@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
 import { api } from '../api/client';
-import type { SystemAlertDto, TaskAction, TaskKind, TaskViewDto } from '../api/types';
+import type { SystemAlertDto, TaskAction, TaskViewDto } from '../api/types';
 import { AppLink } from './AppLink';
 import { Dialog, ErrorText, dateLabel, durationLabel, money, useQuery } from './ui';
 import {
@@ -14,22 +14,12 @@ import {
   size,
   statuses,
   taskKinds,
+  taskScopeLabels,
   useCommand,
   waitReasonLabel,
 } from './ConsoleUI';
 
 const priorities: Record<number, string> = { 4: '高', 2: '普通', 1: '低' };
-const pages: Record<TaskKind, string> = {
-  mining: 'mining-jobs',
-  curation: '',
-  seed: 'mining-seeds',
-  factor_set: 'combine-sets',
-  gru: 'mining-jobs',
-  combine: 'combine-jobs',
-  backtest: 'backtest-runs',
-  factor_eval: 'mining-factors',
-  segment_eval: '',
-};
 function stats(t: TaskViewDto) {
   const p = t.progress;
   const status = statuses[t.status];
@@ -56,8 +46,30 @@ function stats(t: TaskViewDto) {
     模型费用: cost === undefined ? '—' : money(cost, t.llm_currency ?? 'USD', 4),
   };
 }
+function scopeLink(t: TaskViewDto): { label: string; href: string } | null {
+  if (t.scope_kind === 'mining_range' && t.scope_id != null) {
+    return {
+      label: t.scope_name ?? `靶场 #${t.scope_id}`,
+      href: `/factor-library/ranges/${t.scope_id}/overview`,
+    };
+  }
+  if (t.scope_kind === 'study' && t.scope_id != null) {
+    return {
+      label: t.scope_name ?? `课题 #${t.scope_id}`,
+      href: `/studies/${t.scope_id}`,
+    };
+  }
+  return null;
+}
+
 type Open = (id?: number) => void;
-function Detail({ t, open, command }: { t: TaskViewDto; open: Open; command: ReturnType<typeof useCommand> }) {
+type OpenRoute = (href: string) => void;
+function Detail({ t, open, onOpenRoute, command }: {
+  t: TaskViewDto;
+  open: Open;
+  onOpenRoute?: OpenRoute;
+  command: ReturnType<typeof useCommand>;
+}) {
   const [op] = useState(operation);
   function act(action: TaskAction) {
     if (action === 'cancel' && !confirm('确认取消任务 #' + t.task_id + '？')) return;
@@ -78,20 +90,24 @@ function Detail({ t, open, command }: { t: TaskViewDto; open: Open; command: Ret
       if (result.task_id !== t.task_id) open(result.task_id);
     });
   }
-  const business = t.kind === 'curation'
-    ? '/curation'
-    : t.study_id
-      ? '/studies/' + t.study_id + (pages[t.kind] ? '/' + pages[t.kind] : '')
-      : null;
-  const href = business
-    ? business + (t.kind === 'gru' ? '?gru=' + t.task_id : t.kind === 'factor_eval' || t.kind === 'segment_eval' ? '' : '?task=' + t.task_id)
-    : null;
+  const scope = scopeLink(t);
+  const href = t.ui_route || null;
   return (
     <>
       <Stats values={stats(t)} />
       {t.status === 'failed' && t.error_message && <ErrorText message={t.error_message} />}
       <div className="toolbar-actions">
         <span>提交于 {dateLabel(t.created_at)}</span>
+        {scope && (
+          <span className="muted">
+            {taskScopeLabels[t.scope_kind]}：
+            <a className="text-button" href={scope.href} onClick={(e) => {
+              if (!onOpenRoute) return;
+              e.preventDefault();
+              onOpenRoute(scope.href);
+            }}>{scope.label}</a>
+          </span>
+        )}
         {href && (
           <AppLink className="text-button" href={href}>
             查看{taskKinds[t.kind]}详情
@@ -131,7 +147,12 @@ function Detail({ t, open, command }: { t: TaskViewDto; open: Open; command: Ret
     </>
   );
 }
-function TaskDrawer({ id, open, command }: { id: number; open: Open; command: ReturnType<typeof useCommand> }) {
+function TaskDrawer({ id, open, onOpenRoute, command }: {
+  id: number;
+  open: Open;
+  onOpenRoute?: OpenRoute;
+  command: ReturnType<typeof useCommand>;
+}) {
   const q = useQuery(
     useCallback((signal: AbortSignal) => api.task(id, signal), [id]),
     { refresh: command.revision, interval: 5000 },
@@ -140,7 +161,7 @@ function TaskDrawer({ id, open, command }: { id: number; open: Open; command: Re
     <Dialog drawer title={'任务 #' + id + ' ' + (q.data?.title ?? '')} onClose={() => open()} busy={command.busy}>
       <div className="drawer-body view">
         <ErrorText message={q.error || command.error} retry={q.error ? q.retry : undefined} />
-        {q.data && <Detail t={q.data} open={open} command={command} />}
+        {q.data && <Detail t={q.data} open={open} onOpenRoute={onOpenRoute} command={command} />}
       </div>
     </Dialog>
   );
@@ -166,10 +187,10 @@ function useFilters(initial: Record<string, string>) {
   );
   return { filters, page, change, bind, input };
 }
-export function TaskCenter({ id, open }: { id?: number; open: Open }) {
+export function TaskCenter({ id, open, onOpenRoute }: { id?: number; open: Open; onOpenRoute?: OpenRoute }) {
   const command = useCommand();
   const [showShortEvals, setShowShortEvals] = useState(false);
-  const f = useFilters({ status: '', kind: '', study_id: '', priority: '', q: '' });
+  const f = useFilters({ status: '', kind: '', study_id: '', mining_range_id: '', priority: '', q: '' });
   const global = useQuery(
     useCallback((signal: AbortSignal) => api.tasks({ limit: 1 }, signal), []),
     { refresh: command.revision, interval: 10000 },
@@ -179,20 +200,21 @@ export function TaskCenter({ id, open }: { id?: number; open: Open }) {
     useCallback((signal: AbortSignal) => api.alerts({ status: 'active', limit: 1 }, signal), []),
     { interval: 10000 },
   );
-  const { status, kind, study_id, priority, q: search } = f.filters;
+  const { status, kind, study_id, mining_range_id, priority, q: search } = f.filters;
   const q = useQuery(
     useCallback(
       (signal: AbortSignal) => api.tasks({
         status: status || undefined,
         kind: kind || undefined,
         study_id: study_id || undefined,
+        mining_range_id: mining_range_id || undefined,
         priority: priority || undefined,
         q: search || undefined,
         offset: f.page * size,
         limit: size,
         include_short_factor_evals: showShortEvals ? 'true' : undefined,
       }, signal),
-      [status, kind, study_id, priority, search, f.page, showShortEvals],
+      [status, kind, study_id, mining_range_id, priority, search, f.page, showShortEvals],
     ),
     { refresh: command.revision, interval: 5000 },
   );
@@ -221,6 +243,7 @@ export function TaskCenter({ id, open }: { id?: number; open: Open }) {
         {f.input('q', '任务名称或编号')}
         <Filter name="类型" options={taskKinds} {...f.bind('kind')} />
         <Filter name="状态" options={statuses} {...f.bind('status')} />
+        {f.input('mining_range_id', '靶场编号', true)}
         {f.input('study_id', '课题编号', true)}
         <Filter name="优先级" options={priorities} {...f.bind('priority')} />
         <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -240,6 +263,7 @@ export function TaskCenter({ id, open }: { id?: number; open: Open }) {
       <Table
         heads={[
           '任务',
+          '归属',
           '类型',
           '优先级',
           '状态',
@@ -251,19 +275,29 @@ export function TaskCenter({ id, open }: { id?: number; open: Open }) {
           '模型 Token',
           '模型费用',
         ]}
-        rows={q.data?.items.map((t) => [
-          <button className="text-button" onClick={() => navigate(t.task_id)}>
-            #{t.task_id} {t.title}
-          </button>,
-          taskKinds[t.kind],
-          priorities[t.priority],
-          ...Object.values(stats(t)),
-        ])}
+        rows={q.data?.items.map((t) => {
+          const scope = scopeLink(t);
+          return [
+            <button className="text-button" onClick={() => navigate(t.task_id)}>
+              #{t.task_id} {t.title}
+            </button>,
+            scope ? (
+              <a className="text-button muted" href={scope.href} onClick={(e) => {
+                if (!onOpenRoute) return;
+                e.preventDefault();
+                onOpenRoute(scope.href);
+              }}>{scope.label}</a>
+            ) : <span className="muted">全局</span>,
+            taskKinds[t.kind],
+            priorities[t.priority],
+            ...Object.values(stats(t)),
+          ];
+        })}
         page={f.page}
         change={f.change}
         next={(f.page + 1) * size < (q.data?.total ?? 0)}
       />
-      {id && <TaskDrawer key={id} id={id} open={navigate} command={command} />}
+      {id && <TaskDrawer key={id} id={id} open={navigate} onOpenRoute={onOpenRoute} command={command} />}
     </section>
   );
 }

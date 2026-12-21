@@ -81,6 +81,7 @@ export default function StudySeedsView({
   onRetryQuery,
   evaluatedExprCount,
   pendingSyncCount,
+  firewallBlockedCount = 0,
   canSync,
   syncBusy,
   onStartSync,
@@ -95,6 +96,7 @@ export default function StudySeedsView({
   onRetryQuery: () => void;
   evaluatedExprCount: number;
   pendingSyncCount: number;
+  firewallBlockedCount?: number;
   canSync: boolean;
   syncBusy: boolean;
   onStartSync: () => void;
@@ -147,7 +149,7 @@ export default function StudySeedsView({
           {pendingSyncCount > 0 && <> · 全局库待同步 <span className="mono">{pendingSyncCount}</span> 项</>}
           {hasActive && ' · 分批落库，支持断点续跑'}
         </span>
-        {canSync && (
+        {canSync ? (
           <button
             type="button"
             className="button primary"
@@ -157,8 +159,13 @@ export default function StudySeedsView({
           >
             {syncBusy ? '正在启动…' : pendingSyncCount > 0 ? `同步全局因子 (+${pendingSyncCount})` : '同步全局因子'}
           </button>
-        )}
+        ) : <span className="muted">因子筛选阶段已定版</span>}
       </div>
+      {firewallBlockedCount > 0 && (
+        <div className="muted" style={{ fontSize: 12 }}>
+          时间防火墙已过滤 <span className="mono">{firewallBlockedCount}</span> 项（发现截止日晚于本课题筛选段截止日，手工未打标因子免检）。
+        </div>
+      )}
 
       <ErrorText message={actionError} />
       <ErrorText message={error && `因子同步列表 · ${error}`} retry={onRetryQuery} />
@@ -170,14 +177,15 @@ export default function StudySeedsView({
               <th scope="col">任务</th>
               <th scope="col">状态 / 阶段</th>
               <th scope="col">同步进度</th>
-              <th className="numeric" scope="col">新增同步</th>
+              <th className="numeric" scope="col">新增入池</th>
+              <th className="numeric" scope="col">防火墙过滤</th>
               <th className="numeric" scope="col">操作</th>
             </tr>
           </thead>
           <tbody>
             {!runs.length && (
               <tr>
-                <td colSpan={5}>
+                <td colSpan={6}>
                   <Empty>
                     {loading ? '正在加载同步记录…' : '暂无同步记录，点击右上角「同步全局因子」可将全局精选代表因子按本课题样本段增量评测入池'}
                   </Empty>
@@ -233,6 +241,9 @@ export default function StudySeedsView({
                     {run.already_in_study_count > 0 && (
                       <div className="mono muted">已存在 {run.already_in_study_count}</div>
                     )}
+                  </td>
+                  <td className="numeric mono muted">
+                    {run.firewall_blocked_count ?? 0}
                   </td>
                   <td className="row-action numeric">
                     <span className="inline-actions">

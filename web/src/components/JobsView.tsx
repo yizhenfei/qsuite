@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../api/client';
-import type { Job, JobSortField, JobSortOrder, ServiceStatus, JobStatus, StudyRecord } from '../api/types';
-import { AppLink } from './AppLink';
+import type { Job, JobSortField, JobSortOrder, MarketDomain, ServiceStatus } from '../api/types';
 import { statuses } from './taskLabels';
 import GruRunDrawer from './GruRunDrawer';
 import NewGruRunModal from './NewGruRunModal';
-import { runStates, runTab } from './gru';
+import { runTab } from './gru';
 import JobDrawer from './JobDrawer';
 import NewJobModal from './NewJobModal';
 import {
   Costs, DEFAULT_USD_TO_CNY, Empty, ErrorText, Icon, JobState, Pagination, ReasoningBadge, averageMoney,
   dateLabel, durationLabel, errorMessage, isJobRetrying, isUsd, moneyInCny, unitCostTone, useQuery,
 } from './ui';
+import { runStates } from './gru';
 import type { Notify } from './ui';
+import type { MiningKindFilter } from '../routes';
 
 const kinds = { all: '全部', llm: 'LLM 公式', gru: 'GRU 神经' };
 const pageSize = 50;
@@ -215,13 +216,29 @@ function renderCell(job: Job, key: Column['key'], usdToCny: string): ReactNode {
   }
 }
 
-export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, onTabChange, status, pending, openMaintenance, notify, refreshStatus }: {
-  study: StudyRecord;
-  jobCounts: Record<JobStatus, number>;
-  canCreate: boolean;
-  onMutated?: () => void;
+export default function JobsView({
+  market,
+  initialRangeId,
+  initialKind = 'all',
+  initialJobId,
+  initialRunId,
+  tab,
+  onTabChange,
+  onOpenRange,
+  status,
+  pending,
+  openMaintenance,
+  notify,
+  refreshStatus,
+}: {
+  market: MarketDomain;
+  initialRangeId?: number;
+  initialKind?: MiningKindFilter;
+  initialJobId?: number;
+  initialRunId?: number;
   tab: Filter;
   onTabChange: (tab: Filter) => void;
+  onOpenRange: (rangeId: number) => void;
   status?: ServiceStatus;
   pending: number;
   openMaintenance: () => void;
@@ -229,43 +246,17 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   refreshStatus: () => void;
 }) {
   const filter = tab;
-  const [kind, setKind] = useState<keyof typeof kinds>('all');
+  const [kind, setKind] = useState<keyof typeof kinds>(initialKind);
+  const [rangeFilter, setRangeFilter] = useState<number | undefined>(initialRangeId);
   const [creatingGru, setCreatingGru] = useState(false);
   const [gruId, setGruId] = useState<number>();
+  const [gruRangeId, setGruRangeId] = useState<number>();
   const [sort, setSort] = useState<JobSortField>('id');
   const [order, setOrder] = useState<JobSortOrder>('desc');
   const [page, setPage] = useState(0);
   const [revision, setRevision] = useState(0);
   const [columns, setColumns] = useState(savedColumns);
   const [selected, setSelected] = useState<Job>();
-  useEffect(() => {
-    const params = new URLSearchParams(location.search);
-    const gruParam = Number(params.get('gru'));
-    const taskParam = Number(params.get('task'));
-    if (!gruParam && !taskParam) return;
-    const controller = new AbortController();
-    const openGru = (id: number, errorText: string) => {
-      api.studyGruRunDetail(study.id, id, controller.signal).then(detail => {
-        if (controller.signal.aborted) return;
-        setKind('all');
-        onTabChange(runTab(detail));
-        setGruId(detail.id);
-      }).catch(() => { if (!controller.signal.aborted) notify(errorText); });
-    };
-    if (gruParam) {
-      openGru(gruParam, '无法加载神经挖掘任务');
-    } else {
-      api.job(taskParam, controller.signal).then(job => {
-        if (controller.signal.aborted) return;
-        setKind('all');
-        onTabChange(runTab(job));
-        setSelected(job);
-      }).catch(() => {
-        if (!controller.signal.aborted) openGru(taskParam, '无法加载挖掘任务');
-      });
-    }
-    return () => controller.abort();
-  }, [study.id]);
   const [creating, setCreating] = useState(false);
   const createdGruRef = useRef<number | null>(null);
   const [stopping, setStopping] = useState<ReadonlySet<number>>(new Set());
@@ -273,10 +264,47 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   const [actionError, setActionError] = useState<string>();
   const usdToCny = status?.usd_to_cny ?? DEFAULT_USD_TO_CNY;
 
+  useEffect(() => { setRangeFilter(initialRangeId); setPage(0); }, [initialRangeId, market]);
+  useEffect(() => { setKind(initialKind); setPage(0); }, [initialKind]);
   useEffect(() => { setPage(0); }, [tab]);
-  const runs = useQuery(useCallback((signal: AbortSignal) => api.studyGruRuns(study.id, signal), [study.id]),
-    { refresh: revision, interval: 3000, enabled: kind !== 'llm' });
+
+  const readRanges = useCallback(
+    (signal: AbortSignal) => api.miningRanges({ market, limit: 200 }, signal),
+    [market],
+  );
+  const rangesQuery = useQuery(readRanges, { refresh: revision });
+  const allRanges = rangesQuery.data?.items.map((item) => item.range) ?? [];
+  const activeRanges = allRanges.filter((r) => r.status === 'active');
+  const rangeMap = new Map(allRanges.map((r) => [r.id, r]));
+
+  useEffect(() => {
+    const controller = new AbortController();
+    if (initialRunId && rangeFilter) {
+      api.rangeGruRunDetail(rangeFilter, initialRunId, controller.signal).then((detail) => {
+        if (controller.signal.aborted) return;
+        setKind('all');
+        onTabChange(runTab(detail));
+        setGruRangeId(detail.mining_range_id ?? rangeFilter);
+        setGruId(detail.id);
+      }).catch(() => { if (!controller.signal.aborted) notify('无法加载 GRU 挖掘任务'); });
+    } else if (initialJobId) {
+      api.job(initialJobId, controller.signal).then((job) => {
+        if (controller.signal.aborted) return;
+        setKind('all');
+        onTabChange(runTab(job));
+        setSelected(job);
+      }).catch(() => { if (!controller.signal.aborted) notify('无法加载挖掘任务'); });
+    }
+    return () => controller.abort();
+  }, [initialJobId, initialRunId, rangeFilter]);
+
+  const readRuns = useCallback(
+    (signal: AbortSignal) => api.allRangeGruRuns({ market, mining_range_id: rangeFilter }, signal),
+    [market, rangeFilter],
+  );
+  const runs = useQuery(readRuns, { refresh: revision, interval: 3000, enabled: kind !== 'llm' });
   const gru = kind === 'llm' ? [] : runs.data ?? [];
+
   useEffect(() => {
     const targetId = createdGruRef.current;
     if (targetId === null || !runs.data) return;
@@ -289,19 +317,21 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
       setPage(0);
     }
   }, [runs.data, filter, onTabChange]);
-  const matching = gru.filter(run => runTab(run) === filter);
+
+  const matching = gru.filter((run) => runTab(run) === filter);
   const offset = page * pageSize;
   const gruPage = matching.slice(offset, offset + pageSize);
   const llmOffset = Math.max(0, offset - matching.length);
-  const readJobs = useCallback((signal: AbortSignal) =>
-    api.jobs(filter, pageSize + 1, llmOffset, signal, sort, order, study.id), [filter, llmOffset, sort, order, study.id]);
+  const readJobs = useCallback(
+    (signal: AbortSignal) => api.jobs(filter, pageSize + 1, llmOffset, signal, sort, order, rangeFilter, market),
+    [filter, llmOffset, sort, order, rangeFilter, market],
+  );
   const jobs = useQuery(readJobs, { refresh: revision, interval: 3000, enabled: kind !== 'gru' });
   const llm = kind === 'gru' ? [] : jobs.data ?? [];
   const items = llm.slice(0, pageSize - gruPage.length);
   const compact = kind === 'gru' || gruPage.length > 0;
-  const visible = compact ? defaults.filter(c => ['status', 'rounds', 'accepted'].includes(c.key))
+  const visible = compact ? defaults.filter((c) => ['status', 'rounds', 'accepted'].includes(c.key))
     : columns.filter((column) => column.visible);
-  const counts = jobCounts;
 
   function changeColumns(next: Column[]) {
     setColumns(next);
@@ -330,7 +360,6 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   function refresh() {
     setRevision((value) => value + 1);
     refreshStatus();
-    onMutated?.();
   }
 
   async function stop(id: number) {
@@ -361,37 +390,45 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
     }
   }
 
-  function count(item: Filter) {
-    const total = gru.filter(run => runTab(run) === item).length;
-    if (kind === 'gru') return total;
-    return total + (item === 'ended' ? counts.completed + counts.cancelled + counts.failed : counts[item]);
-  }
+  const selectedRangeObj = rangeFilter != null ? rangeMap.get(rangeFilter) : undefined;
 
   return (
     <section className="view" aria-label="挖掘任务">
       <div className="toolbar">
-        <div className="filter-list" role="group" aria-label="任务类型">
-          {(Object.keys(kinds) as (keyof typeof kinds)[]).map(key =>
-            <button key={key} className={kind === key ? 'filter selected' : 'filter'} aria-pressed={kind === key}
-              onClick={() => { setKind(key); setPage(0); }}>{kinds[key]}</button>)}
-        </div>
-        <div className="filter-list" role="group" aria-label="任务状态">
-          {filters.map((item) => (
-            <button type="button" className={`filter ${filter === item ? 'selected' : ''}`}
-              key={item} aria-pressed={filter === item} onClick={() => selectFilter(item)}>
-              {filterLabels[item]}
-              {counts && <span className="mono">{count(item)}</span>}
-            </button>
-          ))}
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
+          <div className="filter-list" role="group" aria-label="任务类型">
+            {(Object.keys(kinds) as (keyof typeof kinds)[]).map((key) => (
+              <button key={key} className={kind === key ? 'filter selected' : 'filter'} aria-pressed={kind === key}
+                onClick={() => { setKind(key); setPage(0); }}>{kinds[key]}</button>
+            ))}
+          </div>
+          <div className="filter-list" role="group" aria-label="任务状态">
+            {filters.map((item) => (
+              <button type="button" className={`filter ${filter === item ? 'selected' : ''}`}
+                key={item} aria-pressed={filter === item} onClick={() => selectFilter(item)}>
+                {filterLabels[item]}
+              </button>
+            ))}
+          </div>
         </div>
         <div className="toolbar-actions">
+          <select
+            aria-label="筛选靶场"
+            style={{ width: 170 }}
+            value={rangeFilter ?? ''}
+            onChange={(e) => { setRangeFilter(e.target.value ? Number(e.target.value) : undefined); setPage(0); }}
+          >
+            <option value="">全部靶场</option>
+            {allRanges.map((r) => (
+              <option key={r.id} value={r.id}>{r.name}</option>
+            ))}
+          </select>
           {pending > 0 && <button type="button" className="text-button amber icon-label" onClick={openMaintenance}>
             <span className="dot" aria-hidden="true" /><span><span className="mono">{pending}</span> 条报价变动待确认</span>
           </button>}
           {!compact && <Columns columns={columns} onChange={changeColumns} />}
-          {canCreate && <button className="button" onClick={() => setCreatingGru(true)}>新建 GRU 挖掘</button>}
-          {canCreate ? <button type="button" className="button primary" onClick={() => setCreating(true)}>新建 LLM 任务</button>
-            : <span className="muted">该阶段已定版</span>}
+          <button className="button" disabled={!activeRanges.length} onClick={() => setCreatingGru(true)}>新建 GRU 挖掘</button>
+          <button type="button" className="button primary" disabled={!activeRanges.length} onClick={() => setCreating(true)}>新建 LLM 挖掘</button>
         </div>
       </div>
       <ErrorText message={actionError} />
@@ -401,6 +438,7 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
         <table className="data-table jobs-table" aria-label="任务列表">
           <thead><tr>
             <th scope="col">任务</th>
+            <th scope="col">所属靶场</th>
             {visible.map(({ key }) => {
               const spec: { label: string; title?: string; numeric: boolean; visible: boolean; sort?: JobSortField } = columnSpecs[key];
               const sortable = spec.sort;
@@ -424,85 +462,134 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
             <th scope="col" className="row-action numeric">操作</th>
           </tr></thead>
           <tbody>
-            {gruPage.map(run => <tr key={'gru-' + run.id} className="clickable-row" onClick={() => setGruId(run.id)}>
-              <td className="job-name">
-                <button className="job-title"><span className="factor-kind cyan mono">GRU</span>神经网络任务 #{run.id}</button>
-                <time className="mono muted" dateTime={run.started_at}>{dateLabel(run.started_at)}</time>
-              </td>
-              {visible.map(({ key }) => <td key={key} className={columnSpecs[key].numeric ? 'numeric mono' : undefined}>
-                {key === 'status' ? runStates[run.status] : key === 'rounds' ? run.trials_completed + ' / ' + run.trials_total
-                  : <span className="green">{run.total_accepted}</span>}
-              </td>)}
-              <td className="row-action numeric"><button className="text-button muted">详情</button></td>
-            </tr>)}
-            {!gruPage.length && !items.length && <tr><td colSpan={visible.length + 2}><Empty>
-              {(kind !== 'gru' && jobs.loading) || (kind !== 'llm' && runs.loading) ? '正在加载任务…'
-                : (kind !== 'gru' && jobs.error) || (kind !== 'llm' && runs.error) ? '任务列表暂不可用' : '暂无任务'}
-            </Empty></td></tr>}
-            {items.map((job) => (
-              <tr key={job.id} className="clickable-row" onClick={() => setSelected(job)}>
-                <td className="job-name">
-                  <button type="button" className="job-title" aria-label={`查看任务 #${job.id} ${job.title}`}
-                    onClick={(event) => { event.stopPropagation(); setSelected(job); }}>
-                    <span className="factor-kind blue mono">LLM</span>
-                    <span className="mono muted">#{job.id}</span>
-                    <span className="job-title-text">{job.title}</span>
-                    <ReasoningBadge effort={job.reasoning_effort} />
-                  </button>
-                  <div className="mono muted">
-                    <AppLink className="text-button" href={'/tasks/' + job.id} stopPropagation>任务详情</AppLink> ·{' '}
-                    {job.title.trim() !== job.pricing_model.trim() && <>{job.pricing_model} · </>}
-                    <time dateTime={job.created_at} title={job.created_at}>{dateLabel(job.created_at)}</time>
-                    {job.active_secs > 0 && <> · {durationLabel(job.active_secs)}</>}
-                    {job.status === 'running' && !!job.active_workers?.length && <> · {job.active_workers.join(', ')}</>}
-                  </div>
-                </td>
-                {visible.map(({ key }) => <td key={key} className={columnSpecs[key].numeric ? 'numeric' : undefined}>{renderCell(job, key, usdToCny)}</td>)}
-                <td className="row-action numeric" onClick={(event) => event.stopPropagation()}>
-                  {job.status === 'queued' || job.status === 'running' ? (
-                    <span className="inline-actions">
-                      {isJobRetrying(job) && (
-                        <>
-                          <button className="text-button amber" type="button" onClick={() => void retryNow(job.id)}
-                            disabled={retrying.has(job.id)}>
-                            {retrying.has(job.id) ? '重试中…' : '立即重试'}
-                          </button>
-                          <span className="muted"> · </span>
-                        </>
-                      )}
-                      <button className="text-button red" type="button" onClick={() => void stop(job.id)}
-                        disabled={stopping.has(job.id) || job.stop_reason !== null}>
-                        {stopping.has(job.id) || job.stop_reason !== null ? '停止中…' : '停止'}
+            {gruPage.map((run) => {
+              const r = run.mining_range_id != null ? rangeMap.get(run.mining_range_id) : undefined;
+              return (
+                <tr key={'gru-' + run.id} className="clickable-row" onClick={() => {
+                  setGruRangeId(run.mining_range_id ?? undefined);
+                  setGruId(run.id);
+                }}>
+                  <td className="job-name">
+                    <button className="job-title"><span className="factor-kind cyan mono">GRU</span>纯行情 GRU #{run.id}</button>
+                    <time className="mono muted" dateTime={run.started_at}>{dateLabel(run.started_at)}</time>
+                  </td>
+                  <td onClick={(e) => e.stopPropagation()}>
+                    {run.mining_range_id != null ? (
+                      <button type="button" className="text-button muted" onClick={() => onOpenRange(run.mining_range_id!)}>
+                        {r?.name ?? `靶场 #${run.mining_range_id}`}
                       </button>
-                    </span>
-                  ) : (
-                    <button className="text-button muted" type="button" onClick={() => setSelected(job)}>详情</button>
-                  )}
-                </td>
-              </tr>
-            ))}
+                    ) : '—'}
+                  </td>
+                  {visible.map(({ key }) => (
+                    <td key={key} className={columnSpecs[key].numeric ? 'numeric mono' : undefined}>
+                      {key === 'status' ? runStates[run.status] : key === 'rounds' ? run.trials_completed + ' / ' + run.trials_total
+                        : <span className="green">{run.total_accepted}</span>}
+                    </td>
+                  ))}
+                  <td className="row-action numeric"><button className="text-button muted">详情</button></td>
+                </tr>
+              );
+            })}
+            {!gruPage.length && !items.length && <tr><td colSpan={visible.length + 3}><Empty>
+              {(kind !== 'gru' && jobs.loading) || (kind !== 'llm' && runs.loading) ? '正在加载任务…'
+                : (kind !== 'gru' && jobs.error) || (kind !== 'llm' && runs.error) ? '任务列表暂不可用' : '当前筛选下暂无挖掘任务'}
+            </Empty></td></tr>}
+            {items.map((job) => {
+              const r = rangeMap.get(job.mining_range_id);
+              return (
+                <tr key={job.id} className="clickable-row" onClick={() => setSelected(job)}>
+                  <td className="job-name">
+                    <button type="button" className="job-title" aria-label={`查看任务 #${job.id} ${job.title}`}
+                      onClick={(event) => { event.stopPropagation(); setSelected(job); }}>
+                      <span className="factor-kind blue mono">LLM</span>
+                      <span className="mono muted">#{job.id}</span>
+                      <span className="job-title-text">{job.title}</span>
+                      <ReasoningBadge effort={job.reasoning_effort} />
+                    </button>
+                    <div className="mono muted">
+                      <a className="text-button" href={'/tasks/' + job.id} onClick={(e) => e.stopPropagation()}>任务详情</a> ·{' '}
+                      {job.title.trim() !== job.pricing_model.trim() && <>{job.pricing_model} · </>}
+                      <time dateTime={job.created_at} title={job.created_at}>{dateLabel(job.created_at)}</time>
+                      {job.active_secs > 0 && <> · {durationLabel(job.active_secs)}</>}
+                      {job.status === 'running' && !!job.active_workers?.length && <> · {job.active_workers.join(', ')}</>}
+                    </div>
+                  </td>
+                  <td onClick={(e) => e.stopPropagation()}>
+                    <button type="button" className="text-button muted" onClick={() => onOpenRange(job.mining_range_id)}>
+                      {r?.name ?? `靶场 #${job.mining_range_id}`}
+                    </button>
+                  </td>
+                  {visible.map(({ key }) => <td key={key} className={columnSpecs[key].numeric ? 'numeric' : undefined}>{renderCell(job, key, usdToCny)}</td>)}
+                  <td className="row-action numeric" onClick={(event) => event.stopPropagation()}>
+                    {job.status === 'queued' || job.status === 'running' ? (
+                      <span className="inline-actions">
+                        {isJobRetrying(job) && (
+                          <>
+                            <button className="text-button amber" type="button" onClick={() => void retryNow(job.id)}
+                              disabled={retrying.has(job.id)}>
+                              {retrying.has(job.id) ? '重试中…' : '立即重试'}
+                            </button>
+                            <span className="muted"> · </span>
+                          </>
+                        )}
+                        <button className="text-button red" type="button" onClick={() => void stop(job.id)}
+                          disabled={stopping.has(job.id) || job.stop_reason !== null}>
+                          {stopping.has(job.id) || job.stop_reason !== null ? '停止中…' : '停止'}
+                        </button>
+                      </span>
+                    ) : (
+                      <button className="text-button muted" type="button" onClick={() => setSelected(job)}>详情</button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
       <Pagination page={page} hasNext={matching.length > offset + pageSize || llm.length > items.length} onChange={setPage} />
-      {gruId !== undefined && <GruRunDrawer id={gruId} studyId={study.id} canEdit={canCreate} notify={notify}
-        onClose={() => setGruId(undefined)} onChanged={refresh} />}
-      {canCreate && creatingGru && <NewGruRunModal study={study} onClose={() => setCreatingGru(false)} onCreated={run => {
-        setCreatingGru(false);
-        setKind('gru');
-        selectFilter(runTab(run));
-        createdGruRef.current = run.id;
-        setGruId(run.id);
-        refresh();
-      }} />}
+      {gruId !== undefined && gruRangeId !== undefined && (
+        <GruRunDrawer
+          id={gruId}
+          rangeId={gruRangeId}
+          canEdit={false}
+          notify={notify}
+          onClose={() => { setGruId(undefined); setGruRangeId(undefined); }}
+          onChanged={refresh}
+        />
+      )}
+      {creatingGru && (
+        <NewGruRunModal
+          range={selectedRangeObj?.status === 'active' ? selectedRangeObj : undefined}
+          ranges={activeRanges}
+          onClose={() => setCreatingGru(false)}
+          onCreated={(run) => {
+            setCreatingGru(false);
+            setKind('gru');
+            selectFilter(runTab(run));
+            createdGruRef.current = run.id;
+            setGruRangeId(run.mining_range_id ?? undefined);
+            setGruId(run.id);
+            refresh();
+          }}
+        />
+      )}
       {selected && <JobDrawer key={selected.id} initialJob={selected} usdToCny={usdToCny} notify={notify} onChanged={refresh} onClose={() => setSelected(undefined)} />}
-      {canCreate && creating && <NewJobModal study={study} usdToCny={usdToCny} onClose={() => setCreating(false)} onCreated={(job) => {
-        setCreating(false);
-        setKind('llm');
-        selectFilter(runTab(job));
-        refresh();
-        notify(`已提交任务 #${job.id}`);
-      }} />}
+      {creating && (
+        <NewJobModal
+          range={selectedRangeObj?.status === 'active' ? selectedRangeObj : undefined}
+          ranges={activeRanges}
+          usdToCny={usdToCny}
+          onClose={() => setCreating(false)}
+          onCreated={(job) => {
+            setCreating(false);
+            setKind('llm');
+            selectFilter(runTab(job));
+            refresh();
+            notify(`已提交 LLM 挖掘任务 #${job.id}`);
+          }}
+        />
+      )}
     </section>
   );
 }

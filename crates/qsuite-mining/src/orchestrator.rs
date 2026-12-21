@@ -249,7 +249,7 @@ pub struct MineRunSummary {
 }
 
 pub struct MineOrchestrator<'a> {
-    study_id: Option<i64>,
+    mining_range_id: Option<i64>,
     backend: RefCell<Option<Box<dyn ComputeBackend + 'a>>>,
     factor_store: &'a FactorStore,
     config: MineConfig,
@@ -313,7 +313,7 @@ type HistoryMatches = HashMap<String, (Option<i64>, FactorStatus)>;
 
 fn lookup_history<'a>(
     store: &FactorStore,
-    study_id: i64,
+    mining_range_id: i64,
     candidates: impl Iterator<Item = &'a CheckedFactor>,
     auto_flip: bool,
 ) -> Result<HistoryMatches, LlmError> {
@@ -322,7 +322,7 @@ fn lookup_history<'a>(
         .iter()
         .map(|c| c.canonical_hash.as_str())
         .collect();
-    let history = store.lookup_canonical_history_in_study(study_id, &hashes)?;
+    let history = store.lookup_canonical_history_in_range(mining_range_id, &hashes)?;
     let mut matches = HistoryMatches::new();
     for checked in candidates {
         let Some(entries) = history.get(&checked.canonical_hash) else {
@@ -346,8 +346,8 @@ fn lookup_history<'a>(
 }
 
 struct MiningSession<'a> {
-    study_id: i64,
-    segment_seq: i32,
+    mining_range_id: i64,
+    market: String,
     perf: RoundPerf,
     backend: &'a mut dyn ComputeBackend,
     stop: &'a AtomicBool,
@@ -460,7 +460,7 @@ struct ConversationSnapshot<'a> {
 }
 
 fn legacy_feedback(
-    study_id: i64,
+    mining_range_id: i64,
     store: &FactorStore,
     attempt: &MiningAttemptRecord,
     diagnostic: &Value,
@@ -482,7 +482,7 @@ fn legacy_feedback(
         MiningOutcome::HashDup => SanitizedOutcome::ExactDuplicate {
             previous_status: match attempt.factor_id {
                 Some(id) => store
-                    .get_factor_in_study(Some(study_id), &id.to_string())?
+                    .get_factor_in_range(mining_range_id, &id.to_string())?
                     .status
                     .to_string(),
                 None => "unknown".into(),
@@ -492,7 +492,7 @@ fn legacy_feedback(
             match detail["conflict_id"].as_i64() {
                 Some(id) => {
                     store
-                        .get_factor_in_study(Some(study_id), &id.to_string())?
+                        .get_factor_in_range(mining_range_id, &id.to_string())?
                         .expr_toml
                 }
                 None => String::new(),
@@ -520,7 +520,7 @@ impl<'a> MineOrchestrator<'a> {
         backend: impl ComputeBackend + 'a,
     ) -> Self {
         Self {
-            study_id: None,
+            mining_range_id: None,
             backend: RefCell::new(Some(Box::new(backend))),
             factor_store,
             config,
@@ -546,7 +546,7 @@ impl<'a> MineOrchestrator<'a> {
         raw_config_toml: String,
     ) -> Self {
         Self {
-            study_id: None,
+            mining_range_id: None,
             backend: RefCell::new(None),
             factor_store,
             config,
@@ -575,7 +575,7 @@ impl<'a> MineOrchestrator<'a> {
         stop_flag: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            study_id: None,
+            mining_range_id: None,
             backend: RefCell::new(None),
             factor_store,
             config,
@@ -595,12 +595,12 @@ impl<'a> MineOrchestrator<'a> {
         self.backend = RefCell::new(Some(Box::new(backend)));
         self
     }
-    pub fn with_study_id(self, study_id: i64) -> Self {
-        self.with_optional_study_id(Some(study_id))
+    pub fn with_mining_range_id(self, range_id: i64) -> Self {
+        self.with_optional_mining_range_id(Some(range_id))
     }
 
-    pub fn with_optional_study_id(mut self, study_id: Option<i64>) -> Self {
-        self.study_id = study_id;
+    pub fn with_optional_mining_range_id(mut self, range_id: Option<i64>) -> Self {
+        self.mining_range_id = range_id;
         self
     }
 
@@ -648,11 +648,11 @@ impl<'a> MineOrchestrator<'a> {
         self.raw_config_toml.clone()
     }
 
-    fn crowded_list(&self, study_id: i64) -> Result<Vec<SanitizedCrowdedEntry>, LlmError> {
+    fn crowded_list(&self, mining_range_id: i64) -> Result<Vec<SanitizedCrowdedEntry>, LlmError> {
         Ok(self
             .factor_store
-            .list_crowded_accepted_factors_in_study(
-                study_id,
+            .list_crowded_accepted_factors_in_range(
+                mining_range_id,
                 self.config.llm.crowded_library_limit,
             )?
             .into_iter()
@@ -663,11 +663,11 @@ impl<'a> MineOrchestrator<'a> {
             .collect())
     }
 
-    fn avoid_list(&self, study_id: i64) -> Result<Vec<SanitizedAvoidEntry>, LlmError> {
+    fn avoid_list(&self, mining_range_id: i64) -> Result<Vec<SanitizedAvoidEntry>, LlmError> {
         Ok(self
             .factor_store
-            .list_frequent_rejected_factors_in_study(
-                study_id,
+            .list_frequent_rejected_factors_in_range(
+                mining_range_id,
                 self.config.llm.rejected_avoid_limit,
             )?
             .into_iter()
@@ -679,7 +679,7 @@ impl<'a> MineOrchestrator<'a> {
             .collect())
     }
 
-    fn opening_prompt(&self, study_id: i64) -> Result<String, LlmError> {
+    fn opening_prompt(&self, mining_range_id: i64) -> Result<String, LlmError> {
         let llm = &self.config.llm;
         let mut coverage = LibraryCoverageStats::empty_for_universe(
             llm.exclude_market_specific_fields,
@@ -687,8 +687,8 @@ impl<'a> MineOrchestrator<'a> {
         );
         let mut after_id = i64::MIN;
         loop {
-            let page = self.factor_store.scan_accepted_expr_page(
-                study_id,
+            let page = self.factor_store.scan_accepted_expr_page_in_range(
+                mining_range_id,
                 after_id,
                 ACCEPTED_SCAN_PAGE,
             )?;
@@ -704,23 +704,35 @@ impl<'a> MineOrchestrator<'a> {
             llm.batch_size,
             llm.extra_prompt.as_deref(),
             &coverage,
-            &self.crowded_list(study_id)?,
-            &self.avoid_list(study_id)?,
+            &self.crowded_list(mining_range_id)?,
+            &self.avoid_list(mining_range_id)?,
         ))
     }
 
+    fn resolve_range(&self, id: i64) -> Result<MiningRangeRecord, LlmError> {
+        Ok(self.factor_store.get_mining_range(&id.to_string())?.range)
+    }
+
     pub fn build_dry_run_prompt(&self) -> Result<(String, String), LlmError> {
-        let study = self
-            .factor_store
-            .resolve_study(self.study_id.map(|id| id.to_string()).as_deref())?;
+        let range_id = self
+            .mining_range_id
+            .ok_or_else(|| LlmError::Config("mining_range_id is required".into()))?;
+        let range = self.resolve_range(range_id)?;
+        let market = range
+            .market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| LlmError::Config(e.to_string()))?;
+        let bar_interval = range.bar_interval.parse::<qsuite_core::BarInterval>().ok();
         Ok((
-            build_system_prompt(
+            crate::prompt::build_system_prompt_for_market(
                 &self.config.llm,
                 &self.config.complexity_gate,
                 &self.config.window_probe,
-                &self.config.eval.universe,
+                market,
+                &range.universe,
+                bar_interval,
             ),
-            self.opening_prompt(study.id)?,
+            self.opening_prompt(range.id)?,
         ))
     }
 
@@ -744,41 +756,44 @@ impl<'a> MineOrchestrator<'a> {
         let existing = resume_run_id
             .map(|id| store.get_mining_run(id))
             .transpose()?;
-        let previous = existing.as_ref().map(|run| run.study_id);
+        let previous = existing.as_ref().map(|run| run.mining_range_id);
         if self
-            .study_id
+            .mining_range_id
             .zip(previous)
             .is_some_and(|(selected, original)| selected != original)
         {
             return Err(LlmError::Config(
-                "resume_run_id belongs to a different study".into(),
+                "resume_run_id belongs to a different mining range".into(),
             ));
         }
-        let target = self.study_id.or(previous).map(|id| id.to_string());
-        let study = store.resolve_study(target.as_deref())?;
-        if !study.is_phase_active(PhaseKind::FactorMining) {
-            return Err(FactorStoreError::StudyBoundaryViolation(format!(
-                "factor_mining is not active in study {:?}",
-                study.name
+        let range_id = self
+            .mining_range_id
+            .or(previous)
+            .ok_or_else(|| LlmError::Config("mining_range_id is required".into()))?;
+        let range = self.resolve_range(range_id)?;
+        if range.status != MiningRangeStatus::Active {
+            return Err(FactorStoreError::Conflict(format!(
+                "mining range {:?} is archived and read-only",
+                range.name
             ))
             .into());
         }
-        if let Some(seg_end) = &study
-            .current_segment()
-            .expect("validated current segment")
-            .end_date
-            && !self
-                .config
-                .eval
-                .end_date
-                .as_deref()
-                .is_some_and(|end| end <= seg_end.as_str())
+        if let Some(end) = self.config.eval.end_date.as_deref()
+            && end > range.end_date.as_str()
         {
-            return Err(FactorStoreError::StudyBoundaryViolation(format!(
-                "eval.end_date exceeds active segment end_date {seg_end}"
+            return Err(FactorStoreError::InvalidInput(format!(
+                "eval.end_date {end} exceeds mining range end_date {}",
+                range.end_date
             ))
             .into());
         }
+        self.config.eval.start_date = range.start_date.clone();
+        self.config.eval.end_date = Some(range.end_date.clone());
+        self.config.eval.universe = range.universe.clone();
+        self.config.eval.benchmark = Some(range.benchmark.clone());
+        self.config.eval.min_list_days = range.min_list_days;
+        self.config.eval.neutralize = Some(range.neutralize.clone());
+        self.config.eval.exec_price = range.exec_price.clone();
         self.config.validate()?;
         let mut backend = self.backend.borrow_mut();
         #[cfg(any(test, feature = "test-support"))]
@@ -788,8 +803,8 @@ impl<'a> MineOrchestrator<'a> {
         let config_hash = self.config.config_hash();
         let mut run = match existing {
             Some(run) => run,
-            None => store.create_mining_run_in_study(
-                study.id,
+            None => store.create_mining_run_in_range(
+                range.id,
                 CreateMiningRunInput {
                     model: &self.config.llm.model,
                     endpoint: &self.config.llm.endpoint,
@@ -869,12 +884,12 @@ impl<'a> MineOrchestrator<'a> {
                 }
             };
             let mut session = MiningSession {
-                study_id: study.id,
-                segment_seq: study.current_segment_seq,
+                mining_range_id: range.id,
+                market: range.market.clone(),
                 perf: RoundPerf::default(),
                 backend: compute,
                 stop: &self.stop_flag,
-                seen_generation: store.study_accepted_generation(study.id)?,
+                seen_generation: store.range_accepted_generation(range.id)?,
                 accepted_meta: BTreeMap::new(),
                 screen_lib: MiningScreenLibrary::default(),
                 portfolios: Default::default(),
@@ -922,7 +937,7 @@ impl<'a> MineOrchestrator<'a> {
                                 .map(str::trim)
                                 .filter(|name| !name.is_empty())
                                 .map(str::to_owned),
-                            outcome: legacy_feedback(study.id, store, &attempt, &diagnostic)?,
+                            outcome: legacy_feedback(range.id, store, &attempt, &diagnostic)?,
                         },
                     };
                     round.feedback.push(feedback);
@@ -937,7 +952,7 @@ impl<'a> MineOrchestrator<'a> {
             let mut save_opening = persisted_opening.is_none();
             let opening = match persisted_opening {
                 Some(opening) => opening,
-                None => self.opening_prompt(study.id)?,
+                None => self.opening_prompt(range.id)?,
             };
             let batch_size = llm.batch_size;
             let system = build_system_prompt(
@@ -1164,7 +1179,8 @@ impl<'a> MineOrchestrator<'a> {
                     Ok(Precheck::Ready(pending)) => Some(&pending.checked),
                     _ => None,
                 });
-                session.hashes = lookup_history(store, session.study_id, checked, auto_flip)?;
+                session.hashes =
+                    lookup_history(store, session.mining_range_id, checked, auto_flip)?;
                 for (_, _, stage) in &mut staged {
                     if let Ok(Precheck::Ready(pending)) = stage
                         && let Some(&existing) =
@@ -1188,7 +1204,7 @@ impl<'a> MineOrchestrator<'a> {
                 let wait_ms = elapsed_ms(admission);
                 let mut context_error = if let Some(days) = warmup {
                     let max_accepted_warmup = timed(&mut round.timing.ctx_ms, || {
-                        store.max_accepted_expr_warmup_in_study(session.study_id)
+                        store.max_accepted_expr_warmup_in_range(session.mining_range_id)
                     });
                     match max_accepted_warmup {
                         Ok(hist_days) => {
@@ -1550,7 +1566,7 @@ impl<'a> MineOrchestrator<'a> {
         let tx_outcome = loop {
             let dedup_start = Instant::now();
             if let Some(raw_fp) = &fingerprint {
-                let live_gen = store.study_accepted_generation(session.study_id)?;
+                let live_gen = store.range_accepted_generation(session.mining_range_id)?;
                 if live_gen != session.seen_generation {
                     let prev_ids: BTreeMap<i64, String> = session
                         .accepted_meta
@@ -1562,7 +1578,7 @@ impl<'a> MineOrchestrator<'a> {
                     // Re-check canonical hash dup if another writer inserted the exact factor.
                     let rechecked_hashes = lookup_history(
                         store,
-                        session.study_id,
+                        session.mining_range_id,
                         std::iter::once(&checked),
                         self.config.quality_gate.auto_flip_sign,
                     )?;
@@ -1669,15 +1685,16 @@ impl<'a> MineOrchestrator<'a> {
             let persist = accept_now
                 || (reserve_now
                     && !store
-                        .lookup_canonical_history_in_study(
-                            session.study_id,
+                        .lookup_canonical_history_in_range(
+                            session.mining_range_id,
                             &[&checked.canonical_hash],
                         )?
                         .values()
                         .flatten()
                         .any(|entry| entry.factor_id.is_some()));
             let old_expr = if !accept_now && let Some((old, _)) = conflict {
-                let map = store.load_factor_exprs_by_ids(session.study_id, &[old])?;
+                let map =
+                    store.load_factor_exprs_by_ids_in_range(session.mining_range_id, &[old])?;
                 map.get(&old).cloned().unwrap_or_default()
             } else {
                 String::new()
@@ -1689,29 +1706,34 @@ impl<'a> MineOrchestrator<'a> {
             let tx_res = store.write_tx(
                 |tx| -> std::result::Result<AtomicProcessOutcome, FactorStoreError> {
                     if check_gen {
-                        let study = FactorStore::get_study_in(tx, session.study_id)?;
-                        if !study.is_phase_active(PhaseKind::FactorMining)
-                            || study.current_segment_seq != session.segment_seq
-                        {
+                        let range = FactorStore::resolve_mining_range_in(
+                            tx,
+                            &session.mining_range_id.to_string(),
+                        )?;
+                        if range.status != MiningRangeStatus::Active {
                             return Err(FactorStoreError::StudyBoundaryViolation(
-                                "factor_mining phase is no longer active".into(),
+                                "mining range is no longer active".into(),
                             ));
                         }
                         let tx_gen =
-                            FactorStore::study_accepted_generation_in(tx, session.study_id)?;
+                            FactorStore::range_accepted_generation_in(tx, session.mining_range_id)?;
                         if tx_gen != expected_gen {
                             return Ok(AtomicProcessOutcome::GenerationMismatch);
                         }
                         if let Some((old, _)) = conflict
-                            && !FactorStore::is_factor_accepted_in(tx, session.study_id, old)?
+                            && !FactorStore::is_factor_accepted_in_range(
+                                tx,
+                                session.mining_range_id,
+                                old,
+                            )?
                         {
                             return Ok(AtomicProcessOutcome::GenerationMismatch);
                         }
                     }
                     let factor_id = if persist {
-                        match FactorStore::create_factor_in_study_in(
+                        match FactorStore::create_global_factor_in(
                             tx,
-                            session.study_id,
+                            &session.market,
                             CreateFactorInput {
                                 expr_toml: &expr_toml,
                                 name: None,
@@ -1720,14 +1742,19 @@ impl<'a> MineOrchestrator<'a> {
                                 source: FactorSource::Llm,
                                 source_model: Some(&self.config.llm.model),
                             },
+                            Some(session.mining_range_id),
+                            false,
                         ) {
                             Ok(created) => {
-                                FactorStore::save_factor_eval_in_study_in(
+                                FactorStore::save_factor_eval_in_range_in(
                                     tx,
-                                    session.study_id,
-                                    Some(session.segment_seq),
+                                    session.mining_range_id,
                                     &created.id.to_string(),
                                     &report,
+                                    true,
+                                    MiningRangeFactorStatus::Rejected,
+                                    MiningRangeFactorOrigin::Llm,
+                                    false,
                                 )?;
                                 Some(created.id)
                             }
@@ -1735,9 +1762,9 @@ impl<'a> MineOrchestrator<'a> {
                                 existing_id,
                                 expr_hash,
                             }) => {
-                                let existing = FactorStore::get_factor_in_study_in(
+                                let existing = FactorStore::get_factor_in_range_in(
                                     tx,
-                                    Some(session.study_id),
+                                    session.mining_range_id,
                                     &existing_id.to_string(),
                                 )?;
                                 let rejected = RejectedCandidate::duplicate(
@@ -1808,18 +1835,18 @@ impl<'a> MineOrchestrator<'a> {
                             )?;
                             let accepted = finalize_factor_status_in(
                                 tx,
-                                session.study_id,
+                                session.mining_range_id,
                                 id,
-                                FactorStatus::Accepted,
+                                MiningRangeFactorStatus::Accepted,
                                 None,
                                 candidate.name.as_deref(),
                             )?;
                             if let Some((old, _)) = conflict {
                                 set_status_in(
                                     tx,
-                                    session.study_id,
+                                    session.mining_range_id,
                                     old,
-                                    FactorStatus::Rejected,
+                                    MiningRangeFactorStatus::Rejected,
                                     Some(&format!("replaced by #{id}")),
                                 )?;
                                 replaced_expr = true;
@@ -1835,9 +1862,9 @@ impl<'a> MineOrchestrator<'a> {
                             if let Some(id) = factor_id {
                                 finalize_factor_status_in(
                                     tx,
-                                    session.study_id,
+                                    session.mining_range_id,
                                     id,
-                                    FactorStatus::Rejected,
+                                    MiningRangeFactorStatus::Rejected,
                                     Some(&format!("dup of #{old} (corr={corr:.3})")),
                                     candidate.name.as_deref(),
                                 )?;
@@ -1854,9 +1881,9 @@ impl<'a> MineOrchestrator<'a> {
                             if let Some(id) = factor_id {
                                 finalize_factor_status_in(
                                     tx,
-                                    session.study_id,
+                                    session.mining_range_id,
                                     id,
-                                    FactorStatus::Rejected,
+                                    MiningRangeFactorStatus::Rejected,
                                     None,
                                     candidate.name.as_deref(),
                                 )?;
@@ -1903,7 +1930,7 @@ impl<'a> MineOrchestrator<'a> {
                         },
                     )?;
                     let committed_gen =
-                        FactorStore::study_accepted_generation_in(tx, session.study_id)?;
+                        FactorStore::range_accepted_generation_in(tx, session.mining_range_id)?;
                     Ok(AtomicProcessOutcome::Committed {
                         outcome,
                         factor_id,
@@ -2162,7 +2189,7 @@ impl MineOrchestrator<'_> {
             .flat_map(|g| g.variants.iter().map(|(_, p)| &p.checked));
         session.hashes.extend(lookup_history(
             self.factor_store,
-            session.study_id,
+            session.mining_range_id,
             variants,
             quality.auto_flip_sign,
         )?);
@@ -2232,14 +2259,14 @@ impl MiningSession<'_> {
         let start = Instant::now();
         let meta = self.context().clone();
         let (target_gen, accepted_meta, missing_ids) = loop {
-            let generation = store.study_accepted_generation(self.study_id)?;
+            let generation = store.range_accepted_generation(self.mining_range_id)?;
             let mut accepted_meta = BTreeMap::<i64, (String, usize)>::new();
             let mut missing_ids = Vec::<i64>::new();
             let mut after_id = i64::MIN;
             let mut restarted = false;
             loop {
-                let page = store.list_accepted_expr_fingerprint_meta_page(
-                    self.study_id,
+                let page = store.list_accepted_expr_fingerprint_meta_page_in_range(
+                    self.mining_range_id,
                     &meta.fp_config_hash,
                     meta.expected_dims,
                     after_id,
@@ -2257,7 +2284,7 @@ impl MiningSession<'_> {
                         None => missing_ids.push(row.factor_id),
                     }
                 }
-                if store.study_accepted_generation(self.study_id)? != generation {
+                if store.range_accepted_generation(self.mining_range_id)? != generation {
                     restarted = true;
                     break;
                 }
@@ -2275,7 +2302,8 @@ impl MiningSession<'_> {
         self.perf.dedup.fingerprint_read_ms += elapsed_ms(start);
         let mut accepted_meta = accepted_meta;
         if !missing_ids.is_empty() {
-            let exprs = store.load_factor_exprs_by_ids(self.study_id, &missing_ids)?;
+            let exprs =
+                store.load_factor_exprs_by_ids_in_range(self.mining_range_id, &missing_ids)?;
             let missing_items: Vec<(i64, String)> = missing_ids
                 .iter()
                 .filter_map(|id| exprs.get(id).map(|e| (*id, e.clone())))
@@ -2570,7 +2598,7 @@ impl MiningSession<'_> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let expr_map = store.load_factor_exprs_by_ids(self.study_id, &needed)?;
+        let expr_map = store.load_factor_exprs_by_ids_in_range(self.mining_range_id, &needed)?;
         let historical_factors: Vec<(i64, String)> = needed
             .into_iter()
             .filter_map(|id| expr_map.get(&id).map(|e| (id, e.clone())))
@@ -2649,7 +2677,7 @@ impl MiningSession<'_> {
         {
             let provider = MiningShardProvider::new(store, &meta, &plan, &self.screen_lib);
             let req = LogicalScreenRequest {
-                domain: format!("mining:{}:{}", self.study_id, meta.panel_scope),
+                domain: format!("mining:{}:{}", self.mining_range_id, meta.panel_scope),
                 snapshot_ref: None,
                 fp_config_hash: meta.fp_config_hash.clone(),
                 expected_dims: Some(meta.expected_dims),
@@ -2759,7 +2787,7 @@ impl MiningSession<'_> {
         {
             let provider = RecheckShardProvider::new(store, &meta, delta_ids);
             let req = LogicalScreenRequest {
-                domain: format!("mining-recheck:{}", self.study_id),
+                domain: format!("mining-recheck:{}", self.mining_range_id),
                 snapshot_ref: None,
                 fp_config_hash: meta.fp_config_hash.clone(),
                 expected_dims: Some(meta.expected_dims),
@@ -2862,54 +2890,47 @@ fn save_run(store: &FactorStore, run: &MiningRunRecord, usage: TokenUsage) -> Re
 
 fn set_status_in(
     tx: &rusqlite::Transaction<'_>,
-    study_id: i64,
+    mining_range_id: i64,
     id: i64,
-    new_status: FactorStatus,
+    new_status: MiningRangeFactorStatus,
     status_note: Option<&str>,
 ) -> std::result::Result<FactorRecord, FactorStoreError> {
-    FactorStore::update_factor_status_in_study_in(
+    FactorStore::update_mining_range_factor_status_in(
         tx,
-        study_id,
-        UpdateStatusInput {
-            target: &id.to_string(),
-            new_status,
-            status_note,
-            name: None,
-            description: None,
-        },
+        mining_range_id,
+        id,
+        new_status,
+        status_note,
+        None,
     )
 }
 
 fn finalize_factor_status_in(
     tx: &rusqlite::Transaction<'_>,
-    study_id: i64,
+    mining_range_id: i64,
     id: i64,
-    new_status: FactorStatus,
+    new_status: MiningRangeFactorStatus,
     status_note: Option<&str>,
     proposed_name: Option<&str>,
 ) -> std::result::Result<FactorRecord, FactorStoreError> {
-    let target = id.to_string();
     if let Some(name) = proposed_name.filter(|name| validate_factor_name(name).is_ok()) {
         let names =
             std::iter::once(name.to_owned()).chain((2_usize..).map(|n| format!("{name}_{n}")));
         for name in names {
-            match FactorStore::update_factor_status_in_study_in(
+            match FactorStore::update_mining_range_factor_status_in(
                 tx,
-                study_id,
-                UpdateStatusInput {
-                    target: &target,
-                    new_status,
-                    status_note,
-                    name: Some(&name),
-                    description: None,
-                },
+                mining_range_id,
+                id,
+                new_status,
+                status_note,
+                Some(&name),
             ) {
                 Err(FactorStoreError::DuplicateName { .. }) => continue,
                 result => return result,
             }
         }
     }
-    set_status_in(tx, study_id, id, new_status, status_note)
+    set_status_in(tx, mining_range_id, id, new_status, status_note)
 }
 
 #[cfg(test)]

@@ -767,6 +767,38 @@ impl FactorStore {
         Ok((study, models))
     }
 
+    pub fn pending_gru_evaluations(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+    ) -> Result<(StudyRecord, Vec<(FactorRecord, FactorGruSpec)>)> {
+        let conn = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| FactorStoreError::StudyNotFound(study_id.to_string()))?;
+        let db = conn.unchecked_transaction()?;
+        let study = load_study(&db, Some(study_id))?;
+        eval::check_seq(&study, segment_seq)?;
+        let ids = db
+            .prepare(
+                "SELECT f.id FROM study_factors sf
+                 JOIN factors f ON f.id = sf.factor_id
+                 JOIN factor_gru_specs g ON g.factor_id = f.id
+                 WHERE sf.study_id=?1 AND sf.status='accepted'
+                   AND f.kind='gru' AND g.factor_set_id IS NOT NULL
+                   AND NOT EXISTS(
+                       SELECT 1 FROM study_segment_evals
+                       WHERE study_id=?1 AND factor_id=f.id AND segment_seq=?2
+                   ) ORDER BY f.id",
+            )?
+            .query_map(params![study_id, segment_seq], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let models = ids
+            .into_iter()
+            .map(|id| Ok((record(&db, study_id, id)?, gru::load_spec(&db, id)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((study, models))
+    }
+
     pub fn get_segment_eval_task(&self, task_id: i64) -> Result<SegmentEvalTaskRecord> {
         let conn = self
             .open_ro_if_exists()?

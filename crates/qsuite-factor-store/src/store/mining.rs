@@ -7,7 +7,7 @@ controlled_enum!(MiningOutcome, "snake_case", ParseError => "parse_error", TypeE
 controlled_enum!(MiningMessageRole, "lowercase", System => "system", User => "user", Assistant => "assistant");
 mining_record! {
     MiningRunRecord, status: MiningRunStatus,
-    id: i64, study_id:i64, model: String, endpoint: String, config_hash: String, config_toml: String,
+    id: i64, mining_range_id: i64, model: String, endpoint: String, config_hash: String, config_toml: String,
     rounds_completed: usize, total_generated: usize, total_accepted: usize,
     prompt_tokens: u64, completion_tokens: u64, started_at: String, updated_at: String,
 }
@@ -113,23 +113,20 @@ pub struct CreateMiningMessageInput<'a> {
 }
 
 impl FactorStore {
-    pub fn create_mining_run(&self, input: CreateMiningRunInput<'_>) -> Result<MiningRunRecord> {
-        self.create_mining_run_in_study(self.resolve_study(None)?.id, input)
-    }
-    pub fn create_mining_run_in_study(
+    pub fn create_mining_run_in_range(
         &self,
-        study_id: i64,
+        mining_range_id: i64,
         input: CreateMiningRunInput<'_>,
     ) -> Result<MiningRunRecord> {
         self.write_tx(|tx| {
-            require_phase(&load_study(tx, Some(study_id))?, PhaseKind::FactorMining)?;
-            let run=tx.query_row(
-                "INSERT INTO mining_runs (model,endpoint,config_hash,config_toml,status,started_at,updated_at,study_id)
+            let range = mining_ranges::load_mining_range(tx, mining_range_id)?;
+            mining_ranges::require_active_range(&range)?;
+            let run = tx.query_row(
+                "INSERT INTO mining_runs (model,endpoint,config_hash,config_toml,status,started_at,updated_at,mining_range_id)
                  VALUES (?1,?2,?3,?4,'running',?5,?5,?6) RETURNING *",
-                params![input.model, input.endpoint, input.config_hash, input.config_toml, now(),study_id],
+                params![input.model, input.endpoint, input.config_hash, input.config_toml, now(), mining_range_id],
                 MiningRunRecord::read,
             )?;
-
             Ok(run)
         })
     }
@@ -319,18 +316,9 @@ impl FactorStore {
         Ok((messages, max_seq.max(0) as usize))
     }
 
-    pub fn list_recent_mining_attempts(
+    pub fn list_recent_mining_attempts_in_range(
         &self,
-        limit_rounds: usize,
-    ) -> Result<Vec<MiningAttemptRecord>> {
-        let Some(study_id) = self.default_id_if_any()? else {
-            return Ok(Vec::new());
-        };
-        self.list_recent_mining_attempts_in_study(study_id, limit_rounds)
-    }
-    pub fn list_recent_mining_attempts_in_study(
-        &self,
-        study_id: i64,
+        mining_range_id: i64,
         limit_rounds: usize,
     ) -> Result<Vec<MiningAttemptRecord>> {
         if limit_rounds == 0 {
@@ -341,27 +329,24 @@ impl FactorStore {
         };
         let mut stmt = conn.prepare(
             "WITH recent_rounds AS (
-                 SELECT run_id, round_no, MAX(ma.id) AS last_id FROM mining_attempts ma JOIN mining_runs mr ON mr.id=ma.run_id WHERE mr.study_id=?2
+                 SELECT run_id, round_no, MAX(ma.id) AS last_id
+                 FROM mining_attempts ma
+                 JOIN mining_runs mr ON mr.id = ma.run_id
+                 WHERE mr.mining_range_id = ?2
                  GROUP BY run_id, round_no ORDER BY last_id DESC LIMIT ?1
              )
              SELECT ma.* FROM recent_rounds rr JOIN mining_attempts ma USING (run_id, round_no)
-             ORDER BY rr.last_id ASC, ma.candidate_index ASC, ma.id ASC"
+             ORDER BY rr.last_id ASC, ma.candidate_index ASC, ma.id ASC",
         )?;
         let limit = i64::try_from(limit_rounds).unwrap_or(i64::MAX);
         Ok(stmt
-            .query_map([limit, study_id], MiningAttemptRecord::read)?
+            .query_map([limit, mining_range_id], MiningAttemptRecord::read)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn list_crowded_accepted_factors(&self, limit: usize) -> Result<Vec<CrowdedFactorEntry>> {
-        let Some(study_id) = self.default_id_if_any()? else {
-            return Ok(Vec::new());
-        };
-        self.list_crowded_accepted_factors_in_study(study_id, limit)
-    }
-    pub fn list_crowded_accepted_factors_in_study(
+    pub fn list_crowded_accepted_factors_in_range(
         &self,
-        study_id: i64,
+        mining_range_id: i64,
         limit: usize,
     ) -> Result<Vec<CrowdedFactorEntry>> {
         if limit == 0 {
@@ -374,15 +359,15 @@ impl FactorStore {
             "SELECT f.id, f.expr_toml, COUNT(ma.id) AS blocked_count
              FROM mining_attempts ma
              JOIN factors f ON f.id = CAST(json_extract(ma.diagnostic_json, '$.detail.conflict_id') AS INTEGER)
-             JOIN mining_runs mr ON mr.id=ma.run_id AND mr.study_id=?2
- JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?2
- WHERE ma.outcome='too_correlated' AND sf.status='accepted' AND f.kind='expr'
+             JOIN mining_runs mr ON mr.id = ma.run_id AND mr.mining_range_id = ?2
+             JOIN mining_range_factors rf ON rf.factor_id = f.id AND rf.range_id = ?2
+             WHERE ma.outcome = 'too_correlated' AND rf.status = 'accepted' AND f.kind = 'expr'
              GROUP BY f.id
              ORDER BY blocked_count DESC, f.id DESC
              LIMIT ?1"
         )?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let entries = stmt.query_map([limit, study_id], |row| {
+        let entries = stmt.query_map([limit, mining_range_id], |row| {
             Ok(CrowdedFactorEntry {
                 factor_id: row.get(0)?,
                 expr_toml: row.get(1)?,
@@ -392,15 +377,9 @@ impl FactorStore {
         Ok(entries.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn list_frequent_rejected_factors(&self, limit: usize) -> Result<Vec<RejectedAvoidEntry>> {
-        let Some(study_id) = self.default_id_if_any()? else {
-            return Ok(Vec::new());
-        };
-        self.list_frequent_rejected_factors_in_study(study_id, limit)
-    }
-    pub fn list_frequent_rejected_factors_in_study(
+    pub fn list_frequent_rejected_factors_in_range(
         &self,
-        study_id: i64,
+        mining_range_id: i64,
         limit: usize,
     ) -> Result<Vec<RejectedAvoidEntry>> {
         if limit == 0 {
@@ -412,34 +391,37 @@ impl FactorStore {
         let mut stmt = conn.prepare(
             "WITH duplicates AS (
                 SELECT COALESCE(canonical_hash, expr_hash) AS hash, COUNT(*) AS n
-                FROM mining_attempts ma JOIN mining_runs mr ON mr.id=ma.run_id WHERE mr.study_id=?1 AND ma.outcome='hash_dup' GROUP BY hash
+                FROM mining_attempts ma JOIN mining_runs mr ON mr.id = ma.run_id
+                WHERE mr.mining_range_id = ?1 AND ma.outcome = 'hash_dup' GROUP BY hash
              ), suppressed AS (
-                SELECT MAX(ma.id) AS id FROM mining_attempts ma JOIN mining_runs mr ON mr.id=ma.run_id
-                WHERE mr.study_id=?1 AND ma.factor_id IS NULL AND outcome IN ('quality_failed', 'too_correlated')
+                SELECT MAX(ma.id) AS id FROM mining_attempts ma JOIN mining_runs mr ON mr.id = ma.run_id
+                WHERE mr.mining_range_id = ?1 AND ma.factor_id IS NULL AND outcome IN ('quality_failed', 'too_correlated')
                 GROUP BY COALESCE(canonical_hash, expr_hash, raw_expr_toml)
              )
              SELECT f.id AS id, f.expr_toml,
-                    COALESCE(d.n, 0) + COUNT(CASE WHEN ma.outcome='hash_dup'
+                    COALESCE(d.n, 0) + COUNT(CASE WHEN ma.outcome = 'hash_dup'
                         AND (ma.canonical_hash IS NULL OR ma.canonical_hash IS NOT f.canonical_hash)
                         THEN 1 END) AS dup_count,
                     COALESCE(MAX(CASE WHEN ma.outcome IN ('quality_failed', 'too_correlated')
                                       THEN ma.outcome END), 'rejected') AS reason
-             FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
-             LEFT JOIN mining_attempts ma ON ma.factor_id=f.id AND ma.run_id IN (SELECT id FROM mining_runs WHERE study_id=?1)
+             FROM factors f JOIN mining_range_factors rf ON rf.factor_id = f.id
+             LEFT JOIN mining_attempts ma ON ma.factor_id = f.id AND ma.run_id IN (SELECT id FROM mining_runs WHERE mining_range_id = ?1)
              LEFT JOIN duplicates d ON d.hash = f.canonical_hash
-             WHERE sf.study_id=?1 AND sf.origin='mined' AND sf.status='rejected'
+             WHERE rf.range_id = ?1 AND rf.origin = 'llm' AND rf.status = 'rejected'
              GROUP BY f.id
              UNION ALL
              SELECT ma.id, ma.raw_expr_toml, COALESCE(d.n, 0), ma.outcome
-             FROM suppressed s JOIN mining_attempts ma ON ma.id=s.id
-             LEFT JOIN duplicates d ON d.hash=COALESCE(ma.canonical_hash, ma.expr_hash)
-             WHERE NOT EXISTS (SELECT 1 FROM factors f JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?1
-                 WHERE f.canonical_hash=COALESCE(ma.canonical_hash, ma.expr_hash)
-                    OR (f.canonical_hash IS NULL AND f.expr_hash=COALESCE(ma.canonical_hash, ma.expr_hash)))
+             FROM suppressed s JOIN mining_attempts ma ON ma.id = s.id
+             LEFT JOIN duplicates d ON d.hash = COALESCE(ma.canonical_hash, ma.expr_hash)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM factors f JOIN mining_range_factors rf ON rf.factor_id = f.id AND rf.range_id = ?1
+                 WHERE f.canonical_hash = COALESCE(ma.canonical_hash, ma.expr_hash)
+                    OR (f.canonical_hash IS NULL AND f.expr_hash = COALESCE(ma.canonical_hash, ma.expr_hash))
+             )
              ORDER BY dup_count DESC, id DESC LIMIT ?2"
         )?;
         let fetch_limit = i64::try_from(limit.saturating_mul(8).max(200)).unwrap_or(i64::MAX);
-        let entries = stmt.query_map([study_id, fetch_limit], |row| {
+        let entries = stmt.query_map([mining_range_id, fetch_limit], |row| {
             Ok(RejectedAvoidEntry {
                 factor_id: row.get(0)?,
                 expr_toml: row.get(1)?,
@@ -481,19 +463,9 @@ pub struct CanonicalHistoryEntry {
 }
 
 impl FactorStore {
-    pub fn lookup_canonical_history(
+    pub fn lookup_canonical_history_in_range(
         &self,
-        canonical_hashes: &[&str],
-    ) -> Result<std::collections::HashMap<String, Vec<CanonicalHistoryEntry>>> {
-        if self.open_ro_if_exists()?.is_none() {
-            return Ok(std::collections::HashMap::new());
-        }
-        self.lookup_canonical_history_in_study(self.resolve_study(None)?.id, canonical_hashes)
-    }
-
-    pub fn lookup_canonical_history_in_study(
-        &self,
-        study_id: i64,
+        mining_range_id: i64,
         canonical_hashes: &[&str],
     ) -> Result<std::collections::HashMap<String, Vec<CanonicalHistoryEntry>>> {
         let mut found = std::collections::HashMap::<String, Vec<CanonicalHistoryEntry>>::new();
@@ -509,16 +481,16 @@ impl FactorStore {
         for chunk in hashes.chunks(900) {
             let params = || {
                 rusqlite::params_from_iter(
-                    std::iter::once(&study_id as &dyn rusqlite::ToSql)
+                    std::iter::once(&mining_range_id as &dyn rusqlite::ToSql)
                         .chain(chunk.iter().map(|hash| hash as &dyn rusqlite::ToSql)),
                 )
             };
             let placeholders = vec!["?"; chunk.len()].join(",");
             let mut stmt = conn.prepare(&format!(
-                "SELECT f.canonical_hash, f.id, sf.status, f.expr_hash, f.expr_toml
-                 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-                 WHERE sf.study_id=? AND f.kind='expr' AND f.canonical_hash IN ({placeholders})
-                 ORDER BY (sf.status='accepted') DESC, (f.source='manual') DESC, f.id ASC"
+                "SELECT f.canonical_hash, f.id, rf.status, f.expr_hash, f.expr_toml
+                 FROM mining_range_factors rf JOIN factors f ON f.id = rf.factor_id
+                 WHERE rf.range_id = ? AND f.kind = 'expr' AND f.canonical_hash IN ({placeholders})
+                 ORDER BY (rf.status = 'accepted') DESC, (f.source = 'manual') DESC, f.id ASC"
             ))?;
             let mut rows = stmt.query(params())?;
             while let Some(row) = rows.next()? {
@@ -533,10 +505,13 @@ impl FactorStore {
                     });
             }
             let mut stmt = conn.prepare(&format!(
-                "SELECT ma.canonical_hash, ma.expr_hash, ma.raw_expr_toml FROM mining_attempts ma
-                 JOIN mining_runs mr ON mr.id=ma.run_id
-                 WHERE mr.study_id=? AND ma.factor_id IS NULL AND ma.outcome IN ('quality_failed','too_correlated')
-                 AND ma.canonical_hash IN ({placeholders}) ORDER BY ma.id ASC"
+                "SELECT ma.canonical_hash, ma.expr_hash, ma.raw_expr_toml
+                 FROM mining_attempts ma
+                 JOIN mining_runs mr ON mr.id = ma.run_id
+                 WHERE mr.mining_range_id = ? AND ma.factor_id IS NULL
+                   AND ma.outcome IN ('quality_failed', 'too_correlated')
+                   AND ma.canonical_hash IN ({placeholders})
+                 ORDER BY ma.id ASC"
             ))?;
             let mut rows = stmt.query(params())?;
             while let Some(row) = rows.next()? {

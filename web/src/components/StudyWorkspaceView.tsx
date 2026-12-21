@@ -15,7 +15,6 @@ import NewCombineModal from './NewCombineModal';
 import type { CombineModalDraft } from './combine';
 import type { StudyCombineRunRecord } from '../api/types';
 import { useStudyLabels } from './studyLabels';
-import JobsView from './JobsView';
 import FactorsView from './FactorsView';
 import StudySeedsView, { isActiveSyncRun } from './StudySeedsView';
 import StudyBacktestsView from './StudyBacktestsView';
@@ -54,8 +53,10 @@ function Overview({ detail, canSync, syncBusy, hasActiveSync, onSync, onVoid }: 
     {canSync && (
       <div className="toolbar">
         <span className="muted">
-          课题原料池 <span className="mono">{detail.evaluated_expr_count}</span> 个已评测公式因子（已采纳 <span className="mono">{detail.accepted_expr_count}</span> 项）
-          {detail.pending_sync_count > 0 && <> · 全局库待同步 <span className="mono">{detail.pending_sync_count}</span> 项</>}
+          课题原料池 <span className="mono">{detail.evaluated_expr_count}</span> 个公式因子
+          {(detail.accepted_gru_count ?? 0) > 0 && <> · <span className="mono">{detail.accepted_gru_count}</span> 个纯行情 GRU</>}
+          {detail.pending_sync_count > 0 && <> · 待同步 <span className="mono">+{detail.pending_sync_count}</span></>}
+          {(detail.firewall_blocked_count ?? 0) > 0 && <> · 时间防火墙已过滤 <span className="mono">{detail.firewall_blocked_count}</span> 项</>}
         </span>
         <button type="button" className="button primary" disabled={syncBusy || hasActiveSync} onClick={onSync}>
           {hasActiveSync ? '正在同步…' : syncBusy ? '启动中…' : detail.pending_sync_count > 0 ? `同步全局因子 (+${detail.pending_sync_count})` : '同步全局因子'}
@@ -125,9 +126,9 @@ function AdvanceStudyDialog({ detail, action, current, next, onClose, onSuccess 
       </>}
       {action === 'voided' && (
         <p>
-          作废「{detail.study.name}」将异步取消受影响的在途任务
+          作废「{detail.study.name}」将异步取消受影响的课题在途任务
           {affectedSummary ? `（${affectedSummary}）` : '（当前无活跃任务）'}
-          。此操作不可撤销。
+          ，全局挖掘任务不受影响。此操作不可撤销。
         </p>
       )}
       {action === 'completed' && <p>完成后「{current.name}」将定版，课题转为只读。</p>}
@@ -156,8 +157,8 @@ interface Props {
   refreshStatus: () => void;
 }
 
-export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChange, onJobTabChange,
-  onFactorTabChange, status, pending, openMaintenance, notify, refreshStatus, openLibrary, onCompare }: Props) {
+export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChange,
+  onFactorTabChange, notify, refreshStatus, openLibrary, onCompare }: Props) {
   const [draft, setDraft] = useState<CombineModalDraft>();
   const [submitted, setSubmitted] = useState<StudyCombineRunRecord>();
   const [openModel, setOpenModel] = useState<number>();
@@ -241,11 +242,9 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   const current = study.segments.find((s) => s.seq === study.current_segment_seq)!;
   const next = study.segments.find((s) => s.seq === current.seq + 1);
   const active = study.status === 'active';
-  const hasMiningPhase = phaseSeq(study, 'factor_mining') != null;
-  const canCreate = active && phaseSeq(study, 'factor_mining') === current.seq;
+  const hasScreeningPhase = phaseSeq(study, 'factor_screening') != null;
   const canSync = canSyncStudyFactors(study);
-
-  const canManageSets = active && current.seq <= Math.max(phaseSeq(study, 'factor_mining') ?? 0, phaseSeq(study, 'factor_combine') ?? 0);
+  const canManageSets = active && phaseSeq(study, 'factor_screening') === current.seq;
   const combineUnlocked = (phaseSeq(study, 'factor_combine') ?? Infinity) <= current.seq;
   const canCombine = active && phaseSeq(study, 'factor_combine') === current.seq;
   const combineProps = { study, canCombine, notify, onCreate: setDraft, onMutated: query.retry };
@@ -270,7 +269,7 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
       seedQuery.retry();
       query.retry();
       refreshStatus();
-      if (openSyncTab && hasMiningPhase) onSubviewChange('mining-seeds');
+      if (openSyncTab && hasScreeningPhase) onSubviewChange('screening-seeds');
       notify(`已启动全局因子同步任务 #${run.id}`, 'green');
     } catch (cause) {
       notify(`启动因子同步失败 · ${errorMessage(cause)}`, 'red');
@@ -330,23 +329,21 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
         hasActiveSync={Boolean(activeSyncRun)} onSync={() => void startSync(true)} onVoid={() => setAction('voided')} />
         : view === 'backtest-runs' ? <StudyBacktestsView key={current.seq} study={study} openLibrary={openLibrary} onCompare={onCompare} />
         : view === 'backtest-compare' ? <StudyBacktestCompareView study={study} compareIds={route.compareIds} />
-        : view === 'mining-jobs' ? <JobsView study={study} jobCounts={detail.job_counts} canCreate={canCreate}
-          tab={route.jobTab} onTabChange={onJobTabChange} onMutated={query.retry} status={status} pending={pending}
-          openMaintenance={openMaintenance} refreshStatus={refreshStatus} notify={notify} />
-        : view === 'mining-seeds' ? <StudySeedsView
+        : view === 'screening-seeds' ? <StudySeedsView
           study={study} runs={seedRuns} loading={seedQuery.loading} error={seedQuery.error} onRetryQuery={seedQuery.retry}
           evaluatedExprCount={detail.evaluated_expr_count} pendingSyncCount={detail.pending_sync_count}
+          firewallBlockedCount={detail.firewall_blocked_count ?? 0}
           canSync={canSync} syncBusy={syncBusy} onStartSync={() => void startSync(false)}
-          onOpenFactorSets={combineUnlocked ? () => onSubviewChange('combine-sets') : undefined}
+          onOpenFactorSets={hasScreeningPhase || combineUnlocked ? () => onSubviewChange('screening-sets') : undefined}
           onMutated={refreshSeeds} notify={notify} />
-        : view === 'mining-factors' ? <FactorsView study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
+        : view === 'screening-factors' ? <FactorsView study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
           onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')}
           onSeed={canSync && !activeSyncRun && !syncBusy ? () => void startSync(true) : undefined}
           refreshKey={seedRevision} notify={notify} onMutated={query.retry} />
-        : view === 'combine-sets' ? <FactorSetsView study={study}
+        : view === 'screening-sets' ? <FactorSetsView study={study}
           evaluatedExprCount={detail.evaluated_expr_count} acceptedExprCount={detail.accepted_expr_count}
           pendingSyncCount={detail.pending_sync_count}
-          canManageSets={canManageSets} canAcceptSets={canCreate} canSync={canSync}
+          canManageSets={canManageSets} canSync={canSync}
           syncBusy={syncBusy} activeSyncRun={activeSyncRun} onStartSync={() => void startSync(false)}
           canCombine={canCombine} notify={notify} onMutated={query.retry}
           onStartCombine={(factorSetId) => setDraft({ factorSetId })} />

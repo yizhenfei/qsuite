@@ -243,6 +243,56 @@ impl FactorStore {
         };
         self.visit_accepted_fingerprints_in_study(study_id, fp_config_hash, dimensions, ids, visit)
     }
+    pub fn visit_accepted_fingerprints_in_range(
+        &self,
+        range_id: i64,
+        fp_config_hash: &str,
+        (security_count, sample_days): (usize, usize),
+        ids: &[i64],
+        mut visit: impl FnMut(i64, FactorFingerprint),
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<_> = ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let metadata = self.fingerprint_metadata(|db| {
+            let mut metadata = Vec::new();
+            for chunk in ids.chunks(900) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let mut stmt = db.prepare(&format!(
+                    "SELECT fp.* FROM factor_fingerprints fp JOIN factors f ON f.id=fp.factor_id
+                     JOIN mining_range_factors rf ON rf.factor_id=f.id
+                     WHERE rf.range_id={range_id} AND f.kind='expr' AND rf.status='accepted'
+                       AND fp.fp_config_hash=? AND fp.security_count=?
+                       AND fp.sample_days=? AND fp.factor_id IN ({placeholders})
+                     ORDER BY fp.factor_id"
+                ))?;
+                stmt.raw_bind_parameter(1, fp_config_hash)?;
+                stmt.raw_bind_parameter(2, security_count)?;
+                stmt.raw_bind_parameter(3, sample_days)?;
+                for (index, id) in chunk.iter().enumerate() {
+                    stmt.raw_bind_parameter(index + 4, id)?;
+                }
+                let mut rows = stmt.raw_query();
+                while let Some(row) = rows.next()? {
+                    metadata.push(FingerprintMetadata::read(row)?);
+                }
+            }
+            Ok(metadata)
+        })?;
+        let blobs_dir = self.blobs_dir();
+        for meta in metadata {
+            let (id, fp) = meta.load(&blobs_dir)?.decode()?;
+            visit(id, fp);
+        }
+        Ok(())
+    }
+
     pub fn visit_accepted_fingerprints_in_study(
         &self,
         study_id: i64,
@@ -555,6 +605,68 @@ impl FactorStore {
         Ok(())
     }
 
+    pub fn list_accepted_expr_fingerprint_meta_page_in_range(
+        &self,
+        range_id: i64,
+        fp_config_hash: &str,
+        (security_count, sample_days): (usize, usize),
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<AcceptedExprFpMeta>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.id, f.expr_hash, fp.blob_sha256, fp.sample_days, fp.security_count
+             FROM mining_range_factors rf
+             JOIN factors f ON f.id = rf.factor_id
+             LEFT JOIN factor_fingerprints fp
+               ON fp.factor_id = f.id
+              AND fp.fp_config_hash = ?2
+              AND fp.security_count = ?3
+              AND fp.sample_days = ?4
+              AND fp.blob_sha256 != ''
+             WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+               AND f.id > ?5
+             ORDER BY f.id ASC
+             LIMIT ?6",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    range_id,
+                    fp_config_hash,
+                    security_count,
+                    sample_days,
+                    after_id,
+                    limit as i64
+                ],
+                |row| {
+                    let factor_id: i64 = row.get(0)?;
+                    let expr_hash: String = row.get(1)?;
+                    let blob_sha: Option<String> = row.get(2)?;
+                    let fp = match blob_sha {
+                        Some(sha) => {
+                            let sd: usize = row.get(3)?;
+                            let sc: usize = row.get(4)?;
+                            Some((sha, sd.saturating_mul(sc)))
+                        }
+                        None => None,
+                    };
+                    Ok(AcceptedExprFpMeta {
+                        factor_id,
+                        expr_hash,
+                        fp,
+                    })
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn list_accepted_expr_fingerprint_meta_page(
         &self,
         study_id: i64,
@@ -588,6 +700,68 @@ impl FactorStore {
             .query_map(
                 params![
                     study_id,
+                    fp_config_hash,
+                    security_count,
+                    sample_days,
+                    after_id,
+                    limit as i64
+                ],
+                |row| {
+                    let factor_id: i64 = row.get(0)?;
+                    let expr_hash: String = row.get(1)?;
+                    let blob_sha: Option<String> = row.get(2)?;
+                    let fp = match blob_sha {
+                        Some(sha) => {
+                            let sd: usize = row.get(3)?;
+                            let sc: usize = row.get(4)?;
+                            Some((sha, sd.saturating_mul(sc)))
+                        }
+                        None => None,
+                    };
+                    Ok(AcceptedExprFpMeta {
+                        factor_id,
+                        expr_hash,
+                        fp,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_accepted_fingerprint_meta_page_in_range(
+        &self,
+        range_id: i64,
+        fp_config_hash: &str,
+        (security_count, sample_days): (usize, usize),
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<AcceptedExprFpMeta>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.id, f.expr_hash, fp.blob_sha256, fp.sample_days, fp.security_count
+             FROM mining_range_factors rf
+             JOIN factors f ON f.id = rf.factor_id
+             LEFT JOIN factor_fingerprints fp
+               ON fp.factor_id = f.id
+              AND fp.fp_config_hash = ?2
+              AND fp.security_count = ?3
+              AND fp.sample_days = ?4
+              AND fp.blob_sha256 != ''
+             WHERE rf.range_id = ?1 AND rf.status = 'accepted'
+               AND f.id > ?5
+             ORDER BY f.id ASC
+             LIMIT ?6",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    range_id,
                     fp_config_hash,
                     security_count,
                     sample_days,

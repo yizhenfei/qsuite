@@ -31,6 +31,9 @@ export type FactorSortOrder = 'asc' | 'desc';
 export interface FactorQuery {
   study_id?: number;
   segment_seq?: number;
+  market?: MarketDomain;
+  mining_range_id?: number;
+  verdict?: string;
   status?: FactorStatus;
   kind?: FactorKind;
   kinds?: string;
@@ -55,6 +58,7 @@ export interface FactorRecord {
   status_note: string | null;
   source: FactorSource;
   source_model: string | null;
+  discovery_end_date?: string | null;
   created_at: string;
   updated_at: string;
   parent_ids: number[];
@@ -499,6 +503,7 @@ export interface FactorFullDetail {
   evals: FactorEvalWithDetail[];
   gru_spec?: GruFactorSpec | null;
   lgbm_spec: LgbmFactorSpec | null;
+  range_memberships?: FactorRangeMembership[];
 }
 
 export type UpdateFactor = Partial<Pick<FactorRecord, 'status' | 'name' | 'description' | 'status_note'>>;
@@ -609,7 +614,7 @@ export interface CostPolicy {
 export type UpdateCostPolicyInput = Pick<CostPolicy, 'window_secs'> & Partial<Omit<CostPolicy, 'window_secs'>>;
 
 export interface SubmitJobInput {
-  study_id?: number;
+  mining_range_id: number;
   title: string;
   model_id: number;
   config_toml: string;
@@ -619,7 +624,7 @@ export interface SubmitJobInput {
 
 export interface Job extends CostPolicy {
   active_workers?: string[];
-  study_id?: number | null;
+  mining_range_id: number;
   id: number;
   model_id: number;
   pricing_model: string;
@@ -1011,7 +1016,7 @@ export interface MaintenanceEvent {
 }
 
 export type StudyStatus = 'active' | 'completed' | 'voided';
-export type PhaseKind = 'factor_mining' | 'factor_combine' | 'strategy_backtest' | 'holdout_audit';
+export type PhaseKind = 'factor_screening' | 'factor_combine' | 'strategy_backtest' | 'holdout_audit';
 
 export interface StudyTemplateSegment {
   seq: number;
@@ -1087,10 +1092,11 @@ export interface AdvanceWarning {
 
 export interface StudyDetail extends StudyListItem {
   pending_sync_count: number;
+  firewall_blocked_count?: number;
   accepted_lgbm_count?: number;
+  accepted_gru_count?: number;
   advance_warnings: AdvanceWarning[];
   is_draft: boolean;
-  job_counts: Record<JobStatus, number>;
   active_task_counts?: Partial<Record<TaskKind, number>>;
 }
 
@@ -1264,7 +1270,8 @@ export interface StudySeedReport {
   study_name: string;
   segment_seq: number;
   candidates_eligible: number;
-  evaluated_count: number;
+  evaluated_count?: number;
+  firewall_blocked_count?: number;
   eval_cache_hits: number;
   synced_count: number;
   synced_factor_ids: number[];
@@ -1327,6 +1334,10 @@ export interface TaskViewDto {
   kind: TaskKind;
   title: string;
   study_id: number | null;
+  mining_range_id: number | null;
+  scope_kind: 'mining_range' | 'study' | 'global';
+  scope_id: number | null;
+  scope_name: string | null;
   source_task_id: number | null;
   priority: number;
   status: TaskStatus;
@@ -1358,6 +1369,7 @@ export interface TaskViewDto {
   curation_active_ms?: number;
   allowed_actions: TaskAction[];
   detail_route: string;
+  ui_route?: string;
 }
 
 export type ManagedTask = TaskViewDto;
@@ -1471,6 +1483,7 @@ export interface StudySeedRunRecord {
   phase: StudySeedRunPhase;
   options: StudySeedInput;
   candidates_total: number;
+  firewall_blocked_count?: number;
   evaluated_count: number;
   eval_cache_hits: number;
   synced_count: number;
@@ -1909,6 +1922,7 @@ export interface GruFactorSpec {
 
 export interface GruMiningRunRecord {
   id: number;
+  mining_range_id: number | null;
   study_id: number | null;
   segment_seq: number | null;
   status: JobStatus | 'stopped';
@@ -1998,3 +2012,194 @@ export type StartGruRunRequest = {
   | { mode: 'mine'; mine_config: GruMineInput; gru_config?: never }
   | { mode: 'train'; gru_config?: Partial<Omit<GruTrainConfig, 'gru'>> & { gru?: Partial<GruHyperParams> }; mine_config?: never }
 );
+
+export type MiningRangeStatus = 'active' | 'archived';
+export type MiningRangeFactorStatus = 'accepted' | 'rejected';
+export type MiningRangeFactorOrigin = 'llm' | 'gru' | 'manual';
+
+export interface MiningRangeRecord {
+  id: number;
+  market: MarketDomain;
+  bar_interval: string;
+  fee_bps: number;
+  name: string;
+  description: string;
+  universe: string;
+  benchmark: string;
+  min_list_days: number;
+  neutralize: string;
+  exec_price: string;
+  start_date: string;
+  end_date: string;
+  status: MiningRangeStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateMiningRangeInput {
+  market: MarketDomain;
+  bar_interval: string;
+  fee_bps: number;
+  name: string;
+  description?: string;
+  universe: string;
+  benchmark: string;
+  min_list_days: number;
+  neutralize: string;
+  exec_price: string;
+  start_date: string;
+  end_date: string;
+}
+
+export interface UpdateMiningRangeInput {
+  bar_interval?: string;
+  fee_bps?: number;
+  name?: string;
+  description?: string;
+  universe?: string;
+  benchmark?: string;
+  min_list_days?: number;
+  neutralize?: string;
+  exec_price?: string;
+  start_date?: string;
+  end_date?: string;
+  status?: MiningRangeStatus;
+}
+
+export interface MiningRangeStatusCounts {
+  total: number;
+  active: number;
+  archived: number;
+}
+
+export interface MiningRangeListItem {
+  range: MiningRangeRecord;
+  accepted_factor_count: number;
+  rejected_factor_count: number;
+  job_count: number;
+  gru_run_count: number;
+  active_task_count: number;
+}
+
+export interface MiningRangePage {
+  items: MiningRangeListItem[];
+  total: number;
+  universes: string[];
+  status_counts: MiningRangeStatusCounts;
+}
+
+export interface MiningRangeDetail {
+  range: MiningRangeRecord;
+  is_locked: boolean;
+  active_task_count: number;
+  accepted_factor_count: number;
+  rejected_factor_count: number;
+  job_count: number;
+  gru_run_count: number;
+}
+
+export interface MiningRangeFactorItem {
+  range_id: number;
+  factor_id: number;
+  kind: FactorKind;
+  name: string | null;
+  description: string | null;
+  expr_toml: string;
+  source: FactorSource;
+  source_model: string | null;
+  discovery_end_date: string | null;
+  status: MiningRangeFactorStatus;
+  status_note: string | null;
+  origin: MiningRangeFactorOrigin;
+  eval: FactorEvalSummary;
+  added_at: string;
+  updated_at: string;
+}
+
+export interface MiningRangeFactorPage {
+  items: MiningRangeFactorItem[];
+  total: number;
+  accepted_count: number;
+  rejected_count: number;
+}
+
+export interface MiningRangeFactorQuery {
+  kind?: FactorKind;
+  status?: MiningRangeFactorStatus;
+  origin?: MiningRangeFactorOrigin;
+  q?: string;
+  sort?: FactorSort;
+  order?: FactorSortOrder;
+  limit?: number;
+  offset?: number;
+}
+
+export interface MiningRangeModelStatsItem {
+  model_id: number | null;
+  pricing_model: string;
+  model_display_name: string | null;
+  provider_name: string | null;
+  currency: string;
+  job_count: number;
+  total_rounds: number;
+  total_generated: number;
+  total_accepted: number;
+  pass_rate: number | null;
+  total_cost: string;
+  cost_per_factor: string | null;
+  total_fitness: number | null;
+  fitness_cost: string | null;
+}
+
+export interface FactorRangeMembership {
+  range_id: number;
+  range_name: string;
+  market: MarketDomain;
+  start_date: string;
+  end_date: string;
+  status: MiningRangeFactorStatus;
+  origin: MiningRangeFactorOrigin;
+  eval_id: number;
+}
+
+export interface CreateGlobalFactorInput {
+  market: MarketDomain;
+  mining_range?: string;
+  stamp_watermark?: boolean;
+  toml: string;
+  name?: string;
+  description?: string;
+  source?: FactorSource;
+}
+
+export interface FactorCheckResult {
+  ok: boolean;
+  market: MarketDomain;
+  expr_hash: string;
+  warmup_days: number;
+  steps: { name: string; output: string }[];
+}
+
+export interface SubmitFactorEvalInput {
+  factor: string;
+  start_date?: string;
+  end_date?: string;
+  register_in_range?: boolean;
+  stamp_watermark?: boolean;
+}
+
+export interface FactorEvalJobRecord {
+  task_id: number;
+  mining_range_id: number | null;
+  study_id: number | null;
+  segment_seq: number | null;
+  factor_id: number | null;
+  target_kind: string;
+  status: JobStatus;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+  report?: FactorEvalWithDetail | null;
+  ts_report?: TimeSeriesEvalReport | null;
+}

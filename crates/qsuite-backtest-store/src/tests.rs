@@ -214,12 +214,15 @@ fn write_mining_runs(path: &Path, model: &str) {
     let store = FactorStore::open_pool_default(path).unwrap();
     for _ in 0..WRITES {
         store
-            .create_mining_run(CreateMiningRunInput {
-                model,
-                endpoint: "https://example.test",
-                config_hash: "test",
-                config_toml: "[llm]",
-            })
+            .create_mining_run_in_range(
+                1,
+                CreateMiningRunInput {
+                    model,
+                    endpoint: "https://example.test",
+                    config_hash: "test",
+                    config_toml: "[llm]",
+                },
+            )
             .unwrap();
     }
 }
@@ -239,7 +242,24 @@ fn concurrent_readers_and_stores_share_one_database() {
     let path = layout.db_path();
     let jobs = JobManager::new(JobsConfig::new(layout)).unwrap();
     let backtests = BacktestStore::open_cli(&path).unwrap();
-    seed_study(&FactorStore::open_pool_default(&path).unwrap(), "default");
+    let factors = FactorStore::open_pool_default(&path).unwrap();
+    seed_study(&factors, "default");
+    let range = factors
+        .create_mining_range(qsuite_factor_store::CreateMiningRangeInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "concurrent_range",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2024-01-02",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
     let mut factor_process = Command::new(env::current_exe().unwrap())
         .args(["--ignored", "--exact", "tests::factor_writer_subprocess"])
         .env(FACTOR_PROCESS_DB, &path)
@@ -282,7 +302,7 @@ fn concurrent_readers_and_stores_share_one_database() {
                     let title = format!("job {worker}/{index}");
                     let job = jobs
                         .submit_mining_job(SubmitMiningJobRequest {
-                            study_id: None,
+                            mining_range_id: range.id,
                             title: Some(title.clone()),
                             config_toml: Some("[llm]".into()),
                             config_path: None,
@@ -495,7 +515,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
                 end_date: None,
             }],
             phases: &[StudyPhaseBinding {
-                phase_kind: PhaseKind::FactorMining,
+                phase_kind: PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
         })

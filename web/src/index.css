@@ -124,6 +124,10 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
   color: var(--text);
   background: rgb(255 255 255 / 6%);
 }
+.sub-tabs { display: flex; flex-wrap: wrap; gap: 20px; border-bottom: 1px solid var(--border); padding: 0 4px; }
+.sub-tab { padding: 0 0 9px; border-bottom: 2px solid transparent; color: var(--muted); font-size: 13px; font-weight: 500; background: transparent; white-space: nowrap; }
+.sub-tab:hover { color: var(--text); }
+.sub-tab.selected, .sub-tab[aria-selected="true"] { color: var(--text); background: transparent; border-bottom-color: var(--text); }
 .topbar-breadcrumb { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; min-width: 0; }
 .topbar-breadcrumb .truncate { max-width: 34ch; overflow: hidden; text-overflow: ellipsis; }
 .breadcrumb-link { padding: 3px 6px; border-radius: 4px; color: var(--muted); }

@@ -1,9 +1,11 @@
 use super::*;
 use crate::cluster::WorkloadId;
-use qsuite_factor_store::{CreateGruMiningRunInput, GruMiningRunRecord as Run};
+use qsuite_factor_store::{
+    CreateGruMiningRunInput, GruMiningRunRecord as Run, MiningRangeRecord, MiningRangeStatus,
+};
 use qsuite_factor_types::gru::{
-    DedupGateConfig, DevicePreference, GruMineConfig, GruMineEvalConfig, GruSearchConfig,
-    GruTrainConfig, GruWalkForwardConfig, QualityGateConfig,
+    BuiltinFeatureSet, DedupGateConfig, DevicePreference, GruMineConfig, GruMineEvalConfig,
+    GruSearchConfig, GruTrainConfig, GruWalkForwardConfig, QualityGateConfig,
 };
 use qsuite_research::gru::{self, RunConfig};
 use sha2::{Digest, Sha256};
@@ -85,15 +87,21 @@ struct MineInput {
 }
 
 impl MineInput {
-    fn bind(self, study: &StudyRecord, eval: &qsuite_eval::EvalConfig) -> GruMineConfig {
+    fn bind_contract(
+        self,
+        universe: &str,
+        benchmark: &str,
+        min_list_days: i32,
+        eval: &qsuite_eval::EvalConfig,
+    ) -> GruMineConfig {
         let options = self.eval;
         GruMineConfig {
             eval: GruMineEvalConfig {
                 start_date: eval.start.to_string(),
                 end_date: eval.end.unwrap_or(eval.start).to_string(),
-                universe: study.universe.clone(),
-                benchmark: Some(study.benchmark.clone()),
-                min_list_days: study.min_list_days,
+                universe: universe.to_owned(),
+                benchmark: Some(benchmark.to_owned()),
+                min_list_days,
                 neutralize: eval.neutralize,
                 exec_price: eval.exec_price,
                 truncation: options.truncation.unwrap_or(eval.truncation),
@@ -110,13 +118,133 @@ impl MineInput {
     }
 }
 
+fn range_eval_config(range: &MiningRangeRecord) -> Result<qsuite_eval::EvalConfig> {
+    let mut eval = qsuite_eval::EvalConfig::new(range.start_date.parse().map_err(invalid)?);
+    eval.end = Some(range.end_date.parse().map_err(invalid)?);
+    eval.universe = range.universe.parse().map_err(invalid)?;
+    eval.benchmark = Some(range.benchmark.parse().map_err(invalid)?);
+    eval.neutralize = Some(if range.neutralize == "none" {
+        qsuite_eval::NeutralizeMode::None
+    } else {
+        range.neutralize.parse().map_err(invalid)?
+    });
+    eval.exec_price = range.exec_price.parse().map_err(invalid)?;
+    eval.min_list_days = range.min_list_days;
+    Ok(eval)
+}
+
 impl StartGruRun {
-    fn create(self, m: &JobManager, target: &str, submitted_by: Option<&str>) -> Result<Run> {
+    fn create_in_range(
+        self,
+        m: &JobManager,
+        range_target: &str,
+        submitted_by: Option<&str>,
+    ) -> Result<Run> {
+        if self.factor_set_id.is_some() {
+            return Err(invalid(
+                "global range GRU mining cannot specify factor_set_id; use study gru-combines",
+            ));
+        }
         m.db_pool().write_tx(|tx| {
-            let study = FactorStore::resolve_study_in(tx, Some(target))?;
-            if !study.is_phase_active(PhaseKind::FactorMining) {
+            let range = FactorStore::resolve_mining_range_in(tx, range_target)?;
+            if range.status != MiningRangeStatus::Active {
+                return Err(JobsError::Conflict(format!(
+                    "mining range {:?} is archived and read-only",
+                    range.name
+                )));
+            }
+            let mut eval = range_eval_config(&range)?;
+            let fixed_end = eval.end;
+            let (train, mine, device, trials_total) = match (
+                self.mode,
+                self.gru_config,
+                self.mine_config,
+            ) {
+                (Mode::Train, config, None) => {
+                    let mut config = config.unwrap_or_default();
+                    if config.feature_set == BuiltinFeatureSet::None {
+                        return Err(invalid(
+                            "global range GRU requires a built-in feature_set (not none)",
+                        ));
+                    }
+                    let device = self.device.unwrap_or(config.gru.device);
+                    config.gru.device = device;
+                    config.validate(0).map_err(invalid)?;
+                    (Some(config), None, device, 1)
+                }
+                (Mode::Mine, None, Some(input)) => {
+                    let mut cfg = input.bind_contract(
+                        &range.universe,
+                        &range.benchmark,
+                        range.min_list_days,
+                        &eval,
+                    );
+                    if !cfg.search.extra_factors.is_empty() {
+                        return Err(invalid(
+                            "global range GRU mining cannot specify extra_factors",
+                        ));
+                    }
+                    if cfg.search.feature_sets.is_empty()
+                        || cfg.search.feature_sets.contains(&BuiltinFeatureSet::None)
+                    {
+                        return Err(invalid(
+                            "global range GRU mining requires non-empty feature_sets without none",
+                        ));
+                    }
+                    let device = self.device.unwrap_or(cfg.search.device);
+                    cfg.search.device = device;
+                    let total = cfg.trial_count().map_err(invalid)?;
+                    eval = cfg.eval.to_eval_config().map_err(invalid)?;
+                    eval.end = fixed_end;
+                    (None, Some(cfg), device, total)
+                }
+                _ => {
+                    return Err(invalid(
+                        "train requires gru_config or defaults, mine requires mine_config",
+                    ));
+                }
+            };
+            let config = RunConfig {
+                eval,
+                train,
+                mine,
+                device,
+                extra_factors: Vec::new(),
+                factor_set_id: None,
+                name: self.name,
+                description: self.description,
+            };
+            let raw = toml::to_string(&config).map_err(invalid)?;
+            let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
+            Ok(FactorStore::create_gru_mining_run_with_submitter_in(
+                tx,
+                CreateGruMiningRunInput {
+                    mining_range_id: Some(range.id),
+                    study_id: None,
+                    segment_seq: None,
+                    trials_total,
+                    config_hash: &hash,
+                    config_toml: &raw,
+                },
+                submitted_by,
+            )?)
+        })
+    }
+
+    fn create_in_study_combine(
+        self,
+        m: &JobManager,
+        study_target: &str,
+        submitted_by: Option<&str>,
+    ) -> Result<Run> {
+        let factor_set_id = self
+            .factor_set_id
+            .ok_or_else(|| invalid("study GRU combine requires factor_set_id"))?;
+        m.db_pool().write_tx(|tx| {
+            let study = FactorStore::resolve_study_in(tx, Some(study_target))?;
+            if !study.is_phase_active(PhaseKind::FactorCombine) {
                 return Err(JobsError::Conflict(
-                    "study requires an active factor_mining phase".into(),
+                    "study requires an active factor_combine phase".into(),
                 ));
             }
             let segment = study
@@ -139,11 +267,7 @@ impl StartGruRun {
             });
             eval.exec_price = study.exec_price.parse().map_err(invalid)?;
             eval.min_list_days = study.min_list_days;
-            let extra_factors = self
-                .factor_set_id
-                .map(|id| FactorStore::gru_inputs_in(tx, &study, id))
-                .transpose()?
-                .unwrap_or_default();
+            let extra_factors = FactorStore::gru_inputs_in(tx, &study, factor_set_id)?;
             let (train, mine, device, trials_total) =
                 match (self.mode, self.gru_config, self.mine_config) {
                     (Mode::Train, config, None) => {
@@ -154,7 +278,12 @@ impl StartGruRun {
                         (Some(config), None, device, 1)
                     }
                     (Mode::Mine, None, Some(input)) => {
-                        let mut cfg = input.bind(&study, &eval);
+                        let mut cfg = input.bind_contract(
+                            &study.universe,
+                            &study.benchmark,
+                            study.min_list_days,
+                            &eval,
+                        );
                         if !cfg.search.extra_factors.is_empty() {
                             return Err(invalid("select GRU channels with factor_set_id"));
                         }
@@ -180,7 +309,7 @@ impl StartGruRun {
                 mine,
                 device,
                 extra_factors,
-                factor_set_id: self.factor_set_id,
+                factor_set_id: Some(factor_set_id),
                 name: self.name,
                 description: self.description,
             };
@@ -189,6 +318,7 @@ impl StartGruRun {
             Ok(FactorStore::create_gru_mining_run_with_submitter_in(
                 tx,
                 CreateGruMiningRunInput {
+                    mining_range_id: None,
                     study_id: Some(study.id),
                     segment_seq: Some(study.current_segment_seq),
                     trials_total,
@@ -210,31 +340,35 @@ impl JobManager {
             .get(&task_id)
             .cloned()
     }
-    pub async fn start_gru_run(&self, target: String, input: StartGruRun) -> Result<Run> {
-        self.start_gru_run_for_actor(&TaskActor::Admin, target, input)
+    pub async fn start_range_gru_run(
+        &self,
+        range_target: String,
+        input: StartGruRun,
+    ) -> Result<Run> {
+        self.start_range_gru_run_for_actor(&TaskActor::Admin, range_target, input)
             .await
     }
-    pub async fn start_gru_run_for_actor(
+    pub async fn start_range_gru_run_for_actor(
         &self,
         actor: &TaskActor,
-        target: String,
+        range_target: String,
         input: StartGruRun,
     ) -> Result<Run> {
         let submitter = actor.submitted_by().map(str::to_owned);
         let run = self
-            .blocking(move |m| input.create(&m, &target, submitter.as_deref()))
+            .blocking(move |m| input.create_in_range(&m, &range_target, submitter.as_deref()))
             .await?;
         self.wake_tasks();
         Ok(run)
     }
-    pub async fn cancel_gru_run(&self, target: String, id: i64) -> Result<Run> {
-        self.cancel_gru_run_for_actor(&TaskActor::Admin, target, id)
+    pub async fn cancel_range_gru_run(&self, range_target: String, id: i64) -> Result<Run> {
+        self.cancel_range_gru_run_for_actor(&TaskActor::Admin, range_target, id)
             .await
     }
-    pub async fn cancel_gru_run_for_actor(
+    pub async fn cancel_range_gru_run_for_actor(
         &self,
         actor: &TaskActor,
-        target: String,
+        range_target: String,
         id: i64,
     ) -> Result<Run> {
         let actor = actor.clone();
@@ -244,7 +378,56 @@ impl JobManager {
                 None,
                 Some(qsuite_storage::tasks::TaskKind::Gru),
                 |tx| {
-                    let study = FactorStore::resolve_study_in(tx, Some(&target))?;
+                    let range = FactorStore::resolve_mining_range_in(tx, &range_target)?;
+                    let _run = FactorStore::gru_run_in_range(tx, range.id, id)?;
+                    Ok((id, None))
+                },
+            )?;
+            Ok(m.factor_store().get_gru_mining_run(id)?)
+        })
+        .await
+    }
+    pub async fn start_study_gru_combine(
+        &self,
+        study_target: String,
+        input: StartGruRun,
+    ) -> Result<Run> {
+        self.start_study_gru_combine_for_actor(&TaskActor::Admin, study_target, input)
+            .await
+    }
+    pub async fn start_study_gru_combine_for_actor(
+        &self,
+        actor: &TaskActor,
+        study_target: String,
+        input: StartGruRun,
+    ) -> Result<Run> {
+        let submitter = actor.submitted_by().map(str::to_owned);
+        let run = self
+            .blocking(move |m| {
+                input.create_in_study_combine(&m, &study_target, submitter.as_deref())
+            })
+            .await?;
+        self.wake_tasks();
+        Ok(run)
+    }
+    pub async fn cancel_study_gru_combine(&self, study_target: String, id: i64) -> Result<Run> {
+        self.cancel_study_gru_combine_for_actor(&TaskActor::Admin, study_target, id)
+            .await
+    }
+    pub async fn cancel_study_gru_combine_for_actor(
+        &self,
+        actor: &TaskActor,
+        study_target: String,
+        id: i64,
+    ) -> Result<Run> {
+        let actor = actor.clone();
+        self.blocking(move |m| {
+            m.cancel_resolved_for_actor(
+                &actor,
+                None,
+                Some(qsuite_storage::tasks::TaskKind::Gru),
+                |tx| {
+                    let study = FactorStore::resolve_study_in(tx, Some(&study_target))?;
                     let _run = FactorStore::gru_run_in(tx, study.id, id)?;
                     Ok((id, Some(study.id)))
                 },

@@ -12,7 +12,7 @@ pub(super) async fn start(
     Ok((
         StatusCode::ACCEPTED,
         Json(
-            m.start_gru_run_for_actor(&principal.task_actor(), target, body)
+            m.start_study_gru_combine_for_actor(&principal.task_actor(), target, body)
                 .await?,
         ),
     ))
@@ -62,7 +62,7 @@ pub(super) async fn cancel(
     ApiPath((target, id)): ApiPath<(String, i64)>,
 ) -> Result<Json<Run>, ApiError> {
     let mut run = m
-        .cancel_gru_run_for_actor(&principal.task_actor(), target, id)
+        .cancel_study_gru_combine_for_actor(&principal.task_actor(), target, id)
         .await?;
     sanitize_error_opt(&principal, &mut run.error_message);
     Ok(Json(run))

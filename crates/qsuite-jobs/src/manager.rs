@@ -7,7 +7,8 @@ use crate::{
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
 use qsuite_factor_store::{
-    FactorStore, FactorStoreError, PhaseKind, StudyRecord, StudyStatus, UpdateStudyInput,
+    FactorStore, FactorStoreError, MiningRangeDetail, MiningRangeRecord, MiningRangeStatus,
+    PhaseKind, StudyRecord, StudyStatus, UpdateMiningRangeInput, UpdateStudyInput,
 };
 use qsuite_llm_client::{
     CodexCliClient, CodexLoginProbe, LlmConfig, LlmProvider, OpenAiCompatClient,
@@ -69,11 +70,7 @@ mod wave;
 
 use qsuite_storage::tasks::TaskKind;
 
-pub type StudyDetailSnapshot = (
-    qsuite_factor_store::StudyDetail,
-    BTreeMap<JobStatus, u64>,
-    BTreeMap<TaskKind, u64>,
-);
+pub type StudyDetailSnapshot = (qsuite_factor_store::StudyDetail, BTreeMap<TaskKind, u64>);
 
 /// Domain-level caller identity passed from HTTP/auth middleware into `JobManager`.
 /// Keeps RBAC ownership checks and `tasks.submitted_by` persistence decoupled from Axum.
@@ -862,7 +859,7 @@ impl JobManager {
         let (job_counts, running_tasks, pausing_tasks, cancelling_tasks, queued_tasks) = {
             let conn = self.db_pool().read();
             let tx = conn.unchecked_transaction()?;
-            let job_counts = Store::job_counts_in_study_in(&tx, None)?;
+            let job_counts = Store::job_counts_in_range_in(&tx, None)?;
             let mut running = 0u64;
             let mut pausing = 0u64;
             let mut cancelling = 0u64;
@@ -932,19 +929,21 @@ impl JobManager {
         })
     }
 
-    fn mining_study(&self, id: Option<i64>) -> Result<Option<StudyRecord>> {
-        let target = id.map(|id| id.to_string());
-        match self.factor_store().resolve_study(target.as_deref()) {
-            Ok(study) if !study.is_phase_active(PhaseKind::FactorMining) => {
+    fn active_mining_range(&self, id: i64) -> Result<MiningRangeRecord> {
+        if id <= 0 {
+            return Err(JobsError::Invalid(
+                "mining_range_id must be positive".into(),
+            ));
+        }
+        match self.factor_store().get_mining_range(&id.to_string()) {
+            Ok(detail) if detail.range.status != MiningRangeStatus::Active => {
                 Err(JobsError::Conflict(format!(
-                    "factor_mining is not active in study {}",
-                    study.name
+                    "mining range {:?} is archived and read-only",
+                    detail.range.name
                 )))
             }
-            Ok(study) => Ok(Some(study)),
-            Err(FactorStoreError::StudyNotFound(_)) if id.is_none() => Ok(None),
-            Err(FactorStoreError::StudyNotFound(_)) => Err(JobsError::NotFound("study")),
-            Err(FactorStoreError::StudyBoundaryViolation(msg)) => Err(JobsError::Conflict(msg)),
+            Ok(detail) => Ok(detail.range),
+            Err(FactorStoreError::NotFound(_)) => Err(JobsError::NotFound("mining range")),
             Err(error) => Err(JobsError::Invalid(error.to_string())),
         }
     }
@@ -1035,25 +1034,21 @@ impl JobManager {
             );
         }
         defaults.fill_missing(&mut config)?;
-        if let Some(study) = self.mining_study(req.study_id)? {
-            req.study_id = Some(study.id);
-            let segment = study.current_segment().expect("validated current segment");
+        let range = self.active_mining_range(req.mining_range_id)?;
+        req.mining_range_id = range.id;
+        {
             let eval = config
                 .entry("eval")
                 .or_insert_with(|| toml::Value::Table(toml::Table::new()))
                 .as_table_mut()
                 .ok_or_else(|| JobsError::Invalid("eval must be a table".into()))?;
-            eval.insert("start_date".into(), segment.start_date.clone().into());
-            if let Some(end) = &segment.end_date {
-                eval.insert("end_date".into(), end.clone().into());
-            } else {
-                eval.remove("end_date");
-            }
-            eval.insert("universe".into(), study.universe.into());
-            eval.insert("benchmark".into(), study.benchmark.into());
-            eval.insert("min_list_days".into(), study.min_list_days.into());
-            eval.insert("neutralize".into(), study.neutralize.into());
-            eval.insert("exec_price".into(), study.exec_price.into());
+            eval.insert("start_date".into(), range.start_date.clone().into());
+            eval.insert("end_date".into(), range.end_date.clone().into());
+            eval.insert("universe".into(), range.universe.clone().into());
+            eval.insert("benchmark".into(), range.benchmark.clone().into());
+            eval.insert("min_list_days".into(), range.min_list_days.into());
+            eval.insert("neutralize".into(), range.neutralize.clone().into());
+            eval.insert("exec_price".into(), range.exec_price.clone().into());
         }
         let snapshot = toml::to_string(&config)
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
@@ -1062,7 +1057,9 @@ impl JobManager {
         parameters
             .validate_parameters()
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
-        if let Ok(index) = parameters.eval.universe.parse::<qsuite_core::SecurityId>() {
+        if range.market != "crypto"
+            && let Ok(index) = parameters.eval.universe.parse::<qsuite_core::SecurityId>()
+        {
             let available = match self.inner.market_data.read_index_info() {
                 Ok(rows) => rows
                     .iter()
@@ -1083,17 +1080,20 @@ impl JobManager {
         Ok(job)
     }
 
-    pub fn list_jobs_in_study(
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_jobs_in_range(
         &self,
-        study_id: Option<i64>,
+        mining_range_id: Option<i64>,
+        market: Option<&str>,
         status: Option<crate::JobStatusFilter>,
         sort: crate::JobSortField,
         order: Option<crate::JobSortOrder>,
         limit: u32,
         offset: u64,
     ) -> Result<Vec<Job>> {
-        self.store().list_jobs_in_study(
-            study_id,
+        self.store().list_jobs_in_range(
+            mining_range_id,
+            market,
             status,
             sort,
             order,
@@ -1102,8 +1102,25 @@ impl JobManager {
         )
     }
 
-    pub fn job_counts_in_study(&self, study_id: Option<i64>) -> Result<BTreeMap<JobStatus, u64>> {
-        self.store().job_counts_in_study(study_id)
+    pub fn job_counts_in_range(
+        &self,
+        mining_range_id: Option<i64>,
+    ) -> Result<BTreeMap<JobStatus, u64>> {
+        self.store().job_counts_in_range(mining_range_id)
+    }
+
+    pub fn update_mining_range(
+        &self,
+        target: &str,
+        input: UpdateMiningRangeInput<'_>,
+    ) -> std::result::Result<MiningRangeDetail, FactorStoreError> {
+        let (id, cancelled) = self
+            .db_pool()
+            .write_tx(|tx| FactorStore::update_mining_range_in(tx, target, input))?;
+        for tid in cancelled {
+            self.signal(tid, ControlSignal::Cancel);
+        }
+        self.factor_store().get_mining_range(&id.to_string())
     }
 
     /// Returns `(state_version, unconfirmed_llm_requests, allowed_reconcile_actions)`
@@ -1117,12 +1134,15 @@ impl JobManager {
         let tx = conn.unchecked_transaction()?;
         let row: Option<(String, String, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT kind, status, state_version, study_id FROM tasks WHERE task_id = ?1",
+                "SELECT t.kind, t.status, t.state_version, j.mining_range_id
+                 FROM tasks t
+                 LEFT JOIN jobs j ON j.task_id = t.task_id
+                 WHERE t.task_id = ?1",
                 [task_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((kind, status, state_version, study_id)) = row else {
+        let Some((kind, status, state_version, mining_range_id)) = row else {
             return Err(JobsError::NotFound("job"));
         };
         if kind != "mining" {
@@ -1135,13 +1155,12 @@ impl JobManager {
             |r| r.get(0),
         )?;
         let actions = if unconfirmed > 0 && matches!(status.as_str(), "failed" | "paused") {
-            let can_resume = match study_id {
-                Some(sid) => {
-                    let study = FactorStore::resolve_study_in(&tx, Some(&sid.to_string()))?;
-                    study.status == StudyStatus::Active
-                        && study.is_phase_active(PhaseKind::FactorMining)
+            let can_resume = match mining_range_id {
+                Some(rid) => {
+                    let range = FactorStore::resolve_mining_range_in(&tx, &rid.to_string())?;
+                    range.status == qsuite_factor_store::MiningRangeStatus::Active
                 }
-                None => true,
+                None => false,
             };
             if can_resume {
                 vec![
@@ -1157,14 +1176,12 @@ impl JobManager {
         Ok((state_version, unconfirmed, actions))
     }
 
-    /// Reads study detail, mining job counts, active task counts by kind, and active
-    /// backtest task counts within a single read transaction snapshot and assembles
-    /// ordered `advance_warnings`.
+    /// Reads study detail, active task counts by kind, and active backtest task counts
+    /// within a single read transaction snapshot and assembles ordered `advance_warnings`.
     pub fn study_detail_snapshot(&self, target: &str) -> Result<StudyDetailSnapshot> {
         let conn = self.db_pool().read();
         let tx = conn.unchecked_transaction()?;
         let mut detail = FactorStore::get_study_detail_in(&tx, target)?;
-        let job_counts = Store::job_counts_in_study_in(&tx, Some(detail.study.id))?;
         let mut active_task_counts = BTreeMap::new();
         {
             let mut stmt = tx.prepare(
@@ -1183,8 +1200,6 @@ impl JobManager {
                 active_task_counts.insert(k, n);
             }
         }
-        let active_jobs = job_counts.get(&JobStatus::Queued).copied().unwrap_or(0)
-            + job_counts.get(&JobStatus::Running).copied().unwrap_or(0);
         let active_bt =
             qsuite_backtest_store::BacktestStore::count_active_backtest_tasks_in_study_in(
                 &tx,
@@ -1195,17 +1210,6 @@ impl JobManager {
                 .study
                 .segment(detail.study.current_segment_seq + 1)
                 .is_some();
-        if can_advance && active_jobs > 0 {
-            detail.advance_warnings.insert(
-                0,
-                qsuite_factor_store::AdvanceWarning {
-                    code: "active_jobs".into(),
-                    message: format!(
-                        "当前课题仍有 {active_jobs} 个运行或排队中的挖掘任务，确认推进后将自动取消。"
-                    ),
-                },
-            );
-        }
         if can_advance && active_bt > 0 {
             detail.advance_warnings.push(qsuite_factor_store::AdvanceWarning {
                 code: "active_backtest_tasks".into(),
@@ -1214,7 +1218,7 @@ impl JobManager {
                 ),
             });
         }
-        Ok((detail, job_counts, active_task_counts))
+        Ok((detail, active_task_counts))
     }
 
     pub fn list_job_conversations(&self, job_id: i64) -> Result<Vec<crate::RunConversationRecord>> {
@@ -1239,8 +1243,6 @@ impl JobManager {
             Ok::<_, FactorStoreError>((advanced, bt_ids))
         })?;
         self.signal_backtest_cancellation(&bt_ids);
-        self.signal_cancelled(advanced.id)
-            .map_err(jobs_err_to_factor_store_err)?;
         self.stop_cancelled_combine_tasks(advanced.id)
             .map_err(jobs_err_to_factor_store_err)?;
         self.stop_cancelled_seed_tasks(advanced.id)
@@ -1279,9 +1281,11 @@ impl JobManager {
         Ok(updated)
     }
 
-    pub fn cancel_study_jobs(&self, study_id: i64) -> Result<Vec<Job>> {
-        let jobs = self.store().cancel_study_jobs(study_id)?;
-        self.signal_cancelled(study_id)?;
+    pub fn cancel_range_jobs(&self, mining_range_id: i64) -> Result<Vec<Job>> {
+        let jobs = self.store().cancel_range_jobs(mining_range_id)?;
+        for job in &jobs {
+            self.signal(job.id, ControlSignal::Cancel);
+        }
         Ok(jobs)
     }
 
@@ -1534,9 +1538,7 @@ async fn wait_retry(id: i64, rx: &mut watch::Receiver<(i64, u64)>) {
 
 impl JobManager {
     fn wave_command(&self, job: &Job) -> Result<WaveCommand> {
-        if job.study_id.is_some() {
-            self.mining_study(job.study_id)?;
-        }
+        self.active_mining_range(job.mining_range_id)?;
         let config = parse_mining_config(&job.config_toml)?;
         let llm = config["llm"].as_table().expect("validated llm table");
         let model = self.store().get_model(job.model_id)?;

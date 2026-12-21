@@ -2,6 +2,10 @@ import { useCallback, useState, type ReactNode } from 'react';
 import { ApiRequestError, api } from '../api/client';
 import type {
   AutoscalerEventDto,
+  MiningRangeFactorOrigin,
+  MiningRangeFactorStatus,
+  MiningRangeStatus,
+  PhaseKind,
   StudySeedRunPhase,
   TaskEventDto,
   TaskKind,
@@ -14,6 +18,31 @@ import { Empty, ErrorText, Pagination, dateLabel, useQuery } from './ui';
 
 export type { TaskKind, TaskStatus };
 export { statuses, taskKinds };
+
+export const phaseKindLabels: Record<PhaseKind, string> = {
+  factor_screening: '因子筛选',
+  factor_combine: '因子合成',
+  strategy_backtest: '策略回测',
+  holdout_audit: '样本外验收',
+};
+export const miningRangeStatusLabels: Record<MiningRangeStatus, string> = {
+  active: '启用中',
+  archived: '已归档',
+};
+export const miningRangeFactorStatusLabels: Record<MiningRangeFactorStatus, string> = {
+  accepted: '已采纳',
+  rejected: '已淘汰',
+};
+export const miningRangeFactorOriginLabels: Record<MiningRangeFactorOrigin, string> = {
+  llm: 'LLM 挖掘',
+  gru: 'GRU 挖掘',
+  manual: '人工研究',
+};
+export const taskScopeLabels: Record<'mining_range' | 'study' | 'global', string> = {
+  mining_range: '挖掘靶场',
+  study: '研究课题',
+  global: '全局',
+};
 export const size = 20;
 
 export const waitReasons: Record<WaitReason, string> = {

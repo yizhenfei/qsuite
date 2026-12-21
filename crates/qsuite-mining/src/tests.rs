@@ -308,6 +308,7 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
         status_note: Some("private-status-note".into()),
         source: FactorSource::Manual,
         source_model: None,
+        discovery_end_date: None,
         created_at: "2018-01-01".into(),
         updated_at: "2019-02-03".into(),
         parent_ids: vec![739_102],
@@ -919,6 +920,22 @@ impl MiningFixture {
         let data = DataStore::new(dir.join("data"));
         let store = FactorStore::open_pool_default(dir.join("factors.db")).unwrap();
         seed_study(&store, "default");
+        store
+            .create_mining_range(qsuite_factor_store::CreateMiningRangeInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "default_range",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 60,
+                neutralize: "none",
+                exec_price: "open",
+                start_date: "2024-01-05",
+                end_date: "2024-01-24",
+            })
+            .unwrap();
         let fixture = Self { dir, data, store };
         let start = "1990-12-19".parse().unwrap();
         let dates: Vec<TradeDate> = (1..=24)
@@ -1122,7 +1139,8 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
         config,
         WAVE_CONFIG.into(),
         Arc::new(AtomicBool::new(false)),
-    );
+    )
+    .with_mining_range_id(1);
     let first = miner.run(&first_provider, None, None).unwrap();
     let attempts = fixture.store.list_mining_attempts(first.run_id).unwrap();
     assert_eq!(attempts[0].outcome, MiningOutcome::QualityFailed);
@@ -1435,7 +1453,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
                 end_date: None,
             }],
             phases: &[StudyPhaseBinding {
-                phase_kind: PhaseKind::FactorMining,
+                phase_kind: PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
         })

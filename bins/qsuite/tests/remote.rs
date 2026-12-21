@@ -525,10 +525,8 @@ fn remaining_routes() {
         ),
         ("factor-set list", "GET /studies/s/factor-sets"),
         ("factor-set show 1", "GET /studies/s/factor-sets/1"),
-        (
-            "factor-set accept 1",
-            "POST /studies/s/factor-sets/1/accept",
-        ),
+        ("range list --market cn_a", "GET /mining-ranges?market=cn_a"),
+        ("range show r1", "GET /mining-ranges/r1"),
         (
             "factor-set create --name n --factors 1,2",
             "POST /studies/s/factor-sets",
@@ -715,11 +713,11 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
         "gru start --study s --config gru.json --factor-set 9 --wait",
         vec![
             (
-                "POST /studies/s/gru-runs",
+                "POST /studies/s/gru-combines",
                 json!({"id":11,"status":"queued"}),
             ),
             (
-                "GET /studies/s/gru-runs/11",
+                "GET /studies/s/gru-combines/11",
                 json!({"id":11,"status":"completed"}),
             ),
         ],
@@ -727,16 +725,16 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
     assert_eq!(bodies[0]["factor_set_id"], 9);
     m.run(
         "gru list --study s",
-        vec![("GET /studies/s/gru-runs", json!([]))],
+        vec![("GET /studies/s/gru-combines", json!([]))],
     );
     m.run(
         "gru show 11 --study s",
-        vec![("GET /studies/s/gru-runs/11", json!({"id":11}))],
+        vec![("GET /studies/s/gru-combines/11", json!({"id":11}))],
     );
     m.run(
         "gru cancel 11 --study s",
         vec![(
-            "POST /studies/s/gru-runs/11/cancel",
+            "POST /studies/s/gru-combines/11/cancel",
             json!({"id":11,"status":"cancelled"}),
         )],
     );
@@ -979,4 +977,35 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["error"]["status"], 502);
     assert!(!v["error"]["message"].as_str().unwrap().contains("<html>"));
+}
+
+#[test]
+fn range_list_show_and_global_factor_eval_commands() {
+    let m = Mock::new();
+    let (out, reqs) = m.execute(
+        m.cli("factor eval f1 --range r1 --register --stamp-watermark"),
+        vec![(
+            "POST /mining-ranges/r1/factor-evals",
+            json!({"eval_id":"fe_7","status":"queued"}),
+        )],
+        "secret",
+        true,
+    );
+    assert_eq!(out["eval_id"], "fe_7");
+    assert_eq!(
+        reqs[0],
+        json!({"factor":"f1","params":{},"overrides":{},"include_series":false,"register_in_range":true,"stamp_watermark":true})
+    );
+    let m = Mock::new();
+    let (out, reqs) = m.execute(
+        m.cli("factor create - --market cn_a --range r1 --stamp-watermark"),
+        vec![("POST /factors", json!({"id":9}))],
+        "secret",
+        true,
+    );
+    assert_eq!(out["id"], 9);
+    assert_eq!(reqs[0]["market"], "cn_a");
+    assert_eq!(reqs[0]["mining_range"], "r1");
+    assert_eq!(reqs[0]["stamp_watermark"], true);
+    assert!(reqs[0].get("study").is_none());
 }

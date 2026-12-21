@@ -14,6 +14,10 @@ pub fn converge_factor_tasks_in(
     migrate_background_tasks: bool,
 ) -> Result<()> {
     drop_legacy_task_triggers_in(tx)?;
+    if table_exists_in(tx, "factor_eval_tasks")? {
+        converge_curation_tables(tx, migrate_background_tasks)?;
+        return Ok(());
+    }
     tx.execute_batch(include_str!("../schema_v18.sql"))?;
     converge_seed_runs(tx)?;
     rebuild_seed_child_fks(tx)?;

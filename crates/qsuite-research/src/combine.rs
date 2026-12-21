@@ -299,19 +299,23 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
 ) -> Result<usize> {
     let local = AtomicBool::new(false);
     let stop = stop.unwrap_or(&local);
-    let (study, mut models) = store.pending_lgbm_evaluations(study_id, segment_seq)?;
+    let (study, mut lgbm_models) = store.pending_lgbm_evaluations(study_id, segment_seq)?;
+    let (_, mut gru_models) = store.pending_gru_evaluations(study_id, segment_seq)?;
     if let Some(allowed) = frozen_ids {
         let allowed_set: std::collections::BTreeSet<i64> = allowed.iter().copied().collect();
-        models.retain(|(factor, _)| allowed_set.contains(&factor.id));
+        lgbm_models.retain(|(factor, _)| allowed_set.contains(&factor.id));
+        gru_models.retain(|(factor, _)| allowed_set.contains(&factor.id));
     }
-    if models.is_empty() || stop.load(Ordering::Acquire) {
+    let pending_len = lgbm_models.len() + gru_models.len();
+    if pending_len == 0 || stop.load(Ordering::Acquire) {
         return Ok(0);
     }
-    let total = frozen_ids.map_or(models.len(), <[i64]>::len);
-    let already_done = total.saturating_sub(models.len());
+    let total = frozen_ids.map_or(pending_len, <[i64]>::len);
+    let already_done = total.saturating_sub(pending_len);
     let eval_template = segment_template(&study, segment_seq)?;
     let mut count = 0;
-    for (idx, (factor, spec)) in models.into_iter().enumerate() {
+    let mut idx = 0;
+    for (factor, spec) in lgbm_models {
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -336,6 +340,45 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
             break;
         }
         count += 1;
+        idx += 1;
+    }
+    for (factor, spec) in gru_models {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let mut cfg = eval_template.clone();
+        if let Some(locked) =
+            store.holdout_locked_eval_settings(study_id, factor.id, segment_seq)?
+        {
+            cfg.decay = locked.decay;
+            cfg.truncation = locked.truncation;
+            cfg.booksize = locked.booksize;
+            cfg.ic_horizon = locked.ic_horizon;
+        }
+        let mut blobs = Vec::new();
+        let source = crate::gru::archived_source(spec, factor.expr_hash, blobs_dir, &mut blobs)
+            .map_err(|e| invalid(e.to_string()))?;
+        let req = ComputeRequest::EvalGru(qsuite_worker_proto::EvalGruRequest {
+            eval: cfg,
+            fp: Default::default(),
+            task: qsuite_worker_proto::GruEvalTask::Evaluate(Box::new(source)),
+            blobs,
+        });
+        let result = backend.execute_request_with_progress(req, stop, None);
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let ComputeResponse::EvalGru(out) = result.map_err(combine_error)? else {
+            return Err(invalid("expected EvalGru"));
+        };
+        let qsuite_worker_proto::EvalGruResponse::Evaluated(report) = *out else {
+            return Err(invalid("expected EvalGru Evaluated report"));
+        };
+        if !on_model(factor.id, already_done + idx + 1, total, &report)? {
+            break;
+        }
+        count += 1;
+        idx += 1;
     }
     Ok(count)
 }

@@ -19,7 +19,6 @@ interface Props {
   acceptedExprCount: number;
   pendingSyncCount: number;
   canManageSets: boolean;
-  canAcceptSets: boolean;
   canSync: boolean;
   syncBusy: boolean;
   activeSyncRun?: StudySeedRunRecord;
@@ -245,7 +244,7 @@ export default function FactorSetsView(props: Props) {
   </section>;
 }
 
-function FactorSetDrawer({ study, id, canManageSets, canAcceptSets, canCombine, notify, onClose, onCreate, onStartCombine, onMutated }: Props & {
+function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose, onCreate, onStartCombine, onMutated }: Props & {
   id: number; onClose: () => void; onCreate: (draft: Draft) => void;
 }) {
   const query = useQuery(
@@ -269,26 +268,6 @@ function FactorSetDrawer({ study, id, canManageSets, canAcceptSets, canCombine, 
     }
     wasBuilding.current = isBuildingSet(detail);
   }, [detail, onMutated]);
-
-  async function acceptMembers() {
-    if (busy) return;
-    setBusy(true);
-    setError(undefined);
-    try {
-      const { accepted_count } = await api.acceptStudyFactorSet(study.id, id);
-      notify(
-        accepted_count > 0
-          ? `已将因子集内 ${accepted_count} 个因子设为已采纳`
-          : '该因子集内成员均已是已采纳状态',
-        accepted_count > 0 ? 'green' : 'muted',
-      );
-      onMutated();
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function cancelOrRetry(mode: 'cancel' | 'retry') {
     if (busy) return;
@@ -356,8 +335,6 @@ function FactorSetDrawer({ study, id, canManageSets, canAcceptSets, canCombine, 
             {isReady && <button className="button" disabled={busy} onClick={() => onCreate({ parentSetId: id })}>以此为基底派生新集</button>}
             {detail.source_kind === 'derived' && <button className="button" disabled={busy}
               onClick={() => onCreate({ initialSpec: detail.spec })}>按原规则重算派生</button>}
-            {isReady && canAcceptSets && <button className="button" disabled={busy} onClick={() => void acceptMembers()}
-              title="将集合内已评测因子批量晋升为已采纳，作为后续 LLM 挖掘的相关性排斥基准">批量设为已采纳</button>}
             <button className="button" disabled={busy} onClick={() => { setError(undefined); setAction('edit'); }}>编辑信息</button>
             <button className="text-button red" disabled={busy} onClick={() => { setError(undefined); setAction('delete'); }}>删除</button>
           </>}

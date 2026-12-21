@@ -441,7 +441,7 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
             {"name": "holdout", "start_date": "2024-07-01", "end_date": "2024-12-31"}
         ],
         "phases": [
-            {"phase_kind": "factor_mining", "segment_seq": 1},
+            {"phase_kind": "factor_screening", "segment_seq": 1},
             {"phase_kind": "holdout_audit", "segment_seq": 2}
         ]
     });
@@ -526,6 +526,97 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     .await;
     assert_eq!(status, 200, "{voided}");
     assert_eq!(voided["study"]["status"], "voided");
+
+    let (status, range) = bearer_body(
+        &router,
+        "POST",
+        "/api/mining-ranges",
+        &admin,
+        "",
+        json!({
+            "market": "cn_a",
+            "bar_interval": "1d",
+            "fee_bps": 0.0,
+            "name": "rbac_range",
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "min_list_days": 60,
+            "neutralize": "industry",
+            "exec_price": "open",
+            "start_date": "2020-01-02",
+            "end_date": "2024-12-31"
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{range}");
+    let rid = range["id"].as_i64().unwrap();
+
+    // Research role is forbidden from mutating mining ranges, mining jobs, range GRU, or range factor status.
+    for (method, path, body) in [
+        (
+            "POST",
+            "/api/mining-ranges".to_string(),
+            json!({"name": "x"}),
+        ),
+        (
+            "PUT",
+            format!("/api/mining-ranges/{rid}"),
+            json!({"description": "x"}),
+        ),
+        (
+            "POST",
+            "/api/jobs".to_string(),
+            json!({"mining_range_id": rid, "model_id": 1, "config_toml": "[llm]"}),
+        ),
+        (
+            "POST",
+            format!("/api/mining-ranges/{rid}/gru-runs"),
+            json!({"mode": "train"}),
+        ),
+        (
+            "PUT",
+            format!("/api/mining-ranges/{rid}/factors/1"),
+            json!({"status": "rejected"}),
+        ),
+    ] {
+        let (st, err) = bearer_body(&router, method, &path, &research, "", body).await;
+        assert_eq!(st, 403, "{method} {path}: {err}");
+    }
+
+    // Research role IS allowed to create global factors and submit/cancel range factor-evals.
+    let (st, factor) = bearer_body(
+        &router,
+        "POST",
+        "/api/factors",
+        &research,
+        "",
+        json!({"market": "cn_a", "name": "res_f", "toml": "[steps]\noutput = 'close'"}),
+    )
+    .await;
+    assert_eq!(st, 201, "{factor}");
+    let (st, eval) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/mining-ranges/{rid}/factor-evals"),
+        &research,
+        "",
+        json!({"factor": factor["id"].to_string()}),
+    )
+    .await;
+    assert_eq!(st, 202, "{eval}");
+    let (st, _) = bearer_body(
+        &router,
+        "POST",
+        &format!(
+            "/api/mining-ranges/{rid}/factor-evals/{}/cancel",
+            eval["eval_id"].as_str().unwrap()
+        ),
+        &research,
+        "",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200);
 }
 
 async fn bearer_status(router: &Router, method: &str, path: &str, token: &str) -> u16 {
@@ -619,7 +710,7 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
                 {"name": "holdout", "start_date": "2024-07-01", "end_date": "2024-12-31"}
             ],
             "phases": [
-                {"phase_kind": "factor_mining", "segment_seq": 1},
+                {"phase_kind": "factor_screening", "segment_seq": 1},
                 {"phase_kind": "factor_combine", "segment_seq": 1},
                 {"phase_kind": "strategy_backtest", "segment_seq": 1},
                 {"phase_kind": "holdout_audit", "segment_seq": 2}
@@ -665,14 +756,37 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
     assert_eq!(status, 201, "{strategy}");
     let strat_id = strategy["strategy"]["id"].as_i64().unwrap();
 
-    // 3. Admin creates a mining job; verify non-Admin cannot see it in list/count/detail/events.
+    // 3. Admin creates a mining range + mining job; verify non-Admin cannot see it in list/count/detail/events.
+    let (r_status, range) = bearer_body(
+        &router,
+        "POST",
+        "/api/mining-ranges",
+        &admin,
+        "",
+        json!({
+            "market": "cn_a",
+            "bar_interval": "1d",
+            "fee_bps": 0.0,
+            "name": "rbac_owner_range",
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "min_list_days": 60,
+            "neutralize": "sector",
+            "exec_price": "open",
+            "start_date": "2024-01-02",
+            "end_date": "2024-06-28"
+        }),
+    )
+    .await;
+    assert_eq!(r_status, 201, "{range}");
+    let rid = range["id"].as_i64().unwrap();
     let (status, mining_job) = bearer_body(
         &router,
         "POST",
         "/api/jobs",
         &admin,
         "",
-        json!({"model_id": 1, "config_toml": "[llm]\n[eval]\nuniverse='all-stock'\n", "cost_policy": {"max_cost_per_factor": "1", "window_secs": 60}}),
+        json!({"mining_range_id": rid, "model_id": 1, "config_toml": "[llm]\n[eval]\nuniverse='all-stock'\n", "cost_policy": {"max_cost_per_factor": "1", "window_secs": 60}}),
     )
     .await;
     assert_eq!(status, 202, "{mining_job}");
@@ -746,13 +860,36 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
     let fe_id = fe["eval_id"].as_str().unwrap().to_owned();
     let fe_task = fe["task_id"].as_i64().unwrap();
 
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                 VALUES(?1,?2,'accepted','manual','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')
+                 ON CONFLICT(study_id,factor_id) DO UPDATE SET status='accepted'",
+                rusqlite::params![sid, _fid],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let (s, fs) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/studies/{sid}/factor-sets"),
+        &research_a,
+        "",
+        json!({"name": "rbac_fs", "factor_ids": [_fid]}),
+    )
+    .await;
+    assert_eq!(s, 201, "{fs}");
+    let fsid = fs["id"].as_i64().unwrap();
     let (s, gru) = bearer_body(
         &router,
         "POST",
-        &format!("/api/studies/{sid}/gru-runs"),
+        &format!("/api/studies/{sid}/gru-combines"),
         &research_a,
         "",
-        json!({"mode": "train", "device": "cpu", "name": "rbac_gru"}),
+        json!({"mode": "train", "device": "cpu", "name": "rbac_gru", "factor_set_id": fsid}),
     )
     .await;
     assert_eq!(s, 202, "{gru}");
@@ -797,7 +934,7 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
             json!({}),
         ),
         (
-            format!("/api/studies/{sid}/gru-runs/{gru_id}/cancel"),
+            format!("/api/studies/{sid}/gru-combines/{gru_id}/cancel"),
             json!({}),
         ),
     ] {
@@ -903,7 +1040,7 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
         bearer_body(
             &router,
             "POST",
-            &format!("/api/studies/{sid}/gru-runs/{gru_id}/cancel"),
+            &format!("/api/studies/{sid}/gru-combines/{gru_id}/cancel"),
             &research_b,
             "",
             json!({}),

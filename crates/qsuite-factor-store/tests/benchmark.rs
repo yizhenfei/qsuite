@@ -39,7 +39,7 @@ fn evaluations_keep_their_benchmark_across_idempotent_opens() {
                 end_date: None,
             }],
             phases: &[StudyPhaseBinding {
-                phase_kind: PhaseKind::FactorMining,
+                phase_kind: PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
             set_default: false,

@@ -105,6 +105,32 @@ pub async fn respond(mut socket: TcpStream, expressions: &[&str]) {
     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
 }
 
+#[allow(dead_code)]
+pub fn seed_range(
+    store: &qsuite_factor_store::FactorStore,
+    name: &str,
+    start_date: &str,
+    end_date: &str,
+) -> qsuite_factor_store::MiningRangeRecord {
+    use qsuite_factor_store::*;
+    store
+        .create_mining_range(CreateMiningRangeInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name,
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "none",
+            exec_price: "open",
+            start_date,
+            end_date,
+        })
+        .unwrap()
+}
+
 pub fn seed_study(
     store: &qsuite_factor_store::FactorStore,
     name: &str,
@@ -124,12 +150,12 @@ pub fn seed_study(
             exec_price: "open",
             set_default: false,
             segments: &[StudySegmentInput {
-                name: "Mining".into(),
+                name: "Screening".into(),
                 start_date: "2024-01-05".into(),
                 end_date: None,
             }],
             phases: &[StudyPhaseBinding {
-                phase_kind: PhaseKind::FactorMining,
+                phase_kind: PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
         })

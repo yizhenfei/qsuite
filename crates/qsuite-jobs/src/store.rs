@@ -178,10 +178,17 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
         name: "semantic_mining_jobs_and_defaults",
         sql: "",
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 19,
+        name: "global_mining_range_jobs",
+        sql: include_str!("global_mining_range_jobs.sql"),
+    },
 ];
 
 const JOB_SELECT: &str = "SELECT
-    j.task_id, j.kind, j.study_id, j.model_id, j.pricing_model, j.reasoning_effort,
+    j.task_id, j.kind, j.mining_range_id, j.model_id, j.pricing_model, j.reasoning_effort,
     j.currency, j.max_cost_per_factor, j.window_secs, j.max_total_cost,
     j.max_total_output_tokens, j.config_toml, j.total_cost, j.total_rounds,
     j.total_generated, j.total_accepted, j.total_fitness, j.total_output_tokens,
@@ -257,8 +264,7 @@ pub struct CostPolicy {
 
 #[derive(Deserialize)]
 pub struct SubmitMiningJobRequest {
-    #[serde(default)]
-    pub study_id: Option<i64>,
+    pub mining_range_id: i64,
     pub model_id: i64,
     pub title: Option<String>,
     pub config_toml: Option<String>,
@@ -271,7 +277,7 @@ pub struct SubmitMiningJobRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Job {
-    pub study_id: Option<i64>,
+    pub mining_range_id: i64,
     pub model_id: i64,
     pub pricing_model: String,
     pub reasoning_effort: Option<String>,
@@ -534,7 +540,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         .filter(|sum| *sum > Decimal::ZERO)
         .and_then(|sum| total_cost.checked_div(sum));
     Ok(Job {
-        study_id: row.get("study_id")?,
+        mining_range_id: row.get("mining_range_id")?,
         id: row.get("task_id")?,
         kind: row.get("kind")?,
         status,
@@ -913,6 +919,107 @@ pub fn initialize_shared_database_with_options(
     initialize_with_options(db, opts)
 }
 
+pub fn apply_jobs_v19(tx: &Transaction<'_>) -> std::result::Result<(), rusqlite::Error> {
+    if tx
+        .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='mining_range_id'")?
+        .exists([])?
+    {
+        return Ok(());
+    }
+    let has_jobs_rows: bool =
+        tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs)", [], |r| r.get(0))?;
+    let has_any_range: bool =
+        tx.query_row("SELECT EXISTS(SELECT 1 FROM mining_ranges)", [], |r| {
+            r.get(0)
+        })?;
+    if has_jobs_rows && !has_any_range {
+        let stamp = now();
+        tx.execute(
+            "INSERT INTO mining_ranges(
+                id, market, bar_interval, fee_bps, name, description,
+                universe, benchmark, min_list_days, neutralize, exec_price,
+                start_date, end_date, status, created_at, updated_at
+            ) VALUES(
+                1, 'cn_a', '1d', 0.0, 'legacy_baseline_range',
+                '系统升级自动派生的存量挖掘基线靶场',
+                'all-stock', '000300.SH', 60, 'sector', 'open',
+                '1990-01-01', '1990-01-01', 'archived', ?1, ?1
+            )",
+            params![stamp],
+        )?;
+        if tx
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sqlite_sequence'")?
+            .exists([])?
+        {
+            let updated = tx.execute(
+                "UPDATE sqlite_sequence SET seq = MAX(seq, 1) WHERE name = 'mining_ranges'",
+                [],
+            )?;
+            if updated == 0 {
+                tx.execute(
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES('mining_ranges', 1)",
+                    [],
+                )?;
+            }
+        }
+    }
+    tx.execute_batch(
+        "CREATE TABLE jobs_new (
+            task_id                 INTEGER PRIMARY KEY REFERENCES tasks(task_id),
+            kind                    TEXT NOT NULL DEFAULT 'factor_mine',
+            mining_range_id         INTEGER NOT NULL REFERENCES mining_ranges(id),
+            model_id                INTEGER REFERENCES llm_models(id),
+            pricing_model           TEXT NOT NULL,
+            reasoning_effort        TEXT,
+            currency                TEXT NOT NULL,
+            max_cost_per_factor     TEXT NOT NULL,
+            window_secs             INTEGER NOT NULL,
+            max_total_cost          TEXT,
+            max_total_output_tokens INTEGER,
+            config_toml             TEXT NOT NULL DEFAULT '',
+            total_cost              TEXT NOT NULL DEFAULT '0',
+            total_rounds            INTEGER NOT NULL DEFAULT 0,
+            total_generated         INTEGER NOT NULL DEFAULT 0,
+            total_accepted          INTEGER NOT NULL DEFAULT 0,
+            total_fitness           REAL DEFAULT 0,
+            total_output_tokens     INTEGER NOT NULL DEFAULT 0,
+            active_ms               INTEGER NOT NULL DEFAULT 0,
+            active_secs             INTEGER GENERATED ALWAYS AS (active_ms / 1000) VIRTUAL,
+            waves_completed         INTEGER NOT NULL DEFAULT 0,
+            consecutive_failures    INTEGER NOT NULL DEFAULT 0,
+            current_run_id          INTEGER
+        );
+        INSERT INTO jobs_new(
+            task_id, kind, mining_range_id, model_id, pricing_model, reasoning_effort,
+            currency, max_cost_per_factor, window_secs, max_total_cost,
+            max_total_output_tokens, config_toml, total_cost, total_rounds,
+            total_generated, total_accepted, total_fitness, total_output_tokens,
+            active_ms, waves_completed, consecutive_failures, current_run_id
+        )
+        SELECT task_id, kind,
+               COALESCE((SELECT mr.id FROM mining_ranges mr WHERE mr.id = study_id),
+                        (SELECT MIN(id) FROM mining_ranges)),
+               model_id, pricing_model, reasoning_effort,
+               currency, max_cost_per_factor, window_secs, max_total_cost,
+               max_total_output_tokens, config_toml, total_cost, total_rounds,
+               total_generated, total_accepted, total_fitness, total_output_tokens,
+               active_ms, waves_completed, consecutive_failures, current_run_id
+        FROM jobs;
+        DROP INDEX IF EXISTS jobs_study;
+        DROP INDEX IF EXISTS jobs_model;
+        DROP INDEX IF EXISTS jobs_range;
+        DROP TABLE jobs;
+        ALTER TABLE jobs_new RENAME TO jobs;
+        CREATE INDEX jobs_model ON jobs(model_id);
+        CREATE INDEX jobs_range ON jobs(mining_range_id, task_id);
+        UPDATE tasks SET study_id = NULL WHERE kind = 'mining';
+        UPDATE tasks SET study_id = NULL
+         WHERE kind = 'gru'
+           AND task_id IN (SELECT task_id FROM gru_mining_runs WHERE mining_range_id IS NOT NULL);",
+    )?;
+    Ok(())
+}
+
 pub fn initialize_shared_database(
     db: &mut Connection,
     layout: Option<&StorageLayout>,
@@ -1240,7 +1347,28 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
     qsuite_factor_store::migrate_factor_pre_convergence_with_paths(db, legacy_models, blobs)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
     qsuite_backtest_store::migrate_backtest_pre_convergence(db)?;
+    let factor_ver =
+        sqlite::validate_migrations(db, "factor", qsuite_factor_store::FACTOR_MIGRATIONS)
+            .map_err(|error| JobsError::Invalid(error.to_string()))?;
     let jobs_ver = sqlite::validate_migrations(db, NAMESPACE, JOBS_MIGRATIONS)?;
+    if jobs_ver < 13 && factor_ver >= 23 {
+        sqlite::migrate_with(db, NAMESPACE, &JOBS_MIGRATIONS[..12], |tx, migration| {
+            if migration.version == 1 && opts.seed_defaults {
+                seed_pricing(tx)?;
+            }
+            if migration.version == 4 && opts.seed_defaults {
+                seed_kimi_defaults(tx)?;
+            }
+            if migration.version == 9 && opts.seed_defaults {
+                seed_codex_defaults(tx)?;
+            }
+            Ok::<_, JobsError>(())
+        })?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("ALTER TABLE jobs ADD COLUMN total_fitness REAL DEFAULT 0;")?;
+        tx.commit()?;
+        sqlite::record_baseline(db, NAMESPACE, JOBS_MIGRATIONS, 13)?;
+    }
     if jobs_ver < 16 {
         sqlite::migrate_with(db, NAMESPACE, &JOBS_MIGRATIONS[..15], |tx, migration| {
             if migration.version == 1 && opts.seed_defaults {
@@ -1280,18 +1408,26 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
         })?;
     }
     qsuite_storage::tasks::migrate_task_schema(db)?;
+    if jobs_ver < 19 {
+        sqlite::migrate_with(db, NAMESPACE, &JOBS_MIGRATIONS[..18], |tx, migration| {
+            if migration.version == 16 {
+                converge_shared_db_in(tx)?;
+            }
+            if migration.version == 18 {
+                upgrade_jobs_v18_in(tx)?;
+            }
+            Ok::<_, JobsError>(())
+        })?;
+    }
+    // Apply any post-convergence domain migrations (factor v19..v23) before jobs v19.
+    qsuite_factor_store::migrate_factor_namespace_with_paths(db, legacy_models, blobs)
+        .map_err(|error| JobsError::Invalid(error.to_string()))?;
     sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
-        if migration.version == 16 {
-            converge_shared_db_in(tx)?;
-        }
-        if migration.version == 18 {
-            upgrade_jobs_v18_in(tx)?;
+        if migration.version == 19 {
+            apply_jobs_v19(tx)?;
         }
         Ok::<_, JobsError>(())
     })?;
-    // Apply any post-convergence domain migrations (e.g., factor v19+, backtest v8+).
-    qsuite_factor_store::migrate_factor_namespace_with_paths(db, legacy_models, blobs)
-        .map_err(|error| JobsError::Invalid(error.to_string()))?;
     qsuite_backtest_store::migrate_backtest_schema(db)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
     if opts.layout.is_some() || opts.seed_defaults {
@@ -1657,7 +1793,7 @@ impl Store {
     ) -> Result<Job> {
         let title = req.title.clone();
         let policy = req.cost_policy.clone();
-        let study_id = req.study_id;
+        let mining_range_id = req.mining_range_id;
         let model_id = req.model_id;
         let snapshot = snapshot.to_owned();
         let reasoning_effort = reasoning_effort
@@ -1673,7 +1809,7 @@ impl Store {
                 &tx,
                 TaskKind::Mining,
                 title.as_deref().unwrap_or(&model.display_name),
-                study_id,
+                None,
                 TaskPriority::Normal,
                 None,
                 &stamp,
@@ -1684,7 +1820,7 @@ impl Store {
             )?;
             tx.execute(
                 "INSERT INTO jobs(task_id, pricing_model, currency, max_cost_per_factor, window_secs,
-                                  max_total_cost, max_total_output_tokens, model_id, reasoning_effort, study_id, config_toml)
+                                  max_total_cost, max_total_output_tokens, model_id, reasoning_effort, mining_range_id, config_toml)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     task_id,
@@ -1696,7 +1832,7 @@ impl Store {
                     policy.max_total_output_tokens,
                     model_id,
                     reasoning_effort,
-                    study_id,
+                    mining_range_id,
                     snapshot,
                 ],
             )?;
@@ -1738,12 +1874,14 @@ impl Store {
         limit: u32,
         offset: u64,
     ) -> Result<Vec<Job>> {
-        self.list_jobs_in_study(None, status, sort, order, usd_to_cny, (limit, offset))
+        self.list_jobs_in_range(None, None, status, sort, order, usd_to_cny, (limit, offset))
     }
 
-    pub fn list_jobs_in_study(
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_jobs_in_range(
         &self,
-        study_id: Option<i64>,
+        mining_range_id: Option<i64>,
+        market: Option<&str>,
         status: Option<JobStatusFilter>,
         sort: JobSortField,
         order: Option<JobSortOrder>,
@@ -1777,9 +1915,9 @@ impl Store {
                 many(
                     &db,
                     &format!(
-                        "{JOB_SELECT} WHERE {where_clause} AND (?2 IS NULL OR j.study_id=?2) ORDER BY j.task_id {dir} LIMIT ?3 OFFSET ?4"
+                        "{JOB_SELECT} JOIN mining_ranges mr ON mr.id = j.mining_range_id WHERE {where_clause} AND (?2 IS NULL OR j.mining_range_id=?2) AND (?3 IS NULL OR mr.market=?3) ORDER BY j.task_id {dir} LIMIT ?4 OFFSET ?5"
                     ),
-                    params![single_status, study_id, limit, offset],
+                    params![single_status, mining_range_id, market, limit, offset],
                     job_row,
                 )?
             }
@@ -1787,9 +1925,9 @@ impl Store {
                 let mut all = many(
                     &db,
                     &format!(
-                        "{JOB_SELECT} WHERE {where_clause} AND (?2 IS NULL OR j.study_id=?2) ORDER BY j.task_id DESC"
+                        "{JOB_SELECT} JOIN mining_ranges mr ON mr.id = j.mining_range_id WHERE {where_clause} AND (?2 IS NULL OR j.mining_range_id=?2) AND (?3 IS NULL OR mr.market=?3) ORDER BY j.task_id DESC"
                     ),
-                    params![single_status, study_id],
+                    params![single_status, mining_range_id, market],
                     job_row,
                 )?;
                 let dir = order.unwrap_or(JobSortOrder::Asc);
@@ -1829,21 +1967,21 @@ impl Store {
     }
 
     pub fn job_counts(&self) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
-        self.job_counts_in_study(None)
+        self.job_counts_in_range(None)
     }
 
-    pub fn job_counts_in_study(
+    pub fn job_counts_in_range(
         &self,
-        study_id: Option<i64>,
+        mining_range_id: Option<i64>,
     ) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
         let reader = self.pool.read();
         let db = reader.unchecked_transaction()?;
-        Self::job_counts_in_study_in(&db, study_id)
+        Self::job_counts_in_range_in(&db, mining_range_id)
     }
 
-    pub fn job_counts_in_study_in(
+    pub fn job_counts_in_range_in(
         db: &Connection,
-        study_id: Option<i64>,
+        mining_range_id: Option<i64>,
     ) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
         JobStatus::ALL
             .into_iter()
@@ -1851,8 +1989,8 @@ impl Store {
                 let count = db.query_row(
                     "SELECT count(*) FROM jobs j INNER JOIN tasks t ON t.task_id = j.task_id
                      WHERE CASE t.status WHEN 'pausing' THEN 'running' WHEN 'paused' THEN 'running' WHEN 'cancelling' THEN 'running' ELSE t.status END = ?1
-                       AND (?2 IS NULL OR j.study_id=?2)",
-                    params![status.as_str(), study_id],
+                       AND (?2 IS NULL OR j.mining_range_id=?2)",
+                    params![status.as_str(), mining_range_id],
                     |row| row.get(0),
                 )?;
                 Ok((status, count))
@@ -1860,25 +1998,28 @@ impl Store {
             .collect()
     }
 
-    pub(crate) fn cancel_study_jobs(&self, study_id: i64) -> Result<Vec<Job>> {
+    pub(crate) fn cancel_range_jobs(&self, mining_range_id: i64) -> Result<Vec<Job>> {
         self.pool
-            .write_tx(|tx| Self::cancel_study_jobs_in(tx, study_id))
+            .write_tx(|tx| Self::cancel_range_jobs_in(tx, mining_range_id))
     }
 
-    pub(crate) fn cancel_study_jobs_in(tx: &Transaction<'_>, study_id: i64) -> Result<Vec<Job>> {
+    pub(crate) fn cancel_range_jobs_in(
+        tx: &Transaction<'_>,
+        mining_range_id: i64,
+    ) -> Result<Vec<Job>> {
         use qsuite_storage::tasks::TaskStore;
         let ids: Vec<i64> = tx
             .prepare(
                 "SELECT j.task_id FROM jobs j
                  INNER JOIN tasks t ON t.task_id = j.task_id
-                 WHERE j.study_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+                 WHERE j.mining_range_id=?1 AND t.status IN ('queued','running','pausing','paused')",
             )?
-            .query_map([study_id], |r| r.get(0))?
+            .query_map([mining_range_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let stamp = now();
         let mut jobs = Vec::with_capacity(ids.len());
         for tid in ids {
-            TaskStore::cancel_task_in(tx, tid, None, None, Some("user_stopped"), &stamp)?;
+            TaskStore::cancel_task_in(tx, tid, None, None, Some("range_archived"), &stamp)?;
             jobs.push(find_job(tx, tid)?);
         }
         Ok(jobs)
@@ -2020,7 +2161,7 @@ impl Store {
                  total_fitness = total_fitness + CASE WHEN ?5 = 0 THEN 0 ELSE (
                      SELECT CASE WHEN COUNT(fitness) = ?5 THEN SUM(fitness) END
                      FROM accepted_attempt_fitness
-                     WHERE run_id = ?2 AND round_no = ?9 AND study_id = jobs.study_id
+                     WHERE run_id = ?2 AND round_no = ?9 AND mining_range_id = jobs.mining_range_id
                  ) END
                  WHERE task_id = ?1",
                 params![

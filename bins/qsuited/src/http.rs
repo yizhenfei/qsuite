@@ -6,6 +6,7 @@ mod curation;
 mod factors;
 mod gru;
 mod mining;
+mod mining_ranges;
 mod research;
 mod settings;
 mod strategies;
@@ -70,14 +71,15 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .merge(combine::routes())
         .merge(curation::routes())
         .merge(mining::routes())
+        .merge(mining_ranges::routes())
         .merge(settings::routes())
         .route(
-            "/studies/{target}/gru-runs",
+            "/studies/{target}/gru-combines",
             get(gru::list).post(gru::start),
         )
-        .route("/studies/{target}/gru-runs/{run_id}", get(gru::detail))
+        .route("/studies/{target}/gru-combines/{run_id}", get(gru::detail))
         .route(
-            "/studies/{target}/gru-runs/{run_id}/cancel",
+            "/studies/{target}/gru-combines/{run_id}/cancel",
             post(gru::cancel),
         )
         .route("/capabilities", get(research::capabilities))

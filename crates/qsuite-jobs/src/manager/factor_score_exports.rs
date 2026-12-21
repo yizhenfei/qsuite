@@ -248,7 +248,7 @@ fn load_score_export_row(
         .query_row(
             "SELECT e.task_id, e.study_id, e.factor_id, e.segment_seq, e.request_json,
                     e.result_summary_json, t.status, t.created_at, t.finished_at, t.error_message
-             FROM study_factor_eval_tasks e
+             FROM factor_eval_tasks e
              JOIN tasks t USING(task_id)
              WHERE e.task_id = ?1
                AND e.study_id = ?2
@@ -324,14 +324,14 @@ pub(crate) fn active_score_export_blob_hashes_in(
     let mut keep = std::collections::BTreeSet::new();
     let exists: bool = db
         .prepare_cached(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='study_factor_eval_tasks'",
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='factor_eval_tasks'",
         )?
         .exists([])?;
     if !exists {
         return Ok(keep);
     }
     let mut stmt = db.prepare(
-        "SELECT result_summary_json FROM study_factor_eval_tasks
+        "SELECT result_summary_json FROM factor_eval_tasks
          WHERE json_extract(request_json, '$.kind') = ?1 AND result_summary_json IS NOT NULL",
     )?;
     let rows = stmt.query_map([SCORE_EXPORT_TARGET_KIND], |r| r.get::<_, String>(0))?;
@@ -578,7 +578,7 @@ impl JobManager {
                 &stamp,
             )?;
             tx.execute(
-                "INSERT INTO study_factor_eval_tasks(
+                "INSERT INTO factor_eval_tasks(
                     task_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
                 params![
@@ -836,7 +836,7 @@ impl JobManager {
                 let stamp = timestamp(now);
                 m.db_pool().write_tx(|tx| {
                     tx.execute(
-                        "UPDATE study_factor_eval_tasks
+                        "UPDATE factor_eval_tasks
                          SET result_summary_json = ?1, updated_at = ?2
                          WHERE task_id = ?3",
                         params![result_json, stamp, task_id],

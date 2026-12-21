@@ -9,7 +9,8 @@ import StrategyWorkspaceView from './components/StrategyWorkspaceView';
 import StudyWorkspaceView from './components/StudyWorkspaceView';
 import { TaskCenter, Alerts } from './components/TaskCenter';
 import { Cluster, Autoscaler } from './components/Compute';
-import BackgroundTasksView from './components/BackgroundTasksView';
+import FactorLibraryView from './components/FactorLibraryView';
+import MiningRangeDetailView from './components/MiningRangeDetailView';
 import MaintenanceView from './components/MaintenanceView';
 import PricingView from './components/PricingView';
 import SiteSettingsView from './components/SiteSettingsView';
@@ -19,12 +20,21 @@ import { defaultRouteForView, parseRoute, routePath } from './routes';
 import type { AppRoute, View } from './routes';
 import { NavigationContext } from './components/AppLink';
 
+const factorLibraryTabLabels = {
+  research: '因子研究',
+  mining: '挖掘任务',
+  ranges: '挖掘靶场',
+  curation: '因子治理',
+} as const;
+
 const views: Record<View, string> = {
   strategies: '策略库',
   strategy: '策略库',
   studies: '研究课题',
   study: '研究课题',
-  tasks: '全局任务中心', workers: '算力集群', autoscaler: '自动扩缩容', alerts: '后台告警', curation: '因子治理',
+  'factor-library': '因子库',
+  'mining-range': '挖掘靶场',
+  tasks: '全局任务中心', workers: '算力集群', autoscaler: '自动扩缩容', alerts: '后台告警',
   maintenance: '维护事件',
   pricing: '模型配置',
   settings: '全站配置',
@@ -32,9 +42,9 @@ const views: Record<View, string> = {
 
 type NavGroup = 'research' | 'maintenance' | 'compute';
 const navGroups: { id: NavGroup; label: string; items: View[] }[] = [
-  { id: 'research', label: '研究', items: ['studies', 'strategies'] },
-  { id: 'compute', label: '任务与算力', items: ['tasks','workers','autoscaler','alerts'] },
-  { id: 'maintenance', label: '维护任务', items: ['curation', 'maintenance', 'pricing', 'settings'] },
+  { id: 'research', label: '研究', items: ['studies', 'factor-library', 'strategies'] },
+  { id: 'compute', label: '任务与算力', items: ['tasks', 'workers', 'autoscaler', 'alerts'] },
+  { id: 'maintenance', label: '维护任务', items: ['maintenance', 'pricing', 'settings'] },
 ];
 
 function initialMarket(): MarketDomain {
@@ -48,7 +58,7 @@ function initialMarket(): MarketDomain {
 }
 
 export default function App() {
-  const [route, setRoute] = useState<AppRoute>(() => parseRoute(window.location.pathname));
+  const [route, setRoute] = useState<AppRoute>(() => parseRoute(window.location.pathname, window.location.search));
   const [market, setMarket] = useState<MarketDomain>(initialMarket);
   const view = route.view;
   const [loadedStrategy, setLoadedStrategy] = useState<{ id: number; name: string; market?: MarketDomain }>();
@@ -65,6 +75,13 @@ export default function App() {
   const onStudyLoaded = useCallback((name: string, m?: MarketDomain) => {
     if (studyId) setLoaded({ id: studyId, name, market: m });
   }, [studyId]);
+  const [loadedRange, setLoadedRange] = useState<{ id: number; name: string; market?: MarketDomain }>();
+  const rangeId = route.view === 'mining-range' ? route.rangeId : undefined;
+  const rangeName = loadedRange && loadedRange.id === rangeId ? loadedRange.name : `#${rangeId}`;
+  const rangeMarket = loadedRange && loadedRange.id === rangeId ? loadedRange.market : market;
+  const onRangeLoaded = useCallback((name: string, m?: MarketDomain) => {
+    if (rangeId) setLoadedRange({ id: rangeId, name, market: m });
+  }, [rangeId]);
   const changeMarket = useCallback((next: MarketDomain) => {
     setMarket(next);
     try { window.localStorage.setItem('qsuite.market', next); } catch { /* ignore */ }
@@ -84,7 +101,8 @@ export default function App() {
 
   const navigate = useCallback((next: AppRoute, options?: { replace?: boolean }) => {
     const target = routePath(next);
-    if (window.location.pathname !== target || window.location.search) {
+    const current = window.location.pathname + window.location.search;
+    if (current !== target) {
       window.history[options?.replace ? 'replaceState' : 'pushState'](null, '', target);
     }
     setRoute(next);
@@ -102,14 +120,20 @@ export default function App() {
 
   useEffect(() => {
     const canonical = routePath(route);
-    if (window.location.pathname !== canonical) {
-      window.history.replaceState(null, '', `${canonical}${window.location.search}`);
+    const current = window.location.pathname + window.location.search;
+    if (current !== canonical && route.view !== 'studies' && route.view !== 'strategies' && route.view !== 'factor-library') {
+      window.history.replaceState(null, '', canonical);
+    } else if (window.location.pathname !== canonical.split('?')[0]) {
+      window.history.replaceState(null, '', `${canonical.split('?')[0]}${window.location.search}`);
     }
-    document.title = `${views[route.view]} · QSuite`;
+    const title = route.view === 'factor-library'
+      ? `${factorLibraryTabLabels[route.tab]} · 因子库`
+      : views[route.view];
+    document.title = `${title} · QSuite`;
   }, [route]);
 
   useEffect(() => {
-    const onPopState = () => setRoute(parseRoute(window.location.pathname));
+    const onPopState = () => setRoute(parseRoute(window.location.pathname, window.location.search));
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -217,7 +241,7 @@ export default function App() {
           <span className="brand-divider" aria-hidden="true" />
           <span className="brand-name">QSUITE</span>
         </div>
-        {view !== 'study' && view !== 'strategy' && (
+        {view !== 'study' && view !== 'strategy' && view !== 'mining-range' && (
           <div className="mode-switch market-switch" role="group" aria-label="市场域切换">
             {(['cn_a', 'crypto'] as const).map((m) => (
               <button type="button" key={m} className={market === m ? 'active' : ''}
@@ -249,7 +273,7 @@ export default function App() {
                   <div className="nav-dropdown" role="menu" aria-labelledby={`nav-trigger-${group.id}`}>
                     {group.items.map((item) => (
                       <button type="button" key={item} className="nav-dropdown-item" role="menuitem"
-                        aria-current={view === item ? 'page' : undefined}
+                        aria-current={defaultRouteForView(view).view === item ? 'page' : undefined}
                         onClick={() => {
                           navigate(defaultRouteForView(item));
                           setOpenGroup(null);
@@ -277,6 +301,20 @@ export default function App() {
             <button type="button" className="breadcrumb-link" onClick={() => { if (studyMarket) changeMarket(studyMarket); navigate({ view: 'studies', status: 'active' }); }}>研究课题</button>
             <span className="muted" aria-hidden="true">/</span>
             <span className="truncate" title={studyName}>{studyName}</span>
+          </> : route.view === 'mining-range' ? <>
+            <span className="muted">{marketLabels[rangeMarket ?? 'cn_a']}</span>
+            <span className="muted" aria-hidden="true">/</span>
+            <button className="breadcrumb-link" onClick={() => { if (rangeMarket) changeMarket(rangeMarket); navigate({ view: 'factor-library', tab: 'research' }); }}>因子库</button>
+            <span className="muted" aria-hidden="true">/</span>
+            <button className="breadcrumb-link" onClick={() => { if (rangeMarket) changeMarket(rangeMarket); navigate({ view: 'factor-library', tab: 'ranges' }); }}>挖掘靶场</button>
+            <span className="muted" aria-hidden="true">/</span>
+            <span className="truncate" title={rangeName}>{rangeName}</span>
+          </> : route.view === 'factor-library' ? <>
+            <span className="muted">研究</span>
+            <span className="muted" aria-hidden="true">/</span>
+            <button className="breadcrumb-link" onClick={() => navigate({ view: 'factor-library', tab: 'research' })}>因子库</button>
+            <span className="muted" aria-hidden="true">/</span>
+            <span>{factorLibraryTabLabels[route.tab]}</span>
           </> : <>
             <span className="muted">{activeGroup?.label}</span>
             <span className="muted" aria-hidden="true">/</span>
@@ -308,13 +346,28 @@ export default function App() {
           status={status.data} pending={pendingPricing}
           openMaintenance={() => navigate({ view: 'maintenance', tab: 'pending' })}
           notify={notify} refreshStatus={refreshStatus} />}
-        {route.view === 'tasks' && <TaskCenter id={route.id} open={id => navigate({ view: 'tasks', id })} />}
+        {route.view === 'factor-library' && <FactorLibraryView route={route} market={market}
+          onRouteChange={(next, options) => navigate(next, options)}
+          onOpenRange={(id) => navigate({ view: 'mining-range', rangeId: id, subview: 'overview' })}
+          status={status.data} pending={pendingPricing}
+          openMaintenance={() => navigate({ view: 'maintenance', tab: 'pending' })}
+          notify={notify} refreshStatus={refreshStatus} />}
+        {route.view === 'mining-range' && <MiningRangeDetailView key={route.rangeId} route={route}
+          onLoaded={onRangeLoaded}
+          onSubviewChange={(subview, options) => navigate({ ...route, subview }, options)}
+          onOpenMiningJobs={(miningKind) => navigate({ view: 'factor-library', tab: 'mining', rangeId: route.rangeId, miningKind, jobTab: 'running' })}
+          status={status.data} pending={pendingPricing}
+          openMaintenance={() => navigate({ view: 'maintenance', tab: 'pending' })}
+          notify={notify} refreshStatus={refreshStatus} />}
+        {route.view === 'tasks' && <TaskCenter id={route.id}
+          open={(id) => navigate({ view: 'tasks', id })}
+          onOpenRoute={(href) => {
+            const url = new URL(href, window.location.origin);
+            navigate(parseRoute(url.pathname, url.search));
+          }} />}
         {route.view === 'workers' && <Cluster id={route.id} open={id => navigate({ view: 'workers', id })} />}
         {route.view === 'alerts' && <Alerts />}
         {route.view === 'autoscaler' && <Autoscaler />}
-        {route.view === 'curation' && <BackgroundTasksView tab={route.tab}
-          onTabChange={(tab) => navigate({ view: 'curation', tab })}
-          notify={notify} refreshStatus={refreshStatus} />}
         {route.view === 'maintenance' && <MaintenanceView tab={route.tab}
           onTabChange={(tab) => navigate({ view: 'maintenance', tab })}
           notify={notify} refreshStatus={refreshStatus} />}

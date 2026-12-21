@@ -2,7 +2,7 @@ use super::*;
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 
 const SEED_SELECT: &str = "SELECT
-    r.task_id, r.study_id, r.segment_seq, r.options_json,
+    r.task_id, r.study_id, r.segment_seq, r.options_json, r.firewall_blocked_count,
     r.eval_cache_hits, r.synced_count,
     r.already_in_study_count, r.consecutive_failures, r.resume_count,
     r.curation_task_id, r.curation_target_max_factor_id, r.has_legacy_report, r.report_json,
@@ -77,6 +77,7 @@ fn read_seed_run(r: &rusqlite::Row<'_>) -> Result<StudySeedRunRecord> {
         phase: parse_seed_phase(r.get("stage")?, status),
         options: serde_json::from_str(&r.get::<_, String>("options_json")?)?,
         candidates_total: r.get("candidates_total")?,
+        firewall_blocked_count: r.get("firewall_blocked_count")?,
         evaluated_count: r.get("evaluated_count")?,
         eval_cache_hits: r.get("eval_cache_hits")?,
         synced_count: r.get("synced_count")?,

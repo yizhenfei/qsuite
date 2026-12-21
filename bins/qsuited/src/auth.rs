@@ -308,6 +308,7 @@ pub(crate) fn authorize(
                     "seed-runs"
                         | "factor-sets"
                         | "gru-runs"
+                        | "gru-combines"
                         | "combine-runs"
                         | "single-factor-benchmark"
                         | "backtest-tasks"
@@ -321,6 +322,7 @@ pub(crate) fn authorize(
                     "seed-runs"
                         | "factor-sets"
                         | "gru-runs"
+                        | "gru-combines"
                         | "combine-runs"
                         | "factor-evals"
                         | "factor-corrs"
@@ -349,6 +351,11 @@ pub(crate) fn authorize(
                 | ["tasks"]
                 | ["tasks", _]
                 | ["tasks", _, "events"]
+                | ["mining-ranges"]
+                | ["mining-ranges", _]
+                | ["mining-ranges", _, "factors" | "model-stats" | "gru-runs"]
+                | ["mining-ranges", _, "factor-evals" | "gru-runs", _]
+                | ["gru-runs"]
         );
         return if read_allowed {
             Ok(())
@@ -386,6 +393,8 @@ pub(crate) fn authorize(
             | ["factors" | "studies" | "strategies"]
             | ["curation", "run"]
             | ["tasks", _, "cancel"]
+            | ["mining-ranges", _, "factor-evals"]
+            | ["mining-ranges", _, "factor-evals", _, "cancel"]
             | [
                 "studies",
                 _,
@@ -396,6 +405,7 @@ pub(crate) fn authorize(
                 | "factor-sets"
                 | "combine-runs"
                 | "gru-runs"
+                | "gru-combines"
                 | "backtest-tasks",
             ]
             | ["studies", _, "seed-runs", _, "cancel" | "retry"]
@@ -412,6 +422,7 @@ pub(crate) fn authorize(
                 _,
                 "combine-runs"
                 | "gru-runs"
+                | "gru-combines"
                 | "backtest-tasks"
                 | "factor-evals"
                 | "factor-score-exports"
@@ -854,11 +865,12 @@ mod tests {
             (Method::POST, "/studies/t/factor-sets"),
             (Method::POST, "/studies/t/factor-sets/preview"),
             (Method::PUT, "/studies/t/factor-sets/f"),
-            (Method::POST, "/studies/t/factor-sets/f/accept"),
             (Method::POST, "/studies/t/factor-sets/f/cancel"),
             (Method::POST, "/studies/t/factor-sets/f/retry"),
-            (Method::POST, "/studies/t/gru-runs"),
-            (Method::POST, "/studies/t/gru-runs/r/cancel"),
+            (Method::POST, "/studies/t/gru-combines"),
+            (Method::POST, "/studies/t/gru-combines/r/cancel"),
+            (Method::POST, "/mining-ranges/1/factor-evals"),
+            (Method::POST, "/mining-ranges/1/factor-evals/fe_1/cancel"),
             (Method::POST, "/studies/t/combine-runs"),
             (Method::POST, "/studies/t/combine-runs/r/cancel"),
             (Method::POST, "/strategies"),

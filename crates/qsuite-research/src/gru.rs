@@ -140,11 +140,16 @@ pub fn execute_with_progress(
     Err(error)
 }
 
+#[derive(Clone, Copy)]
+enum GruScope {
+    Range(i64),
+    Study { study_id: i64, segment_seq: i32 },
+}
+
 struct Run<'a> {
     store: &'a FactorStore,
     run_id: i64,
-    study_id: i64,
-    segment_seq: i32,
+    scope: GruScope,
     blobs_dir: &'a Path,
     stop: &'a AtomicBool,
     cfg: RunConfig,
@@ -204,16 +209,45 @@ fn run_trials(
     stop: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(GruProgressEvent)>,
 ) -> Result<Status> {
-    let study = store.resolve_study(run.study_id.map(|v| v.to_string()).as_deref())?;
-    if !study.is_phase_active(PhaseKind::FactorMining)
-        || run
-            .segment_seq
-            .is_some_and(|seq| seq != study.current_segment_seq)
-    {
-        return Err(FactorStoreError::StudyBoundaryViolation(
-            "inactive GRU mining segment".into(),
-        ));
-    }
+    let scope = match (run.mining_range_id, run.study_id) {
+        (Some(range_id), None) => {
+            let range = store.get_mining_range(&range_id.to_string())?.range;
+            if range.status != MiningRangeStatus::Active {
+                return Err(FactorStoreError::Conflict(format!(
+                    "mining range {:?} is archived and read-only",
+                    range.name
+                )));
+            }
+            if cfg.factor_set_id.is_some() {
+                return Err(invalid("global range GRU run cannot specify factor_set_id"));
+            }
+            GruScope::Range(range.id)
+        }
+        (None, Some(study_id)) => {
+            let study = store.resolve_study(Some(&study_id.to_string()))?;
+            if !study.is_phase_active(PhaseKind::FactorCombine)
+                || run
+                    .segment_seq
+                    .is_some_and(|seq| seq != study.current_segment_seq)
+            {
+                return Err(FactorStoreError::StudyBoundaryViolation(
+                    "inactive GRU combine segment".into(),
+                ));
+            }
+            if cfg.factor_set_id.is_none() {
+                return Err(invalid("study GRU combine requires factor_set_id"));
+            }
+            GruScope::Study {
+                study_id: study.id,
+                segment_seq: study.current_segment_seq,
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "GRU run must bind exactly one mining_range_id or study_id",
+            ));
+        }
+    };
     let (candidates, target, fp) = match (&cfg.train, &cfg.mine) {
         (Some(train_config), None) => (
             vec![GruMineCandidate {
@@ -288,15 +322,19 @@ fn run_trials(
         });
     }
     let hashes = trials.iter().map(|t| t.hash.as_str()).collect::<Vec<_>>();
-    let existing = store.lookup_factor_hashes_in_study(study.id, &hashes)?;
+    let existing = match scope {
+        GruScope::Range(range_id) => store.lookup_factor_hashes_in_range(range_id, &hashes)?,
+        GruScope::Study { study_id, .. } => {
+            store.lookup_factor_hashes_in_study(study_id, &hashes)?
+        }
+    };
     for t in &mut trials {
         t.duplicate |= existing.contains_key(&t.hash);
     }
     let ctx = Run {
         store,
         run_id: run.id,
-        study_id: study.id,
-        segment_seq: study.current_segment_seq,
+        scope,
         blobs_dir,
         stop,
         cfg,
@@ -624,10 +662,18 @@ impl Run<'_> {
                 .store
                 .prepare_verified_zlib_blob(&fingerprint.blob_bytes, &fingerprint.blob_sha256)?;
             let result = self.store.write_tx(|tx| {
-                if self.cfg.mine.is_some()
-                    && !FactorStore::accepted_factor_ids_match_in(tx, self.study_id, &history)?
-                {
-                    return Ok(None);
+                if self.cfg.mine.is_some() {
+                    let unchanged = match self.scope {
+                        GruScope::Range(rid) => {
+                            FactorStore::accepted_factor_ids_match_in_range(tx, rid, &history)?
+                        }
+                        GruScope::Study { study_id, .. } => {
+                            FactorStore::accepted_factor_ids_match_in(tx, study_id, &history)?
+                        }
+                    };
+                    if !unchanged {
+                        return Ok(None);
+                    }
                 }
                 let generated = self.cfg.mine.as_ref().map(|_| {
                     format!(
@@ -636,6 +682,20 @@ impl Run<'_> {
                         &trial.hash[..12]
                     )
                 });
+                let (mining_range_id, study_id, segment_seq, source, factor_set_id) =
+                    match self.scope {
+                        GruScope::Range(rid) => (Some(rid), None, None, FactorSource::Gru, None),
+                        GruScope::Study {
+                            study_id,
+                            segment_seq,
+                        } => (
+                            None,
+                            Some(study_id),
+                            Some(segment_seq),
+                            FactorSource::Manual,
+                            self.cfg.factor_set_id,
+                        ),
+                    };
                 let (factor, _) = FactorStore::create_gru_factor_with_prepared_fp_in(
                     tx,
                     CreateGruFactorInput {
@@ -646,15 +706,12 @@ impl Run<'_> {
                         } else {
                             FactorStatus::Evaluated
                         },
-                        source: if self.cfg.mine.is_some() {
-                            FactorSource::Gru
-                        } else {
-                            FactorSource::Manual
-                        },
-                        study_id: Some(self.study_id),
-                        segment_seq: Some(self.segment_seq),
+                        source,
+                        mining_range_id,
+                        study_id,
+                        segment_seq,
                         model_blob_sha256: &sha,
-                        factor_set_id: self.cfg.factor_set_id,
+                        factor_set_id,
                         gru_config: &trial.candidate.train_config,
                         extra_factors: &self.cfg.extra_factors,
                         folds: &output.folds,
@@ -725,7 +782,10 @@ impl Run<'_> {
     }
 
     fn accepted_ids(&self) -> Result<Vec<i64>> {
-        self.store.accepted_factor_ids_in_study(self.study_id)
+        match self.scope {
+            GruScope::Range(rid) => self.store.accepted_factor_ids_in_range(rid),
+            GruScope::Study { study_id, .. } => self.store.accepted_factor_ids_in_study(study_id),
+        }
     }
 
     fn source(
@@ -735,12 +795,17 @@ impl Run<'_> {
         blob_index: &mut HashMap<String, BlobRef>,
     ) -> Result<WireBacktestFactorSource> {
         let target = id.to_string();
-        let factor = self
-            .store
-            .get_factor_in_study(Some(self.study_id), &target)?;
-        let detail = || {
-            self.store
-                .get_factor_detail_in_study(Some(self.study_id), &target)
+        let factor = match self.scope {
+            GruScope::Range(rid) => self.store.get_factor_in_range(rid, &target)?,
+            GruScope::Study { study_id, .. } => {
+                self.store.get_factor_in_study(Some(study_id), &target)?
+            }
+        };
+        let detail = || match self.scope {
+            GruScope::Range(_) => self.store.get_global_factor_detail(&target),
+            GruScope::Study { study_id, .. } => self
+                .store
+                .get_factor_detail_in_study(Some(study_id), &target),
         };
         match factor.kind {
             FactorKind::Expr => Ok(WireBacktestFactorSource::Expr {
@@ -829,13 +894,26 @@ impl Run<'_> {
         let mut uncached_ids = Vec::<i64>::new();
         let mut after_id = i64::MIN;
         loop {
-            let page = self.store.list_accepted_fingerprint_meta_page(
-                self.study_id,
-                &fp.fp_config_hash,
-                self.meta.expected_dims,
-                after_id,
-                256,
-            )?;
+            let page = match self.scope {
+                GruScope::Range(range_id) => {
+                    self.store.list_accepted_fingerprint_meta_page_in_range(
+                        range_id,
+                        &fp.fp_config_hash,
+                        self.meta.expected_dims,
+                        after_id,
+                        256,
+                    )?
+                }
+                GruScope::Study { study_id, .. } => {
+                    self.store.list_accepted_fingerprint_meta_page(
+                        study_id,
+                        &fp.fp_config_hash,
+                        self.meta.expected_dims,
+                        after_id,
+                        256,
+                    )?
+                }
+            };
             if page.is_empty() {
                 break;
             }
@@ -991,7 +1069,14 @@ impl Run<'_> {
             let candidate_wire = WireFingerprint::attach_compressed(fp, &mut candidate_blobs)
                 .map_err(proto_error)?;
             let req = LogicalScreenRequest {
-                domain: format!("gru:{}:{}", self.study_id, self.meta.panel_scope),
+                domain: match self.scope {
+                    GruScope::Range(range_id) => {
+                        format!("gru-range:{range_id}:{}", self.meta.panel_scope)
+                    }
+                    GruScope::Study { study_id, .. } => {
+                        format!("gru:{study_id}:{}", self.meta.panel_scope)
+                    }
+                },
                 snapshot_ref: None,
                 fp_config_hash: fp.fp_config_hash.clone(),
                 expected_dims: Some(self.meta.expected_dims),

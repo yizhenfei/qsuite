@@ -97,7 +97,7 @@ fn seed_test_study(store: &FactorStore, name: &str, split: bool) -> StudyRecord 
             name,
             &segments,
             &[
-                binding(PhaseKind::FactorMining, 1),
+                binding(PhaseKind::FactorScreening, 1),
                 binding(PhaseKind::FactorCombine, if split { 2 } else { 1 }),
             ],
         ))
@@ -460,7 +460,7 @@ fn seed_study_respects_curation_verdicts_asset_scope_time_firewall() {
             start_date: "2024-01-03".into(),
             end_date: Some(end.into()),
         }];
-        let phases = [binding(PhaseKind::FactorMining, 1)];
+        let phases = [binding(PhaseKind::FactorScreening, 1)];
         let mut input = study_input(name, &segments, &phases);
         input.neutralize = "none";
         input.min_list_days = 0;
@@ -522,7 +522,7 @@ fn curation_run_recovery_and_sync_preserves_negative_ic() {
         start_date: "2024-01-03".into(),
         end_date: None,
     }];
-    let phases = [binding(PhaseKind::FactorMining, 1)];
+    let phases = [binding(PhaseKind::FactorScreening, 1)];
     let mut input = study_input("flip", &segments, &phases);
     input.neutralize = "none";
     input.min_list_days = 0;
@@ -617,7 +617,7 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
         start_date: "2024-01-03".into(),
         end_date: None,
     }];
-    let phases = [binding(PhaseKind::FactorMining, 1)];
+    let phases = [binding(PhaseKind::FactorScreening, 1)];
     let mut input = study_input("resume", &segments, &phases);
     input.min_list_days = 0;
     input.neutralize = "none";
@@ -712,7 +712,7 @@ fn combine_training_diff_and_holdout_inference() {
     segments[0].end_date = Some("2024-01-17".into());
     segments[1].start_date = "2024-01-18".into();
     let phases = [
-        binding(PhaseKind::FactorMining, 1),
+        binding(PhaseKind::FactorScreening, 1),
         binding(PhaseKind::FactorCombine, 1),
         binding(PhaseKind::HoldoutAudit, 2),
     ];
@@ -1030,7 +1030,7 @@ fn seed_split_batches_merge_fingerprints() {
         start_date: "2024-01-03".into(),
         end_date: Some("2024-01-25".into()),
     }];
-    let phases = [binding(PhaseKind::FactorMining, 1)];
+    let phases = [binding(PhaseKind::FactorScreening, 1)];
     let mut input = study_input("split", &segments, &phases);
     input.min_list_days = 0;
     input.neutralize = "none";
@@ -1101,7 +1101,7 @@ fn factor_set_backfills_and_resolves_greedy_waves() {
         start_date: "2024-01-03".into(),
         end_date: Some("2024-01-25".into()),
     }];
-    let phases = [binding(PhaseKind::FactorMining, 1)];
+    let phases = [binding(PhaseKind::FactorScreening, 1)];
     let mut input = study_input("build", &segments, &phases);
     input.min_list_days = 0;
     input.neutralize = "none";
@@ -1285,7 +1285,7 @@ fn factor_set_exact_history_respects_priority_before_cache_hits() {
     let mut data = curation_market(&f);
     let segments = test_segments();
     let phases = [
-        binding(PhaseKind::FactorMining, 1),
+        binding(PhaseKind::FactorScreening, 1),
         binding(PhaseKind::FactorCombine, 2),
     ];
     let mut input = study_input("priority", &segments, &phases);
