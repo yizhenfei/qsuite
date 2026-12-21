@@ -269,6 +269,71 @@ class PrRiskGateTest(unittest.TestCase):
             self.assertEqual(Path(lines[0]).resolve(), fake_repo.resolve())
             self.assertEqual(Path(lines[1]).resolve(), base.resolve())
 
+    def test_diff_coverage_script_is_gate_tampering(self) -> None:
+        result = self.classify(["scripts/check-diff-coverage.py"])
+        self.assertIn("scripts/check-diff-coverage.py", result["anti_hack"]["gate_tampering"])
+
+    def test_weak_test_assertions_and_unwrap_inflation_probes(self) -> None:
+        diff = "\n".join(
+            [
+                "diff --git a/crates/foo/src/lib.rs b/crates/foo/src/lib.rs",
+                "--- a/crates/foo/src/lib.rs",
+                "+++ b/crates/foo/src/lib.rs",
+                "@@ -1,3 +1,5 @@",
+                "-pub fn parse(s: &str) -> Option<i32> { s.parse().ok() }",
+                "+pub fn parse(s: &str) -> i32 {",
+                "+    let x = s.parse().unwrap();",
+                '+    Some(x).expect("ok")',
+                "+}",
+                "@@ -20,0 +23,12 @@ #[cfg(test)]",
+                "+#[test]",
+                "+fn weak_ok() {",
+                "+    let res = parse(\"1\");",
+                "+    let _ = res;",
+                "+}",
+                "+#[test]",
+                "+fn weak_is_ok() {",
+                "+    assert!(run().is_ok());",
+                "+}",
+                "+#[test]",
+                "+fn strong_cmp() {",
+                "+    assert!(items().len() == 3);",
+                "+}",
+                "diff --git a/crates/foo/src/bar.rs b/crates/foo/src/bar.rs",
+                "--- a/crates/foo/src/bar.rs",
+                "+++ b/crates/foo/src/bar.rs",
+                "@@ -1,2 +1,2 @@",
+                "-let a = x.unwrap();",
+                "+let a = x.expect(\"valid\");",
+                "diff --git a/crates/foo/tests/it.rs b/crates/foo/tests/it.rs",
+                "--- a/crates/foo/tests/it.rs",
+                "+++ b/crates/foo/tests/it.rs",
+                "@@ -1,0 +1,4 @@",
+                "+#[test]",
+                "+fn test_file_unwrap() {",
+                "+    assert_eq!(run().unwrap(), 42);",
+                "+}",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            audit = Path(tmp) / "audit.md"
+            result = self.classify(
+                ["crates/foo/src/lib.rs", "crates/foo/src/bar.rs", "crates/foo/tests/it.rs"],
+                diff,
+                audit_path=audit,
+            )
+            anti = result["anti_hack"]
+            self.assertTrue(anti["has_findings"])
+            weak_names = [item["test"] for item in anti["weak_test_assertions"]]
+            self.assertEqual(weak_names, ["weak_ok", "weak_is_ok"])
+            inflation = anti["unwrap_inflation"]
+            self.assertEqual(len(inflation), 1)
+            self.assertEqual(inflation[0]["file"], "crates/foo/src/lib.rs")
+            self.assertEqual(inflation[0]["delta"], 2)
+            md = audit.read_text(encoding="utf-8")
+            self.assertIn("`weak-test-assertions`", md)
+            self.assertIn("`unwrap-inflation`", md)
+
 
 if __name__ == "__main__":
     unittest.main()

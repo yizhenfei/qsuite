@@ -21,6 +21,7 @@ Modes:
   rust-lint     Run clippy + default-feature checks + check_strategies + doctests
   rust-nextest  Run build qworker (when needed) + nextest for shard [all|control|bins|crates]
   rust          Run rust-lint + rust-nextest all
+  diff-cov [ref] Enforce >=90% incremental Rust line coverage against [ref] (default: origin/main)
   mutants [ref] Run cargo-mutants on Rust diff against [ref] (default: origin/main)
   all           Run fast + rust (full pre-merge / CI gate)
 EOF
@@ -90,8 +91,8 @@ run_guards() {
     echo "==> [guards] Checking architectural invariants"
     "$py" scripts/check-invariants.py
     "$py" -m unittest discover -s scripts -p 'test_invariants.py' -v
-    echo "==> [guards] Testing ShellCheck policy, deployment guards, Git hooks, PR risk gates, CI routing, and Rust test shards"
-    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py scripts/test_pr_risk.py scripts/test_ci_changes.py scripts/test_rust_shards.py -v
+    echo "==> [guards] Testing ShellCheck policy, deployment guards, Git hooks, PR risk gates, CI routing, Rust test shards, and diff coverage"
+    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py scripts/test_pr_risk.py scripts/test_ci_changes.py scripts/test_rust_shards.py scripts/test_diff_coverage.py -v
     run_ruff
 }
 
@@ -229,6 +230,93 @@ run_rust() {
     run_rust_nextest all
 }
 
+run_diff_cov() (
+    local base_ref="${1:-}"
+    if [[ -z "$base_ref" ]]; then
+        if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            base_ref="origin/main"
+        else
+            base_ref="main"
+        fi
+    fi
+
+    if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
+        echo "cargo-llvm-cov is required. Install it via: cargo install --locked cargo-llvm-cov" >&2
+        return 1
+    fi
+
+    local py files_file diff_file lcov_file plan_json has_prod workspace needs_qworker pkg
+    local -a pkgs=() pkg_args=()
+    py="$(find_guard_python)"
+    files_file="$(mktemp)"
+    diff_file="$(mktemp)"
+    lcov_file="$(mktemp)"
+    trap 'rm -f -- "$files_file" "$diff_file" "$lcov_file"' EXIT
+
+    git diff --name-only "${base_ref}...HEAD" > "$files_file"
+    git diff --unified=0 "${base_ref}...HEAD" -- '*.rs' > "$diff_file"
+
+    plan_json="$("$py" scripts/check-diff-coverage.py --mode resolve-packages --files-file "$files_file")"
+    read -r has_prod workspace needs_qworker < <("$py" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+print(str(bool(d["has_prod_rust"])).lower(), str(bool(d["workspace"])).lower(), str(bool(d["needs_qworker"])).lower())
+' "$plan_json")
+
+    if [[ "$has_prod" != "true" ]]; then
+        echo "==> [diff-cov] No Rust production diff against ${base_ref}; skipping."
+        return 0
+    fi
+
+    if [[ -z "${CI:-}" && -z "${CARGO_TARGET_DIR:-}" ]]; then
+        export CARGO_TARGET_DIR="$ROOT/target/llvm-cov"
+    fi
+    configure_rust_target_dirs
+
+    # shellcheck disable=SC2046
+    eval "$(cargo llvm-cov show-env --sh)"
+    rm -f "${CARGO_LLVM_COV_TARGET_DIR:-$CARGO_TARGET_DIR}"/*.profraw
+
+    if [[ "$needs_qworker" == "true" ]]; then
+        echo "==> [diff-cov] cargo build --locked --bin qworker"
+        cargo build --locked --bin qworker
+    fi
+
+    if [[ "$workspace" == "true" ]]; then
+        pkg_args=(--workspace)
+    else
+        mapfile -t pkgs < <("$py" -c '
+import json, sys
+for p in json.loads(sys.argv[1])["test_packages"]:
+    print(p)
+' "$plan_json")
+        for pkg in "${pkgs[@]}"; do
+            if [[ -n "$pkg" ]]; then
+                pkg_args+=(-p "$pkg")
+            fi
+        done
+    fi
+
+    local nextest_profile="${QSUITE_NEXTEST_PROFILE:-default}"
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        echo "==> [diff-cov] cargo nextest run --locked --profile $nextest_profile ${pkg_args[*]}"
+        cargo nextest run --locked --profile "$nextest_profile" --no-fail-fast "${pkg_args[@]}"
+    else
+        echo "==> [diff-cov] cargo test --locked ${pkg_args[*]}"
+        cargo test --locked --no-fail-fast "${pkg_args[@]}"
+    fi
+
+    echo "==> [diff-cov] Generating LCOV report"
+    cargo llvm-cov report --lcov --output-path "$lcov_file"
+
+    "$py" scripts/check-diff-coverage.py \
+        --mode check \
+        --diff-file "$diff_file" \
+        --lcov-file "$lcov_file" \
+        --min-percent 90.0 \
+        --min-lines 10
+)
+
 run_mutants() (
     local base_ref="${1:-}"
     if [[ -z "$base_ref" ]]; then
@@ -300,6 +388,9 @@ case "$MODE" in
         ;;
     rust)
         run_rust
+        ;;
+    diff-cov)
+        run_diff_cov "${2:-}"
         ;;
     mutants)
         run_mutants "${2:-}"

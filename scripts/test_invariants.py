@@ -454,3 +454,44 @@ struct Safe<T> {
         self.assertTrue(any("test_true" in e for e in errs))
         self.assertFalse(any("real_fn" in e for e in errs))
         self.assertFalse(any("test_real" in e for e in errs))
+
+    def test_coverage_exclusions_guard(self):
+        self.write("crates/foo/src/clean.rs", "pub fn ok() -> i32 { 1 }\n")
+        self.assertEqual(guards["check_coverage_exclusions"](), [])
+
+        self.write(
+            "crates/foo/src/bad.rs",
+            "#[coverage(off)]\npub fn a() {}\n"
+            "#[cfg_attr(coverage_nightly, coverage(off))]\npub fn b() {}\n"
+            "// LCOV_EXCL_LINE\n"
+            "// LCOV_EXCL_START\n"
+            "// grcov-excl-line\n",
+        )
+        errs = guards["check_coverage_exclusions"]()
+        self.assertTrue(any("crates/foo/src/bad.rs:coverage(off)" in e for e in errs))
+        self.assertTrue(any("LCOV_EXCL_LINE" in e for e in errs))
+        self.assertTrue(any("LCOV_EXCL_START" in e for e in errs))
+        self.assertTrue(any("grcov-excl-line" in e for e in errs))
+
+    def test_assertionless_rust_tests_guard(self):
+        self.write(
+            "crates/foo/tests/asserts.rs",
+            "#[test]\nfn only_discard() { let _ = compute(); }\n"
+            "#[tokio::test]\nasync fn only_unwrap() { fetch().await.unwrap(); }\n"
+            "#[test]\nfn with_eq() { assert_eq!(compute(), 42); }\n"
+            "#[test]\nfn with_raw_byte_str() {\n"
+            '    let s = br#"{"a": 1}"#;\n'
+            "    assert_eq!(s.len(), 8);\n"
+            "}\n"
+            "#[test]\n#[should_panic]\nfn panics_ok() { boom(); }\n"
+            "#[test]\nfn helper_ok() { verify_invariants(); }\n",
+        )
+        scope = guards["check_assertionless_rust_tests"].__globals__
+        with patch.dict(scope, ASSERTIONLESS_TEST_RATCHET={}, clear=False):
+            errs = guards["check_assertionless_rust_tests"]()
+        self.assertTrue(any("only_discard" in e for e in errs))
+        self.assertTrue(any("only_unwrap" in e for e in errs))
+        self.assertFalse(any("with_eq" in e for e in errs))
+        self.assertFalse(any("with_raw_byte_str" in e for e in errs))
+        self.assertFalse(any("panics_ok" in e for e in errs))
+        self.assertFalse(any("helper_ok" in e for e in errs))

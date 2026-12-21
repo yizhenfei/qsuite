@@ -100,9 +100,9 @@ flowchart LR
 | 合并策略 | `Automatically delete head branches` | **开启** | PR 合并后自动清理远端特性分支，防止历史堆积 |
 | 分支保护 (`main`) | `Require a pull request before merging` | **开启** | 禁止直接 `git push origin main`（含管理员默认遵守，仅极端事故显式绕过） |
 | 分支保护 (`main`) | `Block force pushes` / `Restrict deletions` | **开启** | 保证主线不可变与可追溯 |
-| 分支保护 (`main`) | `Require status checks to pass before merging` | **开启** | 以下 5 项 Required Checks 全部通过方可合并 |
+| 分支保护 (`main`) | `Require status checks to pass before merging` | **开启** | 以下 6 项 Required Checks 全部通过方可合并 |
 | 分支保护 (`main`) | `Require branches to be up to date before merging` | **开启** | 确保合并前已基于最新 `main` 复验，防止语义冲突 |
-| Required Checks | `static-guards`、`web`、`reconcile`、`rust-test`、`risk-gates` | **必选** | 与 4.3 / 4.4 节 CI Job 名称精确对应（`risk-gates` 在无高风险变更时快速通过） |
+| Required Checks | `static-guards`、`web`、`reconcile`、`rust-test`、`risk-gates`、`diff-coverage` | **必选** | 与 4.3 / 4.4 / 4.6 节 CI Job 名称精确对应（`risk-gates` / `diff-coverage` 在无对应变更时快速跳过通过） |
 
 **工作区与分支卫生约定**：
 
@@ -135,6 +135,7 @@ flowchart LR
 | `rust-lint` | `rust-lint` | Rust `clippy`、`mold`、`Swatinem/rust-cache@v2`（独立 `prefix-key`） | `cargo clippy --all-targets -- -D warnings`、`cargo check --locked -p qsuite-worker-proto --lib`、`cargo check --locked -p qsuited --bins`、`check_strategies`、`cargo test --locked --workspace --doc` | 从原 `rust-test` 拆出并行执行；CI 启用 `mold` + `line-tables-only` |
 | `rust-nextest` | `rust-test-{control,bins,crates}` | Rust `nextest`、`mold`、`Swatinem/rust-cache@v2`（按分片独立 `prefix-key`）、`lib_lightgbm.so` | 通过 `scripts/rust-test-shards.py` 动态解析补集分片，按分片执行 `cargo build --bin qworker`（仅 `control`/`bins`）与 `cargo nextest run --profile ci --no-fail-fast -p ...` | 并行编译并分片执行单测/集成测试，分别上传 `nextest-junit-<shard>`；新增 crate 自动归入 `crates` 分片 |
 | `rust` | `rust-test`（汇总 Gate） | 无额外依赖 | 本地执行 `rust-lint` + `rust-nextest all`；CI 侧为秒级汇总 Job，校验 `rust-lint` 与全部 `rust-nextest` 分片通过（或 `docs-only` 跳过） | 保持 GitHub Branch Protection Required Check 名称 `rust-test` 不变 |
+| `diff-cov [ref]` | `diff-coverage` | Rust `llvm-tools-preview`、`cargo-llvm-cov`、`nextest`、`mold`、`Swatinem/rust-cache@v2`（`prefix-key: rust-diff-cov`）、`lib_lightgbm.so` | 通过 `scripts/check-diff-coverage.py` 计算受影响包及其直接反向依赖（`>= 12` 回退 `--workspace`），用 `cargo llvm-cov show-env --sh` 采集测试与 `qworker` 子进程覆盖率，强制要求 PR 增量 Rust 生产可执行行覆盖率 `>= 90.0%`（`< 10` 行仅提示豁免） | 新增 Required Check；基线裁判从 `origin/${GITHUB_BASE_REF}` 提取，未达标时置顶评论未覆盖行号并阻断合入 |
 | `fast` | —（本地快捷模式） | 同上组合 | `static` + `web` + `reconcile` | 面向本地开发快速全检 |
 | `all` | —（本地全量模式） | 同上组合 | `fast` + `rust` | 面向本地提交 PR 前完整自检 |
 
@@ -172,15 +173,20 @@ flowchart LR
 
 围绕“明确作弊硬阻断、敏感变更由基线裁判透明曝光”原则，在 `static-guards` 与 `risk-gates` 中建立三层结构性反制：
 
-1. **静态硬守卫（`scripts/check-invariants.py`，15 项全量执行）**：
+1. **静态硬守卫（`scripts/check-invariants.py`，17 项全量执行）**：
    - `IGNORED_TEST_ALLOWLIST`：按 `<rel_path>::<fn_name>` 锁死全仓既有 `#[ignore]`（13 处），阻断静默新增并报告过期白名单；
    - `check_lint_suppressions`：全仓零容忍封禁 `allow(warnings)`、`allow(clippy::all)`、`allow(unused_must_use)`；对生产代码 `allow(dead_code|unused*)` 建立 3 处存量棘轮（只许减、不许静默增）；
-   - `check_empty_test_bodies`：拦截空函数体及恒真假测试（Rust `assert!(true)` / `assert_eq!(1, 1)`，Python `pass` / `...` / `assert True`）。
+   - `check_empty_test_bodies`：拦截空函数体及恒真假测试（Rust `assert!(true)` / `assert_eq!(1, 1)`，Python `pass` / `...` / `assert True`）；
+   - `check_coverage_exclusions`：零白名单封禁覆盖率逃生口（`#[coverage(off)]`、`LCOV_EXCL_*`、`grcov-excl-*`）；
+   - `check_assertionless_rust_tests`：阻断新增没有任何断言宏、断言辅助调用或 `#[should_panic]` 的 Rust 测试（仅对既有 11 处存量设立 `ASSERTIONLESS_TEST_RATCHET` 只降不升棘轮）。
 2. **PR 反作弊透明审计探针（`scripts/check-pr-risk.py`，命中不硬卡但置顶曝光）**：
-   - `gate-tampering`：监测 `.github/workflows/**`、`scripts/qa-check.sh`、`scripts/check-*.py`、`.githooks/**`、`ruff.toml`、`.config/nextest.toml`、`web/tsconfig.json`、`Cargo.toml`（`[workspace.lints]` 段），额外列出 `check-invariants.py` 新增的白名单条目及非测试代码中新增的无 `reason` `#[allow(clippy::...)]`；
+   - `gate-tampering`：监测 `.github/workflows/**`、`scripts/qa-check.sh`、`scripts/check-*.py`（含 `scripts/check-diff-coverage.py`）、`.githooks/**`、`ruff.toml`、`.config/nextest.toml`、`web/tsconfig.json`、`Cargo.toml`（`[workspace.lints]` 段），额外列出 `check-invariants.py` 新增的白名单条目及非测试代码中新增的无 `reason` `#[allow(clippy::...)]`；
    - `test-mutation-audit`：仅审计**既有测试文件**（跳过 `--- /dev/null` 新建文件），曝光删除/注释的测试函数、净断言数下降、数值容差（`atol`/`rtol`/`tol`/`EPS`/`epsilon`）变更与新增 skip/ignore 标记；
+   - `weak-test-assertions`：扫描 PR 新增 Rust 测试函数（含内联 `#[cfg(test)]`），曝光仅包含存在性断言（`.is_ok()` / `.is_some()` / `.is_err()` / `.is_none()`）或丢弃返回值（`let _ =`）而缺乏值/状态断言的弱测试；
+   - `unwrap-inflation`：统计非测试 Rust 生产文件净增 `.unwrap()` / `.expect(` 数量，防止为绕过覆盖率分母而用 panic 替代错误处理分支；
    - `oracle-co-modification`：同一 PR 同时修改 Rust 核心量化引擎（`crates/qsuite-{factor,eval,backtest,combine}/`）与独立参考对账实现（`tools/{jq,crypto}_reconcile/`）时强制告警。
-3. **基线裁判隔离与 Sticky 审计评论（`.github/workflows/ci.yml`）**：
+3. **增量覆盖率硬门禁与基线裁判隔离（`.github/workflows/ci.yml`）**：
+   - `diff-coverage` 从 `origin/${GITHUB_BASE_REF}` 提取受信任的 `scripts/check-diff-coverage.py`，对 `crates/*/src/**/*.rs` 与 `bins/*/src/**/*.rs`（剔除测试文件与内联 `#[cfg(test)]` 块）执行 `>= 90.0%` 增量行覆盖率硬阻断（`< 10` 个可执行行仅提示豁免）；通过 `changed_pkgs ∪ direct_workspace_rev_deps` 与 `cargo llvm-cov show-env --sh` 同时覆盖跨 crate 测试与 `qworker` 子进程；未达标时经 `<!-- qsuite-diff-coverage -->` 置顶输出未覆盖行号并阻断合入；
    - `risk-gates` 从 `origin/${GITHUB_BASE_REF}` 提取基线版 `scripts/check-pr-risk.py` 运行分类、审计与强制校验，防止 PR 篡改自身裁判；
    - 命中任一审计项或破坏性 DDL 时，通过固定标记 `<!-- qsuite-anti-hack-audit -->` 在 PR 下创建或原地更新唯一一条置顶审计评论；修复清零后自动更新为 `clean` 态（平时零噪音）。
 4. **核心不变量属性测试（`proptest`，仅 `dev-dependencies`）**：
