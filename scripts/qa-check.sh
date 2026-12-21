@@ -87,8 +87,8 @@ run_guards() {
     echo "==> [guards] Checking architectural invariants"
     "$py" scripts/check-invariants.py
     "$py" -m unittest discover -s scripts -p 'test_invariants.py' -v
-    echo "==> [guards] Testing ShellCheck policy, deployment guards, and Git hooks"
-    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py -v
+    echo "==> [guards] Testing ShellCheck policy, deployment guards, Git hooks, and PR risk gates"
+    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py scripts/test_pr_risk.py -v
     run_ruff
 }
 
@@ -103,11 +103,12 @@ run_static() {
 }
 
 run_web() {
-    echo "==> [web] typecheck + build"
+    echo "==> [web] typecheck + test + build"
     if [[ ! -d web/node_modules ]]; then
         npm --prefix web ci --no-audit --no-fund
     fi
     npm --prefix web run typecheck
+    npm --prefix web run test
     npm --prefix web run build
 }
 

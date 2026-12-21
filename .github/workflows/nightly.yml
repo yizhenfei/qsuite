@@ -1,0 +1,122 @@
+name: Nightly Quality Checks
+
+on:
+  schedule:
+    - cron: "0 20 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  shell-review:
+    name: shell-review
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+      - name: Ensure ShellCheck is available
+        run: |
+          if ! command -v shellcheck >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck --version
+      - name: Run strict ShellCheck review
+        run: |
+          scripts/qa-check.sh shell-review | tee /tmp/shell-review.log
+          {
+            echo "## ShellCheck Review"
+            echo '```text'
+            tail -n 120 /tmp/shell-review.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  dependency-audit:
+    name: dependency-audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Run cargo audit and duplicate-crate report
+        run: |
+          set -euo pipefail
+          {
+            echo "## Dependency Audit"
+            echo '```text'
+            cargo audit || true
+            echo '```'
+            echo "## Duplicate Crates (depth 1)"
+            echo '```text'
+            cargo tree -d --depth 1 | head -n 120 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  coverage-summary:
+    name: coverage-summary
+    runs-on: ubuntu-latest
+    env:
+      LIGHTGBM_VERSION: v4.6.0
+      LIGHTGBM_SO_SHA256: 237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+      - name: Install LightGBM shared library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgomp1
+          curl -fsSL "https://github.com/lightgbm-org/LightGBM/releases/download/${LIGHTGBM_VERSION}/lib_lightgbm.so" \
+            -o /tmp/lib_lightgbm.so
+          echo "${LIGHTGBM_SO_SHA256}  /tmp/lib_lightgbm.so" | sha256sum -c -
+          sudo install -m 0755 /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
+          sudo ldconfig
+      - name: Run core crate coverage summary
+        run: |
+          set -euo pipefail
+          cargo llvm-cov nextest --locked \
+            -p qsuite-factor -p qsuite-eval -p qsuite-storage -p qsuite-backtest \
+            --summary-only | tee /tmp/cov-summary.log
+          {
+            echo "## Core Crate Coverage Summary"
+            echo '```text'
+            cat /tmp/cov-summary.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
