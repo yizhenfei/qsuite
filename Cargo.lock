@@ -2502,6 +2502,7 @@ dependencies = [
  "qsuite-core",
  "qsuite-data-engine",
  "qsuite-eval",
+ "qsuite-factor",
  "qsuite-factor-store",
  "qsuite-factor-types",
  "qsuite-llm-client",
