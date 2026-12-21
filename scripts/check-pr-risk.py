@@ -13,7 +13,19 @@ import sys
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
+def resolve_repo_root(explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        return explicit.resolve()
+    script_parent = Path(__file__).resolve().parent.parent
+    if (script_parent / "Cargo.toml").is_file():
+        return script_parent
+    cwd = Path.cwd().resolve()
+    if (cwd / "Cargo.toml").is_file():
+        return cwd
+    return script_parent
+
+
+ROOT = resolve_repo_root()
 AUDIT_MARKER = "<!-- qsuite-anti-hack-audit -->"
 
 DESTRUCTIVE_DDL_RE = re.compile(
@@ -462,16 +474,22 @@ def render_summary(result: dict[str, Any], enforce_results: list[tuple[str, bool
     return "\n".join(lines) + "\n"
 
 
-def _run_cmd(cmd: list[str]) -> bool:
+def _run_cmd(cmd: list[str], *, cwd: Path | None = None) -> bool:
     print(f"==> [risk-gates] {' '.join(cmd)}", flush=True)
-    proc = subprocess.run(cmd, cwd=ROOT, check=False)
+    proc = subprocess.run(cmd, cwd=cwd or ROOT, check=False)
     return proc.returncode == 0
 
 
-def enforce_domains(result: dict[str, Any], *, skip_docker: bool = False) -> tuple[bool, list[tuple[str, bool]]]:
+def enforce_domains(
+    result: dict[str, Any],
+    *,
+    skip_docker: bool = False,
+    repo_root: Path | None = None,
+) -> tuple[bool, list[tuple[str, bool]]]:
     domains = set(result["domains"])
     checks: list[tuple[str, bool]] = []
     invariants_ran = False
+    target_root = repo_root or ROOT
 
     if "schema-migration" in domains:
         if shutil.which("cargo-nextest"):
@@ -495,10 +513,10 @@ def enforce_domains(result: dict[str, Any], *, skip_docker: bool = False) -> tup
                 "--test",
                 "schema_migration_regression",
             ]
-        checks.append(("SQLite cross-version migration regression", _run_cmd(cmd)))
+        checks.append(("SQLite cross-version migration regression", _run_cmd(cmd, cwd=target_root)))
 
     if "container-runtime" in domains:
-        ok_inv = _run_cmd([sys.executable, "scripts/check-invariants.py"])
+        ok_inv = _run_cmd([sys.executable, "scripts/check-invariants.py"], cwd=target_root)
         invariants_ran = True
         checks.append(("Dockerfile & architectural invariants", ok_inv))
         if skip_docker:
@@ -513,7 +531,8 @@ def enforce_domains(result: dict[str, Any], *, skip_docker: bool = False) -> tup
                     "-t",
                     "qsuite-ci-runtime-base:check",
                     ".",
-                ]
+                ],
+                cwd=target_root,
             )
             checks.append(("Docker runtime-base build", ok_build))
             if ok_build:
@@ -535,18 +554,19 @@ def enforce_domains(result: dict[str, Any], *, skip_docker: bool = False) -> tup
                         "qsuite-ci-runtime-base:check",
                         "-c",
                         probe,
-                    ]
+                    ],
+                    cwd=target_root,
                 )
                 checks.append(("Docker runtime-base isolation probe", ok_iso))
         else:
             print("==> [risk-gates] docker not available; skipping container build probe.", flush=True)
 
     if "protocol-contract" in domains and not invariants_ran:
-        ok_inv = _run_cmd([sys.executable, "scripts/check-invariants.py"])
+        ok_inv = _run_cmd([sys.executable, "scripts/check-invariants.py"], cwd=target_root)
         checks.append(("Protocol & web API contract invariants", ok_inv))
 
     if "quant-semantics" in domains:
-        ok_rec = _run_cmd(["bash", "scripts/qa-check.sh", "reconcile"])
+        ok_rec = _run_cmd(["bash", "scripts/qa-check.sh", "reconcile"], cwd=target_root)
         checks.append(("Reconcile baseline tests (jq + crypto)", ok_rec))
 
     all_ok = all(ok for _, ok in checks)
@@ -560,8 +580,11 @@ def main() -> int:
     parser.add_argument("--diff-file", type=Path, default=None)
     parser.add_argument("--summary-file", type=Path, default=None)
     parser.add_argument("--audit-file", type=Path, default=None)
+    parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--skip-docker", action="store_true")
     args = parser.parse_args()
+
+    repo_root = resolve_repo_root(args.repo_root)
 
     if args.files_file is not None:
         files = args.files_file.read_text(encoding="utf-8").splitlines()
@@ -580,7 +603,11 @@ def main() -> int:
             args.summary_file.write_text(render_summary(result), encoding="utf-8")
         return 0
 
-    all_ok, check_results = enforce_domains(result, skip_docker=args.skip_docker)
+    all_ok, check_results = enforce_domains(
+        result,
+        skip_docker=args.skip_docker,
+        repo_root=repo_root,
+    )
     summary = render_summary(result, enforce_results=check_results)
     if args.summary_file is not None:
         args.summary_file.write_text(summary, encoding="utf-8")
