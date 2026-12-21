@@ -533,36 +533,40 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> Result<()> {
     }
 
     // 7. 回填 factors.discovery_end_date（manual 保持 NULL；llm/gru 取 MIN(range.end_date)，孤儿取 MIN(eval.end_date)）
-    tx.execute_batch(
-        "UPDATE factors
+    tx.execute_batch(&format!(
+        "DROP TABLE IF EXISTS temp._v23_range_discovery;
+         CREATE TEMP TABLE _v23_range_discovery (
+             factor_id    INTEGER PRIMARY KEY,
+             min_end_date TEXT NOT NULL
+         );
+         INSERT INTO _v23_range_discovery(factor_id, min_end_date)
+         SELECT factor_id, MIN(d)
+         FROM (
+             SELECT rf.factor_id AS factor_id, mr.end_date AS d
+             FROM mining_range_factors rf
+             JOIN mining_ranges mr ON mr.id = rf.range_id
+             UNION ALL
+             SELECT ma.factor_id AS factor_id, mr.end_date AS d
+             FROM mining_attempts ma
+             JOIN mining_runs r ON r.id = ma.run_id
+             JOIN mining_ranges mr ON mr.id = r.mining_range_id
+             WHERE ma.factor_id IS NOT NULL
+             UNION ALL
+             SELECT ga.factor_id AS factor_id, mr.end_date AS d
+             FROM gru_mining_attempts ga
+             JOIN gru_mining_runs gr ON gr.{gru_pk} = ga.run_id
+             JOIN mining_ranges mr ON mr.id = gr.mining_range_id
+             WHERE ga.factor_id IS NOT NULL AND gr.mining_range_id IS NOT NULL
+         )
+         GROUP BY factor_id;
+         UPDATE factors
          SET discovery_end_date = COALESCE(
-             (SELECT MIN(d) FROM (
-                 SELECT mr.end_date AS d
-                 FROM mining_range_factors rf
-                 JOIN mining_ranges mr ON mr.id = rf.range_id
-                 WHERE rf.factor_id = factors.id
-                 UNION ALL
-                 SELECT mr.end_date AS d
-                 FROM mining_attempts ma
-                 JOIN mining_runs r ON r.id = ma.run_id
-                 JOIN mining_ranges mr ON mr.id = r.mining_range_id
-                 WHERE ma.factor_id = factors.id
-                 UNION ALL
-                 SELECT mr.end_date AS d
-                 FROM gru_mining_attempts ga
-                 JOIN gru_mining_runs gr ON gr.id = ga.run_id
-                 JOIN mining_ranges mr ON mr.id = gr.mining_range_id
-                 WHERE ga.factor_id = factors.id AND gr.mining_range_id IS NOT NULL
-             )),
+             (SELECT d.min_end_date FROM _v23_range_discovery d WHERE d.factor_id = factors.id),
              (SELECT MIN(e.end_date) FROM factor_evals e WHERE e.factor_id = factors.id)
          )
-         WHERE source IN ('llm', 'gru');"
-            .replace(
-                "JOIN gru_mining_runs gr ON gr.id = ga.run_id",
-                &format!("JOIN gru_mining_runs gr ON gr.{gru_pk} = ga.run_id"),
-            )
-            .as_str(),
-    )?;
+         WHERE source IN ('llm', 'gru');
+         DROP TABLE temp._v23_range_discovery;"
+    ))?;
 
     // 8. 重建 study_template_phases 与 study_phases（'factor_mining' -> 'factor_screening'）
     tx.execute_batch(
