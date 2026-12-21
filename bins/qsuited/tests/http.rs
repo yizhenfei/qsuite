@@ -2550,7 +2550,14 @@ async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
         (w.log)("stopped-via-cancel".into());
         0
     })));
-    assert_eq!(get(&router, "/api/health").await, json!({"status":"ok"}));
+    assert_eq!(
+        get(&router, "/api/health").await,
+        json!({
+            "status": "ok",
+            "build_id": qsuite_worker_proto::QSUITE_BUILD_ID,
+            "protocol_version": qsuite_worker_proto::PROTOCOL_VERSION,
+        })
+    );
     let first = submit(&router).await;
     let second = submit(&router).await;
     let page = get(&router, "/api/jobs?status=queued&limit=1&offset=1").await;
@@ -5019,6 +5026,11 @@ async fn capabilities_use_index_metadata_and_report_all_extensions() {
         fs::remove_file(store.root().join(entry.path)).unwrap();
     }
     let caps = get(&router, "/api/capabilities").await;
+    assert_eq!(caps["build_id"], qsuite_worker_proto::QSUITE_BUILD_ID);
+    assert_eq!(
+        caps["protocol_version"],
+        qsuite_worker_proto::PROTOCOL_VERSION
+    );
     let data = &caps["data_store"];
     assert_eq!(data["available_index_universes"], json!(["000905.SH"]));
     assert_eq!(data["available_benchmarks"], json!(["000905.SH"]));

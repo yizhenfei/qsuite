@@ -63,6 +63,8 @@ pub(super) async fn capabilities(
         }
         Ok::<_, ApiError>(Json(json!({
             "server_version": env!("CARGO_PKG_VERSION"),
+            "build_id": qsuite_worker_proto::QSUITE_BUILD_ID,
+            "protocol_version": qsuite_worker_proto::PROTOCOL_VERSION,
             "auth": {"subject": principal.subject, "role": principal.role.as_str()},
             "data_store": data_store,
             "crypto_data_store": crypto_data_store,

@@ -1,21 +1,26 @@
-"""Offline deployment guard regressions. No deployment command is executed."""
+"""Offline deployment guard regressions. No real deployment command is executed."""
 
+from __future__ import annotations
+
+import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
+HELPER = SCRIPTS / "deploy_prod_helper.py"
 
 
 class DeployGuardsTest(unittest.TestCase):
-    def run_bash(self, source, env=None):
+    def run_bash(self, source: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         # Use a file so BASH_SOURCE resolves exactly as it does in the real entry point.
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "scripts" / "guard.sh"
             script.parent.mkdir()
-            script.write_text(source)
+            script.write_text(source, encoding="utf-8")
             return subprocess.run(
                 ["/bin/bash", str(script)],
                 cwd=tmp,
@@ -26,8 +31,18 @@ class DeployGuardsTest(unittest.TestCase):
                 timeout=10,
             )
 
-    def production_guard(self, status, allow=0):
-        source = (SCRIPTS / "deploy-prod.sh").read_text()
+    def run_helper(self, *args: str, stdin_text: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(HELPER), *args],
+            input=stdin_text,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+
+    def production_guard(self, status: tuple[str, int], allow: int = 0) -> subprocess.CompletedProcess[str]:
+        source = (SCRIPTS / "deploy-prod.sh").read_text(encoding="utf-8")
         self.assertIn("\nBUILD_SHA=", source)
         block = source.split('DIRTY_SUFFIX=""', 1)[1].split("\nBUILD_SHA=", 1)[0]
         return self.run_bash(
@@ -42,7 +57,7 @@ class DeployGuardsTest(unittest.TestCase):
             },
         )
 
-    def test_production_rejects_failed_status_even_with_partial_output(self):
+    def test_production_rejects_failed_status_even_with_partial_output(self) -> None:
         for output in ("", " M file\n"):
             for allow in (0, 1):
                 with self.subTest(output=output, allow=allow):
@@ -50,15 +65,282 @@ class DeployGuardsTest(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertNotIn("accepted:", result.stdout)
 
-    def test_production_clean_and_dirty_permissions(self):
+    def test_production_clean_and_dirty_permissions(self) -> None:
         self.assertEqual(self.production_guard(("", 0)).stdout, "accepted:\n")
         self.assertNotEqual(self.production_guard((" M file\n", 0)).returncode, 0)
         result = self.production_guard((" M file\n", 0), 1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "accepted:-dirty\n")
 
-    def local_guard(self, env_code=0, worktree_code=0, partial=False, overlap=False):
-        source = (SCRIPTS / "deploy-local.sh").read_text()
+    def test_deploy_prod_cli_flag_guards(self) -> None:
+        script = SCRIPTS / "deploy-prod.sh"
+        cases = [
+            (["--allow-dirty"], "--allow-dirty 仅允许与 --build-only 联用"),
+            (["--after-db-restore"], "--after-db-restore 仅允许与 --rollback 联用"),
+            (["--status", "--rollback"], "不能同时指定"),
+            (["--status", "--build-only"], "不能同时指定"),
+            (["--health-timeout", "0"], "--health-timeout 必须为正整数"),
+            (["--health-timeout", "-5"], "--health-timeout 必须为正整数"),
+            (["--health-timeout", "abc"], "--health-timeout 必须为正整数"),
+        ]
+        for args, marker in cases:
+            with self.subTest(args=args):
+                proc = subprocess.run(
+                    ["/bin/bash", str(script), *args],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(marker, proc.stderr)
+
+    def test_first_parent_check_rejects_merged_branch_intermediate_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+
+            (repo / "a.txt").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+
+            subprocess.run(["git", "-C", str(repo), "checkout", "-qb", "feat"], check=True)
+            (repo / "b.txt").write_text("mid\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "b.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "mid"], check=True)
+            mid_sha = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "main"], check=True)
+            subprocess.run(["git", "-C", str(repo), "merge", "-q", "--no-ff", "feat", "-m", "merge feat"], check=True)
+            merge_sha = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # Sanity: intermediate commit IS an ancestor, so merge-base --is-ancestor alone is unsafe.
+            is_anc = subprocess.run(
+                ["git", "-C", str(repo), "merge-base", "--is-ancestor", mid_sha, "main"],
+                check=False,
+            )
+            self.assertEqual(is_anc.returncode, 0)
+
+            fp_lines = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-list", "--first-parent", "main"], text=True
+            ).splitlines()
+            self.assertIn(merge_sha, fp_lines)
+            self.assertNotIn(mid_sha, fp_lines)
+
+    def test_helper_classify_diff(self) -> None:
+        proc = self.run_helper(
+            "classify-diff",
+            stdin_text="Dockerfile\ncrates/qsuite-factor-store/src/store/migrate_v24.rs\nbins/qsuite/src/main.rs\n",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["full_image"])
+        self.assertTrue(data["has_migration"])
+        self.assertTrue(data["notify_protocol_cli"])
+
+        clean = json.loads(
+            self.run_helper("classify-diff", stdin_text="README.md\nweb/src/App.tsx\n").stdout
+        )
+        self.assertFalse(clean["full_image"])
+        self.assertFalse(clean["has_migration"])
+        self.assertFalse(clean["notify_protocol_cli"])
+
+    def test_helper_verify_ci(self) -> None:
+        sha = "a" * 64
+        ok_runs = [{"databaseId": 1, "event": "push", "status": "completed", "conclusion": "success", "headSha": sha}]
+        self.assertEqual(self.run_helper("verify-ci", "--commit", sha, stdin_text=json.dumps(ok_runs)).returncode, 0)
+
+        for bad_runs in [
+            [],
+            [{"databaseId": 2, "event": "pull_request", "status": "completed", "conclusion": "success", "headSha": sha}],
+            [{"databaseId": 3, "event": "push", "status": "in_progress", "conclusion": None, "headSha": sha}],
+            [{"databaseId": 4, "event": "push", "status": "completed", "conclusion": "failure", "headSha": sha}],
+            [{"databaseId": 5, "event": "push", "status": "completed", "conclusion": "success", "headSha": "b" * 64}],
+        ]:
+            with self.subTest(bad_runs=bad_runs):
+                res = self.run_helper("verify-ci", "--commit", sha, stdin_text=json.dumps(bad_runs))
+                self.assertNotEqual(res.returncode, 0)
+
+    def test_helper_resolve_health_timeout(self) -> None:
+        self.assertEqual(
+            self.run_helper("resolve-health-timeout", "--has-migration", "0").stdout.strip(),
+            "120",
+        )
+        self.assertEqual(
+            self.run_helper("resolve-health-timeout", "--has-migration", "1").stdout.strip(),
+            "1800",
+        )
+        self.assertEqual(
+            self.run_helper("resolve-health-timeout", "--has-migration", "1", "--override", "3600").stdout.strip(),
+            "3600",
+        )
+        for bad in ("0", "-1", "abc", "12.5"):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(
+                    self.run_helper("resolve-health-timeout", "--has-migration", "0", "--override", bad).returncode,
+                    0,
+                )
+
+    def test_helper_check_health_payload(self) -> None:
+        ok = self.run_helper(
+            "check-health-payload",
+            "--expected-build-id",
+            "abc123456789-linux-x86_64",
+            stdin_text=json.dumps({"status": "ok", "build_id": "abc123456789-linux-x86_64", "protocol_version": 24}),
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        mismatch = self.run_helper(
+            "check-health-payload",
+            "--expected-build-id",
+            "abc123456789-linux-x86_64",
+            stdin_text=json.dumps({"status": "ok", "build_id": "old000000000-linux-x86_64", "protocol_version": 23}),
+        )
+        self.assertEqual(mismatch.returncode, 2)
+
+        bad_status = self.run_helper(
+            "check-health-payload",
+            "--expected-build-id",
+            "abc123456789-linux-x86_64",
+            stdin_text=json.dumps({"status": "degraded", "build_id": "abc123456789-linux-x86_64"}),
+        )
+        self.assertEqual(bad_status.returncode, 1)
+
+        bad_json = self.run_helper(
+            "check-health-payload",
+            "--expected-build-id",
+            "abc123456789-linux-x86_64",
+            stdin_text="not-json",
+        )
+        self.assertEqual(bad_json.returncode, 1)
+
+    def test_helper_select_rollback_and_ledger_entry(self) -> None:
+        prev = "1" * 64
+        curr = "2" * 64
+        no_prev = json.dumps({"target_sha": curr, "short_sha": curr[:12], "prev_sha": None, "has_migration": False, "result": "succeeded"})
+        self.assertNotEqual(self.run_helper("select-rollback", stdin_text=no_prev).returncode, 0)
+
+        safe_entry = json.dumps({
+            "target_sha": curr,
+            "short_sha": curr[:12],
+            "prev_sha": prev,
+            "has_migration": False,
+            "result": "succeeded",
+        })
+        failed_later = json.dumps({
+            "target_sha": "3" * 64,
+            "short_sha": "3" * 12,
+            "prev_sha": curr,
+            "has_migration": True,
+            "result": "failed",
+        })
+        rb_ok = self.run_helper("select-rollback", stdin_text=safe_entry + "\n" + failed_later + "\n")
+        self.assertEqual(rb_ok.returncode, 0, rb_ok.stderr)
+        payload = json.loads(rb_ok.stdout)
+        self.assertEqual(payload["prev_sha"], prev)
+        self.assertEqual(payload["prev_short"], prev[:12])
+        self.assertEqual(payload["prev_build_id"], f"{prev[:12]}-linux-x86_64")
+
+        mig_entry = json.dumps({
+            "target_sha": curr,
+            "short_sha": curr[:12],
+            "prev_sha": prev,
+            "has_migration": True,
+            "pre_migration_backup": "/data/qsuite/backups/pre.db",
+            "result": "succeeded",
+        })
+        blocked = self.run_helper("select-rollback", "--after-db-restore", "0", stdin_text=mig_entry)
+        self.assertEqual(blocked.returncode, 3)
+        self.assertIn("Roll-Forward", blocked.stderr)
+        self.assertIn("/data/qsuite/backups/pre.db", blocked.stderr)
+
+        allowed = self.run_helper("select-rollback", "--after-db-restore", "1", stdin_text=mig_entry)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+        entry_proc = self.run_helper(
+            "format-ledger-entry",
+            "--action", "deploy",
+            "--target-sha", curr,
+            "--short-sha", curr[:12],
+            "--build-id", f"{curr[:12]}-linux-x86_64",
+            "--prev-sha", prev,
+            "--full-image", "0",
+            "--has-migration", "1",
+            "--pre-migration-backup", "/data/qsuite/backups/pre.db",
+            "--ci-verified", "1",
+            "--protocol-version", "24",
+            "--result", "succeeded",
+        )
+        self.assertEqual(entry_proc.returncode, 0, entry_proc.stderr)
+        entry = json.loads(entry_proc.stdout)
+        for key in (
+            "deployed_at",
+            "action",
+            "target_sha",
+            "short_sha",
+            "build_id",
+            "prev_sha",
+            "full_image",
+            "has_migration",
+            "pre_migration_backup",
+            "ci_verified",
+            "protocol_version",
+            "result",
+        ):
+            self.assertIn(key, entry)
+
+    def test_health_wait_fails_fast_on_crash_or_build_mismatch(self) -> None:
+        source = (SCRIPTS / "deploy-prod.sh").read_text(encoding="utf-8")
+        fn_block = source.split("<<'REMOTE_HEALTH'\n", 1)[1].split("\nREMOTE_HEALTH", 1)[0]
+
+        crash = self.run_bash(
+            "set -euo pipefail\n"
+            'docker() { if [[ $1 == inspect ]]; then echo "false 1 exited"; elif [[ $1 == logs ]]; then echo "boom log"; fi; }\n'
+            'curl() { echo "should not be called" >&2; return 1; }\n'
+            + fn_block
+            + '\nwait_for_health_and_verify "abc-linux-x86_64" "sha256:expected" 1800\n'
+        )
+        self.assertNotEqual(crash.returncode, 0)
+        self.assertIn("立即中止等待", crash.stderr)
+        self.assertIn("boom log", crash.stderr)
+
+        mismatch = self.run_bash(
+            "set -euo pipefail\n"
+            'docker() { if [[ $1 == inspect ]]; then echo "true 0 running"; elif [[ $1 == logs ]]; then echo "old log"; fi; }\n'
+            'curl() { printf \'{"status":"ok","build_id":"wrong-linux-x86_64","protocol_version":24}\'; }\n'
+            + fn_block
+            + '\nwait_for_health_and_verify "expected-linux-x86_64" "sha256:expected" 1800\n'
+        )
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn("build_id mismatch", mismatch.stderr)
+
+        healthy = self.run_bash(
+            "set -euo pipefail\n"
+            'docker() { if [[ $1 == inspect && $3 == "{{.Image}}" ]]; then echo "sha256:expected"; '
+            'elif [[ $1 == inspect && $3 == "{{.State.Running}}" ]]; then echo "true"; '
+            'elif [[ $1 == inspect && $3 == "{{.RestartCount}}" ]]; then echo "0"; '
+            'elif [[ $1 == inspect ]]; then echo "true 0 running"; fi; }\n'
+            'curl() { printf \'{"status":"ok","build_id":"expected-linux-x86_64","protocol_version":24}\'; }\n'
+            + fn_block
+            + '\nwait_for_health_and_verify "expected-linux-x86_64" "sha256:expected" 5\n'
+        )
+        self.assertEqual(healthy.returncode, 0, healthy.stderr)
+        self.assertIn("health verified: build_id=expected-linux-x86_64", healthy.stdout)
+
+    def local_guard(
+        self,
+        env_code: int = 0,
+        worktree_code: int = 0,
+        partial: bool = False,
+        overlap: bool = False,
+    ) -> tuple[subprocess.CompletedProcess[str], list[Path]]:
+        source = (SCRIPTS / "deploy-local.sh").read_text(encoding="utf-8")
         # Include the exact setup and guard section, ending before the build phase.
         self.assertIn("\nexec 8<&-", source)
         prefix = source.split("command -v python3", 1)[0]
@@ -101,9 +383,7 @@ git() {
                     "PARTIAL": str(int(partial)),
                     "FAKE_LOCAL_GIT_VARIABLE": "should be unset",
                     "QSUITE_DEPLOY_BUILD_DIR": str(root / "build"),
-                    "QSUITE_BIN_DIR": str(
-                        extra / "bin" if overlap else root / "install"
-                    ),
+                    "QSUITE_BIN_DIR": str(extra / "bin" if overlap else root / "install"),
                     "QSUITE_WEB_DIR": str(root / "web" / "dist"),
                     "TMPDIR": str(root) + "/",
                 },
@@ -111,14 +391,14 @@ git() {
             residual = list(root.glob("tmp.*"))
             return result, residual
 
-    def test_local_env_query_failure_stops(self):
+    def test_local_env_query_failure_stops(self) -> None:
         result, residual = self.local_guard(env_code=128)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Cannot read Git environment variables", result.stderr)
         self.assertNotIn("accepted:", result.stdout)
         self.assertEqual(residual, [])
 
-    def test_worktree_failure_discards_partial_list_and_cleans_temp_file(self):
+    def test_worktree_failure_discards_partial_list_and_cleans_temp_file(self) -> None:
         for partial in (False, True):
             with self.subTest(partial=partial):
                 result, residual = self.local_guard(worktree_code=128, partial=partial)
@@ -127,7 +407,7 @@ git() {
                 self.assertNotIn("accepted:", result.stdout)
                 self.assertEqual(residual, [])
 
-    def test_worktree_nul_records_preserve_spaces_and_newlines(self):
+    def test_worktree_nul_records_preserve_spaces_and_newlines(self) -> None:
         result, residual = self.local_guard()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")

@@ -121,7 +121,11 @@ async fn session_lifecycle_and_rate_limits() {
         call(&router, "GET", "/api/health", "", "", Value::Null, 200)
             .await
             .1,
-        json!({"status":"ok"})
+        json!({
+            "status": "ok",
+            "build_id": qsuite_worker_proto::QSUITE_BUILD_ID,
+            "protocol_version": qsuite_worker_proto::PROTOCOL_VERSION,
+        })
     );
     assert_eq!(
         call(&router, "GET", me, "", "", Value::Null, 200).await.1,

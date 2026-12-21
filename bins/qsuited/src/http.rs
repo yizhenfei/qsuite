@@ -128,7 +128,16 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .fallback(|| async { ApiError::from(JobsError::NotFound("API route")) })
         .with_state::<AuthService>(manager)
         .layer(middleware::from_fn_with_state(auth.clone(), protect))
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/health",
+            get(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "build_id": qsuite_worker_proto::QSUITE_BUILD_ID,
+                    "protocol_version": qsuite_worker_proto::PROTOCOL_VERSION,
+                }))
+            }),
+        )
         .route("/auth/me", get(auth_routes::auth_me))
         .route("/auth/login", post(auth_routes::login))
         .route("/auth/logout", post(auth_routes::logout))
