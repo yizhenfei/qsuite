@@ -655,6 +655,289 @@ def check_worker_proto_admission_guard() -> list[str]:
     return errors
 
 
+def _strip_rust_comments_and_strings(source: str) -> str:
+    """Replace Rust comments and string literals with spaces while preserving newlines."""
+    def repl(match: re.Match[str]) -> str:
+        text = match.group(0)
+        return "".join("\n" if ch == "\n" else " " for ch in text)
+
+    return re.sub(
+        r'//[^\n]*|/\*.*?\*/|\br(?P<hashes>#{0,255})".*?"(?P=hashes)|"(?:\\.|[^"\\])*"',
+        repl,
+        source,
+        flags=re.DOTALL,
+    )
+
+
+def _balanced_end(source: str, start: int) -> int | None:
+    """Return index just after matching closing delimiter for source[start], or None."""
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    if start >= len(source) or source[start] not in pairs:
+        return None
+    stack = [pairs[source[start]]]
+    pos = start + 1
+    while pos < len(source) and stack:
+        ch = source[pos]
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch == stack[-1]:
+            stack.pop()
+        pos += 1
+    return pos if not stack else None
+
+
+def _strip_cfg_test_modules(source: str) -> str:
+    """Blank out #[cfg(test)] mod ... { ... } blocks while preserving line numbers."""
+    pattern = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+    out: list[str] = []
+    pos = 0
+    for match in pattern.finditer(source):
+        if match.start() < pos:
+            continue
+        brace_idx = match.end() - 1
+        end = _balanced_end(source, brace_idx)
+        if end is None:
+            continue
+        out.append(source[pos : match.start()])
+        out.append("".join("\n" if ch == "\n" else " " for ch in source[match.start() : end]))
+        pos = end
+    out.append(source[pos:])
+    return "".join(out)
+
+
+DOCKERFILE_WORKER_FORBIDDEN: tuple[tuple[str, str], ...] = (
+    (r"\brustc\b", "rustc compiler"),
+    (r"\bcargo\b", "cargo toolchain"),
+    (r"\brustup\b", "rustup toolchain"),
+    (r"\bnodejs\b", "Node.js runtime"),
+    (r"\bnpm\b", "npm package manager"),
+    (r"@openai/codex", "Codex CLI"),
+    (r"\bpython3\b", "Python interpreter"),
+    (r"/app/web/dist\b", "web console static assets"),
+    (r"/out/qsuited\b", "qsuited control-plane binary"),
+    (r"/out/qdata\b", "qdata ingestion binary"),
+    (r"/out/qsuite\b", "qsuite CLI binary"),
+)
+DOCKERFILE_WORKER_ISOLATION_EXCEPTIONS: dict[str, str] = {}
+
+
+def check_dockerfile_worker_isolation() -> list[str]:
+    dockerfile = ROOT / "Dockerfile"
+    if not dockerfile.is_file():
+        return ["[dockerfile worker isolation] Dockerfile not found"]
+    stages: dict[str, tuple[str, list[tuple[int, str]]]] = {}
+    current_name: str | None = None
+    from_re = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", re.IGNORECASE)
+    for lineno, line in enumerate(dockerfile.read_text(encoding="utf-8").splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = from_re.match(line)
+        if match:
+            base, alias = match.group(1).lower(), (match.group(2) or "").lower()
+            current_name = alias or base
+            stages[current_name] = (base, [])
+            continue
+        if current_name is not None:
+            stages[current_name][1].append((lineno, line))
+
+    if "worker-runtime" not in stages:
+        return ["[dockerfile worker isolation] stage 'worker-runtime' not found in Dockerfile"]
+
+    found: set[str] = set()
+    details: dict[str, str] = {}
+    seen: set[str] = set()
+    stage = "worker-runtime"
+    while stage in stages and stage not in seen:
+        seen.add(stage)
+        parent, lines = stages[stage]
+        for lineno, line in lines:
+            for pattern, label in DOCKERFILE_WORKER_FORBIDDEN:
+                if re.search(pattern, line):
+                    key = f"{stage}:{label}"
+                    found.add(key)
+                    details[key] = f"Dockerfile:{lineno} ({line.strip()})"
+        stage = parent
+
+    errors = check_exceptions(
+        "dockerfile worker isolation", found, DOCKERFILE_WORKER_ISOLATION_EXCEPTIONS
+    )
+    return [
+        f"{err} at {details[key]}" if (key := err.split(": ", 1)[-1]) in details else err
+        for err in errors
+    ]
+
+
+WRITE_TX_FORBIDDEN_IO: tuple[tuple[str, str], ...] = (
+    (r"\bput_blob\s*\(", "put_blob"),
+    (r"\bureq\s*::", "ureq::"),
+    (r"\breqwest\s*::", "reqwest::"),
+)
+WRITE_TX_IO_EXCEPTIONS: dict[str, str] = {}
+
+
+def check_write_tx_io_boundary() -> list[str]:
+    tx_call_re = re.compile(r"\.write_tx(?:_finalizing|_mut)?\s*\(")
+    found: set[str] = set()
+    locations: dict[str, str] = {}
+    for base_name in ("crates", "bins"):
+        base = ROOT / base_name
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            if "tests" in path.parts or path.stem == "tests" or path.stem.endswith("_tests"):
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            raw = path.read_text(encoding="utf-8")
+            cleaned = _strip_cfg_test_modules(_strip_rust_comments_and_strings(raw))
+            for match in tx_call_re.finditer(cleaned):
+                open_paren = match.end() - 1
+                end = _balanced_end(cleaned, open_paren)
+                if end is None:
+                    continue
+                body = cleaned[open_paren:end]
+                for pattern, token in WRITE_TX_FORBIDDEN_IO:
+                    hit = re.search(pattern, body)
+                    if hit:
+                        line_no = cleaned.count("\n", 0, open_paren + hit.start()) + 1
+                        key = f"{rel}:{token}"
+                        found.add(key)
+                        locations.setdefault(key, f"{rel}:{line_no}")
+    errors = check_exceptions("write_tx IO boundary", found, WRITE_TX_IO_EXCEPTIONS)
+    return [
+        f"{err} (line {locations[key]})" if (key := err.split(": ", 1)[-1]) in locations else err
+        for err in errors
+    ]
+
+
+def _pascal_to_snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def _extract_rust_enum_variants_snake(source: str, enum_name: str) -> set[str]:
+    cleaned = _strip_rust_comments_and_strings(source)
+    match = re.search(rf"\bpub(?:\([^)]*\))?\s+enum\s+{re.escape(enum_name)}\s*\{{", cleaned)
+    if not match:
+        raise ValueError(f"Rust enum {enum_name} not found")
+    brace_start = match.end() - 1
+    end = _balanced_end(cleaned, brace_start)
+    if end is None:
+        raise ValueError(f"Unterminated Rust enum {enum_name}")
+    body = cleaned[brace_start + 1 : end - 1]
+    variants = set()
+    for part in body.split(","):
+        item = re.sub(r"#\[[^\]]*\]", "", part).strip()
+        if not item:
+            continue
+        m = re.match(r"^([A-Z]\w*)", item)
+        if m:
+            variants.add(_pascal_to_snake(m.group(1)))
+    return variants
+
+
+def _extract_ts_union_literals(source: str, type_name: str) -> set[str]:
+    match = re.search(
+        rf"^export\s+type\s+{re.escape(type_name)}\s*=\s*(.*?);",
+        source,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not match:
+        raise ValueError(f"TS union type {type_name} not found")
+    return set(re.findall(r"'([^']+)'|\"([^\"]+)\"", match.group(1))) and {
+        a or b for a, b in re.findall(r"'([^']+)'|\"([^\"]+)\"", match.group(1))
+    }
+
+
+def _extract_ts_object_keys(source: str, type_name: str) -> set[str]:
+    match = re.search(
+        rf"^export\s+(?:type|interface)\s+{re.escape(type_name)}\s*(?:=\s*)?\{{(.*?)\}}",
+        source,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not match:
+        raise ValueError(f"TS object type {type_name} not found")
+    keys = set()
+    for line in match.group(1).splitlines():
+        m = re.match(r"^\s*([A-Za-z_]\w*)\??\s*:", line)
+        if m:
+            keys.add(m.group(1))
+    return keys
+
+
+def _extract_auth_me_keys(source: str) -> list[set[str]]:
+    match = re.search(r"\bpub(?:\([^)]*\))?\s+async\s+fn\s+auth_me\b[^{]*\{", source)
+    if not match:
+        raise ValueError("auth_me handler not found")
+    brace_start = match.end() - 1
+    end = _balanced_end(source, brace_start)
+    if end is None:
+        raise ValueError("unterminated auth_me handler")
+    body = source[brace_start:end]
+    key_sets: list[set[str]] = []
+    for jm in re.finditer(r"json!\(\s*\{", body):
+        obj_start = jm.end() - 1
+        obj_end = _balanced_end(body, obj_start)
+        if obj_end is None:
+            continue
+        obj = body[obj_start + 1 : obj_end - 1]
+        keys = set(re.findall(r'"([a-z_][a-z0-9_]*)"\s*:', obj))
+        if keys:
+            key_sets.append(keys)
+    return key_sets
+
+
+def check_web_api_contract() -> list[str]:
+    errors: list[str] = []
+    ts_path = ROOT / "web/src/api/types.ts"
+    task_types_path = ROOT / "crates/qsuite-storage/src/tasks/types.rs"
+    auth_routes_path = ROOT / "bins/qsuited/src/http/auth_routes.rs"
+    for p in (ts_path, task_types_path, auth_routes_path):
+        if not p.is_file():
+            return [f"[web api contract] required file missing: {p.relative_to(ROOT).as_posix()}"]
+
+    ts_src = ts_path.read_text(encoding="utf-8")
+    seen_decls: dict[str, int] = {}
+    for match in re.finditer(r"^export\s+(?:interface|type)\s+([A-Za-z_]\w*)\b", ts_src, re.MULTILINE):
+        name = match.group(1)
+        seen_decls[name] = seen_decls.get(name, 0) + 1
+    for name, count in sorted(seen_decls.items()):
+        if count > 1:
+            errors.append(
+                f"[web api contract] duplicate exported type/interface '{name}' ({count}x) in web/src/api/types.ts"
+            )
+
+    rs_tasks = task_types_path.read_text(encoding="utf-8")
+    for enum_name in ("TaskKind", "TaskStatus"):
+        try:
+            rs_vals = _extract_rust_enum_variants_snake(rs_tasks, enum_name)
+            ts_vals = _extract_ts_union_literals(ts_src, enum_name)
+        except ValueError as exc:
+            errors.append(f"[web api contract] {exc}")
+            continue
+        if rs_vals != ts_vals:
+            missing = sorted(rs_vals - ts_vals)
+            extra = sorted(ts_vals - rs_vals)
+            errors.append(
+                f"[web api contract] {enum_name} mismatch: missing_in_ts={missing}, extra_in_ts={extra}"
+            )
+
+    try:
+        ts_auth = _extract_ts_object_keys(ts_src, "AuthState")
+        auth_branches = _extract_auth_me_keys(auth_routes_path.read_text(encoding="utf-8"))
+        if not auth_branches:
+            errors.append("[web api contract] no json!({...}) responses found in auth_me")
+        for idx, rs_keys in enumerate(auth_branches, 1):
+            if rs_keys != ts_auth:
+                errors.append(
+                    f"[web api contract] AuthState mismatch in auth_me branch #{idx}: "
+                    f"missing_in_ts={sorted(rs_keys - ts_auth)}, extra_in_ts={sorted(ts_auth - rs_keys)}"
+                )
+    except ValueError as exc:
+        errors.append(f"[web api contract] {exc}")
+
+    return errors
+
+
 def main() -> int:
     checks = [
         (
@@ -679,6 +962,9 @@ def main() -> int:
             "worker-proto ChunkAdmission inheritance guard",
             check_worker_proto_admission_guard,
         ),
+        ("Dockerfile worker-runtime isolation", check_dockerfile_worker_isolation),
+        ("SQLite write_tx I/O boundary", check_write_tx_io_boundary),
+        ("web API TypeScript contract", check_web_api_contract),
     ]
 
     all_errors: list[str] = []
