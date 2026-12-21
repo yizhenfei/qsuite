@@ -909,12 +909,22 @@ pub struct StudyRecord {
     pub phases: Vec<StudyPhaseBinding>,
 }
 
+controlled_enum!(
+    StudySortField,
+    "snake_case",
+    UpdatedAt => "updated_at",
+    Id => "id",
+    Factors => "factors"
+);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListStudiesQuery {
     pub market: Option<String>,
     pub status: Option<StudyStatus>,
     pub universe: Option<String>,
     pub query: Option<String>,
+    pub sort: Option<StudySortField>,
+    pub order: Option<FactorSortOrder>,
     pub limit: usize,
     pub offset: usize,
 }
@@ -1026,6 +1036,8 @@ impl Default for ListStudiesQuery {
             status: None,
             universe: None,
             query: None,
+            sort: None,
+            order: None,
             limit: 50,
             offset: 0,
         }
