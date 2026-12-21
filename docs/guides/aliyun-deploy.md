@@ -40,11 +40,13 @@
 2. **镜像构建与真冒烟**：在 Linux x86_64 增量构建主镜像与 worker 镜像并推入 `127.0.0.1:5000`；校验不可变版本标签后切换 `latest`、平滑重启 `qsuited`（`stop_grace_period: 330s`）。发后轮询 `/api/health` 严格断言 `status == "ok"` 且 `build_id == "${BUILD_ID}"`：
    - 无迁移默认等待 `120s`，含迁移自动放宽至 `1800s`，并可用 `--health-timeout <secs>` 显式覆盖；
    - 轮询前同步检查容器状态，一旦退出或发生重启立即快失败并打印最近 `80` 行日志；等待超过 `30s` 后每 `30s` 打印日志进度尾部；
-   - 通过后更新 `.last_deployed_sha`、向 `/data/qsuite/release-history.jsonl` 追加台账记录并执行 OCI Index 安全双仓库 GC。
+   - 通过后更新 `.last_deployed_sha`、向 `/data/qsuite/release-history.jsonl` 追加台账记录并执行 OCI Index 安全双仓库 GC；
+   - 台账记录成功后，自动在本机（DevBox）执行 `cargo install --locked --force --path bins/qsuite` 更新最新 `qsuite` CLI（可用 `--skip-local-cli` 跳过；若本机无 `cargo` 则仅告警跳过）。
 3. **常用运维选项**：
    - `--status`：只读查看生产 `/api/health` 版本、台账基线、落后 `origin/main` 的 PR 数、最近 5 条发布记录及是否支持免备份快速回滚；
    - `--commit <sha>`：指定发布 `origin/main` 主线链上的某个历史节点；
    - `--force-redeploy`：版本未变化时强制重新部署；
+   - `--skip-local-cli`：部署完成后跳过在本机（DevBox）安装最新 `qsuite` CLI；
    - `--build-only`（唯一允许与 `--allow-dirty` 联用的模式）：仅在本地构建 `linux/amd64` 产物，严禁向生产发布 `-dirty` 镜像；
    - `--rollback`：回滚至 `release-history.jsonl` 记录的上一版不可变双镜像并验活。若当前版本含 Schema 迁移（`has_migration=true`），脚本硬拒绝裸镜像回退，须优先走 `hotfix` PR 向前修复（roll-forward），或在极端故障下停服按台账 `pre_migration_backup` 恢复 `qsuite.db`（清理旧 `-wal`/`-shm`）后再执行 `--rollback --after-db-restore`。
-4. **研究机客户端**：`qsuite` CLI 需单独安装或升级（`cargo install --locked --path bins/qsuite`），可通过 `/api/capabilities` 核对服务端 `build_id` 与 `protocol_version`。
+4. **研究机客户端**：发布机（DevBox）会在发版台账落盘后自动更新本机 `qsuite` CLI；其他研究机需单独安装或升级（`cargo install --locked --force --path bins/qsuite`），可通过 `/api/capabilities` 核对服务端 `build_id` 与 `protocol_version`。

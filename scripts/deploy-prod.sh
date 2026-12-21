@@ -25,6 +25,7 @@ HEALTH_TIMEOUT_OVERRIDE=""
 MODE_STATUS=0
 MODE_ROLLBACK=0
 AFTER_DB_RESTORE=0
+SKIP_LOCAL_CLI=0
 
 usage() {
   cat <<'EOF'
@@ -44,6 +45,7 @@ usage() {
   --status                  只读查看生产运行版本、落后 PR 数、最近 5 条台账与回滚可用性
   --rollback                回滚至 release-history.jsonl 记录的上一版本（含迁移时拒绝裸回退）
   --after-db-restore        仅与 --rollback 联用：确认已完成停服整库备份回档后允许切回旧镜像
+  --skip-local-cli          部署完成后跳过在本机（DevBox）安装最新 qsuite CLI
   -h, --help                显示此帮助信息
 
 示例:
@@ -120,6 +122,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --after-db-restore)
       AFTER_DB_RESTORE=1
+      shift
+      ;;
+    --skip-local-cli)
+      SKIP_LOCAL_CLI=1
       shift
       ;;
     -h|--help)
@@ -446,6 +452,28 @@ if not live and last_path.is_file():
     live = last_path.read_text(encoding="utf-8").strip()
 print(live)
 PY
+}
+
+install_local_cli() {
+  if [[ "${SKIP_LOCAL_CLI}" -eq 1 ]]; then
+    log "已传入 --skip-local-cli，跳过在本机安装最新 qsuite CLI"
+    return 0
+  fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    log "WARN: 未检测到本机 cargo，跳过自动安装最新 qsuite CLI"
+    return 0
+  fi
+  local cli_path="${REPO_ROOT}/bins/qsuite"
+  log "同步安装本机最新 qsuite CLI (${BUILD_SHA}，可使用 --skip-local-cli 跳过)..."
+  if ! cargo install --locked --force --path "${cli_path}"; then
+    fail "生产部署已成功（当前线上版本: ${BUILD_SHA}），但本机 qsuite CLI 安装失败；可手动执行: cargo install --locked --force --path bins/qsuite"
+  fi
+  local installed_bin
+  if installed_bin="$(command -v qsuite 2>/dev/null)"; then
+    log "本机 qsuite CLI 更新完成: ${installed_bin}"
+  else
+    log "本机 qsuite CLI 更新完成（请确认 ~/.cargo/bin 已加入 PATH）"
+  fi
 }
 
 # =============================================================================
@@ -1048,8 +1076,9 @@ REMOTE_RESTART
 then
   append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "succeeded"
   log "部署完成！当前运行版本: ${BUILD_SHA} (build_id=${BUILD_ID}, repos: ${MASTER_REPO}, ${WORKER_REPO})"
+  install_local_cli
   if [[ "${NOTIFY_PROTOCOL_CLI}" -eq 1 ]]; then
-    log "提示: 本次发布涉及协议/HTTP 接口/CLI 变更，请核对 qworker 426 热重连状态，并按需升级研究机 qsuite CLI。"
+    log "提示: 本次发布涉及协议/HTTP 接口/CLI 变更，请核对 qworker 426 热重连状态（其他研究机请按需升级 qsuite CLI）。"
   fi
 else
   append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "failed" || true
