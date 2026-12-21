@@ -1373,9 +1373,10 @@ impl CloudAutoscaler {
                     state.pending.insert(inst.instance_id.clone(), inst);
                 }
                 Err(e) => {
-                    journal.failure_alert(true)?;
+                    let msg = e.to_string();
+                    journal.failure_alert(true, Some(&msg))?;
                     state.backoff.fail();
-                    state.snapshot.last_error = Some(e.to_string());
+                    state.snapshot.last_error = Some(msg);
                     return Ok(());
                 }
             }
@@ -1385,9 +1386,10 @@ impl CloudAutoscaler {
             state.backoff.until = None;
         }
         if state.backoff.until.is_none() || error.is_some() {
-            journal.failure_alert(
-                error.is_some() || pending.iter().any(|op| op.error_message.is_some()),
-            )?;
+            let active_detail = error
+                .as_deref()
+                .or_else(|| pending.iter().find_map(|op| op.error_message.as_deref()));
+            journal.failure_alert(active_detail.is_some(), active_detail)?;
             state.snapshot.last_error = error;
         }
         Ok(())

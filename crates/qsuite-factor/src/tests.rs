@@ -802,3 +802,9 @@ fn evaluates_crypto_factor_on_single_asset_panel() {
     assert!(out.values[0].is_nan());
     assert!((out.values[1] - (0.02 - 0.0001)).abs() < 1e-12);
 }
+
+#[test]
+fn start_date_invariance_excludes_ts_sma() {
+    assert!(!checked("ts_sma(close, 10, 2)").is_start_date_invariant());
+    assert!(checked("cs_rank(ts_mean(close, 20))").is_start_date_invariant());
+}

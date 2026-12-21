@@ -174,6 +174,58 @@ impl BacktestSignalKey {
             source_digest: h.finalize().into(),
         }
     }
+
+    fn covers(&self, target: &Self) -> bool {
+        self.manifest_id == target.manifest_id
+            && self.source_digest == target.source_digest
+            && self.start_date <= target.start_date
+            && target.end_date <= self.end_date
+    }
+
+    fn span_days(&self) -> i32 {
+        self.end_date
+            .days_since_epoch()
+            .saturating_sub(self.start_date.days_since_epoch())
+    }
+}
+
+/// Aligns `[first, last]` outward to calendar-month trading-day boundaries, capped at
+/// `latest_trade_date.max(last)`. Nearby staggered windows inside the same month range
+/// share a single cache entry without over-fetching far future dates.
+pub(super) fn align_calendar_month_window(
+    calendar: &[TradeDate],
+    first: TradeDate,
+    last: TradeDate,
+    latest_trade_date: TradeDate,
+) -> (TradeDate, TradeDate) {
+    if calendar.is_empty() || first > last {
+        return (first, last);
+    }
+    let Ok(month_start) = TradeDate::from_ymd(first.year(), first.month(), 1) else {
+        return (first, last);
+    };
+    let (next_year, next_month) = if last.month() == 12 {
+        (last.year() + 1, 1)
+    } else {
+        (last.year(), last.month() + 1)
+    };
+    let Ok(next_month_start) = TradeDate::from_ymd(next_year, next_month, 1) else {
+        return (first, last);
+    };
+    let end_cap = latest_trade_date.max(last);
+    let start_idx = calendar.partition_point(|&d| d < month_start);
+    let aligned_first = calendar
+        .get(start_idx)
+        .copied()
+        .filter(|&d| d <= first)
+        .unwrap_or(first);
+    let end_idx = calendar.partition_point(|&d| d < next_month_start && d <= end_cap);
+    let aligned_last = end_idx
+        .checked_sub(1)
+        .and_then(|i| calendar.get(i).copied())
+        .filter(|&d| d >= last)
+        .unwrap_or(last);
+    (aligned_first, aligned_last)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,6 +542,53 @@ impl CacheState<MarketSnapshotKey, MarketSnapshotBase> {
     }
 }
 
+impl CacheState<BacktestSignalKey, DailyFactorTable> {
+    fn find_superset_hit(&mut self, target: &BacktestSignalKey) -> Option<Arc<DailyFactorTable>> {
+        let lru_match = self
+            .lru
+            .keys()
+            .filter(|k| k.covers(target))
+            .min_by_key(|k| k.span_days())
+            .cloned();
+        if let Some(k) = lru_match {
+            return self.touch_lru(&k);
+        }
+        let mut dead = Vec::new();
+        let mut best: Option<(i32, BacktestSignalKey, Arc<DailyFactorTable>)> = None;
+        for (k, weak) in &self.weak {
+            if !k.covers(target) {
+                continue;
+            }
+            if let Some(table) = weak.upgrade() {
+                let span = k.span_days();
+                if best.as_ref().is_none_or(|(b_span, _, _)| span < *b_span) {
+                    best = Some((span, k.clone(), table));
+                }
+            } else {
+                dead.push(k.clone());
+            }
+        }
+        for k in dead {
+            self.weak.remove(&k);
+        }
+        best.map(|(_, _, table)| table)
+    }
+
+    fn find_covering_flight(
+        &self,
+        target: &BacktestSignalKey,
+    ) -> Option<Arc<ArtifactFlight<DailyFactorTable>>> {
+        if let Some(flight) = self.flights.get(target) {
+            return Some(Arc::clone(flight));
+        }
+        self.flights
+            .iter()
+            .filter(|(k, _)| k.covers(target))
+            .min_by_key(|(k, _)| k.span_days())
+            .map(|(_, f)| Arc::clone(f))
+    }
+}
+
 struct LeaderGuard<'a> {
     cache: &'a MarketSnapshotCache,
     key: MarketSnapshotKey,
@@ -778,8 +877,10 @@ impl BacktestSignalCache {
                 SignalClaim::Hit(table)
             } else if let Some(table) = state.weak.get(&key).and_then(Weak::upgrade) {
                 SignalClaim::Hit(table)
-            } else if let Some(existing) = state.flights.get(&key) {
-                SignalClaim::Follower(Arc::clone(existing))
+            } else if let Some(table) = state.find_superset_hit(&key) {
+                SignalClaim::Hit(table)
+            } else if let Some(existing) = state.find_covering_flight(&key) {
+                SignalClaim::Follower(existing)
             } else {
                 let created = Arc::new(ArtifactFlight::new());
                 state.flights.insert(key.clone(), Arc::clone(&created));
@@ -1474,5 +1575,286 @@ mod tests {
         let lease2 = broker.lease_external(2, &stop).unwrap();
         assert_eq!(lease2.threads(), 2);
         assert!(pool.busy_threads() + broker.external_leased() <= 4);
+    }
+
+    #[test]
+    fn align_calendar_month_window_handles_rollover_and_latest_cap() {
+        let d = |s: &str| s.parse::<TradeDate>().unwrap();
+        let cal = vec![
+            d("2024-11-29"),
+            d("2024-12-02"),
+            d("2024-12-03"),
+            d("2024-12-30"),
+            d("2024-12-31"),
+            d("2025-01-02"),
+            d("2025-01-03"),
+            d("2025-01-31"),
+        ];
+        // Normal window inside Dec -> Jan is capped at latest_trade_date.
+        assert_eq!(
+            align_calendar_month_window(&cal, d("2024-12-03"), d("2025-01-02"), d("2025-01-03")),
+            (d("2024-12-02"), d("2025-01-03"))
+        );
+        // Dec -> Dec does not cross into 2025-01 when latest_trade_date is later.
+        assert_eq!(
+            align_calendar_month_window(&cal, d("2024-12-03"), d("2024-12-30"), d("2025-01-31")),
+            (d("2024-12-02"), d("2024-12-31"))
+        );
+        // Sparse / empty calendar falls back safely.
+        assert_eq!(
+            align_calendar_month_window(&[], d("2024-12-03"), d("2024-12-30"), d("2024-12-31")),
+            (d("2024-12-03"), d("2024-12-30"))
+        );
+    }
+
+    #[test]
+    fn signal_cache_superset_hit_and_covering_single_flight() {
+        let d1: TradeDate = "2024-01-02".parse().unwrap();
+        let d2: TradeDate = "2024-01-03".parse().unwrap();
+        let d3: TradeDate = "2024-01-04".parse().unwrap();
+        let cache = Arc::new(BacktestSignalCache::new());
+        let stop = AtomicBool::new(false);
+        let wide = BacktestSignalKey {
+            manifest_id: "m1".into(),
+            start_date: d1,
+            end_date: d3,
+            source_digest: [7u8; 32],
+        };
+        let inner = BacktestSignalKey {
+            manifest_id: "m1".into(),
+            start_date: d2,
+            end_date: d2,
+            source_digest: [7u8; 32],
+        };
+        let other_digest = BacktestSignalKey {
+            manifest_id: "m1".into(),
+            start_date: d2,
+            end_date: d2,
+            source_digest: [8u8; 32],
+        };
+        // Covering flight: inner follows wide while wide is in flight.
+        let guard = match cache.claim_or_probe(wide) {
+            SignalClaim::Leader(g) => g,
+            _ => panic!("expected leader"),
+        };
+        let follower = match cache.claim_or_probe(inner.clone()) {
+            SignalClaim::Follower(f) => f,
+            _ => panic!("expected follower"),
+        };
+        let id = SecurityId::new("600000", Exchange::Sse).unwrap();
+        let table = Arc::new(DailyFactorTable::from_daily_rows(BTreeMap::from([(
+            d1,
+            vec![(id, 9.0)],
+        )])));
+        guard.publish(Arc::clone(&table));
+        let shared = follower.wait(&stop, None).unwrap().unwrap();
+        assert!(shared.shares_storage_with(&table));
+        // Subsequent probe for inner hits superset LRU entry.
+        match cache.claim_or_probe(inner) {
+            SignalClaim::Hit(hit) => assert!(hit.shares_storage_with(&table)),
+            _ => panic!("expected superset hit"),
+        }
+        // Different digest does not hit.
+        assert!(matches!(
+            cache.claim_or_probe(other_digest),
+            SignalClaim::Leader(_)
+        ));
+    }
+
+    #[test]
+    fn aligned_expr_and_market_superset_windows_are_bit_exact_across_staggered_phases() {
+        let dates: Vec<TradeDate> = [
+            "2024-01-02",
+            "2024-01-03",
+            "2024-01-04",
+            "2024-01-05",
+            "2024-01-08",
+            "2024-01-09",
+            "2024-01-10",
+            "2024-01-11",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::new(dir.path());
+        let mut cal = vec![CALENDAR_START_DATE];
+        cal.extend_from_slice(&dates);
+        store
+            .publish_trading_calendar(&TradingCalendar::new(cal.clone()).unwrap())
+            .unwrap();
+        let s1 = SecurityId::new("000001", Exchange::Szse).unwrap();
+        let bench = SecurityId::new("000300", Exchange::Sse).unwrap();
+        let s2 = SecurityId::new("600000", Exchange::Sse).unwrap();
+        let mut secs = vec![
+            SecurityInfo::stock(s1, Board::Main, "A", dates[0], None).unwrap(),
+            SecurityInfo::index(bench, "HS300", dates[0], None).unwrap(),
+            SecurityInfo::stock(s2, Board::Main, "B", dates[0], None).unwrap(),
+        ];
+        secs.sort_by_key(|s| s.security_id);
+        store.publish_security_info(&secs).unwrap();
+        let mut bars = Vec::new();
+        for (j, sec) in [s1, s2].into_iter().enumerate() {
+            for (i, &d) in dates.iter().enumerate() {
+                let px = Decimal::from(10 + i as i64 * 2 + j as i64);
+                bars.push(DailyBar {
+                    security_id: sec,
+                    trade_date: d,
+                    pre_close: px,
+                    open: px,
+                    high: px + Decimal::ONE,
+                    low: px - Decimal::ONE,
+                    close: px,
+                    volume: 1000 + (i as i64) * 100 + (j as i64) * 50,
+                    amount: px * Decimal::from(1000 + (i as i64) * 100 + (j as i64) * 50),
+                    trade_status: TradeStatus::Trading,
+                    risk_status: RiskStatus::Normal,
+                    has_price_limit: false,
+                    limit_up: Decimal::ZERO,
+                    limit_down: Decimal::ZERO,
+                });
+            }
+        }
+        store
+            .publish_market_tables(&[], &BTreeMap::from([(2024, bars)]), true)
+            .unwrap();
+        let idx_bars: Vec<qsuite_core::IndexDailyBar> = dates
+            .iter()
+            .map(|&d| qsuite_core::IndexDailyBar {
+                index_id: bench,
+                trade_date: d,
+                pre_close: Decimal::from(3000),
+                open: Decimal::from(3000),
+                high: Decimal::from(3010),
+                low: Decimal::from(2990),
+                close: Decimal::from(3000),
+                volume: 10000,
+                amount: Decimal::from(30_000_000),
+            })
+            .collect();
+        store.publish_index_tables(&idx_bars, &[]).unwrap();
+
+        let manifest = store.read_manifest().unwrap();
+        let latest: TradeDate = manifest.latest_trade_date.parse().unwrap();
+        let calendar = store.read_trading_calendar().unwrap();
+        let cal_dates = calendar.dates();
+        let manifest_id = MarketSnapshotBase::resolve_window(&store, dates[2], dates[5], 0)
+            .unwrap()
+            .manifest_id;
+
+        let expr_toml = "[steps]\noutput = 'cs_rank(ts_mean(close, 2))'";
+        let spec = qsuite_factor::FactorSpec::parse_toml(expr_toml).unwrap();
+        let checked = qsuite_factor::check_factor(&spec).unwrap();
+        assert!(checked.is_start_date_invariant());
+
+        let stop = AtomicBool::new(false);
+        let market_cache = Arc::new(MarketSnapshotCache::new());
+        let signal_cache = Arc::new(BacktestSignalCache::new());
+        let p00 = (dates[2], dates[5]);
+        let p01 = (dates[3], dates[6]);
+        let (a0, b0) = align_calendar_month_window(cal_dates, p00.0, p00.1, latest);
+        let (a1, b1) = align_calendar_month_window(cal_dates, p01.0, p01.1, latest);
+        assert_eq!((a0, b0), (a1, b1));
+        // Holiday date (2024-01-01) resolved to first trading day aligns identically to 2024-01-02.
+        let holiday: TradeDate = "2024-01-01".parse().unwrap();
+        let resolved_holiday = cal_dates[cal_dates.partition_point(|&d| d < holiday)];
+        assert_eq!(resolved_holiday, dates[0]);
+        assert_eq!(
+            align_calendar_month_window(cal_dates, resolved_holiday, p00.1, latest),
+            (a0, b0)
+        );
+
+        // Phase p00 populates both caches; phase p01 hits both caches.
+        let run_phase = |start: TradeDate, end: TradeDate| {
+            let (sig_s, sig_e) = align_calendar_month_window(cal_dates, start, end, latest);
+            let key = BacktestSignalKey::for_expr(
+                manifest_id.clone(),
+                sig_s,
+                sig_e,
+                &checked,
+                expr_toml,
+                &qsuite_eval::UniverseSpec::AllStock,
+                None,
+                0,
+            );
+            let (raw_sig, sig_origin) = signal_cache
+                .get_or_load(key, None, &stop, || {
+                    let mut data = qsuite_data_engine::DataEngine::new(store.clone());
+                    let rows = qsuite_combine::compute_factor_signals_cancellable(
+                        &mut data,
+                        sig_s,
+                        sig_e,
+                        &qsuite_eval::UniverseSpec::AllStock,
+                        None,
+                        0,
+                        &spec,
+                        &stop,
+                    )
+                    .unwrap();
+                    Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
+                })
+                .unwrap();
+            let eval_first = cal_dates[cal_dates.partition_point(|&d| d < start)];
+            let prev_before = cal_dates
+                .partition_point(|&d| d < eval_first)
+                .checked_sub(1)
+                .map_or(eval_first, |i| cal_dates[i]);
+            let sig = raw_sig.windowed(prev_before, end);
+            let mkey = MarketSnapshotKey {
+                manifest_id: manifest_id.clone(),
+                first_date: sig_s,
+                last_date: sig_e,
+            };
+            let (_base, mkt_origin) = market_cache
+                .get_or_load(mkey, None, &stop, || {
+                    Ok(MarketSnapshotBase::load_range(&store, sig_s, sig_e).unwrap())
+                })
+                .unwrap();
+            (sig, sig_origin, mkt_origin)
+        };
+
+        let (_sig0, so0, mo0) = run_phase(p00.0, p00.1);
+        assert_eq!(so0, CacheOrigin::Miss);
+        assert_eq!(mo0, CacheOrigin::Miss);
+
+        let (sig1, so1, mo1) = run_phase(p01.0, p01.1);
+        assert_eq!(so1, CacheOrigin::Hit);
+        assert_eq!(mo1, CacheOrigin::Hit);
+
+        // Compare bit-for-bit against exact unaligned computation on p01.
+        let mut data = qsuite_data_engine::DataEngine::new(store.clone());
+        let exact_rows = qsuite_combine::compute_factor_signals_cancellable(
+            &mut data,
+            p01.0,
+            p01.1,
+            &qsuite_eval::UniverseSpec::AllStock,
+            None,
+            0,
+            &spec,
+            &stop,
+        )
+        .unwrap();
+        let exact = DailyFactorTable::from_daily_rows(exact_rows);
+        for &d in &dates {
+            let a = sig1.slice_on(d);
+            let b = exact.slice_on(d);
+            assert_eq!(a.len(), b.len(), "date {d}");
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_eq!(x.symbol, y.symbol);
+                assert_eq!(x.value.to_bits(), y.value.to_bits(), "date {d}");
+            }
+        }
+        // Strictly before p01's T-1 session (`dates[2]`) and after `end` (`dates[6]`) must stay empty.
+        assert!(!sig1.slice_on(dates[2]).is_empty());
+        assert!(sig1.slice_on(dates[1]).is_empty());
+        assert!(sig1.slice_on(dates[7]).is_empty());
+
+        // Start-date-dependent operator (`ts_sma`) stays flagged non-invariant.
+        let sma = qsuite_factor::check_factor(
+            &qsuite_factor::FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 3, 2)'")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!sma.is_start_date_invariant());
     }
 }
