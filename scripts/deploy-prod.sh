@@ -190,10 +190,20 @@ append_remote_ledger() {
     --ci-verified "${ci_verified}" \
     --protocol-version "${PROTOCOL_VERSION}" \
     --result "${result}")"
-  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" "${entry}" <<'REMOTE_LEDGER'
+  local entry_b64
+  entry_b64="$(printf '%s' "${entry}" | base64 | tr -d '\n')"
+  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" "${entry_b64}" <<'REMOTE_LEDGER'
 set -euo pipefail
 mkdir -p "$1"
-printf '%s\n' "$2" >> "$1/release-history.jsonl"
+python3 - "$1/release-history.jsonl" "$2" <<'PY'
+import base64, json, sys
+
+ledger_path, payload_b64 = sys.argv[1], sys.argv[2]
+entry = base64.b64decode(payload_b64).decode("utf-8")
+json.loads(entry)
+with open(ledger_path, "a", encoding="utf-8") as f:
+    f.write(entry.rstrip("\r\n") + "\n")
+PY
 REMOTE_LEDGER
 }
 
