@@ -779,6 +779,9 @@ select.work-select, input.work-select:not([type='checkbox']) { width: auto; max-
 .backtest-table .row-action { position: sticky; right: 0; min-width: 72px; z-index: 1; background: var(--surface); }
 .backtest-table tbody tr:hover .row-action { background: #1A1B21; }
 .drawer-head-actions { display: flex; align-items: center; gap: 6px; padding-bottom: 6px; }
+.drawer.drawer-wide { width: min(1160px, 100vw); }
+.compare-chips { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 8px; }
+.compare-chip-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .backtest-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .backtest-kpi-grid .kpi-span-2 { grid-column: span 2; }
 .kpi-value { font-size: 16px; font-weight: 600; margin-top: 2px; }

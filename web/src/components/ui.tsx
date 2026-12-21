@@ -142,7 +142,7 @@ export function Dialog({ title, children, onClose, busy, drawer, wide, closeOnBa
   }, []);
 
   return (
-    <dialog ref={ref} tabIndex={-1} className={drawer ? 'dialog drawer' : wide ? 'dialog dialog-wide' : 'dialog'}
+    <dialog ref={ref} tabIndex={-1} className={drawer ? (wide ? 'dialog drawer drawer-wide' : 'dialog drawer') : wide ? 'dialog dialog-wide' : 'dialog'}
       aria-labelledby={titleId}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
       onClick={(event) => {

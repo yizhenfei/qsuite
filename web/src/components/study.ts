@@ -5,7 +5,7 @@ import { phaseKindLabels } from './ConsoleUI';
 export const phases: { kind: PhaseKind; label: string; views: [StudySubview, string][] }[] = [
   { kind: 'factor_screening', label: phaseKindLabels.factor_screening, views: [['screening-seeds', '因子同步'], ['screening-factors', '候选因子'], ['screening-sets', '因子集']] },
   { kind: 'factor_combine', label: phaseKindLabels.factor_combine, views: [['combine-jobs', '合成任务'], ['combine-models', '组合模型'], ['combine-importance', '特征重要性']] },
-  { kind: 'strategy_backtest', label: phaseKindLabels.strategy_backtest, views: [['backtest-jobs', '回测任务'], ['backtest-runs', '回测记录'], ['backtest-compare', '回测对比']] },
+  { kind: 'strategy_backtest', label: phaseKindLabels.strategy_backtest, views: [['backtest-jobs', '回测任务'], ['backtest-runs', '回测记录']] },
   { kind: 'holdout_audit', label: phaseKindLabels.holdout_audit, views: [['audit', '样本外验收']] },
 ];
 

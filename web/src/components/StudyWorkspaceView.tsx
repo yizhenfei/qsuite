@@ -19,7 +19,6 @@ import FactorsView from './FactorsView';
 import StudySeedsView, { isActiveSyncRun } from './StudySeedsView';
 import StudyBacktestJobsView from './StudyBacktestJobsView';
 import StudyBacktestsView from './StudyBacktestsView';
-import StudyBacktestCompareView from './StudyBacktestCompareView';
 
 function Lock() {
   return <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
@@ -146,7 +145,7 @@ function AdvanceStudyDialog({ detail, action, current, next, onClose, onSuccess 
 interface Props {
   route: StudyRoute;
   openLibrary: () => void;
-  onCompare: (ids: number[]) => void;
+  onCompareIdsChange: (ids?: number[]) => void;
   onStudyLoaded: (name: string, market?: MarketDomain) => void;
   onSubviewChange: (view: StudySubview, options?: { replace: boolean }) => void;
   onJobTabChange: (tab: JobTab) => void;
@@ -159,7 +158,7 @@ interface Props {
 }
 
 export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChange,
-  onFactorTabChange, notify, refreshStatus, openLibrary, onCompare }: Props) {
+  onFactorTabChange, notify, refreshStatus, openLibrary, onCompareIdsChange }: Props) {
   const [draft, setDraft] = useState<CombineModalDraft>();
   const [submitted, setSubmitted] = useState<StudyCombineRunRecord>();
   const [openModel, setOpenModel] = useState<number>();
@@ -329,8 +328,7 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
       {view === 'overview' ? <Overview detail={detail} canSync={canSync} syncBusy={syncBusy}
         hasActiveSync={Boolean(activeSyncRun)} onSync={() => void startSync(true)} onVoid={() => setAction('voided')} />
         : view === 'backtest-jobs' ? <StudyBacktestJobsView key={current.seq} study={study} openLibrary={openLibrary} notify={notify} />
-        : view === 'backtest-runs' ? <StudyBacktestsView key={current.seq} study={study} openLibrary={openLibrary} onCompare={onCompare} onSubmittedTask={() => onSubviewChange('backtest-jobs')} notify={notify} />
-        : view === 'backtest-compare' ? <StudyBacktestCompareView study={study} compareIds={route.compareIds} />
+        : view === 'backtest-runs' ? <StudyBacktestsView key={current.seq} study={study} openLibrary={openLibrary} compareIds={route.compareIds} onCompareIdsChange={onCompareIdsChange} onSubmittedTask={() => onSubviewChange('backtest-jobs')} notify={notify} />
         : view === 'screening-seeds' ? <StudySeedsView
           study={study} runs={seedRuns} loading={seedQuery.loading} error={seedQuery.error} onRetryQuery={seedQuery.retry}
           evaluatedExprCount={detail.evaluated_expr_count} pendingSyncCount={detail.pending_sync_count}

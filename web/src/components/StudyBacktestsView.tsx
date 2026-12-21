@@ -16,18 +16,21 @@ import {
 } from './backtest';
 import NewBacktestModal from './NewBacktestModal';
 import BacktestDrawer from './BacktestDrawer';
+import BacktestCompareDrawer from './BacktestCompareDrawer';
 
 const pageSize = 50;
 
 export default function StudyBacktestsView({
   study,
-  onCompare,
+  compareIds,
+  onCompareIdsChange,
   openLibrary,
   onSubmittedTask,
   notify,
 }: {
   study: StudyRecord;
-  onCompare: (ids: number[]) => void;
+  compareIds?: number[];
+  onCompareIdsChange?: (ids?: number[]) => void;
   openLibrary: () => void;
   onSubmittedTask?: () => void;
   notify?: Notify;
@@ -38,7 +41,10 @@ export default function StudyBacktestsView({
   const [strategyId, setStrategyId] = useState<number>();
   const [sort, setSort] = useState<BacktestRunSort>('created_at');
   const [order, setOrder] = useState<'asc' | 'desc'>('desc');
-  const [selected, setSelected] = useState<number[]>([]);
+  const [selected, setSelected] = useState<number[]>(() => compareIds ?? []);
+  const [comparing, setComparing] = useState<number[] | undefined>(() =>
+    compareIds && compareIds.length >= 2 && compareIds.length <= 4 ? compareIds : undefined,
+  );
   const [run, setRun] = useState<number>();
   const [cloneSource, setCloneSource] = useState<BacktestRunSummary>();
   const { q, search, setSearch, page, offset, setPage } = usePageSearch(pageSize);
@@ -168,7 +174,11 @@ export default function StudyBacktestsView({
             className="button"
             disabled={selected.length < 2 || selected.length > 4}
             title="勾选 2~4 条回测记录后可并排对比"
-            onClick={() => onCompare(selected)}
+            onClick={() => {
+              const ids = [...selected];
+              setComparing(ids);
+              onCompareIdsChange?.(ids);
+            }}
           >
             对比所选 ({selected.length})
           </button>
@@ -260,6 +270,27 @@ export default function StudyBacktestsView({
           selected={selected.includes(run)}
           onToggleCompare={(runId) => setSelected(prev => toggleId(prev, runId))}
           onClone={(summary) => { setRun(undefined); setCloneSource(summary); }}
+        />
+      )}
+      {comparing && comparing.length >= 2 && (
+        <BacktestCompareDrawer
+          study={study}
+          ids={comparing}
+          onRemove={(removeId) => {
+            const next = comparing.filter(i => i !== removeId);
+            setSelected(prev => prev.filter(i => i !== removeId));
+            if (next.length >= 2) {
+              setComparing(next);
+              onCompareIdsChange?.(next);
+            } else {
+              setComparing(undefined);
+              onCompareIdsChange?.(undefined);
+            }
+          }}
+          onClose={() => {
+            setComparing(undefined);
+            onCompareIdsChange?.(undefined);
+          }}
         />
       )}
       {cloneSource && canSubmit && (

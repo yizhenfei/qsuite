@@ -22,7 +22,6 @@ const studySubviews = [
   'combine-importance',
   'backtest-jobs',
   'backtest-runs',
-  'backtest-compare',
   'audit',
 ] as const;
 export type StudySubview = typeof studySubviews[number];
@@ -81,11 +80,22 @@ function parsePositiveId(raw?: string): number | undefined {
   return Number.isSafeInteger(value) ? value : undefined;
 }
 
+function parseCompareIds(raw?: string | null): number[] | undefined {
+  if (!raw) return undefined;
+  const ids: number[] = [];
+  for (const part of raw.split(',')) {
+    const id = parsePositiveId(part.trim());
+    if (id !== undefined && !ids.includes(id)) ids.push(id);
+  }
+  return ids.length >= 2 && ids.length <= 4 ? ids : undefined;
+}
+
 function normalizeStudySubview(raw?: string): StudySubview | undefined {
   if (!raw) return undefined;
   if (raw === 'mining-seeds') return 'screening-seeds';
   if (raw === 'mining-factors') return 'screening-factors';
   if (raw === 'combine-sets') return 'screening-sets';
+  if (raw === 'backtest-compare') return 'backtest-runs';
   return studySubviews.find((item) => item === raw);
 }
 
@@ -102,12 +112,17 @@ export function parseRoute(pathname: string, search = ''): AppRoute {
     case 'studies': {
       const id = parsePositiveId(sub);
       if (id !== undefined) {
+        const subview = normalizeStudySubview(third);
+        const compareIds = subview === 'backtest-runs'
+          ? parseCompareIds(params.get('compare') ?? params.get('ids'))
+          : undefined;
         return {
           view: 'study',
           studyId: id,
-          subview: normalizeStudySubview(third),
+          subview,
           jobTab: 'running',
           factorTab: 'all',
+          ...(compareIds ? { compareIds } : {}),
         };
       }
       return { view: 'studies', status: sub === 'completed' || sub === 'voided' || sub === 'all' ? sub : 'active' };
@@ -182,8 +197,12 @@ export function routePath(route: AppRoute): string {
     case 'strategy': return '/strategies/' + route.strategyId;
     case 'studies':
       return route.status === 'active' ? '/studies' : `/studies/${route.status}`;
-    case 'study':
-      return `/studies/${route.studyId}${route.subview ? '/' + route.subview : ''}`;
+    case 'study': {
+      const qs = route.subview === 'backtest-runs' && route.compareIds && route.compareIds.length >= 2 && route.compareIds.length <= 4
+        ? `?compare=${route.compareIds.join(',')}`
+        : '';
+      return `/studies/${route.studyId}${route.subview ? '/' + route.subview : ''}${qs}`;
+    }
     case 'factor-library': {
       if (route.tab === 'curation') {
         const sub = route.curationTab && route.curationTab !== 'all' ? `/${route.curationTab}` : '';
