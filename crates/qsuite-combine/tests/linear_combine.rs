@@ -201,3 +201,250 @@ fn linear_walk_forward_runs_without_lgbm_and_is_shard_bit_exact() {
         report_sharded.oos_predicted_cells
     );
 }
+
+#[test]
+fn statistical_linear_modes_cover_full_segment_parity_and_validation() {
+    use qsuite_combine::{
+        CombineConfig, FeaturePreprocess, LinearMethod, schedule, validate_linear_fold_model,
+    };
+
+    let (_dir, store, dates) = common::fixture(false);
+    let mut engine = DataEngine::new(store);
+    let inputs = common::inputs();
+    let specs: Vec<_> = inputs.iter().map(|i| i.spec.clone()).collect();
+    let (mut eval_cfg, base_cfg) = common::configs(&dates);
+    eval_cfg.end = Some(*dates.last().unwrap());
+    let nonexistent = Some(Path::new("/nonexistent/lib_lightgbm.so"));
+    let opts = CombineRuntimeOptions::default();
+
+    // 1. equal_rank: zero history days, 1 fold covering entire segment, canonical hash ignores train_window
+    let mut eq_cfg = base_cfg.clone();
+    eq_cfg.train_window = 999;
+    eq_cfg.valid_window = 0;
+    eq_cfg.linear = Some(LinearTrainParams {
+        method: LinearMethod::EqualRank,
+        min_valid_feature_ratio: 0.5,
+        ..Default::default()
+    });
+    assert_eq!(eq_cfg.required_history_days(), 0);
+    eq_cfg.validate().unwrap();
+    let eq_folds: Vec<_> = schedule(0..10, &eq_cfg).collect();
+    assert_eq!(eq_folds.len(), 1);
+    assert_eq!(eq_folds[0].train, 0..0);
+    assert_eq!(eq_folds[0].pred, 0..10);
+
+    let (_scope_eq, eq_report) = run_combine_with_options(
+        &mut engine,
+        &inputs,
+        &eval_cfg,
+        &eq_cfg,
+        nonexistent,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        opts,
+    )
+    .unwrap();
+    assert_eq!(eq_report.folds.len(), 1);
+    assert_eq!(eq_report.folds[0].train_samples, 0);
+    assert!(eq_report.folds[0].selected_alpha.is_none());
+    // `common::configs` sets `decay = 3`, so `obs_dates` spans `eval_cfg.start - 3` through `end - 2`.
+    assert_eq!(eq_report.folds[0].pred_start, dates[67]);
+    assert_eq!(eq_report.folds[0].pred_end, dates[dates.len() - 3]);
+    let eq_model = eq_report.fold_models[0].linear.as_ref().unwrap();
+    validate_linear_fold_model(eq_model).unwrap();
+    assert_eq!(
+        eq_model.weights,
+        vec![1.0 / inputs.len() as f64; inputs.len()]
+    );
+
+    let mut eq_cfg2 = eq_cfg.clone();
+    eq_cfg2.train_window = 10;
+    eq_cfg2.label_horizon = 20;
+    eq_cfg2.embargo_days = Some(21);
+    let (_s, eq_report2) = run_combine_with_options(
+        &mut engine,
+        &inputs,
+        &eval_cfg,
+        &eq_cfg2,
+        nonexistent,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        opts,
+    )
+    .unwrap();
+    assert_eq!(eq_report.combo_hash, eq_report2.combo_hash);
+
+    // 2. winsor_zscore with custom clip_sigma round-trips cleanly via CAS v3 & predict_combo_signals
+    let mut wz_cfg = base_cfg.clone();
+    wz_cfg.linear = Some(LinearTrainParams {
+        method: LinearMethod::WinsorZscore,
+        clip_sigma: Some(2.0),
+        min_valid_feature_ratio: 0.5,
+        ..Default::default()
+    });
+    assert_eq!(wz_cfg.required_history_days(), 0);
+    wz_cfg.validate().unwrap();
+    let (_scope_wz, wz_report) = run_combine_with_options(
+        &mut engine,
+        &inputs,
+        &eval_cfg,
+        &wz_cfg,
+        nonexistent,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        opts,
+    )
+    .unwrap();
+    let wz_blob = encode_fold_models_blob(&wz_report.fold_models).unwrap();
+    let wz_decoded = decode_fold_models_blob(&wz_blob).unwrap();
+    let stop = AtomicBool::new(false);
+    let wz_signals = predict_combo_signals_with_threads(
+        &mut engine,
+        wz_report.folds[0].pred_start,
+        wz_report.folds[0].pred_end,
+        &eval_cfg.universe,
+        eval_cfg.benchmark,
+        eval_cfg.min_list_days,
+        wz_cfg.projection(),
+        &specs,
+        &wz_decoded,
+        nonexistent,
+        Some(2),
+        &stop,
+    )
+    .unwrap();
+    // `predict_combo_signals_with_threads` uses `lookback = 1` when `sim_context` is None,
+    // so it prepends one prior observation day before `start`.
+    let predicted_cells: usize = wz_signals
+        .range(wz_report.folds[0].pred_start..=wz_report.folds[0].pred_end)
+        .map(|(_, row)| row.len())
+        .sum();
+    assert_eq!(predicted_cells, wz_report.oos_predicted_cells);
+
+    // 3. ic_ir_linear: walk-forward, shrinkage=1.0 equals exact 1/F, bit-exact across threads
+    let mut ic_cfg = base_cfg.clone();
+    ic_cfg.train_window = 30;
+    ic_cfg.valid_window = 0;
+    ic_cfg.retrain_every = 5;
+    ic_cfg.label_horizon = 2;
+    ic_cfg.preprocess = FeaturePreprocess::CsRank;
+    ic_cfg.linear = Some(LinearTrainParams {
+        method: LinearMethod::IcIrLinear,
+        shrinkage: Some(1.0),
+        ..Default::default()
+    });
+    ic_cfg.validate().unwrap();
+    let (_s_ic1, ic_report_eq) = run_combine_with_options(
+        &mut engine,
+        &inputs,
+        &eval_cfg,
+        &ic_cfg,
+        nonexistent,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        opts,
+    )
+    .unwrap();
+    assert!(
+        ic_report_eq
+            .folds
+            .iter()
+            .all(|f| f.selected_alpha.is_none())
+    );
+    for fm in &ic_report_eq.fold_models {
+        let w = &fm.linear.as_ref().unwrap().weights;
+        for &wj in w {
+            assert!((wj - 1.0 / inputs.len() as f64).abs() < 1e-12);
+        }
+    }
+
+    ic_cfg.linear.as_mut().unwrap().shrinkage = Some(0.25);
+    ic_cfg.linear.as_mut().unwrap().time_decay_halflife = Some(15.0);
+    let (_s_ic2, ic_serial) = run_combine_with_options(
+        &mut engine,
+        &inputs,
+        &eval_cfg,
+        &ic_cfg,
+        nonexistent,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        opts,
+    )
+    .unwrap();
+    let (_s_ic3, ic_par) = run_combine_with_options(
+        &mut engine,
+        &inputs,
+        &eval_cfg,
+        &ic_cfg,
+        nonexistent,
+        || Ok((Some(4), ())),
+        || false,
+        None,
+        None,
+        opts,
+    )
+    .unwrap();
+    assert_eq!(ic_serial.fold_models, ic_par.fold_models);
+    assert_eq!(ic_serial.feature_importance, ic_par.feature_importance);
+    assert_eq!(ic_serial.oos_predicted_cells, ic_par.oos_predicted_cells);
+
+    // 4. Validation guards reject illegal cross-method combinations
+    let bad_configs = [
+        CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::Regularized,
+                clip_sigma: Some(2.5),
+                ..Default::default()
+            }),
+            ..base_cfg.clone()
+        },
+        CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::EqualRank,
+                shrinkage: Some(0.2),
+                ..Default::default()
+            }),
+            ..base_cfg.clone()
+        },
+        CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::EqualRank,
+                non_negative: Some(true),
+                ..Default::default()
+            }),
+            ..base_cfg.clone()
+        },
+        CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                alpha_grid: Some(vec![1.0, 10.0]),
+                ..Default::default()
+            }),
+            ..base_cfg.clone()
+        },
+        CombineConfig {
+            preprocess: FeaturePreprocess::TsZscore,
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                ..Default::default()
+            }),
+            ..base_cfg
+        },
+    ];
+    for cfg in bad_configs {
+        assert!(
+            cfg.validate().is_err(),
+            "expected validation error for {cfg:?}"
+        );
+    }
+}

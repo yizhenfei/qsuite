@@ -3,12 +3,16 @@
 use qsuite_factor::{RankSorter, stats};
 
 pub fn zscore(values: &mut [(usize, f64)]) {
+    zscore_with_sigma(values, 3.0);
+}
+
+pub fn zscore_with_sigma(values: &mut [(usize, f64)], clip_sigma: f64) {
     if values.is_empty() {
         return;
     }
     let raw: Vec<f64> = values.iter().map(|&(_, x)| x).collect();
     let mut scratch = Vec::with_capacity(raw.len());
-    if let Some(params) = stats::fit_zscore(&raw, &mut scratch) {
+    if let Some(params) = stats::fit_zscore_with_sigma(&raw, clip_sigma, &mut scratch) {
         for (_, v) in values {
             *v = params.apply(*v);
         }
@@ -31,14 +35,26 @@ pub fn preprocess_section(
     mode: crate::FeaturePreprocess,
     within: Option<&dyn Fn(usize) -> bool>,
 ) {
+    preprocess_section_with_sigma(values, mode, None, within);
+}
+
+/// Fit the transform on today's reference population and apply it to all rows,
+/// using `winsor_clip_sigma` (default `3.0`) for `CsZscore`.
+pub fn preprocess_section_with_sigma(
+    values: &mut [(usize, f64)],
+    mode: crate::FeaturePreprocess,
+    winsor_clip_sigma: Option<f64>,
+    within: Option<&dyn Fn(usize) -> bool>,
+) {
     use crate::FeaturePreprocess::*;
     if mode == None {
         return;
     }
+    let clip_sigma = winsor_clip_sigma.unwrap_or(3.0);
     let Some(keep) = within else {
         match mode {
             CsRank => rank(values),
-            CsZscore => zscore(values),
+            CsZscore => zscore_with_sigma(values, clip_sigma),
             None => {}
             TsZscore => unreachable!("cross-sectional preprocess does not support TsZscore"),
         }
@@ -56,7 +72,7 @@ pub fn preprocess_section(
     }
     if mode == CsZscore {
         let mut scratch = Vec::with_capacity(ref_vals.len());
-        if let Some(params) = stats::fit_zscore(&ref_vals, &mut scratch) {
+        if let Some(params) = stats::fit_zscore_with_sigma(&ref_vals, clip_sigma, &mut scratch) {
             for (_, x) in values {
                 *x = params.apply(*x);
             }

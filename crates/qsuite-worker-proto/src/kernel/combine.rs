@@ -420,6 +420,7 @@ impl KernelSession<'_> {
             preprocess: req.preprocess,
             sampling: req.sampling,
             signal_ema_halflife: req.signal_ema_halflife,
+            winsor_clip_sigma: req.winsor_clip_sigma,
         };
         let signals = if req.signal_ema_halflife.is_some()
             && ctx.obs_dates().first().is_some_and(|&d| earliest < d)

@@ -1176,9 +1176,10 @@ impl Run<'_> {
                 .map_err(proto_error)?;
                 Ok(WireBacktestFactorSource::Combine {
                     model_kind: spec.combine_config.model_kind(),
-                    preprocess: spec.combine_config.preprocess,
+                    preprocess: spec.combine_config.effective_preprocess(),
                     sampling: spec.combine_config.sampling(),
                     signal_ema_halflife: spec.combine_config.signal_ema_halflife,
+                    winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
                     train_universe: parse_stored(spec.train_universe)?,
                     train_benchmark: parse_stored(spec.train_benchmark)?,
                     train_min_list_days: spec.train_min_list_days,

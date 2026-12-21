@@ -3,7 +3,8 @@
 use crate::RankSorter;
 
 pub const STAT_EPSILON: f64 = 1e-12;
-pub const MAD_SCALE: f64 = 3.0 * 1.4826;
+pub const MAD_CONSISTENCY: f64 = 1.4826;
+pub const MAD_SCALE: f64 = 3.0 * MAD_CONSISTENCY;
 
 pub fn median_in_place(values: &mut [f64]) -> f64 {
     let n = values.len();
@@ -26,12 +27,20 @@ pub fn median_sorted(len: usize, value_at: impl Fn(usize) -> f64) -> f64 {
 }
 
 pub fn mad_bounds_from_deviations(center: f64, deviations: &mut [f64]) -> Option<(f64, f64)> {
+    mad_bounds_with_sigma(center, deviations, 3.0)
+}
+
+pub fn mad_bounds_with_sigma(
+    center: f64,
+    deviations: &mut [f64],
+    clip_sigma: f64,
+) -> Option<(f64, f64)> {
     if deviations.is_empty() {
         return None;
     }
     let mad = median_in_place(deviations);
     if mad > STAT_EPSILON {
-        let width = MAD_SCALE * mad;
+        let width = (clip_sigma * MAD_CONSISTENCY) * mad;
         Some((center - width, center + width))
     } else {
         None
@@ -73,6 +82,14 @@ pub fn apply_standardize(x: f64, scale: f64, mean: f64, std: f64) -> f64 {
 }
 
 pub fn fit_zscore(values: &[f64], scratch: &mut Vec<f64>) -> Option<ZscoreParams> {
+    fit_zscore_with_sigma(values, 3.0, scratch)
+}
+
+pub fn fit_zscore_with_sigma(
+    values: &[f64],
+    clip_sigma: f64,
+    scratch: &mut Vec<f64>,
+) -> Option<ZscoreParams> {
     if values.is_empty() {
         return None;
     }
@@ -82,7 +99,7 @@ pub fn fit_zscore(values: &[f64], scratch: &mut Vec<f64>) -> Option<ZscoreParams
     for x in scratch.iter_mut() {
         *x = (*x - center).abs();
     }
-    let bounds = mad_bounds_from_deviations(center, scratch);
+    let bounds = mad_bounds_with_sigma(center, scratch, clip_sigma);
     let (scale, mean, std) = standardize_moments(values.iter().map(|&x| match bounds {
         Some((lo, hi)) => x.clamp(lo, hi),
         None => x,

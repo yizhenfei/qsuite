@@ -443,6 +443,28 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
             cl.valid_metric.to_string(),
         );
         compare(
+            "linear.method",
+            "线性合成方法",
+            bl.method.to_string(),
+            cl.method.to_string(),
+        );
+        compare(
+            "linear.clip_sigma",
+            "去极值倍数",
+            bl.clip_sigma
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+            cl.clip_sigma
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+        );
+        compare(
+            "linear.shrinkage",
+            "等权收缩系数",
+            bl.shrinkage
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+            cl.shrinkage
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+        );
+        compare(
             "linear.l1_ratio",
             "L1 比例",
             bl.l1_ratio.to_string(),
@@ -459,8 +481,8 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
         compare(
             "linear.non_negative",
             "非负权重约束",
-            bl.non_negative.to_string(),
-            cl.non_negative.to_string(),
+            bl.resolved_non_negative().to_string(),
+            cl.resolved_non_negative().to_string(),
         );
         compare(
             "linear.time_decay_halflife",

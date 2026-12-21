@@ -833,6 +833,8 @@ pub struct EvalCombineRequest {
     pub sampling: Option<qsuite_combine::Sampling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_ema_halflife: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winsor_clip_sigma: Option<f64>,
     pub inputs: Vec<WireCombineInputFactor>,
     pub fold_count: Option<usize>,
     pub model_sha256: String,
@@ -1549,6 +1551,8 @@ pub enum WireBacktestFactorSource {
         sampling: Option<qsuite_combine::Sampling>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signal_ema_halflife: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        winsor_clip_sigma: Option<f64>,
         train_universe: UniverseSpec,
         #[serde(with = "qsuite_eval::display_serde")]
         train_benchmark: SecurityId,
@@ -1700,6 +1704,7 @@ fn signal_affinity_scope(
             preprocess,
             sampling,
             signal_ema_halflife,
+            winsor_clip_sigma,
             train_universe,
             train_benchmark,
             train_min_list_days,
@@ -1724,6 +1729,13 @@ fn signal_affinity_scope(
             feed(
                 &mut h,
                 &signal_ema_halflife
+                    .map(f64::to_bits)
+                    .unwrap_or(u64::MAX)
+                    .to_le_bytes(),
+            );
+            feed(
+                &mut h,
+                &winsor_clip_sigma
                     .map(f64::to_bits)
                     .unwrap_or(u64::MAX)
                     .to_le_bytes(),
@@ -1928,6 +1940,7 @@ impl RunBacktestRequest {
                 preprocess,
                 sampling,
                 signal_ema_halflife,
+                winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
                 train_min_list_days,
@@ -1945,6 +1958,9 @@ impl RunBacktestRequest {
                 }
                 if let Some(hl) = signal_ema_halflife {
                     h.update(hl.to_bits().to_le_bytes());
+                }
+                if let Some(sigma) = winsor_clip_sigma {
+                    h.update(sigma.to_bits().to_le_bytes());
                 }
                 feed(
                     &mut h,
@@ -2300,6 +2316,7 @@ fn gru_device_and_lightgbm_requirements() {
                     preprocess: FeaturePreprocess::CsZscore,
                     sampling: None,
                     signal_ema_halflife: None,
+                    winsor_clip_sigma: None,
                     train_universe: eval.universe.clone(),
                     train_benchmark: eval.resolved_benchmark(),
                     train_min_list_days: 60,
@@ -2463,6 +2480,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
             preprocess: FeaturePreprocess::CsRank,
             sampling: None,
             signal_ema_halflife: None,
+            winsor_clip_sigma: None,
             train_universe: UniverseSpec::AllStock,
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 60,
@@ -2493,6 +2511,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
         preprocess: FeaturePreprocess::CsRank,
         sampling: None,
         signal_ema_halflife: None,
+        winsor_clip_sigma: None,
         inputs: vec![],
         fold_count: None,
         model_sha256: lgbm_sha.clone(),
@@ -2577,6 +2596,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                         preprocess: FeaturePreprocess::CsRank,
                         sampling: None,
                         signal_ema_halflife: None,
+                        winsor_clip_sigma: None,
                         train_universe: UniverseSpec::AllStock,
                         train_benchmark: "000300.SH".parse().unwrap(),
                         train_min_list_days: 60,

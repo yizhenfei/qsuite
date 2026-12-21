@@ -99,6 +99,7 @@ impl BacktestSignalKey {
         preprocess: FeaturePreprocess,
         sampling: Option<&qsuite_combine::Sampling>,
         signal_ema_halflife: Option<f64>,
+        winsor_clip_sigma: Option<f64>,
         train_universe: &UniverseSpec,
         train_benchmark: SecurityId,
         train_min_list_days: i32,
@@ -107,7 +108,7 @@ impl BacktestSignalKey {
         model_sha256: &str,
     ) -> Self {
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"combine:v5");
+        feed_bytes(&mut h, b"combine:v6");
         feed_bytes(&mut h, model_kind.to_string().as_bytes());
         feed_json(&mut h, &preprocess);
         if let Some(s) = sampling {
@@ -115,6 +116,9 @@ impl BacktestSignalKey {
         }
         if let Some(hl) = signal_ema_halflife {
             h.update(hl.to_bits().to_le_bytes());
+        }
+        if let Some(sigma) = winsor_clip_sigma {
+            h.update(sigma.to_bits().to_le_bytes());
         }
         feed_json(&mut h, train_universe);
         feed_bytes(&mut h, train_benchmark.to_string().as_bytes());

@@ -180,9 +180,10 @@ pub(super) fn build_wire_source_with_index(
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
             Ok(WireBacktestFactorSource::Combine {
                 model_kind: spec.combine_config.model_kind(),
-                preprocess: spec.combine_config.preprocess,
+                preprocess: spec.combine_config.effective_preprocess(),
                 sampling: spec.combine_config.sampling(),
                 signal_ema_halflife: spec.combine_config.signal_ema_halflife,
+                winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
                 train_universe: spec
                     .train_universe
                     .parse()

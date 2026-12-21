@@ -3,7 +3,7 @@
 use crate::CombineError;
 use qsuite_factor::{RankSorter, stats};
 use qsuite_factor_types::combine::{
-    LinearFoldModel, LinearLoss, LinearTrainParams, LinearValidMetric,
+    LinearFoldModel, LinearLoss, LinearMethod, LinearTrainParams, LinearValidMetric,
 };
 
 const EPS: f64 = 1e-12;
@@ -475,14 +475,15 @@ fn solve_inner(
     params: &LinearTrainParams,
     warm_start: Option<&[f64]>,
 ) -> Result<(Vec<f64>, f64, usize), CombineError> {
-    let (beta, iters) = if params.l1_ratio == 0.0 && !params.non_negative {
+    let non_negative = params.resolved_non_negative();
+    let (beta, iters) = if params.l1_ratio == 0.0 && !non_negative {
         (solve_cholesky(gram, alpha)?, 1)
     } else {
         solve_coordinate_descent(
             gram,
             alpha,
             params.l1_ratio,
-            params.non_negative,
+            non_negative,
             params.max_iter,
             params.tol,
             warm_start,
@@ -839,6 +840,194 @@ fn eval_valid_rank_ic(
     }
 }
 
+fn make_equal_weight_model(n_features: usize, min_valid_feature_ratio: f64) -> LinearFitResult {
+    let w = 1.0 / n_features as f64;
+    let model = LinearFoldModel {
+        intercept: 0.0,
+        weights: vec![w; n_features],
+        feature_means: vec![0.0; n_features],
+        feature_scales: vec![1.0; n_features],
+        selected_alpha: 0.0,
+        min_valid_feature_ratio,
+    };
+    LinearFitResult {
+        model,
+        iterations_run: 1,
+        best_valid_metric: None,
+        active_features: n_features,
+    }
+}
+
+fn fit_ic_ir_linear(
+    train_data: &LinearDataset<'_>,
+    valid_data: Option<&LinearDataset<'_>>,
+    n_features: usize,
+    params: &LinearTrainParams,
+    stopped: &(impl Fn() -> bool + Sync + ?Sized),
+) -> Result<LinearFitResult, CombineError> {
+    if stopped() {
+        return Err(CombineError::Cancelled);
+    }
+    if n_features < 2 {
+        return Err(CombineError::InvalidConfig(
+            "ic_ir_linear requires at least 2 input features".into(),
+        ));
+    }
+    let n_rows = train_data.y.len();
+    if n_rows == 0 || train_data.x.len() != n_rows * n_features {
+        return Err(CombineError::Data(
+            "ic_ir_linear training matrix shape mismatch or empty".into(),
+        ));
+    }
+    let day_counts = train_data
+        .day_counts
+        .ok_or_else(|| CombineError::Data("ic_ir_linear requires per-day sample counts".into()))?;
+    if day_counts.iter().sum::<usize>() != n_rows {
+        return Err(CombineError::Data(
+            "ic_ir_linear day_counts sum mismatch".into(),
+        ));
+    }
+
+    let num_days = day_counts.len();
+    let mut daily_ics: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_features];
+    let mut sorter = RankSorter::default();
+    let mut order_a = Vec::new();
+    let mut order_b = Vec::new();
+    let mut rank_a = Vec::new();
+    let mut rank_b = Vec::new();
+    let mut x_day = Vec::new();
+    let mut y_day = Vec::new();
+
+    let mut offset = 0usize;
+    for (day_idx, &count) in day_counts.iter().enumerate() {
+        if count < 2 {
+            offset += count;
+            continue;
+        }
+        if stopped() {
+            return Err(CombineError::Cancelled);
+        }
+        y_day.clear();
+        y_day.extend(
+            train_data.y[offset..offset + count]
+                .iter()
+                .map(|&v| f64::from(v)),
+        );
+        for (j, slot) in daily_ics.iter_mut().enumerate() {
+            x_day.clear();
+            x_day.reserve(count);
+            for r in 0..count {
+                let raw = f64::from(train_data.x[(offset + r) * n_features + j]);
+                // Missing features after cross-sectional preprocess are filled with 0.0.
+                x_day.push(if raw.is_finite() { raw } else { 0.0 });
+            }
+            if let Some(ic) = spearman_corr(
+                &x_day,
+                &y_day,
+                &mut sorter,
+                &mut order_a,
+                &mut order_b,
+                &mut rank_a,
+                &mut rank_b,
+            ) && ic.is_finite()
+            {
+                slot.push((day_idx, ic));
+            }
+        }
+        offset += count;
+    }
+
+    let non_negative = params.resolved_non_negative();
+    let mut raw_scores = vec![0.0_f64; n_features];
+    for (j, series) in daily_ics.iter().enumerate() {
+        if series.len() < 2 {
+            continue;
+        }
+        let icir = if let Some(h) = params.time_decay_halflife {
+            let mut sum_w = 0.0;
+            let mut sum_w2 = 0.0;
+            let mut sum_wx = 0.0;
+            for &(day_idx, ic) in series {
+                let lag = (num_days - 1 - day_idx) as f64;
+                let w = 2.0_f64.powf(-lag / h);
+                sum_w += w;
+                sum_w2 += w * w;
+                sum_wx += w * ic;
+            }
+            if sum_w <= EPS {
+                0.0
+            } else {
+                let mean = sum_wx / sum_w;
+                let denom_eff = sum_w - sum_w2 / sum_w;
+                if denom_eff <= EPS {
+                    0.0
+                } else {
+                    let mut var_num = 0.0;
+                    for &(day_idx, ic) in series {
+                        let lag = (num_days - 1 - day_idx) as f64;
+                        let w = 2.0_f64.powf(-lag / h);
+                        let d = ic - mean;
+                        var_num += w * d * d;
+                    }
+                    let std = (var_num / denom_eff).sqrt();
+                    if std <= EPS || !std.is_finite() {
+                        0.0
+                    } else {
+                        mean / std
+                    }
+                }
+            }
+        } else {
+            let m = series.len() as f64;
+            let mean = series.iter().map(|&(_, ic)| ic).sum::<f64>() / m;
+            let var = series
+                .iter()
+                .map(|&(_, ic)| {
+                    let d = ic - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / (m - 1.0);
+            let std = var.sqrt();
+            if std <= EPS || !std.is_finite() {
+                0.0
+            } else {
+                mean / std
+            }
+        };
+        if icir.is_finite() {
+            raw_scores[j] = if non_negative { icir.max(0.0) } else { icir };
+        }
+    }
+
+    let l1: f64 = raw_scores.iter().map(|v| v.abs()).sum();
+    let eq = 1.0 / n_features as f64;
+    let shrinkage = params.resolved_shrinkage();
+    let mut weights = Vec::with_capacity(n_features);
+    for &r in &raw_scores {
+        let w_icir = if l1 <= EPS { eq } else { r / l1 };
+        weights.push((1.0 - shrinkage) * w_icir + shrinkage * eq);
+    }
+    let active_features = weights.iter().filter(|w| w.abs() > ZERO_WEIGHT_EPS).count();
+    let model = LinearFoldModel {
+        intercept: 0.0,
+        weights,
+        feature_means: vec![0.0; n_features],
+        feature_scales: vec![1.0; n_features],
+        selected_alpha: 0.0,
+        min_valid_feature_ratio: params.min_valid_feature_ratio,
+    };
+    let best_valid_metric = valid_data
+        .and_then(|valid| eval_valid_rank_ic(&model, valid, n_features))
+        .map(|ic| -ic);
+    Ok(LinearFitResult {
+        model,
+        iterations_run: 1,
+        best_valid_metric,
+        active_features,
+    })
+}
+
 pub(crate) fn fit_linear_fold(
     train_data: &LinearDataset<'_>,
     valid_data: Option<&LinearDataset<'_>>,
@@ -848,6 +1037,23 @@ pub(crate) fn fit_linear_fold(
 ) -> Result<LinearFitResult, CombineError> {
     if stopped() {
         return Err(CombineError::Cancelled);
+    }
+    match params.method {
+        LinearMethod::EqualRank | LinearMethod::WinsorZscore => {
+            if n_features < 2 {
+                return Err(CombineError::InvalidConfig(
+                    "linear combine requires at least 2 input features".into(),
+                ));
+            }
+            return Ok(make_equal_weight_model(
+                n_features,
+                params.min_valid_feature_ratio,
+            ));
+        }
+        LinearMethod::IcIrLinear => {
+            return fit_ic_ir_linear(train_data, valid_data, n_features, params, stopped);
+        }
+        LinearMethod::Regularized => {}
     }
     let train = prepare_train(train_data, n_features, params)?;
     let base_gram = build_gram(&train, &train.a, params.fit_intercept);
@@ -1047,7 +1253,7 @@ mod tests {
         assert!(res.model.weights[2].abs() < 0.05);
 
         let nn_params = LinearTrainParams {
-            non_negative: true,
+            non_negative: Some(true),
             l1_ratio: 0.0,
             alpha: 0.05,
             ..params
@@ -1322,7 +1528,7 @@ mod tests {
                 loss: LinearLoss::Squared,
                 alpha: v["enet_nn"]["alpha"].as_f64().unwrap(),
                 l1_ratio: v["enet_nn"]["l1_ratio"].as_f64().unwrap(),
-                non_negative: true,
+                non_negative: Some(true),
                 max_iter: 20_000,
                 tol: 1e-12,
                 ..Default::default()
@@ -1355,5 +1561,258 @@ mod tests {
         )
         .unwrap();
         assert_close("huber_ridge", &res_h.model, &v["huber_ridge"]);
+    }
+
+    #[test]
+    fn ic_ir_linear_respects_non_negative_shrinkage_fallback_and_decay() {
+        // 6 days, 6 assets/day, 2 features:
+        // f0 has positive IC that varies across days (ICIR > 0, std > 0),
+        // f1 has negative IC that varies across days (ICIR < 0, std > 0).
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut day_counts = Vec::new();
+        for d in 0..6usize {
+            let n = 6usize;
+            day_counts.push(n);
+            for i in 0..n {
+                let rank = i as f32;
+                let swapped = if d % 2 == 0 && i == 0 {
+                    1.0_f32
+                } else if d % 2 == 0 && i == 1 {
+                    0.0_f32
+                } else {
+                    rank
+                };
+                let f0 = swapped;
+                let f1 = -swapped;
+                x.extend_from_slice(&[f0, f1]);
+                y.push(rank);
+            }
+        }
+        let data = LinearDataset {
+            x: &x,
+            y: &y,
+            base_weights: None,
+            day_counts: Some(&day_counts),
+        };
+
+        // Default non_negative (None -> true) with shrinkage = 0.0 -> [1.0, 0.0].
+        let p_default = LinearTrainParams {
+            method: LinearMethod::IcIrLinear,
+            non_negative: None,
+            shrinkage: Some(0.0),
+            ..Default::default()
+        };
+        let r0 = fit_linear_fold(&data, None, 2, &p_default, &|| false).unwrap();
+        assert!(
+            (r0.model.weights[0] - 1.0).abs() < 1e-12,
+            "got {:?}",
+            r0.model.weights
+        );
+        assert!(r0.model.weights[1].abs() < 1e-12);
+
+        // shrinkage = 0.5 -> 0.5 * [1, 0] + 0.5 * [0.5, 0.5] = [0.75, 0.25].
+        let p_half = LinearTrainParams {
+            method: LinearMethod::IcIrLinear,
+            non_negative: None,
+            shrinkage: Some(0.5),
+            ..Default::default()
+        };
+        let r_half = fit_linear_fold(&data, None, 2, &p_half, &|| false).unwrap();
+        assert!((r_half.model.weights[0] - 0.75).abs() < 1e-12);
+        assert!((r_half.model.weights[1] - 0.25).abs() < 1e-12);
+
+        // shrinkage = 1.0 -> exact equal weight [0.5, 0.5].
+        let p_eq = LinearTrainParams {
+            method: LinearMethod::IcIrLinear,
+            non_negative: None,
+            shrinkage: Some(1.0),
+            ..Default::default()
+        };
+        let r_eq = fit_linear_fold(&data, None, 2, &p_eq, &|| false).unwrap();
+        assert!((r_eq.model.weights[0] - 0.5).abs() < 1e-12);
+        assert!((r_eq.model.weights[1] - 0.5).abs() < 1e-12);
+
+        // non_negative = Some(false) preserves negative weight with L1 norm 1.
+        let p_signed = LinearTrainParams {
+            method: LinearMethod::IcIrLinear,
+            non_negative: Some(false),
+            shrinkage: Some(0.0),
+            ..Default::default()
+        };
+        let r_signed = fit_linear_fold(&data, None, 2, &p_signed, &|| false).unwrap();
+        assert!(r_signed.model.weights[0] > 0.0);
+        assert!(r_signed.model.weights[1] < 0.0);
+        let l1: f64 = r_signed.model.weights.iter().map(|w| w.abs()).sum();
+        assert!((l1 - 1.0).abs() < 1e-12);
+
+        // All <= 0 ICIR with non_negative = true smoothly falls back to equal weights.
+        let neg_y: Vec<f32> = y.iter().map(|v| -v).collect();
+        let mut neg_x = Vec::new();
+        for d in 0..6usize {
+            for i in 0..6usize {
+                let rank = i as f32;
+                let swapped = if d % 2 == 0 && i == 0 {
+                    1.0_f32
+                } else if d % 2 == 0 && i == 1 {
+                    0.0_f32
+                } else {
+                    rank
+                };
+                neg_x.extend_from_slice(&[swapped, swapped]);
+            }
+        }
+        let neg_data = LinearDataset {
+            x: &neg_x,
+            y: &neg_y,
+            base_weights: None,
+            day_counts: Some(&day_counts),
+        };
+        let r_fb = fit_linear_fold(&neg_data, None, 2, &p_default, &|| false).unwrap();
+        assert_eq!(r_fb.active_features, 2);
+        assert!((r_fb.model.weights[0] - 0.5).abs() < 1e-12);
+        assert!((r_fb.model.weights[1] - 0.5).abs() < 1e-12);
+
+        // time_decay_halflife: older days favor f0, recent days favor f1.
+        let mut x_flip = Vec::new();
+        let mut y_flip = Vec::new();
+        let mut counts_flip = Vec::new();
+        for d in 0..8usize {
+            counts_flip.push(6usize);
+            for i in 0..6usize {
+                let rank = i as f32;
+                let swapped = if d % 2 == 0 && i == 0 {
+                    1.0_f32
+                } else if d % 2 == 0 && i == 1 {
+                    0.0_f32
+                } else {
+                    rank
+                };
+                let (f0, f1) = if d < 4 {
+                    (swapped, -swapped)
+                } else {
+                    (-swapped, swapped)
+                };
+                x_flip.extend_from_slice(&[f0, f1]);
+                y_flip.push(rank);
+            }
+        }
+        let flip_data = LinearDataset {
+            x: &x_flip,
+            y: &y_flip,
+            base_weights: None,
+            day_counts: Some(&counts_flip),
+        };
+        let p_decay = LinearTrainParams {
+            method: LinearMethod::IcIrLinear,
+            non_negative: Some(true),
+            shrinkage: Some(0.0),
+            time_decay_halflife: Some(1.0),
+            ..Default::default()
+        };
+        let r_decay = fit_linear_fold(&flip_data, None, 2, &p_decay, &|| false).unwrap();
+        assert!(
+            r_decay.model.weights[1] > 0.9,
+            "expected recent f1 to dominate, got {:?}",
+            r_decay.model.weights
+        );
+    }
+
+    #[test]
+    fn ic_ir_linear_fills_missing_with_zero_and_validates_day_counts() {
+        let mut x_nan = Vec::new();
+        let mut x_zero = Vec::new();
+        let mut y = Vec::new();
+        let mut day_counts = Vec::new();
+        for d in 0..5usize {
+            day_counts.push(6usize);
+            for i in 0..6usize {
+                let rank = i as f32;
+                let f0 = if i == 2 {
+                    f32::NAN
+                } else {
+                    rank + (d % 2) as f32 * 0.2
+                };
+                let f0z = if i == 2 { 0.0 } else { f0 };
+                let f1 = if i == 3 {
+                    f32::NAN
+                } else {
+                    -rank - (d % 3) as f32 * 0.2
+                };
+                let f1z = if i == 3 { 0.0 } else { f1 };
+                x_nan.extend_from_slice(&[f0, f1]);
+                x_zero.extend_from_slice(&[f0z, f1z]);
+                y.push(rank);
+            }
+        }
+        let params = LinearTrainParams {
+            method: LinearMethod::IcIrLinear,
+            non_negative: Some(false),
+            shrinkage: Some(0.2),
+            ..Default::default()
+        };
+        let r_nan = fit_linear_fold(
+            &LinearDataset {
+                x: &x_nan,
+                y: &y,
+                base_weights: None,
+                day_counts: Some(&day_counts),
+            },
+            None,
+            2,
+            &params,
+            &|| false,
+        )
+        .unwrap();
+        let r_zero = fit_linear_fold(
+            &LinearDataset {
+                x: &x_zero,
+                y: &y,
+                base_weights: None,
+                day_counts: Some(&day_counts),
+            },
+            None,
+            2,
+            &params,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(
+            r_nan.model.weights[0].to_bits(),
+            r_zero.model.weights[0].to_bits()
+        );
+        assert_eq!(
+            r_nan.model.weights[1].to_bits(),
+            r_zero.model.weights[1].to_bits()
+        );
+
+        // Missing or mismatched day_counts returns CombineError::Data.
+        let missing_dc = fit_linear_fold(
+            &LinearDataset {
+                x: &x_zero,
+                y: &y,
+                base_weights: None,
+                day_counts: None,
+            },
+            None,
+            2,
+            &params,
+            &|| false,
+        );
+        assert!(matches!(missing_dc, Err(CombineError::Data(_))));
+
+        let bad_dc = fit_linear_fold(
+            &LinearDataset {
+                x: &x_zero,
+                y: &y,
+                base_weights: None,
+                day_counts: Some(&[5, 5]),
+            },
+            None,
+            2,
+            &params,
+            &|| false,
+        );
+        assert!(matches!(bad_dc, Err(CombineError::Data(_))));
     }
 }

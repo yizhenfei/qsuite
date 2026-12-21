@@ -6,7 +6,13 @@ export const targets = { cs_rank: '截面收益排名', excess_return: '截面�
 export const preprocessing = { cs_zscore: '缩尾标准化', cs_rank: '截面排名', none: '不处理（原始值）' };
 export const windows = { rolling: '滚动窗口', expanding: '扩展窗口' };
 export const objectives = { regression: '均方误差', huber: '抗噪回归 (Huber)' };
-export const combineModelKinds = { lgbm: 'LightGBM', linear: '正则化线性' } as const;
+export const combineModelKinds = { lgbm: 'LightGBM', linear: '线性 / 统计合成' } as const;
+export const linearMethods = {
+  regularized: '正则化回归（Ridge / ElasticNet / Huber）',
+  equal_rank: '等权截面秩（零参数全段）',
+  winsor_zscore: '去极值标准化等权（零参数全段）',
+  ic_ir_linear: '滚动 IC-IR 加权',
+} as const;
 export const linearLosses = { squared: '平方损失（Ridge / ElasticNet）', huber: 'Huber 稳健损失' } as const;
 export const linearValidMetrics = { rank_ic: '日均截面 RankIC（推荐）', loss: '验证集加权损失' } as const;
 export const factorKindLabels: Record<'expr' | 'lgbm' | 'linear' | 'gru', string> = {

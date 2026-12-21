@@ -75,11 +75,25 @@ function CombineJobDrawer({ run, action, onClose, busy, error }: {
         <div className="surface factor-card"><dt className="muted">{windows[c.window_mode]}</dt>
           <dd>训练 {c.train_window} 天，验证 {c.valid_window} 天</dd>
           <dd>每 {c.retrain_every} 天重训，隔离 {c.embargo_days ?? c.label_horizon + 1} 天</dd></div>
-        <div className="surface factor-card">{c.linear ? <>
-          <dt className="muted">正则化线性 · {c.linear.loss === 'huber' ? 'Huber' : '平方损失'}</dt>
-          <dd>L1 比例 {c.linear.l1_ratio}{c.linear.non_negative ? ' · 非负' : ''}</dd>
-          <dd>{c.linear.alpha_grid?.length ? `网格 ${c.linear.alpha_grid.length} 档` : `α = ${c.linear.alpha}`}</dd>
-        </> : <>
+        <div className="surface factor-card">{c.linear ? (
+          (c.linear.method ?? 'regularized') === 'equal_rank' ? <>
+            <dt className="muted">等权截面秩</dt>
+            <dd>零参数全段合成</dd>
+            <dd>缺失填 0</dd>
+          </> : c.linear.method === 'winsor_zscore' ? <>
+            <dt className="muted">去极值 Z-score 等权</dt>
+            <dd>截断 {c.linear.clip_sigma ?? 3}σ</dd>
+            <dd>零参数全段合成</dd>
+          </> : c.linear.method === 'ic_ir_linear' ? <>
+            <dt className="muted">滚动 IC-IR 加权</dt>
+            <dd>收缩 {c.linear.shrinkage ?? 0}{(c.linear.non_negative ?? true) ? ' · 非负' : ''}</dd>
+            <dd>{c.linear.time_decay_halflife ? `半衰期 ${c.linear.time_decay_halflife} 日` : '等权日统计'}</dd>
+          </> : <>
+            <dt className="muted">正则化线性 · {c.linear.loss === 'huber' ? 'Huber' : '平方损失'}</dt>
+            <dd>L1 比例 {c.linear.l1_ratio}{c.linear.non_negative ? ' · 非负' : ''}</dd>
+            <dd>{c.linear.alpha_grid?.length ? `网格 ${c.linear.alpha_grid.length} 档` : `α = ${c.linear.alpha}`}</dd>
+          </>
+        ) : <>
           <dt className="muted">{objectives[t.objective]}</dt>
           <dd>{t.num_leaves}叶 / 深{t.max_depth}</dd><dd>学习率 {t.learning_rate}，{t.num_boost_round}轮</dd>
         </>}</div>

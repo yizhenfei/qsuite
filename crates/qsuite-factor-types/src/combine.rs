@@ -330,6 +330,49 @@ impl FromStr for LinearValidMetric {
 }
 
 pub const DEFAULT_HUBER_DELTA: f64 = 1.35;
+pub const DEFAULT_WINSOR_CLIP_SIGMA: f64 = 3.0;
+pub const DEFAULT_IC_IR_SHRINKAGE: f64 = 0.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinearMethod {
+    #[default]
+    Regularized,
+    EqualRank,
+    WinsorZscore,
+    IcIrLinear,
+}
+
+impl fmt::Display for LinearMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Regularized => "regularized",
+            Self::EqualRank => "equal_rank",
+            Self::WinsorZscore => "winsor_zscore",
+            Self::IcIrLinear => "ic_ir_linear",
+        })
+    }
+}
+
+impl FromStr for LinearMethod {
+    type Err = CombineTypeError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "regularized" => Ok(Self::Regularized),
+            "equal_rank" => Ok(Self::EqualRank),
+            "winsor_zscore" => Ok(Self::WinsorZscore),
+            "ic_ir_linear" => Ok(Self::IcIrLinear),
+            _ => Err(CombineTypeError::InvalidConfig(format!(
+                "invalid LinearMethod {value:?}"
+            ))),
+        }
+    }
+}
+
+fn is_default_linear_method(method: &LinearMethod) -> bool {
+    *method == LinearMethod::Regularized
+}
 
 fn default_true() -> bool {
     true
@@ -350,6 +393,8 @@ fn default_linear_tol() -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LinearTrainParams {
+    #[serde(default, skip_serializing_if = "is_default_linear_method")]
+    pub method: LinearMethod,
     pub loss: LinearLoss,
     #[serde(default = "default_linear_alpha")]
     pub alpha: f64,
@@ -363,9 +408,15 @@ pub struct LinearTrainParams {
     pub standardize_features: bool,
     #[serde(default = "default_true")]
     pub fit_intercept: bool,
-    pub non_negative: bool,
+    /// `None` resolves to `false` for `Regularized` and `true` for `IcIrLinear`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_negative: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_decay_halflife: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_sigma: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrinkage: Option<f64>,
     pub min_valid_feature_ratio: f64,
     #[serde(default = "default_linear_max_iter")]
     pub max_iter: usize,
@@ -376,6 +427,7 @@ pub struct LinearTrainParams {
 impl Default for LinearTrainParams {
     fn default() -> Self {
         Self {
+            method: LinearMethod::Regularized,
             loss: LinearLoss::Squared,
             alpha: default_linear_alpha(),
             alpha_grid: None,
@@ -384,8 +436,10 @@ impl Default for LinearTrainParams {
             huber_delta: None,
             standardize_features: true,
             fit_intercept: true,
-            non_negative: false,
+            non_negative: None,
             time_decay_halflife: None,
+            clip_sigma: None,
+            shrinkage: None,
             min_valid_feature_ratio: 0.0,
             max_iter: default_linear_max_iter(),
             tol: default_linear_tol(),
@@ -398,6 +452,19 @@ impl LinearTrainParams {
         self.huber_delta.unwrap_or(DEFAULT_HUBER_DELTA)
     }
 
+    pub fn resolved_non_negative(&self) -> bool {
+        self.non_negative
+            .unwrap_or(self.method == LinearMethod::IcIrLinear)
+    }
+
+    pub fn resolved_clip_sigma(&self) -> f64 {
+        self.clip_sigma.unwrap_or(DEFAULT_WINSOR_CLIP_SIGMA)
+    }
+
+    pub fn resolved_shrinkage(&self) -> f64 {
+        self.shrinkage.unwrap_or(DEFAULT_IC_IR_SHRINKAGE)
+    }
+
     pub fn resolved_alpha_grid(&self) -> Vec<f64> {
         let mut grid = self.alpha_grid.clone().unwrap_or_else(|| vec![self.alpha]);
         grid.sort_by(|a, b| b.total_cmp(a));
@@ -406,6 +473,70 @@ impl LinearTrainParams {
 
     #[allow(clippy::float_cmp, clippy::float_cmp_const)]
     pub fn validate(&self, valid_window: usize) -> Result<(), CombineTypeError> {
+        if !(self.min_valid_feature_ratio.is_finite()
+            && (0.0..=1.0).contains(&self.min_valid_feature_ratio))
+        {
+            return Err(CombineTypeError::InvalidConfig(
+                "linear.min_valid_feature_ratio must be finite and in [0, 1]".into(),
+            ));
+        }
+        if let Some(sigma) = self.clip_sigma {
+            if self.method != LinearMethod::WinsorZscore {
+                return Err(CombineTypeError::InvalidConfig(
+                    "linear.clip_sigma is only valid with linear.method=winsor_zscore".into(),
+                ));
+            }
+            if !(sigma.is_finite() && sigma > 0.0) {
+                return Err(CombineTypeError::InvalidConfig(
+                    "linear.clip_sigma must be finite and positive".into(),
+                ));
+            }
+        }
+        if let Some(shrinkage) = self.shrinkage {
+            if self.method != LinearMethod::IcIrLinear {
+                return Err(CombineTypeError::InvalidConfig(
+                    "linear.shrinkage is only valid with linear.method=ic_ir_linear".into(),
+                ));
+            }
+            if !(shrinkage.is_finite() && (0.0..=1.0).contains(&shrinkage)) {
+                return Err(CombineTypeError::InvalidConfig(
+                    "linear.shrinkage must be finite and in [0, 1]".into(),
+                ));
+            }
+        }
+        match self.method {
+            LinearMethod::EqualRank | LinearMethod::WinsorZscore => {
+                if self.alpha_grid.is_some()
+                    || self.huber_delta.is_some()
+                    || self.time_decay_halflife.is_some()
+                    || self.non_negative.is_some()
+                    || self.shrinkage.is_some()
+                {
+                    return Err(CombineTypeError::InvalidConfig(format!(
+                        "linear.method={} does not support alpha_grid, huber_delta, time_decay_halflife, non_negative, or shrinkage",
+                        self.method
+                    )));
+                }
+                return Ok(());
+            }
+            LinearMethod::IcIrLinear => {
+                if self.alpha_grid.is_some() || self.huber_delta.is_some() {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.method=ic_ir_linear does not support alpha_grid or huber_delta"
+                            .into(),
+                    ));
+                }
+                if let Some(halflife) = self.time_decay_halflife
+                    && !(halflife.is_finite() && halflife > 0.0)
+                {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.time_decay_halflife must be finite and positive".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            LinearMethod::Regularized => {}
+        }
         if !(self.alpha.is_finite() && self.alpha > 0.0) {
             return Err(CombineTypeError::InvalidConfig(
                 "linear.alpha must be finite and positive".into(),
@@ -457,13 +588,6 @@ impl LinearTrainParams {
         {
             return Err(CombineTypeError::InvalidConfig(
                 "linear.time_decay_halflife must be finite and positive".into(),
-            ));
-        }
-        if !(self.min_valid_feature_ratio.is_finite()
-            && (0.0..=1.0).contains(&self.min_valid_feature_ratio))
-        {
-            return Err(CombineTypeError::InvalidConfig(
-                "linear.min_valid_feature_ratio must be finite and in [0, 1]".into(),
             ));
         }
         if !(1..=100_000).contains(&self.max_iter) {
@@ -663,6 +787,32 @@ impl CombineConfig {
         self.linear.is_some()
     }
 
+    pub fn linear_method(&self) -> Option<LinearMethod> {
+        self.linear.as_ref().map(|l| l.method)
+    }
+
+    pub fn is_zero_param_linear(&self) -> bool {
+        matches!(
+            self.linear_method(),
+            Some(LinearMethod::EqualRank | LinearMethod::WinsorZscore)
+        )
+    }
+
+    pub fn effective_preprocess(&self) -> FeaturePreprocess {
+        match self.linear_method() {
+            Some(LinearMethod::EqualRank) => FeaturePreprocess::CsRank,
+            Some(LinearMethod::WinsorZscore) => FeaturePreprocess::CsZscore,
+            _ => self.preprocess,
+        }
+    }
+
+    pub fn effective_winsor_clip_sigma(&self) -> Option<f64> {
+        self.linear
+            .as_ref()
+            .filter(|l| l.method == LinearMethod::WinsorZscore)
+            .map(LinearTrainParams::resolved_clip_sigma)
+    }
+
     pub fn resolved_seeds(&self) -> Result<Vec<i32>, CombineTypeError> {
         if self.is_linear() {
             return Ok(vec![0]);
@@ -700,9 +850,10 @@ impl CombineConfig {
     }
     pub fn projection(&self) -> Projection {
         Projection {
-            preprocess: self.preprocess,
+            preprocess: self.effective_preprocess(),
             sampling: self.sampling(),
             signal_ema_halflife: self.signal_ema_halflife,
+            winsor_clip_sigma: self.effective_winsor_clip_sigma(),
         }
     }
     pub fn resolved_embargo(&self) -> usize {
@@ -715,6 +866,9 @@ impl CombineConfig {
     }
 
     fn checked_history_days(&self) -> Option<usize> {
+        if self.is_zero_param_linear() {
+            return Some(0);
+        }
         let embargo = self.resolved_embargo();
         let history = self.train_window.checked_add(embargo)?;
         if self.valid_window == 0 {
@@ -725,26 +879,28 @@ impl CombineConfig {
     }
 
     pub fn validate(&self) -> Result<(), CombineTypeError> {
-        for (value, name) in [
-            (self.train_window, "train_window"),
-            (self.retrain_every, "retrain_every"),
-            (self.label_horizon, "label_horizon"),
-        ] {
-            if value == 0 {
-                return Err(CombineTypeError::InvalidConfig(format!(
-                    "{name} must be positive"
-                )));
+        if !self.is_zero_param_linear() {
+            for (value, name) in [
+                (self.train_window, "train_window"),
+                (self.retrain_every, "retrain_every"),
+                (self.label_horizon, "label_horizon"),
+            ] {
+                if value == 0 {
+                    return Err(CombineTypeError::InvalidConfig(format!(
+                        "{name} must be positive"
+                    )));
+                }
             }
-        }
-        if self.resolved_embargo() <= self.label_horizon {
-            return Err(CombineTypeError::InvalidConfig(
-                "embargo_days must be at least label_horizon + 1".into(),
-            ));
-        }
-        if self.checked_history_days().is_none() {
-            return Err(CombineTypeError::InvalidConfig(
-                "required history exceeds the supported range".into(),
-            ));
+            if self.resolved_embargo() <= self.label_horizon {
+                return Err(CombineTypeError::InvalidConfig(
+                    "embargo_days must be at least label_horizon + 1".into(),
+                ));
+            }
+            if self.checked_history_days().is_none() {
+                return Err(CombineTypeError::InvalidConfig(
+                    "required history exceeds the supported range".into(),
+                ));
+            }
         }
         if let Some(sampling) = self.sampling() {
             sampling.validate()?;
@@ -767,6 +923,17 @@ impl CombineConfig {
                 return Err(CombineTypeError::InvalidConfig(
                     "ensemble_seeds is not supported for linear combine models".into(),
                 ));
+            }
+            if matches!(
+                linear.method,
+                LinearMethod::EqualRank | LinearMethod::WinsorZscore | LinearMethod::IcIrLinear
+            ) && (self.preprocess == FeaturePreprocess::TsZscore
+                || self.label_mode == LabelMode::VolScaledReturn)
+            {
+                return Err(CombineTypeError::InvalidConfig(format!(
+                    "linear.method={} only supports cross-sectional combine",
+                    linear.method
+                )));
             }
             linear.validate(self.valid_window)?;
             return Ok(());
@@ -899,7 +1066,7 @@ pub fn validate_linear_fold_model(model: &LinearFoldModel) -> Result<usize, Comb
     }
     if !model.intercept.is_finite()
         || !model.selected_alpha.is_finite()
-        || model.selected_alpha <= 0.0
+        || model.selected_alpha < 0.0
         || !model.min_valid_feature_ratio.is_finite()
         || !(0.0..=1.0).contains(&model.min_valid_feature_ratio)
     {

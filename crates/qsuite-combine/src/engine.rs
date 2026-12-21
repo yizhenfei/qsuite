@@ -24,8 +24,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     CombineConfig, CombineError, CombineFactorMeta, CombineInputFactor, CombineReport,
     FeatureImportanceRow, FeaturePreprocess, FoldMemberModel, FoldModelSnapshot, FoldSummary,
-    LabelMode, LabelNeutralize, SampleWeightMode, TsCombineReport, TsFoldModelSnapshot,
-    TsFoldSummary, WindowMode, preprocess, validate_fold_models,
+    LabelMode, LabelNeutralize, LinearMethod, SampleWeightMode, TsCombineReport,
+    TsFoldModelSnapshot, TsFoldSummary, WindowMode, preprocess, validate_fold_models,
 };
 
 #[derive(Debug, Clone)]
@@ -63,26 +63,38 @@ pub fn combine_fields_for_config(checked: &[CheckedFactor], config: &CombineConf
 }
 
 pub fn schedule(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
-    let gap = config.resolved_embargo();
-    (oos.clone())
-        .step_by(config.retrain_every)
-        .map(move |start| {
-            let in_sample_end = start - gap;
-            let valid = (config.valid_window > 0)
-                .then(|| in_sample_end - config.valid_window..in_sample_end);
-            let train_end = valid
-                .as_ref()
-                .map_or(in_sample_end, |range| range.start - gap);
-            let train_start = match config.window_mode {
-                WindowMode::Rolling => train_end - config.train_window,
-                WindowMode::Expanding => 0,
-            };
-            Fold {
-                train: train_start..train_end,
-                valid,
-                pred: start..start.saturating_add(config.retrain_every).min(oos.end),
-            }
-        })
+    let folds = if oos.is_empty() {
+        Vec::new()
+    } else if config.is_zero_param_linear() {
+        vec![Fold {
+            train: 0..0,
+            valid: None,
+            pred: oos,
+        }]
+    } else {
+        let gap = config.resolved_embargo();
+        oos.clone()
+            .step_by(config.retrain_every)
+            .map(|start| {
+                let in_sample_end = start - gap;
+                let valid = (config.valid_window > 0)
+                    .then(|| in_sample_end - config.valid_window..in_sample_end);
+                let train_end = valid
+                    .as_ref()
+                    .map_or(in_sample_end, |range| range.start - gap);
+                let train_start = match config.window_mode {
+                    WindowMode::Rolling => train_end - config.train_window,
+                    WindowMode::Expanding => 0,
+                };
+                Fold {
+                    train: train_start..train_end,
+                    valid,
+                    pred: start..start.saturating_add(config.retrain_every).min(oos.end),
+                }
+            })
+            .collect()
+    };
+    folds.into_iter()
 }
 
 pub fn schedule_strict(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
@@ -781,6 +793,17 @@ fn fuse_day_members(
 }
 
 fn linear_config_hash_view(c: &CombineConfig) -> serde_json::Value {
+    if c.is_zero_param_linear() {
+        return serde_json::json!({
+            "effective_preprocess": c.effective_preprocess(),
+            "winsor_clip_sigma": c.effective_winsor_clip_sigma(),
+            "signal_ema_halflife": c.signal_ema_halflife,
+            "sample_filter": c.sample_filter,
+            "rank_within_filtered": c.rank_within_filtered,
+            "predict_scope": c.predict_scope,
+            "linear": c.linear,
+        });
+    }
     serde_json::json!({
         "window_mode": c.window_mode,
         "train_window": c.train_window,
@@ -789,7 +812,8 @@ fn linear_config_hash_view(c: &CombineConfig) -> serde_json::Value {
         "embargo_days": c.embargo_days,
         "label_horizon": c.label_horizon,
         "label_mode": c.label_mode,
-        "preprocess": c.preprocess,
+        "preprocess": c.effective_preprocess(),
+        "winsor_clip_sigma": c.effective_winsor_clip_sigma(),
         "label_neutralize": c.label_neutralize,
         "sample_weight_mode": c.sample_weight_mode,
         "signal_ema_halflife": c.signal_ema_halflife,
@@ -1543,7 +1567,8 @@ fn execute_fold_job(
             best_valid_loss: fit.best_valid_metric,
             neutralize_fallbacks: job.neutralize_fallbacks,
             member_best_iterations: Vec::new(),
-            selected_alpha: Some(selected_alpha),
+            selected_alpha: (linear_params.method == LinearMethod::Regularized)
+                .then_some(selected_alpha),
             active_features: Some(active_features),
         };
         return Ok(FoldOutput {
@@ -1910,19 +1935,21 @@ fn run_folds_inner(
         check_stop()?;
     }
 
+    let is_zero_param = combine_config.is_zero_param_linear();
     let pool = ctx.sample_pool(combine_config.sampling(), true)?;
     let mut features = window::Features::new_for_range(
         panel,
         ctx.mask(),
         feature_start_idx,
         &checked,
-        combine_config.preprocess,
+        combine_config.effective_preprocess(),
         threads,
         pool.as_ref(),
         shard_start,
         Some(first_pred_start),
         &stopped,
-    )?;
+    )?
+    .with_winsor_clip_sigma(combine_config.effective_winsor_clip_sigma());
 
     let mut factors = Vec::with_capacity(inputs.len());
     let mut feature_importance = Vec::with_capacity(inputs.len());
@@ -1948,28 +1975,38 @@ fn run_folds_inner(
         });
     }
 
-    let prepared = prepare_labels(
-        &features.layout,
-        panel,
-        &ctx.price_history,
-        combine_config,
-        pool.as_ref(),
-        feature_start_idx,
-    );
-    let labels = prepared.labels;
-    let weights = prepared.weights;
-    let fallbacks_per_row = prepared.fallbacks_per_row;
-    let usable: Vec<_> = if pool.is_some() {
-        (0..features.layout.rows)
-            .map(|day| {
-                labels[features.layout.samples(day..day + 1)]
-                    .iter()
-                    .filter(|v| v.is_finite())
-                    .count()
-            })
-            .collect()
+    let (labels, weights, fallbacks_per_row, usable) = if is_zero_param {
+        (
+            Vec::new(),
+            None,
+            vec![0usize; features.layout.rows],
+            Vec::new(),
+        )
     } else {
-        Vec::new()
+        let prepared = prepare_labels(
+            &features.layout,
+            panel,
+            &ctx.price_history,
+            combine_config,
+            pool.as_ref(),
+            feature_start_idx,
+        );
+        let labels = prepared.labels;
+        let weights = prepared.weights;
+        let fallbacks_per_row = prepared.fallbacks_per_row;
+        let usable: Vec<_> = if pool.is_some() {
+            (0..features.layout.rows)
+                .map(|day| {
+                    labels[features.layout.samples(day..day + 1)]
+                        .iter()
+                        .filter(|v| v.is_finite())
+                        .count()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (labels, weights, fallbacks_per_row, usable)
     };
     check_stop()?;
 
@@ -2043,10 +2080,12 @@ fn run_folds_inner(
         } else {
             "内存"
         };
-        let label = if is_linear {
-            "正则化线性"
-        } else {
-            "LightGBM"
+        let label = match combine_config.linear_method() {
+            Some(LinearMethod::EqualRank) => "等权截面秩",
+            Some(LinearMethod::WinsorZscore) => "去极值 Z-score 等权",
+            Some(LinearMethod::IcIrLinear) => "滚动 IC-IR 线性",
+            Some(LinearMethod::Regularized) => "正则化线性",
+            None => "LightGBM",
         };
         callback(CombineProgressEvent {
             done_folds: 0,
@@ -2179,21 +2218,41 @@ fn run_folds_inner(
                           window: &mut TrainingWindow,
                           stop_fn: &(dyn Fn() -> bool + Sync)|
      -> Result<FoldJob, CombineError> {
-        let (train_x, train_y, train_w, train_g) = window.dataset_bundle(
-            fold.train.clone(),
-            fold_index,
-            "training",
-            is_ranking,
-            stop_fn,
-        )?;
-        let train_samples = train_y.len();
-        let train_day_counts = is_linear.then(|| window.day_counts(fold.train.clone()));
-        let train_data = FoldDatasetBundle {
-            x: train_x,
-            y: train_y,
-            w: train_w,
-            g: train_g,
-            day_counts: train_day_counts,
+        let (train_data, train_samples, train_start, train_end) = if fold.train.is_empty() {
+            (
+                FoldDatasetBundle {
+                    x: Vec::new(),
+                    y: Vec::new(),
+                    w: None,
+                    g: None,
+                    day_counts: None,
+                },
+                0,
+                dates[fold.pred.start],
+                dates[fold.pred.start],
+            )
+        } else {
+            let (train_x, train_y, train_w, train_g) = window.dataset_bundle(
+                fold.train.clone(),
+                fold_index,
+                "training",
+                is_ranking,
+                stop_fn,
+            )?;
+            let train_samples = train_y.len();
+            let train_day_counts = is_linear.then(|| window.day_counts(fold.train.clone()));
+            (
+                FoldDatasetBundle {
+                    x: train_x,
+                    y: train_y,
+                    w: train_w,
+                    g: train_g,
+                    day_counts: train_day_counts,
+                },
+                train_samples,
+                dates[fold.train.start],
+                dates[fold.train.end - 1],
+            )
         };
         check_stop()?;
         let (valid_data, valid_samples) = if let Some(valid_rows) = fold.valid.as_ref() {
@@ -2257,14 +2316,18 @@ fn run_folds_inner(
             .chain(fold.valid.clone().into_iter().flatten())
             .map(|r| fallbacks_per_row[r])
             .sum();
-        let pool_summary = pool.as_ref().map(|p| {
-            p.summary(
-                feature_start_idx,
-                fold.train.clone(),
-                fold.valid.clone(),
-                &usable,
-            )
-        });
+        let pool_summary = if fold.train.is_empty() {
+            None
+        } else {
+            pool.as_ref().map(|p| {
+                p.summary(
+                    feature_start_idx,
+                    fold.train.clone(),
+                    fold.valid.clone(),
+                    &usable,
+                )
+            })
+        };
         Ok(FoldJob {
             fold_index,
             train_data,
@@ -2272,8 +2335,8 @@ fn run_folds_inner(
             pred_blocks,
             train_samples,
             valid_samples,
-            train_start: dates[fold.train.start],
-            train_end: dates[fold.train.end - 1],
+            train_start,
+            train_end,
             valid_start: fold.valid.as_ref().map(|rows| dates[rows.start]),
             valid_end: fold.valid.as_ref().map(|rows| dates[rows.end - 1]),
             pred_start: dates[fold.pred.start],
@@ -2891,7 +2954,8 @@ pub fn predict_on_view_with_progress(
         projection.preprocess,
         threads,
         pool.as_ref(),
-    )?;
+    )?
+    .with_winsor_clip_sigma(projection.winsor_clip_sigma);
     let folds: Vec<_> = models
         .iter()
         .map(|model| (model.pred_start, model.pred_end))
@@ -3170,6 +3234,14 @@ fn run_time_series_combine_with_threads(
     threads: usize,
 ) -> Result<TsCombineReport, CombineError> {
     combine_config.validate()?;
+    if matches!(
+        combine_config.linear_method(),
+        Some(LinearMethod::EqualRank | LinearMethod::WinsorZscore | LinearMethod::IcIrLinear)
+    ) {
+        return Err(CombineError::InvalidConfig(
+            "cross-sectional statistical linear method is not supported for crypto time-series combine".into(),
+        ));
+    }
     eval_config
         .validate()
         .map_err(|e| CombineError::InvalidConfig(e.to_string()))?;
