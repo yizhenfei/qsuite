@@ -119,3 +119,35 @@ pub(crate) struct FoldTensorCache {
 - 仅注入 `CANDLE_NUM_THREADS=1 RAYON_NUM_THREADS=1` 消除微矩阵多线程同步与 `BarrierPool` 争抢，即带来 **`1.79×`**（`conc=1`）~ **`2.28×`**（`conc=8`）额外收益；
 - 叠加 8 物理核折级并发与 `FoldTensorCache` 后，相对默认单折训练实现 **`11.23×`** 加速（`68.19s → 6.07s`）；
 - 对比线上 `#498` 实测纯训练 `764.1s`（`12m44s`），预计仅 Batch 1（P0）即可压缩至约 **`50s`（~15×）**（实际线上 AMD EPYC Genoa 8 物理核表现待部署验证）。
+
+---
+
+## 7. P1 融合 CPU GRU 门控核与零 Autograd 推理
+
+### 7.1 核心设计取舍（Design Rationale）
+
+- **为何从 `[T, B, F]` 改为零跨步 `[T, F, B]` / `[H, B]`**：`[T, B, F]` 下 `narrow(1, ...)` 产生的门控视图非连续，会触发 Candle 逐元素标量跨步 fallback；且 16 日打包（`B ≈ 43,200`）单步激活超过单核 L2 缓存，在 8 核并发下反而比 P0 慢 `40%–51%`（`conc=1: 54.33s`、`conc=8: 8.49s`）。改为 `[T, F, B]` 并将 CPU 训练/验证/预测 micro-batch 收敛到 `1`（逻辑 `days_per_batch` 经 `GradStore` 分块梯度累积精确保持不变）后，权重 `w_ih: [3*H, F]` 与 `w_hh: [3*H, H]` 左侧直乘零转置，所有门控切片沿 dim 0 完全连续且工作集常驻单核 L2。
+- **为何接入 `pulp` + 纯安全 Rust 融合 `CustomOp`**：`qsuite` 工作区启用 `unsafe_code = "forbid"`，且构建未设 `RUSTFLAGS="-C target-cpu=native"`（默认仅 SSE2）。复用 `Cargo.lock` 已有传递依赖 `pulp = "0.22"`（默认开启 `x86-v3` 运行时 AVX2+FMA 分发），配合等长切片边界检查与可自动向量化 `fast_exp_f32`/`fast_sigmoid_f32`/`fast_tanh_f32`，消除逐时间步 9–11 次堆分配与标量 `libm` `expf`/`tanhf` 调用；推理路径（`GruInferenceView`）进一步将 `b_ih`/`b_hh` 融合进 `CustomOp1`/`CustomOp3`（`apply_op*_no_bwd`），完全跳过 `broadcast_add`。
+- **保持零契约破坏**：safetensors 键名（`gru_{layer}.weight_ih_l0` 等）与权重形状 100% 不变；GPU 分支回退标准 Candle 张量算子；不修改 `PROTOCOL_VERSION` 与 SQLite Schema。
+
+### 7.2 P1 离线 Benchmark 实测对比
+
+同一台 Debian 13（`Intel Xeon 6982P-C`，8 物理核，`CANDLE_NUM_THREADS=1 RAYON_NUM_THREADS=1`）空闲 CPU 下对比（`N=2700, T=10, F=23, H=16, train=240d, valid=40d, days_per_batch=16, 8 folds × 2 epochs`）：
+
+| 实现版本 | `conc=1` (8f) | `conc=4` (8f) | `conc=8` (8f) | 8 核扩展比 | 折算 `#498`（11f × 12ep） | 相对 P0（`conc=8`） |
+| --- | --- | --- | --- | --- | --- | --- |
+| P0 基线（`2d1ecf6`） | `38.04s` | `10.19s` | `6.07s` | `6.27×` | `50.0s` | `1.00×` |
+| P1 `[T, B, F]`，`batch=16` | `54.33s` | `15.40s` | `8.49s` | `6.40×` | `70.0s` | `0.71×`（L2/L3 抖动 + 非连续） |
+| P1 `[T, F, B]` 纯 Candle，`micro=1` | `~36.97s` | — | `5.12s` | — | `42.2s` | `1.19×` |
+| **P1 `[T, F, B]` + `pulp` AVX2 `CustomOp`，`micro=1`** | **`27.47s`** (`3.43s/f`) | **`6.90s`** (`0.86s/f`) | **`3.71s`** (`0.46s/f`) | **`7.40×`** | **`30.6s`**（相对原 `764.1s` **`25.0×`**） | **`1.64×`（`-38.9%`）** |
+
+子项计时分解（`40d × 10 passes`，`b=1`）：
+- `matmul` 仅占 **`162.2 ms/pass`**（推理总耗时 `215.5 ms/pass` 的 **`75.3%`**）；
+- `broadcast_add` 独立耗时 `60.3 ms/pass`（`GruInferenceView` 中已完全融合消除）；
+- `val detached=true, b=1`：**`216.6 ms/pass`**（对比纯 Candle `269.8 ms/pass` **`-19.7%`**，`detached=false` `239.2 ms/pass`）；
+- `predict, b=1`：**`215.5 ms/pass`**（对比纯 Candle `267.1 ms/pass` **`-19.3%`**）。
+
+数值等价验证：
+- `fast_exp_f32` 相对误差 `< 1e-6`，`fast_sigmoid_f32` / `fast_tanh_f32` 绝对误差 `< 1e-6`；
+- 1/2 层 × LayerNorm `false/true` 前向及 `GruInferenceView` 与 `candle_nn::GRU` 误差 `< 1e-5`，全参数反向梯度误差 `< 1e-4`；
+- `Mse` 分块梯度累积（`micro=1/2`）与单批（`4`）经 `AdamW` 步进后全参数误差 `< 1e-5`。
