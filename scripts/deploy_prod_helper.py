@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Pure-stdlib helper commands for scripts/deploy-prod.sh release gates."""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def _is_full_image_path(path: str) -> bool:
+    return path in {"Dockerfile", ".dockerignore"} or path.startswith("deploy/")
+
+
+def _is_migration_path(path: str) -> bool:
+    if path.startswith("crates/qsuite-factor-store/src/") or path.startswith(
+        "crates/qsuite-backtest-store/src/"
+    ):
+        name = Path(path).name
+        return (
+            name in {"lib.rs", "store.rs"}
+            or fnmatch.fnmatch(name, "*schema*.sql")
+            or fnmatch.fnmatch(name, "*migrate*.rs")
+            or fnmatch.fnmatch(name, "*upgrade*.rs")
+        )
+    if path.startswith("crates/qsuite-jobs/src/"):
+        rel = path.removeprefix("crates/qsuite-jobs/src/")
+        name = Path(path).name
+        return (
+            rel == "store.rs"
+            or (rel.startswith("store/") and rel.endswith(".rs"))
+            or fnmatch.fnmatch(name, "*schema*.sql")
+            or fnmatch.fnmatch(name, "*migrate*.rs")
+        )
+    if path.startswith("crates/qsuite-storage/src/"):
+        name = Path(path).name
+        return name == "sqlite.rs" or fnmatch.fnmatch(name, "*schema*.sql")
+    return False
+
+
+def _is_protocol_or_cli_path(path: str) -> bool:
+    return (
+        path == "crates/qsuite-worker-proto/src/lib.rs"
+        or path == "web/src/api/types.ts"
+        or path.startswith("bins/qsuite/")
+        or path.startswith("bins/qsuited/src/http/")
+    )
+
+
+def classify_diff(paths: list[str]) -> dict[str, Any]:
+    cleaned = [p.strip() for p in paths if p.strip()]
+    full_image_files = [p for p in cleaned if _is_full_image_path(p)]
+    migration_files = [p for p in cleaned if _is_migration_path(p)]
+    protocol_files = [p for p in cleaned if _is_protocol_or_cli_path(p)]
+    return {
+        "full_image": bool(full_image_files),
+        "has_migration": bool(migration_files),
+        "notify_protocol_cli": bool(protocol_files),
+        "full_image_files": full_image_files,
+        "migration_files": migration_files,
+        "protocol_files": protocol_files,
+    }
+
+
+def verify_ci(runs: Any, commit: str) -> tuple[bool, str]:
+    if not isinstance(runs, list) or not runs:
+        return False, f"no CI workflow runs found for commit {commit}"
+    matching = [
+        r
+        for r in runs
+        if isinstance(r, dict)
+        and (not r.get("headSha") or r.get("headSha") == commit)
+    ]
+    push_runs = [r for r in matching if r.get("event") == "push"]
+    if not push_runs:
+        return (
+            False,
+            f"no push-event CI run found for commit {commit} (found events: "
+            f"{sorted({str(r.get('event')) for r in matching})})",
+        )
+    for run in push_runs:
+        if run.get("status") == "completed" and run.get("conclusion") == "success":
+            run_id = run.get("databaseId", "unknown")
+            return True, f"verified push CI run {run_id} succeeded for {commit}"
+    summary = ", ".join(
+        f"id={r.get('databaseId', '?')} status={r.get('status')} conclusion={r.get('conclusion')}"
+        for r in push_runs
+    )
+    return False, f"push CI has not succeeded for commit {commit}: {summary}"
+
+
+def resolve_health_timeout(has_migration: int, override: str | None) -> int:
+    if override is not None and override != "":
+        if not re.fullmatch(r"[1-9][0-9]*", override):
+            raise ValueError(f"--health-timeout must be a positive integer, got: {override!r}")
+        return int(override)
+    return 1800 if has_migration == 1 else 120
+
+
+def check_health_payload(raw: str, expected_build_id: str) -> tuple[int, str]:
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return 1, f"invalid /api/health JSON: {exc}"
+    if not isinstance(doc, dict):
+        return 1, "/api/health payload is not a JSON object"
+    if doc.get("status") != "ok":
+        return 1, f"/api/health status is not ok: {doc.get('status')!r}"
+    actual = doc.get("build_id")
+    if actual != expected_build_id:
+        return 2, f"/api/health build_id mismatch: expected={expected_build_id!r}, actual={actual!r}"
+    return 0, f"healthy build_id={actual} protocol_version={doc.get('protocol_version')}"
+
+
+def parse_ledger(raw: str) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            doc = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(doc, dict):
+            entries.append(doc)
+    return entries
+
+
+def latest_succeeded(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for entry in reversed(entries):
+        if entry.get("result") == "succeeded":
+            return entry
+    return None
+
+
+def select_rollback(raw_ledger: str, after_db_restore: int) -> tuple[int, dict[str, Any] | None, str]:
+    entries = parse_ledger(raw_ledger)
+    current = latest_succeeded(entries)
+    if current is None:
+        return 1, None, "release-history.jsonl 中没有可用的成功发布记录，无法回滚"
+    prev_sha = current.get("prev_sha")
+    if not prev_sha or not isinstance(prev_sha, str):
+        return 1, None, "无上一可回退版本（当前成功记录缺少 prev_sha）"
+    has_migration = bool(current.get("has_migration"))
+    backup = current.get("pre_migration_backup")
+    if has_migration and after_db_restore != 1:
+        backup_hint = backup if backup else "<pre-migration backup path missing>"
+        msg = "\n".join(
+            [
+                f"拒绝执行裸镜像回滚：当前版本 {current.get('short_sha')} 含 SQLite Schema 迁移（has_migration=true）。",
+                "旧版二进制打开新版 Schema 会被 schema_migrations 校验拒启。请选择以下合规恢复路径：",
+                "  1. 首选（Roll-Forward）：创建 hotfix 分支提 PR 合入 main，通过 CI 后执行 scripts/deploy-prod.sh 向前修复。",
+                f"  2. 极端停服回档：停止 qsuited 容器 -> 使用备份 {backup_hint} 恢复 qsuite.db 并清理旧 -wal/-shm -> 执行 scripts/deploy-prod.sh --rollback --after-db-restore。",
+            ]
+        )
+        return 3, None, msg
+    prev_short = prev_sha[:12]
+    prev_build_id = f"{prev_short}-linux-x86_64"
+    return (
+        0,
+        {
+            "current_sha": current.get("target_sha"),
+            "current_short": current.get("short_sha"),
+            "prev_sha": prev_sha,
+            "prev_short": prev_short,
+            "prev_build_id": prev_build_id,
+            "has_migration": has_migration,
+            "pre_migration_backup": backup,
+        },
+        "",
+    )
+
+
+def extract_protocol_version(path: Path) -> int:
+    text = path.read_text(encoding="utf-8")
+    match = re.search(r"pub\s+const\s+PROTOCOL_VERSION\s*:\s*u32\s*=\s*(\d+)\s*;", text)
+    if not match:
+        raise ValueError(f"PROTOCOL_VERSION not found in {path}")
+    return int(match.group(1))
+
+
+def format_ledger_entry(args: argparse.Namespace) -> dict[str, Any]:
+    deployed_at = args.deployed_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "deployed_at": deployed_at,
+        "action": args.action,
+        "target_sha": args.target_sha,
+        "short_sha": args.short_sha,
+        "build_id": args.build_id,
+        "prev_sha": args.prev_sha or None,
+        "full_image": bool(args.full_image),
+        "has_migration": bool(args.has_migration),
+        "pre_migration_backup": args.pre_migration_backup or None,
+        "ci_verified": bool(args.ci_verified),
+        "protocol_version": int(args.protocol_version),
+        "result": args.result,
+    }
+
+
+def format_status(
+    raw_ledger: str,
+    last_deployed_sha: str,
+    health_raw: str,
+    behind_count: str,
+) -> str:
+    entries = parse_ledger(raw_ledger)
+    current = latest_succeeded(entries)
+    lines: list[str] = ["=== QSuite Production Status ==="]
+    try:
+        health = json.loads(health_raw) if health_raw.strip() else None
+    except json.JSONDecodeError:
+        health = None
+
+    if isinstance(health, dict):
+        lines.append(
+            f"Live /api/health : status={health.get('status')} "
+            f"build_id={health.get('build_id', 'unknown')} "
+            f"protocol_version={health.get('protocol_version', 'unknown')}"
+        )
+    else:
+        lines.append("Live /api/health : unreachable or invalid JSON")
+
+    if current is not None:
+        live_short = current.get("short_sha") or str(current.get("target_sha", ""))[:12]
+        lines.append(
+            f"Ledger baseline  : {live_short} ({current.get('action')}, "
+            f"deployed_at={current.get('deployed_at')}, "
+            f"has_migration={current.get('has_migration')})"
+        )
+        can_fast_rb = bool(current.get("prev_sha")) and not bool(current.get("has_migration"))
+        if can_fast_rb:
+            lines.append(f"Fast rollback    : YES (to {str(current['prev_sha'])[:12]})")
+        elif current.get("has_migration"):
+            lines.append(
+                "Fast rollback    : NO (has_migration=true; roll-forward or restore backup first)"
+            )
+        else:
+            lines.append("Fast rollback    : NO (no prev_sha recorded)")
+    elif last_deployed_sha.strip():
+        lines.append(f"Legacy baseline  : {last_deployed_sha.strip()} (.last_deployed_sha)")
+        lines.append("Fast rollback    : NO (no release-history.jsonl yet)")
+    else:
+        lines.append("Ledger baseline  : none")
+        lines.append("Fast rollback    : NO")
+
+    if behind_count.strip():
+        lines.append(f"Behind origin/main: {behind_count.strip()} PR(s) (--first-parent)")
+    else:
+        lines.append("Behind origin/main: unknown")
+
+    if entries:
+        lines.append("")
+        lines.append("Recent releases (up to 5):")
+        for entry in entries[-5:]:
+            lines.append(
+                f"  - {entry.get('deployed_at')} | {entry.get('action')} | "
+                f"{entry.get('short_sha')} | result={entry.get('result')} | "
+                f"migration={entry.get('has_migration')} | ci={entry.get('ci_verified')}"
+            )
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("classify-diff")
+
+    p_ci = sub.add_parser("verify-ci")
+    p_ci.add_argument("--commit", required=True)
+
+    p_timeout = sub.add_parser("resolve-health-timeout")
+    p_timeout.add_argument("--has-migration", type=int, choices=(0, 1), required=True)
+    p_timeout.add_argument("--override", default=None)
+
+    p_health = sub.add_parser("check-health-payload")
+    p_health.add_argument("--expected-build-id", required=True)
+
+    p_rb = sub.add_parser("select-rollback")
+    p_rb.add_argument("--after-db-restore", type=int, choices=(0, 1), default=0)
+
+    p_proto = sub.add_parser("extract-protocol-version")
+    p_proto.add_argument("path", type=Path)
+
+    p_ledger = sub.add_parser("format-ledger-entry")
+    p_ledger.add_argument("--deployed-at", default="")
+    p_ledger.add_argument("--action", required=True, choices=("deploy", "rollback"))
+    p_ledger.add_argument("--target-sha", required=True)
+    p_ledger.add_argument("--short-sha", required=True)
+    p_ledger.add_argument("--build-id", required=True)
+    p_ledger.add_argument("--prev-sha", default="")
+    p_ledger.add_argument("--full-image", type=int, choices=(0, 1), required=True)
+    p_ledger.add_argument("--has-migration", type=int, choices=(0, 1), required=True)
+    p_ledger.add_argument("--pre-migration-backup", default="")
+    p_ledger.add_argument("--ci-verified", type=int, choices=(0, 1), required=True)
+    p_ledger.add_argument("--protocol-version", type=int, required=True)
+    p_ledger.add_argument("--result", required=True, choices=("succeeded", "failed"))
+
+    p_status = sub.add_parser("format-status")
+    p_status.add_argument("--ledger-file", type=Path, required=True)
+    p_status.add_argument("--last-sha", default="")
+    p_status.add_argument("--health", default="")
+    p_status.add_argument("--behind-count", default="")
+
+    args = parser.parse_args()
+
+    if args.cmd == "classify-diff":
+        result = classify_diff(sys.stdin.read().splitlines())
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "verify-ci":
+        try:
+            runs = json.loads(sys.stdin.read())
+        except json.JSONDecodeError as exc:
+            print(f"invalid gh run list JSON: {exc}", file=sys.stderr)
+            return 1
+        ok, msg = verify_ci(runs, args.commit)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+
+    if args.cmd == "resolve-health-timeout":
+        try:
+            print(resolve_health_timeout(args.has_migration, args.override))
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
+
+    if args.cmd == "check-health-payload":
+        code, msg = check_health_payload(sys.stdin.read(), args.expected_build_id)
+        print(msg, file=sys.stdout if code == 0 else sys.stderr)
+        return code
+
+    if args.cmd == "select-rollback":
+        code, payload, msg = select_rollback(sys.stdin.read(), args.after_db_restore)
+        if code != 0:
+            print(msg, file=sys.stderr)
+            return code
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "extract-protocol-version":
+        print(extract_protocol_version(args.path))
+        return 0
+
+    if args.cmd == "format-ledger-entry":
+        print(json.dumps(format_ledger_entry(args), ensure_ascii=False))
+        return 0
+
+    if args.cmd == "format-status":
+        raw_ledger = args.ledger_file.read_text(encoding="utf-8") if args.ledger_file.is_file() else ""
+        print(format_status(raw_ledger, args.last_sha, args.health, args.behind_count))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
