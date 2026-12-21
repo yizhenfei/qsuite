@@ -1,5 +1,0 @@
-prefix_rule(
-    pattern=["/usr/local/bin/qsuite-ops", ["who", "inspect", "inspect-once"]],
-    decision="allow",
-    justification="Bound SRE read-only production inspection; thread binding, active heartbeat and pinned collector scripts are enforced by qsuite-ops.",
-)

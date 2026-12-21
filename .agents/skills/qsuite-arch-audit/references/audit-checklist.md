@@ -29,4 +29,4 @@
 8. **跨层契约、权限与守卫盲区**：
    - 前后端字段改名是否同步（如鉴权响应、任务错误外壳、`error_message`、`/workers` 字段、TS 重名接口合并、8 处私有重复状态词典、旧并发字段残留）；
    - 远程 CLI / RBAC 是否存在写旁路、双 ID 命名空间碰撞、`/api/capabilities` 表清单滞后或 `--json` 非 JSON 错误；
-   - `sre_probe.py` 白名单、`systemd`/`launchd` 停机超时、`infra/devbox/test.sh`、CI 门禁、`check-invariants.py` 与文档/样例配置是否随代码演进同步。
+   - `systemd`/`launchd` 停机超时、CI 门禁、`check-invariants.py`、`check-shell.py` 与文档/样例配置是否随代码演进同步。

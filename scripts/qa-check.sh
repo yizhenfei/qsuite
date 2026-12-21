@@ -12,7 +12,7 @@ Usage: scripts/qa-check.sh <mode>
 Modes:
   shell       Check shell syntax and ShellCheck (error/warning block QA)
   shell-review  Also report optional exit-status and set -e diagnostics
-  guards      Run shell, architecture, script, DevBox, doctest and strategy guards
+  guards      Run shell, architecture, script, doctest and strategy guards
   web         Run Web console TypeScript typecheck and production Vite build
   reconcile   Run offline unit tests in tools/jq_reconcile
   fast        Run cargo fmt --check + guards + web + reconcile
@@ -68,14 +68,6 @@ run_guards() {
     "$py" -m unittest discover -s scripts -p 'test_invariants.py' -v
     echo "==> [guards] Testing ShellCheck policy and deployment guards"
     "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py -v
-    echo "==> [guards] Testing scripts/gh-issue-flow.sh state machine"
-    "$py" -m unittest scripts/test_gh_issue_flow.py -v
-    echo "==> [guards] Testing read-only SRE inspections"
-    "$py" -m unittest discover -s scripts -p 'test_sre*.py' -v
-    echo "==> [guards] Testing offline release gates and recovery"
-    "$py" -m unittest discover -s scripts -p 'test_release*.py' -v
-    echo "==> [guards] Testing DevBox and staged install"
-    QSUITE_GUARD_PYTHON="$py" infra/devbox/test.sh
     echo "==> [guards] Checking standalone strategy workspaces"
     check_strategies
     echo "==> [guards] Running workspace doctests"

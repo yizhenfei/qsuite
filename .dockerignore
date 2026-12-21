@@ -7,7 +7,6 @@
 .git/
 .github/
 .dev-home/
-/infra/devbox/
 .qsuited/
 .DS_Store
 

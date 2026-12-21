@@ -1,5 +1,0 @@
-prefix_rule(
-    pattern = ["/usr/local/bin/qsuite-release", ["who", "observe", "check", "verify-backup", "fetch", "issues", "issue", "search", "fingerprints"]],
-    decision = "allow",
-    justification = "The release service validates the caller, active role and exact command including the observe mode.",
-)

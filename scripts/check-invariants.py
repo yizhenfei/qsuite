@@ -10,7 +10,6 @@ Stale exceptions are also reported as errors to prevent gradual guardrail rot.
 
 from __future__ import annotations
 
-import ast
 import re
 import subprocess
 import sys
@@ -625,22 +624,8 @@ def task_literals() -> tuple[set[str], set[str]]:
 
 
 def check_task_vocab() -> list[str]:
-    # The probe is also shipped standalone. Read constants without executing the script.
-    probe = ast.parse((ROOT / "scripts/sre_probe.py").read_text(encoding="utf-8"))
-    choices = {
-        target.id: ast.literal_eval(node.value)
-        for node in probe.body
-        if isinstance(node, ast.Assign)
-        for target in node.targets
-        if isinstance(target, ast.Name) and target.id in {"STAGES", "WAITS"}
-    }
     stages, waits = task_literals()
     errors = []
-    for name, values in (("STAGES", stages), ("WAITS", waits)):
-        for missing in sorted(values - choices.get(name, set())):
-            errors.append(f"[task vocabulary] add {missing!r} to sre_probe.py {name}")
-    for stale in sorted(choices.get("STAGES", set()) - stages):
-        errors.append(f"[task vocabulary] no stage writer found for {stale!r}")
     # Legacy waits remain readable, but all new writers must use translated keys.
     ui = (ROOT / "web/src/components/ConsoleUI.tsx").read_text(encoding="utf-8")
     keys = set(re.findall(r"^\s*(\w+):", ui, re.MULTILINE))

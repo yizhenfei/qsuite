@@ -1,7 +1,5 @@
 # 策略回测加速（因子信号缓存、共享紧凑行情底座）与运行期进度/分阶段耗时遥测设计
 
-> **原交付流程已被替代**。工单仅推同仓独立分支，由独立 QA 验证合并。发布与风险审批见[持续部署与长任务恢复](continuous-release.md)。
-
 - **关联工单**：`#56`（挂载因子信号缓存、单飞去重与多核并行推理）、`#57`（共享不可变 `MarketView` 行情底座与紧凑定点布局）、`#58`（回测运行中进度心跳与分阶段耗时遥测）
 - **基线提交**：`fad3b57`
 - **姊妹设计**：[backtest.md](backtest.md)、[backtest-data.md](backtest-data.md)、[qworker.md](qworker.md)、[compute-accounting-and-scheduler.md](compute-accounting-and-scheduler.md)、[snapshot-isolation-and-equivalence.md](snapshot-isolation-and-equivalence.md)

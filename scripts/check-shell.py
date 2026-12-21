@@ -80,12 +80,6 @@ def main():
     paths = sorted(
         p for d in ("scripts", "deploy") for p in Path(d).rglob("*.sh") if p.is_file()
     )
-    devbox = Path("infra/devbox")
-    if devbox.is_dir():
-        paths.extend(sorted(p for p in devbox.glob("*.sh") if p.is_file()))
-        hb = devbox / "heartbeat" / "heartbeat"
-        if hb.is_file():
-            paths.append(hb)
     if not paths:
         sys.exit("No shell scripts found")
     passed = True

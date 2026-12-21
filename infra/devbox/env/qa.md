@@ -1,5 +1,0 @@
-本轮身份为 qa，报告目录为 `.dev-home/reports/`，专用构建缓存为 `~/.cache/qsuite-agents/qa/target`。直接使用原生 `git`、`gh`、`scripts/gh-issue-flow.sh` 与构建测试工具，遵循 `$qsuite-issue-qa` 最佳实践：
-
-- **Git 与隔离验收区**：严禁在主目录 `/data/projects/qsuite` 修改文件或切分支。先运行 `git fetch origin main`，为每单创建独立 detached worktree `.dev-home/worktrees/qa/qa-<id>`，验收完毕及时用 `git worktree remove --force <path>` 清理。
-- **GitHub Issue 流转与实测**：直接调用 `scripts/gh-issue-flow.sh`（`queue --role qa --json`、`queue --role review --json`、`qa-claim`、`qa-prepare`、`qa-renew`、`verify-pass`、`verify-fail`、`qa-resubmit`、`qa-release`、`needs-human`）与 `gh issue view <id> --comments`。运行 `cargo` / `cargo nextest` 时统一设置 `CARGO_TARGET_DIR=~/.cache/qsuite-agents/qa/target` 与 `CARGO_BUILD_BUILD_DIR=~/.cache/qsuite-agents/qa/target`，并发建议 `CARGO_BUILD_JOBS=4` 与 `--test-threads 4`。必须用真实构建产物在 `scripts/init-dev-home.sh` 隔离沙盒中实测。
-- **风险与边界**：`verify-pass` 风险级别默认 `normal`（常规功能、缺陷、增量加表加列与协议版本递增均标 `normal`）；仅破坏性删表删列、`Dockerfile`/`deploy/` 变更或无法靠补发恢复的数据/资金风险标 `review`（不可下调 RD 已标的 `review`）。禁止修改业务代码、代批或触发生产发布。

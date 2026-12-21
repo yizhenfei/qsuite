@@ -1,6 +1,6 @@
 # 阿里云主节点与算力节点部署指南
 
-主节点运行 `qsuited` 和内网镜像库。`qworker` 通过私网领取计算任务。研究机通过 Web 或[远程 CLI](../../README.md#远程研究)访问服务。生产变更由 Release Manager 通过受控通道执行。
+主节点运行 `qsuited` 和内网镜像库。`qworker` 通过私网领取计算任务。研究机通过 Web 或[远程 CLI](../../README.md#远程研究)访问服务。生产构建与发布通过仓库内的 `scripts/deploy-prod.sh` 执行。
 
 ## 主节点准备
 
@@ -29,9 +29,9 @@
 
 `allow_pay_as_you_go_fallback` 默认开启。若预算仅允许竞价实例，在启用扩容前关闭按量回退并检查生效设置。在「全站配置」核对运行时覆盖，在「任务与算力 → 自动扩缩容」查看请求、退避与回收记录。新增资源须在授权预算内。
 
-## 受控发布与升级检查
+## 生产发布与升级检查
 
-1. 依照 [DevBox 搭建](devbox-setup.md)和[日常运维](devbox-operations.md)核对离线包、角色通道、脚本清单和生产端固定命令。脚本或 Compose 摘要变化时由维护人员审查并同步受控版本，摘要不符时保持阻断。
-2. 工单交由独立 QA 验证精确合并提交。Release Manager 核对生产基线、目标完整哈希、CI、验证证据和发布锁。需要人工审阅时等待对应版本的明确决定。Git 推送不会部署。
-3. Release Manager 在 Linux x86_64 构建并受控传输，主节点向本机镜像库推送。Compose 的停止宽限期为 330 秒，应长于服务默认的 300 秒优雅退出窗口。升级前后核对健康、镜像、节点回连、长任务快照和恢复进度，保留在途任务。
-4. 个别异常交由 SRE 只读调查。严重故障暂停发布并转人工裁决，依照[持续部署与长任务恢复](../design/continuous-release.md)处理。研究机客户端单独安装或升级。
+1. 在本地提交改动并通过离线校验后，直接执行 `./scripts/deploy-prod.sh`。常用选项包括 `--build-only`（仅构建不传输）、`--full-image`（完整重建 `master-runtime` 与 `worker-runtime` 基础镜像）、`--no-cache`、`--allow-dirty`、`--host <ssh_host>` 与 `--compose-dir <dir>`。
+2. 脚本在 Linux x86_64 目标平台增量构建主镜像与 worker 镜像，通过 SSH 传输并在主节点推入 `127.0.0.1:5000`；先推送并校验不可变版本标签，再切换 `latest`、滚动重启 `qsuited`（Compose 的 `stop_grace_period` 为 `330s`，大于服务默认的 `300s` 优雅退出窗口）、核对健康状态与镜像 ID，并执行 OCI Index 安全的双仓库 GC。
+3. 升级前后核对健康状态、镜像、节点回连、长任务快照与恢复进度，保留在途任务；健康检查失败时脚本会自动打印最近 `50` 行 `qsuited` 日志。Git 推送仅触发 CI，不会自动部署。
+4. 研究机客户端需单独安装或升级（`cargo install --locked --path bins/qsuite`）。

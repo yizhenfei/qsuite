@@ -205,14 +205,14 @@ let sql = "WHERE status IN ('queued','running')";
             "crates/qsuite-jobs/src/task_runtime.sql",
             "UPDATE tasks SET stage='sql_stage';\nUPDATE tasks SET wait_reason='memory' WHERE wait_reason='memory_pressure';",
         )
-        self.write("scripts/sre_probe.py", 'STAGES = {"译文"}\nWAITS = {"provider"}')
         self.write("web/src/components/ConsoleUI.tsx", "  provider: '等待模型服务',")
         stages, waits = guards["task_literals"]()
         self.assertEqual(stages, {"new_stage", "new_phase", "sql_stage"})
         self.assertEqual(waits, {"new_wait", "memory"})
         errors = "\n".join(guards["check_task_vocab"]())
-        for value in stages | waits | {"译文"}:
+        for value in stages | waits:
             self.assertIn(value, errors)
+        self.assertNotIn("provider", errors)
 
     def test_provider_wait_is_canonical(self):
         wave = (
