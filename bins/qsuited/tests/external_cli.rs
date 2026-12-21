@@ -112,7 +112,7 @@ async fn external_cli() {
     let available = caps["data_store"]["available_safe_haven_etfs"]
         .as_array()
         .unwrap();
-    assert_eq!(available.len(), 4);
+    assert_eq!(available.len(), 5);
     for (item, code) in available.iter().zip(qsuite_store::safe_haven::SYMBOLS) {
         assert_eq!(item["security_id"], code);
         assert_eq!(item["start_date"], days[1].to_string());
@@ -235,11 +235,11 @@ async fn external_cli() {
     let original = original
         .replace(
             "rebalance_days: usize,",
-            "rebalance_days: usize, haven: Option<Symbol>,",
+            "rebalance_days: usize, haven: Vec<Symbol>,",
         )
         .replace(
             "self.rebalance_days = params",
-            r#"self.haven = params.get("safe_haven_etf").map(|code|Symbol::from_str(code));
+            r#"self.haven = params.get("safe_haven_etf").map(|raw| raw.split(',').map(|code| Symbol::from_str(code.trim())).collect()).unwrap_or_default();
         self.rebalance_days = params"#,
         );
     let source = original.replace(
@@ -253,14 +253,19 @@ async fn external_cli() {
         }
         ctx.log(LogLevel::Info, "策略归档");
         if ctx.trade_day_index()==0{
-            let target = self.haven.unwrap_or(Symbol::from_str("600000.SH"));
-            for code in ["511260.SH", "511880.SH"] {
+            for code in ["511260.SH", "511880.SH", "518880.SH"] {
                 let sym = Symbol::from_str(code);
-                if ctx.bar(sym).is_some() != (self.haven == Some(sym)) || ctx.factor("signal",sym).is_some() {
+                if ctx.bar(sym).is_some() != self.haven.contains(&sym) || ctx.factor("signal",sym).is_some() {
                     return Err("unexpected ETF visibility".into());
                 }
             }
-            ctx.order_target_qty(target,qsuite_strategy_sdk::Qty::shares(100),OrderType::Market)?;
+            if self.haven.is_empty() {
+                ctx.order_target_qty(Symbol::from_str("600000.SH"),qsuite_strategy_sdk::Qty::shares(100),OrderType::Market)?;
+            } else {
+                for &target in &self.haven {
+                    ctx.order_target_qty(target,qsuite_strategy_sdk::Qty::shares(100),OrderType::Market)?;
+                }
+            }
         }
     "#,
     );
@@ -298,6 +303,7 @@ async fn external_cli() {
     for (study, signal, code) in [
         ("stocks", stock_factor, "511260.SH"),
         ("stocks", stock_factor, "511880.SH"),
+        ("stocks", stock_factor, "511260.SH,518880.SH"),
         ("signals", id, "511260.SH"),
     ] {
         let output = cli(&format!(
@@ -305,12 +311,15 @@ async fn external_cli() {
         ));
         let run = output["id"].as_i64().unwrap();
         let trades = cli(&format!("backtest --study {study} trades {run}"));
-        assert_eq!(trades["total"], 1, "{trades}");
-        let fill = &trades["items"][0];
-        assert_eq!(fill["security_id"], code);
-        assert_eq!(fill["stamp_duty"], "0");
-        assert_eq!(fill["price"], "100.007");
-        assert_eq!(fill["qty"], "100");
+        let expected: Vec<&str> = code.split(',').collect();
+        assert_eq!(trades["total"], expected.len(), "{trades}");
+        for (i, expected_code) in expected.iter().enumerate() {
+            let fill = &trades["items"][i];
+            assert_eq!(fill["security_id"], *expected_code);
+            assert_eq!(fill["stamp_duty"], "0");
+            assert_eq!(fill["price"], "100.007");
+            assert_eq!(fill["qty"], "100");
+        }
     }
     cli("strategy init strategies/rolling --template factor_topk_staggered");
     assert!(

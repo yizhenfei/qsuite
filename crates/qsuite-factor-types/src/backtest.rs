@@ -362,6 +362,8 @@ macro_rules! metrics_types {
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
         pub struct BacktestMetrics {
             $($(#[$attr])* pub $field: $ty,)+
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub notices: Vec<String>,
             pub yearly: Vec<YearlyMetrics>,
         }
 
@@ -373,7 +375,7 @@ macro_rules! metrics_types {
 
         impl YearlyMetrics {
             pub fn with_years(self, yearly: Vec<Self>) -> BacktestMetrics {
-                BacktestMetrics { $($field: self.$field,)+ yearly }
+                BacktestMetrics { $($field: self.$field,)+ notices: Vec::new(), yearly }
             }
         }
     };

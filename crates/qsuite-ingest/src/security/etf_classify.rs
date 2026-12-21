@@ -160,6 +160,7 @@ mod tests {
             ("511010.SH", "国债ETF", FeeType::Etf),
             ("511260.SH", "十年国债ETF", FeeType::Etf),
             ("511090.SH", "三十年国债ETF", FeeType::Etf),
+            ("518880.SH", "黄金ETF", FeeType::Etf),
             ("511999.SH", "信用债现金ETF", FeeType::Etf),
             ("510300.SH", "现金流ETF", FeeType::Etf),
         ] {
