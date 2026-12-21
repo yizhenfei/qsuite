@@ -54,4 +54,6 @@
 
 - 提交或交付前按改动范围运行 `./scripts/qa-check.sh static`（零编译：fmt + ShellCheck + 不变量 + hook/脚本测试 + ruff）、`./scripts/qa-check.sh fast`（加 web + jq/crypto 对账）或 `./scripts/qa-check.sh all`（含 `clippy --all-targets -- -D warnings`、策略 workspace 检查、doctests、构建 `qworker` 与 `cargo nextest run`）。
 - 在独立 `git worktree` 中隔离构建目录运行涉及 `qworker` 子进程的集成测试时，`./scripts/qa-check.sh rust` 会自动对齐 `CARGO_BUILD_BUILD_DIR` 与 `CARGO_TARGET_DIR` 并先执行 `cargo build --bin qworker`，避免测试进程找不到同级 `qworker` 二进制。
+- 在 PTY 环境下直接运行 `cargo nextest` 或默认 `./scripts/qa-check.sh` 可能吞掉失败用例名与 panic 堆栈；排查或全量验证 Rust 测试时优先设置 `QSUITE_NEXTEST_PROFILE=ci`（落盘 `target/nextest/ci/junit.xml`）或通过管道/重定向捕获完整输出。
+- 涉及递增 `PROTOCOL_VERSION`（`crates/qsuite-worker-proto/src/lib.rs`）或 SQLite Schema 版本（`CURRENT_DB_VERSION` / `schema_v*.sql`）的分支在 `rebase origin/main` 后，须显式对照 `origin/main` 核验版本号严格大于主线（防止 Git 对相同整数改动无冲突自动合并造成静默碰撞）。
 - 单元测试与集成测试默认离线可重复运行，不依赖外部实时网络；真实外部数据源探针或联调验收通过显式命令或 `#[ignore]` 隔离。
