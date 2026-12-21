@@ -6,6 +6,15 @@ export const targets = { cs_rank: '截面收益排名', excess_return: '截面�
 export const preprocessing = { cs_zscore: '缩尾标准化', cs_rank: '截面排名', none: '不处理（原始值）' };
 export const windows = { rolling: '滚动窗口', expanding: '扩展窗口' };
 export const objectives = { regression: '均方误差', huber: '抗噪回归 (Huber)' };
+export const combineModelKinds = { lgbm: 'LightGBM', linear: '正则化线性' } as const;
+export const linearLosses = { squared: '平方损失（Ridge / ElasticNet）', huber: 'Huber 稳健损失' } as const;
+export const linearValidMetrics = { rank_ic: '日均截面 RankIC（推荐）', loss: '验证集加权损失' } as const;
+export const factorKindLabels: Record<'expr' | 'lgbm' | 'linear' | 'gru', string> = {
+  expr: '公式因子',
+  lgbm: 'LightGBM',
+  linear: '线性模型',
+  gru: 'GRU',
+};
 
 export interface CombineModalDraft {
   factorSetId?: number | null;
@@ -25,7 +34,7 @@ export interface CombineViewProps {
   onMutated: () => void;
 }
 
-export async function loadFactors(studyId: number, kind: 'expr' | 'lgbm', signal: AbortSignal) {
+export async function loadFactors(studyId: number, kind: 'expr' | 'lgbm' | 'linear', signal: AbortSignal) {
   const rows: FactorListItem[] = [];
   let offset = 0;
   do {

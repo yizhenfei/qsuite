@@ -34,9 +34,9 @@ function Picker({ studyId, market, choose, openLibrary }: {
       <div className="filter-list">{['仅已采纳', '全部状态'].map((label, i) =>
         <button type="button" key={label} className={accepted === !i ? 'filter selected' : 'filter'}
           onClick={() => { setAccepted(!i); setPage(0); }}>{label}</button>)}</div>
-      <div className="filter-list">{([undefined, 'expr', 'gru', 'lgbm'] as const).map((k, i) =>
+      <div className="filter-list">{([undefined, 'expr', 'gru', 'lgbm', 'linear'] as const).map((k, i) =>
         <button type="button" key={i} className={kind === k ? 'filter selected' : 'filter'}
-          onClick={() => { setKind(k); setPage(0); }}>{['全部类型', '公式 EXPR', '神经 GRU', '组合模型'][i]}</button>)}</div>
+          onClick={() => { setKind(k); setPage(0); }}>{['全部类型', '公式 EXPR', '神经 GRU', 'LightGBM', '线性模型'][i]}</button>)}</div>
     </div>}
     <ErrorText message={error} retry={retry} />
     <div className="work-options">{data?.items.map(item =>

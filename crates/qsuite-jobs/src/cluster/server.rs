@@ -651,19 +651,7 @@ fn validate_hello(
     {
         return Err("invalid qworker resource budget");
     }
-    if h.capabilities.compute_kinds.is_empty()
-        || (!h.capabilities.lightgbm_available
-            && h.capabilities.compute_kinds.iter().any(|k| {
-                matches!(
-                    k,
-                    ComputeKind::PrepareCombine
-                        | ComputeKind::RunCombine
-                        | ComputeKind::FinalizeCombine
-                        | ComputeKind::EvalLgbm
-                        | ComputeKind::RunCryptoCombine
-                )
-            }))
-    {
+    if h.capabilities.compute_kinds.is_empty() {
         return Err("incompatible qworker capabilities");
     }
     if h.capabilities.target_abi.validate().is_err() {
@@ -749,15 +737,21 @@ fn handshake_and_session_reports() {
         .unwrap_err()
         .contains("build")
     );
-    assert!(
+    validate(WorkerHello {
+        capabilities: WorkerCapabilities::new(false),
+        ..hello.clone()
+    })
+    .unwrap();
+    assert_eq!(
         validate(WorkerHello {
             capabilities: WorkerCapabilities {
-                lightgbm_available: false,
-                ..WorkerCapabilities::new(true)
+                compute_kinds: Vec::new(),
+                ..WorkerCapabilities::new(false)
             },
             ..hello.clone()
         })
-        .is_err()
+        .unwrap_err(),
+        "incompatible qworker capabilities"
     );
     let authorized = vec!["builder-1".to_owned()];
     let compiler_hello = WorkerHello {

@@ -762,6 +762,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     24,
                     qsuite_factor_store::FACTOR_MIGRATIONS[23].name
                 ),
+                (
+                    "factor",
+                    25,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[24].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -3476,6 +3481,7 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_delete;
          DROP TRIGGER IF EXISTS trg_factors_accepted_expr_update;
          DROP INDEX IF EXISTS idx_factors_discovery_end;
+         ALTER TABLE factor_combine_specs RENAME TO factor_lgbm_specs;
          ALTER TABLE factors DROP COLUMN discovery_end_date;
          ALTER TABLE study_seed_runs DROP COLUMN firewall_blocked_count;
          DROP TABLE IF EXISTS mining_range_factors;

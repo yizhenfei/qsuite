@@ -1107,7 +1107,7 @@ impl JobManager {
                             blobs,
                         })
                     }
-                    FactorKind::Lgbm => {
+                    FactorKind::Lgbm | FactorKind::Linear => {
                         let detail = if mining_range_id.is_some() {
                             store.get_global_factor_detail(&factor_id.to_string())?
                         } else {
@@ -1142,7 +1142,7 @@ impl JobManager {
                             ComputeRequest::EvalGru(r) => ((r.blobs.len() as u64)
                                 .saturating_add(64 * 1024 * 1024))
                             .div_ceil(1024 * 1024),
-                            ComputeRequest::EvalLgbm(r) => ((r.blobs.len() as u64)
+                            ComputeRequest::EvalCombine(r) => ((r.blobs.len() as u64)
                                 .saturating_add(64 * 1024 * 1024))
                             .div_ceil(1024 * 1024),
                             _ => 0,
@@ -1156,7 +1156,7 @@ impl JobManager {
                         backend.report_supply_spec("factor_eval", fe_spec, 0, 0);
                         match fe_res.map_err(|e| JobsError::External(e.to_string()))? {
                             ComputeResponse::SingleFactorEvaluated(out) => Ok(out.report),
-                            ComputeResponse::LgbmEvaluated(out) => Ok(out.report),
+                            ComputeResponse::CombineEvaluated(out) => Ok(out.report),
                             ComputeResponse::EvalGru(out) => match *out {
                                 EvalGruResponse::Evaluated(report) => Ok(*report),
                                 _ => Err(JobsError::External(

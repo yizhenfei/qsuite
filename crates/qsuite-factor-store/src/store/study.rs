@@ -556,7 +556,7 @@ impl FactorStore {
         } = item(tx, resolve_id(tx, Some(target))?)?;
         let accepted_lgbm_count: usize = tx.query_row(
             "SELECT count(*) FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-             WHERE sf.study_id=? AND sf.status='accepted' AND f.kind='lgbm'",
+             WHERE sf.study_id=? AND sf.status='accepted' AND f.kind IN ('lgbm','linear')",
             [study.id],
             |r| r.get(0),
         )?;

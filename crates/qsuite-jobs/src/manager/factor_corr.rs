@@ -133,7 +133,7 @@ fn validate_model_bounds(
 ) -> Result<()> {
     match detail.factor.kind {
         FactorKind::Expr => Ok(()),
-        FactorKind::Lgbm => {
+        FactorKind::Lgbm | FactorKind::Linear => {
             let spec = detail
                 .lgbm_spec
                 .as_ref()
@@ -318,7 +318,8 @@ fn rebase_source_blobs(
             WireBacktestFactorSource::Expr { expr_toml } => WireBacktestFactorSource::Expr {
                 expr_toml: expr_toml.clone(),
             },
-            WireBacktestFactorSource::Lgbm {
+            WireBacktestFactorSource::Combine {
+                model_kind,
                 preprocess,
                 sampling,
                 signal_ema_halflife,
@@ -339,7 +340,8 @@ fn rebase_source_blobs(
                     bytes,
                 )
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                WireBacktestFactorSource::Lgbm {
+                WireBacktestFactorSource::Combine {
+                    model_kind: *model_kind,
                     preprocess: *preprocess,
                     sampling: sampling.clone(),
                     signal_ema_halflife: *signal_ema_halflife,
@@ -402,7 +404,7 @@ fn combine_block_pair(
     let mut idx = HashMap::new();
     for (_, s) in q_src {
         match s {
-            WireBacktestFactorSource::Lgbm {
+            WireBacktestFactorSource::Combine {
                 model_sha256,
                 model_blob,
                 ..

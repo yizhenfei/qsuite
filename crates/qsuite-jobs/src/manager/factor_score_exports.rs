@@ -136,11 +136,11 @@ fn is_expired(expires_at: &str) -> bool {
 pub(super) fn factor_version_hash(detail: &FactorDetail) -> Result<String> {
     match detail.factor.kind {
         FactorKind::Expr => Ok(detail.factor.expr_hash.clone()),
-        FactorKind::Lgbm => detail
+        FactorKind::Lgbm | FactorKind::Linear => detail
             .lgbm_spec
             .as_ref()
             .map(|s| s.model_blob_sha256.to_ascii_lowercase())
-            .ok_or_else(|| JobsError::Invalid("missing LightGBM specification".into())),
+            .ok_or_else(|| JobsError::Invalid("missing combine specification".into())),
         FactorKind::Gru => detail
             .gru_spec
             .as_ref()
@@ -168,17 +168,18 @@ pub(super) fn build_wire_source_with_index(
         FactorKind::Expr => Ok(WireBacktestFactorSource::Expr {
             expr_toml: detail.factor.expr_toml,
         }),
-        FactorKind::Lgbm => {
+        FactorKind::Lgbm | FactorKind::Linear => {
             let spec = detail
                 .lgbm_spec
-                .ok_or_else(|| JobsError::Invalid("missing LightGBM specification".into()))?;
+                .ok_or_else(|| JobsError::Invalid("missing combine specification".into()))?;
             let blob = read_blob(blobs_dir, &spec.model_blob_sha256)?;
             let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
             verify_blob_sha256(&blob, &model_sha256)
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
             let model_blob = attach_dedup_blob(blobs, blob_index, &model_sha256, &blob)
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
-            Ok(WireBacktestFactorSource::Lgbm {
+            Ok(WireBacktestFactorSource::Combine {
+                model_kind: spec.combine_config.model_kind(),
                 preprocess: spec.combine_config.preprocess,
                 sampling: spec.combine_config.sampling(),
                 signal_ema_halflife: spec.combine_config.signal_ema_halflife,
@@ -459,7 +460,7 @@ impl JobManager {
         // Validate trained model temporal bounds against unlocked segment
         match detail.factor.kind {
             FactorKind::Expr => {}
-            FactorKind::Lgbm => {
+            FactorKind::Lgbm | FactorKind::Linear => {
                 let spec = detail
                     .lgbm_spec
                     .as_ref()

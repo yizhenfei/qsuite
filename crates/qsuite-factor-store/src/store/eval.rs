@@ -261,7 +261,7 @@ impl FactorStore {
                 let kind = parse_stored(kind)?;
                 require_phase(&study, production_phase_for_factor(tx, kind, id)?)?;
                 let origin = match kind {
-                    FactorKind::Lgbm => {
+                    FactorKind::Lgbm | FactorKind::Linear => {
                         check_end(
                             &study,
                             study.current_segment_seq,
@@ -355,7 +355,7 @@ impl FactorStore {
                 let kind = parse_stored(kind)?;
                 require_phase(&study, production_phase_for_factor(tx, kind, id)?)?;
                 let origin = match kind {
-                    FactorKind::Lgbm => StudyFactorOrigin::Combined,
+                    FactorKind::Lgbm | FactorKind::Linear => StudyFactorOrigin::Combined,
                     FactorKind::Gru if source == "gru" => StudyFactorOrigin::Mined,
                     FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
                     _ => StudyFactorOrigin::Manual,
@@ -717,7 +717,7 @@ impl FactorStore {
             evals.push(read_eval(row)?);
         }
         let segment_evals = segment_evals(&tx, &study, id)?;
-        let lgbm_spec = (factor.kind == FactorKind::Lgbm)
+        let lgbm_spec = matches!(factor.kind, FactorKind::Lgbm | FactorKind::Linear)
             .then(|| lgbm::load_spec(&tx, study.id, id))
             .transpose()?;
         let gru_spec = (factor.kind == FactorKind::Gru)

@@ -722,7 +722,7 @@ fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
     store
         .pool()
         .write_tx(|tx| {
-            tx.execute("DELETE FROM factor_lgbm_specs", [])?;
+            tx.execute("DELETE FROM factor_combine_specs", [])?;
             Ok::<_, JobsError>(())
         })
         .unwrap();

@@ -210,6 +210,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "size_neutralize_modes",
         sql: include_str!("schema_v24.sql"),
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 25,
+        name: "linear_combine",
+        sql: include_str!("schema_v25.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -621,7 +628,7 @@ fn production_phase_for_factor(
 ) -> Result<PhaseKind> {
     match kind {
         FactorKind::Expr => Ok(PhaseKind::FactorScreening),
-        FactorKind::Lgbm => Ok(PhaseKind::FactorCombine),
+        FactorKind::Lgbm | FactorKind::Linear => Ok(PhaseKind::FactorCombine),
         FactorKind::Gru => {
             let is_combine: bool = db
                 .query_row(

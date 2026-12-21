@@ -5,11 +5,31 @@ import type { CombineConfig, LgbmTrainParams, StudyRecord, StudyCombineRunRecord
 import { Dialog, Empty, ErrorText, Pagination, errorMessage, useQuery } from './ui';
 import { SetTable } from './FactorSetTables';
 import { factorName, metric, percent } from './FactorDrawer';
-import { loadFactors, objectives, preprocessing, targets, toggleId, windows } from './combine';
+import { combineModelKinds, linearLosses, linearValidMetrics, loadFactors, objectives, preprocessing, targets, toggleId, windows } from './combine';
 import type { CombineModalDraft } from './combine';
 import { useStudyLabels } from './studyLabels';
+import type { LinearTrainParams } from '../api/types';
 
 export type { CombineModalDraft } from './combine';
+
+const standardLinear: LinearTrainParams = {
+  loss: 'squared', alpha: 10, alpha_grid: null, valid_metric: 'rank_ic',
+  l1_ratio: 0, huber_delta: null, standardize_features: true, fit_intercept: true,
+  non_negative: false, time_decay_halflife: null, min_valid_feature_ratio: 0,
+  max_iter: 1000, tol: 1e-7,
+};
+const linearPresets: [string, LinearTrainParams][] = [
+  ['Ridge 均衡', standardLinear],
+  ['ElasticNet 自动选参', { ...standardLinear, alpha: 1, alpha_grid: [0.001, 0.01, 0.1, 1, 10, 100], l1_ratio: 0.5, min_valid_feature_ratio: 0.5 }],
+  ['Huber 稳健非负', { ...standardLinear, loss: 'huber', huber_delta: 1.35, alpha: 1, alpha_grid: [0.01, 0.1, 1, 10], non_negative: true, time_decay_halflife: 120 }],
+];
+
+function parseAlphaGrid(raw: string): number[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const nums = trimmed.split(/[,，\s]+/).map((s) => Number(s));
+  return nums.every((n) => Number.isFinite(n) && n > 0) ? nums : null;
+}
 
 const standard: LgbmTrainParams = {
   objective: 'regression', num_boost_round: 100, early_stopping_rounds: 30, learning_rate: 0.05,
@@ -48,21 +68,34 @@ function Training({ config: c, change, study }: {
 }) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const advanced = useRef<HTMLDivElement>(null);
+  const [alphaGridText, setAlphaGridText] = useState(() => c.linear?.alpha_grid?.join(', ') ?? '');
   const t = c.lgbm;
+  const lin = c.linear;
   const horizon = c.label_horizon || 1;
   const embargo = c.embargo_days ?? horizon + 1;
   const lookbackDays = c.train_window + (c.valid_window > 0 ? c.valid_window + embargo * 2 : embargo);
   const segment = study.segments.find((s) => s.seq === study.current_segment_seq)!;
   const days = segment.end_date ? (Date.parse(segment.end_date) - Date.parse(segment.start_date)) / 86400000 + 1 : 0;
   const tree = (patch: Partial<LgbmTrainParams>) => change({ ...c, lgbm: { ...t, ...patch } });
-  const invalidDepth = t.max_depth === 0;
+  const linearPatch = (patch: Partial<LinearTrainParams>) => change({ ...c, linear: { ...(lin ?? standardLinear), ...patch } });
+  const invalidDepth = !lin && t.max_depth === 0;
   function toggleAdvanced() {
     const invalid = advanced.current?.querySelector<HTMLInputElement>('input:invalid');
     if (invalid) return invalid.reportValidity();
     if (!advancedOpen || !invalidDepth) setAdvancedOpen(!advancedOpen);
   }
   return <>
-    <h3 className="strong">滚动训练与预测设置</h3>
+    <div className="toolbar">
+      <h3 className="strong">滚动训练与预测设置</h3>
+      <div className="mode-switch" role="group" aria-label="模型类型">
+        <button type="button" className={!lin ? 'active' : ''} onClick={() => change({ ...c, linear: null })}>{combineModelKinds.lgbm}</button>
+        <button type="button" className={lin ? 'active' : ''} onClick={() => {
+          const next = lin ?? standardLinear;
+          setAlphaGridText(next.alpha_grid?.join(', ') ?? '');
+          change({ ...c, linear: next });
+        }}>{combineModelKinds.linear}</button>
+      </div>
+    </div>
     <div className="field-grid four">
       <Numeric label="预测收益周期（交易日）" value={c.label_horizon} change={(n) =>
         change({ ...c, label_horizon: n, embargo_days: c.embargo_days == null || !Number.isFinite(n)
@@ -83,34 +116,66 @@ function Training({ config: c, change, study }: {
       {Number.isFinite(lookbackDays) && <span>单折前置回看 {lookbackDays} 交易日</span>}
       {days > 0 && c.retrain_every > 0 && <span title="按每年约 242 个交易日估算">预计 {Math.ceil(days * 242 / 365 / c.retrain_every)} 折</span>}
     </div>
-    <button type="button" className="toolbar combine-advanced" aria-expanded={advancedOpen}
-      onClick={toggleAdvanced}>
-      <strong>{advancedOpen ? '▾' : '▸'} 高级参数（LightGBM 树超参）</strong>
-      {!advancedOpen && <span className="toolbar-actions muted">
-        <span>{objectives[t.objective]}</span><span>{t.num_leaves}叶 / 深{t.max_depth}</span>
-        <span>学习率 {t.learning_rate}</span><span>{t.num_boost_round}轮</span><span>L2 {t.lambda_l2}</span>
-      </span>}
-    </button>
-    {advancedOpen && <>
-      <div className="toolbar-actions">{presets.map(([name, params]) =>
-        <button type="button" className="button" key={name} onClick={() => tree(params)}>{name}</button>)}</div>
-      <div className="field-grid four" ref={advanced}>
-        <Choice label="损失函数" options={objectives} value={t.objective} change={(objective) => tree({ objective })} />
-        <Numeric label="最大迭代树数" max={2147483647} value={t.num_boost_round} change={(num_boost_round) => tree({ num_boost_round })} />
-        <Numeric label="早停耐心轮数" min={0} disabled={c.valid_window === 0} value={t.early_stopping_rounds}
-          change={(early_stopping_rounds) => tree({ early_stopping_rounds })} />
-        <Numeric label="学习率" decimal min={Number.MIN_VALUE} value={t.learning_rate} change={(learning_rate) => tree({ learning_rate })} />
-        <Numeric label="最大叶子数" min={2} max={131072} value={t.num_leaves} change={(num_leaves) => tree({ num_leaves })} />
-        <Numeric label="最大树深" min={-1} value={t.max_depth} change={(max_depth) => tree({ max_depth })} />
-        <Numeric label="叶最小样本数" value={t.min_data_in_leaf} change={(min_data_in_leaf) => tree({ min_data_in_leaf })} />
-        <Numeric label="特征列采样" decimal min={Number.MIN_VALUE} max={1} value={t.feature_fraction} change={(feature_fraction) => tree({ feature_fraction })} />
-        <Numeric label="样本行采样" decimal min={Number.MIN_VALUE} max={1} value={t.bagging_fraction} change={(bagging_fraction) => tree({ bagging_fraction })} />
-        <Numeric label="L1 正则系数" decimal min={0} value={t.lambda_l1} change={(lambda_l1) => tree({ lambda_l1 })} />
-        <Numeric label="L2 正则系数" decimal min={0} value={t.lambda_l2} change={(lambda_l2) => tree({ lambda_l2 })} />
-        <Numeric label="随机种子" min={-2147483648} max={2147483647} value={t.seed} change={(seed) => tree({ seed })} />
+    {lin ? <>
+      <div className="toolbar-actions">{linearPresets.map(([name, params]) =>
+        <button type="button" className="button" key={name} onClick={() => {
+          setAlphaGridText(params.alpha_grid?.join(', ') ?? '');
+          change({ ...c, linear: params });
+        }}>{name}</button>)}</div>
+      <div className="field-grid four">
+        <Choice label="损失函数" options={linearLosses} value={lin.loss}
+          change={(loss) => linearPatch({ loss, huber_delta: loss === 'huber' ? (lin.huber_delta ?? 1.35) : null })} />
+        <Choice label="验证选参指标" options={linearValidMetrics} value={lin.valid_metric}
+          change={(valid_metric) => linearPatch({ valid_metric })} />
+        <Numeric label="正则强度 α" decimal min={Number.MIN_VALUE} value={lin.alpha}
+          change={(alpha) => linearPatch({ alpha })} />
+        <Numeric label="L1 比例 (0=Ridge)" decimal min={0} max={1} value={lin.l1_ratio}
+          change={(l1_ratio) => linearPatch({ l1_ratio })} />
+        <label>正则网格（逗号分隔，选填）<input className="mono" placeholder="如 0.01, 0.1, 1, 10"
+          value={alphaGridText} onChange={(e) => {
+            setAlphaGridText(e.target.value);
+            linearPatch({ alpha_grid: parseAlphaGrid(e.target.value) });
+          }} /></label>
+        {lin.loss === 'huber' && <Numeric label="Huber 阈值倍数" decimal min={Number.MIN_VALUE}
+          value={lin.huber_delta ?? 1.35} change={(huber_delta) => linearPatch({ huber_delta })} />}
+        <Numeric label="时间衰减半衰期（留空关闭）" decimal min={0}
+          value={lin.time_decay_halflife ?? 0}
+          change={(n) => linearPatch({ time_decay_halflife: Number.isFinite(n) && n > 0 ? n : null })} />
+        <Numeric label="有效特征最小占比" decimal min={0} max={1} value={lin.min_valid_feature_ratio}
+          change={(min_valid_feature_ratio) => linearPatch({ min_valid_feature_ratio })} />
       </div>
+      <label className="toolbar-actions"><input type="checkbox" checked={lin.non_negative}
+        onChange={(e) => linearPatch({ non_negative: e.target.checked })} /><span>非负权重约束 (β ≥ 0)</span></label>
+    </> : <>
+      <button type="button" className="toolbar combine-advanced" aria-expanded={advancedOpen}
+        onClick={toggleAdvanced}>
+        <strong>{advancedOpen ? '▾' : '▸'} 高级参数（LightGBM 树超参）</strong>
+        {!advancedOpen && <span className="toolbar-actions muted">
+          <span>{objectives[t.objective]}</span><span>{t.num_leaves}叶 / 深{t.max_depth}</span>
+          <span>学习率 {t.learning_rate}</span><span>{t.num_boost_round}轮</span><span>L2 {t.lambda_l2}</span>
+        </span>}
+      </button>
+      {advancedOpen && <>
+        <div className="toolbar-actions">{presets.map(([name, params]) =>
+          <button type="button" className="button" key={name} onClick={() => tree(params)}>{name}</button>)}</div>
+        <div className="field-grid four" ref={advanced}>
+          <Choice label="损失函数" options={objectives} value={t.objective} change={(objective) => tree({ objective })} />
+          <Numeric label="最大迭代树数" max={2147483647} value={t.num_boost_round} change={(num_boost_round) => tree({ num_boost_round })} />
+          <Numeric label="早停耐心轮数" min={0} disabled={c.valid_window === 0} value={t.early_stopping_rounds}
+            change={(early_stopping_rounds) => tree({ early_stopping_rounds })} />
+          <Numeric label="学习率" decimal min={Number.MIN_VALUE} value={t.learning_rate} change={(learning_rate) => tree({ learning_rate })} />
+          <Numeric label="最大叶子数" min={2} max={131072} value={t.num_leaves} change={(num_leaves) => tree({ num_leaves })} />
+          <Numeric label="最大树深" min={-1} value={t.max_depth} change={(max_depth) => tree({ max_depth })} />
+          <Numeric label="叶最小样本数" value={t.min_data_in_leaf} change={(min_data_in_leaf) => tree({ min_data_in_leaf })} />
+          <Numeric label="特征列采样" decimal min={Number.MIN_VALUE} max={1} value={t.feature_fraction} change={(feature_fraction) => tree({ feature_fraction })} />
+          <Numeric label="样本行采样" decimal min={Number.MIN_VALUE} max={1} value={t.bagging_fraction} change={(bagging_fraction) => tree({ bagging_fraction })} />
+          <Numeric label="L1 正则系数" decimal min={0} value={t.lambda_l1} change={(lambda_l1) => tree({ lambda_l1 })} />
+          <Numeric label="L2 正则系数" decimal min={0} value={t.lambda_l2} change={(lambda_l2) => tree({ lambda_l2 })} />
+          <Numeric label="随机种子" min={-2147483648} max={2147483647} value={t.seed} change={(seed) => tree({ seed })} />
+        </div>
+      </>}
+      {invalidDepth && <ErrorText message="最大树深需为正整数或 -1" />}
     </>}
-    {invalidDepth && <ErrorText message="最大树深需为正整数或 -1" />}
   </>;
 }
 
@@ -180,7 +245,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
         </dl>
         <div className="field-grid two">
           <label>目标模型名称（留空自动命名）<input name="name" defaultValue={draft.initialName}
-            placeholder={`lgbm_${config.label_horizon || 5}d_f${activeCount}`} /></label>
+            placeholder={`${config.linear ? 'linear' : 'lgbm'}_${config.label_horizon || 5}d_f${activeCount}`} /></label>
           <label>实验备注（选填）<input name="description" defaultValue={draft.initialDescription} /></label>
         </div>
         <div className="toolbar">
@@ -232,7 +297,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
       <footer className="dialog-footer study-footer">
         <ErrorText message={error ?? ((mode === 'set' ? chosenSet : pool.data) && activeCount < 2 ? '至少选择 2 个输入特征' : undefined)} />
         <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
-        <button type="submit" className="button primary" disabled={busy || waiting || activeCount < 2 || config.lgbm.max_depth === 0}>
+        <button type="submit" className="button primary" disabled={busy || waiting || activeCount < 2 || (!config.linear && config.lgbm.max_depth === 0)}>
           {busy ? '提交中…' : '提交合成任务'}
         </button>
       </footer>
