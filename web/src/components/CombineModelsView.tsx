@@ -13,14 +13,15 @@ const metrics: [FactorSort, string][] = [
 ];
 
 async function combineModels(filters: FactorQuery, studyId: number, signal: AbortSignal): Promise<FactorPage> {
-  const [lgbm, gru] = await Promise.all([
+  const [lgbm, linear, gru] = await Promise.all([
     api.factors({ ...filters, study_id: studyId, kind: 'lgbm', limit: 50 }, signal),
+    api.factors({ ...filters, study_id: studyId, kind: 'linear', limit: 50 }, signal),
     api.factors({ ...filters, study_id: studyId, kind: 'gru', limit: 50 }, signal),
   ]);
-  // Study-combine GRU models live in combine_models alongside LightGBM; pure-market GRU has no factor_set_id.
+  // Study-combine GRU models live in combine_models alongside LightGBM/Linear; pure-market GRU has no factor_set_id.
   // Backend returns study-scoped GRU records in this study; include those with source_model != null or parent_ids.length > 0 (factor_set inputs).
   const gruCombined = gru.items.filter((item) => item.factor.parent_ids.length > 0 || item.factor.source !== 'gru');
-  const merged = [...lgbm.items, ...gruCombined].sort((a, b) => {
+  const merged = [...lgbm.items, ...linear.items, ...gruCombined].sort((a, b) => {
     const sort = filters.sort ?? 'ir';
     const order = filters.order === 'asc' ? 1 : -1;
     const x = sort === 'id' || sort === 'created_at' || sort === 'updated_at' ? a.factor[sort] : a.eval?.[sort];
@@ -30,6 +31,9 @@ async function combineModels(filters: FactorQuery, studyId: number, signal: Abor
     return (x < y ? -1 : 1) * order;
   }).slice(0, 50);
   const status_counts = { ...lgbm.status_counts };
+  for (const status of ['total', 'draft', 'evaluated', 'accepted', 'rejected'] as const) {
+    status_counts[status] += linear.status_counts[status];
+  }
   for (const item of gruCombined) {
     status_counts.total += 1;
     status_counts[item.factor.status] += 1;
@@ -37,7 +41,7 @@ async function combineModels(filters: FactorQuery, studyId: number, signal: Abor
   return {
     ...lgbm,
     items: merged,
-    total: lgbm.total + gruCombined.length,
+    total: lgbm.total + linear.total + gruCombined.length,
     status_counts,
   };
 }

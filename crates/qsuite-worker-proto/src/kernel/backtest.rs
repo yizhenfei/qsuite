@@ -340,7 +340,8 @@ impl KernelSession<'_> {
                 let item_started = Instant::now();
                 let slots_copy = slots.clone();
                 let (kind, table, origin) = match source {
-                    WireBacktestFactorSource::Lgbm {
+                    WireBacktestFactorSource::Combine {
+                        model_kind,
                         preprocess,
                         sampling,
                         signal_ema_halflife,
@@ -361,10 +362,11 @@ impl KernelSession<'_> {
                             .iter()
                             .map(check_factor)
                             .collect::<Result<Vec<_>, _>>()?;
-                        let key = BacktestSignalKey::for_lgbm(
+                        let key = BacktestSignalKey::for_combine(
                             manifest_id.clone(),
                             start,
                             end,
+                            model_kind,
                             preprocess,
                             sampling.as_ref(),
                             signal_ema_halflife,

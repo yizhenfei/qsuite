@@ -23,7 +23,7 @@ macro_rules! controlled_enum {
         }
     };
 }
-controlled_enum!(FactorKind, "lowercase", Expr => "expr", Lgbm => "lgbm", Gru => "gru");
+controlled_enum!(FactorKind, "lowercase", Expr => "expr", Lgbm => "lgbm", Linear => "linear", Gru => "gru");
 use qsuite_core::TradeDate;
 use std::collections::BTreeMap;
 pub const CURATION_VERSION: i32 = 1;

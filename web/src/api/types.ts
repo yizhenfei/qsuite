@@ -13,7 +13,7 @@ export type JobSortField = 'id' | 'unit_cost' | 'fitness_cost';
 export type JobSortOrder = 'asc' | 'desc';
 export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded' | 'resolved';
 
-export type FactorKind = 'expr' | 'lgbm' | 'gru';
+export type FactorKind = 'expr' | 'lgbm' | 'linear' | 'gru';
 export type FactorStatus = 'draft' | 'evaluated' | 'accepted' | 'rejected';
 export type FactorSource = 'manual' | 'llm' | 'gru';
 export type FactorSort =
@@ -275,6 +275,26 @@ export interface SampleOptions {
   predict_scope?: 'filtered' | 'all' | null;
 }
 
+export type CombineModelKind = 'lgbm' | 'linear';
+export type LinearLoss = 'squared' | 'huber';
+export type LinearValidMetric = 'rank_ic' | 'loss';
+
+export interface LinearTrainParams {
+  loss: LinearLoss;
+  alpha: number;
+  alpha_grid?: number[] | null;
+  valid_metric: LinearValidMetric;
+  l1_ratio: number;
+  huber_delta?: number | null;
+  standardize_features: boolean;
+  fit_intercept: boolean;
+  non_negative: boolean;
+  time_decay_halflife?: number | null;
+  min_valid_feature_ratio: number;
+  max_iter: number;
+  tol: number;
+}
+
 export interface CombineConfig extends SampleOptions {
   window_mode: WindowMode;
   train_window: number;
@@ -285,6 +305,7 @@ export interface CombineConfig extends SampleOptions {
   label_mode: LabelMode;
   preprocess: FeaturePreprocess;
   lgbm: LgbmTrainParams;
+  linear?: LinearTrainParams | null;
 }
 
 export interface CombineFactorRef { id: number; name: string }
@@ -480,6 +501,8 @@ export interface LgbmFactorSpec {
     iterations_run: number;
     best_iteration: number;
     best_valid_loss: number | null;
+    selected_alpha?: number | null;
+    active_features?: number | null;
   }[];
   feature_importance: {
     active_folds?: number;
@@ -491,6 +514,8 @@ export interface LgbmFactorSpec {
     gain_share: number;
     split: number;
     split_share: number;
+    mean_coef?: number | null;
+    coef_std?: number | null;
   }[];
 }
 
