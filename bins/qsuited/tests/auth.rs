@@ -662,6 +662,7 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
     let mut jobs_cfg = JobsConfig::new(config::resolve(Some(file)).unwrap());
     jobs_cfg.worker.local_enabled = false;
     let manager = JobManager::new(jobs_cfg).unwrap();
+    manager.disable_auto_dispatch();
     let service = AuthService::from_config(cfg, &manager.layout().home_dir).unwrap();
     let router = build_router_with_auth(manager.clone(), home.join("web"), service);
 

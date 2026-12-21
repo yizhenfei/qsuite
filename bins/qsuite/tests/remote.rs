@@ -379,6 +379,97 @@ fn factors() {
 }
 
 #[test]
+fn crypto_factor_eval_overrides_and_ts_report_csv() {
+    let m = Mock::new();
+    let submit = (
+        "POST /studies/btc/factor-evals",
+        json!({"eval_id":"fe_9","status":"queued"}),
+    );
+    let poll = "GET /studies/btc/factor-evals/fe_9";
+    let result = json!({
+        "status": "succeeded",
+        "ts_report": {
+            "expr_hash": "eh",
+            "eval_config_hash": "ch",
+            "interval": "1h",
+            "instruments": ["BTCUSDT-PERP.BINANCE"],
+            "position_mode": "long_only",
+            "fee_bps": 7.5,
+            "start_time_ms": 1_733_011_200_000_i64,
+            "end_time_ms": 1_735_689_599_999_i64,
+            "data_cutoff_time_ms": 1_735_689_600_000_i64,
+            "metrics": {},
+            "subperiods": [],
+            "daily_curve": [
+                {
+                    "day_utc_ms": 1_735_603_200_000_i64,
+                    "avg_position": 0.25,
+                    "net_return": 0.02,
+                    "gross_return": 0.021,
+                    "fee_drag": 0.0005,
+                    "funding_drag": 0.0005,
+                    "turnover": 0.4,
+                    "equity": 1.02,
+                    "benchmark_equity": 1.01
+                }
+            ]
+        }
+    });
+    let (v, b) = m.run(
+        "factor eval mom --study btc --exec-price vwap --position-mode long_only --fee-bps 7.5 --norm-window 360 --z-max 2.5 --wait --daily-csv ts.csv --out ts.json",
+        vec![submit.clone(), (poll, result.clone())],
+    );
+    assert_eq!(
+        b[0],
+        json!({
+            "factor": "mom",
+            "include_series": true,
+            "overrides": {
+                "exec_price": "vwap",
+                "position_mode": "long_only",
+                "fee_bps": 7.5,
+                "norm_window_bars": 360,
+                "z_max": 2.5
+            },
+            "params": {}
+        })
+    );
+    assert_eq!(v, result);
+    assert_eq!(
+        fs::read_to_string(m.path("ts.csv")).unwrap(),
+        "day_utc_ms,day_utc,avg_position,net_return,gross_return,fee_drag,funding_drag,turnover,equity,benchmark_equity\n1735603200000,2024-12-31,0.25,0.02,0.021,0.0005,0.0005,0.4,1.02,1.01\n"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(m.path("ts.json")).unwrap()).unwrap(),
+        result
+    );
+
+    // Omitting crypto flags must not emit them in overrides.
+    let (_, b_default) = m.run(
+        "factor eval mom --study btc --wait",
+        vec![submit.clone(), (poll, result.clone())],
+    );
+    assert_eq!(
+        b_default[0],
+        json!({"factor":"mom","include_series":false,"overrides":{},"params":{}})
+    );
+
+    // Passing --ic-csv with ts_report must fail explicitly.
+    let (err, _) = m.execute(
+        m.cli("factor eval mom --study btc --wait --ic-csv ic.csv"),
+        vec![submit, (poll, result)],
+        "secret",
+        false,
+    );
+    assert!(
+        err.as_str().unwrap().contains(
+            "time-series crypto factor evaluation has no cross-sectional ic_series; remove --ic-csv"
+        ),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn backtest_cancel_and_poll_ready_paused() {
     let m = Mock::new();
     let (v, _) = m.run(

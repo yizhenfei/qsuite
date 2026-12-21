@@ -223,3 +223,126 @@ fn round_ratio(numerator: i128, denominator: i128) -> Result<Decimal, CoreError>
     Decimal::try_from_i128_with_scale((numerator + denominator / 2) / denominator, PRICE_SCALE)
         .map_err(|_| CoreError::DecimalOverflow)
 }
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn day_from_offset(base: TradeDate, days_ago: i32) -> TradeDate {
+        TradeDate::from_days_since_epoch(base.days_since_epoch() - days_ago).unwrap()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn scale_lots_preserves_exact_total_qty_and_largest_remainder_order(
+            qtys in prop::collection::vec(1..=10_000_i64, 1..=8),
+            multiplier in 0..=30_000_000_i128,
+        ) {
+            let ex_date: TradeDate = "2024-06-03".parse().unwrap();
+            let orig_lots: Vec<PositionLot> = qtys
+                .iter()
+                .enumerate()
+                .map(|(i, &qty)| PositionLot {
+                    buy_date: day_from_offset(ex_date, (i as i32 + 1) * 7),
+                    qty,
+                })
+                .collect();
+            let qty_before: i128 = qtys.iter().map(|&q| i128::from(q)).sum();
+            let qty_after = as_qty(qty_before * multiplier / EQUITY_SCALE).unwrap();
+
+            let mut lots = orig_lots.clone();
+            scale_lots(&mut lots, multiplier, qty_after).unwrap();
+
+            prop_assert_eq!(lots.iter().map(|l| l.qty).sum::<i64>(), qty_after);
+            prop_assert!(lots.iter().all(|l| l.qty > 0));
+
+            let by_date: std::collections::BTreeMap<TradeDate, i64> =
+                lots.iter().map(|l| (l.buy_date, l.qty)).collect();
+            let mut info = Vec::with_capacity(orig_lots.len());
+            for lot in &orig_lots {
+                let scaled = i128::from(lot.qty) * multiplier;
+                let floor = as_qty(scaled / EQUITY_SCALE).unwrap();
+                let rem = scaled % EQUITY_SCALE;
+                let actual = by_date.get(&lot.buy_date).copied().unwrap_or(0);
+                prop_assert!(actual == floor || actual == floor + 1);
+                info.push((rem, actual == floor + 1));
+            }
+
+            // Largest-remainder with deterministic ascending index tie-break.
+            for i in 0..info.len() {
+                for j in (i + 1)..info.len() {
+                    let (ri, bi) = info[i];
+                    let (rj, bj) = info[j];
+                    if ri > rj && bj {
+                        prop_assert!(bi, "smaller remainder got bump before larger");
+                    }
+                    if ri == rj && bj {
+                        prop_assert!(bi, "later equal remainder got bump before earlier");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn dividend_tax_respects_statutory_holding_tiers_and_monotonicity(
+            lot_specs in prop::collection::vec((0..=500_i32, 1..=5_000_i64), 1..=6),
+            per_unit_1 in 0..=50_000_i64,
+            per_unit_delta in 0..=50_000_i64,
+        ) {
+            let ex_date: TradeDate = "2024-06-03".parse().unwrap();
+            let lots: Vec<PositionLot> = lot_specs
+                .iter()
+                .map(|&(days_ago, qty)| PositionLot {
+                    buy_date: day_from_offset(ex_date, days_ago),
+                    qty,
+                })
+                .collect();
+            let total_qty: i64 = lots.iter().map(|l| l.qty).sum();
+            let p1 = Decimal::new(per_unit_1, PRICE_SCALE);
+            let p2 = Decimal::new(per_unit_1 + per_unit_delta, PRICE_SCALE);
+
+            let t1 = dividend_tax(&lots, ex_date, p1).unwrap();
+            let t2 = dividend_tax(&lots, ex_date, p2).unwrap();
+            let max_tax = round_half_up(
+                p1 * Decimal::from(total_qty) * Decimal::new(20, 2),
+                PRICE_SCALE,
+            )
+            .unwrap();
+            prop_assert!(t1 >= Decimal::ZERO);
+            prop_assert!(t1 <= max_tax);
+            prop_assert!(t1 <= t2);
+
+            if lot_specs.iter().all(|&(d, _)| d <= 30) {
+                prop_assert_eq!(t1, max_tax);
+            } else if lot_specs.iter().all(|&(d, _)| (31..=365).contains(&d)) {
+                let expected = round_half_up(
+                    p1 * Decimal::from(total_qty) * Decimal::new(10, 2),
+                    PRICE_SCALE,
+                )
+                .unwrap();
+                prop_assert_eq!(t1, expected);
+            } else if lot_specs.iter().all(|&(d, _)| d > 365) {
+                prop_assert_eq!(t1, Decimal::ZERO);
+            }
+        }
+
+        #[test]
+        fn round_ratio_matches_half_up_specification(
+            numerator in 0..=1_000_000_000_i128,
+            denominator in 1..=10_000_000_i128,
+        ) {
+            prop_assert_eq!(round_ratio(0, denominator).unwrap(), Decimal::ZERO);
+            let rounded = round_ratio(numerator, denominator).unwrap();
+            let scaled = i128::from(to_scaled_i64(rounded, PRICE_SCALE).unwrap());
+            prop_assert!(2 * numerator >= (2 * scaled - 1) * denominator);
+            prop_assert!(2 * numerator < (2 * scaled + 1) * denominator);
+        }
+    }
+}

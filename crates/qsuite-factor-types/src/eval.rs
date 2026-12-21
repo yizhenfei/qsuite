@@ -846,4 +846,57 @@ mod tests {
             assert_eq!(stock.validate_mode().unwrap(), mode);
         }
     }
+
+    #[test]
+    fn time_series_position_mode_serde_and_config_validation() {
+        assert_eq!(
+            serde_json::to_string(&TimeSeriesPositionMode::LongShort).unwrap(),
+            "\"long_short\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TimeSeriesPositionMode::LongOnly).unwrap(),
+            "\"long_only\""
+        );
+        assert_eq!(
+            serde_json::from_str::<TimeSeriesPositionMode>("\"long_short\"").unwrap(),
+            TimeSeriesPositionMode::LongShort
+        );
+        assert_eq!(
+            serde_json::from_str::<TimeSeriesPositionMode>("\"long_only\"").unwrap(),
+            TimeSeriesPositionMode::LongOnly
+        );
+
+        let start = 1_733_011_200_000_i64; // 2024-12-01T00:00:00Z
+        let mut valid = TimeSeriesEvalConfig::new(qsuite_core::BarInterval::H1, start);
+        valid.end_time_ms = Some(start + 3_600_000);
+        valid.position_mode = TimeSeriesPositionMode::LongOnly;
+        valid.fee_bps = 0.0;
+        valid.norm_window_bars = Some(10);
+        valid.z_max = 10.0;
+        assert!(valid.validate().is_ok());
+
+        for bad_end in [Some(start), Some(start - 1)] {
+            let mut c = valid.clone();
+            c.end_time_ms = bad_end;
+            assert!(c.validate().is_err(), "expected end={bad_end:?} to fail");
+        }
+        for bad_fee in [-0.1, 500.1, f64::NAN, f64::INFINITY] {
+            let mut c = valid.clone();
+            c.fee_bps = bad_fee;
+            assert!(c.validate().is_err(), "expected fee_bps={bad_fee} to fail");
+        }
+        for bad_z in [0.0, -1.0, 10.1, f64::NAN, f64::INFINITY] {
+            let mut c = valid.clone();
+            c.z_max = bad_z;
+            assert!(c.validate().is_err(), "expected z_max={bad_z} to fail");
+        }
+        for bad_w in [0, 2, 9] {
+            let mut c = valid.clone();
+            c.norm_window_bars = Some(bad_w);
+            assert!(
+                c.validate().is_err(),
+                "expected norm_window_bars={bad_w} to fail"
+            );
+        }
+    }
 }

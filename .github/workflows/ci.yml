@@ -24,6 +24,9 @@ jobs:
       pull-requests: read
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      run_rust: ${{ steps.classify.outputs.run_rust }}
+      run_web: ${{ steps.classify.outputs.run_web }}
+      run_reconcile: ${{ steps.classify.outputs.run_reconcile }}
     steps:
       - name: Classify changed files
         id: classify
@@ -31,29 +34,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" != "pull_request" ]]; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "docs_only=false"
+              echo "run_rust=true"
+              echo "run_web=true"
+              echo "run_reconcile=true"
+            } >> "$GITHUB_OUTPUT"
             echo "Non-PR event ($EVENT_NAME): running full CI checks."
             exit 0
           fi
-          files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename')"
-          if [[ -z "$files" ]]; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "No changed files returned; running full CI checks."
-            exit 0
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > /tmp/pr-files.txt
+          if gh api "repos/${GITHUB_REPOSITORY}/contents/scripts/classify-ci-changes.py?ref=${BASE_REF}" \
+              -H "Accept: application/vnd.github.raw+json" > /tmp/classify-ci-changes.py 2>/dev/null \
+             && grep -q 'def classify_changes' /tmp/classify-ci-changes.py; then
+            python3 /tmp/classify-ci-changes.py --event "$EVENT_NAME" --files-file /tmp/pr-files.txt --github-output "$GITHUB_OUTPUT"
+          else
+            echo "Baseline lacks scripts/classify-ci-changes.py (bootstrap PR or API fallback); running full CI checks."
+            {
+              echo "docs_only=false"
+              echo "run_rust=true"
+              echo "run_web=true"
+              echo "run_reconcile=true"
+            } >> "$GITHUB_OUTPUT"
           fi
-          docs_only=true
-          while IFS= read -r file; do
-            [[ -n "$file" ]] || continue
-            if ! [[ "$file" =~ ^(docs/|.*\.md$|LICENSE$) ]]; then
-              docs_only=false
-              break
-            fi
-          done <<< "$files"
-          echo "docs_only=${docs_only}" >> "$GITHUB_OUTPUT"
-          echo "Classified PR #${PR_NUMBER} docs_only=${docs_only}"
 
   static-guards:
     name: static-guards
@@ -98,11 +105,11 @@ jobs:
     needs: [changes]
     runs-on: ubuntu-latest
     steps:
-      - name: Skip on docs-only PR
-        if: needs.changes.outputs.docs_only == 'true'
-        run: echo "skipped (docs-only)"
+      - name: Skip when web checks are not needed
+        if: needs.changes.outputs.run_web != 'true'
+        run: echo "skipped (no web-affecting changes; docs_only=${{ needs.changes.outputs.docs_only }})"
       - name: Checkout repository (SHA-256 compatible)
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.run_web == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -120,14 +127,14 @@ jobs:
             git checkout --detach "${GITHUB_SHA}"
           fi
       - uses: actions/setup-node@v4
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.run_web == 'true'
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.run_web == 'true'
         run: npm --prefix web ci --no-audit --no-fund
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.run_web == 'true'
         run: scripts/qa-check.sh web
 
   reconcile:
@@ -135,11 +142,11 @@ jobs:
     needs: [changes]
     runs-on: ubuntu-latest
     steps:
-      - name: Skip on docs-only PR
-        if: needs.changes.outputs.docs_only == 'true'
-        run: echo "skipped (docs-only)"
+      - name: Skip when reconcile checks are not needed
+        if: needs.changes.outputs.run_reconcile != 'true'
+        run: echo "skipped (no reconcile-affecting changes; docs_only=${{ needs.changes.outputs.docs_only }})"
       - name: Checkout repository (SHA-256 compatible)
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.run_reconcile == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -157,20 +164,20 @@ jobs:
             git checkout --detach "${GITHUB_SHA}"
           fi
       - uses: actions/setup-python@v5
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.run_reconcile == 'true'
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: tools/jq_reconcile/requirements.txt
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.run_reconcile == 'true'
         run: python3 -m pip install -r tools/jq_reconcile/requirements.txt
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.run_reconcile == 'true'
         run: scripts/qa-check.sh reconcile
 
   rust-lint:
     name: rust-lint
     needs: [changes]
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.run_rust == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -210,7 +217,7 @@ jobs:
   rust-nextest:
     name: rust-test-${{ matrix.shard }}
     needs: [changes]
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.run_rust == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -278,8 +285,8 @@ jobs:
             echo "changes job did not succeed (result=${{ needs.changes.result }})" >&2
             exit 1
           fi
-          if [[ "${{ needs.changes.outputs.docs_only }}" == "true" ]]; then
-            echo "skipped (docs-only)"
+          if [[ "${{ needs.changes.outputs.run_rust }}" != "true" ]]; then
+            echo "skipped (no Rust-affecting changes; docs_only=${{ needs.changes.outputs.docs_only }})"
             exit 0
           fi
           echo "rust-lint=${{ needs.rust-lint.result }}"

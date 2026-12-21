@@ -2401,6 +2401,7 @@ dependencies = [
 name = "qsuite-factor"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "qsuite-core",
  "sha2",
  "toml",
@@ -2503,6 +2504,7 @@ dependencies = [
  "qsuite-core",
  "qsuite-data-engine",
  "qsuite-eval",
+ "qsuite-factor",
  "qsuite-factor-store",
  "qsuite-factor-types",
  "qsuite-llm-client",

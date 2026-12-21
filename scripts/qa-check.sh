@@ -90,8 +90,8 @@ run_guards() {
     echo "==> [guards] Checking architectural invariants"
     "$py" scripts/check-invariants.py
     "$py" -m unittest discover -s scripts -p 'test_invariants.py' -v
-    echo "==> [guards] Testing ShellCheck policy, deployment guards, Git hooks, PR risk gates, and Rust test shards"
-    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py scripts/test_pr_risk.py scripts/test_rust_shards.py -v
+    echo "==> [guards] Testing ShellCheck policy, deployment guards, Git hooks, PR risk gates, CI routing, and Rust test shards"
+    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py scripts/test_pr_risk.py scripts/test_ci_changes.py scripts/test_rust_shards.py -v
     run_ruff
 }
 

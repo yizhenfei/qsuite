@@ -43,6 +43,7 @@ ureq.workspace = true
 
 [dev-dependencies]
 qsuite-data-engine.workspace = true
+qsuite-factor.workspace = true
 qsuite-mining = { workspace = true, features = ["test-support"] }
 qsuite-research = { workspace = true, features = ["test-support"] }
 
