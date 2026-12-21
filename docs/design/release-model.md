@@ -296,7 +296,8 @@ flowchart TD
   1. **覆盖率趋势**：使用 `cargo llvm-cov` + `nextest`（遵循 `AGENTS.md` 目录约定，临时数据放 `/data/build/coverage`，报告归档 `/data/reports/qsuite`），重点跟踪核心引擎与新增改动覆盖率；
   2. **依赖安全与重复版本**：`cargo audit` / `cargo deny` 巡检漏洞与重复大版本；
   3. **Shell 严格审阅**：`scripts/qa-check.sh shell-review`（检查额外 masked returns 与 `set -e` 抑制项）；
-  4. **性能微基准跟踪**：关键因子算子与回测核心路径耗时回归监测。
+  4. **性能微基准跟踪**：关键因子算子与回测核心路径耗时回归监测；
+  5. **核心变异测试（`mutation-test`）**：通过 `cargo-mutants`（配置文件 `.cargo/mutants.toml`）定期巡检 `qsuite-pricing` 与 `qsuite-core` 核心定点/日期文件，当前处于非阻塞观测态；本地可通过 `./scripts/qa-check.sh mutants [base_ref]` 仅对当前分支改动执行差量变异测试。
 
 ---
 
