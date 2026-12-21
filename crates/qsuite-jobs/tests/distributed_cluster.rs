@@ -2480,3 +2480,209 @@ async fn sharded_combine_across_two_workers_matches_single_worker_bit_for_bit() 
     drop(w2);
     cluster.finish().await;
 }
+
+#[tokio::test]
+async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
+    use qsuite_factor_store::*;
+    use qsuite_factor_types::gru::{
+        BuiltinFeatureSet, DevicePreference, FeaturePreprocess, GruHyperParams, GruLoss,
+        GruTrainConfig, LabelMode, WindowMode,
+    };
+
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let w1 = cluster.remote("gru-shard-a", 4).await;
+    let m = &cluster.manager;
+    let store = m.factor_store();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+
+    let make_study = |name: &str| -> (StudyRecord, i64) {
+        let study = store
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name,
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "market",
+                exec_price: "open",
+                set_default: false,
+                segments: &[StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-12".into(),
+                    end_date: Some("2024-01-24".into()),
+                }],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorCombine,
+                        segment_seq: 1,
+                    },
+                ],
+            })
+            .unwrap();
+        let created = store
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    name: None,
+                    description: None,
+                    expr_toml: "[steps]\noutput = 'close'",
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+        let fs_input: CreateStudyFactorSetInput = serde_json::from_value(serde_json::json!({
+            "name": "gru-extra",
+            "factor_ids": [created.id],
+        }))
+        .unwrap();
+        let fs = store
+            .create_study_factor_set(Some(&study.id.to_string()), &fs_input)
+            .unwrap();
+        (study, fs.set.id)
+    };
+
+    let train_cfg = GruTrainConfig {
+        window_mode: WindowMode::Rolling,
+        train_window: 3,
+        valid_window: 0,
+        retrain_every: 1,
+        embargo_days: None,
+        label_horizon: 1,
+        label_mode: LabelMode::CsRank,
+        preprocess: FeaturePreprocess::CsZscore,
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        seq_len: 2,
+        min_valid_steps_ratio: 0.5,
+        sample_filter: None,
+        rank_within_filtered: None,
+        predict_scope: Default::default(),
+        gru: GruHyperParams {
+            hidden_size: 4,
+            num_layers: 1,
+            layer_norm: true,
+            dropout: 0.1,
+            loss: GruLoss::IcLoss,
+            epochs: 2,
+            early_stopping_patience: 2,
+            days_per_batch: 2,
+            seeds: vec![42, 43],
+            device: DevicePreference::Cpu,
+            ..Default::default()
+        },
+    };
+
+    let make_input = |fs_id: i64| -> qsuite_jobs::StartGruRun {
+        serde_json::from_value(serde_json::json!({
+            "mode": "train",
+            "train_config": train_cfg,
+            "factor_set_id": fs_id,
+            "device": "cpu",
+            "name": "gru_sharded_test",
+        }))
+        .unwrap()
+    };
+
+    let metrics = |run_id: i64| -> (String, Vec<Option<u64>>) {
+        let run = store.get_gru_mining_run(run_id).unwrap();
+        assert_eq!(
+            run.status,
+            GruMiningRunStatus::Completed,
+            "{:?}",
+            run.error_message
+        );
+        let attempts = store.list_gru_mining_attempts(run_id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        let fid = attempts[0].factor_id.expect("gru factor id");
+        let (model_sha, folds_json, row) = db
+            .query_row(
+                "SELECT g.model_blob_sha256, g.folds_json, e.ic_mean, e.rank_ic_mean, e.rank_ic_ir, e.excess_pnl, e.total_excess_return, e.ann_excess_return, e.ann_raw_return
+                 FROM factor_gru_specs g JOIN factor_evals e ON e.factor_id = g.factor_id WHERE g.factor_id=? LIMIT 1",
+                [fid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        vec![
+                            r.get::<_, Option<f64>>(2)?.map(f64::to_bits),
+                            r.get::<_, Option<f64>>(3)?.map(f64::to_bits),
+                            r.get::<_, Option<f64>>(4)?.map(f64::to_bits),
+                            Some(r.get::<_, f64>(5)?.to_bits()),
+                            Some(r.get::<_, f64>(6)?.to_bits()),
+                            Some(r.get::<_, f64>(7)?.to_bits()),
+                            Some(r.get::<_, f64>(8)?.to_bits()),
+                        ],
+                    ))
+                },
+            )
+            .unwrap();
+        let folds_val: serde_json::Value = serde_json::from_str(&folds_json).unwrap();
+        let fold_count = folds_val.as_array().map_or(0, Vec::len);
+        assert!(
+            fold_count >= 8,
+            "expected >= 8 folds to trigger GRU sharding, got {fold_count}: {folds_json}"
+        );
+        (model_sha, row)
+    };
+
+    let (s1, fs1) = make_study("gru-single-worker-sharded");
+    let r1 = m
+        .start_study_gru_combine(s1.name.clone(), make_input(fs1))
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(90),
+        wait(|| {
+            !matches!(
+                store.get_gru_mining_run(r1.id).unwrap().status,
+                GruMiningRunStatus::Queued | GruMiningRunStatus::Running
+            )
+        }),
+    )
+    .await
+    .unwrap();
+    let baseline = metrics(r1.id);
+
+    let w2 = cluster.remote("gru-shard-b", 4).await;
+    wait(|| m.cluster_status().workers.len() == 2).await;
+    let (s2, fs2) = make_study("gru-two-worker-sharded");
+    let r2 = m
+        .start_study_gru_combine(s2.name.clone(), make_input(fs2))
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(90),
+        wait(|| {
+            !matches!(
+                store.get_gru_mining_run(r2.id).unwrap().status,
+                GruMiningRunStatus::Queued | GruMiningRunStatus::Running
+            )
+        }),
+    )
+    .await
+    .unwrap();
+    let two_worker = metrics(r2.id);
+    assert_eq!(two_worker, baseline);
+    wait(|| {
+        let workers = m.cluster_status().workers;
+        workers.len() == 2 && workers.iter().all(|w| w.telemetry.memory_reserved_mb == 0)
+    })
+    .await;
+    drop(w1);
+    drop(w2);
+    cluster.finish().await;
+}

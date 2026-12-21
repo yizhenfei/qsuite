@@ -180,6 +180,11 @@ impl ComputeDemandSpec {
                 DevicePreference::Metal => Some(GruBackendCapability::Metal),
                 DevicePreference::Cpu | DevicePreference::Auto => None,
             },
+            ComputeRequest::RunGruShard(r) => match r.device_preference {
+                DevicePreference::Cuda => Some(GruBackendCapability::Cuda),
+                DevicePreference::Metal => Some(GruBackendCapability::Metal),
+                DevicePreference::Cpu | DevicePreference::Auto => None,
+            },
             _ => None,
         };
         let required_target_abi = match req {
@@ -284,7 +289,9 @@ pub struct ChunkExecStats {
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum ComputeKind {
+    PrepareGru,
     RunGruTrain,
+    FinalizeGru,
     EvalGru,
     PrepareCombine,
     RunCombine,
@@ -337,7 +344,9 @@ impl WorkerCapabilities {
     pub fn new(lightgbm_available: bool) -> Self {
         use ComputeKind::*;
         let mut compute_kinds = vec![
+            PrepareGru,
             RunGruTrain,
+            FinalizeGru,
             EvalGru,
             PrepareCuration,
             CurateInspect,
@@ -408,6 +417,11 @@ impl WorkerCapabilities {
                     DevicePreference::Cuda => self.gru_backend == GruBackendCapability::Cuda,
                     _ => true,
                 },
+                ComputeRequest::RunGruShard(r) => match r.device_preference {
+                    DevicePreference::Metal => self.gru_backend == GruBackendCapability::Metal,
+                    DevicePreference::Cuda => self.gru_backend == GruBackendCapability::Cuda,
+                    _ => true,
+                },
                 ComputeRequest::RunCryptoGru(r) => match r.device_preference {
                     DevicePreference::Metal => self.gru_backend == GruBackendCapability::Metal,
                     DevicePreference::Cuda => self.gru_backend == GruBackendCapability::Cuda,
@@ -438,7 +452,9 @@ impl ComputeRequest {
     }
     pub fn kind(&self) -> ComputeKind {
         match self {
-            Self::RunGruTrain(_) => ComputeKind::RunGruTrain,
+            Self::PrepareGru(_) => ComputeKind::PrepareGru,
+            Self::RunGruTrain(_) | Self::RunGruShard(_) => ComputeKind::RunGruTrain,
+            Self::FinalizeGru(_) => ComputeKind::FinalizeGru,
             Self::EvalGru(_) => ComputeKind::EvalGru,
             Self::PrepareCombine(_) => ComputeKind::PrepareCombine,
             Self::RunCombine(_) | Self::RunCombineShard(_) => ComputeKind::RunCombine,
@@ -549,6 +565,12 @@ impl ComputeRequest {
                     .unwrap_or(1)
                     .saturating_mul(seeds)
             }
+            Self::PrepareGru(_) | Self::FinalizeGru(_) => 1,
+            Self::RunGruShard(b) => b
+                .fold_end
+                .saturating_sub(b.fold_start)
+                .max(1)
+                .saturating_mul(b.gru_config.gru.seeds.len().max(1)),
             Self::RunGruTrain(b) => gru_training_units(&b.eval, &b.gru_config),
             Self::EvalLgbm(b) => b.fold_count.unwrap_or(1).max(1),
             Self::EvalGru(b) => match &b.task {
@@ -589,6 +611,12 @@ impl ComputeResponse {
             // omits the folds and Screened only returns matching history IDs.
             Self::LgbmEvaluated(_) | Self::EvalGru(_) => input_units as u64,
             Self::RunGruTrain(b) => b
+                .folds
+                .iter()
+                .map(|f| f.seeds.len().max(1))
+                .sum::<usize>()
+                .max(1) as u64,
+            Self::GruShardCompleted(b) => b
                 .folds
                 .iter()
                 .map(|f| f.seeds.len().max(1))
@@ -840,6 +868,73 @@ pub struct RunGruTrainResponse {
     pub blobs: Vec<u8>,
 }
 
+pub type PrepareGruRequest = RunGruTrainRequest;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepareGruOutput {
+    pub total_folds: usize,
+    pub obs_days: usize,
+    pub securities_count: usize,
+    pub feature_count: usize,
+    pub spec_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunGruShardRequest {
+    pub eval: EvalConfig,
+    pub gru_config: GruTrainConfig,
+    pub extra_factors: Vec<WireCombineInputFactor>,
+    pub device_preference: DevicePreference,
+    pub fold_start: usize,
+    pub fold_end: usize,
+    pub total_folds: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunGruShardOutput {
+    pub fold_start: usize,
+    pub fold_end: usize,
+    pub oos_row_start: usize,
+    pub oos_row_end: usize,
+    pub securities_count: usize,
+    pub oos_predicted_cells: usize,
+    pub spec_hash: String,
+    pub folds: Vec<GruFoldSummary>,
+    pub model_sha256: String,
+    pub model_blob: BlobRef,
+    pub signal_sha256: String,
+    pub signal_blob: BlobRef,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireGruShardPart {
+    pub fold_start: usize,
+    pub fold_end: usize,
+    pub oos_row_start: usize,
+    pub oos_row_end: usize,
+    pub securities_count: usize,
+    pub oos_predicted_cells: usize,
+    pub folds: Vec<GruFoldSummary>,
+    pub model_sha256: String,
+    pub model_blob: BlobRef,
+    pub signal_sha256: String,
+    pub signal_blob: BlobRef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinalizeGruRequest {
+    pub eval: EvalConfig,
+    pub gru_config: GruTrainConfig,
+    pub extra_factors: Vec<WireCombineInputFactor>,
+    pub device_preference: DevicePreference,
+    pub fingerprint: Option<FingerprintConfig>,
+    pub shards: Vec<WireGruShardPart>,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum GruReference {
     Cached(WireFingerprint),
@@ -901,7 +996,10 @@ pub enum EvalGruResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeRequest {
+    PrepareGru(PrepareGruRequest),
     RunGruTrain(RunGruTrainRequest),
+    RunGruShard(RunGruShardRequest),
+    FinalizeGru(FinalizeGruRequest),
     EvalGru(EvalGruRequest),
     PrepareCombine(PrepareCombineRequest),
     RunCombine(RunCombineRequest),
@@ -929,7 +1027,9 @@ pub enum ComputeRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeResponse {
+    GruPrepared(PrepareGruOutput),
     RunGruTrain(Box<RunGruTrainResponse>),
+    GruShardCompleted(Box<RunGruShardOutput>),
     EvalGru(Box<EvalGruResponse>),
     CombinePrepared(PrepareCombineOutput),
     CombineShardCompleted(Box<RunCombineShardOutput>),
@@ -1137,6 +1237,10 @@ impl MasterToWorker {
                 payload: ComputeRequest::FinalizeCombine(req),
                 ..
             } => Some(&mut req.blobs),
+            Self::Request {
+                payload: ComputeRequest::FinalizeGru(req),
+                ..
+            } => Some(&mut req.blobs),
             _ => None,
         }
     }
@@ -1162,6 +1266,7 @@ impl WorkerToMaster {
         {
             match response {
                 ComputeResponse::RunGruTrain(o) => Some(&mut o.blobs),
+                ComputeResponse::GruShardCompleted(o) => Some(&mut o.blobs),
                 ComputeResponse::CombineShardCompleted(o) => Some(&mut o.blobs),
                 ComputeResponse::CombineCompleted(o) => Some(&mut o.blobs),
                 ComputeResponse::BacktestCompleted(out) => Some(&mut out.archive),
@@ -1941,6 +2046,155 @@ fn seeds_use_binary_attachment() {
         panic!()
     };
     assert_eq!(out.blobs, blobs);
+}
+
+#[test]
+fn gru_shard_messages_round_trip_with_binary_attachments() {
+    let eval = EvalConfig::new("2024-01-02".parse().unwrap());
+    let prep = MasterToWorker::Request {
+        req_id: 1,
+        manifest_id: None,
+        estimated_core_secs: None,
+        payload: ComputeRequest::PrepareGru(PrepareGruRequest {
+            eval: eval.clone(),
+            gru_config: Default::default(),
+            extra_factors: vec![],
+            device_preference: DevicePreference::Cpu,
+            fingerprint: None,
+        }),
+    };
+    let MasterToWorker::Request {
+        payload: ComputeRequest::PrepareGru(_),
+        ..
+    } = MasterToWorker::decode(&prep.encode().unwrap()).unwrap()
+    else {
+        panic!("expected PrepareGru");
+    };
+
+    let prep_out = WorkerToMaster::Response {
+        req_id: 1,
+        result: Ok(ComputeResponse::GruPrepared(PrepareGruOutput {
+            total_folds: 11,
+            obs_days: 220,
+            securities_count: 2700,
+            feature_count: 23,
+            spec_hash: "abc".into(),
+        })),
+        stats: Default::default(),
+        telemetry: Default::default(),
+    };
+    let WorkerToMaster::Response {
+        result: Ok(ComputeResponse::GruPrepared(p)),
+        ..
+    } = WorkerToMaster::decode(&prep_out.encode().unwrap()).unwrap()
+    else {
+        panic!("expected GruPrepared");
+    };
+    assert_eq!(p.total_folds, 11);
+
+    let shard_req = MasterToWorker::Request {
+        req_id: 2,
+        manifest_id: None,
+        estimated_core_secs: None,
+        payload: ComputeRequest::RunGruShard(RunGruShardRequest {
+            eval: eval.clone(),
+            gru_config: Default::default(),
+            extra_factors: vec![],
+            device_preference: DevicePreference::Cpu,
+            fold_start: 0,
+            fold_end: 4,
+            total_folds: 11,
+        }),
+    };
+    let MasterToWorker::Request {
+        payload: ComputeRequest::RunGruShard(sr),
+        ..
+    } = MasterToWorker::decode(&shard_req.encode().unwrap()).unwrap()
+    else {
+        panic!("expected RunGruShard");
+    };
+    assert_eq!((sr.fold_start, sr.fold_end, sr.total_folds), (0, 4, 11));
+
+    let model_bytes = b"gru-model".to_vec();
+    let signal_bytes = b"gru-sig".to_vec();
+    let model_sha = crate::sha256_hex(&model_bytes);
+    let signal_sha = crate::sha256_hex(&signal_bytes);
+    let mut blobs = model_bytes.clone();
+    blobs.extend_from_slice(&signal_bytes);
+    let model_blob = BlobRef {
+        offset: 0,
+        len: model_bytes.len() as u32,
+    };
+    let signal_blob = BlobRef {
+        offset: model_bytes.len() as u32,
+        len: signal_bytes.len() as u32,
+    };
+
+    let shard_out = WorkerToMaster::Response {
+        req_id: 2,
+        result: Ok(ComputeResponse::GruShardCompleted(Box::new(
+            RunGruShardOutput {
+                fold_start: 0,
+                fold_end: 4,
+                oos_row_start: 0,
+                oos_row_end: 80,
+                securities_count: 10,
+                oos_predicted_cells: 800,
+                spec_hash: "abc".into(),
+                folds: vec![],
+                model_sha256: model_sha.clone(),
+                model_blob,
+                signal_sha256: signal_sha.clone(),
+                signal_blob,
+                blobs: blobs.clone(),
+            },
+        ))),
+        stats: Default::default(),
+        telemetry: Default::default(),
+    };
+    let WorkerToMaster::Response {
+        result: Ok(ComputeResponse::GruShardCompleted(so)),
+        ..
+    } = WorkerToMaster::decode(&shard_out.encode().unwrap()).unwrap()
+    else {
+        panic!("expected GruShardCompleted");
+    };
+    assert_eq!(so.blobs, blobs);
+
+    let fin_req = MasterToWorker::Request {
+        req_id: 3,
+        manifest_id: None,
+        estimated_core_secs: None,
+        payload: ComputeRequest::FinalizeGru(FinalizeGruRequest {
+            eval,
+            gru_config: Default::default(),
+            extra_factors: vec![],
+            device_preference: DevicePreference::Cpu,
+            fingerprint: None,
+            shards: vec![WireGruShardPart {
+                fold_start: 0,
+                fold_end: 4,
+                oos_row_start: 0,
+                oos_row_end: 80,
+                securities_count: 10,
+                oos_predicted_cells: 800,
+                folds: vec![],
+                model_sha256: model_sha,
+                model_blob,
+                signal_sha256: signal_sha,
+                signal_blob,
+            }],
+            blobs: blobs.clone(),
+        }),
+    };
+    let MasterToWorker::Request {
+        payload: ComputeRequest::FinalizeGru(fr),
+        ..
+    } = MasterToWorker::decode(&fin_req.encode().unwrap()).unwrap()
+    else {
+        panic!("expected FinalizeGru");
+    };
+    assert_eq!(fr.blobs, blobs);
 }
 
 #[test]

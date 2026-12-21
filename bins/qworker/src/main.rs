@@ -703,6 +703,20 @@ async fn session(
                                         worker.kernel.num_threads().max(1)
                                     }
                                 }
+                                ComputeRequest::RunGruShard(r) => {
+                                    use qsuite_factor_types::gru::DevicePreference;
+                                    let gpu = matches!(
+                                        r.device_preference,
+                                        DevicePreference::Cuda | DevicePreference::Metal
+                                    ) || (r.device_preference == DevicePreference::Auto
+                                        && worker.capabilities.gru_backend
+                                            != GruBackendCapability::Cpu);
+                                    if gpu {
+                                        1
+                                    } else {
+                                        worker.kernel.num_threads().max(1)
+                                    }
+                                }
                                 ComputeRequest::RunCryptoGru(r) => {
                                     use qsuite_factor_types::gru::DevicePreference;
                                     let gpu = matches!(

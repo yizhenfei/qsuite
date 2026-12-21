@@ -316,6 +316,134 @@ pub fn run_gru_train_cancellable_with_progress(
     )
 }
 
+#[derive(Debug, Clone)]
+pub struct GruScheduleInfo {
+    pub total_folds: usize,
+    pub obs_days: usize,
+    pub securities_count: usize,
+    pub feature_count: usize,
+    pub spec_hash: String,
+}
+
+#[derive(Debug)]
+pub struct GruShardOutput {
+    pub fold_start: usize,
+    pub fold_end: usize,
+    pub oos_row_start: usize,
+    pub oos_row_end: usize,
+    pub securities_count: usize,
+    pub oos_predicted_cells: usize,
+    pub spec_hash: String,
+    pub folds: Vec<GruFoldSummary>,
+    pub fold_models: Vec<GruModelEntry>,
+    pub oos_signals_slice: Vec<f64>,
+}
+
+#[derive(Debug)]
+pub struct GruShardFinalInput {
+    pub fold_start: usize,
+    pub fold_end: usize,
+    pub oos_row_start: usize,
+    pub oos_row_end: usize,
+    pub securities_count: usize,
+    pub oos_predicted_cells: usize,
+    pub folds: Vec<GruFoldSummary>,
+    pub fold_models: Vec<GruModelEntry>,
+    pub oos_signals_slice: Vec<f64>,
+}
+
+fn validate_cross_sectional_gru_config(config: &GruTrainConfig) -> Result<(), GruError> {
+    if config.gru.loss == GruLoss::NetSharpe
+        || config.label_mode == LabelMode::VolScaledReturn
+        || config.preprocess == crate::FeaturePreprocess::TsZscore
+    {
+        return Err(GruError::InvalidConfig(
+            "net_sharpe, vol_scaled_return, and ts_zscore require crypto GRU (train_crypto_gru)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn builtin_feature_count(set: crate::BuiltinFeatureSet) -> usize {
+    match set {
+        crate::BuiltinFeatureSet::None => 0,
+        crate::BuiltinFeatureSet::OhlcvBasic => crate::features::OHLCV_BASIC_FEATURES.len(),
+        crate::BuiltinFeatureSet::PriceVolumeStd => {
+            crate::features::OHLCV_BASIC_FEATURES.len()
+                + crate::features::PRICE_VOLUME_EXTRA_FEATURES.len()
+        }
+    }
+}
+
+fn compute_spec_hash(
+    ctx: &EvalContext,
+    extras: &[CheckedFactor],
+    eval_config: &EvalConfig,
+    config: &GruTrainConfig,
+) -> Result<String, GruError> {
+    Ok(config.spec_hash(
+        &extras
+            .iter()
+            .map(|extra| extra.expr_hash.as_str())
+            .collect::<Vec<_>>(),
+        eval_config,
+        *ctx.eval_dates()
+            .last()
+            .ok_or_else(|| GruError::Data("no evaluation dates".into()))?,
+        ctx.panel().latest_trade_date(),
+        ctx.0.manifest_id.as_str(),
+    )?)
+}
+
+pub fn prepare_gru_schedule(
+    engine: &mut DataEngine,
+    extra_factors: &[FactorSpec],
+    eval_config: &EvalConfig,
+    config: &GruTrainConfig,
+    stop: &AtomicBool,
+) -> Result<GruScheduleInfo, GruError> {
+    check_stop(stop)?;
+    validate_cross_sectional_gru_config(config)?;
+    let extras = check_extras(extra_factors)?;
+    let warmup = total_warmup(config, &extras)?;
+    let mut request = eval_config.data_request(warmup, qsuite_factor::FieldSet::new())?;
+    request
+        .sim_context
+        .as_mut()
+        .expect("evaluation request")
+        .history_days = Some(config.required_history_days());
+    let ctx = EvalContext(engine.prepare(&request)?);
+    check_stop(stop)?;
+    let panel = ctx.panel();
+    let oos_start = panel.eval_start_idx;
+    if oos_start < warmup {
+        return Err(GruError::InsufficientHistory {
+            required: warmup,
+            available: oos_start,
+        });
+    }
+    let securities_count = panel.securities.len();
+    let obs_days = ctx.obs_dates().len();
+    if securities_count == 0 || obs_days == 0 {
+        return Err(GruError::Data(
+            "GRU training needs securities and observation dates".into(),
+        ));
+    }
+    let history = config.required_history_days();
+    let common = config.walk_forward();
+    let total_folds = schedule(history..history + obs_days, &common).count();
+    let spec_hash = compute_spec_hash(&ctx, &extras, eval_config, config)?;
+    let feature_count = builtin_feature_count(config.feature_set) + extras.len();
+    Ok(GruScheduleInfo {
+        total_folds,
+        obs_days,
+        securities_count,
+        feature_count,
+        spec_hash,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_gru_train_with_options(
     engine: &mut DataEngine,
@@ -328,15 +456,7 @@ pub fn run_gru_train_with_options(
     on_progress: Option<&mut dyn FnMut(GruTrainProgress)>,
 ) -> Result<GruTrainOutput, GruError> {
     check_stop(stop)?;
-    if config.gru.loss == GruLoss::NetSharpe
-        || config.label_mode == LabelMode::VolScaledReturn
-        || config.preprocess == crate::FeaturePreprocess::TsZscore
-    {
-        return Err(GruError::InvalidConfig(
-            "net_sharpe, vol_scaled_return, and ts_zscore require crypto GRU (train_crypto_gru)"
-                .into(),
-        ));
-    }
+    validate_cross_sectional_gru_config(config)?;
     let extras = check_extras(extra_factors)?;
     let warmup = total_warmup(config, &extras)?;
     let mut emitter = ProgressEmitter::new(on_progress);
@@ -375,6 +495,181 @@ pub fn run_gru_train_with_options(
         stop,
         &mut emitter,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_gru_shard_with_options(
+    engine: &mut DataEngine,
+    extra_factors: &[FactorSpec],
+    eval_config: &EvalConfig,
+    config: &GruTrainConfig,
+    fold_range: Range<usize>,
+    total_folds: usize,
+    options: GruRuntimeOptions,
+    stop: &AtomicBool,
+    on_progress: Option<&mut dyn FnMut(GruTrainProgress)>,
+) -> Result<GruShardOutput, GruError> {
+    check_stop(stop)?;
+    validate_cross_sectional_gru_config(config)?;
+    let extras = check_extras(extra_factors)?;
+    let warmup = total_warmup(config, &extras)?;
+    let mut emitter = ProgressEmitter::new(on_progress);
+    let mut request =
+        eval_config.data_request(warmup, feature_fields(config.feature_set, &extras))?;
+    request
+        .sim_context
+        .as_mut()
+        .expect("evaluation request")
+        .history_days = Some(config.required_history_days());
+    let ctx = EvalContext(engine.prepare(&request)?);
+    let panel = ctx.panel();
+    let oos_start = panel.eval_start_idx;
+    if oos_start < warmup {
+        return Err(GruError::InsufficientHistory {
+            required: warmup,
+            available: oos_start,
+        });
+    }
+    let history = config.required_history_days();
+    let common = config.walk_forward();
+    let sched_len = schedule(history..history + ctx.obs_dates().len(), &common).count();
+    if sched_len != total_folds {
+        return Err(GruError::Data(format!(
+            "GRU shard total_folds mismatch: expected {total_folds}, got {sched_len}"
+        )));
+    }
+    run_fold_range(
+        &ctx,
+        &extras,
+        eval_config,
+        config,
+        warmup,
+        fold_range,
+        options,
+        stop,
+        &mut emitter,
+    )
+}
+
+pub fn finalize_gru_shards(
+    engine: &mut DataEngine,
+    extra_factors: &[FactorSpec],
+    eval_config: &EvalConfig,
+    config: &GruTrainConfig,
+    fingerprint: Option<&FingerprintConfig>,
+    mut shards: Vec<GruShardFinalInput>,
+    stop: &AtomicBool,
+) -> Result<GruTrainOutput, GruError> {
+    check_stop(stop)?;
+    validate_cross_sectional_gru_config(config)?;
+    if shards.is_empty() {
+        return Err(GruError::Data("no GRU shards provided".into()));
+    }
+    let extras = check_extras(extra_factors)?;
+    let warmup = total_warmup(config, &extras)?;
+    let mut request = eval_config.data_request(warmup, qsuite_factor::FieldSet::new())?;
+    request
+        .sim_context
+        .as_mut()
+        .expect("evaluation request")
+        .history_days = Some(config.required_history_days());
+    let ctx = EvalContext(engine.prepare(&request)?);
+    check_stop(stop)?;
+    let panel = ctx.panel();
+    let oos_start = panel.eval_start_idx;
+    if oos_start < warmup {
+        return Err(GruError::InsufficientHistory {
+            required: warmup,
+            available: oos_start,
+        });
+    }
+    let n = panel.securities.len();
+    let obs_days = ctx.obs_dates().len();
+    if n == 0 || obs_days == 0 {
+        return Err(GruError::Data(
+            "GRU finalize needs securities and observation dates".into(),
+        ));
+    }
+    let history = config.required_history_days();
+    let common = config.walk_forward();
+    let sched: Vec<_> = schedule(history..history + obs_days, &common).collect();
+    let expected_total_folds = sched.len();
+    let seeds_len = config.gru.seeds.len();
+    let inference_warmup = gru_inference_warmup(config, extras.iter().map(|e| e.warmup_days));
+    let spec_hash = compute_spec_hash(&ctx, &extras, eval_config, config)?;
+
+    shards.sort_by_key(|s| s.fold_start);
+    let mut oos_signals = vec![f64::NAN; obs_days * n];
+    let mut folds = Vec::with_capacity(expected_total_folds);
+    let mut fold_models = Vec::with_capacity(expected_total_folds.saturating_mul(seeds_len));
+    let mut oos_predicted_cells = 0usize;
+    let mut next_fold = 0usize;
+
+    for shard in shards {
+        check_stop(stop)?;
+        if shard.fold_start != next_fold
+            || shard.fold_end <= shard.fold_start
+            || shard.fold_end > expected_total_folds
+        {
+            return Err(GruError::Data(format!(
+                "GRU shard coverage mismatch at fold {next_fold}: got {}..{}",
+                shard.fold_start, shard.fold_end
+            )));
+        }
+        let fold_count = shard.fold_end - shard.fold_start;
+        let expected_row_start = sched[shard.fold_start].pred.start - history;
+        let expected_row_end = sched[shard.fold_end - 1].pred.end - history;
+        let expected_len = expected_row_end
+            .checked_sub(expected_row_start)
+            .and_then(|rows| rows.checked_mul(n))
+            .ok_or_else(|| GruError::Data("GRU shard signal size overflow".into()))?;
+        if shard.securities_count != n
+            || shard.oos_row_start != expected_row_start
+            || shard.oos_row_end != expected_row_end
+            || shard.oos_signals_slice.len() != expected_len
+            || shard.folds.len() != fold_count
+            || shard.fold_models.len() != fold_count.saturating_mul(seeds_len)
+        {
+            return Err(GruError::Data(format!(
+                "GRU shard {}..{} metadata or payload mismatch",
+                shard.fold_start, shard.fold_end
+            )));
+        }
+        for (offset, fold) in shard.folds.iter().enumerate() {
+            if fold.fold_index != shard.fold_start + offset {
+                return Err(GruError::Data(format!(
+                    "GRU shard fold index mismatch: expected {}, got {}",
+                    shard.fold_start + offset,
+                    fold.fold_index
+                )));
+            }
+        }
+        let target_start = shard.oos_row_start * n;
+        oos_signals[target_start..target_start + expected_len]
+            .copy_from_slice(&shard.oos_signals_slice);
+        oos_predicted_cells = oos_predicted_cells.saturating_add(shard.oos_predicted_cells);
+        folds.extend(shard.folds);
+        fold_models.extend(shard.fold_models);
+        next_fold = shard.fold_end;
+    }
+    if next_fold != expected_total_folds {
+        return Err(GruError::Data(format!(
+            "GRU shard coverage incomplete: got {next_fold}/{expected_total_folds} folds"
+        )));
+    }
+    let eval =
+        ctx.evaluate_signal_matrix(&oos_signals, &spec_hash, inference_warmup, eval_config)?;
+    Ok(GruTrainOutput {
+        fingerprint: fingerprint
+            .map(|fp| ctx.fingerprint_from_signal(&oos_signals, inference_warmup, eval_config, fp))
+            .transpose()?,
+        oos_signals,
+        eval,
+        folds,
+        fold_models,
+        oos_predicted_cells,
+        spec_hash,
+    })
 }
 
 struct FoldWork {
@@ -688,6 +983,77 @@ fn train_checked(
     stop: &AtomicBool,
     emitter: &mut ProgressEmitter<'_>,
 ) -> Result<GruTrainOutput, GruError> {
+    let history = config.required_history_days();
+    let common = config.walk_forward();
+    let folds_total = schedule(history..history + ctx.obs_dates().len(), &common).count();
+    let inference_warmup = gru_inference_warmup(config, extras.iter().map(|e| e.warmup_days));
+    let shard = run_fold_range(
+        ctx,
+        extras,
+        eval_config,
+        config,
+        warmup,
+        0..folds_total,
+        options,
+        stop,
+        emitter,
+    )?;
+    let seeds_total = config.gru.seeds.len();
+    let total_fold_seeds = folds_total.saturating_mul(seeds_total);
+    emitter.emit(
+        GruTrainProgress {
+            phase: GruTrainPhase::Evaluating,
+            fold_index: folds_total,
+            folds_total,
+            seed_index: seeds_total,
+            seeds_total,
+            seed: config.gru.seeds.last().copied().unwrap_or(0),
+            epoch: 0,
+            epochs_total: config.gru.epochs,
+            completed_fold_seeds: total_fold_seeds,
+            total_fold_seeds,
+            fraction: 1.0,
+        },
+        true,
+    );
+    let eval = ctx.evaluate_signal_matrix(
+        &shard.oos_signals_slice,
+        &shard.spec_hash,
+        inference_warmup,
+        eval_config,
+    )?;
+    Ok(GruTrainOutput {
+        fingerprint: fingerprint
+            .map(|fp| {
+                ctx.fingerprint_from_signal(
+                    &shard.oos_signals_slice,
+                    inference_warmup,
+                    eval_config,
+                    fp,
+                )
+            })
+            .transpose()?,
+        oos_signals: shard.oos_signals_slice,
+        eval,
+        folds: shard.folds,
+        fold_models: shard.fold_models,
+        oos_predicted_cells: shard.oos_predicted_cells,
+        spec_hash: shard.spec_hash,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fold_range(
+    ctx: &EvalContext,
+    extras: &[CheckedFactor],
+    eval_config: &EvalConfig,
+    config: &GruTrainConfig,
+    warmup: usize,
+    fold_range: Range<usize>,
+    options: GruRuntimeOptions,
+    stop: &AtomicBool,
+    emitter: &mut ProgressEmitter<'_>,
+) -> Result<GruShardOutput, GruError> {
     let panel = ctx.panel();
     let oos_start = panel.eval_start_idx;
     if oos_start < warmup {
@@ -705,24 +1071,28 @@ fn train_checked(
     let history = config.required_history_days();
     let feature_start = oos_start - history;
     let dates = &ctx.dates()[feature_start..];
-    let spec_hash = config.spec_hash(
-        &extras
-            .iter()
-            .map(|extra| extra.expr_hash.as_str())
-            .collect::<Vec<_>>(),
-        eval_config,
-        *ctx.eval_dates()
-            .last()
-            .ok_or_else(|| GruError::Data("no evaluation dates".into()))?,
-        panel.latest_trade_date(),
-        ctx.0.manifest_id.as_str(),
-    )?;
+    let spec_hash = compute_spec_hash(ctx, extras, eval_config, config)?;
+    let common = config.walk_forward();
+    let schedule: Vec<_> = schedule(history..history + ctx.obs_dates().len(), &common).collect();
+    if fold_range.start >= fold_range.end || fold_range.end > schedule.len() {
+        return Err(GruError::InvalidConfig(format!(
+            "invalid GRU fold range {}..{} for {} total folds",
+            fold_range.start,
+            fold_range.end,
+            schedule.len()
+        )));
+    }
+    let folds_in_range = fold_range.len();
+    let oos_row_start = schedule[fold_range.start].pred.start - history;
+    let oos_row_end = schedule[fold_range.end - 1].pred.end - history;
+    let seq_lookback = config.seq_len.saturating_sub(1);
+    let first_fold = &schedule[fold_range.start];
+    let min_train_row = (feature_start + first_fold.train.start).saturating_sub(seq_lookback);
+    let min_pred_row = (feature_start + first_fold.pred.start).saturating_sub(seq_lookback);
+
     let device = resolve_device(config.gru.device)?;
     let is_cpu = matches!(device, Device::Cpu);
     let pool = ctx.sample_pool(config.walk_forward().sampling(), true)?;
-    let mut train_window =
-        RollingFeatureWindow::new(panel, ctx.mask(), extras, config, 0, pool.as_ref())?;
-    let inference_warmup = gru_inference_warmup(config, extras.iter().map(|e| e.warmup_days));
     let first_obs_idx = ctx
         .obs_dates()
         .first()
@@ -731,24 +1101,55 @@ fn train_checked(
     let oos_feature_start = first_obs_idx
         .min(oos_start)
         .saturating_sub(config.seq_len.saturating_sub(1));
-    let needs_oos_window = oos_feature_start > 0 && train_window.any_depends_on_start();
+    let any_depends_on_start = {
+        let probe = RollingFeatureWindow::new_for_range(
+            panel,
+            ctx.mask(),
+            extras,
+            config,
+            0,
+            0,
+            pool.as_ref(),
+            stop,
+        )?;
+        probe.any_depends_on_start()
+    };
+    let needs_oos_window = oos_feature_start > 0 && any_depends_on_start;
+    let train_start_row = if needs_oos_window {
+        min_train_row
+    } else {
+        min_train_row.min(min_pred_row)
+    };
+    let mut train_window = RollingFeatureWindow::new_for_range(
+        panel,
+        ctx.mask(),
+        extras,
+        config,
+        0,
+        train_start_row,
+        pool.as_ref(),
+        stop,
+    )?;
     let mut oos_window = needs_oos_window
         .then(|| {
-            RollingFeatureWindow::new(
+            RollingFeatureWindow::new_for_range(
                 panel,
                 ctx.mask(),
                 extras,
                 config,
                 oos_feature_start,
+                min_pred_row.max(oos_feature_start),
                 pool.as_ref(),
+                stop,
             )
         })
         .transpose()?;
 
     let filtered = pool.is_some();
     let label_rows = panel.rows() - feature_start;
+    let first_label_row = first_fold.train.start;
     let mut members = vec![false; label_rows * n];
-    for row in 0..label_rows {
+    for row in first_label_row..label_rows {
         fill_base_investable_row(
             panel,
             ctx.mask(),
@@ -762,20 +1163,16 @@ fn train_checked(
     } else {
         Vec::new()
     };
-    let mut labels_built_until = 0usize;
+    let mut labels_built_until = first_label_row;
     let mut label_section = Vec::with_capacity(n);
     let max_label_row = (ctx.price_history.len() / n).saturating_sub(1 + config.label_horizon);
     let mut eligible_buf = if filtered { vec![false; n] } else { Vec::new() };
-    let mut oos_signals = vec![f64::NAN; ctx.obs_dates().len() * n];
+    let mut oos_signals_slice = vec![f64::NAN; (oos_row_end - oos_row_start) * n];
     let mut oos_predicted_cells = 0;
-    let mut folds = Vec::new();
-    let mut fold_models = Vec::new();
-    let common = config.walk_forward();
-    let schedule: Vec<_> = schedule(history..history + ctx.obs_dates().len(), &common).collect();
-    let folds_total = schedule.len();
+    let mut folds = Vec::with_capacity(folds_in_range);
+    let mut fold_models = Vec::with_capacity(folds_in_range * config.gru.seeds.len());
     let seeds_total = config.gru.seeds.len();
-    let total_fold_seeds = folds_total.saturating_mul(seeds_total);
-    let seq_lookback = config.seq_len.saturating_sub(1);
+    let total_fold_seeds = folds_in_range.saturating_mul(seeds_total);
     let feature_count = train_window.feature_count();
 
     let physical_cores = qsuite_combine::detect_physical_cores();
@@ -785,7 +1182,7 @@ fn train_checked(
         is_cpu,
         effective_threads,
         physical_cores,
-        folds_total,
+        folds_in_range,
         seeds_total,
         est_fold_bytes,
         options.train_memory_budget_bytes,
@@ -803,8 +1200,8 @@ fn train_checked(
     let abort = AtomicBool::new(false);
 
     let mut commit_output = |out: FoldOutput| {
-        let target_start = out.pred_day_start * n;
-        oos_signals[target_start..target_start + out.pred_rows.len()]
+        let target_start = (out.pred_day_start - oos_row_start) * n;
+        oos_signals_slice[target_start..target_start + out.pred_rows.len()]
             .copy_from_slice(&out.pred_rows);
         oos_predicted_cells += out.pred_samples;
         folds.push(out.summary);
@@ -894,7 +1291,9 @@ fn train_checked(
                 &usable,
             )
         });
-        if let Some(next_fold) = schedule.get(fold_index + 1) {
+        if fold_index + 1 < fold_range.end
+            && let Some(next_fold) = schedule.get(fold_index + 1)
+        {
             let next_train_keep =
                 (feature_start + next_fold.train.start).saturating_sub(seq_lookback);
             let next_pred_keep =
@@ -924,7 +1323,7 @@ fn train_checked(
     };
 
     if fold_concurrency <= 1 && seed_concurrency <= 1 {
-        for fold_index in 0..folds_total {
+        for fold_index in fold_range.clone() {
             check_stop(stop)?;
             let work = build_next_fold(fold_index)?;
             let out = execute_fold_work(
@@ -933,7 +1332,7 @@ fn train_checked(
                 feature_count,
                 n,
                 &device,
-                folds_total,
+                folds_in_range,
                 total_fold_seeds,
                 1,
                 &completed,
@@ -948,7 +1347,7 @@ fn train_checked(
         let worker_count = fold_concurrency.max(1);
         let mut first_err: Option<GruError> = None;
         let mut pending = BTreeMap::<usize, FoldOutput>::new();
-        let mut next_commit = 0usize;
+        let mut next_commit = fold_range.start;
         let mut record_err = |err: GruError| {
             abort.store(true, Ordering::Release);
             if first_err.is_none()
@@ -985,7 +1384,7 @@ fn train_checked(
                             feature_count,
                             n,
                             device,
-                            folds_total,
+                            folds_in_range,
                             total_fold_seeds,
                             seed_concurrency,
                             completed,
@@ -1006,7 +1405,7 @@ fn train_checked(
             drop(msg_tx);
 
             let mut in_flight = 0usize;
-            for fold_index in 0..folds_total {
+            for fold_index in fold_range.clone() {
                 while let Ok(msg) = msg_rx.try_recv() {
                     match msg {
                         FoldMsg::Progress(p, force) => emitter.emit(p, force),
@@ -1103,34 +1502,17 @@ fn train_checked(
         }
     }
 
-    emitter.emit(
-        GruTrainProgress {
-            phase: GruTrainPhase::Evaluating,
-            fold_index: folds_total,
-            folds_total,
-            seed_index: seeds_total,
-            seeds_total,
-            seed: config.gru.seeds.last().copied().unwrap_or(0),
-            epoch: 0,
-            epochs_total: config.gru.epochs,
-            completed_fold_seeds: total_fold_seeds,
-            total_fold_seeds,
-            fraction: 1.0,
-        },
-        true,
-    );
-    let eval =
-        ctx.evaluate_signal_matrix(&oos_signals, &spec_hash, inference_warmup, eval_config)?;
-    Ok(GruTrainOutput {
-        fingerprint: fingerprint
-            .map(|fp| ctx.fingerprint_from_signal(&oos_signals, inference_warmup, eval_config, fp))
-            .transpose()?,
-        oos_signals,
-        eval,
-        folds,
-        fold_models,
+    Ok(GruShardOutput {
+        fold_start: fold_range.start,
+        fold_end: fold_range.end,
+        oos_row_start,
+        oos_row_end,
+        securities_count: n,
         oos_predicted_cells,
         spec_hash,
+        folds,
+        fold_models,
+        oos_signals_slice,
     })
 }
 

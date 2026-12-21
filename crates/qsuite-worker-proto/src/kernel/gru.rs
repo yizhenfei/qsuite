@@ -1,10 +1,13 @@
 use super::*;
-use qsuite_combine::{predict_on_view_with_runtime, signal_matrix};
+use qsuite_combine::{
+    decode_signals_blob, encode_signals_blob, predict_on_view_with_runtime, signal_matrix,
+};
 use qsuite_eval::{DedupRankPanel, coarse_screen};
 use qsuite_gru::{
-    DevicePreference, GruError, GruRuntimeOptions, GruTrainPhase, decode_gru_models_blob,
-    encode_gru_models_blob, gru_inference_warmup, is_cpu_device, predict_gru_signals_cancellable,
-    run_gru_train_with_options,
+    DevicePreference, GruError, GruRuntimeOptions, GruShardFinalInput, GruTrainConfig,
+    GruTrainOutput, GruTrainPhase, decode_gru_models_blob, encode_gru_models_blob,
+    finalize_gru_shards, gru_inference_warmup, is_cpu_device, predict_gru_signals_cancellable,
+    prepare_gru_schedule, run_gru_shard_with_options, run_gru_train_with_options,
 };
 
 fn emit_progress(
@@ -204,26 +207,93 @@ impl KernelSession<'_> {
         }
     }
 
-    pub(super) fn run_gru_train(
+    fn validate_gru_models_blob(
+        gru_config: &GruTrainConfig,
+        extra_factors: &[WireCombineInputFactor],
+        fold_models: &[qsuite_gru::GruModelEntry],
+    ) -> Result<Vec<u8>, ProtoError> {
+        let extra_checked = parse_inputs(extra_factors)?
+            .iter()
+            .map(check_factor)
+            .collect::<Result<Vec<_>, _>>()?;
+        let feature_count = match gru_config.feature_set {
+            qsuite_gru::BuiltinFeatureSet::None => 0,
+            qsuite_gru::BuiltinFeatureSet::OhlcvBasic => {
+                qsuite_gru::features::OHLCV_BASIC_FEATURES.len()
+            }
+            qsuite_gru::BuiltinFeatureSet::PriceVolumeStd => {
+                qsuite_gru::features::OHLCV_BASIC_FEATURES.len()
+                    + qsuite_gru::features::PRICE_VOLUME_EXTRA_FEATURES.len()
+            }
+        } + extra_checked.len();
+        let cpu_dev = qsuite_gru::resolve_device(DevicePreference::Cpu)?;
+        for model in fold_models {
+            if model.safetensors_bytes.is_empty() {
+                return Err(ProtoError::Invalid("empty trained GRU weights"));
+            }
+            qsuite_gru::GruModel::from_bytes(
+                feature_count,
+                &gru_config.gru,
+                &model.safetensors_bytes,
+                &cpu_dev,
+            )?;
+        }
+        let blobs = encode_gru_models_blob(fold_models).map_err(GruError::from)?;
+        let decoded_check = decode_gru_models_blob(&blobs).map_err(GruError::from)?;
+        if decoded_check.len() != fold_models.len() {
+            return Err(ProtoError::Invalid("GRU model round-trip count mismatch"));
+        }
+        Ok(blobs)
+    }
+
+    fn package_gru_train_response(
         &mut self,
-        mut req: RunGruTrainRequest,
+        eval: &EvalConfig,
+        gru_config: &GruTrainConfig,
+        extra_factors: &[WireCombineInputFactor],
+        fingerprint: Option<FingerprintConfig>,
+        out: GruTrainOutput,
         stop: &AtomicBool,
-        mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<RunGruTrainResponse, ProtoError> {
-        req.gru_config.gru.device = req.device_preference;
-        let is_cpu = is_cpu_device(req.device_preference)?;
-        let desired = if is_cpu {
-            self.pool.num_threads().max(1)
-        } else {
-            1
+        let mut blobs =
+            Self::validate_gru_models_blob(gru_config, extra_factors, &out.fold_models)?;
+        let model_sha256 = sha256_hex(&blobs);
+        let model_blob = BlobRef {
+            offset: 0,
+            len: blobs.len().try_into().map_err(|_| ProtoError::TooLarge)?,
         };
-        let lease = self.lease_external(desired, stop)?;
-        let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
-        let options = self.gru_runtime_options(leased_threads);
-        let mut forward = |p: qsuite_gru::GruTrainProgress| match p.phase {
+        let fingerprint = if let Some(fp) = fingerprint {
+            let mut canonical = self.data.fork_admitted_session();
+            let base = EvalContext::load(&mut canonical, eval, 0)?;
+            let view = self
+                .data
+                .resident_view()
+                .ok_or(ProtoError::Invalid("missing GRU training view"))?;
+            let values = qsuite_eval::aligned_signals(view, base.0, &out.oos_signals)?;
+            let fingerprint = base.fingerprint_from_signal(&values, 0, eval, &fp)?;
+            Some(WireFingerprint::attach(fingerprint, &mut blobs)?)
+        } else {
+            None
+        };
+        check_stop(stop)?;
+        Ok(RunGruTrainResponse {
+            report: out.eval,
+            folds: out.folds,
+            oos_predicted_cells: out.oos_predicted_cells,
+            model_sha256,
+            model_blob,
+            fingerprint,
+            blobs,
+        })
+    }
+
+    fn forward_gru_progress<'a>(
+        on_progress: &'a mut Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> impl FnMut(qsuite_gru::GruTrainProgress) + 'a {
+        move |p: qsuite_gru::GruTrainProgress| match p.phase {
             GruTrainPhase::Preparing => {
                 emit_progress(
-                    &mut on_progress,
+                    on_progress,
                     "gru_preparing",
                     p.completed_fold_seeds,
                     p.total_fold_seeds,
@@ -233,7 +303,7 @@ impl KernelSession<'_> {
             }
             GruTrainPhase::Training => {
                 emit_progress(
-                    &mut on_progress,
+                    on_progress,
                     "gru_training",
                     p.completed_fold_seeds,
                     p.total_fold_seeds,
@@ -252,7 +322,7 @@ impl KernelSession<'_> {
             }
             GruTrainPhase::Predicting => {
                 emit_progress(
-                    &mut on_progress,
+                    on_progress,
                     "gru_predicting",
                     p.completed_fold_seeds,
                     p.total_fold_seeds,
@@ -266,7 +336,7 @@ impl KernelSession<'_> {
             }
             GruTrainPhase::Evaluating => {
                 emit_progress(
-                    &mut on_progress,
+                    on_progress,
                     "gru_evaluating",
                     p.completed_fold_seeds,
                     p.total_fold_seeds,
@@ -274,76 +344,194 @@ impl KernelSession<'_> {
                     Some(p.fraction),
                 );
             }
+        }
+    }
+
+    pub(super) fn prepare_gru(
+        &mut self,
+        mut req: PrepareGruRequest,
+        stop: &AtomicBool,
+    ) -> Result<PrepareGruOutput, ProtoError> {
+        check_stop(stop)?;
+        req.gru_config.gru.device = req.device_preference;
+        let info = prepare_gru_schedule(
+            self.data,
+            &parse_inputs(&req.extra_factors)?,
+            &req.eval,
+            &req.gru_config,
+            stop,
+        )?;
+        check_stop(stop)?;
+        Ok(PrepareGruOutput {
+            total_folds: info.total_folds,
+            obs_days: info.obs_days,
+            securities_count: info.securities_count,
+            feature_count: info.feature_count,
+            spec_hash: info.spec_hash,
+        })
+    }
+
+    pub(super) fn run_gru_train(
+        &mut self,
+        mut req: RunGruTrainRequest,
+        stop: &AtomicBool,
+        mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<RunGruTrainResponse, ProtoError> {
+        req.gru_config.gru.device = req.device_preference;
+        let is_cpu = is_cpu_device(req.device_preference)?;
+        let desired = if is_cpu {
+            self.pool.num_threads().max(1)
+        } else {
+            1
         };
-        let out = run_gru_train_with_options(
+        let lease = self.lease_external(desired, stop)?;
+        let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
+        let options = self.gru_runtime_options(leased_threads);
+        let out = {
+            let mut forward = Self::forward_gru_progress(&mut on_progress);
+            run_gru_train_with_options(
+                self.data,
+                &parse_inputs(&req.extra_factors)?,
+                &req.eval,
+                &req.gru_config,
+                None,
+                options,
+                stop,
+                Some(&mut forward),
+            )?
+        };
+        check_stop(stop)?;
+        self.package_gru_train_response(
+            &req.eval,
+            &req.gru_config,
+            &req.extra_factors,
+            req.fingerprint,
+            out,
+            stop,
+        )
+    }
+
+    pub(super) fn run_gru_shard(
+        &mut self,
+        mut req: RunGruShardRequest,
+        stop: &AtomicBool,
+        mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<RunGruShardOutput, ProtoError> {
+        req.gru_config.gru.device = req.device_preference;
+        let is_cpu = is_cpu_device(req.device_preference)?;
+        let desired = if is_cpu {
+            self.pool.num_threads().max(1)
+        } else {
+            1
+        };
+        let lease = self.lease_external(desired, stop)?;
+        let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
+        let options = self.gru_runtime_options(leased_threads);
+        let shard = {
+            let mut forward = Self::forward_gru_progress(&mut on_progress);
+            run_gru_shard_with_options(
+                self.data,
+                &parse_inputs(&req.extra_factors)?,
+                &req.eval,
+                &req.gru_config,
+                req.fold_start..req.fold_end,
+                req.total_folds,
+                options,
+                stop,
+                Some(&mut forward),
+            )?
+        };
+        check_stop(stop)?;
+        let model_bytes = Self::validate_gru_models_blob(
+            &req.gru_config,
+            &req.extra_factors,
+            &shard.fold_models,
+        )?;
+        let signal_bytes = encode_signals_blob(&shard.oos_signals_slice)
+            .map_err(|e| ProtoError::Parse(e.to_string()))?;
+        let model_sha256 = sha256_hex(&model_bytes);
+        let signal_sha256 = sha256_hex(&signal_bytes);
+        let model_len = u32::try_from(model_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+        let signal_offset = u32::try_from(model_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+        let signal_len = u32::try_from(signal_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+        let mut blobs = Vec::with_capacity(model_bytes.len().saturating_add(signal_bytes.len()));
+        blobs.extend_from_slice(&model_bytes);
+        blobs.extend_from_slice(&signal_bytes);
+        Ok(RunGruShardOutput {
+            fold_start: shard.fold_start,
+            fold_end: shard.fold_end,
+            oos_row_start: shard.oos_row_start,
+            oos_row_end: shard.oos_row_end,
+            securities_count: shard.securities_count,
+            oos_predicted_cells: shard.oos_predicted_cells,
+            spec_hash: shard.spec_hash,
+            folds: shard.folds,
+            model_sha256,
+            model_blob: BlobRef {
+                offset: 0,
+                len: model_len,
+            },
+            signal_sha256,
+            signal_blob: BlobRef {
+                offset: signal_offset,
+                len: signal_len,
+            },
+            blobs,
+        })
+    }
+
+    pub(super) fn finalize_gru(
+        &mut self,
+        mut req: FinalizeGruRequest,
+        stop: &AtomicBool,
+    ) -> Result<RunGruTrainResponse, ProtoError> {
+        check_stop(stop)?;
+        req.gru_config.gru.device = req.device_preference;
+        let mut decoded = Vec::with_capacity(req.shards.len());
+        for part in req.shards {
+            check_stop(stop)?;
+            let model_bytes = part.model_blob.bytes(&req.blobs)?;
+            verify_blob_sha256(model_bytes, &part.model_sha256)?;
+            let fold_models = decode_gru_models_blob(model_bytes).map_err(GruError::from)?;
+            let signal_bytes = part.signal_blob.bytes(&req.blobs)?;
+            verify_blob_sha256(signal_bytes, &part.signal_sha256)?;
+            let expected_len = part
+                .oos_row_end
+                .checked_sub(part.oos_row_start)
+                .and_then(|rows| rows.checked_mul(part.securities_count))
+                .ok_or(ProtoError::Invalid("GRU shard signal dimensions overflow"))?;
+            let oos_signals_slice = decode_signals_blob(signal_bytes, expected_len)
+                .map_err(|e| ProtoError::Parse(e.to_string()))?;
+            decoded.push(GruShardFinalInput {
+                fold_start: part.fold_start,
+                fold_end: part.fold_end,
+                oos_row_start: part.oos_row_start,
+                oos_row_end: part.oos_row_end,
+                securities_count: part.securities_count,
+                oos_predicted_cells: part.oos_predicted_cells,
+                folds: part.folds,
+                fold_models,
+                oos_signals_slice,
+            });
+        }
+        let out = finalize_gru_shards(
             self.data,
             &parse_inputs(&req.extra_factors)?,
             &req.eval,
             &req.gru_config,
             None,
-            options,
+            decoded,
             stop,
-            Some(&mut forward),
         )?;
         check_stop(stop)?;
-        let extra_checked = parse_inputs(&req.extra_factors)?
-            .iter()
-            .map(check_factor)
-            .collect::<Result<Vec<_>, _>>()?;
-        let feature_count = match req.gru_config.feature_set {
-            qsuite_gru::BuiltinFeatureSet::None => 0,
-            qsuite_gru::BuiltinFeatureSet::OhlcvBasic => {
-                qsuite_gru::features::OHLCV_BASIC_FEATURES.len()
-            }
-            qsuite_gru::BuiltinFeatureSet::PriceVolumeStd => {
-                qsuite_gru::features::OHLCV_BASIC_FEATURES.len()
-                    + qsuite_gru::features::PRICE_VOLUME_EXTRA_FEATURES.len()
-            }
-        } + extra_checked.len();
-        for model in &out.fold_models {
-            if model.safetensors_bytes.is_empty() {
-                return Err(ProtoError::Invalid("empty trained GRU weights"));
-            }
-            qsuite_gru::GruModel::from_bytes(
-                feature_count,
-                &req.gru_config.gru,
-                &model.safetensors_bytes,
-                &qsuite_gru::resolve_device(DevicePreference::Cpu)?,
-            )?;
-        }
-        let mut blobs = encode_gru_models_blob(&out.fold_models).map_err(GruError::from)?;
-        let decoded_check = decode_gru_models_blob(&blobs).map_err(GruError::from)?;
-        if decoded_check.len() != out.fold_models.len() {
-            return Err(ProtoError::Invalid("GRU model round-trip count mismatch"));
-        }
-        let model_sha256 = sha256_hex(&blobs);
-        let model_blob = BlobRef {
-            offset: 0,
-            len: blobs.len().try_into().map_err(|_| ProtoError::TooLarge)?,
-        };
-        let fingerprint = if let Some(fp) = req.fingerprint {
-            let mut canonical = self.data.fork_admitted_session();
-            let base = EvalContext::load(&mut canonical, &req.eval, 0)?;
-            let view = self
-                .data
-                .resident_view()
-                .ok_or(ProtoError::Invalid("missing GRU training view"))?;
-            let values = qsuite_eval::aligned_signals(view, base.0, &out.oos_signals)?;
-            let fingerprint = base.fingerprint_from_signal(&values, 0, &req.eval, &fp)?;
-            Some(WireFingerprint::attach(fingerprint, &mut blobs)?)
-        } else {
-            None
-        };
-        check_stop(stop)?;
-        Ok(RunGruTrainResponse {
-            report: out.eval,
-            folds: out.folds,
-            oos_predicted_cells: out.oos_predicted_cells,
-            model_sha256,
-            model_blob,
-            fingerprint,
-            blobs,
-        })
+        self.package_gru_train_response(
+            &req.eval,
+            &req.gru_config,
+            &req.extra_factors,
+            req.fingerprint,
+            out,
+            stop,
+        )
     }
 
     pub(super) fn eval_gru(

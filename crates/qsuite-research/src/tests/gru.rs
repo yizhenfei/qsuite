@@ -587,3 +587,27 @@ fn gru_gate_two_logical_shard_stream_reuses_cached_history_across_trials() {
         "expected warm shard screen reuse (0 added_reps), got {added:?}"
     );
 }
+
+#[test]
+fn plan_gru_shards_partitions_evenly_and_respects_threshold() {
+    use crate::gru::plan_gru_shards;
+    assert_eq!(plan_gru_shards(7, 1, 12), vec![0..7]);
+    assert_eq!(plan_gru_shards(7, 4, 24), vec![0..7]);
+
+    let s8 = plan_gru_shards(8, 1, 12);
+    assert_eq!(s8, vec![0..4, 4..8]);
+
+    let s11 = plan_gru_shards(11, 1, 12);
+    assert_eq!(s11, vec![0..6, 6..11]);
+
+    let s16_2s = plan_gru_shards(16, 2, 12);
+    assert_eq!(s16_2s.len(), 4);
+    assert_eq!(s16_2s.first().unwrap().start, 0);
+    assert_eq!(s16_2s.last().unwrap().end, 16);
+    for w in s16_2s.windows(2) {
+        assert_eq!(w[0].end, w[1].start);
+    }
+    let min_len = s16_2s.iter().map(|r| r.len()).min().unwrap();
+    let max_len = s16_2s.iter().map(|r| r.len()).max().unwrap();
+    assert!(max_len - min_len <= 1);
+}

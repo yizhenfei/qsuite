@@ -192,6 +192,7 @@ fn cold(kind: ComputeKind) -> (&'static str, f64) {
     match kind {
         RunBacktest | RunCryptoBacktest => ("trading_day", 0.05),
         CompileStrategy => ("build", 15.),
+        PrepareGru | FinalizeGru => ("request", 1.),
         RunGruTrain | RunCryptoGru => ("fold_seed", 60.),
         EvalGru => ("segment", 5.),
         PrepareCombine | FinalizeCombine => ("request", 1.),
@@ -726,7 +727,41 @@ fn demand_for_batch(
                 exact: false,
             }
         }
+        ComputeRequest::PrepareGru(_) => ResourceDemand {
+            memory_mb: 0,
+            scratch_bytes: min_scratch,
+            combine_slots: 0,
+            exact: false,
+        },
+        ComputeRequest::FinalizeGru(r) => {
+            let mem_bytes = (r.blobs.len() as u64).saturating_mul(4);
+            ResourceDemand {
+                memory_mb: mem_bytes.div_ceil(MIB),
+                scratch_bytes: min_scratch,
+                combine_slots: 0,
+                exact: false,
+            }
+        }
         ComputeRequest::RunGruTrain(r) => {
+            let builtin = match r.gru_config.feature_set {
+                qsuite_factor_types::gru::BuiltinFeatureSet::None => 0u64,
+                qsuite_factor_types::gru::BuiltinFeatureSet::OhlcvBasic => 8,
+                qsuite_factor_types::gru::BuiltinFeatureSet::PriceVolumeStd => 16,
+            };
+            let features = builtin.saturating_add(r.extra_factors.len() as u64).max(1);
+            let autograd = (r.gru_config.gru.days_per_batch.max(1) as u64)
+                .saturating_mul(sec_hint as u64)
+                .saturating_mul(r.gru_config.seq_len.max(1) as u64)
+                .saturating_mul(features)
+                .saturating_mul(16);
+            ResourceDemand {
+                memory_mb: autograd.div_ceil(MIB),
+                scratch_bytes: min_scratch,
+                combine_slots: 0,
+                exact: false,
+            }
+        }
+        ComputeRequest::RunGruShard(r) => {
             let builtin = match r.gru_config.feature_set {
                 qsuite_factor_types::gru::BuiltinFeatureSet::None => 0u64,
                 qsuite_factor_types::gru::BuiltinFeatureSet::OhlcvBasic => 8,
@@ -1219,10 +1254,12 @@ impl ComputeScheduler {
                 (spec.kind == ComputeKind::RunGruTrain)
                     .then_some(spec.device_preference)
                     .flatten()
-            } else if let ComputeRequest::RunGruTrain(req) = &b.input.payload {
-                Some(req.device_preference)
             } else {
-                None
+                match &b.input.payload {
+                    ComputeRequest::RunGruTrain(req) => Some(req.device_preference),
+                    ComputeRequest::RunGruShard(req) => Some(req.device_preference),
+                    _ => None,
+                }
             };
             if device_pref == Some(DevicePreference::Auto) {
                 let rank = |id: &u64, queue: f64| {
@@ -1407,10 +1444,12 @@ impl ComputeScheduler {
                 (item_kind == ComputeKind::RunGruTrain)
                     .then(|| item_spec.as_ref().and_then(|s| s.device_preference))
                     .flatten()
-            } else if let ComputeRequest::RunGruTrain(r) = &b.input.payload {
-                Some(r.device_preference)
             } else {
-                None
+                match &b.input.payload {
+                    ComputeRequest::RunGruTrain(r) => Some(r.device_preference),
+                    ComputeRequest::RunGruShard(r) => Some(r.device_preference),
+                    _ => None,
+                }
             };
             pref.is_some_and(|p| {
                 matches!(p, DevicePreference::Cuda | DevicePreference::Metal)
@@ -1440,6 +1479,8 @@ impl ComputeScheduler {
                     | ComputeKind::CompileStrategy
                     | ComputeKind::PrepareCombine
                     | ComputeKind::FinalizeCombine
+                    | ComputeKind::PrepareGru
+                    | ComputeKind::FinalizeGru
             ) || (item_kind == ComputeKind::RunGruTrain && gru_uses_gpu)
         } else {
             matches!(
@@ -1450,7 +1491,12 @@ impl ComputeScheduler {
                     | ComputeRequest::CompileStrategy(_)
                     | ComputeRequest::PrepareCombine(_)
                     | ComputeRequest::FinalizeCombine(_)
-            ) || (matches!(b.input.payload, ComputeRequest::RunGruTrain(_)) && gru_uses_gpu)
+                    | ComputeRequest::PrepareGru(_)
+                    | ComputeRequest::FinalizeGru(_)
+            ) || (matches!(
+                b.input.payload,
+                ComputeRequest::RunGruTrain(_) | ComputeRequest::RunGruShard(_)
+            ) && gru_uses_gpu)
                 || matches!(
                     &b.input.payload,
                     ComputeRequest::EvalGru(r)
@@ -1579,6 +1625,15 @@ impl ComputeScheduler {
             } else {
                 match &b.input.payload {
                     ComputeRequest::RunGruTrain(r) => match r.device_preference {
+                        qsuite_factor_types::gru::DevicePreference::Cuda => {
+                            Some(GruBackendCapability::Cuda)
+                        }
+                        qsuite_factor_types::gru::DevicePreference::Metal => {
+                            Some(GruBackendCapability::Metal)
+                        }
+                        _ => None,
+                    },
+                    ComputeRequest::RunGruShard(r) => match r.device_preference {
                         qsuite_factor_types::gru::DevicePreference::Cuda => {
                             Some(GruBackendCapability::Cuda)
                         }

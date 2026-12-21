@@ -102,7 +102,7 @@ pub(crate) struct FoldTensorCache {
 ## 5. P0 数值等价性保证
 
 - 同一 `CANDLE_NUM_THREADS=1 RAYON_NUM_THREADS=1` 环境下，P0 单线程（`compute_threads = Some(1)`）与多线程折/种子并发（`compute_threads = Some(4)`）在 `folds`、`fold_models`、`oos_signals.to_bits()` 与 `eval` 上 **100% 逐位一致**（含 `ts_sma` 等递推附加因子与 `train_crypto_gru`）。
-- 不修改 `PROTOCOL_VERSION`（保持 `25`）、SQLite Schema 与 CAS 模型格式。
+- P0/P1 均不修改 `PROTOCOL_VERSION`（合入时主线为 `26`）、SQLite Schema 与 CAS 模型格式；P2 跨节点折分片将 `PROTOCOL_VERSION` 递增至 **`27`**。
 
 ---
 
@@ -151,3 +151,25 @@ pub(crate) struct FoldTensorCache {
 - `fast_exp_f32` 相对误差 `< 1e-6`，`fast_sigmoid_f32` / `fast_tanh_f32` 绝对误差 `< 1e-6`；
 - 1/2 层 × LayerNorm `false/true` 前向及 `GruInferenceView` 与 `candle_nn::GRU` 误差 `< 1e-5`，全参数反向梯度误差 `< 1e-4`；
 - `Mse` 分块梯度累积（`micro=1/2`）与单批（`4`）经 `AdamW` 步进后全参数误差 `< 1e-5`。
+
+---
+
+## 8. P2 跨节点分布式折分片（`PROTOCOL_VERSION = 27`）
+
+### 8.1 架构与协议对齐（复用 LGBM PR `#111` 三段式原语）
+
+- **协议演进**：`PROTOCOL_VERSION` 由 `26` 递增至 **`27`**，新增 `ComputeKind::{PrepareGru, FinalizeGru}`（默认内置，无需 LightGBM）、`ComputeRequest::{PrepareGru, RunGruShard, FinalizeGru}` 与 `ComputeResponse::{GruPrepared, GruShardCompleted}`（`FinalizeGru` 直接复用 `ComputeResponse::RunGruTrain`）。大载荷二进制附件（`model_blob` / `signal_blob`）统一走 `#[serde(skip)] pub blobs: Vec<u8>` + 帧尾附件与 `SHA-256` 校验，复用 `qsuite_combine::{encode_signals_blob, decode_signals_blob}` 与 `FINALIZE_BLOB_BUDGET = MAX_MESSAGE_BYTES - 4 MiB`。
+- **弹性扩缩容复用**：`RunGruShard` 归入 `ComputeKind::RunGruTrain`，直接复用既有 CPU Spot Autoscaler 与 `SupplyForecast` 记账；`PrepareGru` / `FinalizeGru` 在调度层标记为 `serial`、`max_parallelism = 1`，避免占满算力槽。
+- **范围限定**：仅对单 trial CPU 训练（`non_dup_indices.len() == 1` 且非 CUDA/Metal）且预计折数 `>= MIN_GRU_SHARD_FOLDS (8)` 启用三段式分片；不做跨重启断点续训，保持 SQLite Schema 与状态机零膨胀。
+
+### 8.2 分片规划与窗口快进
+
+- `plan_gru_shards(total_folds, seeds, epochs)`：折数 `< 8` 返回 `[0..total_folds]`；否则按 `epoch_weight = ceil(epochs / 10)`、`effective_work = total_folds * seeds * epoch_weight`、`shard_count = clamp(effective_work / 16, 2, 12).min(total_folds / 4).max(1)` 将 `0..total_folds` 均分为连续区间。
+- `RollingFeatureWindow::new_for_range(..., origin, start_row, pool, stop)`：分片起点 `> origin` 时，对 `FactorStream::depends_on_start()` 为真的递推附加因子从 `origin` 分块快进并丢弃输出，其余因子直接从 `start_row` 启动，同时保留 `origin` 零填充语义与全局行号索引，确保跨节点分片与单机全量在 `folds`、`fold_models`、`oos_signals.to_bits()` 与 `eval` 上 **100% 逐位一致**。
+
+### 8.3 校验矩阵
+
+- 协议层：`gru_shard_messages_round_trip_with_binary_attachments`（帧尾二进制附件编解码与 `BlobRef` 校验）。
+- 引擎层：`p2_sharded_gru_train_and_finalize_is_bit_exact_with_recursive_extra_and_filter`（含 `ts_sma(close, 3, 1)`、`sample_filter`、双种子与乱序分片汇总逐位一致）。
+- 编排层：`plan_gru_shards_partitions_evenly_and_respects_threshold`。
+- 分布式集群层：`sharded_gru_across_two_workers_matches_single_worker_bit_for_bit`（真实双 `qworker` 进程与单 `qworker` 对比指标与模型哈希逐位一致）。
