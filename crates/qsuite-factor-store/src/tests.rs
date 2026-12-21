@@ -7176,3 +7176,56 @@ fn holdout_signal_role_filter_and_gru_combine_segment_eval_auto_enqueue() {
             .any(|w| w.code == "missing_holdout_model_evals")
     );
 }
+
+#[test]
+fn v25_to_v26_upgrade_preserves_jobs_accepted_attempt_fitness_view() {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+    qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+    qsuite_storage::sqlite::migrate_with(&mut conn, "factor", &FACTOR_MIGRATIONS[..25], |tx, m| {
+        if m.version == 18 {
+            crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+        } else if m.version == 20 {
+            crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+        } else if m.version == 21 {
+            crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?;
+        } else if m.version == 23 {
+            crate::store::migrate_v23::apply(tx)?;
+        }
+        Ok::<_, FactorStoreError>(())
+    })
+    .unwrap();
+    // Simulate a shared production DB where qsuite-jobs v19+ already created accepted_attempt_fitness.
+    conn.execute_batch(
+        "INSERT INTO schema_migrations(namespace, version, name, checksum_sha256, applied_at)
+         VALUES('jobs', 19, 'global_mining_range_jobs', 'test', '2026-12-21T00:00:00Z');
+         DROP VIEW IF EXISTS accepted_attempt_fitness;
+         CREATE VIEW accepted_attempt_fitness AS
+         SELECT a.run_id, a.round_no, r.mining_range_id, e.fitness
+         FROM mining_attempts a
+         JOIN mining_runs r ON r.id = a.run_id
+         JOIN mining_range_factors rf ON rf.range_id = r.mining_range_id AND rf.factor_id = a.factor_id
+         JOIN factor_evals e ON e.id = rf.eval_id
+         WHERE a.outcome = 'accepted';",
+    )
+    .unwrap();
+
+    migrate_factor_schema(&mut conn).unwrap();
+    assert_fk(&conn);
+
+    let view_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='accepted_attempt_fitness')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(view_exists);
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM accepted_attempt_fitness", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
