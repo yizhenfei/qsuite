@@ -390,3 +390,67 @@ struct Safe<T> {
         self.assertTrue(any("TaskKind mismatch" in e and "factor_eval" in e for e in errs))
         self.assertTrue(any("TaskStatus mismatch" in e and "extra" in e for e in errs))
         self.assertTrue(any("AuthState mismatch" in e and "authenticated" in e for e in errs))
+
+    def test_ignored_test_allowlist_guard(self):
+        self.write(
+            "crates/foo/tests/a.rs",
+            "#[test]\n#[ignore = \"live\"]\nfn ok_live() { run(); }\n"
+            "#[test]\n#[ignore]\nfn sneaked() { run(); }\n",
+        )
+        scope = guards["check_ignored_tests"].__globals__
+        with patch.dict(
+            scope,
+            IGNORED_TEST_ALLOWLIST={
+                "crates/foo/tests/a.rs::ok_live": "allowed",
+                "crates/foo/tests/gone.rs::old": "stale",
+            },
+            clear=False,
+        ):
+            errs = guards["check_ignored_tests"]()
+        self.assertTrue(any("unapproved exception" in e and "sneaked" in e for e in errs))
+        self.assertTrue(any("stale exception" in e and "gone.rs::old" in e for e in errs))
+        self.assertFalse(any("ok_live" in e for e in errs))
+
+    def test_lint_suppressions_guard(self):
+        self.write(
+            "crates/foo/src/lib.rs",
+            "#[allow(warnings)]\nfn a() {}\n"
+            "#[allow(dead_code)]\nfn b() {}\n"
+            "#[cfg(test)]\nmod tests { #[allow(dead_code)] fn helper() {} }\n",
+        )
+        self.write(
+            "crates/foo/tests/it.rs",
+            "#[allow(clippy::all)]\n#[test]\nfn t() { assert_eq!(1, 2); }\n",
+        )
+        scope = guards["check_lint_suppressions"].__globals__
+        with patch.dict(
+            scope,
+            PROD_UNUSED_ALLOW_RATCHET={"crates/foo/src/old.rs:dead_code": "stale"},
+            clear=False,
+        ):
+            errs = guards["check_lint_suppressions"]()
+        self.assertTrue(any("crates/foo/src/lib.rs:warnings" in e for e in errs))
+        self.assertTrue(any("crates/foo/tests/it.rs:clippy::all" in e for e in errs))
+        self.assertTrue(any("crates/foo/src/lib.rs:dead_code" in e for e in errs))
+        self.assertTrue(any("stale exception" in e and "old.rs:dead_code" in e for e in errs))
+
+    def test_empty_test_bodies_guard(self):
+        self.write(
+            "crates/foo/tests/empty.rs",
+            "#[test]\nfn empty_fn() {}\n"
+            "#[tokio::test]\nasync fn trivial_fn() { assert!(true); }\n"
+            "#[test]\nfn real_fn() { assert_eq!(compute(), 42); }\n",
+        )
+        self.write(
+            "scripts/test_sample.py",
+            "def test_pass():\n    \"\"\"doc\"\"\"\n    pass\n"
+            "def test_true():\n    assert True\n"
+            "def test_real():\n    assert 1 + 1 == 2\n",
+        )
+        errs = guards["check_empty_test_bodies"]()
+        self.assertTrue(any("empty_fn" in e for e in errs))
+        self.assertTrue(any("trivial_fn" in e for e in errs))
+        self.assertTrue(any("test_pass" in e for e in errs))
+        self.assertTrue(any("test_true" in e for e in errs))
+        self.assertFalse(any("real_fn" in e for e in errs))
+        self.assertFalse(any("test_real" in e for e in errs))
