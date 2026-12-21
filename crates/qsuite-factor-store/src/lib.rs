@@ -1,4 +1,4 @@
-pub const CURRENT_DB_VERSION: i32 = 25;
+pub const CURRENT_DB_VERSION: i32 = 26;
 
 mod error;
 #[macro_use]
@@ -16,7 +16,7 @@ pub use store::{
     AcceptedExprFpMeta, EXPR_ANALYSIS_VERSION, FACTOR_MIGRATIONS, FactorStore,
     PreparedRawFingerprint, RawFingerprintRow, SegmentEvalTaskRecord, active_blob_hashes_in,
     active_fingerprint_blob_hashes_in, active_model_blob_hashes_in, curation,
-    fingerprint_control_plane_codec_ops, migrate_factor_namespace,
+    fingerprint_control_plane_codec_ops, gp, migrate_factor_namespace,
     migrate_factor_namespace_with_paths, migrate_factor_pre_convergence_with_paths,
     migrate_factor_schema,
 };

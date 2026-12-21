@@ -1535,6 +1535,9 @@ impl ClusterComputeBackend {
                 }
                 self.dispatch.scope.clone_from(&v.meta.panel_scope);
             }
+            ComputeResponse::GpBatchEvaluated(v) => {
+                self.dispatch.scope.clone_from(&v.meta.panel_scope);
+            }
             ComputeResponse::FingerprintsComputed(v) => {
                 self.dispatch.scope.clone_from(&v.meta.panel_scope)
             }

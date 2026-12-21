@@ -75,6 +75,7 @@ export default function FactorLibraryView({
           initialKind={route.miningKind}
           initialJobId={route.jobId}
           initialRunId={route.runId}
+          initialGpId={route.gpId}
           tab={route.jobTab ?? 'running'}
           onTabChange={(jobTab) => onRouteChange({ ...route, jobTab })}
           onOpenRange={onOpenRange}

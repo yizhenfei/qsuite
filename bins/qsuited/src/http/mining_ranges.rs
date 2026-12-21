@@ -3,9 +3,11 @@ use qsuite_factor_store::{
     CreateMiningRangeInput, FactorKind, FactorSortField, FactorSortOrder, GruMiningAttemptRecord,
     GruMiningRunRecord, ListMiningRangeFactorsQuery, ListMiningRangesQuery, MiningRangeDetail,
     MiningRangeFactorOrigin, MiningRangeFactorPage, MiningRangeFactorStatus, MiningRangePage,
-    MiningRangeRecord, MiningRangeStatus, UpdateMiningRangeInput,
+    MiningRangeRecord, MiningRangeStatus, UpdateMiningRangeInput, gp::GpMiningRunRecord,
 };
-use qsuite_jobs::{FactorEvalJobRecord, StartGruRun, SubmitFactorEval};
+use qsuite_jobs::{
+    FactorEvalJobRecord, GpMiningRunDetailResponse, StartGpRun, StartGruRun, SubmitFactorEval,
+};
 
 pub(super) fn routes() -> Router<JobManager> {
     Router::new()
@@ -39,6 +41,27 @@ pub(super) fn routes() -> Router<JobManager> {
             post(cancel_gru_run),
         )
         .route("/gru-runs", get(list_all_range_gru_runs))
+        .route("/gp-runs", get(list_all_gp_runs))
+        .route(
+            "/mining-ranges/{target}/gp-runs",
+            get(list_gp_runs).post(start_gp_run),
+        )
+        .route(
+            "/mining-ranges/{target}/gp-runs/{run_id}",
+            get(gp_run_detail),
+        )
+        .route(
+            "/mining-ranges/{target}/gp-runs/{run_id}/pause",
+            post(pause_gp_run),
+        )
+        .route(
+            "/mining-ranges/{target}/gp-runs/{run_id}/resume",
+            post(resume_gp_run),
+        )
+        .route(
+            "/mining-ranges/{target}/gp-runs/{run_id}/cancel",
+            post(cancel_gp_run),
+        )
 }
 
 #[derive(Deserialize, Default)]
@@ -374,6 +397,166 @@ async fn cancel_gru_run(
 ) -> Result<Json<GruMiningRunRecord>, ApiError> {
     let mut run = manager
         .cancel_range_gru_run_for_actor(&principal.task_actor(), target, run_id)
+        .await?;
+    sanitize_error_opt(&principal, &mut run.error_message);
+    Ok(Json(run))
+}
+
+#[derive(Deserialize, Default)]
+struct ListGpRunsParams {
+    range_id: Option<String>,
+    market: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_all_gp_runs(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiQuery(params): ApiQuery<ListGpRunsParams>,
+) -> Result<Json<Vec<GpMiningRunRecord>>, ApiError> {
+    let limit = page_limit(params.limit)?;
+    let market = params
+        .market
+        .as_deref()
+        .and_then(non_blank)
+        .map(|s| s.parse::<qsuite_core::MarketDomain>())
+        .transpose()
+        .map_err(|_| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid market".into(),
+            )
+        })?;
+    let status = params
+        .status
+        .as_deref()
+        .and_then(non_blank)
+        .map(str::to_owned);
+    if let Some(ref s) = status
+        && !qsuite_jobs::gp_status_filter_valid(s)
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid status filter".into(),
+        ));
+    }
+    let range_target = params
+        .range_id
+        .as_deref()
+        .and_then(non_blank)
+        .map(str::to_owned);
+    let mut runs = manager
+        .list_gp_runs(
+            range_target,
+            market,
+            status,
+            limit,
+            params.offset.unwrap_or(0),
+        )
+        .await?;
+    for run in &mut runs {
+        sanitize_error_opt(&principal, &mut run.error_message);
+    }
+    Ok(Json(runs))
+}
+
+async fn list_gp_runs(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(params): ApiQuery<ListGpRunsParams>,
+) -> Result<Json<Vec<GpMiningRunRecord>>, ApiError> {
+    let limit = page_limit(params.limit)?;
+    let status = params
+        .status
+        .as_deref()
+        .and_then(non_blank)
+        .map(str::to_owned);
+    if let Some(ref s) = status
+        && !qsuite_jobs::gp_status_filter_valid(s)
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid status filter".into(),
+        ));
+    }
+    let mut runs = manager
+        .list_gp_runs(
+            Some(target),
+            None,
+            status,
+            limit,
+            params.offset.unwrap_or(0),
+        )
+        .await?;
+    for run in &mut runs {
+        sanitize_error_opt(&principal, &mut run.error_message);
+    }
+    Ok(Json(runs))
+}
+
+async fn start_gp_run(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<StartGpRun>,
+) -> Result<(StatusCode, Json<GpMiningRunRecord>), ApiError> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(
+            manager
+                .start_range_gp_run_for_actor(&principal.task_actor(), target, body)
+                .await?,
+        ),
+    ))
+}
+
+async fn gp_run_detail(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<GpMiningRunDetailResponse>, ApiError> {
+    let mut res = manager.get_gp_run_detail(Some(target), run_id).await?;
+    sanitize_error_opt(&principal, &mut res.detail.run.error_message);
+    Ok(Json(res))
+}
+
+async fn pause_gp_run(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<GpMiningRunRecord>, ApiError> {
+    let mut run = manager
+        .pause_range_gp_run_for_actor(&principal.task_actor(), target, run_id)
+        .await?;
+    sanitize_error_opt(&principal, &mut run.error_message);
+    Ok(Json(run))
+}
+
+async fn resume_gp_run(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<GpMiningRunRecord>, ApiError> {
+    let mut run = manager
+        .resume_range_gp_run_for_actor(&principal.task_actor(), target, run_id)
+        .await?;
+    sanitize_error_opt(&principal, &mut run.error_message);
+    Ok(Json(run))
+}
+
+async fn cancel_gp_run(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<GpMiningRunRecord>, ApiError> {
+    let mut run = manager
+        .cancel_range_gp_run_for_actor(&principal.task_actor(), target, run_id)
         .await?;
     sanitize_error_opt(&principal, &mut run.error_message);
     Ok(Json(run))

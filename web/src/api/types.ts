@@ -15,7 +15,7 @@ export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'su
 
 export type FactorKind = 'expr' | 'lgbm' | 'linear' | 'gru';
 export type FactorStatus = 'draft' | 'evaluated' | 'accepted' | 'rejected';
-export type FactorSource = 'manual' | 'llm' | 'gru';
+export type FactorSource = 'manual' | 'llm' | 'gru' | 'gp';
 export type FactorSort =
   | 'id'
   | 'ir'
@@ -1213,6 +1213,7 @@ export interface FactorCurationDetail {
 export type TaskKind =
   | 'mining'
   | 'gru'
+  | 'gp'
   | 'curation'
   | 'seed'
   | 'factor_set'
@@ -2040,7 +2041,7 @@ export type StartGruRunRequest = {
 
 export type MiningRangeStatus = 'active' | 'archived';
 export type MiningRangeFactorStatus = 'accepted' | 'rejected';
-export type MiningRangeFactorOrigin = 'llm' | 'gru' | 'manual';
+export type MiningRangeFactorOrigin = 'llm' | 'gru' | 'gp' | 'manual';
 
 export interface MiningRangeRecord {
   id: number;
@@ -2103,6 +2104,7 @@ export interface MiningRangeListItem {
   rejected_factor_count: number;
   job_count: number;
   gru_run_count: number;
+  gp_run_count?: number;
   active_task_count: number;
 }
 
@@ -2121,6 +2123,7 @@ export interface MiningRangeDetail {
   rejected_factor_count: number;
   job_count: number;
   gru_run_count: number;
+  gp_run_count?: number;
 }
 
 export interface MiningRangeFactorItem {
@@ -2203,6 +2206,213 @@ export interface FactorCheckResult {
   expr_hash: string;
   warmup_days: number;
   steps: { name: string; output: string }[];
+}
+
+export type GpSeedMode = 'random' | 'hybrid' | 'seed_only';
+export type GpSeedSource = 'range_accepted' | 'explicit';
+export type GpFieldGroup =
+  | 'price_volume'
+  | 'daily_basic'
+  | 'money_flow'
+  | 'margin_trading'
+  | 'financial_report'
+  | 'events';
+export type GpEliteOutcome =
+  | 'val_failed'
+  | 'hash_dup'
+  | 'window_probe_failed'
+  | 'gate1_failed'
+  | 'gate2_dup'
+  | 'accepted'
+  | 'eval_failed';
+export type GpStage = 'gp_seeding' | 'gp_evolving' | 'gp_screening' | 'gp_finalizing';
+
+export interface GpSeedConfig {
+  mode: GpSeedMode;
+  source: GpSeedSource;
+  seed_factor_ids: number[];
+  seed_ratio: number;
+  building_block_prob: number;
+}
+
+export interface GpSpaceConfig {
+  field_groups: GpFieldGroup[];
+  window_grid: number[];
+  constants: number[];
+  max_ast_depth: number;
+  max_ast_nodes: number;
+  min_ast_nodes: number;
+}
+
+export interface GpEvolutionConfig {
+  population_size: number;
+  generations: number;
+  rng_seed: number;
+  elitism_count: number;
+  tournament_size: number;
+  parsimony_prob: number;
+  crossover_prob: number;
+  subtree_mut_prob: number;
+  point_mut_prob: number;
+  hoist_mut_prob: number;
+  max_per_skeleton: number;
+  max_accepted: number;
+}
+
+export interface GpSplitConfig {
+  evo_train_ratio: number;
+  min_val_icir_ratio: number;
+  min_val_icir: number;
+}
+
+export interface GpFitnessConfig {
+  min_coverage_ratio: number;
+  max_tie_ratio: number;
+  min_ic_periods: number;
+  min_rank_autocorr: number;
+  turnover_target: number;
+  turnover_penalty: number;
+  corr_threshold: number;
+  corr_penalty: number;
+  size_free_nodes: number;
+  size_penalty: number;
+}
+
+export interface GpWindowProbeConfig {
+  enabled: boolean;
+  grid: number[];
+  require_neighbor_support: boolean;
+}
+
+export interface QualityGateConfig {
+  auto_flip_sign: boolean;
+  min_coverage_ratio: number;
+  min_ic_periods: number;
+  max_limit_up_blocked_ratio: number;
+  min_rank_ic_mean: number;
+  min_rank_ic_ann_ir: number;
+  min_rank_ic_t_stat: number;
+  min_monotonicity_corr: number;
+  min_ir: number;
+  min_fitness: number;
+  min_margin_bps: number;
+  max_two_sided_turnover: number | null;
+  min_positive_year_ratio: number;
+  max_single_year_pnl_share: number;
+}
+
+export interface DedupGateConfig {
+  max_abs_rank_corr: number;
+  coarse_margin: number;
+  sample_days: number;
+  low_coverage_fallback: number;
+  allow_replace: boolean;
+  replace_min_fitness_gain: number;
+  replace_max_turnover_ratio: number;
+}
+
+export interface GpMineConfig {
+  name: string;
+  seed: GpSeedConfig;
+  space: GpSpaceConfig;
+  evolution: GpEvolutionConfig;
+  split: GpSplitConfig;
+  fitness: GpFitnessConfig;
+  window_probe: GpWindowProbeConfig;
+  quality_gate: QualityGateConfig;
+  dedup_gate: DedupGateConfig;
+}
+
+export interface StartGpRunRequest {
+  name?: string | null;
+  config: GpMineConfig;
+}
+
+export interface GpMiningRunRecord {
+  task_id: number;
+  mining_range_id: number;
+  mining_range_name: string;
+  market: string;
+  name: string;
+  config_hash: string;
+  config_json: string;
+  seed_mode: GpSeedMode;
+  rng_seed: number;
+  generations_total: number;
+  generations_completed: number;
+  population_size: number;
+  total_evaluated: number;
+  total_dedup_skipped: number;
+  hall_of_fame_size: number;
+  total_accepted: number;
+  best_train_icir: number | null;
+  best_val_icir: number | null;
+  status: TaskStatus;
+  stage: string | null;
+  wait_reason: string | null;
+  progress_done: number;
+  progress_total: number | null;
+  error_message: string | null;
+  core_secs: number;
+  started_at: string | null;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export interface GpGenerationStatRecord {
+  run_id: number;
+  generation: number;
+  evaluated_count: number;
+  dedup_skipped_count: number;
+  viable_count: number;
+  best_fitness: number | null;
+  best_train_icir: number | null;
+  median_train_icir: number | null;
+  mean_ast_nodes: number;
+  mean_ast_depth: number;
+  unique_skeletons: number;
+  hall_of_fame_count: number;
+  elapsed_ms: number;
+  created_at: string;
+}
+
+export interface GpMiningEliteRecord {
+  id: number;
+  run_id: number;
+  elite_index: number;
+  generation_found: number;
+  factor_id: number | null;
+  expr_hash: string;
+  expr_toml: string;
+  parent_factor_ids: number[];
+  ast_nodes: number;
+  ast_depth: number;
+  train_icir: number | null;
+  val_icir: number | null;
+  rank_autocorr_1d: number | null;
+  max_range_corr: number | null;
+  outcome: GpEliteOutcome;
+  diagnostic_json: string;
+  elapsed_ms: number;
+  created_at: string;
+}
+
+export interface GpLiveProgress {
+  generation: number;
+  generations_total: number;
+  stage: GpStage;
+  evaluated: number;
+  dedup_skipped: number;
+  best_train_icir: number | null;
+  updated_at: string;
+}
+
+export interface GpMiningRunDetailResponse {
+  run: GpMiningRunRecord;
+  generations: GpGenerationStatRecord[];
+  elites: GpMiningEliteRecord[];
+  live_progress?: GpLiveProgress;
 }
 
 export interface SubmitFactorEvalInput {

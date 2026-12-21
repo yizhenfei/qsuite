@@ -299,6 +299,7 @@ pub enum ComputeKind {
     EvalSeeds,
     ComputeFingerprints,
     EvalCandidates,
+    EvalGpBatch,
     RefreshFingerprints,
     ExactDedup,
     FinalizeRound,
@@ -346,6 +347,7 @@ impl WorkerCapabilities {
             EvalSeeds,
             ComputeFingerprints,
             EvalCandidates,
+            EvalGpBatch,
             RefreshFingerprints,
             ExactDedup,
             FinalizeRound,
@@ -452,6 +454,7 @@ impl ComputeRequest {
             Self::EvalSeeds(_) => ComputeKind::EvalSeeds,
             Self::ComputeFingerprints(_) => ComputeKind::ComputeFingerprints,
             Self::EvalCandidates(_) => ComputeKind::EvalCandidates,
+            Self::EvalGpBatch(_) => ComputeKind::EvalGpBatch,
             Self::RefreshFingerprints(_) => ComputeKind::RefreshFingerprints,
             Self::ExactDedup(_) => ComputeKind::ExactDedup,
             Self::FinalizeRound(_) => ComputeKind::FinalizeRound,
@@ -505,6 +508,7 @@ impl ComputeRequest {
             Self::CurateInspect(b) => b.items.len(),
             Self::EvalSeeds(b) => b.items.len(),
             Self::EvalCandidates(b) => b.items.len(),
+            Self::EvalGpBatch(b) => b.items.len(),
             Self::ComputeFingerprints(b) | Self::RefreshFingerprints(b) => b.items.len(),
             Self::ExactDedup(b) => {
                 b.intra_round_pairs.len()
@@ -618,6 +622,7 @@ impl ComputeResponse {
             Self::CurationInspected(b) => b.items.len() as u64,
             Self::SeedsEvaluated(b) => b.items.len() as u64,
             Self::CandidatesEvaluated(b) => b.items.len() as u64,
+            Self::GpBatchEvaluated(b) => b.items.len() as u64,
             Self::FingerprintsComputed(b) | Self::FingerprintsRefreshed(b) => {
                 b.fingerprints.len() as u64
             }
@@ -924,6 +929,7 @@ pub enum ComputeRequest {
     EvalSeeds(EvalSeedBatch),
     ComputeFingerprints(ComputeFingerprintsBatch),
     EvalCandidates(EvalCandidatesBatch),
+    EvalGpBatch(EvalGpBatchRequest),
     RefreshFingerprints(RefreshFingerprintsBatch),
     ExactDedup(ExactDedupBatch),
     FinalizeRound(FinalizeRoundBatch),
@@ -951,6 +957,7 @@ pub enum ComputeResponse {
     SeedsEvaluated(EvalSeedOutput),
     FingerprintsComputed(ComputeFingerprintsOutput),
     CandidatesEvaluated(EvalCandidatesOutput),
+    GpBatchEvaluated(EvalGpBatchOutput),
     FingerprintsRefreshed(RefreshFingerprintsOutput),
     DedupCompleted(ExactDedupOutput),
     RoundFinalized,
@@ -1078,6 +1085,39 @@ pub struct EvalCandidatesOutput {
     pub blobs: Vec<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalGpBatchRequest {
+    pub eval: EvalConfig,
+    pub fp: Option<FingerprintConfig>,
+    pub warmup_days: usize,
+    pub extra_fields: Vec<String>,
+    pub subperiod_count: usize,
+    pub min_coverage_ratio: f64,
+    pub max_tie_ratio: f64,
+    pub min_ic_periods: usize,
+    pub min_rank_autocorr: f64,
+    pub items: Vec<EvalGpBatchItem>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalGpBatchItem {
+    pub key_id: usize,
+    pub expr_toml: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalGpBatchItemResult {
+    pub key_id: usize,
+    pub metrics: Result<qsuite_factor_types::gp::GpFastMetrics, ComputeErrorWire>,
+    pub fingerprint: Option<WireFingerprint>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalGpBatchOutput {
+    pub meta: ContextMeta,
+    pub items: Vec<EvalGpBatchItemResult>,
+    pub perf: DataEnginePerf,
+    pub batch: EvalBatchPerf,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupCandidateSpec {
     pub candidate_pos: usize,
     pub expr_toml: String,
@@ -1178,6 +1218,7 @@ impl WorkerToMaster {
                 ComputeResponse::SeedsEvaluated(o) => Some(&mut o.blobs),
                 ComputeResponse::CurationInspected(o) => Some(&mut o.blobs),
                 ComputeResponse::CandidatesEvaluated(o) => Some(&mut o.blobs),
+                ComputeResponse::GpBatchEvaluated(o) => Some(&mut o.blobs),
                 ComputeResponse::StrategyCompiled(o) => Some(&mut o.blobs),
                 ComputeResponse::CryptoGruCompleted(o) => Some(&mut o.blobs),
                 _ => None,
@@ -2369,4 +2410,112 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
         len: 1,
     };
     assert!(oob.bytes(lgbm_bytes).is_err());
+}
+
+#[test]
+fn eval_gp_batch_uses_binary_attachment_and_protocol_v28() {
+    assert_eq!(crate::PROTOCOL_VERSION, 28);
+    let fp_bytes = vec![0x78u8, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let req = MasterToWorker::Request {
+        req_id: 77,
+        manifest_id: None,
+        estimated_core_secs: Some(1.5),
+        payload: ComputeRequest::EvalGpBatch(EvalGpBatchRequest {
+            eval: EvalConfig::new("2024-01-04".parse().unwrap()),
+            fp: Some(FingerprintConfig::default()),
+            warmup_days: 5,
+            extra_fields: vec!["close".into()],
+            subperiod_count: 3,
+            min_coverage_ratio: 0.7,
+            max_tie_ratio: 0.4,
+            min_ic_periods: 60,
+            min_rank_autocorr: 0.5,
+            items: vec![EvalGpBatchItem {
+                key_id: 11,
+                expr_toml: "[steps]\noutput='cs_rank(close)'".into(),
+            }],
+        }),
+    };
+    let req_frame = req.encode().unwrap();
+    let MasterToWorker::Request {
+        req_id,
+        payload: ComputeRequest::EvalGpBatch(dec_req),
+        ..
+    } = MasterToWorker::decode(&req_frame).unwrap()
+    else {
+        panic!("expected EvalGpBatch request");
+    };
+    assert_eq!(req_id, 77);
+    assert_eq!(dec_req.items.len(), 1);
+    assert_eq!(dec_req.items[0].key_id, 11);
+
+    let resp = WorkerToMaster::Response {
+        req_id: 77,
+        telemetry: Default::default(),
+        stats: Default::default(),
+        result: Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
+            meta: ContextMeta {
+                warmup_days: 5,
+                fp_config_hash: "fp_hash".into(),
+                panel_scope: "cn_a:test".into(),
+                expected_dims: (3, 10),
+            },
+            items: vec![EvalGpBatchItemResult {
+                key_id: 11,
+                metrics: Ok(qsuite_factor_types::gp::GpFastMetrics {
+                    coverage_ratio: 0.9,
+                    max_tie_ratio: 0.1,
+                    ic_periods: 80,
+                    rank_ic_mean: 0.03,
+                    rank_ic_std: 0.08,
+                    rank_ic_ann_ir: 1.5,
+                    pos_subperiod_ratio: 0.67,
+                    rank_autocorr_1d: 0.85,
+                    viable: true,
+                }),
+                fingerprint: Some(WireFingerprint {
+                    fp_config_hash: "fp_hash".into(),
+                    data_latest_date: "2024-01-04".into(),
+                    start_date: "2024-01-02".into(),
+                    end_date: "2024-01-04".into(),
+                    universe: "all-stock".into(),
+                    neutralize: NeutralizeMode::None,
+                    sample_days: 3,
+                    security_count: 10,
+                    coverage_ratio: 0.9,
+                    encoding: crate::FingerprintEncoding::Raw,
+                    expanded_len: fp_bytes.len(),
+                    blob_sha256: "abc".into(),
+                    data: BlobRef {
+                        offset: 0,
+                        len: fp_bytes.len() as u32,
+                    },
+                }),
+            }],
+            perf: Default::default(),
+            batch: Default::default(),
+            blobs: fp_bytes.clone(),
+        })),
+    };
+    let resp_frame = resp.encode().unwrap();
+    let (_json, raw) = decode_frame::<serde_json::Value>(&resp_frame).unwrap();
+    assert_eq!(raw, fp_bytes);
+    let WorkerToMaster::Response {
+        result: Ok(ComputeResponse::GpBatchEvaluated(dec_resp)),
+        ..
+    } = WorkerToMaster::decode(&resp_frame).unwrap()
+    else {
+        panic!("expected GpBatchEvaluated response");
+    };
+    assert_eq!(dec_resp.blobs, fp_bytes);
+    assert_eq!(
+        dec_resp.items[0]
+            .fingerprint
+            .as_ref()
+            .unwrap()
+            .data
+            .bytes(&dec_resp.blobs)
+            .unwrap(),
+        fp_bytes
+    );
 }

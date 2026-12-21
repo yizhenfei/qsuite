@@ -14,6 +14,7 @@ pub enum TaskKind {
     Backtest,
     FactorSet,
     Gru,
+    Gp,
     FactorEval,
     SegmentEval,
 }
@@ -26,6 +27,7 @@ impl ToSql for TaskKind {
             Self::Combine => "combine",
             Self::FactorSet => "factor_set",
             Self::Gru => "gru",
+            Self::Gp => "gp",
             Self::Backtest => "backtest",
             Self::FactorEval => "factor_eval",
             Self::SegmentEval => "segment_eval",
@@ -42,6 +44,7 @@ impl FromSql for TaskKind {
             "combine" => Ok(Self::Combine),
             "factor_set" => Ok(Self::FactorSet),
             "gru" => Ok(Self::Gru),
+            "gp" => Ok(Self::Gp),
             "backtest" => Ok(Self::Backtest),
             "factor_eval" => Ok(Self::FactorEval),
             "segment_eval" => Ok(Self::SegmentEval),

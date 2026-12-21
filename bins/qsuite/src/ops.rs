@@ -79,6 +79,151 @@ impl Gru {
 }
 
 #[derive(Subcommand)]
+pub enum Gp {
+    Start {
+        #[arg(long)]
+        range: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_parser = ["random", "hybrid", "seed_only"])]
+        seed_mode: Option<String>,
+        #[arg(long)]
+        field_groups: Option<String>,
+        #[arg(long)]
+        generations: Option<usize>,
+        #[arg(long)]
+        population: Option<usize>,
+        #[arg(long)]
+        wait: bool,
+    },
+    List {
+        #[arg(long)]
+        range: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    Show {
+        run_id: i64,
+        #[arg(long)]
+        range: String,
+    },
+    Pause {
+        run_id: i64,
+        #[arg(long)]
+        range: String,
+    },
+    Resume {
+        run_id: i64,
+        #[arg(long)]
+        range: String,
+    },
+    Cancel {
+        run_id: i64,
+        #[arg(long)]
+        range: String,
+    },
+}
+
+impl Gp {
+    pub fn run(self, c: &Client) -> Result<Value> {
+        match self {
+            Self::List { range, status } => {
+                let path = match range {
+                    Some(r) => format!("mining-ranges/{}/gp-runs", encode(&r)),
+                    None => "gp-runs".into(),
+                };
+                c.get(&query(&path, json!({ "status": status })))
+            }
+            Self::Show { run_id, range } => c.get(&format!(
+                "mining-ranges/{}/gp-runs/{run_id}",
+                encode(&range)
+            )),
+            Self::Pause { run_id, range } => c.post(
+                &format!("mining-ranges/{}/gp-runs/{run_id}/pause", encode(&range)),
+                json!({}),
+            ),
+            Self::Resume { run_id, range } => c.post(
+                &format!("mining-ranges/{}/gp-runs/{run_id}/resume", encode(&range)),
+                json!({}),
+            ),
+            Self::Cancel { run_id, range } => c.post(
+                &format!("mining-ranges/{}/gp-runs/{run_id}/cancel", encode(&range)),
+                json!({}),
+            ),
+            Self::Start {
+                range,
+                config,
+                name,
+                seed_mode,
+                field_groups,
+                generations,
+                population,
+                wait,
+            } => {
+                let mut cfg: Value = if let Some(path) = config {
+                    let raw = fs::read_to_string(&path)?;
+                    if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                        serde_json::from_str(&raw)?
+                    } else {
+                        let tbl: toml::Value = toml::from_str(&raw)?;
+                        serde_json::to_value(tbl)?
+                    }
+                } else {
+                    json!({})
+                };
+                let obj = cfg.as_object_mut().ok_or_else(|| {
+                    CliError::invalid_argument("--config must contain a TOML or JSON object")
+                })?;
+                if let Some(m) = seed_mode {
+                    let seed = obj.entry("seed").or_insert_with(|| json!({}));
+                    if let Some(s) = seed.as_object_mut() {
+                        s.insert("mode".into(), json!(m));
+                    }
+                }
+                if let Some(groups) = field_groups {
+                    let list: Vec<String> = groups
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    let space = obj.entry("space").or_insert_with(|| json!({}));
+                    if let Some(s) = space.as_object_mut() {
+                        s.insert("field_groups".into(), json!(list));
+                    }
+                }
+                if let Some(g) = generations {
+                    let evo = obj.entry("evolution").or_insert_with(|| json!({}));
+                    if let Some(e) = evo.as_object_mut() {
+                        e.insert("generations".into(), json!(g));
+                    }
+                }
+                if let Some(p) = population {
+                    let evo = obj.entry("evolution").or_insert_with(|| json!({}));
+                    if let Some(e) = evo.as_object_mut() {
+                        e.insert("population_size".into(), json!(p));
+                    }
+                }
+                let mut body = json!({ "config": cfg });
+                if let Some(n) = name {
+                    body["name"] = json!(n);
+                }
+                let path = format!("mining-ranges/{}/gp-runs", encode(&range));
+                let run = c.post(&path, body)?;
+                if wait {
+                    let run_id = id(&run, "task_id")?;
+                    c.poll(&format!("{path}/{run_id}"), run)
+                } else {
+                    Ok(run)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Subcommand)]
 pub enum Tasks {
     List {
         #[arg(long)]

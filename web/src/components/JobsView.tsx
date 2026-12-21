@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../api/client';
-import type { Job, JobSortField, JobSortOrder, MarketDomain, ServiceStatus } from '../api/types';
+import type { GpMiningRunRecord, Job, JobSortField, JobSortOrder, MarketDomain, ServiceStatus } from '../api/types';
 import { statuses } from './taskLabels';
+import { gpStages } from './ConsoleUI';
+import GpRunDrawer from './GpRunDrawer';
 import GruRunDrawer from './GruRunDrawer';
+import NewGpRunModal from './NewGpRunModal';
 import NewGruRunModal from './NewGruRunModal';
 import { runTab } from './gru';
 import JobDrawer from './JobDrawer';
@@ -16,7 +19,13 @@ import { runStates } from './gru';
 import type { Notify } from './ui';
 import type { MiningKindFilter } from '../routes';
 
-const kinds = { all: '全部', llm: 'LLM 公式', gru: 'GRU 神经' };
+const kinds: Record<MiningKindFilter, string> = { all: '全部', llm: 'LLM 公式', gru: 'GRU 神经', gp: 'GP 演化' };
+
+function gpTab(status: GpMiningRunRecord['status']): Filter {
+  if (status === 'queued') return 'queued';
+  if (status === 'completed' || status === 'failed' || status === 'cancelled') return 'ended';
+  return 'running';
+}
 const pageSize = 50;
 const filters = ['running', 'queued', 'ended'] as const;
 type Filter = typeof filters[number];
@@ -222,6 +231,7 @@ export default function JobsView({
   initialKind = 'all',
   initialJobId,
   initialRunId,
+  initialGpId,
   tab,
   onTabChange,
   onOpenRange,
@@ -236,6 +246,7 @@ export default function JobsView({
   initialKind?: MiningKindFilter;
   initialJobId?: number;
   initialRunId?: number;
+  initialGpId?: number;
   tab: Filter;
   onTabChange: (tab: Filter) => void;
   onOpenRange: (rangeId: number) => void;
@@ -246,11 +257,14 @@ export default function JobsView({
   refreshStatus: () => void;
 }) {
   const filter = tab;
-  const [kind, setKind] = useState<keyof typeof kinds>(initialKind);
+  const [kind, setKind] = useState<MiningKindFilter>(initialKind);
   const [rangeFilter, setRangeFilter] = useState<number | undefined>(initialRangeId);
   const [creatingGru, setCreatingGru] = useState(false);
+  const [creatingGp, setCreatingGp] = useState(false);
   const [gruId, setGruId] = useState<number>();
   const [gruRangeId, setGruRangeId] = useState<number>();
+  const [gpId, setGpId] = useState<number>();
+  const [gpRangeId, setGpRangeId] = useState<number>();
   const [sort, setSort] = useState<JobSortField>('id');
   const [order, setOrder] = useState<JobSortOrder>('desc');
   const [page, setPage] = useState(0);
@@ -265,7 +279,10 @@ export default function JobsView({
   const usdToCny = status?.usd_to_cny ?? DEFAULT_USD_TO_CNY;
 
   useEffect(() => { setRangeFilter(initialRangeId); setPage(0); }, [initialRangeId, market]);
-  useEffect(() => { setKind(initialKind); setPage(0); }, [initialKind]);
+  useEffect(() => {
+    setKind(market !== 'cn_a' && initialKind === 'gp' ? 'all' : initialKind);
+    setPage(0);
+  }, [initialKind, market]);
   useEffect(() => { setPage(0); }, [tab]);
 
   const readRanges = useCallback(
@@ -279,7 +296,15 @@ export default function JobsView({
 
   useEffect(() => {
     const controller = new AbortController();
-    if (initialRunId && rangeFilter) {
+    if (initialGpId && rangeFilter) {
+      api.rangeGpRunDetail(rangeFilter, initialGpId, controller.signal).then((detail) => {
+        if (controller.signal.aborted) return;
+        setKind('all');
+        onTabChange(gpTab(detail.run.status));
+        setGpRangeId(detail.run.mining_range_id);
+        setGpId(detail.run.task_id);
+      }).catch(() => { if (!controller.signal.aborted) notify('无法加载 GP 演化任务'); });
+    } else if (initialRunId && rangeFilter) {
       api.rangeGruRunDetail(rangeFilter, initialRunId, controller.signal).then((detail) => {
         if (controller.signal.aborted) return;
         setKind('all');
@@ -296,14 +321,22 @@ export default function JobsView({
       }).catch(() => { if (!controller.signal.aborted) notify('无法加载挖掘任务'); });
     }
     return () => controller.abort();
-  }, [initialJobId, initialRunId, rangeFilter]);
+  }, [initialJobId, initialRunId, initialGpId, rangeFilter]);
 
   const readRuns = useCallback(
     (signal: AbortSignal) => api.allRangeGruRuns({ market, mining_range_id: rangeFilter }, signal),
     [market, rangeFilter],
   );
-  const runs = useQuery(readRuns, { refresh: revision, interval: 3000, enabled: kind !== 'llm' });
-  const gru = kind === 'llm' ? [] : runs.data ?? [];
+  const runs = useQuery(readRuns, { refresh: revision, interval: 3000, enabled: kind === 'all' || kind === 'gru' });
+  const gru = kind === 'all' || kind === 'gru' ? runs.data ?? [] : [];
+
+  const readGpRuns = useCallback(
+    (signal: AbortSignal) => api.allGpRuns({ market, range_id: rangeFilter, limit: 200 }, signal),
+    [market, rangeFilter],
+  );
+  const gpEnabled = market === 'cn_a' && (kind === 'all' || kind === 'gp');
+  const gpRunsQuery = useQuery(readGpRuns, { refresh: revision, interval: 3000, enabled: gpEnabled });
+  const gpAll = gpEnabled ? gpRunsQuery.data ?? [] : [];
 
   useEffect(() => {
     const targetId = createdGruRef.current;
@@ -318,18 +351,23 @@ export default function JobsView({
     }
   }, [runs.data, filter, onTabChange]);
 
-  const matching = gru.filter((run) => runTab(run) === filter);
+  const matchingGru = gru.filter((run) => runTab(run) === filter);
+  const matchingGp = gpAll.filter((run) => gpTab(run.status) === filter);
   const offset = page * pageSize;
-  const gruPage = matching.slice(offset, offset + pageSize);
-  const llmOffset = Math.max(0, offset - matching.length);
+  const gruPage = matchingGru.slice(offset, offset + pageSize);
+  const gpOffset = Math.max(0, offset - matchingGru.length);
+  const gpPage = matchingGp.slice(gpOffset, gpOffset + Math.max(0, pageSize - gruPage.length));
+  const combinedNonLlm = matchingGru.length + matchingGp.length;
+  const llmOffset = Math.max(0, offset - combinedNonLlm);
+  const llmEnabled = kind === 'all' || kind === 'llm';
   const readJobs = useCallback(
     (signal: AbortSignal) => api.jobs(filter, pageSize + 1, llmOffset, signal, sort, order, rangeFilter, market),
     [filter, llmOffset, sort, order, rangeFilter, market],
   );
-  const jobs = useQuery(readJobs, { refresh: revision, interval: 3000, enabled: kind !== 'gru' });
-  const llm = kind === 'gru' ? [] : jobs.data ?? [];
-  const items = llm.slice(0, pageSize - gruPage.length);
-  const compact = kind === 'gru' || gruPage.length > 0;
+  const jobs = useQuery(readJobs, { refresh: revision, interval: 3000, enabled: llmEnabled });
+  const llm = llmEnabled ? jobs.data ?? [] : [];
+  const items = llm.slice(0, Math.max(0, pageSize - gruPage.length - gpPage.length));
+  const compact = kind === 'gru' || kind === 'gp' || gruPage.length > 0 || gpPage.length > 0;
   const visible = compact ? defaults.filter((c) => ['status', 'rounds', 'accepted'].includes(c.key))
     : columns.filter((column) => column.visible);
 
@@ -392,12 +430,15 @@ export default function JobsView({
 
   const selectedRangeObj = rangeFilter != null ? rangeMap.get(rangeFilter) : undefined;
 
+  const activeCnaRanges = activeRanges.filter((r) => r.market === 'cn_a');
+  const availableKinds = (Object.keys(kinds) as MiningKindFilter[]).filter((key) => market === 'cn_a' || key !== 'gp');
+
   return (
     <section className="view" aria-label="挖掘任务">
       <div className="toolbar">
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
           <div className="filter-list" role="group" aria-label="任务类型">
-            {(Object.keys(kinds) as (keyof typeof kinds)[]).map((key) => (
+            {availableKinds.map((key) => (
               <button key={key} className={kind === key ? 'filter selected' : 'filter'} aria-pressed={kind === key}
                 onClick={() => { setKind(key); setPage(0); }}>{kinds[key]}</button>
             ))}
@@ -427,13 +468,17 @@ export default function JobsView({
             <span className="dot" aria-hidden="true" /><span><span className="mono">{pending}</span> 条报价变动待确认</span>
           </button>}
           {!compact && <Columns columns={columns} onChange={changeColumns} />}
+          {market === 'cn_a' && (
+            <button className="button" disabled={!activeCnaRanges.length} onClick={() => setCreatingGp(true)}>新建 GP 挖掘</button>
+          )}
           <button className="button" disabled={!activeRanges.length} onClick={() => setCreatingGru(true)}>新建 GRU 挖掘</button>
           <button type="button" className="button primary" disabled={!activeRanges.length} onClick={() => setCreating(true)}>新建 LLM 挖掘</button>
         </div>
       </div>
       <ErrorText message={actionError} />
-      {kind !== 'gru' && <ErrorText message={jobs.error} retry={jobs.retry} />}
-      {kind !== 'llm' && <ErrorText message={runs.error} retry={runs.retry} />}
+      {llmEnabled && <ErrorText message={jobs.error} retry={jobs.retry} />}
+      {(kind === 'all' || kind === 'gru') && <ErrorText message={runs.error} retry={runs.retry} />}
+      {gpEnabled && <ErrorText message={gpRunsQuery.error} retry={gpRunsQuery.retry} />}
       <div className="surface table-scroll">
         <table className="data-table jobs-table" aria-label="任务列表">
           <thead><tr>
@@ -490,9 +535,42 @@ export default function JobsView({
                 </tr>
               );
             })}
-            {!gruPage.length && !items.length && <tr><td colSpan={visible.length + 3}><Empty>
-              {(kind !== 'gru' && jobs.loading) || (kind !== 'llm' && runs.loading) ? '正在加载任务…'
-                : (kind !== 'gru' && jobs.error) || (kind !== 'llm' && runs.error) ? '任务列表暂不可用' : '当前筛选下暂无挖掘任务'}
+            {gpPage.map((run) => {
+              const stageLabel = run.stage && Object.hasOwn(gpStages, run.stage)
+                ? gpStages[run.stage as keyof typeof gpStages]
+                : statuses[run.status];
+              return (
+                <tr key={'gp-' + run.task_id} className="clickable-row" onClick={() => {
+                  setGpRangeId(run.mining_range_id);
+                  setGpId(run.task_id);
+                }}>
+                  <td className="job-name">
+                    <button className="job-title">
+                      <span className="factor-kind purple mono">GP</span>
+                      <span className="mono muted">#{run.task_id}</span>
+                      <span className="job-title-text">{run.name || `GP 演化 #${run.task_id}`}</span>
+                    </button>
+                    <time className="mono muted" dateTime={run.created_at}>{dateLabel(run.created_at)}</time>
+                  </td>
+                  <td onClick={(e) => e.stopPropagation()}>
+                    <button type="button" className="text-button muted" onClick={() => onOpenRange(run.mining_range_id)}>
+                      {run.mining_range_name || rangeMap.get(run.mining_range_id)?.name || `靶场 #${run.mining_range_id}`}
+                    </button>
+                  </td>
+                  {visible.map(({ key }) => (
+                    <td key={key} className={columnSpecs[key].numeric ? 'numeric mono' : undefined}>
+                      {key === 'status' ? `${statuses[run.status]}${run.status === 'running' ? ` · ${stageLabel}` : ''}`
+                        : key === 'rounds' ? `${run.generations_completed} / ${run.generations_total}`
+                          : <span className="green">{run.total_accepted}</span>}
+                    </td>
+                  ))}
+                  <td className="row-action numeric"><button className="text-button muted">详情</button></td>
+                </tr>
+              );
+            })}
+            {!gruPage.length && !gpPage.length && !items.length && <tr><td colSpan={visible.length + 3}><Empty>
+              {(llmEnabled && jobs.loading) || ((kind === 'all' || kind === 'gru') && runs.loading) || (gpEnabled && gpRunsQuery.loading) ? '正在加载任务…'
+                : (llmEnabled && jobs.error) || ((kind === 'all' || kind === 'gru') && runs.error) || (gpEnabled && gpRunsQuery.error) ? '任务列表暂不可用' : '当前筛选下暂无挖掘任务'}
             </Empty></td></tr>}
             {items.map((job) => {
               const r = rangeMap.get(job.mining_range_id);
@@ -547,7 +625,31 @@ export default function JobsView({
           </tbody>
         </table>
       </div>
-      <Pagination page={page} hasNext={matching.length > offset + pageSize || llm.length > items.length} onChange={setPage} />
+      <Pagination page={page} hasNext={combinedNonLlm > offset + pageSize || llm.length > items.length} onChange={setPage} />
+      {gpId !== undefined && gpRangeId !== undefined && (
+        <GpRunDrawer
+          id={gpId}
+          rangeId={gpRangeId}
+          notify={notify}
+          onClose={() => { setGpId(undefined); setGpRangeId(undefined); }}
+          onChanged={refresh}
+        />
+      )}
+      {creatingGp && (
+        <NewGpRunModal
+          range={selectedRangeObj?.status === 'active' && selectedRangeObj.market === 'cn_a' ? selectedRangeObj : undefined}
+          ranges={activeCnaRanges}
+          onClose={() => setCreatingGp(false)}
+          onCreated={(run) => {
+            setCreatingGp(false);
+            setKind('gp');
+            selectFilter(gpTab(run.status));
+            setGpRangeId(run.mining_range_id);
+            setGpId(run.task_id);
+            refresh();
+          }}
+        />
+      )}
       {gruId !== undefined && gruRangeId !== undefined && (
         <GruRunDrawer
           id={gruId}
