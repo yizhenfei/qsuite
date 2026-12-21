@@ -29,6 +29,16 @@ class RustTestShardsTest(unittest.TestCase):
         self.assertEqual(set(seen), set(members))
         self.assertEqual(shards["crates"], sorted(shards["crates"]))
 
+    def test_worker_proto_stays_with_qworker_for_backtest_unification(self) -> None:
+        members = shards_mod.load_workspace_members(ROOT)
+        shards = shards_mod.resolve_shards(members)
+        owner = {
+            pkg: shard_name
+            for shard_name, pkgs in shards.items()
+            for pkg in pkgs
+        }
+        self.assertEqual(owner["qsuite-worker-proto"], owner["qworker"])
+
     def test_new_crate_automatically_lands_in_crates_shard(self) -> None:
         members = list(shards_mod.SHARD_CONTROL) + list(shards_mod.SHARD_BINS) + [
             "qsuite-core",

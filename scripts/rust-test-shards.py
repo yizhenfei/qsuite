@@ -12,8 +12,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-SHARD_CONTROL: tuple[str, ...] = ("qsuite-jobs", "qworker", "qsuite")
-SHARD_BINS: tuple[str, ...] = ("qsuited", "qdata", "qsuite-strategy-compiler")
+# Keep qsuite-worker-proto with qworker so Cargo naturally unifies the
+# `backtest` feature enabled by bins/qworker/Cargo.toml. Keep
+# qsuite-strategy-compiler separated from qsuited/qdata to avoid 4-core CPU
+# contention between nested cargo builds and CLI integration tests.
+SHARD_CONTROL: tuple[str, ...] = (
+    "qsuite-jobs",
+    "qworker",
+    "qsuite",
+    "qsuite-worker-proto",
+    "qsuite-strategy-compiler",
+)
+SHARD_BINS: tuple[str, ...] = ("qsuited", "qdata")
 VALID_SHARDS: tuple[str, ...] = ("control", "bins", "crates")
 QWORKER_SHARDS: frozenset[str] = frozenset(("all", "control", "bins"))
 
