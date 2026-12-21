@@ -113,6 +113,7 @@ impl WorkloadId {
             | Self::SeedRun(id)
             | Self::FactorSetBuild(id)
             | Self::GruRun(id)
+            | Self::GpRun(id)
             | Self::CombineRun(id)
             | Self::SegmentLgbmEval(id, ..) => Some(id),
             Self::FactorEval(id) => Some(id as i64),
@@ -212,6 +213,7 @@ fn cold(kind: ComputeKind) -> (&'static str, f64) {
         EvalSingleFactor | EvalCombine | EvalCryptoFactor => ("segment", 3.),
         ExactDedup | CurateScreen => ("comparison", 0.001),
         EvalCandidates | EvalSeeds => ("factor", 0.5),
+        EvalGpBatch => ("factor", 0.15),
         ComputeFingerprints | RefreshFingerprints | CurateInspect => ("factor", 0.2),
         _ => ("request", 0.1),
     }

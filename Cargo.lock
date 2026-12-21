@@ -2446,6 +2446,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qsuite-gp"
+version = "0.1.0"
+dependencies = [
+ "qsuite-core",
+ "qsuite-factor",
+ "qsuite-factor-types",
+ "rand 0.9.5",
+ "rand_chacha 0.9.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "qsuite-gru"
 version = "0.1.0"
 dependencies = [
@@ -2612,6 +2626,7 @@ dependencies = [
 name = "qsuite-research"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "qsuite-combine",
  "qsuite-core",
  "qsuite-data-engine",
@@ -2619,6 +2634,7 @@ dependencies = [
  "qsuite-factor",
  "qsuite-factor-store",
  "qsuite-factor-types",
+ "qsuite-gp",
  "qsuite-storage",
  "qsuite-store",
  "qsuite-worker-proto",

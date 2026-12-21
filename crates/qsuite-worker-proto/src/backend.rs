@@ -59,6 +59,7 @@ pub fn request_stream_len(req: &ComputeRequest) -> Option<usize> {
             Some(b.items.len())
         }
         ComputeRequest::EvalCandidates(b) if !b.probe => Some(b.items.len()),
+        ComputeRequest::EvalGpBatch(b) => Some(b.items.len()),
         _ => None,
     }
 }
@@ -96,6 +97,18 @@ pub fn slice_request_range(req: &ComputeRequest, range: Range<usize>) -> Compute
             warmup_days: b.warmup_days,
             probe: b.probe,
             extra_fields: b.extra_fields.clone(),
+            items: b.items[range].to_vec(),
+        }),
+        EvalGpBatch(b) => EvalGpBatch(EvalGpBatchRequest {
+            eval: b.eval.clone(),
+            fp: b.fp.clone(),
+            warmup_days: b.warmup_days,
+            extra_fields: b.extra_fields.clone(),
+            subperiod_count: b.subperiod_count,
+            min_coverage_ratio: b.min_coverage_ratio,
+            max_tie_ratio: b.max_tie_ratio,
+            min_ic_periods: b.min_ic_periods,
+            min_rank_autocorr: b.min_rank_autocorr,
             items: b.items[range].to_vec(),
         }),
         other => other.clone(),
@@ -875,6 +888,10 @@ pub fn split_compute_request(req: ComputeRequest, weights: &[usize]) -> Vec<Comp
                 .map(|items| EvalCandidates(EvalCandidatesBatch { items, ..r.clone() }))
                 .collect()
         }
+        EvalGpBatch(mut r) => chunks(weights, std::mem::take(&mut r.items), |_, _| false)
+            .into_iter()
+            .map(|items| EvalGpBatch(EvalGpBatchRequest { items, ..r.clone() }))
+            .collect(),
         ComputeFingerprints(mut r) => {
             let chunks = chunks(weights, std::mem::take(&mut r.items), |_, _| false);
             chunks
@@ -941,6 +958,37 @@ pub fn merge_compute_responses(
                 a.tail_idle_ms += b.tail_idle_ms;
             }
             Ok(CandidatesEvaluated(out))
+        }
+        GpBatchEvaluated(mut out) => {
+            for resp in responses {
+                let GpBatchEvaluated(mut o) = resp else {
+                    return Err(mismatch());
+                };
+                let offset = append_blobs(&out.meta, &o.meta, &mut out.blobs, o.blobs)?;
+                for item in &mut o.items {
+                    if let Some(fp) = &mut item.fingerprint {
+                        fp.data.offset = fp
+                            .data
+                            .offset
+                            .checked_add(offset)
+                            .ok_or(ProtoError::TooLarge)?;
+                    }
+                }
+                out.items.extend(o.items);
+                out.perf.merge(o.perf);
+                let (a, b) = (&mut out.batch, o.batch);
+                a.peak_reserved_bytes += b.peak_reserved_bytes;
+                a.forward_shared_batches += b.forward_shared_batches;
+                a.forward_prepare_ms += b.forward_prepare_ms;
+                let (a, b) = (&mut a.stats, b.stats);
+                a.active_workers += b.active_workers;
+                a.wall_ms = a.wall_ms.max(b.wall_ms);
+                a.worker_busy_sum_ms += b.worker_busy_sum_ms;
+                a.queue_wait_sum_ms += b.queue_wait_sum_ms;
+                a.queue_wait_max_ms = a.queue_wait_max_ms.max(b.queue_wait_max_ms);
+                a.tail_idle_ms += b.tail_idle_ms;
+            }
+            Ok(GpBatchEvaluated(out))
         }
         FingerprintsComputed(mut out) => {
             for resp in responses {

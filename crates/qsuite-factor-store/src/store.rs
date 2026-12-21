@@ -20,6 +20,7 @@ pub use fingerprint::{
     active_fingerprint_blob_hashes_in, fingerprint_control_plane_codec_ops,
 };
 pub const EXPR_ANALYSIS_VERSION: i64 = 1;
+pub mod gp;
 mod gru;
 mod lgbm;
 pub use lgbm::SegmentEvalTaskRecord;
@@ -216,6 +217,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 25,
         name: "linear_combine",
         sql: include_str!("schema_v25.sql"),
+    },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 26,
+        name: "gp_mining",
+        sql: include_str!("schema_v26.sql"),
     },
 ];
 
@@ -1122,7 +1130,7 @@ impl FactorStore {
                         "expression factors cannot use GRU source".into(),
                     ));
                 }
-                FactorSource::Llm => StudyFactorOrigin::Mined,
+                FactorSource::Llm | FactorSource::Gp => StudyFactorOrigin::Mined,
                 FactorSource::Manual => StudyFactorOrigin::Manual,
             },
         )?;

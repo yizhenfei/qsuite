@@ -31,6 +31,7 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
             CurationInspected(v) => v.blobs.len(),
             FingerprintsComputed(v) | FingerprintsRefreshed(v) => v.blobs.len(),
             CandidatesEvaluated(v) => v.blobs.len(),
+            GpBatchEvaluated(v) => v.blobs.len(),
             StrategyCompiled(v) => v.blobs.len(),
             _ => 0,
         })
@@ -166,6 +167,7 @@ impl Input {
             CurateInspect(b) => offsets(&b.items)?,
             ComputeFingerprints(b) | RefreshFingerprints(b) => offsets(&b.items)?,
             EvalSeeds(b) => offsets(&b.items)?,
+            EvalGpBatch(b) => offsets(&b.items)?,
             EvalCandidates(b) => {
                 if b.probe {
                     let last: HashMap<_, _> = b
@@ -468,6 +470,9 @@ fn validate_pair(
     ) || matches!(
         payload,
         EvalCandidates(b) if b.items.is_empty()
+    ) || matches!(
+        payload,
+        EvalGpBatch(b) if b.items.is_empty()
     ) {
         0..0
     } else {
@@ -499,6 +504,19 @@ fn validate_pair(
                 .iter()
                 .map(|i| i.factor_id)
                 .eq(o.items.iter().map(|i| i.factor_id))
+        }
+        (EvalGpBatch(b), GpBatchEvaluated(o)) => {
+            check_blobs(
+                &o.meta,
+                &o.blobs,
+                o.items.iter().filter_map(|i| i.fingerprint.as_ref()),
+            )?;
+            let items = &b.items[range];
+            items.len() == o.items.len()
+                && items
+                    .iter()
+                    .zip(&o.items)
+                    .all(|(i, r)| i.key_id == r.key_id)
         }
         (EvalCandidates(b), CandidatesEvaluated(o)) => {
             check_blobs(

@@ -366,8 +366,8 @@ fn parse_obj(raw: Option<String>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-const TASK_FROM: &str = "FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_ranges mr ON mr.id=coalesce(j.mining_range_id,g.mining_range_id,fe.mining_range_id)";
-const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,coalesce(j.mining_range_id,g.mining_range_id,fe.mining_range_id) mining_range_id,st.name study_name,mr.name range_name,t.source_task_id,t.submitted_by,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') stage_durations_json,coalesce(s.biz_counters_json,'{}') biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost job_total_cost,j.currency job_currency,ct.params_json curation_params_json,ct.summary_json curation_summary_json,ct.active_ms curation_active_ms,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_ranges mr ON mr.id=coalesce(j.mining_range_id,g.mining_range_id,fe.mining_range_id)";
+const TASK_FROM: &str = "FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_ranges mr ON mr.id=coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id)";
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id) mining_range_id,st.name study_name,mr.name range_name,t.source_task_id,t.submitted_by,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') stage_durations_json,coalesce(s.biz_counters_json,'{}') biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost job_total_cost,j.currency job_currency,ct.params_json curation_params_json,ct.summary_json curation_summary_json,ct.active_ms curation_active_ms,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_ranges mr ON mr.id=coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id)";
 
 fn decode_task_view(
     row: &rusqlite::Row<'_>,
@@ -436,10 +436,10 @@ fn decode_task_view(
     let fs_set_id: Option<i64> = row.get("fs_set_id")?;
     let allowed_actions: Vec<TaskAction> = if actor.is_admin() {
         match (status, kind) {
-            (TaskStatus::Running | TaskStatus::Queued, TaskKind::Curation) => {
+            (TaskStatus::Running | TaskStatus::Queued, TaskKind::Curation | TaskKind::Gp) => {
                 vec![TaskAction::Pause, TaskAction::Cancel]
             }
-            (TaskStatus::Paused, TaskKind::Curation) => {
+            (TaskStatus::Paused, TaskKind::Curation | TaskKind::Gp) => {
                 vec![TaskAction::Resume, TaskAction::Cancel]
             }
             (
@@ -485,6 +485,10 @@ fn decode_task_view(
             Some(rid) => format!("/api/mining-ranges/{rid}/gru-runs/{task_id}"),
             None => format!("/api/studies/{study_str}/gru-combines/{task_id}"),
         },
+        TaskKind::Gp => match mining_range_id {
+            Some(rid) => format!("/api/mining-ranges/{rid}/gp-runs/{task_id}"),
+            None => format!("/api/gp-runs/{task_id}"),
+        },
         TaskKind::FactorEval => match mining_range_id {
             Some(rid) => format!("/api/mining-ranges/{rid}/factor-evals/fe_{task_id}"),
             None => format!("/api/studies/{study_str}/factor-evals/fe_{task_id}"),
@@ -505,6 +509,10 @@ fn decode_task_view(
         TaskKind::Gru => match mining_range_id {
             Some(rid) => format!("/factor-library/mining?tab=gru&range={rid}&run={task_id}"),
             None => format!("/studies/{study_str}/combine-jobs"),
+        },
+        TaskKind::Gp => match mining_range_id {
+            Some(rid) => format!("/factor-library/mining?tab=gp&range={rid}&gp={task_id}"),
+            None => format!("/factor-library/mining?tab=gp&gp={task_id}"),
         },
         TaskKind::FactorEval => match mining_range_id {
             Some(rid) => format!("/factor-library/research?range={rid}"),

@@ -102,7 +102,7 @@ pub(crate) struct FoldTensorCache {
 ## 5. P0 数值等价性保证
 
 - 同一 `CANDLE_NUM_THREADS=1 RAYON_NUM_THREADS=1` 环境下，P0 单线程（`compute_threads = Some(1)`）与多线程折/种子并发（`compute_threads = Some(4)`）在 `folds`、`fold_models`、`oos_signals.to_bits()` 与 `eval` 上 **100% 逐位一致**（含 `ts_sma` 等递推附加因子与 `train_crypto_gru`）。
-- P0/P1 均不修改 `PROTOCOL_VERSION`（合入时主线为 `26`）、SQLite Schema 与 CAS 模型格式；P2 跨节点折分片合入前主线已因 PR `#128` 递增至 `27`，故 P2 将 `PROTOCOL_VERSION` 递增至 **`28`**。
+- P0/P1 均不修改 `PROTOCOL_VERSION`（合入时主线为 `26`）、SQLite Schema 与 CAS 模型格式；P2 跨节点折分片合入前主线已先后因 PR `#128`（`27`）与 PR `#132`（`28`）递增，故 P2 将 `PROTOCOL_VERSION` 递增至 **`29`**。
 
 ---
 
@@ -154,11 +154,11 @@ pub(crate) struct FoldTensorCache {
 
 ---
 
-## 8. P2 跨节点分布式折分片（`PROTOCOL_VERSION = 28`）
+## 8. P2 跨节点分布式折分片（`PROTOCOL_VERSION = 29`）
 
 ### 8.1 架构与协议对齐（复用 LGBM PR `#111` 三段式原语）
 
-- **协议演进**：`PROTOCOL_VERSION` 由 `27` 递增至 **`28`**（因主线 PR `#128` 先行占用 `27`），新增 `ComputeKind::{PrepareGru, FinalizeGru}`（默认内置，无需 LightGBM）、`ComputeRequest::{PrepareGru, RunGruShard, FinalizeGru}` 与 `ComputeResponse::{GruPrepared, GruShardCompleted}`（`FinalizeGru` 直接复用 `ComputeResponse::RunGruTrain`）。大载荷二进制附件（`model_blob` / `signal_blob`）统一走 `#[serde(skip)] pub blobs: Vec<u8>` + 帧尾附件与 `SHA-256` 校验，复用 `qsuite_combine::{encode_signals_blob, decode_signals_blob}` 与 `FINALIZE_BLOB_BUDGET = MAX_MESSAGE_BYTES - 4 MiB`。
+- **协议演进**：`PROTOCOL_VERSION` 由 `28` 递增至 **`29`**（因主线 PR `#128` 与 PR `#132` 先行占用 `27` / `28`），新增 `ComputeKind::{PrepareGru, FinalizeGru}`（默认内置，无需 LightGBM）、`ComputeRequest::{PrepareGru, RunGruShard, FinalizeGru}` 与 `ComputeResponse::{GruPrepared, GruShardCompleted}`（`FinalizeGru` 直接复用 `ComputeResponse::RunGruTrain`）。大载荷二进制附件（`model_blob` / `signal_blob`）统一走 `#[serde(skip)] pub blobs: Vec<u8>` + 帧尾附件与 `SHA-256` 校验，复用 `qsuite_combine::{encode_signals_blob, decode_signals_blob}` 与 `FINALIZE_BLOB_BUDGET = MAX_MESSAGE_BYTES - 4 MiB`。
 - **弹性扩缩容复用**：`RunGruShard` 归入 `ComputeKind::RunGruTrain`，直接复用既有 CPU Spot Autoscaler 与 `SupplyForecast` 记账；`PrepareGru` / `FinalizeGru` 在调度层标记为 `serial`、`max_parallelism = 1`，避免占满算力槽。
 - **范围限定**：仅对单 trial CPU 训练（`non_dup_indices.len() == 1` 且非 CUDA/Metal）且预计折数 `>= MIN_GRU_SHARD_FOLDS (8)` 启用三段式分片；不做跨重启断点续训，保持 SQLite Schema 与状态机零膨胀。
 

@@ -3,6 +3,7 @@ import type { TaskKind, TaskStatus } from '../api/types';
 export const taskKinds: Record<TaskKind, string> = {
   mining: '挖掘',
   gru: '神经挖掘',
+  gp: 'GP 演化',
   curation: '治理',
   seed: '同步',
   factor_set: '建集',

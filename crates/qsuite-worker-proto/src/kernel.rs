@@ -1330,6 +1330,9 @@ impl KernelSession<'_> {
             ComputeRequest::EvalCandidates(req) => {
                 CandidatesEvaluated(self.eval_candidates(req, stop, on_progress)?)
             }
+            ComputeRequest::EvalGpBatch(req) => {
+                GpBatchEvaluated(self.eval_gp_batch(req, stop, on_progress)?)
+            }
             ComputeRequest::ExactDedup(req) => DedupCompleted(self.exact(req, stop)?),
             ComputeRequest::FinalizeRound(req) => {
                 self.stash.lock().expire();
@@ -1518,6 +1521,135 @@ impl KernelSession<'_> {
             universe_avg,
             health,
         }))
+    }
+
+    fn eval_gp_batch(
+        &mut self,
+        req: EvalGpBatchRequest,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<EvalGpBatchOutput, ProtoError> {
+        let EvalGpBatchRequest {
+            eval,
+            fp,
+            warmup_days,
+            extra_fields,
+            subperiod_count,
+            min_coverage_ratio,
+            max_tie_ratio,
+            min_ic_periods,
+            min_rank_autocorr,
+            items,
+        } = req;
+        let jobs = items
+            .into_iter()
+            .map(|item| {
+                let spec = FactorSpec::parse_toml(&item.expr_toml)?;
+                let checked = check_factor(&spec)?;
+                Ok((item.key_id, spec, checked))
+            })
+            .collect::<Result<Vec<_>, ProtoError>>()?;
+        let mut fields = batch_fields(&eval, jobs.iter().map(|(_, s, _)| s))?;
+        for name in extra_fields {
+            fields.insert(
+                BuiltinField::from_ident(&name)
+                    .ok_or(ProtoError::Invalid("unknown extra field"))?,
+            );
+        }
+        let mut perf = DataEnginePerf::default();
+        let view = prepare_fields(
+            self.data,
+            warmup_days,
+            &eval,
+            fields,
+            &mut perf,
+            PreparePhase::Eval,
+        )?;
+        let fp_for_meta = fp.clone().unwrap_or_default();
+        let meta = meta(&view, &eval, &fp_for_meta);
+        let start = Instant::now();
+        let mut batch = EvalBatch::new(self.pool, view, eval.clone(), jobs.len());
+        let forward_shared_batches = usize::from(batch.shared_forward_returns());
+        let forward_prepare_ms = elapsed_ms(start);
+        if jobs.len() >= 2 {
+            batch = batch.with_shared_expressions(jobs.iter().map(|(_, _, c)| c));
+        }
+        let peak_reserved_bytes = batch.reserved_bytes();
+        check_stop(stop)?;
+        let fp_cfg = fp;
+        let (results, stats) = eval_pool_with_progress(
+            self.pool,
+            jobs,
+            stop,
+            on_progress,
+            move |(key_id, spec, _checked), stop| -> (usize, Result<_, ProtoError>) {
+                if let Err(e) = check_stop(stop) {
+                    return (key_id, Err(e));
+                }
+                let res = (|| -> Result<_, ProtoError> {
+                    let (metrics, signal, w) = batch.evaluate_gp_fast(
+                        &spec,
+                        subperiod_count,
+                        min_coverage_ratio,
+                        max_tie_ratio,
+                        min_ic_periods,
+                        min_rank_autocorr,
+                    )?;
+                    check_stop(stop)?;
+                    let fingerprint = if metrics.viable
+                        && let Some(ref cfg) = fp_cfg
+                    {
+                        let (_panel, fp_val) = batch
+                            .context()
+                            .dedup_panel_and_fingerprint(&signal, w, &eval, cfg)?;
+                        Some(fp_val)
+                    } else {
+                        None
+                    };
+                    Ok((metrics, fingerprint))
+                })();
+                (key_id, res)
+            },
+        );
+        check_stop(stop)?;
+        let mut out_items = Vec::with_capacity(results.len());
+        let mut blobs = Vec::new();
+        for (key_id, res) in results {
+            check_stop(stop)?;
+            match res {
+                Ok((metrics, fp_opt)) => {
+                    let fingerprint = match fp_opt {
+                        Some(fp_val) => Some(WireFingerprint::attach(fp_val, &mut blobs)?),
+                        None => None,
+                    };
+                    out_items.push(EvalGpBatchItemResult {
+                        key_id,
+                        metrics: Ok(metrics),
+                        fingerprint,
+                    });
+                }
+                Err(e) => {
+                    out_items.push(EvalGpBatchItemResult {
+                        key_id,
+                        metrics: Err(e.into()),
+                        fingerprint: None,
+                    });
+                }
+            }
+        }
+        Ok(EvalGpBatchOutput {
+            meta,
+            items: out_items,
+            perf,
+            batch: EvalBatchPerf {
+                timings: Vec::new(),
+                stats,
+                forward_shared_batches,
+                forward_prepare_ms,
+                peak_reserved_bytes,
+            },
+            blobs,
+        })
     }
 
     fn eval_candidates(
