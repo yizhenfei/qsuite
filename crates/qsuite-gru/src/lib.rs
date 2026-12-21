@@ -4,7 +4,9 @@ pub mod model;
 pub mod train;
 
 pub use error::GruError;
-pub use features::{FeatureGrid, SequenceBatch, feature_fields, required_warmup_days};
+pub use features::{
+    FeatureGrid, SequenceBatch, TsFeatureGrid, feature_fields, required_warmup_days,
+};
 pub use model::{GruModel, resolve_device};
 pub use train::*;
 

@@ -1,6 +1,6 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
-use qsuite_combine::preprocess_section;
+use qsuite_combine::{FeaturePreprocess, preprocess_section};
 use qsuite_data_engine::SamplePool;
 use qsuite_factor::{
     BuiltinField::*, CheckedFactor, FactorStream, FieldSet, MarketPanel, UniverseMask,
@@ -128,7 +128,12 @@ impl FeatureGrid {
                 "sample_filter requires the matching market view".into(),
             ));
         }
-        let rows = panel.dates.len();
+        if config.preprocess == FeaturePreprocess::TsZscore {
+            return Err(GruError::InvalidConfig(
+                "ts_zscore preprocess requires crypto time-series GRU (train_crypto_gru)".into(),
+            ));
+        }
+        let rows = panel.rows();
         let securities = panel.securities.len();
         if eval_start_row > rows {
             return Err(GruError::Data(
@@ -327,7 +332,7 @@ impl<'a> RollingFeatureWindow<'a> {
                 "sample_filter requires the matching market view".into(),
             ));
         }
-        let rows = panel.dates.len();
+        let rows = panel.rows();
         let securities = panel.securities.len();
         if origin > rows {
             return Err(GruError::Data("feature origin exceeds panel rows".into()));
@@ -645,5 +650,167 @@ fn builtin_features(
             out[14] = panel.loaded.numeric[&Amount].row(day)[col] / cap;
             out[15] = cap.ln();
         }
+    }
+}
+
+/// Strictly causal time-series feature grid for crypto / CTA GRU training and inference.
+pub struct TsFeatureGrid {
+    features: usize,
+    cols: usize,
+    rows: usize,
+    /// Layout: `[col][row][feature]` as flat `[cols * rows * features]`.
+    values: Vec<f32>,
+}
+
+impl TsFeatureGrid {
+    pub fn build(
+        view: &qsuite_data_engine::CryptoDataView,
+        extras: &[CheckedFactor],
+        config: &GruTrainConfig,
+        norm_window: usize,
+    ) -> Result<Self, GruError> {
+        let rows = view.panel.rows();
+        let cols = view.instrument_ids.len();
+        let cells = rows
+            .checked_mul(cols)
+            .ok_or_else(|| GruError::Data("crypto panel size overflow".into()))?;
+        let use_ohlcv = config.feature_set != BuiltinFeatureSet::None
+            && [
+                AdjOpen, AdjHigh, AdjLow, AdjClose, AdjVwap, AdjVolume, Amount,
+            ]
+            .into_iter()
+            .all(|f| {
+                view.panel
+                    .loaded
+                    .numeric
+                    .get(&f)
+                    .is_some_and(|v| v.len() == cells)
+            });
+        let optional_crypto_fields: Vec<_> = if config.feature_set != BuiltinFeatureSet::None {
+            [TakerBuyRatio, PerpBasis, FundingRate]
+                .into_iter()
+                .filter(|&f| {
+                    view.panel
+                        .loaded
+                        .numeric
+                        .get(&f)
+                        .is_some_and(|v| v.len() == cells)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ohlcv_count = if use_ohlcv {
+            OHLCV_BASIC_FEATURES.len()
+        } else {
+            0
+        };
+        let builtin_count = ohlcv_count + optional_crypto_fields.len();
+        let features = builtin_count + extras.len();
+        if features == 0 {
+            return Err(GruError::InvalidConfig(
+                "crypto GRU requires at least one input feature".into(),
+            ));
+        }
+        let extra_values = extras
+            .iter()
+            .map(|extra| {
+                evaluate_on_panel_from(extra, &view.panel, &view.mask, 0).map(|out| out.values)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut raw = vec![f64::NAN; cols * rows * features];
+        let mut ohlcv_buf = [f64::NAN; OHLCV_BASIC_FEATURES.len()];
+        for row in 0..rows {
+            for col in 0..cols {
+                let cell = row * cols + col;
+                if view.halted[cell] {
+                    continue;
+                }
+                let base = (col * rows + row) * features;
+                let mut offset = 0;
+                if use_ohlcv {
+                    ohlcv_buf.fill(f64::NAN);
+                    builtin_features(
+                        &mut ohlcv_buf,
+                        &view.panel,
+                        row,
+                        col,
+                        BuiltinFeatureSet::OhlcvBasic,
+                    );
+                    raw[base..base + ohlcv_count].copy_from_slice(&ohlcv_buf);
+                    offset += ohlcv_count;
+                }
+                for &field in &optional_crypto_fields {
+                    raw[base + offset] = view.panel.loaded.numeric[&field][cell];
+                    offset += 1;
+                }
+                for values in &extra_values {
+                    raw[base + offset] = values[cell];
+                    offset += 1;
+                }
+            }
+        }
+
+        let mut out = vec![0.0_f32; cols * rows * features];
+        let mut series = vec![f64::NAN; rows];
+        for col in 0..cols {
+            for feature in 0..features {
+                for row in 0..rows {
+                    series[row] = raw[(col * rows + row) * features + feature];
+                }
+                let transformed = match config.preprocess {
+                    FeaturePreprocess::TsZscore => {
+                        qsuite_combine::ts_zscore_column(&series, norm_window)
+                    }
+                    FeaturePreprocess::None => series.clone(),
+                    other => {
+                        return Err(GruError::InvalidConfig(format!(
+                            "crypto GRU does not support preprocess={other}"
+                        )));
+                    }
+                };
+                for row in 0..rows {
+                    let v = transformed[row];
+                    if v.is_finite() {
+                        let f = v as f32;
+                        if f.is_finite() {
+                            out[(col * rows + row) * features + feature] = f;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            features,
+            cols,
+            rows,
+            values: out,
+        })
+    }
+
+    pub fn feature_count(&self) -> usize {
+        self.features
+    }
+
+    pub(crate) fn trajectory_tensor(
+        &self,
+        col: usize,
+        range: std::ops::Range<usize>,
+        device: &candle_core::Device,
+    ) -> Result<candle_core::Tensor, GruError> {
+        if col >= self.cols || range.end > self.rows || range.is_empty() {
+            return Err(GruError::Data(
+                "invalid trajectory slice for TsFeatureGrid".into(),
+            ));
+        }
+        let steps = range.len();
+        let start = (col * self.rows + range.start) * self.features;
+        let end = (col * self.rows + range.end) * self.features;
+        Ok(candle_core::Tensor::from_slice(
+            &self.values[start..end],
+            (1, steps, self.features),
+            device,
+        )?)
     }
 }

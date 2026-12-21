@@ -94,12 +94,15 @@ impl Strategy for EtfPulse {
         for (index, symbol) in symbols.into_iter().enumerate() {
             let ind = indicators(ctx, symbol);
             let bar = open_bar(ctx, symbol);
-            if let Some(pos) = ctx.position(symbol).filter(|pos| pos.total_qty > 0) {
+            if let Some(pos) = ctx
+                .position(symbol)
+                .filter(|pos| pos.total_qty > qsuite_strategy_sdk::Qty::ZERO)
+            {
                 let exit = ind.as_ref().is_some_and(|ind| ind.close > ind.ma5)
                     || self.hold_days[index] >= MAX_HOLD_DAYS;
                 if exit
                     && let Some(bar) = bar.filter(|bar| allows_order(*bar, Side::Sell, true))
-                    && funds.sell(ctx, bar, pos, 0)? == pos.total_qty
+                    && funds.sell(ctx, bar, pos, 0)? == jq_strategy_common::whole(pos.total_qty)
                 {
                     continue;
                 }

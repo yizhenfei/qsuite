@@ -59,8 +59,9 @@ macro_rules! layout_hash {
     };
 }
 pub const LAYOUT_HASH: u64 = layout_hash! {
-    Symbol, FactorView, DateInt, Price, Money, SecurityFilter, SecurityInfoView, IndustryView, ShareCapitalView,
-    BarView, HistoryBar, IndexBarView, AccountView, PositionView, OrderRequest, OrderView, FillView,
+    Symbol, FactorView, DateInt, Currency, BarIntervalView, LiquidityRole, Price, Money, Qty,
+    SecurityFilter, SecurityInfoView, IndustryView, ShareCapitalView,
+    BarView, HistoryBar, CryptoQuoteView, IndexBarView, AccountView, PositionView, OrderRequest, OrderView, FillView,
     TradingPhase, AdjustMode, Side, OrderKind, OrderStatus, RejectReason, LogLevel, SecurityType,
     Exchange, Board, SettlementCycle, FeeType, TradeStatus, RiskStatus,
     FfiSlice<u8>, FfiStr, FfiParam, FfiMetaOut, FfiErrorOut, HostVTable, HostContextHandle, PluginDescriptor,

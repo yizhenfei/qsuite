@@ -83,3 +83,14 @@ pub mod repurchase;
 pub use repurchase::*;
 pub mod share_float;
 pub use share_float::*;
+
+pub mod crypto;
+pub use crypto::{
+    CRYPTO_SCHEMA_VERSION, CryptoDataStore, CryptoManifest, CryptoManifestTables,
+    CryptoPublishSession, CryptoSnapshotInput, CryptoVerifyReport, gc_unreferenced_crypto_parquet,
+    preview_unreferenced_crypto_parquet, read_crypto_funding_rates_parquet,
+    read_crypto_instruments_parquet, read_crypto_klines_parquet, read_crypto_mark_index_parquet,
+    read_crypto_oi_metrics_parquet, validate_crypto_manifest, verify_crypto,
+    write_crypto_funding_rates_parquet, write_crypto_instruments_parquet,
+    write_crypto_klines_parquet, write_crypto_mark_index_parquet, write_crypto_oi_metrics_parquet,
+};

@@ -143,6 +143,23 @@ def copy_market(source, target, with_raw):
             remove_copy(dest)
             subprocess.run(["cp", "-a", item, dest], check=True)
 
+    crypto_src = source / "crypto"
+    if crypto_src.is_dir():
+        crypto_dst = target / "crypto"
+        crypto_dst.mkdir(exist_ok=True)
+        crypto_names = ["manifest.json", "data", "patches"]
+        if with_raw:
+            crypto_names += ["raw"]
+        for name in crypto_names:
+            item = crypto_src / name
+            if not os.path.lexists(item):
+                continue
+            item = item.resolve(strict=True)
+            dest = crypto_dst / name
+            if subprocess.run(["cp", "-a", *optimized, item, dest], stderr=subprocess.PIPE).returncode:
+                remove_copy(dest)
+                subprocess.run(["cp", "-a", item, dest], check=True)
+
     enable_directory_access(target)
     for directory, children, files in os.walk(target):
         for name in children + files:

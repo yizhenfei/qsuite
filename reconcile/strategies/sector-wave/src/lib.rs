@@ -283,7 +283,9 @@ impl Strategy for SectorWave {
             let symbol = Symbol::from_str(code);
             Asset {
                 bar: open_bar(ctx, symbol),
-                pos: ctx.position(symbol).filter(|p| p.total_qty > 0),
+                pos: ctx
+                    .position(symbol)
+                    .filter(|p| p.total_qty > qsuite_strategy_sdk::Qty::ZERO),
                 ind: ctx
                     .security_info(symbol)
                     .filter(|info| info.list_date <= today)
@@ -311,7 +313,7 @@ impl Strategy for SectorWave {
             if let Some(bar) = asset.bar
                 && state.hit_stop(ind, pos)
                 && allows_order(bar, Side::Sell, false)
-                && funds.sell(ctx, bar, pos, 0)? == pos.total_qty
+                && funds.sell(ctx, bar, pos, 0)? == jq_strategy_common::whole(pos.total_qty)
             {
                 sold[index] = true;
                 asset.pos = None;
@@ -344,8 +346,8 @@ impl Strategy for SectorWave {
                 {
                     continue;
                 }
-                let diff =
-                    ind.slot_value(equity, &self.risk, true) - value(pos.total_qty, bar.open);
+                let diff = ind.slot_value(equity, &self.risk, true)
+                    - value(jq_strategy_common::whole(pos.total_qty), bar.open);
                 let budget = exposure_budget(&funds, max_exposure, diff);
                 if diff >= equity * 8 / 100
                     && budget >= MIN_ORDER
@@ -412,7 +414,9 @@ impl Strategy for SectorWave {
             let symbol = Symbol::from_str(code);
             let fills = ctx.today_fills();
             let ind = state.pending_buy.take();
-            let pos = ctx.position(symbol).filter(|p| p.total_qty > 0);
+            let pos = ctx
+                .position(symbol)
+                .filter(|p| p.total_qty > qsuite_strategy_sdk::Qty::ZERO);
             if let (Some(ind), Some(pos)) = (ind, pos)
                 && let Some(fill) = fills
                     .iter()

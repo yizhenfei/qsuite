@@ -6,6 +6,7 @@ import FactorDrawer, { FactorKindPill, FactorState, factorName, factorSources, f
 import { Empty, ErrorText, Pagination, dateLabel, useQuery } from './ui';
 import type { Notify } from './ui';
 import { phaseSeq } from './study';
+import { parseTsEval } from './crypto';
 
 const pageSize = 50;
 const statusFilters: (FactorStatus | 'total')[] = ['total', 'accepted', 'evaluated', 'draft', 'rejected'];
@@ -21,6 +22,21 @@ const columns: { label: string; numeric?: boolean; sort?: FactorSort; defaultOrd
   { label: '年化超额', numeric: true, sort: 'ann_excess_return', defaultOrder: 'desc' },
   { label: '最大回撤', numeric: true, sort: 'max_drawdown', defaultOrder: 'desc' },
   { label: '双边换手', numeric: true, sort: 'two_sided_turnover', defaultOrder: 'desc' },
+  { label: '来源' },
+  { label: '更新时间', sort: 'updated_at', defaultOrder: 'desc' },
+];
+const cryptoColumns: typeof columns = [
+  { label: 'ID', numeric: true, sort: 'id', defaultOrder: 'asc' },
+  { label: '因子名称 / 描述' },
+  { label: '类型' },
+  { label: '状态' },
+  { label: '扣费净夏普', numeric: true, sort: 'ir', defaultOrder: 'desc' },
+  { label: '索提诺', numeric: true },
+  { label: '获利因子', numeric: true },
+  { label: '最大回撤', numeric: true, sort: 'max_drawdown', defaultOrder: 'desc' },
+  { label: '日均换手', numeric: true, sort: 'two_sided_turnover', defaultOrder: 'desc' },
+  { label: '换手边际 (bps)', numeric: true },
+  { label: '跨段正收益比', numeric: true },
   { label: '来源' },
   { label: '更新时间', sort: 'updated_at', defaultOrder: 'desc' },
 ];
@@ -94,10 +110,13 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
   const unlocked = study.segments.filter((s) => s.seq <= study.current_segment_seq);
   const canEditStatus = study.status === 'active' && study.phases.some((p) =>
     p.phase_kind === 'factor_mining' && p.segment_seq === study.current_segment_seq);
+  const isCrypto = study.market === 'crypto';
   const compare = filters.segment_seq === undefined;
   const visibleColumns: typeof columns = compare ? [columns[0], columns[1], columns[2], columns[3],
-    ...unlocked.flatMap((s) => [{ label: s.name + ' IR', numeric: true }, { label: s.name + ' 年化超额', numeric: true }]),
-  ] : columns;
+    ...unlocked.flatMap((s) => isCrypto
+      ? [{ label: s.name + ' 净夏普', numeric: true }, { label: s.name + ' 年化净收益', numeric: true }]
+      : [{ label: s.name + ' IR', numeric: true }, { label: s.name + ' 年化超额', numeric: true }]),
+  ] : (isCrypto ? cryptoColumns : columns);
   const items = data?.items ?? [];
   function changePage(next: number) {
     setFilters((current) => ({ ...current, offset: next * pageSize }));
@@ -193,7 +212,24 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
                       {percent(result?.ann_excess_return)}
                     </td>,
                   ];
-                }) : <>
+                }) : isCrypto ? (() => {
+                  const ts = parseTsEval(evaluation)?.metrics;
+                  return <>
+                    <td className={`numeric mono ${irTone(ts?.net_sharpe ?? evaluation?.ir)}`}>{metric(ts?.net_sharpe ?? evaluation?.ir)}</td>
+                    <td className="numeric mono">{metric(ts?.net_sortino)}</td>
+                    <td className="numeric mono">{metric(ts?.profit_factor)}</td>
+                    <td className={`numeric mono ${evaluation?.max_drawdown != null ? 'red' : 'muted'}`}>{percent(ts?.max_drawdown ?? evaluation?.max_drawdown)}</td>
+                    <td className="numeric mono">{percent(ts?.daily_turnover ?? evaluation?.one_sided_turnover)}</td>
+                    <td className="numeric mono">{metric(ts?.net_bps_per_turnover ?? evaluation?.margin_bps, 1)}</td>
+                    <td className="numeric mono">{percent(ts?.positive_subperiod_ratio ?? evaluation?.win_days_ratio)}</td>
+                    {factor.source === 'llm' && factor.source_model
+                      ? <td className="mono muted nowrap" title={`LLM 挖掘 · ${factor.source_model}`}>{factor.source_model}</td>
+                      : <td className="muted nowrap">{factorSources[factor.source]}</td>}
+                    <td className="mono muted nowrap"><time dateTime={factor.updated_at} title={factor.updated_at}>
+                      {dateLabel(factor.updated_at)}
+                    </time></td>
+                  </>;
+                })() : <>
                   <td className="mono nowrap">{evaluation?.universe ?? '—'}</td>
                   <td className={`numeric mono ${irTone(evaluation?.ir)}`}>{metric(evaluation?.ir)}</td>
                   <td className="numeric mono">{metric(evaluation?.fitness)}</td>

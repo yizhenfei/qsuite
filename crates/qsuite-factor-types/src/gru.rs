@@ -51,6 +51,7 @@ pub enum GruLoss {
     IcLoss,
     Mse,
     Huber,
+    NetSharpe,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -61,6 +62,10 @@ pub enum DevicePreference {
     Cpu,
     Metal,
     Cuda,
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +84,10 @@ pub struct GruHyperParams {
     pub days_per_batch: usize,
     pub seeds: Vec<u64>,
     pub device: DevicePreference,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub turnover_penalty: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_len: Option<usize>,
 }
 
 impl Default for GruHyperParams {
@@ -97,6 +106,8 @@ impl Default for GruHyperParams {
             days_per_batch: 4,
             seeds: vec![42],
             device: DevicePreference::Auto,
+            turnover_penalty: 0.0,
+            trajectory_len: None,
         }
     }
 }
@@ -126,6 +137,16 @@ impl GruHyperParams {
         {
             return Err(GruTypeError::InvalidConfig(
                 "invalid dropout, learning rate, weight decay or gradient clip".into(),
+            ));
+        }
+        if !self.turnover_penalty.is_finite() || self.turnover_penalty < 0.0 {
+            return Err(GruTypeError::InvalidConfig(
+                "turnover_penalty must be finite and nonnegative".into(),
+            ));
+        }
+        if self.trajectory_len.is_some_and(|len| len < 2) {
+            return Err(GruTypeError::InvalidConfig(
+                "trajectory_len must be >= 2".into(),
             ));
         }
         if self.seeds.is_empty()
@@ -344,6 +365,33 @@ pub const MAX_GRU_HEADER_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_GRU_MODELS: usize = 4096;
 pub const MAX_GRU_ENTRY_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_GRU_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TsGruFoldSummary {
+    pub fold_index: usize,
+    pub train_start_ms: i64,
+    pub train_end_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_end_ms: Option<i64>,
+    pub pred_start_ms: i64,
+    pub pred_end_ms: i64,
+    pub train_samples: usize,
+    pub valid_samples: usize,
+    pub pred_samples: usize,
+    pub seeds: Vec<GruSeedSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TsGruModelEntry {
+    pub fold_index: usize,
+    pub seed: u64,
+    pub pred_start_ms: i64,
+    pub pred_end_ms: i64,
+    pub best_epoch: usize,
+    pub safetensors_bytes: Vec<u8>,
+}
 
 fn is_hex_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())

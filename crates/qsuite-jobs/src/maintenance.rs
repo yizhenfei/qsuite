@@ -145,6 +145,7 @@ impl StorageMaintenanceWorker {
         let storage_issues: Vec<_> = wal_issue
             .into_iter()
             .chain(self.collect_market_snapshots())
+            .chain(self.collect_crypto_market_snapshots())
             .chain(
                 self.collect_model_blobs()
                     .err()
@@ -355,6 +356,26 @@ impl StorageMaintenanceWorker {
             }
         }
         None
+    }
+
+    fn collect_crypto_market_snapshots(&self) -> Option<String> {
+        let layout = self.manager.layout();
+        let path = layout.market_dir.join("crypto");
+        if layout.market_read_only || !path.join("manifest.json").exists() {
+            return None;
+        }
+        qsuite_store::gc_unreferenced_crypto_parquet(
+            &path,
+            self.settings.market_snapshots_keep,
+            MARKET_GC_MIN_AGE,
+        )
+        .err()
+        .map(|error| {
+            format!(
+                "Crypto market snapshot maintenance failed at {}: {error}",
+                path.display()
+            )
+        })
     }
 }
 

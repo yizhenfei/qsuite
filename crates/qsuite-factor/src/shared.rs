@@ -147,9 +147,8 @@ impl SharedExpressions {
     ) -> Option<Self> {
         let (panel, _) = inputs.factor_inputs();
         let bytes = panel
-            .dates
-            .len()
-            .checked_mul(panel.securities.len())?
+            .rows()
+            .checked_mul(panel.cols())?
             .checked_mul(size_of::<f64>())?;
         let limit = budget_bytes.checked_div(bytes)?;
         if limit == 0 {
@@ -159,7 +158,8 @@ impl SharedExpressions {
         let mut programs = Vec::new();
         for (job, factor) in factors.into_iter().enumerate() {
             let spec = &factor.spec;
-            let program = Program::compile(spec, &spec.effective_params).ok()?;
+            let program =
+                Program::compile_for_market(spec, &spec.effective_params, panel.market).ok()?;
             let mapping = interner.record(&program, job);
             programs.push((spec, program, mapping));
         }

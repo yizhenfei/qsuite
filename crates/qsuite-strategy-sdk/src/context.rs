@@ -44,6 +44,8 @@ macro_rules! context_queries {
     ($declare:ident) => {
         $declare! {
             current_date() -> value DateInt;
+            current_time_ms() -> value i64;
+            bar_interval() -> value BarIntervalView;
             trading_phase() -> value TradingPhase;
             trade_day_index() -> value usize;
             prev_trade_date(offset: usize) -> date DateInt;
@@ -61,6 +63,7 @@ macro_rules! context_queries {
             bar(symbol: Symbol) -> optional BarView;
             all_bars(filter: &SecurityFilter) -> slice BarView;
             history(symbol: Symbol, count: usize, adj: AdjustMode) -> slice HistoryBar;
+            crypto_quote(symbol: Symbol) -> optional CryptoQuoteView;
             index_bar(index_id: Symbol) -> optional IndexBarView;
             index_history(index_id: Symbol, count: usize) -> slice IndexBarView;
 
@@ -127,15 +130,22 @@ pub trait StrategyContextExt: StrategyContext {
         kind: OrderType,
     ) -> TargetResult {
         let result = (|| {
-            if !(0..=10_000).contains(&weight_bps) {
+            let is_perp = self
+                .security_info(symbol)
+                .is_some_and(|info| info.security_type == SecurityType::CryptoPerp);
+            if is_perp {
+                if !(-200_000..=200_000).contains(&weight_bps) {
+                    return Err("weight outside -200000..=200000 bps".into());
+                }
+            } else if !(0..=10_000).contains(&weight_bps) {
                 return Err("weight outside 0..=10000 bps".into());
             }
-            let equity = self.account().total_equity.raw();
-            if equity < 0 {
+            let equity = self.account().total_equity;
+            if equity.is_none() || equity.is_negative() {
                 return Err("invalid total equity".into());
             }
-            let value = i128::from(equity) * i128::from(weight_bps) / 10_000;
-            target_value(self, symbol, Money::from_raw(value as i64), kind)
+            let value = equity.checked_mul_bps(i64::from(weight_bps))?;
+            target_value(self, symbol, value, kind)
         })();
         result.inspect_err(|err| self.error(&format!("order_target_weight_bps {symbol}: {err}")))
     }
@@ -150,44 +160,70 @@ fn target_qty(
     target: Qty,
     kind: OrderType,
 ) -> TargetResult {
-    if target < 0 {
+    if target.is_none() {
+        return Err("missing target quantity".into());
+    }
+    let is_perp = ctx
+        .security_info(symbol)
+        .is_some_and(|info| info.security_type == SecurityType::CryptoPerp);
+    if !is_perp && target.is_negative() {
         return Err("negative target quantity".into());
     }
-    let mut projected = i128::from(ctx.position(symbol).map_or(0, |p| p.total_qty));
+
+    let mut projected = ctx
+        .position(symbol)
+        .map_or(Qty::from_raw(0, target.scale()), |p| p.total_qty);
+    if projected.is_none() {
+        return Err("invalid position quantity".into());
+    }
     for pending in ctx.open_orders().iter().filter(|p| p.symbol == symbol) {
-        let remaining = i128::from(pending.order_qty) - i128::from(pending.filled_qty);
-        projected += match pending.side {
-            Side::Buy => remaining,
-            Side::Sell => -remaining,
+        let remaining = pending.order_qty.checked_sub(pending.filled_qty)?;
+        projected = match pending.side {
+            Side::Buy => projected.checked_add(remaining)?,
+            Side::Sell => projected.checked_sub(remaining)?,
         };
     }
-    let delta = i128::from(target) - projected;
-    let qty = Qty::try_from(delta.abs()).map_err(|_| "order quantity overflow")?;
-    if qty == 0 {
+
+    let delta = target.checked_sub(projected)?;
+    if delta.is_zero() {
         return Ok(None);
     }
-    let (side, qty) = if delta > 0 {
+    let qty = delta.abs()?;
+    let (side, qty) = if is_perp {
         let info = ctx.security_info(symbol).ok_or("missing security info")?;
-        if info.min_order_qty < 0 || info.order_qty_step <= 0 {
+        if info.order_qty_step.raw() <= 0 {
+            return Err("invalid perp lot rules".into());
+        }
+        let side = if delta.is_positive() {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let qty = if target.is_zero() {
+            qty
+        } else {
+            qty.checked_floor_step(info.order_qty_step)?
+        };
+        (side, qty)
+    } else if delta.is_positive() {
+        let info = ctx.security_info(symbol).ok_or("missing security info")?;
+        if info.min_order_qty.raw() < 0 || info.order_qty_step.raw() <= 0 {
             return Err("invalid buy lot rules".into());
         }
         (
             Side::Buy,
             round_buy_qty(qty, info.min_order_qty, info.order_qty_step),
         )
-    } else if target == 0 {
+    } else if target.is_zero() {
         (Side::Sell, qty)
     } else {
         let info = ctx.security_info(symbol).ok_or("missing security info")?;
-        if info.order_qty_step <= 0 {
+        if info.order_qty_step.raw() <= 0 {
             return Err("invalid sell lot rules".into());
         }
-        (
-            Side::Sell,
-            (qty / info.order_qty_step) * info.order_qty_step,
-        )
+        (Side::Sell, qty.checked_floor_step(info.order_qty_step)?)
     };
-    if qty == 0 {
+    if qty.is_zero() {
         return Ok(None);
     }
     ctx.submit_order(&OrderRequest::new(symbol, side, qty, kind))
@@ -200,18 +236,34 @@ fn target_value(
     target: Money,
     kind: OrderType,
 ) -> TargetResult {
-    let value = target.raw();
-    if value < 0 {
+    if target.is_none() {
+        return Err("missing target value".into());
+    }
+    let is_perp = ctx
+        .security_info(symbol)
+        .is_some_and(|info| info.security_type == SecurityType::CryptoPerp);
+    if !is_perp && target.is_negative() {
         return Err("negative target value".into());
     }
-    if value == 0 {
-        return target_qty(ctx, symbol, 0, kind);
+    if target.is_zero() {
+        return target_qty(ctx, symbol, Qty::ZERO, kind);
     }
     let price = ctx
         .bar(symbol)
         .and_then(|bar| bar.ref_price())
-        .map(Price::raw)
-        .filter(|&price| price > 0)
+        .filter(|price| price.is_positive())
         .ok_or("missing or invalid reference price")?;
-    target_qty(ctx, symbol, value / price, kind)
+    let info = ctx.security_info(symbol).ok_or("missing security info")?;
+    let step = info.order_qty_step;
+    let qty = if target.is_negative() {
+        let abs_budget = Money::from_raw(
+            target.raw().checked_abs().ok_or(SdkError::Overflow)?,
+            target.currency,
+            target.scale,
+        );
+        abs_budget.affordable_qty(price, step)?.checked_neg()?
+    } else {
+        target.affordable_qty(price, step)?
+    };
+    target_qty(ctx, symbol, qty, kind)
 }

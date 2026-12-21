@@ -72,7 +72,7 @@ impl<const KIND: u8> Strategy for Channel<KIND> {
             }
             let floor = self.stop.max(d(low));
             if self.pending_clear || price < floor || (gold && price == floor) {
-                return submit_qty(ctx, symbol, Side::Sell, pos.sellable_qty);
+                return submit_qty(ctx, symbol, Side::Sell, crate::whole(pos.sellable_qty));
             }
             if gold && !self.locked && price >= avg + d(2) * n {
                 self.stop = avg;

@@ -187,6 +187,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "study_seed_contract_convergence",
         sql: include_str!("schema_v21.sql"),
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 22,
+        name: "multi_market_crypto",
+        sql: include_str!("schema_v22.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -409,9 +416,27 @@ fn resolve(conn: &Connection, raw: &str) -> Result<i64> {
         TargetRef::Id(id) => {
             conn.query_row("SELECT id FROM factors WHERE id=?1", [id], |r| r.get(0))
         }
-        TargetRef::Name(name) => {
-            conn.query_row("SELECT id FROM factors WHERE name=?1", [name], |r| r.get(0))
-        }
+        TargetRef::Name(name) => conn.query_row(
+            "SELECT id FROM factors WHERE name=?1 ORDER BY (market='cn_a') DESC, id ASC LIMIT 1",
+            [name],
+            |r| r.get(0),
+        ),
+    };
+    id.optional()?
+        .ok_or_else(|| FactorStoreError::NotFound(raw.into()))
+}
+fn resolve_in_market(conn: &Connection, market: &str, raw: &str) -> Result<i64> {
+    let id = match TargetRef::parse(raw)? {
+        TargetRef::Id(id) => conn.query_row(
+            "SELECT id FROM factors WHERE id=?1 AND market=?2",
+            params![id, market],
+            |r| r.get(0),
+        ),
+        TargetRef::Name(name) => conn.query_row(
+            "SELECT id FROM factors WHERE name=?1 AND market=?2",
+            params![name, market],
+            |r| r.get(0),
+        ),
     };
     id.optional()?
         .ok_or_else(|| FactorStoreError::NotFound(raw.into()))
@@ -465,12 +490,12 @@ where
         .parse::<T>()
         .map_err(|e| FactorStoreError::Storage(e.to_string()))
 }
-fn check_name(conn: &Connection, name: Option<&str>, skip: i64) -> Result<()> {
+fn check_name(conn: &Connection, market: &str, name: Option<&str>, skip: i64) -> Result<()> {
     if let Some(name) = name
         && let Some(existing_id) = conn
             .query_row(
-                "SELECT id FROM factors WHERE name=?1 AND id!=?2",
-                params![name, skip],
+                "SELECT id FROM factors WHERE market=?1 AND name=?2 AND id!=?3",
+                params![market, name, skip],
                 |r| r.get(0),
             )
             .optional()?
@@ -488,7 +513,7 @@ fn reusable(conn: &Connection, study_id: i64, hash: &str, kind: FactorKind) -> R
             "SELECT f.id,f.kind,sf.factor_id IS NOT NULL
              FROM factors f
              LEFT JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?1
-             WHERE f.expr_hash=?2",
+             WHERE f.market=(SELECT market FROM studies WHERE id=?1) AND f.expr_hash=?2",
             params![study_id, hash],
             |r| {
                 Ok((
@@ -535,9 +560,11 @@ impl FactorStore {
             return Ok(None);
         };
         Ok(conn
-            .query_row("SELECT id FROM studies WHERE is_default=1", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT id FROM studies WHERE is_default=1 ORDER BY (market='cn_a') DESC, id ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
             .optional()?)
     }
     pub fn lookup_factor_hashes(
@@ -714,20 +741,26 @@ impl FactorStore {
         study_id: i64,
         input: CreateFactorInput<'_>,
     ) -> Result<FactorRecord> {
-        require_phase(&load_study(tx, Some(study_id))?, PhaseKind::FactorMining)?;
+        let study = load_study(tx, Some(study_id))?;
+        require_phase(&study, PhaseKind::FactorMining)?;
+        let market_domain = study
+            .market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
         let spec = FactorSpec::parse_toml(input.expr_toml).map_err(FactorStoreError::Factor)?;
-        let checked = check_factor(&spec).map_err(FactorStoreError::Factor)?;
+        let checked = qsuite_factor::check_factor_for_market(&spec, market_domain)
+            .map_err(FactorStoreError::Factor)?;
         let hash = checked.expr_hash;
         let mut reuse = reusable(tx, study_id, &hash, FactorKind::Expr)?;
         if reuse.is_none() && input.source == FactorSource::Llm {
             let mut stmt=tx.prepare("SELECT f.id,f.expr_toml,sf.factor_id IS NOT NULL
                  FROM factors f LEFT JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?1
-                 WHERE f.kind='expr' AND f.canonical_hash=?2 ORDER BY (f.source='manual') DESC,f.id ASC")?;
-            let mut rows = stmt.query(params![study_id, checked.canonical_hash])?;
+                 WHERE f.market=?2 AND f.kind='expr' AND f.canonical_hash=?3 ORDER BY (f.source='manual') DESC,f.id ASC")?;
+            let mut rows = stmt.query(params![study_id, study.market, checked.canonical_hash])?;
             while let Some(row) = rows.next()? {
                 let raw: String = row.get(1)?;
                 if FactorSpec::parse_toml(&raw)
-                    .and_then(|s| check_factor(&s))
+                    .and_then(|s| qsuite_factor::check_factor_for_market(&s, market_domain))
                     .is_ok_and(|c| c.oriented_canonical_hash == checked.oriented_canonical_hash)
                 {
                     let existing_id = row.get(0)?;
@@ -752,7 +785,7 @@ impl FactorStore {
             if let Some(name) = input.name {
                 validate_factor_name(name)?;
             }
-            check_name(tx, input.name, 0)?;
+            check_name(tx, &study.market, input.name, 0)?;
             let parents = input
                 .parents
                 .iter()
@@ -760,9 +793,9 @@ impl FactorStore {
                 .collect::<Result<BTreeSet<_>>>()?;
             let source_model = input.source_model.map(str::trim).filter(|s| !s.is_empty());
             tx.execute(
-     "INSERT INTO factors (name,description,expr_toml,expr_hash,source,source_model,created_at,updated_at,canonical_hash)
-                        VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8)",
-                        params![input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,now(),checked.canonical_hash])?;
+     "INSERT INTO factors (market,name,description,expr_toml,expr_hash,source,source_model,created_at,updated_at,canonical_hash)
+                        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)",
+                        params![study.market,input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,now(),checked.canonical_hash])?;
             let id = tx.last_insert_rowid();
             for parent in parents {
                 tx.execute(
@@ -1058,13 +1091,15 @@ impl FactorStore {
         }
         if let Some(Some(name)) = input.name {
             validate_factor_name(name)?;
-            check_name(tx, Some(name), id)?;
+            let m: String =
+                tx.query_row("SELECT market FROM factors WHERE id=?1", [id], |r| r.get(0))?;
+            check_name(tx, &m, Some(name), id)?;
         }
         let stamp = now();
         if input.status.is_some() || input.status_note.is_some() {
             tx.execute(
                 "UPDATE study_factors SET status=?,status_note=?,updated_at=?
-             WHERE study_id=? AND factor_id=?",
+                 WHERE study_id=? AND factor_id=?",
                 params![
                     status,
                     input.status_note.unwrap_or(existing.status_note.as_deref()),

@@ -5,6 +5,7 @@ import type { SiteResources, ServiceStatus } from '../api/types';
 import { ErrorText, decimalInput, durationLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import MiningSettingsCard from './MiningSettingsCard';
+import { formatUtcMs } from './crypto';
 
 function bytesLabel(bytes: number | null | undefined) {
   if (bytes == null) return '—';
@@ -211,6 +212,12 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
               {storage?.home_free_bytes != null
                 ? `${bytesLabel(storage.home_free_bytes)} (${storage.home_free_percent?.toFixed(1) ?? '—'}%)`
                 : '—'}
+            </dd>
+            <dt className="muted">加密行情快照</dt>
+            <dd className="mono">
+              {status?.crypto_market?.available
+                ? `${status.crypto_market.instruments_count} 标的 · ${status.crypto_market.intervals.join('/')} · ${formatUtcMs(status.crypto_market.latest_bar_time_ms)}`
+                : '未初始化'}
             </dd>
           </dl>
         </section>

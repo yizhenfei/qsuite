@@ -175,11 +175,15 @@ fn factors(
     let bars = &bars[bars.partition_point(|bar| bar.trade_date < start40)..];
     let n = bars.len() as f64;
     let high_mean = bars.iter().map(|bar| bar.high.raw() as f64).sum::<f64>() / n;
-    let vol_mean = bars.iter().map(|bar| bar.volume.max(0) as f64).sum::<f64>() / n;
+    let vol_mean = bars
+        .iter()
+        .map(|bar| crate::whole(bar.volume).max(0) as f64)
+        .sum::<f64>()
+        / n;
     let (mut cov, mut high_ss, mut vol_ss) = (0.0, 0.0, 0.0);
     for bar in bars {
         let dh = bar.high.raw() as f64 - high_mean;
-        let dv = bar.volume.max(0) as f64 - vol_mean;
+        let dv = crate::whole(bar.volume).max(0) as f64 - vol_mean;
         cov += dh * dv;
         high_ss += dh * dh;
         vol_ss += dv * dv;
@@ -234,7 +238,7 @@ fn select(ctx: &dyn StrategyContext, ranked: &[Symbol]) -> Vec<Symbol> {
     let mut counts = BTreeMap::new();
     let held = |symbol| {
         ctx.position(symbol)
-            .is_some_and(|position| position.total_qty > 0)
+            .is_some_and(|position| crate::whole(position.total_qty) > 0)
     };
     let keep = ranked
         .iter()
@@ -274,7 +278,13 @@ fn rebalance(
         if !selected.contains(&position.symbol)
             && let Some(bar) = open_bar(ctx, position.symbol).filter(|&bar| sellable(bar))
         {
-            orders.sell(ctx, bar, position, position.sellable_qty, OrderType::Market)?;
+            orders.sell(
+                ctx,
+                bar,
+                position,
+                crate::whole(position.sellable_qty),
+                OrderType::Market,
+            )?;
         }
     }
     let mut buys = Vec::new();
@@ -283,7 +293,7 @@ fn rebalance(
             continue;
         };
         let position = ctx.position(symbol);
-        let held = position.map_or(0, |p| p.total_qty);
+        let held = position.map_or(0, |p| crate::whole(p.total_qty));
         let current = value(held, bar.open);
         let desired = (target / i128::from(bar.open.raw())) as i64;
         if current * 100 > target * 115

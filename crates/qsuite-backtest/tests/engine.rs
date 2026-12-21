@@ -10,8 +10,8 @@ use qsuite_core::{
 };
 use qsuite_store::DataStore;
 use qsuite_strategy_sdk::{
-    FillView, LogLevel, OrderRequest, OrderStatus, OrderType, OrderView, Price, RejectReason, Side,
-    Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol, TradingPhase,
+    FillView, LogLevel, OrderRequest, OrderStatus, OrderType, OrderView, Price, Qty, RejectReason,
+    Side, Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol, TradingPhase,
 };
 use rust_decimal::Decimal;
 use tempfile::TempDir;
@@ -118,16 +118,21 @@ fn config(dates: &[TradeDate]) -> BacktestConfig {
 }
 
 fn market(code: &str, side: Side, qty: i64) -> OrderRequest {
-    OrderRequest::new(Symbol::from_str(code), side, qty, OrderType::Market)
+    OrderRequest::new(
+        Symbol::from_str(code),
+        side,
+        Qty::shares(qty),
+        OrderType::Market,
+    )
 }
 
 fn limit(code: &str, side: Side, qty: i64, cents: i64) -> OrderRequest {
     OrderRequest::new(
         Symbol::from_str(code),
         side,
-        qty,
+        Qty::shares(qty),
         OrderType::Limit {
-            price: Price::from_raw(cents * 100),
+            price: Price::cny_raw(cents * 100),
         },
     )
 }
@@ -279,16 +284,16 @@ fn lifecycle_executes_open_orders_on_their_causal_day() {
     let before = strategy.saw(0, BeforeTrading);
     assert_eq!((before.open, before.close), (None, None));
     let open = strategy.saw(0, OnBarOpen);
-    assert_eq!((open.open, open.close), (Some(Price::from_yuan(10)), None));
+    assert_eq!((open.open, open.close), (Some(Price::cny_yuan(10)), None));
     assert_eq!(open.today_orders[0].status, OrderStatus::Pending);
     let close = strategy.saw(0, OnBarClose);
-    assert_eq!(close.close, Some(Price::from_yuan(11)));
+    assert_eq!(close.close, Some(Price::cny_yuan(11)));
     assert_eq!(close.today_fills.len(), 2);
     assert_eq!(close.today_orders[0].status, OrderStatus::Filled);
     assert_eq!(strategy.saw(0, AfterTrading).open_orders[0].order_id, 3);
     assert!(strategy.saw(1, Finish).open_orders.is_empty());
     assert_eq!(result.equity_curve[0].market_value, d("2200"));
-    assert_eq!(result.final_positions[0].sellable_qty, 200);
+    assert_eq!(result.final_positions[0].sellable_qty, Qty::shares(200));
 }
 
 #[test]

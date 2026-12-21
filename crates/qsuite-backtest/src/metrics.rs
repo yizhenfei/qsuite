@@ -503,6 +503,9 @@ mod tests {
                 drawdown: 0.0,
                 position_count: 0,
                 turnover_amount: Decimal::ZERO,
+                unrealized_pnl: Decimal::ZERO,
+                margin_used: Decimal::ZERO,
+                cumulative_funding: Decimal::ZERO,
             })
             .collect()
     }

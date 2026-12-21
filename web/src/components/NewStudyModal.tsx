@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { StudySegmentInput, StudyTemplate } from '../api/types';
+import type { MarketDomain, StudySegmentInput, StudyTemplate } from '../api/types';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { UniverseSelect } from './UniverseSelect';
 import { phases } from './study';
+import { cryptoInstrumentOptions, cryptoIntervalOptions } from './crypto';
 import { execPriceLabel, neutralizeLabel } from './studyLabels';
 
 const holdout = ['2025-01-02', null];
@@ -13,6 +14,11 @@ const dates: Record<number, (string | null)[][]> = {
   2: [['2016-01-04', '2024-12-31'], holdout],
   3: [['2016-01-04', '2022-12-30'], validation, holdout],
   4: [['2016-01-04', '2020-12-31'], ['2021-01-04', '2022-12-30'], validation, holdout],
+};
+const cryptoDates: Record<number, (string | null)[][]> = {
+  2: [['2020-01-01', '2024-12-31'], ['2025-01-01', null]],
+  3: [['2020-01-01', '2022-12-31'], ['2023-01-01', '2024-12-31'], ['2025-01-01', null]],
+  4: [['2020-01-01', '2021-12-31'], ['2022-01-01', '2023-12-31'], ['2024-01-01', '2024-12-31'], ['2025-01-01', null]],
 };
 
 function boundLabels(template: StudyTemplate, seq: number) {
@@ -29,16 +35,20 @@ const fallbackBenchmarks = [
   { id: '000016.SH', name: '上证50' },
 ];
 
-export default function NewStudyModal({ onClose, onCreated }: {
+export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
+  market?: MarketDomain;
   onClose: () => void;
   onCreated: (id: number) => void;
 }) {
+  const isCrypto = market === 'crypto';
   const templates = useQuery(api.studyTemplates);
-  const universes = useQuery(api.miningUniverses);
-  const benchmarks = useQuery(api.miningBenchmarks);
+  const universes = useQuery(api.miningUniverses, { enabled: !isCrypto });
+  const benchmarks = useQuery(api.miningBenchmarks, { enabled: !isCrypto });
   const [template, setTemplate] = useState<StudyTemplate>();
   const [segments, setSegments] = useState<StudySegmentInput[]>([]);
-  const [universe, setUniverse] = useState('all-stock');
+  const [universe, setUniverse] = useState(isCrypto ? 'BTCUSDT-PERP.BINANCE' : 'all-stock');
+  const [barInterval, setBarInterval] = useState('1h');
+  const [feeBps, setFeeBps] = useState('5');
   const [benchmark, setBenchmark] = useState('000300.SH');
   const [neutralize, setNeutralize] = useState('sector');
   const [busy, setBusy] = useState(false);
@@ -51,8 +61,9 @@ export default function NewStudyModal({ onClose, onCreated }: {
   function choose(item: StudyTemplate) {
     setTemplate(item);
     setError(undefined);
+    const table = isCrypto ? cryptoDates : dates;
     setSegments(item.segments.map(({ name }, i) => {
-      const [start, end] = dates[item.segments.length]?.[i] ?? [];
+      const [start, end] = table[item.segments.length]?.[i] ?? [];
       return { name, start_date: start ?? '', end_date: end ?? null };
     }));
   }
@@ -79,7 +90,20 @@ export default function NewStudyModal({ onClose, onCreated }: {
     setBusy(true);
     setError(undefined);
     try {
-      const study = await api.createStudy({
+      const study = await api.createStudy(isCrypto ? {
+        market: 'crypto',
+        bar_interval: barInterval,
+        fee_bps: Number(feeBps),
+        name,
+        universe,
+        benchmark: 'BTCUSDT.BINANCE',
+        neutralize: 'none',
+        exec_price: String(form.get('price')),
+        min_list_days: 0,
+        segments,
+        phases: template.phases,
+      } : {
+        market: 'cn_a',
         name, universe, benchmark: benchmark.trim(), neutralize, exec_price: String(form.get('price')),
         min_list_days: Number(form.get('days')), segments, phases: template.phases,
       });
@@ -91,37 +115,53 @@ export default function NewStudyModal({ onClose, onCreated }: {
     }
   }
 
-  return <Dialog title="新建研究课题" wide onClose={onClose} busy={busy}>
+  return <Dialog title={isCrypto ? '新建加密货币课题' : '新建研究课题'} wide onClose={onClose} busy={busy}>
     <form className="dialog-form" onSubmit={submit}>
       <div className="dialog-body form-stack">
         <label>课题名称 *<input required name="name" /></label>
-        <div className="field-grid three">
-          <label>股票池<UniverseSelect options={universes.data} value={universe} onChange={value => {
-            setUniverse(value);
-            if (value.endsWith('.SH') || value.endsWith('.SZ')) setBenchmark(value);
-            if (value === 'all-etf' && (neutralize === 'sector' || neutralize === 'industry')) setNeutralize('none');
-          }} /></label>
-          <label>基准指数<select value={benchmark} disabled={!benchmarks.data && !benchmarks.error}
-            onChange={(e) => setBenchmark(e.target.value)}>
-            {!hasBenchmark && <option value={benchmark}>{benchmark}</option>}
-            {benchmarkOptions.map((item) => (
-              <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>
-            ))}
-          </select></label>
-          <label>行业中性化<select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
-            {(['sector', 'industry', 'market', 'none'] as const).map((v) => (
-              <option key={v} value={v} disabled={universe === 'all-etf' && (v === 'sector' || v === 'industry')}>
-                {neutralizeLabel(v)}
-              </option>
-            ))}
-          </select></label>
-          <label>成交价口径<select name="price">
-            {(['open', 'vwap'] as const).map((v) => <option key={v} value={v}>{execPriceLabel(v)}</option>)}
-          </select></label>
-          <label>最少上市天数<input name="days" required type="number" min={0} defaultValue={60} /></label>
-        </div>
-        <ErrorText message={universes.error} retry={universes.retry} />
-        <ErrorText message={benchmarks.error} retry={benchmarks.retry} />
+        {isCrypto ? (
+          <div className="field-grid two">
+            <label>交易标的<select value={universe} onChange={(e) => setUniverse(e.target.value)}>
+              {cryptoInstrumentOptions.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+            </select></label>
+            <label>K 线周期<select value={barInterval} onChange={(e) => setBarInterval(e.target.value)}>
+              {cryptoIntervalOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select></label>
+            <label>成交价口径<select name="price">
+              {(['open', 'vwap'] as const).map((v) => <option key={v} value={v}>{execPriceLabel(v)}</option>)}
+            </select></label>
+            <label>单边手续费率 (bps)<input className="mono" required type="number" step="0.5" min={0} max={500}
+              value={feeBps} onChange={(e) => setFeeBps(e.target.value)} /></label>
+          </div>
+        ) : (
+          <div className="field-grid three">
+            <label>股票池<UniverseSelect options={universes.data} value={universe} onChange={value => {
+              setUniverse(value);
+              if (value.endsWith('.SH') || value.endsWith('.SZ')) setBenchmark(value);
+              if (value === 'all-etf' && (neutralize === 'sector' || neutralize === 'industry')) setNeutralize('none');
+            }} /></label>
+            <label>基准指数<select value={benchmark} disabled={!benchmarks.data && !benchmarks.error}
+              onChange={(e) => setBenchmark(e.target.value)}>
+              {!hasBenchmark && <option value={benchmark}>{benchmark}</option>}
+              {benchmarkOptions.map((item) => (
+                <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>
+              ))}
+            </select></label>
+            <label>行业中性化<select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
+              {(['sector', 'industry', 'market', 'none'] as const).map((v) => (
+                <option key={v} value={v} disabled={universe === 'all-etf' && (v === 'sector' || v === 'industry')}>
+                  {neutralizeLabel(v)}
+                </option>
+              ))}
+            </select></label>
+            <label>成交价口径<select name="price">
+              {(['open', 'vwap'] as const).map((v) => <option key={v} value={v}>{execPriceLabel(v)}</option>)}
+            </select></label>
+            <label>最少上市天数<input name="days" required type="number" min={0} defaultValue={60} /></label>
+          </div>
+        )}
+        {!isCrypto && <ErrorText message={universes.error} retry={universes.retry} />}
+        {!isCrypto && <ErrorText message={benchmarks.error} retry={benchmarks.retry} />}
         <ErrorText message={templates.error} retry={templates.retry} />
         <div className="field-grid two" role="group" aria-label="工作流模板">
           {templates.data?.map((t) => <button type="button" className="button study-template" key={t.id}

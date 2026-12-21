@@ -70,7 +70,25 @@ QSUITE_CLI_DEP_EXCEPTIONS: dict[str, str] = {}
 # 3. tools/jq_reconcile/factor_core.py must stay synchronized with qsuite-factor DSL.
 #    Add an entry here ONLY when a QSuite-exclusive field/operator intentionally
 #    has no JoinQuant equivalent.
-JQ_UNSUPPORTED_FIELDS: dict[str, str] = {}
+JQ_UNSUPPORTED_FIELDS: dict[str, str] = {
+    "taker_buy_vol": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "taker_buy_amount": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "net_taker_vol": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "taker_buy_ratio": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "trade_count": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "mark_close": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "index_close": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "spot_close": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "spot_volume": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "perp_basis": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "funding_rate": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "open_interest": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "open_interest_value": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "top_ls_pos_ratio": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "top_ls_acc_ratio": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "global_ls_acc_ratio": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "taker_ls_vol_ratio": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+}
 JQ_UNSUPPORTED_OPS: dict[str, str] = {}
 
 # 4. unsafe_code = "forbid" workspace-wide; only explicit FFI boundaries may opt out.
@@ -95,7 +113,12 @@ FIXED_POINT_DIRS: tuple[str, ...] = (
 FLOAT_ALLOWLIST_IN_FIXED_POINT_DIRS: dict[str, str] = {
     "crates/qsuite-strategy-sdk/src/stats.rs:stats": "Dimensionless returns and risk statistics only",
     "crates/qsuite-strategy-sdk/src/types.rs:to_f64": "Explicit to_f64 for strategy analysis only",
+    "crates/qsuite-strategy-sdk/src/types.rs:funding_rate_opt": "Explicit funding_rate_opt conversion for strategy analytics only",
     "crates/qsuite-backtest/src/metrics.rs": (
+        "Post-trade portfolio analytics (Sharpe/Sortino/volatility); "
+        "does not touch quote storage, order matching, or cash ledger"
+    ),
+    "crates/qsuite-backtest/src/crypto/metrics.rs": (
         "Post-trade portfolio analytics (Sharpe/Sortino/volatility); "
         "does not touch quote storage, order matching, or cash ledger"
     ),
@@ -262,10 +285,19 @@ def lint_overrides(dirs: tuple[str, ...], group: str, lint: str) -> set[str]:
                     r"(?=\s*pub fn to_f64\(self\) -> f64)",
                     "",
                     source,
-                    count=1,
+                    count=2,
                 )
                 if count:
                     found.add(f"{rel}:to_f64")
+                source, funding_count = re.subn(
+                    r'#\[expect\(\s*clippy::float_arithmetic,\s*reason\s*=\s*"[^"]+"\s*\)\]'
+                    r"(?=\s*pub fn funding_rate_opt\(&self\) -> Option<f64>)",
+                    "",
+                    source,
+                    count=1,
+                )
+                if funding_count:
+                    found.add(f"{rel}:funding_rate_opt")
             if group == "clippy" and rel == "crates/qsuite-strategy-sdk/src/stats.rs":
                 key = f"{rel}:stats"
                 reason = re.escape(FLOAT_ALLOWLIST_IN_FIXED_POINT_DIRS[key])

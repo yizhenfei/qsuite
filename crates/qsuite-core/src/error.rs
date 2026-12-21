@@ -31,6 +31,16 @@ pub enum CoreError {
     DivisionByZero,
     /// Trading calendar failed emptiness or strict ordering checks.
     InvalidCalendar(String),
+    /// Invalid crypto instrument identifier or specification.
+    InvalidCryptoInstrument(String),
+    /// Invalid unified bar timestamp or interval alignment.
+    InvalidBarTime(String),
+    /// Crypto kline or mark/index bar violated a data invariant.
+    InvalidCryptoBar(String),
+    /// Crypto funding rate record violated a data invariant.
+    InvalidCryptoFundingRate(String),
+    /// Crypto open interest / metrics record violated a data invariant.
+    InvalidCryptoOiMetrics(String),
 }
 
 impl fmt::Display for CoreError {
@@ -51,6 +61,11 @@ impl fmt::Display for CoreError {
             Self::DecimalOverflow => f.write_str("decimal arithmetic overflow"),
             Self::DivisionByZero => f.write_str("decimal division by zero"),
             Self::InvalidCalendar(m) => write!(f, "invalid trading calendar: {m}"),
+            Self::InvalidCryptoInstrument(m) => write!(f, "invalid crypto instrument: {m}"),
+            Self::InvalidBarTime(m) => write!(f, "invalid bar time: {m}"),
+            Self::InvalidCryptoBar(m) => write!(f, "invalid crypto bar: {m}"),
+            Self::InvalidCryptoFundingRate(m) => write!(f, "invalid crypto funding rate: {m}"),
+            Self::InvalidCryptoOiMetrics(m) => write!(f, "invalid crypto OI metrics: {m}"),
         }
     }
 }

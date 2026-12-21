@@ -1,14 +1,223 @@
 use crate::ffi::{AbiLayout, hash_bytes, hash_numbers, struct_layout, type_layout};
-use std::{fmt, str};
+use std::{
+    cmp::Ordering,
+    error::Error,
+    fmt,
+    hash::{Hash, Hasher},
+    str,
+};
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 pub const PRICE_SCALE_FACTOR: i64 = 10_000;
+pub const CRYPTO_PRICE_SCALE: u8 = 4;
+pub const CRYPTO_QTY_SCALE: u8 = 8;
+pub const CRYPTO_RATE_SCALE: u8 = 8;
 pub const PRICE_NONE: i64 = i64::MIN;
 pub const MONEY_NONE: i64 = i64::MIN;
-pub const QTY_NONE: Qty = i64::MIN;
+pub const QTY_NONE: i64 = i64::MIN;
+pub const RATE_NONE: i64 = i64::MIN;
+pub const TIME_NONE: i64 = i64::MIN;
 pub const DATE_NONE: i32 = i32::MIN;
-pub type Qty = i64;
+pub const MAX_FIXED_SCALE: u8 = 12;
 pub type OrderId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SdkError {
+    CurrencyMismatch { lhs: Currency, rhs: Currency },
+    Overflow,
+    InvalidScale,
+    InvalidFormat,
+    DivisionByZero,
+    MissingValue,
+}
+
+impl fmt::Display for SdkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CurrencyMismatch { lhs, rhs } => {
+                write!(f, "currency mismatch: {lhs} vs {rhs}")
+            }
+            Self::Overflow => f.write_str("fixed-point overflow"),
+            Self::InvalidScale => f.write_str("invalid decimal scale"),
+            Self::InvalidFormat => f.write_str("invalid decimal format"),
+            Self::DivisionByZero => f.write_str("division by zero"),
+            Self::MissingValue => f.write_str("missing fixed-point value"),
+        }
+    }
+}
+
+impl Error for SdkError {}
+
+impl From<SdkError> for String {
+    fn from(err: SdkError) -> Self {
+        err.to_string()
+    }
+}
+
+const fn pow10_i128(scale: u8) -> Option<i128> {
+    if scale > 38 {
+        return None;
+    }
+    Some(10_i128.pow(scale as u32))
+}
+
+fn div_round_half_up_i128(num: i128, den: i128) -> Result<i128, SdkError> {
+    if den == 0 {
+        return Err(SdkError::DivisionByZero);
+    }
+    let sign = if (num < 0) ^ (den < 0) {
+        -1_i128
+    } else {
+        1_i128
+    };
+    let abs_num = num.unsigned_abs();
+    let abs_den = den.unsigned_abs();
+    let q = abs_num / abs_den;
+    let r = abs_num % abs_den;
+    let rounded = if r >= abs_den - r {
+        q.checked_add(1).ok_or(SdkError::Overflow)?
+    } else {
+        q
+    };
+    let signed = i128::try_from(rounded).map_err(|_| SdkError::Overflow)?;
+    signed.checked_mul(sign).ok_or(SdkError::Overflow)
+}
+
+fn scale_i128_half_up(value: i128, from_scale: u8, to_scale: u8) -> Result<i128, SdkError> {
+    if from_scale > MAX_FIXED_SCALE || to_scale > MAX_FIXED_SCALE {
+        return Err(SdkError::InvalidScale);
+    }
+    if from_scale == to_scale {
+        return Ok(value);
+    }
+    if to_scale > from_scale {
+        let factor = pow10_i128(to_scale - from_scale).ok_or(SdkError::InvalidScale)?;
+        value.checked_mul(factor).ok_or(SdkError::Overflow)
+    } else {
+        let factor = pow10_i128(from_scale - to_scale).ok_or(SdkError::InvalidScale)?;
+        div_round_half_up_i128(value, factor)
+    }
+}
+
+fn align_pair_i128(a: i64, sa: u8, b: i64, sb: u8) -> Result<(i128, i128, u8), SdkError> {
+    if sa > MAX_FIXED_SCALE || sb > MAX_FIXED_SCALE {
+        return Err(SdkError::InvalidScale);
+    }
+    let target = sa.max(sb);
+    let av = scale_i128_half_up(i128::from(a), sa, target)?;
+    let bv = scale_i128_half_up(i128::from(b), sb, target)?;
+    Ok((av, bv, target))
+}
+
+fn checked_i64_non_none(value: i128) -> Result<i64, SdkError> {
+    let out = i64::try_from(value).map_err(|_| SdkError::Overflow)?;
+    if out == i64::MIN {
+        Err(SdkError::Overflow)
+    } else {
+        Ok(out)
+    }
+}
+
+fn parse_decimal_scaled(s: &str, scale: u8) -> Result<i64, SdkError> {
+    if scale > MAX_FIXED_SCALE {
+        return Err(SdkError::InvalidScale);
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        return Err(SdkError::InvalidFormat);
+    }
+    let (negative, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    if rest.is_empty() {
+        return Err(SdkError::InvalidFormat);
+    }
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') || f.is_empty() && i.is_empty() {
+                return Err(SdkError::InvalidFormat);
+            }
+            (i, f)
+        }
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return Err(SdkError::InvalidFormat);
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(SdkError::InvalidFormat);
+    }
+    let mut acc: i128 = 0;
+    for b in int_part.bytes() {
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(i128::from(b - b'0')))
+            .ok_or(SdkError::Overflow)?;
+    }
+    let target = usize::from(scale);
+    let mut round_up = false;
+    for idx in 0..target {
+        let d = frac_part.as_bytes().get(idx).copied().unwrap_or(b'0') - b'0';
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(i128::from(d)))
+            .ok_or(SdkError::Overflow)?;
+    }
+    if let Some(&next_byte) = frac_part.as_bytes().get(target)
+        && next_byte >= b'5'
+    {
+        round_up = true;
+    }
+    if round_up {
+        acc = acc.checked_add(1).ok_or(SdkError::Overflow)?;
+    }
+    let signed = if negative {
+        acc.checked_neg().ok_or(SdkError::Overflow)?
+    } else {
+        acc
+    };
+    checked_i64_non_none(signed)
+}
+
+fn format_scaled_decimal(raw: i64, scale: u8, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let neg = raw < 0;
+    let mag = raw.unsigned_abs();
+    if scale == 0 {
+        return if neg {
+            write!(f, "-{mag}")
+        } else {
+            write!(f, "{mag}")
+        };
+    }
+    let div = 10_u64.pow(u32::from(scale));
+    let whole = mag / div;
+    let frac = mag % div;
+    if neg {
+        write!(f, "-{whole}.{frac:0width$}", width = usize::from(scale))
+    } else {
+        write!(f, "{whole}.{frac:0width$}", width = usize::from(scale))
+    }
+}
+
+fn normalize_for_hash(raw: i64, scale: u8) -> i128 {
+    let mut v = i128::from(raw);
+    let mut s = scale;
+    while s > 0 && v % 10 == 0 {
+        v /= 10;
+        s -= 1;
+    }
+    if v == 0 {
+        return 0;
+    }
+    // Combine reduced value with canonical scale so equal cross-scale values hash identically.
+    v.wrapping_mul(100).wrapping_add(i128::from(s))
+}
 
 pub(crate) fn write_prefix(buf: &mut [u8], text: &str) -> usize {
     let mut len = buf.len().min(text.len());
@@ -18,6 +227,7 @@ pub(crate) fn write_prefix(buf: &mut [u8], text: &str) -> usize {
     buf[..len].copy_from_slice(&text.as_bytes()[..len]);
     len
 }
+
 fn read_prefix(buf: &[u8], len: u8) -> &str {
     buf.get(..usize::from(len))
         .and_then(|bytes| str::from_utf8(bytes).ok())
@@ -27,19 +237,22 @@ fn read_prefix(buf: &[u8], len: u8) -> &str {
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Symbol {
-    pub bytes: [u8; 12],
+    pub bytes: [u8; 24],
     pub len: u8,
 }
+
 impl AbiLayout for Symbol {
-    const FINGERPRINT: u64 = struct_layout!(Self; bytes: [u8; 12], len: u8);
+    const FINGERPRINT: u64 = struct_layout!(Self; bytes: [u8; 24], len: u8);
 }
+
 impl Symbol {
     #[expect(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Self {
         Self::parse(text).expect("invalid symbol")
     }
+
     pub fn parse(text: &str) -> Option<Self> {
-        let mut bytes = [0; 12];
+        let mut bytes = [0; 24];
         if text.is_empty()
             || text.len() > bytes.len()
             || !text.bytes().all(|b| b.is_ascii_graphic())
@@ -49,21 +262,25 @@ impl Symbol {
         let len = write_prefix(&mut bytes, text) as u8;
         Some(Self { bytes, len })
     }
+
     pub fn as_str(&self) -> &str {
         read_prefix(&self.bytes, self.len)
     }
 }
+
 impl str::FromStr for Symbol {
     type Err = &'static str;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::parse(text).ok_or("invalid symbol")
     }
 }
+
 impl fmt::Display for Symbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
+
 impl fmt::Debug for Symbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Symbol").field(&self.as_str()).finish()
@@ -76,6 +293,7 @@ pub struct FactorView {
     pub symbol: Symbol,
     pub value: f64,
 }
+
 impl AbiLayout for FactorView {
     const FINGERPRINT: u64 = struct_layout!(Self; symbol: Symbol, value: f64);
 }
@@ -83,9 +301,11 @@ impl AbiLayout for FactorView {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DateInt(pub i32);
+
 impl AbiLayout for DateInt {
     const FINGERPRINT: u64 = struct_layout!(Self; 0: i32);
 }
+
 impl DateInt {
     pub fn from_ymd(year: i32, month: u32, day: u32) -> Option<Self> {
         let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
@@ -106,6 +326,7 @@ impl DateInt {
         let offset = i32::try_from(era * 146_097 + day_of_era - 719_468).ok()?;
         (offset != DATE_NONE).then_some(Self(offset))
     }
+
     pub fn to_ymd(self) -> (i32, u32, u32) {
         if self.is_none() {
             return (0, 0, 0);
@@ -121,9 +342,11 @@ impl DateInt {
         let year = era * 400 + year_of_era + i64::from(month <= 2);
         (year as i32, month as u32, day as u32)
     }
+
     pub const fn is_none(self) -> bool {
         self.0 == DATE_NONE
     }
+
     pub fn format_iso(self) -> String {
         if self.is_none() {
             return String::new();
@@ -137,60 +360,11 @@ impl DateInt {
     }
 }
 
-macro_rules! fixed_point {
-    ($name:ident, $none:expr) => {
-        #[repr(C)]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub i64);
-        impl AbiLayout for $name {
-            const FINGERPRINT: u64 = struct_layout!(Self; 0: i64);
-        }
-        impl $name {
-            pub const fn from_raw(value: i64) -> Self {
-                Self(value)
-            }
-            pub const fn raw(self) -> i64 {
-                self.0
-            }
-            pub const fn is_none(self) -> bool {
-                self.0 == $none
-            }
-            pub fn from_yuan(yuan: i64) -> Self {
-                Self(yuan.checked_mul(PRICE_SCALE_FACTOR).unwrap_or($none))
-            }
-            #[expect(
-                clippy::float_arithmetic,
-                reason = "Explicit SDK conversion for strategy analytics only"
-            )]
-            pub fn to_f64(self) -> f64 {
-                self.0 as f64 / PRICE_SCALE_FACTOR as f64
-            }
-            pub fn round_to_tick(self, tick: Price) -> Price {
-                if self.is_none() || tick.0 <= 0 {
-                    return Price(PRICE_NONE);
-                }
-                let (value, step) = (i128::from(self.0), i128::from(tick.0));
-                let magnitude = (value.abs() + step / 2) / step * step;
-                Price(i64::try_from(value.signum() * magnitude).unwrap_or(PRICE_NONE))
-            }
-        }
-    };
-}
-fixed_point!(Price, PRICE_NONE);
-fixed_point!(Money, MONEY_NONE);
-
-pub fn round_buy_qty(raw_qty: Qty, min_order_qty: Qty, order_qty_step: Qty) -> Qty {
-    if min_order_qty < 0 || raw_qty < min_order_qty || order_qty_step <= 0 {
-        return 0;
-    }
-    raw_qty - (raw_qty - min_order_qty) % order_qty_step
-}
-
 macro_rules! abi_enums {
     ($(enum $name:ident { $($variant:ident = $value:literal),+ $(,)? })+) => {
         $(
             #[repr(u8)]
-            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             pub enum $name { $($variant = $value),+ }
             impl AbiLayout for $name {
                 const FINGERPRINT: u64 = {
@@ -214,27 +388,80 @@ macro_rules! abi_enums {
     };
     (@decode $other:ident { $($variants:tt)* }) => {};
 }
+
 abi_enums! {
+    enum Currency {
+        None = 0,
+        Cny = 1,
+        Usdt = 2,
+        Usd = 3,
+        Btc = 4,
+    }
+    enum BarIntervalView {
+        M1 = 1,
+        M15 = 2,
+        H1 = 3,
+        H4 = 4,
+        D1 = 5,
+    }
+    enum LiquidityRole {
+        Unknown = 0,
+        Maker = 1,
+        Taker = 2,
+        Liquidation = 3,
+    }
     enum TradingPhase {
         Init = 0, BeforeTrading = 1, OnBarOpen = 2, OnBarClose = 3, AfterTrading = 4, Finish = 5,
     }
     enum AdjustMode { Forward = 0, Raw = 1 }
     enum Side { Buy = 0, Sell = 1 }
-    enum OrderKind { Market = 0, Limit = 1 }
+    enum OrderKind { Market = 0, Limit = 1, StopMarket = 2 }
     enum OrderStatus { Pending = 0, PartiallyFilled = 1, Filled = 2, Cancelled = 3, Rejected = 4 }
     enum RejectReason {
         None = 0, NotListedOrDelisted = 1, Suspended = 2, InvalidLotSize = 3,
         InsufficientSellableQty = 4, InsufficientCash = 5, LimitUpBlocked = 6,
         LimitDownBlocked = 7, PriceOutOfLimit = 8, ZeroVolume = 9, InvalidPhase = 10,
+        CurrencyMismatch = 11, ReduceOnlyRejected = 12, PostOnlyRejected = 13,
+        InsufficientMargin = 14,
     }
     enum LogLevel { Debug = 0, Info = 1, Warn = 2, Error = 3 }
-    enum SecurityType { Stock = 1, Etf = 2, Index = 3 }
-    enum Exchange { Sse = 1, Szse = 2 }
-    enum Board { Main = 1, ChiNext = 2, Star = 3, Etf = 4, Index = 5 }
+    enum SecurityType { Stock = 1, Etf = 2, Index = 3, CryptoSpot = 4, CryptoPerp = 8 }
+    enum Exchange { Sse = 1, Szse = 2, Binance = 3 }
+    enum Board { Main = 1, ChiNext = 2, Star = 3, Etf = 4, Index = 5, CryptoSpot = 6, CryptoPerp = 7 }
     enum SettlementCycle { T0 = 0, T1 = 1 }
-    enum FeeType { Stock = 1, Etf = 2, MoneyMarketEtf = 3 }
-    enum TradeStatus { Trading = 1, Suspended = 2 }
+    enum FeeType { Stock = 1, Etf = 2, MoneyMarketEtf = 3, CryptoSpot = 4, CryptoPerp = 5 }
+    enum TradeStatus { Trading = 1, Suspended = 2, Halted = 3 }
     enum RiskStatus { Normal = 0, St = 1, Delisting = 2 }
+}
+
+impl Currency {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Cny => "CNY",
+            Self::Usdt => "USDT",
+            Self::Usd => "USD",
+            Self::Btc => "BTC",
+        }
+    }
+}
+
+impl fmt::Display for Currency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl BarIntervalView {
+    pub const fn millis(self) -> i64 {
+        match self {
+            Self::M1 => 60_000,
+            Self::M15 => 15 * 60_000,
+            Self::H1 => 3_600_000,
+            Self::H4 => 4 * 3_600_000,
+            Self::D1 => 86_400_000,
+        }
+    }
 }
 
 #[repr(u8)]
@@ -242,6 +469,580 @@ abi_enums! {
 pub enum OrderType {
     Market,
     Limit { price: Price },
+    StopMarket { trigger_price: Price },
+}
+
+macro_rules! currency_value_type {
+    ($name:ident, $none_raw:expr) => {
+        #[repr(C)]
+        #[derive(Debug, Clone, Copy)]
+        pub struct $name {
+            raw: i64,
+            pub currency: Currency,
+            pub scale: u8,
+            _pad: [u8; 6],
+        }
+
+        impl AbiLayout for $name {
+            const FINGERPRINT: u64 = struct_layout!(Self; raw: i64, currency: Currency, scale: u8);
+        }
+
+        impl $name {
+            pub const NONE: Self = Self {
+                raw: $none_raw,
+                currency: Currency::None,
+                scale: 0,
+                _pad: [0; 6],
+            };
+
+            pub const fn from_raw(raw: i64, currency: Currency, scale: u8) -> Self {
+                Self {
+                    raw,
+                    currency,
+                    scale,
+                    _pad: [0; 6],
+                }
+            }
+
+            pub const fn zero(currency: Currency, scale: u8) -> Self {
+                Self::from_raw(0, currency, scale)
+            }
+
+            pub const fn cny_raw(raw: i64) -> Self {
+                if raw == $none_raw {
+                    Self::NONE
+                } else {
+                    Self::from_raw(raw, Currency::Cny, 4)
+                }
+            }
+
+            pub const fn usdt_raw(raw: i64) -> Self {
+                if raw == $none_raw {
+                    Self::NONE
+                } else {
+                    Self::from_raw(raw, Currency::Usdt, CRYPTO_PRICE_SCALE)
+                }
+            }
+
+            pub fn cny_yuan(yuan: i64) -> Self {
+                match yuan.checked_mul(PRICE_SCALE_FACTOR) {
+                    Some(raw) if raw != $none_raw => Self::from_raw(raw, Currency::Cny, 4),
+                    _ => Self::NONE,
+                }
+            }
+
+            pub fn from_decimal_str(
+                text: &str,
+                currency: Currency,
+                scale: u8,
+            ) -> Result<Self, SdkError> {
+                if currency == Currency::None {
+                    return Err(SdkError::MissingValue);
+                }
+                Ok(Self::from_raw(
+                    parse_decimal_scaled(text, scale)?,
+                    currency,
+                    scale,
+                ))
+            }
+
+            pub fn cny_str(text: &str) -> Result<Self, SdkError> {
+                Self::from_decimal_str(text, Currency::Cny, 4)
+            }
+
+            pub fn usdt_str(text: &str) -> Result<Self, SdkError> {
+                Self::from_decimal_str(text, Currency::Usdt, CRYPTO_PRICE_SCALE)
+            }
+
+            pub const fn raw(self) -> i64 {
+                self.raw
+            }
+
+            pub const fn is_none(self) -> bool {
+                self.raw == $none_raw || matches!(self.currency, Currency::None)
+            }
+
+            pub const fn is_zero(self) -> bool {
+                !self.is_none() && self.raw == 0
+            }
+
+            pub const fn is_positive(self) -> bool {
+                !self.is_none() && self.raw > 0
+            }
+
+            pub const fn is_negative(self) -> bool {
+                !self.is_none() && self.raw < 0
+            }
+
+            #[expect(
+                clippy::float_arithmetic,
+                reason = "Explicit SDK conversion for strategy analytics only"
+            )]
+            pub fn to_f64(self) -> f64 {
+                self.raw as f64 / 10_f64.powi(i32::from(self.scale))
+            }
+
+            pub fn rescale(self, target_scale: u8) -> Result<Self, SdkError> {
+                if self.is_none() {
+                    return Err(SdkError::MissingValue);
+                }
+                let scaled = scale_i128_half_up(i128::from(self.raw), self.scale, target_scale)?;
+                Ok(Self::from_raw(
+                    checked_i64_non_none(scaled)?,
+                    self.currency,
+                    target_scale,
+                ))
+            }
+
+            pub fn checked_add(self, rhs: Self) -> Result<Self, SdkError> {
+                if self.is_none() || rhs.is_none() {
+                    return Err(SdkError::MissingValue);
+                }
+                if self.currency != rhs.currency {
+                    return Err(SdkError::CurrencyMismatch {
+                        lhs: self.currency,
+                        rhs: rhs.currency,
+                    });
+                }
+                let (a, b, scale) = align_pair_i128(self.raw, self.scale, rhs.raw, rhs.scale)?;
+                let sum = a.checked_add(b).ok_or(SdkError::Overflow)?;
+                Ok(Self::from_raw(
+                    checked_i64_non_none(sum)?,
+                    self.currency,
+                    scale,
+                ))
+            }
+
+            pub fn checked_sub(self, rhs: Self) -> Result<Self, SdkError> {
+                if self.is_none() || rhs.is_none() {
+                    return Err(SdkError::MissingValue);
+                }
+                if self.currency != rhs.currency {
+                    return Err(SdkError::CurrencyMismatch {
+                        lhs: self.currency,
+                        rhs: rhs.currency,
+                    });
+                }
+                let (a, b, scale) = align_pair_i128(self.raw, self.scale, rhs.raw, rhs.scale)?;
+                let diff = a.checked_sub(b).ok_or(SdkError::Overflow)?;
+                Ok(Self::from_raw(
+                    checked_i64_non_none(diff)?,
+                    self.currency,
+                    scale,
+                ))
+            }
+
+            pub fn checked_cmp(self, rhs: Self) -> Result<Ordering, SdkError> {
+                if self.is_none() || rhs.is_none() {
+                    return Err(SdkError::MissingValue);
+                }
+                if self.currency != rhs.currency {
+                    return Err(SdkError::CurrencyMismatch {
+                        lhs: self.currency,
+                        rhs: rhs.currency,
+                    });
+                }
+                let (a, b, _) = align_pair_i128(self.raw, self.scale, rhs.raw, rhs.scale)?;
+                Ok(a.cmp(&b))
+            }
+
+            pub fn checked_gt(self, rhs: Self) -> Result<bool, SdkError> {
+                Ok(self.checked_cmp(rhs)? == Ordering::Greater)
+            }
+
+            pub fn checked_ge(self, rhs: Self) -> Result<bool, SdkError> {
+                Ok(matches!(
+                    self.checked_cmp(rhs)?,
+                    Ordering::Greater | Ordering::Equal
+                ))
+            }
+
+            pub fn checked_lt(self, rhs: Self) -> Result<bool, SdkError> {
+                Ok(self.checked_cmp(rhs)? == Ordering::Less)
+            }
+
+            pub fn checked_le(self, rhs: Self) -> Result<bool, SdkError> {
+                Ok(matches!(
+                    self.checked_cmp(rhs)?,
+                    Ordering::Less | Ordering::Equal
+                ))
+            }
+
+            pub fn checked_mul_bps(self, bps: i64) -> Result<Self, SdkError> {
+                if self.is_none() {
+                    return Err(SdkError::MissingValue);
+                }
+                let num = i128::from(self.raw)
+                    .checked_mul(i128::from(bps))
+                    .ok_or(SdkError::Overflow)?;
+                let scaled = div_round_half_up_i128(num, 10_000)?;
+                Ok(Self::from_raw(
+                    checked_i64_non_none(scaled)?,
+                    self.currency,
+                    self.scale,
+                ))
+            }
+        }
+
+        impl PartialEq for $name {
+            fn eq(&self, other: &Self) -> bool {
+                if self.is_none() || other.is_none() {
+                    return self.is_none() && other.is_none();
+                }
+                if self.currency != other.currency {
+                    return false;
+                }
+                match align_pair_i128(self.raw, self.scale, other.raw, other.scale) {
+                    Ok((a, b, _)) => a == b,
+                    Err(_) => self.raw == other.raw && self.scale == other.scale,
+                }
+            }
+        }
+
+        impl Eq for $name {}
+
+        impl Hash for $name {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                if self.is_none() {
+                    Currency::None.hash(state);
+                    0_i128.hash(state);
+                } else {
+                    self.currency.hash(state);
+                    normalize_for_hash(self.raw, self.scale).hash(state);
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                if self.is_none() {
+                    return f.write_str("NONE");
+                }
+                format_scaled_decimal(self.raw, self.scale, f)?;
+                write!(f, " {}", self.currency)
+            }
+        }
+    };
+}
+
+currency_value_type!(Price, PRICE_NONE);
+currency_value_type!(Money, MONEY_NONE);
+
+impl Price {
+    pub fn round_to_tick(self, tick: Price) -> Result<Price, SdkError> {
+        if self.is_none() || tick.is_none() {
+            return Err(SdkError::MissingValue);
+        }
+        if self.currency != tick.currency {
+            return Err(SdkError::CurrencyMismatch {
+                lhs: self.currency,
+                rhs: tick.currency,
+            });
+        }
+        let (value, step, scale) = align_pair_i128(self.raw, self.scale, tick.raw, tick.scale)?;
+        if step <= 0 {
+            return Err(SdkError::DivisionByZero);
+        }
+        let abs_val = value.unsigned_abs();
+        let abs_step = step.unsigned_abs();
+        let rounded_units = abs_val
+            .checked_add(abs_step / 2)
+            .ok_or(SdkError::Overflow)?
+            / abs_step;
+        let mag = rounded_units
+            .checked_mul(abs_step)
+            .ok_or(SdkError::Overflow)?;
+        let signed = i128::try_from(mag)
+            .map_err(|_| SdkError::Overflow)?
+            .checked_mul(if value < 0 { -1 } else { 1 })
+            .ok_or(SdkError::Overflow)?;
+        Ok(Price::from_raw(
+            checked_i64_non_none(signed)?,
+            self.currency,
+            scale,
+        ))
+    }
+
+    /// Computes signed notional `self * qty`, inheriting `self.currency` and `self.scale`.
+    pub fn notional(self, qty: Qty) -> Result<Money, SdkError> {
+        if self.is_none() || qty.is_none() {
+            return Err(SdkError::MissingValue);
+        }
+        let prod = i128::from(self.raw)
+            .checked_mul(i128::from(qty.raw))
+            .ok_or(SdkError::Overflow)?;
+        let den = pow10_i128(qty.scale).ok_or(SdkError::InvalidScale)?;
+        let rounded = div_round_half_up_i128(prod, den)?;
+        Ok(Money::from_raw(
+            checked_i64_non_none(rounded)?,
+            self.currency,
+            self.scale,
+        ))
+    }
+}
+
+impl Money {
+    /// Computes the maximum quantity affordable by `self` at `price`, floored to `step`.
+    pub fn affordable_qty(self, price: Price, step: Qty) -> Result<Qty, SdkError> {
+        if self.is_none() || price.is_none() || step.is_none() {
+            return Err(SdkError::MissingValue);
+        }
+        if self.currency != price.currency {
+            return Err(SdkError::CurrencyMismatch {
+                lhs: self.currency,
+                rhs: price.currency,
+            });
+        }
+        if !price.is_positive() || !step.is_positive() {
+            return Err(SdkError::DivisionByZero);
+        }
+        let (budget, px, _) = align_pair_i128(self.raw, self.scale, price.raw, price.scale)?;
+        if budget <= 0 {
+            return Ok(Qty::from_raw(0, step.scale));
+        }
+        let scale_mul = pow10_i128(step.scale).ok_or(SdkError::InvalidScale)?;
+        let denom = px
+            .checked_mul(i128::from(step.raw))
+            .ok_or(SdkError::Overflow)?;
+        let units = budget.checked_mul(scale_mul).ok_or(SdkError::Overflow)? / denom;
+        let raw = units
+            .checked_mul(i128::from(step.raw))
+            .ok_or(SdkError::Overflow)?;
+        Ok(Qty::from_raw(checked_i64_non_none(raw)?, step.scale))
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Qty {
+    raw: i64,
+    pub scale: u8,
+    _pad: [u8; 7],
+}
+
+impl AbiLayout for Qty {
+    const FINGERPRINT: u64 = struct_layout!(Self; raw: i64, scale: u8);
+}
+
+impl Qty {
+    pub const ZERO: Self = Self {
+        raw: 0,
+        scale: 0,
+        _pad: [0; 7],
+    };
+
+    pub const NONE: Self = Self {
+        raw: QTY_NONE,
+        scale: 0,
+        _pad: [0; 7],
+    };
+
+    pub const fn shares(count: i64) -> Self {
+        Self {
+            raw: count,
+            scale: 0,
+            _pad: [0; 7],
+        }
+    }
+
+    pub const fn from_raw(raw: i64, scale: u8) -> Self {
+        Self {
+            raw,
+            scale,
+            _pad: [0; 7],
+        }
+    }
+
+    pub fn from_decimal_str(text: &str, scale: u8) -> Result<Self, SdkError> {
+        Ok(Self::from_raw(parse_decimal_scaled(text, scale)?, scale))
+    }
+
+    pub const fn raw(self) -> i64 {
+        self.raw
+    }
+
+    pub const fn scale(self) -> u8 {
+        self.scale
+    }
+
+    pub const fn is_none(self) -> bool {
+        self.raw == QTY_NONE
+    }
+
+    pub const fn is_zero(self) -> bool {
+        !self.is_none() && self.raw == 0
+    }
+
+    pub const fn is_positive(self) -> bool {
+        !self.is_none() && self.raw > 0
+    }
+
+    pub const fn is_negative(self) -> bool {
+        !self.is_none() && self.raw < 0
+    }
+
+    pub fn abs(self) -> Result<Self, SdkError> {
+        if self.is_none() {
+            return Err(SdkError::MissingValue);
+        }
+        Ok(Self::from_raw(
+            self.raw.checked_abs().ok_or(SdkError::Overflow)?,
+            self.scale,
+        ))
+    }
+
+    pub fn checked_neg(self) -> Result<Self, SdkError> {
+        if self.is_none() {
+            return Err(SdkError::MissingValue);
+        }
+        Ok(Self::from_raw(
+            checked_i64_non_none(
+                i128::from(self.raw)
+                    .checked_neg()
+                    .ok_or(SdkError::Overflow)?,
+            )?,
+            self.scale,
+        ))
+    }
+
+    pub fn rescale(self, target_scale: u8) -> Result<Self, SdkError> {
+        if self.is_none() {
+            return Err(SdkError::MissingValue);
+        }
+        let scaled = scale_i128_half_up(i128::from(self.raw), self.scale, target_scale)?;
+        Ok(Self::from_raw(checked_i64_non_none(scaled)?, target_scale))
+    }
+
+    pub fn to_whole_shares(self) -> Result<i64, SdkError> {
+        if self.is_none() {
+            return Err(SdkError::MissingValue);
+        }
+        if self.scale == 0 {
+            return Ok(self.raw);
+        }
+        let div = pow10_i128(self.scale).ok_or(SdkError::InvalidScale)?;
+        let v = i128::from(self.raw);
+        if v % div != 0 {
+            return Err(SdkError::InvalidScale);
+        }
+        checked_i64_non_none(v / div)
+    }
+
+    pub fn checked_add(self, rhs: Self) -> Result<Self, SdkError> {
+        if self.is_none() || rhs.is_none() {
+            return Err(SdkError::MissingValue);
+        }
+        let (a, b, scale) = align_pair_i128(self.raw, self.scale, rhs.raw, rhs.scale)?;
+        Ok(Self::from_raw(
+            checked_i64_non_none(a.checked_add(b).ok_or(SdkError::Overflow)?)?,
+            scale,
+        ))
+    }
+
+    pub fn checked_sub(self, rhs: Self) -> Result<Self, SdkError> {
+        if self.is_none() || rhs.is_none() {
+            return Err(SdkError::MissingValue);
+        }
+        let (a, b, scale) = align_pair_i128(self.raw, self.scale, rhs.raw, rhs.scale)?;
+        Ok(Self::from_raw(
+            checked_i64_non_none(a.checked_sub(b).ok_or(SdkError::Overflow)?)?,
+            scale,
+        ))
+    }
+
+    pub fn checked_floor_step(self, step: Qty) -> Result<Self, SdkError> {
+        if self.is_none() || step.is_none() {
+            return Err(SdkError::MissingValue);
+        }
+        let (a, s, scale) = align_pair_i128(self.raw, self.scale, step.raw, step.scale)?;
+        if s <= 0 {
+            return Err(SdkError::DivisionByZero);
+        }
+        let floored = (a.abs() / s) * s * if a < 0 { -1 } else { 1 };
+        Ok(Self::from_raw(checked_i64_non_none(floored)?, scale))
+    }
+
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "Explicit SDK conversion for strategy analytics only"
+    )]
+    pub fn to_f64(self) -> f64 {
+        self.raw as f64 / 10_f64.powi(i32::from(self.scale))
+    }
+}
+
+impl PartialEq for Qty {
+    fn eq(&self, other: &Self) -> bool {
+        if self.is_none() || other.is_none() {
+            return self.is_none() && other.is_none();
+        }
+        match align_pair_i128(self.raw, self.scale, other.raw, other.scale) {
+            Ok((a, b, _)) => a == b,
+            Err(_) => self.raw == other.raw && self.scale == other.scale,
+        }
+    }
+}
+
+impl Eq for Qty {}
+
+impl PartialOrd for Qty {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Qty {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.is_none(), other.is_none()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => match align_pair_i128(self.raw, self.scale, other.raw, other.scale) {
+                Ok((a, b, _)) => a.cmp(&b),
+                Err(_) => (self.scale, self.raw).cmp(&(other.scale, other.raw)),
+            },
+        }
+    }
+}
+
+impl Hash for Qty {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if self.is_none() {
+            i128::MIN.hash(state);
+        } else {
+            normalize_for_hash(self.raw, self.scale).hash(state);
+        }
+    }
+}
+
+impl fmt::Display for Qty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_none() {
+            return f.write_str("NONE");
+        }
+        format_scaled_decimal(self.raw, self.scale, f)
+    }
+}
+
+pub fn round_buy_qty(raw_qty: Qty, min_order_qty: Qty, order_qty_step: Qty) -> Qty {
+    if raw_qty.is_none() || min_order_qty.is_none() || order_qty_step.is_none() {
+        return Qty::ZERO;
+    }
+    let scale = raw_qty
+        .scale
+        .max(min_order_qty.scale)
+        .max(order_qty_step.scale);
+    let (Ok(q), Ok(min_q), Ok(step)) = (
+        raw_qty.rescale(scale),
+        min_order_qty.rescale(scale),
+        order_qty_step.rescale(scale),
+    ) else {
+        return Qty::ZERO;
+    };
+    if min_q.raw < 0 || q.raw < min_q.raw || step.raw <= 0 {
+        return Qty::ZERO;
+    }
+    Qty::from_raw(q.raw - (q.raw - min_q.raw) % step.raw, scale)
 }
 
 macro_rules! abi_structs {
@@ -256,6 +1057,7 @@ macro_rules! abi_structs {
         )+
     };
 }
+
 abi_structs! {
     struct SecurityFilter {
         security_type_mask: u8, exclude_st: bool, exclude_delisting: bool, exclude_suspended: bool,
@@ -263,18 +1065,23 @@ abi_structs! {
     }
     struct SecurityInfoView {
         symbol: Symbol, security_type: SecurityType, exchange: Exchange, board: Board,
+        quote_currency: Currency,
         list_date: DateInt, delist_date: DateInt, tick_size: Price,
         min_order_qty: Qty, order_qty_step: Qty, settlement_cycle: SettlementCycle, fee_type: FeeType,
     }
     struct BarView {
-        symbol: Symbol, trade_date: DateInt, pre_close: Price,
+        symbol: Symbol, trade_date: DateInt, time_ms: i64, pre_close: Price,
         open: Price, high: Price, low: Price, close: Price, volume: Qty, amount: Money,
         trade_status: TradeStatus, risk_status: RiskStatus,
         has_price_limit: bool, limit_up: Price, limit_down: Price, unit_nav: Price,
     }
     struct HistoryBar {
-        trade_date: DateInt, pre_close: Price, open: Price, high: Price, low: Price, close: Price,
+        trade_date: DateInt, time_ms: i64, pre_close: Price, open: Price, high: Price, low: Price, close: Price,
         volume: Qty, amount: Money, trade_status: TradeStatus, unit_nav: Price,
+    }
+    struct CryptoQuoteView {
+        symbol: Symbol, time_ms: i64, mark_price: Price, index_price: Price,
+        funding_rate_1e8: i64, open_interest: Qty,
     }
     struct IndexBarView {
         symbol: Symbol, trade_date: DateInt, pre_close: Price,
@@ -290,6 +1097,8 @@ abi_structs! {
     struct AccountView {
         initial_cash: Money, available_cash: Money, frozen_cash: Money, market_value: Money,
         total_equity: Money, realized_pnl: Money, unrealized_pnl: Money,
+        margin_used: Money, available_margin: Money, effective_leverage_bps: i64,
+        cumulative_funding: Money,
     }
     struct PositionView {
         symbol: Symbol, total_qty: Qty,
@@ -300,68 +1109,130 @@ abi_structs! {
     }
     struct OrderRequest {
         symbol: Symbol, side: Side, qty: Qty, order_kind: OrderKind, limit_price: Price,
+        reduce_only: bool, post_only: bool,
         tag: [u8; 32], tag_len: u8,
     }
     struct OrderView {
         order_id: OrderId, symbol: Symbol, side: Side, order_kind: OrderKind, limit_price: Price,
         order_qty: Qty, filled_qty: Qty, avg_fill_price: Price, status: OrderStatus,
-        reject_reason: u8, tag: [u8; 32], tag_len: u8,
+        reject_reason: u8, reduce_only: bool, post_only: bool, tag: [u8; 32], tag_len: u8,
     }
     struct FillView {
-        order_id: OrderId, trade_date: DateInt, symbol: Symbol, side: Side, qty: Qty,
+        order_id: OrderId, trade_date: DateInt, time_ms: i64, symbol: Symbol, side: Side, qty: Qty,
         price: Price, amount: Money, commission: Money, stamp_duty: Money, transfer_fee: Money,
+        liquidity_role: LiquidityRole, realized_pnl: Money,
     }
 }
 
 impl SecurityFilter {
     pub const fn all_tradable() -> Self {
         Self {
-            security_type_mask: SecurityType::Stock as u8 | SecurityType::Etf as u8,
+            security_type_mask: SecurityType::Stock as u8
+                | SecurityType::Etf as u8
+                | SecurityType::CryptoSpot as u8
+                | SecurityType::CryptoPerp as u8,
             exclude_st: false,
             exclude_delisting: true,
             exclude_suspended: true,
             min_list_days: 0,
         }
     }
+
     pub const fn stocks_only() -> Self {
         Self {
             security_type_mask: SecurityType::Stock as u8,
             ..Self::all_tradable()
         }
     }
+
     pub const fn etfs_only() -> Self {
         Self {
             security_type_mask: SecurityType::Etf as u8,
             ..Self::all_tradable()
         }
     }
+
+    pub const fn crypto_all() -> Self {
+        Self {
+            security_type_mask: SecurityType::CryptoSpot as u8 | SecurityType::CryptoPerp as u8,
+            exclude_st: false,
+            exclude_delisting: false,
+            exclude_suspended: true,
+            min_list_days: 0,
+        }
+    }
+
+    pub const fn crypto_spot_only() -> Self {
+        Self {
+            security_type_mask: SecurityType::CryptoSpot as u8,
+            ..Self::crypto_all()
+        }
+    }
+
+    pub const fn crypto_perp_only() -> Self {
+        Self {
+            security_type_mask: SecurityType::CryptoPerp as u8,
+            ..Self::crypto_all()
+        }
+    }
 }
+
 impl Default for SecurityFilter {
     fn default() -> Self {
         Self::all_tradable()
     }
 }
 
+impl AccountView {
+    pub const fn equity(self) -> Money {
+        self.total_equity
+    }
+}
+
+impl CryptoQuoteView {
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "Explicit SDK conversion for strategy analytics only"
+    )]
+    pub fn funding_rate_opt(&self) -> Option<f64> {
+        (self.funding_rate_1e8 != RATE_NONE).then_some(self.funding_rate_1e8 as f64 / 1e8)
+    }
+
+    pub const fn open_interest_opt(&self) -> Option<Qty> {
+        if self.open_interest.is_none() {
+            None
+        } else {
+            Some(self.open_interest)
+        }
+    }
+}
+
 macro_rules! bar_accessors {
-    ($($method:ident: $field:ident -> $ty:ty, $raw:expr, $none:expr;)*) => {
+    ($($method:ident: $field:ident -> $ty:ty;)*) => {
         impl BarView {
-            $(pub fn $method(&self) -> Option<$ty> {
-                ($raw(self.$field) != $none).then_some(self.$field)
+            $(pub const fn $method(&self) -> Option<$ty> {
+                if self.$field.is_none() {
+                    None
+                } else {
+                    Some(self.$field)
+                }
             })*
         }
     };
 }
+
 bar_accessors! {
-    pre_close_opt: pre_close -> Price, Price::raw, PRICE_NONE;
-    open_opt: open -> Price, Price::raw, PRICE_NONE;
-    high_opt: high -> Price, Price::raw, PRICE_NONE;
-    low_opt: low -> Price, Price::raw, PRICE_NONE;
-    close_opt: close -> Price, Price::raw, PRICE_NONE;
-    volume_opt: volume -> Qty, std::convert::identity, QTY_NONE;
-    amount_opt: amount -> Money, Money::raw, MONEY_NONE;
-    limit_up_opt: limit_up -> Price, Price::raw, PRICE_NONE;
-    limit_down_opt: limit_down -> Price, Price::raw, PRICE_NONE;
+    pre_close_opt: pre_close -> Price;
+    open_opt: open -> Price;
+    high_opt: high -> Price;
+    low_opt: low -> Price;
+    close_opt: close -> Price;
+    volume_opt: volume -> Qty;
+    amount_opt: amount -> Money;
+    limit_up_opt: limit_up -> Price;
+    limit_down_opt: limit_down -> Price;
 }
+
 impl HistoryBar {
     pub const fn unit_nav_opt(self) -> Option<Price> {
         if self.unit_nav.is_none() {
@@ -381,25 +1252,33 @@ impl BarView {
         }
     }
 
-    pub fn ref_price(&self) -> Option<Price> {
-        self.close_opt()
-            .or_else(|| self.open_opt())
-            .or_else(|| self.pre_close_opt())
+    pub const fn ref_price(&self) -> Option<Price> {
+        if let Some(p) = self.close_opt() {
+            Some(p)
+        } else if let Some(p) = self.open_opt() {
+            Some(p)
+        } else {
+            self.pre_close_opt()
+        }
     }
 }
+
 impl IndustryView {
     pub fn sector_str(&self) -> &str {
         read_prefix(&self.sector_code, self.sector_len)
     }
+
     pub fn industry_str(&self) -> &str {
         read_prefix(&self.industry_code, self.industry_len)
     }
 }
+
 impl OrderRequest {
     pub const fn new(symbol: Symbol, side: Side, qty: Qty, order_type: OrderType) -> Self {
         let (order_kind, limit_price) = match order_type {
-            OrderType::Market => (OrderKind::Market, Price(PRICE_NONE)),
+            OrderType::Market => (OrderKind::Market, Price::NONE),
             OrderType::Limit { price } => (OrderKind::Limit, price),
+            OrderType::StopMarket { trigger_price } => (OrderKind::StopMarket, trigger_price),
         };
         Self {
             symbol,
@@ -407,15 +1286,29 @@ impl OrderRequest {
             qty,
             order_kind,
             limit_price,
+            reduce_only: false,
+            post_only: false,
             tag: [0; 32],
             tag_len: 0,
         }
     }
+
+    pub const fn with_reduce_only(mut self, reduce_only: bool) -> Self {
+        self.reduce_only = reduce_only;
+        self
+    }
+
+    pub const fn with_post_only(mut self, post_only: bool) -> Self {
+        self.post_only = post_only;
+        self
+    }
+
     pub fn with_tag(mut self, tag: &str) -> Self {
         self.tag = [0; 32];
         self.tag_len = write_prefix(&mut self.tag, tag) as u8;
         self
     }
+
     pub fn tag_str(&self) -> &str {
         read_prefix(&self.tag, self.tag_len)
     }

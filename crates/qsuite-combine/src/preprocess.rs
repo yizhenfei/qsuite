@@ -40,6 +40,7 @@ pub fn preprocess_section(
             CsRank => rank(values),
             CsZscore => zscore(values),
             None => {}
+            TsZscore => unreachable!("cross-sectional preprocess does not support TsZscore"),
         }
         return;
     };
@@ -84,6 +85,123 @@ pub fn rank(values: &mut [(usize, f64)]) {
     stats::rank_values_with_sorter(&mut sorter, &raw, &mut order, |pos, unit_rank| {
         values[pos].1 = unit_rank - 0.5;
     });
+}
+
+const EPSILON: f64 = 1e-12;
+
+fn median(len: usize, value_at: impl Fn(usize) -> f64) -> f64 {
+    let mid = len / 2;
+    if len % 2 == 1 {
+        value_at(mid)
+    } else {
+        (value_at(mid - 1) + value_at(mid)) * 0.5
+    }
+}
+
+/// Strictly causal rolling MAD-winsorized Z-score along a single time-series column.
+/// At index `t`, uses only finite values in `[t + 1 - window ..= t]`.
+pub fn ts_zscore_column(series: &[f64], window: usize) -> Vec<f64> {
+    let w = window.max(2);
+    let min_valid = (w / 4).max(10).min(w).max(2);
+    let mut out = vec![f64::NAN; series.len()];
+    let mut buf = Vec::with_capacity(w);
+    let mut devs = Vec::with_capacity(w);
+    for (t, &x) in series.iter().enumerate() {
+        if !x.is_finite() {
+            continue;
+        }
+        let start = (t + 1).saturating_sub(w);
+        buf.clear();
+        for &v in &series[start..=t] {
+            if v.is_finite() {
+                buf.push(v);
+            }
+        }
+        if buf.len() < min_valid {
+            continue;
+        }
+        buf.sort_unstable_by(f64::total_cmp);
+        let center = median(buf.len(), |i| buf[i]);
+        devs.clear();
+        devs.extend(buf.iter().map(|&v| (v - center).abs()));
+        devs.sort_unstable_by(f64::total_cmp);
+        let mad = median(devs.len(), |i| devs[i]);
+        let radius = 3.0 * 1.4826 * mad;
+        let (lo, hi) = if mad > EPSILON {
+            (center - radius, center + radius)
+        } else {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        };
+        let n = buf.len() as f64;
+        let mean = buf.iter().map(|&v| v.clamp(lo, hi)).sum::<f64>() / n;
+        let var = buf
+            .iter()
+            .map(|&v| {
+                let d = v.clamp(lo, hi) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (n - 1.0);
+        let std = var.sqrt();
+        out[t] = if std <= EPSILON {
+            0.0
+        } else {
+            (x.clamp(lo, hi) - mean) / std
+        };
+    }
+    out
+}
+
+/// Strictly causal EWMA-volatility-scaled forward return label with `Delay = 1 Bar`.
+/// `y[t] = clip((P[t + 1 + H] / P[t + 1] - 1) / (max(sigma_t, 1e-5) * sqrt(H)), -5, 5)`,
+/// where `sigma_t` uses only single-step returns up to and including bar `t`.
+pub fn vol_scaled_forward_labels(
+    prices: &[f64],
+    cols: usize,
+    horizon: usize,
+    halflife_bars: usize,
+) -> Vec<f64> {
+    let h = horizon.max(1);
+    let cols = cols.max(1);
+    let rows = prices.len() / cols;
+    let mut labels = vec![f64::NAN; rows * cols];
+    let alpha = 1.0 - 2.0_f64.powf(-1.0 / halflife_bars.max(1) as f64);
+    let sqrt_h = (h as f64).sqrt();
+    let sigma_floor = 1e-5_f64;
+
+    for col in 0..cols {
+        let mut ewma_var: Option<f64> = None;
+        for t in 0..rows {
+            if t > 0 {
+                let p_prev = prices[(t - 1) * cols + col];
+                let p_curr = prices[t * cols + col];
+                if p_prev.is_finite() && p_curr.is_finite() && p_prev > 0.0 {
+                    let r_step = p_curr / p_prev - 1.0;
+                    if r_step.is_finite() {
+                        let r2 = r_step * r_step;
+                        ewma_var = Some(match ewma_var {
+                            Some(prev) => (1.0 - alpha) * prev + alpha * r2,
+                            None => r2,
+                        });
+                    }
+                }
+            }
+            if t + 1 + h >= rows {
+                continue;
+            }
+            let p_entry = prices[(t + 1) * cols + col];
+            let p_exit = prices[(t + 1 + h) * cols + col];
+            if p_entry.is_finite() && p_entry > 0.0 && p_exit.is_finite() && p_exit > 0.0 {
+                let r_h = p_exit / p_entry - 1.0;
+                let sigma = ewma_var.map_or(sigma_floor, |v| v.sqrt().max(sigma_floor));
+                let scaled = r_h / (sigma * sqrt_h);
+                if scaled.is_finite() {
+                    labels[t * cols + col] = scaled.clamp(-5.0, 5.0);
+                }
+            }
+        }
+    }
+    labels
 }
 
 #[cfg(test)]
@@ -151,5 +269,46 @@ mod tests {
             preprocess_section(&mut full, mode, Some(&|_| false));
             assert!(full.iter().all(|x| x.1.is_nan()));
         }
+    }
+
+    #[test]
+    fn ts_zscore_column_is_strictly_causal() {
+        let mut s: Vec<f64> = (0..60)
+            .map(|i| (i as f64 * 0.2).sin() + i as f64 * 0.05)
+            .collect();
+        s[5] = f64::NAN;
+        let z1 = ts_zscore_column(&s, 20);
+        // Mutating future bars > 35 must produce bit-identical outputs for all <= 35.
+        for v in &mut s[36..] {
+            *v = 9999.0;
+        }
+        let z2 = ts_zscore_column(&s, 20);
+        for t in 0..=35 {
+            assert_eq!(z1[t].to_bits(), z2[t].to_bits(), "leakage at t={t}");
+        }
+        assert!(z1[0].is_nan());
+        assert!(z1[5].is_nan());
+        assert!(z1[30].is_finite());
+    }
+
+    #[test]
+    fn vol_scaled_forward_labels_is_causal_floored_and_clipped() {
+        let mut prices: Vec<f64> = (0..40).map(|i| 100.0 + i as f64 * 0.5).collect();
+        let l1 = vol_scaled_forward_labels(&prices, 1, 3, 10);
+        // Mutating prices after t + 1 + H (for t=10 -> index 14) must not affect l[0..=10].
+        prices[15] = 5000.0;
+        let l2 = vol_scaled_forward_labels(&prices, 1, 3, 10);
+        for t in 0..=10 {
+            assert_eq!(l1[t].to_bits(), l2[t].to_bits(), "leakage at t={t}");
+        }
+        // Extreme jump clips to +5.0.
+        assert_eq!(l2[11], 5.0);
+        // Constant prices use sigma_floor=1e-5 -> small move saturates cleanly without NaN/Inf.
+        let mut flat = vec![100.0; 10];
+        flat[6] = 100.1;
+        let lf = vol_scaled_forward_labels(&flat, 1, 2, 5);
+        assert!(lf[3].is_finite() && lf[3] == 5.0);
+        // Tail without full horizon stays NaN.
+        assert!(lf[9].is_nan() && lf[8].is_nan() && lf[7].is_nan());
     }
 }

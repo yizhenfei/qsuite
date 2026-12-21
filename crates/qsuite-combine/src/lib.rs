@@ -2,8 +2,11 @@ mod engine;
 mod preprocess;
 pub use engine::{
     Fold, combine_fields, combine_fields_for_config, fill_forward_label_row, schedule,
+    schedule_strict,
 };
-pub use preprocess::{preprocess_section, rank, standardize, zscore};
+pub use preprocess::{
+    preprocess_section, rank, standardize, ts_zscore_column, vol_scaled_forward_labels, zscore,
+};
 
 pub use engine::{
     CombineFoldProgress, CombineProgressEvent, ScratchAdmission, ScratchLease, ScratchVolumeStats,
@@ -13,7 +16,7 @@ pub use engine::{
     predict_on_view_with_progress, predict_on_view_with_runtime, probe_scratch_volume, run_combine,
     run_combine_with_hooks, run_combine_with_lease, run_combine_with_lease_and_scratch,
     run_combine_with_library, run_combine_with_progress, run_combine_with_runtime,
-    scratch_reserve_bytes, select_fold_index, signal_matrix,
+    run_time_series_combine, scratch_reserve_bytes, select_fold_index, signal_matrix,
 };
 pub use qsuite_factor_types::combine::*;
 

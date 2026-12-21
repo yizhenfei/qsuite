@@ -686,6 +686,14 @@ fn default_benchmark() -> String {
     qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string()
 }
 
+fn default_market_cn_a() -> String {
+    "cn_a".to_string()
+}
+
+fn default_bar_interval_1d() -> String {
+    "1d".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackfillTarget {
@@ -702,6 +710,14 @@ macro_rules! eval_summary {
             pub research: ResearchMetrics,
             #[serde(default = "default_benchmark")]
             pub benchmark: String,
+            #[serde(default = "default_market_cn_a")]
+            pub market: String,
+            #[serde(default = "default_bar_interval_1d")]
+            pub bar_interval: String,
+            #[serde(default)]
+            pub fee_bps: f64,
+            #[serde(default)]
+            pub ts_metrics_json: Option<String>,
             $(pub $field: $ty),+
         }
         impl FactorEvalSummary {
@@ -717,6 +733,10 @@ macro_rules! eval_summary {
                         ))?.research.unwrap_or_default()
                     },
                     benchmark: row.get("benchmark")?,
+                    market: row.get("market")?,
+                    bar_interval: row.get("bar_interval")?,
+                    fee_bps: row.get("fee_bps")?,
+                    ts_metrics_json: row.get("ts_metrics_json")?,
                     $($field: row.get(stringify!($field))?),+
                 })
             }
@@ -842,9 +862,12 @@ pub struct StudySegmentRecord {
     pub unlocked_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StudyRecord {
     pub id: i64,
+    pub market: String,
+    pub bar_interval: String,
+    pub fee_bps: f64,
     pub name: String,
     pub description: String,
     pub universe: String,
@@ -863,6 +886,7 @@ pub struct StudyRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListStudiesQuery {
+    pub market: Option<String>,
     pub status: Option<StudyStatus>,
     pub universe: Option<String>,
     pub query: Option<String>,
@@ -878,7 +902,7 @@ pub struct StudyStatusCounts {
     pub voided: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StudyListItem {
     pub study: StudyRecord,
     pub evaluated_expr_count: usize,
@@ -886,7 +910,7 @@ pub struct StudyListItem {
     pub total_factor_count: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct StudyPage {
     pub items: Vec<StudyListItem>,
     pub total: usize,
@@ -900,7 +924,7 @@ pub struct AdvanceWarning {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StudyDetail {
     pub pending_sync_count: usize,
     pub study: StudyRecord,
@@ -922,6 +946,9 @@ pub struct FactorSegmentEval {
 
 #[derive(Debug, Clone, Copy)]
 pub struct CreateStudyInput<'a> {
+    pub market: &'a str,
+    pub bar_interval: &'a str,
+    pub fee_bps: f64,
     pub name: &'a str,
     pub description: &'a str,
     pub universe: &'a str,
@@ -936,6 +963,8 @@ pub struct CreateStudyInput<'a> {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UpdateStudyInput<'a> {
+    pub bar_interval: Option<&'a str>,
+    pub fee_bps: Option<f64>,
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
     pub universe: Option<&'a str>,
@@ -951,6 +980,7 @@ pub struct UpdateStudyInput<'a> {
 impl Default for ListStudiesQuery {
     fn default() -> Self {
         Self {
+            market: None,
             status: None,
             universe: None,
             query: None,

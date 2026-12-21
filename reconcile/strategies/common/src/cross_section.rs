@@ -111,14 +111,15 @@ pub fn sh_sz(symbol: Symbol) -> bool {
 }
 
 pub fn can_buy(bar: BarView) -> bool {
-    bar.risk_status == RiskStatus::Normal && (!bar.has_price_limit || bar.open < bar.limit_up)
+    bar.risk_status == RiskStatus::Normal
+        && (!bar.has_price_limit || bar.open.raw() < bar.limit_up.raw())
 }
 
 pub fn can_sell(bar: BarView) -> bool {
-    !bar.has_price_limit || bar.open > bar.limit_down
+    !bar.has_price_limit || bar.open.raw() > bar.limit_down.raw()
 }
 
-fn round_qty(qty: Qty, minimum: Qty, step: Qty) -> Qty {
+fn round_qty(qty: i64, minimum: i64, step: i64) -> i64 {
     if qty < minimum {
         0
     } else {
@@ -126,9 +127,13 @@ fn round_qty(qty: Qty, minimum: Qty, step: Qty) -> Qty {
     }
 }
 
-pub fn lot_qty(ctx: &dyn StrategyContext, symbol: Symbol, qty: Qty) -> Qty {
+pub fn lot_qty(ctx: &dyn StrategyContext, symbol: Symbol, qty: i64) -> i64 {
     ctx.security_info(symbol).map_or(0, |info| {
-        round_qty(qty, info.min_order_qty, info.order_qty_step)
+        round_qty(
+            qty,
+            crate::whole(info.min_order_qty),
+            crate::whole(info.order_qty_step),
+        )
     })
 }
 
@@ -171,14 +176,19 @@ impl OpenOrders {
         ctx: &mut dyn StrategyContext,
         bar: BarView,
         position: PositionView,
-        qty: Qty,
+        qty: i64,
         kind: OrderType,
     ) -> StrategyResult<()> {
-        let qty = qty.min(position.sellable_qty);
+        let qty = qty.min(crate::whole(position.sellable_qty));
         if qty <= 0 || !can_sell(bar) {
             return Ok(());
         }
-        ctx.submit_order(&OrderRequest::new(bar.symbol, Side::Sell, qty, kind))?;
+        ctx.submit_order(&OrderRequest::new(
+            bar.symbol,
+            Side::Sell,
+            Qty::shares(qty),
+            kind,
+        ))?;
         let amount = value(qty, self.price(ctx, bar, Side::Sell));
         self.available +=
             amount - commission_raw(amount, self.commission_ppm) - rate_raw(amount, self.stamp_ppm);
@@ -189,20 +199,25 @@ impl OpenOrders {
         &mut self,
         ctx: &mut dyn StrategyContext,
         bar: BarView,
-        desired: Qty,
+        desired: i64,
         kind: OrderType,
-    ) -> StrategyResult<Qty> {
-        if (bar.has_price_limit && bar.open >= bar.limit_up) || desired <= 0 {
+    ) -> StrategyResult<i64> {
+        if (bar.has_price_limit && bar.open.raw() >= bar.limit_up.raw()) || desired <= 0 {
             return Ok(0);
         }
         let price = self.price(ctx, bar, Side::Buy);
         let budget = (self.available - 50_000)
             .min(self.available * 1_000_000 / (1_000_000 + self.commission_ppm))
             .max(0);
-        let affordable = Qty::try_from(budget / i128::from(price.raw())).unwrap_or(Qty::MAX);
+        let affordable = i64::try_from(budget / i128::from(price.raw())).unwrap_or(i64::MAX);
         let qty = lot_qty(ctx, bar.symbol, desired.min(affordable));
         if qty > 0 {
-            ctx.submit_order(&OrderRequest::new(bar.symbol, Side::Buy, qty, kind))?;
+            ctx.submit_order(&OrderRequest::new(
+                bar.symbol,
+                Side::Buy,
+                Qty::shares(qty),
+                kind,
+            ))?;
             let amount = value(qty, price);
             self.available -= amount + commission_raw(amount, self.commission_ppm);
         }

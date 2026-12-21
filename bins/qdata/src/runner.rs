@@ -9,6 +9,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use qsuite_core::{SecurityId, SecurityInfo, SecurityType, TradeDate, TradingCalendar};
+use qsuite_ingest::crypto::{
+    BINANCE_FAPI_HOST, BINANCE_MIN_INTERVAL_MS, BINANCE_SPOT_API_HOST, BINANCE_VISION_HOST,
+};
 use qsuite_ingest::etf_nav::{build_etf_nav, fetch_etf_nav_raw, prepare_etf_nav};
 use qsuite_ingest::index::*;
 use qsuite_ingest::industry::*;
@@ -25,7 +28,7 @@ use qsuite_ingest::{
 use qsuite_storage::config;
 use qsuite_store::{DataStore, Manifest, VerifyOptions};
 
-use crate::{Cli, Command, CutoffArgs, Dataset, resolve_cutoff_date, status::status};
+use crate::{Cli, CliMarket, Command, CutoffArgs, Dataset, resolve_cutoff_date, status::status};
 
 pub(crate) type RunResult = Result<(), Box<dyn Error>>;
 
@@ -57,6 +60,18 @@ pub fn default_http_client() -> HttpClient {
             Duration::from_millis(SINA_KLC_MIN_INTERVAL_MS),
         )
         .with_domain_interval(SINA_FUND_HOST, Duration::from_millis(SINA_MIN_INTERVAL_MS))
+        .with_domain_interval(
+            BINANCE_VISION_HOST,
+            Duration::from_millis(BINANCE_MIN_INTERVAL_MS),
+        )
+        .with_domain_interval(
+            BINANCE_SPOT_API_HOST,
+            Duration::from_millis(BINANCE_MIN_INTERVAL_MS),
+        )
+        .with_domain_interval(
+            BINANCE_FAPI_HOST,
+            Duration::from_millis(BINANCE_MIN_INTERVAL_MS),
+        )
 }
 
 pub fn run_live<W: Write>(cli: Cli, now_utc: DateTime<Utc>, out: &mut W) -> Result<(), String> {
@@ -1299,9 +1314,22 @@ fn dispatch<'a>(
     out: &mut impl Write,
     live_stderr: bool,
 ) -> RunResult {
+    if cli.market == CliMarket::Crypto {
+        return crate::crypto_runner::dispatch_crypto(cli, now, client, out);
+    }
     let (config_file, location) = config::load(cli.config)?;
     let layout = config::resolve_layout(location, config_file.paths)?;
     let store = DataStore::new(layout.market_dir());
+    match &cli.command {
+        Command::Fetch { symbols, .. }
+        | Command::Build { symbols, .. }
+        | Command::Sync { symbols, .. }
+            if !symbols.is_empty() =>
+        {
+            return Err("flag --symbol requires --market crypto".into());
+        }
+        _ => {}
+    }
     match cli.command {
         Command::Gc {
             min_age_secs,
@@ -1530,6 +1558,7 @@ fn run_command<'a>(
         cutoff,
         force,
         patch_dir,
+        ..
     }
     | Command::Sync {
         only: None,
@@ -1673,7 +1702,14 @@ fn run_command<'a>(
             });
         }
     }
-    let resolve = |args: CutoffArgs| resolve_cutoff_date(now, args.include_today, args.until);
+    let resolve = |args: CutoffArgs| {
+        if args.until_utc.is_some() || args.until_latest.is_some() {
+            return Err(Box::<dyn Error>::from(
+                "flags --until-utc and --until-latest require --market crypto",
+            ));
+        }
+        resolve_cutoff_date(now, args.include_today, args.until).map_err(Into::into)
+    };
     match command {
         Command::Fetch {
             only,
@@ -1715,6 +1751,7 @@ fn run_command<'a>(
             cutoff,
             force,
             patch_dir,
+            ..
         } => {
             let date = resolve(cutoff)?;
             let patches = if only == Some(Dataset::Market) {

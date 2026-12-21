@@ -2,6 +2,7 @@ use qsuite_factor_types::backtest::{StrategyFactorSlot, StrategyParamSpec};
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StrategyTemplate {
     pub key: &'static str,
+    pub market: &'static str,
     pub name: &'static str,
     pub description: &'static str,
     pub is_default: bool,
@@ -23,6 +24,7 @@ pub fn builtin_strategy_templates() -> Vec<StrategyTemplate> {
     vec![
         StrategyTemplate {
             key: "factor_topk_rebalance",
+            market: "cn_a",
             name: "因子选股定期调仓",
             description: "盘前按前一交易日的 signal 排名等权调仓，过滤停牌和风险标的，保留换手缓冲带。",
             is_default: true,
@@ -48,6 +50,7 @@ pub fn builtin_strategy_templates() -> Vec<StrategyTemplate> {
         },
         StrategyTemplate {
             key: "factor_topk_staggered",
+            market: "cn_a",
             name: "因子选股分桶滚动调仓",
             description: "每日开盘只调一个到期子桶，按前一交易日信号等权选股，按实际成交记账。",
             is_default: false,
@@ -61,6 +64,7 @@ pub fn builtin_strategy_templates() -> Vec<StrategyTemplate> {
         },
         StrategyTemplate {
             key: "dual_factor_filter",
+            market: "cn_a",
             name: "双槽位过滤选股调仓",
             description: "盘前按前一交易日的 filter 排名筛选，再按 alpha 排名等权调仓。",
             is_default: false,
@@ -78,12 +82,51 @@ pub fn builtin_strategy_templates() -> Vec<StrategyTemplate> {
         },
         StrategyTemplate {
             key: "blank_skeleton",
+            market: "cn_a",
             name: "空白策略最小骨架",
             description: "不预设因子槽位的最小策略骨架，适合编写纯量价 K 线规则或 ETF 轮动策略。",
             is_default: false,
             source_code: include_str!("templates/blank_skeleton.rs"),
             factor_slots: vec![],
             param_specs: vec![param("rebalance_days", "20", "调仓间隔交易日数")],
+        },
+        StrategyTemplate {
+            key: "crypto_factor_cta",
+            market: "crypto",
+            name: "加密单因子 CTA 趋势",
+            description: "读取 signal 因子槽位在主永续腿上执行有符号权重调仓（支持做多/做空），并可挂载 reduce_only 止损单。",
+            is_default: true,
+            source_code: include_str!("templates/crypto_factor_cta.rs"),
+            factor_slots: vec![slot("signal", "主择时信号（单因子、LightGBM 或 GRU 模型）")],
+            param_specs: vec![
+                param("symbol", "BTCUSDT-PERP.BINANCE", "交易主永续腿标的"),
+                param(
+                    "target_leverage_bps",
+                    "10000",
+                    "目标杠杆上限（万分比，10000 = 1x）",
+                ),
+                param("stop_loss_bps", "300", "开仓止损幅度（基点，0 为关闭）"),
+                param("rebalance_bars", "1", "调仓间隔 Bar 数"),
+            ],
+        },
+        StrategyTemplate {
+            key: "crypto_funding_arb",
+            market: "crypto",
+            name: "加密期现资金费率套利",
+            description: "当永续资金费率高于阈值时，50% 现金买入现货 + 50% 保证金开等量永续空单赚取资金费；费率回落时通过 reduce_only 平仓。",
+            is_default: false,
+            source_code: include_str!("templates/crypto_funding_arb.rs"),
+            factor_slots: vec![],
+            param_specs: vec![
+                param("spot_symbol", "BTCUSDT.BINANCE", "现货腿标的"),
+                param("perp_symbol", "BTCUSDT-PERP.BINANCE", "永续合约腿标的"),
+                param(
+                    "enter_rate_bps",
+                    "1.0",
+                    "开仓资金费率阈值（基点，如 1.0 = 0.01%）",
+                ),
+                param("exit_rate_bps", "0.0", "平仓资金费率阈值（基点）"),
+            ],
         },
     ]
 }

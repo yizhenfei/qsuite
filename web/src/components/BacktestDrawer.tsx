@@ -4,6 +4,7 @@ import type { BacktestMetrics, BacktestRunDetail } from '../api/types';
 import { Dialog, Empty, ErrorText, Pagination, useQuery } from './ui';
 import { usePageSearch } from './usePageSearch';
 import { display, formatNum, formatPct, metrics, strategyLabel, totalFeesValue } from './backtest';
+import { barIntervalLabel, liquidityRoleLabel } from './crypto';
 import BacktestChart from './BacktestChart';
 
 function namedMetric(label: string) {
@@ -11,9 +12,20 @@ function namedMetric(label: string) {
 }
 
 function Performance({ detail }: { detail: BacktestRunDetail }) {
-  const m = detail.summary.metrics;
+  const r = detail.summary;
+  const m = r.metrics;
   const metric = (label: string) => display(m, namedMetric(label));
-  const cards: [string, ...string[]][] = [
+  const cards: [string, ...string[]][] = r.market === 'crypto' ? [
+    ['总收益 / 年化收益', metric('总收益'), metric('年化收益')],
+    ['夏普 / 索提诺', metric('夏普比率'), formatNum(m.sortino_ratio)],
+    ['卡玛 / 最大回撤', metric('卡玛比率'), metric('最大回撤')],
+    ['计价币种 / 周期', r.quote_currency ?? 'USDT', barIntervalLabel(r.bar_interval)],
+    ['最大杠杆 / 强平次数', `${r.max_leverage ?? '1'}x`, String(r.liquidation_count ?? 0)],
+    ['累计资金费 (USDT)', r.total_funding_pnl ?? '0'],
+    ['手续费 / 滑点 (USDT)', m.total_commission, m.total_slippage_cost],
+    ['成交笔数 / 拒单笔数', String(m.total_fills), String(m.reject_stats.total_rejected)],
+    ['胜率 / 盈亏比', formatPct(m.trade_win_rate), formatNum(m.profit_loss_ratio)],
+  ] : [
     ['总收益 / 年化收益', metric('总收益'), metric('年化收益')],
     ['基准总收益 / 年化', formatPct(m.benchmark_total_return), formatPct(m.benchmark_annualized_return)],
     ['累计超额 / 年化超额', formatPct(m.excess_return), metric('年化超额')],
@@ -55,7 +67,7 @@ function Years({ yearly }: Pick<BacktestMetrics, 'yearly'>) {
   </div>;
 }
 
-function Trades({ studyId, run }: { studyId: number; run: number }) {
+function Trades({ studyId, run, isCrypto }: { studyId: number; run: number; isCrypto: boolean }) {
   const [side, setSide] = useState('');
   const { search, setSearch, q, offset, page, setPage } = usePageSearch();
   const { data, error, retry } = useQuery(useCallback((signal: AbortSignal) =>
@@ -63,7 +75,7 @@ function Trades({ studyId, run }: { studyId: number; run: number }) {
   [studyId, run, side, q, offset]));
   return <>
     <div className="toolbar">
-      <input className="work-select" placeholder="证券代码，如 600000.SH" value={search} onChange={e => setSearch(e.target.value)} />
+      <input className="work-select" placeholder={isCrypto ? '标的，如 BTCUSDT-PERP.BINANCE' : '证券代码，如 600000.SH'} value={search} onChange={e => setSearch(e.target.value)} />
       <div className="filter-list">{['', 'buy', 'sell'].map((s, i) =>
         <button type="button" className={side === s ? 'filter selected' : 'filter'} key={s}
           onClick={() => { setSide(s); setPage(0); }}>{['全部', '买入', '卖出'][i]}</button>)}</div>
@@ -71,20 +83,37 @@ function Trades({ studyId, run }: { studyId: number; run: number }) {
     <ErrorText message={error} retry={retry} />
     <div className="surface table-scroll">
       <table className="data-table compact">
-        <thead><tr>{['成交日期', '证券代码', '方向', '成交数量', '成交均价', '成交金额', '佣金', '印花税', '过户费', '滑点成本'].map((h, i) =>
-          <th key={h} className={i > 2 ? 'numeric' : ''}>{h}</th>)}</tr></thead>
-        <tbody>{data?.items.map((t, i) => <tr key={`${t.order_id}-${i}`} className="mono">
-          <td>{t.trade_date}</td>
-          <td>{t.security_id}</td>
-          <td>{t.side.toLowerCase() === 'buy' ? '买入' : '卖出'}</td>
-          <td className="numeric">{t.qty}</td>
-          <td className="numeric">{t.price}</td>
-          <td className="numeric">{t.amount}</td>
-          <td className="numeric">{t.commission}</td>
-          <td className="numeric">{t.stamp_duty}</td>
-          <td className="numeric">{t.transfer_fee}</td>
-          <td className="numeric">{t.slippage_cost}</td>
-        </tr>)}</tbody>
+        {isCrypto ? <>
+          <thead><tr>{['成交日期', '交易标的', '方向', '成交数量', '成交均价', '成交金额', '手续费', '滑点成本', '流动性角色', '已实现盈亏'].map((h, i) =>
+            <th key={h} className={i > 2 && i < 8 || i === 9 ? 'numeric' : ''}>{h}</th>)}</tr></thead>
+          <tbody>{data?.items.map((t, i) => <tr key={`${t.order_id}-${i}`} className="mono">
+            <td>{t.trade_date}</td>
+            <td>{t.security_id}</td>
+            <td>{t.side.toLowerCase() === 'buy' ? '买入' : '卖出'}</td>
+            <td className="numeric">{t.qty}</td>
+            <td className="numeric">{t.price}</td>
+            <td className="numeric">{t.amount}</td>
+            <td className="numeric">{t.commission}</td>
+            <td className="numeric">{t.slippage_cost}</td>
+            <td>{liquidityRoleLabel(t.liquidity_role)}</td>
+            <td className="numeric">{t.realized_pnl ?? '—'}</td>
+          </tr>)}</tbody>
+        </> : <>
+          <thead><tr>{['成交日期', '证券代码', '方向', '成交数量', '成交均价', '成交金额', '佣金', '印花税', '过户费', '滑点成本'].map((h, i) =>
+            <th key={h} className={i > 2 ? 'numeric' : ''}>{h}</th>)}</tr></thead>
+          <tbody>{data?.items.map((t, i) => <tr key={`${t.order_id}-${i}`} className="mono">
+            <td>{t.trade_date}</td>
+            <td>{t.security_id}</td>
+            <td>{t.side.toLowerCase() === 'buy' ? '买入' : '卖出'}</td>
+            <td className="numeric">{t.qty}</td>
+            <td className="numeric">{t.price}</td>
+            <td className="numeric">{t.amount}</td>
+            <td className="numeric">{t.commission}</td>
+            <td className="numeric">{t.stamp_duty}</td>
+            <td className="numeric">{t.transfer_fee}</td>
+            <td className="numeric">{t.slippage_cost}</td>
+          </tr>)}</tbody>
+        </>}
       </table>
       {data && !data.total && <Empty>暂无成交</Empty>}
     </div>
@@ -107,7 +136,7 @@ export default function BacktestDrawer({ studyId, run, close }: { studyId: numbe
       <div className="drawer-body factor-drawer">
         {tab === 0 && <Performance detail={detail} />}
         {tab === 1 && <Years yearly={r.metrics.yearly} />}
-        {tab === 2 && <Trades studyId={studyId} run={run} />}
+        {tab === 2 && <Trades studyId={studyId} run={run} isCrypto={r.market === 'crypto'} />}
         {tab === 3 && <>
           <div>挂载因子　{r.factor_bindings.map(b => `${b.slot} → #${b.factor_id}${b.factor_name ? ' ' + b.factor_name : ''}`).join('、') || '无'}</div>
           <strong>生效参数</strong>

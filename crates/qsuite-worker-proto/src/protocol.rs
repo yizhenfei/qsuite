@@ -296,6 +296,10 @@ pub enum ComputeKind {
     FinalizeRound,
     EvalSingleFactor,
     CompileStrategy,
+    EvalCryptoFactor,
+    RunCryptoCombine,
+    RunCryptoGru,
+    RunCryptoBacktest,
 }
 
 pub use qsuite_factor_types::backtest::{
@@ -338,13 +342,16 @@ impl WorkerCapabilities {
             ExactDedup,
             FinalizeRound,
             EvalSingleFactor,
+            EvalCryptoFactor,
+            RunCryptoGru,
         ];
         if cfg!(feature = "backtest") {
             compute_kinds.push(RunBacktest);
             compute_kinds.push(ExportFactorScores);
+            compute_kinds.push(RunCryptoBacktest);
         }
         if lightgbm_available {
-            compute_kinds.extend([RunCombine, EvalLgbm]);
+            compute_kinds.extend([RunCombine, EvalLgbm, RunCryptoCombine]);
         }
         Self {
             gru_backend: GruBackendCapability::Cpu,
@@ -387,6 +394,11 @@ impl WorkerCapabilities {
                     DevicePreference::Cuda => self.gru_backend == GruBackendCapability::Cuda,
                     _ => true,
                 },
+                ComputeRequest::RunCryptoGru(r) => match r.device_preference {
+                    DevicePreference::Metal => self.gru_backend == GruBackendCapability::Metal,
+                    DevicePreference::Cuda => self.gru_backend == GruBackendCapability::Cuda,
+                    _ => true,
+                },
                 ComputeRequest::RunBacktest(r) => self.target_abi == r.plugin_target_abi,
                 ComputeRequest::CompileStrategy(r) => {
                     self.supports_strategy_compile
@@ -394,12 +406,22 @@ impl WorkerCapabilities {
                         && self.strategy_sdk_fingerprint.as_deref()
                             == Some(r.sdk_fingerprint.as_str())
                 }
+                ComputeRequest::RunCryptoBacktest(r) => self.target_abi == r.plugin_target_abi,
                 _ => true,
             }
             && (!req.requires_lightgbm() || self.lightgbm_available)
     }
 }
 impl ComputeRequest {
+    pub fn is_crypto(&self) -> bool {
+        matches!(
+            self,
+            Self::EvalCryptoFactor(_)
+                | Self::RunCryptoCombine(_)
+                | Self::RunCryptoGru(_)
+                | Self::RunCryptoBacktest(_)
+        )
+    }
     pub fn kind(&self) -> ComputeKind {
         match self {
             Self::RunGruTrain(_) => ComputeKind::RunGruTrain,
@@ -420,11 +442,15 @@ impl ComputeRequest {
             Self::ExactDedup(_) => ComputeKind::ExactDedup,
             Self::FinalizeRound(_) => ComputeKind::FinalizeRound,
             Self::CompileStrategy(_) => ComputeKind::CompileStrategy,
+            Self::EvalCryptoFactor(_) => ComputeKind::EvalCryptoFactor,
+            Self::RunCryptoCombine(_) => ComputeKind::RunCryptoCombine,
+            Self::RunCryptoGru(_) => ComputeKind::RunCryptoGru,
+            Self::RunCryptoBacktest(_) => ComputeKind::RunCryptoBacktest,
         }
     }
     pub fn requires_lightgbm(&self) -> bool {
         match self {
-            Self::RunCombine(_) | Self::EvalLgbm(_) => true,
+            Self::RunCombine(_) | Self::EvalLgbm(_) | Self::RunCryptoCombine(_) => true,
             Self::EvalGru(r) => match &r.task {
                 GruEvalTask::Screen { history, .. } => history.iter().any(|(_, item)| {
                     matches!(item, GruReference::Source(s) if matches!(**s, WireBacktestFactorSource::Lgbm { .. }))
@@ -536,6 +562,8 @@ impl ComputeResponse {
                 .sum::<usize>()
                 .max(1) as u64,
             Self::CombineCompleted(b) => b.fold_summaries.len().max(1) as u64,
+            Self::CryptoCombineCompleted(b) => b.folds.len().max(1) as u64,
+            Self::CryptoGruCompleted(b) => b.folds.len().max(1) as u64,
             Self::BacktestCompleted(b) => b.run.equity_curve.len() as u64,
             Self::CurationInspected(b) => b.items.len() as u64,
             Self::SeedsEvaluated(b) => b.items.len() as u64,
@@ -771,6 +799,10 @@ pub enum ComputeRequest {
     FinalizeRound(FinalizeRoundBatch),
     EvalSingleFactor(Box<EvalSingleFactorRequest>),
     CompileStrategy(Box<CompileStrategyRequest>),
+    EvalCryptoFactor(Box<EvalCryptoFactorRequest>),
+    RunCryptoCombine(Box<RunCryptoCombineRequest>),
+    RunCryptoGru(Box<RunCryptoGruRequest>),
+    RunCryptoBacktest(Box<RunCryptoBacktestRequest>),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeResponse {
@@ -792,6 +824,9 @@ pub enum ComputeResponse {
     RoundFinalized,
     SingleFactorEvaluated(Box<EvalSingleFactorOutput>),
     StrategyCompiled(Box<CompileStrategyOutput>),
+    CryptoFactorEvaluated(Box<qsuite_factor_types::eval::TimeSeriesEvalReport>),
+    CryptoCombineCompleted(Box<qsuite_factor_types::combine::TsCombineReport>),
+    CryptoGruCompleted(Box<RunCryptoGruOutput>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -962,6 +997,10 @@ impl MasterToWorker {
                 ..
             } => Some(&mut req.blobs),
             Self::Request {
+                payload: ComputeRequest::RunCryptoBacktest(req),
+                ..
+            } => Some(&mut req.blobs),
+            Self::Request {
                 payload: ComputeRequest::CurateScreen(batch),
                 ..
             } => Some(&mut batch.blobs),
@@ -1003,6 +1042,7 @@ impl WorkerToMaster {
                 ComputeResponse::CurationInspected(o) => Some(&mut o.blobs),
                 ComputeResponse::CandidatesEvaluated(o) => Some(&mut o.blobs),
                 ComputeResponse::StrategyCompiled(o) => Some(&mut o.blobs),
+                ComputeResponse::CryptoGruCompleted(o) => Some(&mut o.blobs),
                 _ => None,
             }
         } else {
@@ -1202,6 +1242,7 @@ pub struct EvalSeedResult {
 use qsuite_factor_types::combine::FeaturePreprocess;
 use rust_decimal::Decimal;
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum WireBacktestFactorSource {
     Expr {
         expr_toml: String,
@@ -1463,6 +1504,94 @@ pub struct RunBacktestOutput {
     pub log_chunks: Vec<u32>,
     #[serde(skip)]
     pub archive: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalCryptoFactorRequest {
+    pub spec_toml: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    pub instruments: Vec<String>,
+    pub eval_config: qsuite_factor_types::eval::TimeSeriesEvalConfig,
+    #[serde(default)]
+    pub include_series: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCryptoCombineRequest {
+    pub instruments: Vec<String>,
+    pub inputs: Vec<WireCombineInputFactor>,
+    pub combine_config: qsuite_combine::CombineConfig,
+    pub eval_config: qsuite_factor_types::eval::TimeSeriesEvalConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCryptoGruRequest {
+    pub instruments: Vec<String>,
+    pub gru_config: GruTrainConfig,
+    pub extra_factors: Vec<WireCombineInputFactor>,
+    pub eval_config: qsuite_factor_types::eval::TimeSeriesEvalConfig,
+    #[serde(default)]
+    pub device_preference: DevicePreference,
+    #[serde(default)]
+    pub build_fingerprint: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTsGruModelEntry {
+    pub fold_index: usize,
+    pub seed: u64,
+    pub pred_start_ms: i64,
+    pub pred_end_ms: i64,
+    pub best_epoch: usize,
+    pub safetensors_blob: BlobRef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCryptoGruOutput {
+    pub eval: qsuite_factor_types::eval::TimeSeriesEvalReport,
+    pub folds: Vec<qsuite_factor_types::gru::TsGruFoldSummary>,
+    pub fold_models: Vec<WireTsGruModelEntry>,
+    pub oos_predicted_cells: usize,
+    pub spec_hash: String,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireCryptoBacktestFactor {
+    pub slots: Vec<String>,
+    pub expr_toml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCryptoBacktestRequest {
+    pub plugin_sha256: String,
+    #[serde(default)]
+    pub plugin_target_abi: WorkerTargetAbi,
+    pub plugin_blob: BlobRef,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+    pub interval: String,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub lookback_bars: usize,
+    pub benchmark: Option<String>,
+    pub initial_cash: Decimal,
+    pub spot_maker_fee_rate: Decimal,
+    pub spot_taker_fee_rate: Decimal,
+    pub perp_maker_fee_rate: Decimal,
+    pub perp_taker_fee_rate: Decimal,
+    pub slippage_bps: Decimal,
+    pub max_leverage: u32,
+    pub maintenance_margin_rate: Decimal,
+    pub liquidation_fee_rate: Decimal,
+    #[serde(default)]
+    pub intrabar_1m: bool,
+    #[serde(default)]
+    pub mounted_factors: Vec<WireCryptoBacktestFactor>,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
 }
 
 impl RunBacktestRequest {

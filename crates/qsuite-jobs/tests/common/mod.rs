@@ -112,6 +112,9 @@ pub fn seed_study(
     use qsuite_factor_store::*;
     store
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name,
             description: "",
             universe: "all-stock",

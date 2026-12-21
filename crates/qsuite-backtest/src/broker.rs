@@ -5,8 +5,8 @@ use qsuite_core::{
     round_to_tick_half_up,
 };
 use qsuite_strategy_sdk::{
-    OrderId, OrderKind, OrderRequest, OrderStatus, Qty, RejectReason, Side, StrategyResult, Symbol,
-    TradingPhase, round_buy_qty,
+    Currency, OrderId, OrderKind, OrderRequest, OrderStatus, Qty, RejectReason, Side,
+    StrategyResult, Symbol, TradingPhase, round_buy_qty,
 };
 use rust_decimal::Decimal;
 
@@ -37,15 +37,30 @@ impl Broker {
             TradingPhase::OnBarClose => next_date,
             _ => return Err(format!("{:?}", RejectReason::InvalidPhase)),
         };
-        if request.qty <= 0 {
+        if request.qty.is_none() || !request.qty.is_positive() {
             return Err("order quantity must be positive".into());
         }
+        let qty = request
+            .qty
+            .to_whole_shares()
+            .map_err(|_| format!("{:?}", RejectReason::InvalidLotSize))?;
         let limit_price = match request.order_kind {
             OrderKind::Market => None,
-            OrderKind::Limit if request.limit_price.raw() > 0 => {
-                Some(Decimal::new(request.limit_price.raw(), PRICE_SCALE))
+            OrderKind::Limit => {
+                if request.limit_price.is_none() || !request.limit_price.is_positive() {
+                    return Err("limit price must be positive".into());
+                }
+                if request.limit_price.currency != Currency::Cny {
+                    return Err(format!("{:?}", RejectReason::CurrencyMismatch));
+                }
+                Some(Decimal::new(
+                    request.limit_price.raw(),
+                    u32::from(request.limit_price.scale),
+                ))
             }
-            OrderKind::Limit => return Err("limit price must be positive".into()),
+            OrderKind::StopMarket => {
+                return Err("StopMarket orders are not supported on A-share daily backtest".into());
+            }
         };
         let index = self.orders.len();
         let order_id = index as OrderId + 1;
@@ -58,7 +73,7 @@ impl Broker {
             side: request.side,
             order_kind: request.order_kind,
             limit_price,
-            order_qty: request.qty,
+            order_qty: qty,
             filled_qty: 0,
             avg_fill_price: None,
             status: OrderStatus::Pending,
@@ -189,7 +204,7 @@ impl Broker {
 }
 
 enum Match<'a> {
-    Fill(&'a SecurityInfo, Qty, Decimal, Decimal, FillFees),
+    Fill(&'a SecurityInfo, i64, Decimal, Decimal, FillFees),
     Reject(RejectReason),
     Unfilled,
 }
@@ -200,7 +215,7 @@ fn prepare_fill<'a>(
     account: &Account,
     config: &BacktestConfig,
     date: TradeDate,
-    filled_volume: &BTreeMap<Symbol, Qty>,
+    filled_volume: &BTreeMap<Symbol, i64>,
 ) -> Result<Match<'a>, BacktestError> {
     use RejectReason::*;
 
@@ -212,8 +227,8 @@ fn prepare_fill<'a>(
     };
     let (Some(bar), Some(min_qty), Some(step), Some(tick), Some(fee_type)) = (
         market.raw_bar_on(order.symbol, date),
-        security.min_order_qty.map(Qty::from),
-        security.order_qty_step.map(Qty::from),
+        security.min_order_qty.map(i64::from),
+        security.order_qty_step.map(i64::from),
         security.tick_size,
         security.fee_type,
     ) else {
@@ -224,7 +239,10 @@ fn prepare_fill<'a>(
     }
     let qty = order.order_qty;
     match order.side {
-        Side::Buy if round_buy_qty(qty, min_qty, step) != qty => {
+        Side::Buy
+            if round_buy_qty(Qty::shares(qty), Qty::shares(min_qty), Qty::shares(step))
+                != Qty::shares(qty) =>
+        {
             return Ok(Match::Reject(InvalidLotSize));
         }
         Side::Sell => {
@@ -272,7 +290,9 @@ fn prepare_fill<'a>(
         let limit = participation_limit(bar.volume, config.max_volume_ratio);
         qty = qty.min(limit - filled_volume.get(&order.symbol).copied().unwrap_or(0));
         if order.side == Side::Buy {
-            qty = round_buy_qty(qty, min_qty, step);
+            qty = round_buy_qty(Qty::shares(qty), Qty::shares(min_qty), Qty::shares(step))
+                .to_whole_shares()
+                .unwrap_or(0);
         }
     }
     if bar.volume <= 0 || qty <= 0 {
@@ -345,7 +365,7 @@ fn base_price(order: &OrderRecord, bar: &DailyBar) -> Option<Decimal> {
     })
 }
 
-fn participation_limit(volume: Qty, ratio: Decimal) -> Qty {
+fn participation_limit(volume: i64, ratio: Decimal) -> i64 {
     // Long multiplication computes the floor exactly even for 28-digit rates.
     let mut digits = ratio.mantissa();
     let mut product = 0;
@@ -354,7 +374,7 @@ fn participation_limit(volume: Qty, ratio: Decimal) -> Qty {
         product = (product + volume * (digits % 10)) / 10;
         digits /= 10;
     }
-    (product + volume * digits) as Qty
+    (product + volume * digits) as i64
 }
 
 fn fees(

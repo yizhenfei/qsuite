@@ -108,15 +108,15 @@ fn builds_channels_and_windows_without_future_data() {
     let mut panel = context.panel().clone();
     let n = panel.securities.len();
     let day = panel.eval_start_idx;
-    let mut members = vec![true; panel.dates.len() * n];
+    let mut members = vec![true; panel.rows() * n];
     members[day * n + 1] = false;
-    let mask = UniverseMask::new(panel.dates.len(), n, members).unwrap();
+    let mask = UniverseMask::new(panel.rows(), n, members).unwrap();
     let mut status = panel.trade_status.iter().copied().collect::<Vec<_>>();
     status[(day - 1) * n] = Some(TradeStatus::Suspended);
     panel.trade_status = ColumnBuffer::contiguous(status, n);
     panel.loaded.numeric.insert(
         CircCap,
-        ColumnBuffer::contiguous(vec![10000.; n * panel.dates.len()], n),
+        ColumnBuffer::contiguous(vec![10000.; n * panel.rows()], n),
     );
     let config = GruTrainConfig {
         preprocess: FeaturePreprocess::None,
@@ -342,6 +342,391 @@ fn field_selection_tracks_builtin_and_expression_inputs() {
     assert_eq!(basic, fields(BuiltinFeatureSet::PriceVolumeStd));
 }
 
+fn crypto_view_fixture(rows: usize) -> qsuite_data_engine::CryptoDataView {
+    use qsuite_core::{BarInterval, BarTime, CryptoInstrumentId, CryptoProductKind, MarketDomain};
+    use qsuite_data_engine::{CryptoDataView, CryptoFundingEvent};
+    use qsuite_factor::{LoadedColumns, MarketPanel};
+
+    let cols = 2;
+    let interval = BarInterval::H1;
+    let base_ms = 1_704_067_200_000_i64; // 2024-01-01T00:00:00Z
+    let step = interval.millis();
+    let bar_times: Vec<_> = (0..rows)
+        .map(|t| BarTime::from_millis(base_ms + t as i64 * step))
+        .collect();
+    let instrument_ids = vec![
+        CryptoInstrumentId::new(
+            "BTCUSDT",
+            CryptoProductKind::UsdtPerp,
+            qsuite_core::CryptoExchange::Binance,
+        )
+        .unwrap(),
+        CryptoInstrumentId::new(
+            "ETHUSDT",
+            CryptoProductKind::Spot,
+            qsuite_core::CryptoExchange::Binance,
+        )
+        .unwrap(),
+    ];
+    let asset_ids: Vec<String> = instrument_ids.iter().map(|id| id.to_string()).collect();
+
+    let mut open = vec![0.0; rows * cols];
+    let mut high = vec![0.0; rows * cols];
+    let mut low = vec![0.0; rows * cols];
+    let mut close = vec![0.0; rows * cols];
+    let mut vwap = vec![0.0; rows * cols];
+    let mut vol = vec![0.0; rows * cols];
+    let mut amt = vec![0.0; rows * cols];
+    let mut taker_ratio = vec![0.5; rows * cols];
+    let mut funding = vec![0.0; rows * cols];
+    let mut perp_basis = vec![0.0; rows * cols];
+
+    for t in 0..rows {
+        for c in 0..cols {
+            let phase = t as f64 * (0.25 + c as f64 * 0.11);
+            let drift = 1.0 + 0.001 * t as f64;
+            let px = (100.0 + c as f64 * 50.0) * drift * (1.0 + 0.03 * phase.sin());
+            let prev = if t > 0 { close[(t - 1) * cols + c] } else { px };
+            let k = t * cols + c;
+            open[k] = prev;
+            close[k] = px;
+            high[k] = prev.max(px) * 1.005;
+            low[k] = prev.min(px) * 0.995;
+            vwap[k] = 0.5 * (open[k] + close[k]);
+            vol[k] = 1000.0 + 200.0 * (phase * 1.3).cos();
+            amt[k] = vol[k] * vwap[k];
+            taker_ratio[k] = 0.5 + 0.15 * phase.sin();
+            if c == 0 {
+                funding[k] = 0.0001 * phase.cos();
+                perp_basis[k] = 0.0005 * phase.sin();
+            }
+        }
+    }
+
+    let mut loaded = LoadedColumns::default();
+    loaded
+        .numeric
+        .insert(AdjOpen, ColumnBuffer::contiguous(open.clone(), cols));
+    loaded
+        .numeric
+        .insert(AdjHigh, ColumnBuffer::contiguous(high, cols));
+    loaded
+        .numeric
+        .insert(AdjLow, ColumnBuffer::contiguous(low, cols));
+    loaded
+        .numeric
+        .insert(AdjClose, ColumnBuffer::contiguous(close.clone(), cols));
+    loaded
+        .numeric
+        .insert(AdjVwap, ColumnBuffer::contiguous(vwap.clone(), cols));
+    loaded
+        .numeric
+        .insert(AdjVolume, ColumnBuffer::contiguous(vol, cols));
+    loaded
+        .numeric
+        .insert(Amount, ColumnBuffer::contiguous(amt, cols));
+    loaded
+        .numeric
+        .insert(TakerBuyRatio, ColumnBuffer::contiguous(taker_ratio, cols));
+    loaded
+        .numeric
+        .insert(FundingRate, ColumnBuffer::contiguous(funding, cols));
+    loaded
+        .numeric
+        .insert(PerpBasis, ColumnBuffer::contiguous(perp_basis, cols));
+
+    let eval_start_idx = 90;
+    let panel = MarketPanel {
+        market: MarketDomain::Crypto,
+        interval,
+        latest_bar_time: *bar_times.last().unwrap(),
+        bar_times,
+        asset_ids,
+        calendar_offset: 0,
+        loaded,
+        eval_start_idx,
+        securities: Vec::new(),
+        adj_factor: ColumnBuffer::contiguous(vec![1.0; rows * cols], cols),
+        trade_status: ColumnBuffer::contiguous(vec![Some(TradeStatus::Trading); rows * cols], cols),
+        risk_status: ColumnBuffer::contiguous(vec![Some(RiskStatus::Normal); rows * cols], cols),
+        sector_group: ColumnBuffer::contiguous(vec![0; rows * cols], cols),
+        industry_group: ColumnBuffer::contiguous(vec![0; rows * cols], cols),
+        subindustry_group: ColumnBuffer::contiguous(vec![0; rows * cols], cols),
+    };
+    let mask = UniverseMask::new(rows, cols, vec![true; rows * cols]).unwrap();
+
+    let mut perp_events = Vec::new();
+    for t in (8..rows).step_by(8) {
+        perp_events.push(CryptoFundingEvent {
+            funding_time_ms: base_ms + t as i64 * step,
+            funding_rate: 0.0001,
+            mark_price: Some(close[t * cols]),
+        });
+    }
+
+    CryptoDataView {
+        panel,
+        mask,
+        instrument_ids,
+        interval,
+        eval_start_idx,
+        data_cutoff_time_ms: base_ms + (rows as i64 - 1) * step,
+        exec_open: open,
+        exec_vwap: vwap,
+        halted: vec![false; rows * cols],
+        mark_close: close,
+        funding_by_asset: vec![perp_events, Vec::new()],
+    }
+}
+
+#[test]
+fn net_sharpe_loss_backward_produces_finite_nonzero_gradients() {
+    let device = Device::Cpu;
+    let hp = GruHyperParams {
+        hidden_size: 4,
+        num_layers: 1,
+        dropout: 0.0,
+        loss: GruLoss::NetSharpe,
+        turnover_penalty: 0.01,
+        trajectory_len: Some(16),
+        ..Default::default()
+    };
+    let model = GruModel::new(3, &hp, 42, &device).unwrap();
+    let x_vec: Vec<f32> = (0..16 * 3).map(|i| ((i as f32) * 0.37).sin()).collect();
+    let r_vec: Vec<f32> = (0..16).map(|i| ((i as f32) * 0.5).sin() * 0.02).collect();
+    let f_vec: Vec<f32> = (0..16)
+        .map(|i| if i % 8 == 0 { 0.0001 } else { 0.0 })
+        .collect();
+    let x = Tensor::from_vec(x_vec, (1, 16, 3), &device).unwrap();
+    let r = Tensor::from_vec(r_vec, 16, &device).unwrap();
+    let f = Tensor::from_vec(f_vec, 16, &device).unwrap();
+
+    let logits = model.forward_trajectory(&x, None).unwrap();
+    let pos =
+        model::activate_positions(&logits, qsuite_eval::TimeSeriesPositionMode::LongShort).unwrap();
+    let loss = train::net_sharpe_loss(&pos, &r, &f, 0.0005, 8760.0, 0.01).unwrap();
+    let before = loss.to_scalar::<f32>().unwrap();
+    assert!(before.is_finite());
+
+    let grads = loss.backward().unwrap();
+    let grad_sq: f32 = model
+        .variables()
+        .iter()
+        .filter_map(|v| grads.get(v))
+        .map(|g| {
+            g.sqr()
+                .unwrap()
+                .sum_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        })
+        .sum();
+    assert!(grad_sq.is_finite() && grad_sq > 0.0, "grad_sq={grad_sq}");
+
+    let mut opt = AdamW::new(
+        model.variables(),
+        ParamsAdamW {
+            lr: 0.02,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..15 {
+        let l = train::net_sharpe_loss(
+            &model::activate_positions(
+                &model.forward_trajectory(&x, None).unwrap(),
+                qsuite_eval::TimeSeriesPositionMode::LongShort,
+            )
+            .unwrap(),
+            &r,
+            &f,
+            0.0005,
+            8760.0,
+            0.01,
+        )
+        .unwrap();
+        opt.backward_step(&l).unwrap();
+    }
+    let after = train::net_sharpe_loss(
+        &model::activate_positions(
+            &model.forward_trajectory(&x, None).unwrap(),
+            qsuite_eval::TimeSeriesPositionMode::LongShort,
+        )
+        .unwrap(),
+        &r,
+        &f,
+        0.0005,
+        8760.0,
+        0.01,
+    )
+    .unwrap()
+    .to_scalar::<f32>()
+    .unwrap();
+    assert!(after < before, "{before} -> {after}");
+}
+
+#[test]
+fn train_crypto_gru_net_sharpe_reproducible_and_leak_free() {
+    let view = crypto_view_fixture(160);
+    let eval_cfg = qsuite_eval::TimeSeriesEvalConfig {
+        interval: qsuite_core::BarInterval::H1,
+        start_time_ms: view.panel.bar_times[view.eval_start_idx].as_millis(),
+        end_time_ms: Some(view.panel.bar_times.last().unwrap().as_millis()),
+        norm_window_bars: Some(24),
+        fee_bps: 5.0,
+        position_mode: qsuite_eval::TimeSeriesPositionMode::LongShort,
+        exec_price: qsuite_eval::ExecPriceMode::Open,
+        z_max: 2.0,
+        param_overrides: Vec::new(),
+    };
+    let config = GruTrainConfig {
+        train_window: 30,
+        valid_window: 12,
+        label_horizon: 4,
+        retrain_every: 20,
+        seq_len: 8,
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        preprocess: FeaturePreprocess::TsZscore,
+        window_mode: WindowMode::Expanding,
+        gru: GruHyperParams {
+            hidden_size: 4,
+            num_layers: 1,
+            dropout: 0.0,
+            epochs: 2,
+            early_stopping_patience: 2,
+            seeds: vec![42, 43],
+            device: DevicePreference::Cpu,
+            loss: GruLoss::NetSharpe,
+            turnover_penalty: 0.005,
+            trajectory_len: Some(16),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let out1 = train_crypto_gru(&view, &[], &config, &eval_cfg, true, &stop).unwrap();
+    let out2 = train_crypto_gru(&view, &[], &config, &eval_cfg, false, &stop).unwrap();
+    assert!(out1.fingerprint.is_some());
+    assert!(out2.fingerprint.is_none());
+    assert_eq!(out1.spec_hash, out2.spec_hash);
+    assert_eq!(out1.oos_positions, out2.oos_positions);
+    assert_eq!(out1.fold_models.len(), out2.fold_models.len());
+    for (a, b) in out1.fold_models.iter().zip(&out2.fold_models) {
+        assert_eq!(a.safetensors_bytes, b.safetensors_bytes);
+    }
+    assert!(
+        out1.oos_positions
+            .iter()
+            .all(|p| p.is_finite() && (-1.0..=1.0).contains(p))
+    );
+    let step = view.interval.millis();
+    let embargo_ms = config.resolved_embargo() as i64 * step;
+    for fold in &out1.folds {
+        assert!(fold.train_end_ms + embargo_ms < fold.valid_start_ms.unwrap());
+        assert!(fold.valid_end_ms.unwrap() + embargo_ms < fold.pred_start_ms);
+    }
+
+    // LongOnly mode stays bounded in [0, 1].
+    let mut lo_eval = eval_cfg.clone();
+    lo_eval.position_mode = qsuite_eval::TimeSeriesPositionMode::LongOnly;
+    let lo_out = train_crypto_gru(&view, &[], &config, &lo_eval, false, &stop).unwrap();
+    assert!(
+        lo_out
+            .oos_positions
+            .iter()
+            .all(|p| p.is_finite() && (0.0..=1.0).contains(p))
+    );
+
+    // Mutate bars strictly after fold 0 prediction end: fold 0 models and predictions stay identical.
+    let mut mutated = view.clone();
+    let fold0_end_ms = out1.folds[0].pred_end_ms;
+    let cols = mutated.instrument_ids.len();
+    let mut close_vec: Vec<f64> = mutated.panel.loaded.numeric[&AdjClose]
+        .iter()
+        .copied()
+        .collect();
+    for t in 0..mutated.panel.rows() {
+        if mutated.panel.bar_times[t].as_millis() > fold0_end_ms {
+            for c in 0..cols {
+                let k = t * cols + c;
+                close_vec[k] *= 10.0;
+                mutated.exec_open[k] *= 10.0;
+                mutated.exec_vwap[k] *= 10.0;
+            }
+        }
+    }
+    mutated
+        .panel
+        .loaded
+        .numeric
+        .insert(AdjClose, ColumnBuffer::contiguous(close_vec, cols));
+    let out_mut = train_crypto_gru(&mutated, &[], &config, &eval_cfg, false, &stop).unwrap();
+    for seed_idx in 0..config.gru.seeds.len() {
+        assert_eq!(
+            out1.fold_models[seed_idx].safetensors_bytes,
+            out_mut.fold_models[seed_idx].safetensors_bytes
+        );
+    }
+    for t in 0..view.panel.rows() {
+        if view.panel.bar_times[t].as_millis() <= fold0_end_ms {
+            assert_eq!(
+                &out1.oos_positions[t * cols..(t + 1) * cols],
+                &out_mut.oos_positions[t * cols..(t + 1) * cols]
+            );
+        }
+    }
+}
+
+#[test]
+fn train_crypto_gru_vol_scaled_return_huber_works() {
+    let view = crypto_view_fixture(160);
+    let eval_cfg = qsuite_eval::TimeSeriesEvalConfig {
+        interval: qsuite_core::BarInterval::H1,
+        start_time_ms: view.panel.bar_times[view.eval_start_idx].as_millis(),
+        end_time_ms: Some(view.panel.bar_times.last().unwrap().as_millis()),
+        norm_window_bars: Some(24),
+        fee_bps: 5.0,
+        position_mode: qsuite_eval::TimeSeriesPositionMode::LongShort,
+        exec_price: qsuite_eval::ExecPriceMode::Open,
+        z_max: 2.0,
+        param_overrides: Vec::new(),
+    };
+    let config = GruTrainConfig {
+        train_window: 30,
+        valid_window: 12,
+        label_horizon: 4,
+        label_mode: LabelMode::VolScaledReturn,
+        retrain_every: 20,
+        seq_len: 8,
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        preprocess: FeaturePreprocess::TsZscore,
+        window_mode: WindowMode::Expanding,
+        gru: GruHyperParams {
+            hidden_size: 4,
+            num_layers: 1,
+            dropout: 0.0,
+            epochs: 2,
+            early_stopping_patience: 2,
+            seeds: vec![42],
+            device: DevicePreference::Cpu,
+            loss: GruLoss::Huber,
+            trajectory_len: Some(16),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let out = train_crypto_gru(&view, &[], &config, &eval_cfg, true, &stop).unwrap();
+    assert!(!out.folds.is_empty());
+    assert!(out.oos_predicted_cells > 0);
+    assert!(out.eval.metrics.total_net_return.is_finite());
+    assert!(
+        out.oos_positions
+            .iter()
+            .all(|p| p.is_finite() && (-1.0..=1.0).contains(p))
+    );
+}
 #[test]
 fn gru_train_and_archived_inference_match_with_ts_sma_and_suspension() {
     // Build a market fixture with a stock suspended during [eval_start - total_warmup, eval_start - inference_warmup)
@@ -577,7 +962,7 @@ fn cpu_parallel_fold_prediction_is_bit_exact() {
             sim_context: None,
         })
         .unwrap();
-    let obs_dates = &view.panel().dates[view.panel().eval_start_idx..];
+    let obs_dates = &view.panel().cn_a_dates()[view.panel().eval_start_idx..];
     let stop = AtomicBool::new(false);
     let serial = predict_gru_signals_on_view_with_threads(
         view,
@@ -765,7 +1150,7 @@ fn rolling_feature_window_matches_feature_grid_bit_exact_with_recursive_and_orig
     assert!(rolling.any_depends_on_start());
     assert_eq!(rolling.feature_count(), grid.feature_count());
 
-    for day in origin..panel.dates.len() {
+    for day in origin..panel.rows() {
         rolling.advance_to(day + 1, 1, &stop).unwrap();
         let expected_members: Vec<usize> = grid.sequence_members(day).collect();
         let actual_members: Vec<usize> = rolling.sequence_members(day).collect();
@@ -965,7 +1350,7 @@ fn base_investable_and_sample_filter_match_across_combine_and_gru() {
         .unwrap();
     let panel = view.panel_view();
     let mask = view.mask();
-    let row = panel.dates.binary_search(&dates[target_day]).unwrap();
+    let row = panel.index_of_date(dates[target_day]).unwrap();
     let mut base = vec![false; panel.securities.len()];
     qsuite_factor::fill_base_investable_row(panel, mask, row, &mut base);
     let base_ids: Vec<_> = base
@@ -1064,14 +1449,17 @@ fn dsl_operators_and_model_preprocess_follow_unified_semantics() {
         ColumnBuffer::contiguous(vec![1.0, 1.0, 1.0, 1.0, 10.0], cols),
     );
     let panel = qsuite_factor::MarketPanel {
+        market: qsuite_core::MarketDomain::CnA,
+        interval: qsuite_core::BarInterval::D1,
         calendar_offset: 0,
         loaded: qsuite_factor::LoadedColumns {
             numeric,
             boolean: std::collections::HashMap::new(),
         },
-        dates: vec![d0],
+        bar_times: vec![qsuite_core::BarTime::from_cn_a_trade_date(d0)],
         eval_start_idx: 0,
-        latest_trade_date: d0,
+        latest_bar_time: qsuite_core::BarTime::from_cn_a_trade_date(d0),
+        asset_ids: Vec::new(),
         securities,
         adj_factor: ColumnBuffer::contiguous(vec![1.0; cols], cols),
         trade_status: ColumnBuffer::contiguous(vec![Some(TradeStatus::Trading); cols], cols),

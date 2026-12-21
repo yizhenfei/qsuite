@@ -242,7 +242,7 @@ impl Msnr {
         {
             let price = execution_price(ctx, bar, true, 0).raw() + 10;
             let qty = lots(available * 999 / 1000, bar.open)
-                .min(lots(available, qsuite_strategy_sdk::Price::from_raw(price)));
+                .min(lots(available, qsuite_strategy_sdk::Price::cny_raw(price)));
             buy(ctx, mmf, qty)?;
         }
         Ok(())
@@ -325,7 +325,7 @@ impl Strategy for Msnr {
             if self.pending_exit
                 && let Some(bar) = open_bar(ctx, symbol)
             {
-                let qty = ctx.position(symbol).unwrap().sellable_qty;
+                let qty = crate::whole(ctx.position(symbol).unwrap().sellable_qty);
                 submit_qty(ctx, symbol, Side::Sell, qty)?;
                 let gross = value(qty, execution_price(ctx, bar, false, slippage_bps));
                 self.park(
@@ -392,7 +392,7 @@ impl Strategy for Msnr {
         if self.group == 5
             && let Some(pos) = ctx.position(mmf)
         {
-            submit_qty(ctx, mmf, Side::Sell, pos.sellable_qty)?;
+            submit_qty(ctx, mmf, Side::Sell, crate::whole(pos.sellable_qty))?;
             self.pending_entry = Some(position);
             return Ok(());
         }

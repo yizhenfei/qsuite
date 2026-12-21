@@ -10,10 +10,10 @@ use std::{
 use qsuite_core::TradeDate;
 use qsuite_store::DataStore;
 use qsuite_strategy_sdk::{
-    AccountView, AdjustMode, BarView, DateInt, FactorView, FillView, HistoryBar, IndexBarView,
-    IndustryView, LogLevel, OrderId, OrderRequest, OrderStatus, OrderView, PositionView,
-    SecurityFilter, SecurityInfoView, ShareCapitalView, Strategy, StrategyContext, StrategyMeta,
-    StrategyResult, Symbol, TradingPhase,
+    AccountView, AdjustMode, BarIntervalView, BarView, CryptoQuoteView, DateInt, FactorView,
+    FillView, HistoryBar, IndexBarView, IndustryView, LogLevel, OrderId, OrderRequest, OrderStatus,
+    OrderView, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView, Strategy,
+    StrategyContext, StrategyMeta, StrategyResult, Symbol, TradingPhase,
 };
 use rust_decimal::Decimal;
 
@@ -245,6 +245,9 @@ impl BacktestEngine {
                 drawdown: 0.0,
                 position_count: ctx.positions.len(),
                 turnover_amount,
+                unrealized_pnl: Decimal::ZERO,
+                margin_used: Decimal::ZERO,
+                cumulative_funding: Decimal::ZERO,
             };
             if let Some(out) = positions.as_deref_mut() {
                 write_positions(out, &ctx.account, &row)?;
@@ -443,6 +446,8 @@ macro_rules! market_queries {
 impl StrategyContext for EngineContext<'_> {
     market_queries! {
         current_date() -> DateInt;
+        current_time_ms() -> i64;
+        bar_interval() -> BarIntervalView;
         trading_phase() -> TradingPhase;
         trade_day_index() -> usize;
         prev_trade_date(offset: usize) -> Option<DateInt>;
@@ -458,6 +463,7 @@ impl StrategyContext for EngineContext<'_> {
         bar(symbol: Symbol) -> Option<BarView>;
         all_bars(filter: &SecurityFilter) -> &[BarView];
         history(symbol: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar];
+        crypto_quote(symbol: Symbol) -> Option<CryptoQuoteView>;
         index_bar(index_id: Symbol) -> Option<IndexBarView>;
         index_history(index_id: Symbol, count: usize) -> &[IndexBarView];
     }

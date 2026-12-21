@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
+use qsuite_core::MarketDomain;
 use qsuite_factor::{BuiltinField, ExprKind, FactorSpec, Op};
 use qsuite_factor_store::{FactorRecord, FactorStatus};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -10,15 +11,20 @@ pub fn is_etf_universe(universe: &str) -> bool {
     universe.trim().eq_ignore_ascii_case("all-etf")
 }
 
-pub(crate) fn allowed_fields(
+pub(crate) fn allowed_fields_for_market(
+    market: MarketDomain,
     exclude_market_specific_fields: bool,
     include_etf_fields: bool,
 ) -> impl Iterator<Item = BuiltinField> {
     BuiltinField::ALL.iter().copied().filter(move |field| {
-        if !include_etf_fields && *field == BuiltinField::EtfShare {
+        if !field.supported_markets().supports(market) {
             return false;
         }
-        !exclude_market_specific_fields
+        if market == MarketDomain::CnA && !include_etf_fields && *field == BuiltinField::EtfShare {
+            return false;
+        }
+        market != MarketDomain::CnA
+            || !exclude_market_specific_fields
             || !matches!(
                 field,
                 BuiltinField::LimitUp
@@ -27,6 +33,24 @@ pub(crate) fn allowed_fields(
                     | BuiltinField::IsSt
             )
     })
+}
+
+pub(crate) fn allowed_ops_for_market(market: MarketDomain) -> impl Iterator<Item = Op> {
+    Op::ALL
+        .iter()
+        .copied()
+        .filter(move |&op| op != Op::Pos && op.supported_markets().supports(market))
+}
+
+pub(crate) fn allowed_fields(
+    exclude_market_specific_fields: bool,
+    include_etf_fields: bool,
+) -> impl Iterator<Item = BuiltinField> {
+    allowed_fields_for_market(
+        MarketDomain::CnA,
+        exclude_market_specific_fields,
+        include_etf_fields,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,23 +66,26 @@ impl LibraryCoverageStats {
     }
 
     pub fn empty_for_universe(exclude_market_specific_fields: bool, universe: &str) -> Self {
-        Self {
-            accepted_count: 0,
-            field_usage: allowed_fields(exclude_market_specific_fields, is_etf_universe(universe))
-                .map(|field| (field.as_str().to_owned(), 0))
-                .collect(),
-            operator_usage: Op::ALL
-                .iter()
-                .filter(|&&op| op != Op::Pos)
-                .map(|op| (op.func_name().to_owned(), 0))
-                .collect(),
-        }
+        Self::empty_for_market(MarketDomain::CnA, exclude_market_specific_fields, universe)
     }
 
-    pub fn record_expr_toml(&mut self, expr_toml: &str) {
-        self.accepted_count += 1;
-        if let Ok(spec) = FactorSpec::parse_toml(expr_toml) {
-            self.count_spec(&spec);
+    pub fn empty_for_market(
+        market: MarketDomain,
+        exclude_market_specific_fields: bool,
+        universe: &str,
+    ) -> Self {
+        Self {
+            accepted_count: 0,
+            field_usage: allowed_fields_for_market(
+                market,
+                exclude_market_specific_fields,
+                is_etf_universe(universe),
+            )
+            .map(|field| (field.as_str().to_owned(), 0))
+            .collect(),
+            operator_usage: allowed_ops_for_market(market)
+                .map(|op| (op.func_name().to_owned(), 0))
+                .collect(),
         }
     }
 
@@ -67,7 +94,21 @@ impl LibraryCoverageStats {
         exclude_market_specific_fields: bool,
         universe: &str,
     ) -> Self {
-        let mut stats = Self::empty_for_universe(exclude_market_specific_fields, universe);
+        Self::build_for_market(
+            records,
+            MarketDomain::CnA,
+            exclude_market_specific_fields,
+            universe,
+        )
+    }
+
+    pub fn build_for_market(
+        records: &[FactorRecord],
+        market: MarketDomain,
+        exclude_market_specific_fields: bool,
+        universe: &str,
+    ) -> Self {
+        let mut stats = Self::empty_for_market(market, exclude_market_specific_fields, universe);
         let mut seen_ids = HashSet::new();
         for record in records {
             if record.status != FactorStatus::Accepted || !seen_ids.insert(record.id) {
@@ -76,6 +117,13 @@ impl LibraryCoverageStats {
             stats.record_expr_toml(&record.expr_toml);
         }
         stats
+    }
+
+    pub fn record_expr_toml(&mut self, expr_toml: &str) {
+        self.accepted_count += 1;
+        if let Ok(spec) = FactorSpec::parse_toml(expr_toml) {
+            self.count_spec(&spec);
+        }
     }
 
     fn count_spec(&mut self, spec: &FactorSpec) {

@@ -64,6 +64,7 @@ pub(crate) fn extension(
             cutoff,
             force,
             allow_coverage_lag,
+            ..
         } => (Operation::Fetch, *only, cutoff, *force, *allow_coverage_lag),
         Command::Build {
             only,

@@ -1,4 +1,5 @@
 import type {
+  MarketDomain,
   GruMiningRunRecord, GruMiningRunDetail, StartGruRunRequest,
   StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
   CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
@@ -84,7 +85,7 @@ const tasks = (id: number) => `/studies/${id}/backtest-tasks`;
 
 export const api = {
   strategyTemplates: (signal?: AbortSignal) => request<StrategyTemplate[]>('/strategy-templates', { signal }),
-  strategies: (params: PageQuery & { status?: StrategyFilterStatus }, signal?: AbortSignal) =>
+  strategies: (params: PageQuery & { market?: MarketDomain; status?: StrategyFilterStatus }, signal?: AbortSignal) =>
     request<StrategyPage>('/strategies' + queryString(params), { signal }),
   createStrategy: (input: CreateStrategyInput) => write<StrategyDetail>('/strategies', 'POST', input),
   strategy: (id: number, signal?: AbortSignal) => request<StrategyDetail>(`/strategies/${id}`, { signal }),
@@ -138,7 +139,7 @@ export const api = {
     body: { session_id: string; expected_state_version: number; op_id: string },
   ) => write<unknown>(`/workers/${workerId}/${action}`, 'POST', body),
   studyTemplates: (signal: AbortSignal) => request<StudyTemplate[]>('/study-templates', { signal }),
-  studies: (params: { status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>
+  studies: (params: { market?: MarketDomain; status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>
     request<StudyPage>(`/studies${queryString(params)}`, { signal }),
   createStudy: (input: CreateStudyInput) => write<StudyRecord>('/studies', 'POST', input),
   study: (id: number, signal: AbortSignal) => request<StudyDetail>(`/studies/${id}`, { signal }),

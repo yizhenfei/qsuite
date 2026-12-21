@@ -30,11 +30,12 @@ fn stock_histories<T, K: Ord>(
 
 fn stock_cells(panel: &MarketPanel, col: usize) -> impl Iterator<Item = (usize, TradeDate)> + '_ {
     panel
-        .dates
+        .bar_times
         .iter()
         .copied()
         .enumerate()
-        .filter_map(move |(t, date)| {
+        .filter_map(move |(t, bt)| {
+            let date = bt.to_cn_a_trade_date().expect("cn_a bar_time");
             listed(&panel.securities[col], date).then_some((t * panel.securities.len() + col, date))
         })
 }

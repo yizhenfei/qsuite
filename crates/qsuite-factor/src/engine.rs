@@ -1,10 +1,10 @@
 use crate::shared::SharedColumn;
-use crate::typecheck::{Instruction, Program, sma_warmup};
+use crate::typecheck::{Instruction, Program, max_window_for_market, sma_warmup_for_market};
 use crate::{
     BoolVal, BuiltinField, CheckedFactor, ColumnBuffer, ExprType, FactorError, FactorSpec,
     LoadedColumns, MarketPanel, Op, Shape, UniverseMask, ValueType, check_factor, ops, ts_ops,
 };
-use qsuite_core::{SecurityId, TradeDate};
+use qsuite_core::{BarTime, MarketDomain, SecurityId, TradeDate};
 use std::time::{Duration, Instant};
 
 mod stream;
@@ -31,9 +31,19 @@ impl<T> Values<'_, T> {
 
 #[derive(Debug, Clone)]
 pub struct FactorOutput {
-    pub dates: Vec<TradeDate>,
+    pub bar_times: Vec<BarTime>,
+    pub asset_ids: Vec<String>,
     pub securities: Vec<SecurityId>,
     pub values: Vec<f64>,
+}
+
+impl FactorOutput {
+    pub fn cn_a_dates(&self) -> Vec<TradeDate> {
+        self.bar_times
+            .iter()
+            .map(|bt| bt.to_cn_a_trade_date().expect("cn_a bar_time"))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +237,7 @@ impl Pool {
     }
 }
 struct CrossSection<'a> {
+    market: MarketDomain,
     offset: usize,
     calendar_offset: usize,
     mask: &'a UniverseMask,
@@ -345,7 +356,8 @@ fn execute_call(
         let init_row = if carry.as_ref().is_some_and(|s| !s.values.is_empty()) {
             first
         } else {
-            first.saturating_sub(sma_warmup(n, m))
+            let max_w = max_window_for_market(cross.market) as usize;
+            first.saturating_sub(sma_warmup_for_market(n, m, max_w))
         };
         out.resize(len, f64::NAN);
         ts_ops::sma_panel(
@@ -451,8 +463,8 @@ pub fn required_tushare_fields(spec: &FactorSpec) -> Result<Vec<BuiltinField>, F
     Ok(checked.fields.tushare_fields().iter().copied().collect())
 }
 
-pub(crate) fn program_fields(p: &Program) -> crate::FieldSet {
-    let uses = reachable_uses(p);
+pub(crate) fn program_fields_for_market(p: &Program, market: MarketDomain) -> crate::FieldSet {
+    let uses = reachable_uses_for_market(p, market);
     p.nodes
         .iter()
         .zip(uses)
@@ -463,18 +475,23 @@ pub(crate) fn program_fields(p: &Program) -> crate::FieldSet {
         .collect()
 }
 pub(crate) fn reachable_uses(p: &Program) -> Vec<usize> {
-    node_plan(p, p.output, 0, false, |_| false).0
+    reachable_uses_for_market(p, MarketDomain::CnA)
+}
+pub(crate) fn reachable_uses_for_market(p: &Program, market: MarketDomain) -> Vec<usize> {
+    node_plan(p, p.output, 0, market, false, |_| false).0
 }
 
 fn node_plan(
     p: &Program,
     root: usize,
     start: usize,
+    market: MarketDomain,
     continuing: bool,
     cached: impl Fn(usize) -> bool,
 ) -> (Vec<usize>, Vec<usize>) {
     let mut first = vec![start; p.nodes.len()];
     let mut uses = vec![0usize; p.nodes.len()];
+    let max_w = max_window_for_market(market) as usize;
     uses[root] = 1;
     // Only dependencies reachable from output need storage or execution.
     for (i, node) in p.nodes.iter().enumerate().rev() {
@@ -489,7 +506,11 @@ fn node_plan(
                     (
                         Instruction::Constant(crate::ParamValue::Int(n)),
                         Instruction::Constant(crate::ParamValue::Int(m)),
-                    ) => first[i].saturating_sub(sma_warmup(*n as usize, *m as usize)),
+                    ) => first[i].saturating_sub(sma_warmup_for_market(
+                        *n as usize,
+                        *m as usize,
+                        max_w,
+                    )),
                     _ => 0,
                 }
             } else if op.rolling() || *op == Op::TsRegBetaIf {
@@ -530,8 +551,8 @@ pub(crate) fn evaluate_planned(
     plan: Option<(&Program, &[Option<SharedColumn>])>,
 ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
     let started = Instant::now();
-    let rows = panel.dates.len();
-    let cols = panel.securities.len();
+    let rows = panel.rows();
+    let cols = panel.cols();
     validate_panel(panel, universe, start_idx)?;
     let cross = CrossSection::new(panel, universe, 0);
     let stage = Instant::now();
@@ -539,7 +560,11 @@ pub(crate) fn evaluate_planned(
     let (p, shared) = if let Some(plan) = plan {
         plan
     } else {
-        compiled = Program::compile(&checked.spec, &checked.spec.effective_params)?;
+        compiled = Program::compile_for_market(
+            &checked.spec,
+            &checked.spec.effective_params,
+            panel.market,
+        )?;
         (&compiled, &[][..])
     };
     let mut timing = ExprEvalTiming {
@@ -561,7 +586,8 @@ pub(crate) fn evaluate_planned(
     let stage = Instant::now();
     let values = execution.output_values(data);
     let output = FactorOutput {
-        dates: panel.dates[start_idx..].to_vec(),
+        bar_times: panel.bar_times[start_idx..].to_vec(),
+        asset_ids: panel.asset_ids.clone(),
         securities: panel.securities.iter().map(|s| s.security_id).collect(),
         values,
     };
@@ -578,8 +604,8 @@ fn validate_panel(
     universe: &UniverseMask,
     start_idx: usize,
 ) -> Result<(), FactorError> {
-    let rows = panel.dates.len();
-    let cols = panel.securities.len();
+    let rows = panel.rows();
+    let cols = panel.cols();
     if universe.rows() != rows
         || universe.cols() != cols
         || panel.eval_start_idx > rows
@@ -603,6 +629,7 @@ fn validate_panel(
 impl<'a> CrossSection<'a> {
     fn new(panel: &'a MarketPanel, universe: &'a UniverseMask, offset: usize) -> Self {
         Self {
+            market: panel.market,
             offset,
             calendar_offset: panel.calendar_offset + offset,
             mask: universe,
@@ -678,6 +705,7 @@ impl<'a> Execution<'a> {
             p,
             root,
             start,
+            self.cross.market,
             stream.as_ref().is_some_and(|s| s.continuing),
             |id| cached(id).is_some(),
         );
@@ -888,6 +916,7 @@ mod tests {
         };
         let universe = UniverseMask::new(1, 2, vec![true, true]).unwrap();
         let cross = CrossSection {
+            market: MarketDomain::CnA,
             offset: 0,
             calendar_offset: 0,
             mask: &universe,

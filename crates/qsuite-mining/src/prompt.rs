@@ -1,11 +1,98 @@
 use std::fmt::Write;
 
-use qsuite_factor::{Op, dsl_typing_rules};
+use qsuite_core::{BarInterval, MarketDomain};
+use qsuite_factor::dsl_typing_rules;
 
 use crate::{
     ComplexityGateConfig, LibraryCoverageStats, LlmConfig, RoundFeedbackItem, SanitizedAvoidEntry,
-    SanitizedCrowdedEntry, WindowProbeConfig, firewall::allowed_fields, is_etf_universe,
+    SanitizedCrowdedEntry, WindowProbeConfig,
+    firewall::{allowed_fields, allowed_fields_for_market, allowed_ops_for_market},
+    is_etf_universe,
 };
+
+pub fn build_system_prompt_for_market(
+    cfg: &LlmConfig,
+    complexity_gate: &ComplexityGateConfig,
+    window_probe: &WindowProbeConfig,
+    market: MarketDomain,
+    universe: &str,
+    bar_interval: Option<BarInterval>,
+) -> String {
+    match market {
+        MarketDomain::CnA => build_system_prompt(cfg, complexity_gate, window_probe, universe),
+        MarketDomain::Crypto => build_crypto_system_prompt(
+            complexity_gate,
+            universe,
+            bar_interval.unwrap_or(BarInterval::H1),
+        ),
+    }
+}
+
+fn build_crypto_system_prompt(
+    complexity_gate: &ComplexityGateConfig,
+    universe: &str,
+    interval: BarInterval,
+) -> String {
+    let fields = allowed_fields_for_market(MarketDomain::Crypto, false, false)
+        .map(|field| {
+            let ty = field.expr_type();
+            format!(
+                "{}: {}<{}>",
+                field.as_str(),
+                ty.shape.as_str(),
+                ty.value_type.as_str()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ops = allowed_ops_for_market(MarketDomain::Crypto)
+        .map(|op| format!("{}/{}: {}", op.func_name(), op.arity(), op.type_rule()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bars_per_day = (86_400_000_i64 / interval.millis()).max(1);
+    let bars_per_week = bars_per_day * 7;
+    let bars_per_month = bars_per_day * 30;
+    format!(
+        r#"Propose crypto CTA / time-series alpha factors for blind testing on {universe} ({interval}). Use only the allowed fields and time-series DSL operations. Return a numeric signal per bar where higher values map causally (via rolling MAD-winsorized z-score, delay=1 bar) to larger long exposure and lower values to smaller or short exposure.
+
+Allowed fields: {fields}
+Allowed functions (name/arity):
+{ops}
+
+Physical bar scale for {interval}:
+- 1 day = {bars_per_day} bars
+- 7 days = {bars_per_week} bars
+- 30 days = {bars_per_month} bars
+- Rolling window bounds: integer literal or [params] in 1..=2880 (2..=2880 for ts_regbeta_if).
+
+Typing & data rules:
+- Time-series mode only: cross-sectional operators and equity-only fields are statically rejected.
+- add/sub require identical numeric ValueType; safe_div handles zero denominators safely as NaN.
+- Deriving ratios/oscillators: convert Price/Volume/Amount inputs via safe_div(T, T) or to_raw_number(x) before sign/log1p/sqrt/power.
+- Late-start sentiment/OI fields (open_interest, top_ls_*, global_ls_acc_ratio, taker_ls_vol_ratio) are NaN prior to 2021-12-01; missing bars remain flat (0.0) over the full study window. You may combine them with fill_nan or where regimes.
+- Objective: maximize fee- and funding-adjusted net Sharpe, profit factor, net bps per turnover, and cross-regime positive subperiod stability while avoiding excessive churn and correlated duplicates.
+
+Complexity limits: max_ast_nodes = {}, max_ast_depth = {}, max_params = {}.
+
+Use an optional [params] table and ordered [steps] table ending with output (Panel<numeric>). Quote expressions with single quotes ('...').
+
+```toml
+[params]
+fast = {bars_per_day}
+slow = {bars_per_week}
+
+[steps]
+trend = 'safe_div(sub(ts_mean(close, fast), ts_mean(close, slow)), ts_std(close, slow))'
+crowd = 'fill_nan(funding_rate, 0)'
+output = 'sub(trend, mul(crowd, 100.0))'
+```
+
+Return only a JSON object in this exact shape, without extra keys or Markdown:
+{{"candidates": [{{"name": "short_snake_case_name", "hypothesis": "...", "expr_toml": "..."}}]}}
+Give each candidate a descriptive name matching ^[a-z][a-z0-9_]*$, a brief hypothesis, and the complete TOML string."#,
+        complexity_gate.max_ast_nodes, complexity_gate.max_ast_depth, complexity_gate.max_params,
+    )
+}
 
 pub fn build_system_prompt(
     cfg: &LlmConfig,
@@ -35,9 +122,7 @@ pub fn build_system_prompt(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let ops = Op::ALL
-        .iter()
-        .filter(|&&op| op != Op::Pos)
+    let ops = allowed_ops_for_market(MarketDomain::CnA)
         .map(|op| format!("{}/{}: {}", op.func_name(), op.arity(), op.type_rule()))
         .collect::<Vec<_>>()
         .join("\n");

@@ -86,7 +86,7 @@ impl Strategy for CustomStrategy {
         let held: BTreeSet<_> = ctx
             .positions()
             .iter()
-            .filter(|p| p.total_qty > 0)
+            .filter(|p| p.total_qty > Qty::ZERO)
             .map(|p| p.symbol)
             .collect();
         let filters = ranked(ctx.factors("filter"));
@@ -103,7 +103,7 @@ impl Strategy for CustomStrategy {
             .take(self.top_k)
             .collect();
         for &sym in held.difference(&selected) {
-            ctx.order_target_qty(sym, 0, OrderType::Market)?;
+            ctx.order_target_qty(sym, Qty::ZERO, OrderType::Market)?;
         }
         if !selected.is_empty() {
             let per_weight_bps = self.max_total_weight_bps / selected.len() as i32;

@@ -1,33 +1,63 @@
 use super::*;
 use axum::Extension;
-use qsuite_factor::{FactorSpec, check_factor};
+use qsuite_core::MarketDomain;
+use qsuite_factor::{FactorSpec, check_factor_for_market};
 use qsuite_factor_store::CreateFactorInput;
 use qsuite_jobs::{
     FactorCorrRecord, FactorEvalJobRecord, FactorScoreExportRecord, ScoreExportChunkRead,
     SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport,
 };
-use qsuite_research::capabilities::{build_data_store_capabilities, build_factor_dsl_capabilities};
+use qsuite_research::capabilities::{
+    build_crypto_data_store_capabilities, build_data_store_capabilities,
+    build_factor_dsl_capabilities_for_market,
+};
 use qsuite_strategy_compiler::{builtin_strategy_templates, embedded_sdk_files, sdk_fingerprint};
 use qsuite_strategy_sdk::ABI_VERSION;
 use sha2::{Digest, Sha256};
 
+#[derive(Deserialize, Default)]
+pub(super) struct CapabilitiesQuery {
+    market: Option<String>,
+}
+
 pub(super) async fn capabilities(
     State(manager): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
+    ApiQuery(query): ApiQuery<CapabilitiesQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let market = match query
+        .market
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(raw.parse::<MarketDomain>().map_err(|_| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "invalid_market",
+                format!("invalid market {raw:?} (expected cn_a or crypto)"),
+            )
+        })?),
+        None => None,
+    };
     blocking(move || {
         let templates = builtin_strategy_templates()
             .into_iter()
             .map(|t| {
                 json!({
-                    "key": t.key, "name": t.name,
+                    "key": t.key, "name": t.name, "market": t.market,
                     "description": t.description, "is_default": t.is_default
                 })
             })
             .collect::<Vec<_>>();
-        let mut data_store = build_data_store_capabilities(&manager.layout().market_dir());
+        let market_dir = manager.layout().market_dir();
+        let mut data_store = build_data_store_capabilities(&market_dir);
+        let mut crypto_data_store = build_crypto_data_store_capabilities(&market_dir);
         if !principal.task_actor().is_admin() {
             data_store.error = data_store
+                .error
+                .map(|e| qsuite_jobs::sanitize_public_text(&e));
+            crypto_data_store.error = crypto_data_store
                 .error
                 .map(|e| qsuite_jobs::sanitize_public_text(&e));
         }
@@ -35,7 +65,8 @@ pub(super) async fn capabilities(
             "server_version": env!("CARGO_PKG_VERSION"),
             "auth": {"subject": principal.subject, "role": principal.role.as_str()},
             "data_store": data_store,
-            "factor_dsl": build_factor_dsl_capabilities(),
+            "crypto_data_store": crypto_data_store,
+            "factor_dsl": build_factor_dsl_capabilities_for_market(market),
             "strategy_sdk": {
                 "abi_version": ABI_VERSION,
                 "sdk_fingerprint": sdk_fingerprint(),
@@ -70,14 +101,51 @@ pub(super) struct Check {
     toml: String,
     #[serde(default)]
     params: BTreeMap<String, String>,
+    #[serde(default)]
+    market: Option<String>,
+    #[serde(default)]
+    study: Option<String>,
 }
 
-pub(super) async fn check(ApiJson(body): ApiJson<Check>) -> Result<Json<Value>, ApiError> {
+pub(super) async fn check(
+    State(manager): State<JobManager>,
+    ApiJson(body): ApiJson<Check>,
+) -> Result<Json<Value>, ApiError> {
     blocking(move || {
+        let market = if let Some(raw) = body
+            .market
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw.parse::<MarketDomain>().map_err(|_| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_market",
+                    format!("invalid market {raw:?}"),
+                )
+            })?
+        } else if let Some(target) = body
+            .study
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let study = manager.factor_store().resolve_study(Some(target))?;
+            study.market.parse::<MarketDomain>().map_err(|_| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_market",
+                    format!("invalid study market {:?}", study.market),
+                )
+            })?
+        } else {
+            MarketDomain::CnA
+        };
         let params = body.params.into_iter().collect::<Vec<_>>();
         let checked = FactorSpec::parse_toml(&body.toml)
             .and_then(|s| s.with_param_overrides(&params))
-            .and_then(|s| check_factor(&s))
+            .and_then(|s| check_factor_for_market(&s, market))
             .map_err(|e| {
                 ApiError(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -97,7 +165,7 @@ pub(super) async fn check(ApiJson(body): ApiJson<Check>) -> Result<Json<Value>, 
             })
             .collect::<Vec<_>>();
         Ok::<_, ApiError>(Json(json!({
-            "ok": true, "expr_hash": checked.expr_hash,
+            "ok": true, "market": market.as_str(), "expr_hash": checked.expr_hash,
             "warmup_days": checked.warmup_days, "steps": steps
         })))
     })

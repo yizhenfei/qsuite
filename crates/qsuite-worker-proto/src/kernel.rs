@@ -3,6 +3,7 @@ mod backtest;
 #[cfg(feature = "backtest")]
 mod backtest_cache;
 mod combine;
+mod crypto;
 mod curation;
 mod gru;
 #[cfg(feature = "backtest")]
@@ -374,6 +375,7 @@ pub struct ChunkContext {
 pub struct ComputeKernel {
     pub lgbm_library_path: Option<PathBuf>,
     pub engine: Arc<SharedDataEngine>,
+    pub crypto_store: Option<qsuite_store::CryptoDataStore>,
     pub pool: Arc<ComputePool>,
     pub broker: Arc<ExecutionBroker>,
     local_guard: Arc<IncrementalMemoryGuard>,
@@ -558,6 +560,10 @@ impl ComputeKernel {
         self.plugin_cache = Arc::new(plugin_cache::StrategyPluginCache::new(cache_dir, limits)?);
         Ok(self)
     }
+    pub fn with_crypto_store(mut self, store: qsuite_store::CryptoDataStore) -> Self {
+        self.crypto_store = Some(store);
+        self
+    }
     pub fn num_threads(&self) -> usize {
         self.pool.num_threads()
     }
@@ -582,6 +588,7 @@ impl ComputeKernel {
         }));
         Self {
             engine,
+            crypto_store: None,
             lgbm_library_path: None,
             local_guard,
             pool,
@@ -667,6 +674,7 @@ impl ComputeKernel {
                 let days = trading_days(r.eval.start, r.eval.end);
                 estimate_eval_gru_private_bytes(r, days, sec, self.pool.num_threads())?
             }
+            ComputeRequest::RunCryptoBacktest(r) => r.blobs.len() as u64,
             ComputeRequest::RunCombine(r) => {
                 let days = trading_days(r.segment_start, r.segment_end)
                     .saturating_add(r.combine_config.required_history_days() as u64);
@@ -827,6 +835,7 @@ impl ComputeKernel {
             .map(|a| a.guard().scratch_admission() as Arc<dyn qsuite_combine::ScratchAdmission>);
         let mut session = KernelSession {
             lgbm_library_path: self.lgbm_library_path.as_deref(),
+            crypto_store: self.crypto_store.as_ref(),
             data: &mut data,
             pool: &self.pool,
             broker: Some(&self.broker),
@@ -868,6 +877,8 @@ impl ComputeKernel {
                     || self.enforce_shared_cache_budget(self.backtest_budget(admission.as_deref())),
                 )
             }
+            #[cfg(feature = "backtest")]
+            ComputeRequest::RunCryptoBacktest(req) => session.run_crypto_backtest(*req, stop),
             other => session.execute_with_progress(other, stop, on_progress),
         };
         if release || is_curate_inspect {
@@ -963,6 +974,7 @@ fn should_release_idle_data(request: &ComputeRequest) -> bool {
             | ComputeRequest::EvalGru(_)
             | ComputeRequest::RunBacktest(_)
             | ComputeRequest::ExportFactorScores(_)
+            | ComputeRequest::RunCryptoBacktest(_)
     )
 }
 
@@ -988,6 +1000,7 @@ pub fn telemetry(data: &DataEngine, cache: &DedupPanelCache) -> WorkerTelemetry 
 }
 pub struct KernelSession<'a> {
     pub lgbm_library_path: Option<&'a Path>,
+    pub crypto_store: Option<&'a qsuite_store::CryptoDataStore>,
     pub data: &'a mut DataEngine,
     pub pool: &'a ComputePool,
     pub broker: Option<&'a Arc<ExecutionBroker>>,
@@ -1100,6 +1113,7 @@ impl KernelSession<'_> {
         const LIMIT: usize = 64 * 1024 * 1024;
         run(&mut KernelSession {
             lgbm_library_path,
+            crypto_store: None,
             data,
             pool,
             broker: None,
@@ -1150,7 +1164,7 @@ impl KernelSession<'_> {
                 SingleFactorEvaluated(Box::new(EvalSingleFactorOutput { report }))
             }
             ComputeRequest::EvalLgbm(req) => LgbmEvaluated(Box::new(self.eval_lgbm(req, stop)?)),
-            ComputeRequest::RunBacktest(_) => {
+            ComputeRequest::RunBacktest(_) | ComputeRequest::RunCryptoBacktest(_) => {
                 return Err(ProtoError::Invalid("backtest requires qworker"));
             }
             ComputeRequest::ExportFactorScores(_) => {
@@ -1160,6 +1174,15 @@ impl KernelSession<'_> {
                 return Err(ProtoError::CapabilityUnavailable(
                     "strategy compilation requires an authorized build qworker".into(),
                 ));
+            }
+            ComputeRequest::EvalCryptoFactor(req) => {
+                CryptoFactorEvaluated(Box::new(self.eval_crypto_factor(*req, stop)?))
+            }
+            ComputeRequest::RunCryptoCombine(req) => {
+                CryptoCombineCompleted(Box::new(self.run_crypto_combine(*req, stop)?))
+            }
+            ComputeRequest::RunCryptoGru(req) => {
+                CryptoGruCompleted(Box::new(self.run_crypto_gru(*req, stop)?))
             }
             ComputeRequest::PrepareCuration(req) => CurationPrepared(self.prepare_curation(req)?),
             ComputeRequest::CurateInspect(req) => {

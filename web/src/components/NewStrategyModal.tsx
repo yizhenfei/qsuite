@@ -1,34 +1,38 @@
 import { useState } from 'react';
 import { api } from '../api/client';
+import type { MarketDomain } from '../api/types';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 
 export function validName(value: string) {
   return !!value.trim() && !/^\d+$/.test(value.trim());
 }
 
-export default function NewStrategyModal({ onClose, onCreated }: { onClose: () => void; onCreated: (id: number) => void }) {
+export default function NewStrategyModal({ market = 'cn_a', onClose, onCreated }: {
+  market?: MarketDomain; onClose: () => void; onCreated: (id: number) => void;
+}) {
   const templates = useQuery(api.strategyTemplates);
+  const available = templates.data?.filter(t => (t.market ?? 'cn_a') === market) ?? [];
   const [selectedKey, setSelectedKey] = useState<string>();
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const selected = templates.data?.find(t => t.key === selectedKey)
-    ?? templates.data?.find(t => t.is_default)
-    ?? templates.data?.[0];
+  const selected = available.find(t => t.key === selectedKey)
+    ?? available.find(t => t.is_default)
+    ?? available[0];
   return <Dialog wide title="新建策略" busy={busy} onClose={onClose}>
     <form className="dialog-form" onSubmit={async e => {
       e.preventDefault();
       if (!selected || busy || !validName(name)) return;
       setBusy(true);
       try {
-        const result = await api.createStrategy({ name: name.trim(), description, template_key: selected.key });
+        const result = await api.createStrategy({ market, name: name.trim(), description, template_key: selected.key });
         onCreated(result.strategy.id);
       } catch (cause) { setBusy(false); setError(errorMessage(cause)); }
     }}>
       <div className="dialog-body form-stack">
         <ErrorText message={templates.error} retry={templates.retry} />
-        <div className="field-grid three">{templates.data?.map(t =>
+        <div className="field-grid three">{available.map(t =>
           <button className="study-template button" type="button" key={t.key} aria-pressed={selected?.key === t.key}
             title={t.description} onClick={() => setSelectedKey(t.key)}>
             <strong>{t.name}</strong>

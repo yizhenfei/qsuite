@@ -59,9 +59,15 @@ pub struct StrategyBuildRecord {
     pub source_code: String,
     pub compiler_output: String,
 }
+fn default_market_cn_a() -> String {
+    "cn_a".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategySummary {
     pub id: i64,
+    #[serde(default = "default_market_cn_a")]
+    pub market: String,
     pub name: String,
     pub description: String,
     pub factor_slots: Vec<StrategyFactorSlot>,
@@ -76,6 +82,8 @@ pub struct StrategySummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyRecord {
     pub id: i64,
+    #[serde(default = "default_market_cn_a")]
+    pub market: String,
     pub name: String,
     pub description: String,
     pub factor_slots: Vec<StrategyFactorSlot>,
@@ -112,18 +120,34 @@ pub struct StrategyPage {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListStrategiesQuery {
+    #[serde(default)]
+    pub market: Option<String>,
     pub status: Option<StrategyFilterStatus>,
     pub query: Option<String>,
     pub limit: usize,
     pub offset: usize,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateStrategyInput {
+    #[serde(default = "default_market_cn_a")]
+    pub market: String,
     pub name: String,
     pub description: String,
     pub factor_slots: Vec<StrategyFactorSlot>,
     pub param_specs: Vec<StrategyParamSpec>,
     pub source_code: String,
+}
+impl Default for CreateStrategyInput {
+    fn default() -> Self {
+        Self {
+            market: default_market_cn_a(),
+            name: String::new(),
+            description: String::new(),
+            factor_slots: Vec::new(),
+            param_specs: Vec::new(),
+            source_code: String::new(),
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct UpdateStrategyInput {
@@ -215,6 +239,15 @@ pub struct BacktestTaskRequest {
     pub slippage_ticks: Option<u32>,
     pub risk_free_rate: Option<String>,
     pub max_volume_ratio: Option<String>,
+    pub bar_interval: Option<String>,
+    pub max_leverage: Option<String>,
+    pub spot_maker_fee_rate: Option<String>,
+    pub spot_taker_fee_rate: Option<String>,
+    pub perp_maker_fee_rate: Option<String>,
+    pub perp_taker_fee_rate: Option<String>,
+    pub maintenance_margin_rate: Option<String>,
+    pub liquidation_fee_rate: Option<String>,
+    pub intrabar_1m: Option<bool>,
     pub factor_bindings: Vec<BacktestFactorBinding>,
     pub params: BTreeMap<String, String>,
 }
@@ -268,6 +301,7 @@ pub struct BacktestTaskSummaryList {
 impl Default for ListStrategiesQuery {
     fn default() -> Self {
         Self {
+            market: None,
             status: None,
             query: None,
             limit: 50,

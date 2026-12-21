@@ -1,4 +1,4 @@
-use qsuite_store::{Manifest, MarketFileResolver, ResolvedMarketFile, StoreError};
+use qsuite_store::{CryptoManifest, Manifest, MarketFileResolver, ResolvedMarketFile, StoreError};
 use qsuite_worker_proto::{ProtoError, QSUITE_BUILD_ID};
 use sha2::{Digest, Sha256};
 use std::{
@@ -140,6 +140,8 @@ impl Drop for CasReadLease {
 
 pub struct CasMarketStore {
     root: PathBuf,
+    prefix: &'static str,
+    is_crypto: bool,
     limit: u64,
     master: String,
     token: String,
@@ -173,6 +175,23 @@ impl CasMarketStore {
         master: String,
         token: String,
     ) -> Result<Self, StoreError> {
+        Self::new_with_mode(root, limit, master, token, false)
+    }
+    pub fn new_crypto(
+        root: PathBuf,
+        limit: u64,
+        master: String,
+        token: String,
+    ) -> Result<Self, StoreError> {
+        Self::new_with_mode(root, limit, master, token, true)
+    }
+    fn new_with_mode(
+        root: PathBuf,
+        limit: u64,
+        master: String,
+        token: String,
+        is_crypto: bool,
+    ) -> Result<Self, StoreError> {
         fs::create_dir_all(&root)?;
         fs::create_dir_all(root.join(BLOBS_DIR))?;
         fs::create_dir_all(root.join(MANIFESTS_DIR))?;
@@ -180,6 +199,8 @@ impl CasMarketStore {
         index.scan_blobs(&root.join(BLOBS_DIR))?;
         let store = Self {
             root,
+            prefix: if is_crypto { "crypto/" } else { "" },
+            is_crypto,
             limit,
             master,
             token,
@@ -272,8 +293,8 @@ impl CasMarketStore {
         tcp.set_write_timeout(Some(Duration::from_secs(15)))?;
         write!(
             tcp,
-            "GET /internal/v1/cas/{resource} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nX-QSuite-Build-Id: {QSUITE_BUILD_ID}\r\nConnection: close\r\n\r\n",
-            self.master, self.token
+            "GET /internal/v1/cas/{}{resource} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nX-QSuite-Build-Id: {QSUITE_BUILD_ID}\r\nConnection: close\r\n\r\n",
+            self.prefix, self.master, self.token
         )?;
         let mut reader = BufReader::new(tcp);
         let mut header = Vec::new();
@@ -317,17 +338,23 @@ impl CasMarketStore {
     }
 
     pub fn ensure_manifest(&self, expected: Option<&str>) -> Result<(String, Vec<u8>), StoreError> {
+        let validate = |bytes: &[u8]| -> Result<(), StoreError> {
+            if self.is_crypto {
+                let manifest: CryptoManifest = serde_json::from_slice(bytes)?;
+                manifest.validate_header()?;
+            } else {
+                let manifest: Manifest = serde_json::from_slice(bytes)?;
+                manifest.validate_header()?;
+            }
+            Ok(())
+        };
         if let Some(id) = expected {
             if !is_hex_sha256(id) {
                 return Err(mismatch("manifest.json"));
             }
             let id_lower = id.to_ascii_lowercase();
             let matches = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes)) == id_lower;
-            let valid_manifest = |bytes: &[u8]| {
-                matches(bytes)
-                    && serde_json::from_slice::<Manifest>(bytes)
-                        .is_ok_and(|m| m.validate_header().is_ok())
-            };
+            let valid_manifest = |bytes: &[u8]| matches(bytes) && validate(bytes).is_ok();
             let cached_path = self.manifest_cache_path(&id_lower);
             if let Ok(cached) = fs::read(&cached_path)
                 && valid_manifest(&cached)
@@ -348,8 +375,7 @@ impl CasMarketStore {
             if !matches(&fetched) {
                 return Err(mismatch(&format!("manifests/{id_lower}.json")));
             }
-            let manifest: Manifest = serde_json::from_slice(&fetched)?;
-            manifest.validate_header()?;
+            validate(&fetched)?;
             qsuite_storage::fs::atomic_write_bytes(&cached_path, &fetched)
                 .map_err(io::Error::other)?;
             Ok((id_lower, fetched))
@@ -358,8 +384,7 @@ impl CasMarketStore {
             self.get("manifest")?
                 .take(64 * 1024 * 1024)
                 .read_to_end(&mut fetched)?;
-            let manifest: Manifest = serde_json::from_slice(&fetched)?;
-            manifest.validate_header()?;
+            validate(&fetched)?;
             let id = format!("{:x}", Sha256::digest(&fetched));
             let cached_path = self.manifest_cache_path(&id);
             let _ = qsuite_storage::fs::atomic_write_bytes(&cached_path, &fetched);

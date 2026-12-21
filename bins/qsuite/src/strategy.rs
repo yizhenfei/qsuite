@@ -24,6 +24,8 @@ pub enum Strategy {
     },
     List {
         #[arg(long)]
+        market: Option<String>,
+        #[arg(long)]
         status: Option<String>,
         #[arg(long)]
         q: Option<String>,
@@ -81,9 +83,14 @@ impl Strategy {
                 }
                 push(c, path, compile || force_compile, force_compile, wait)
             }
-            Self::List { status, q, limit } => c.get(&query(
+            Self::List {
+                market,
+                status,
+                q,
+                limit,
+            } => c.get(&query(
                 "strategies",
-                json!({ "status":status,"q":q,"limit":limit}),
+                json!({ "market": market, "status": status, "q": q, "limit": limit }),
             )),
             Self::Show { target } => c.get(&format!("strategies/{}", encode(&target))),
             Self::Build { target, build_id } => {
@@ -112,7 +119,12 @@ fn relative(dir: &Path, sdk: &Path) -> Result<PathBuf> {
 }
 fn write_strategy(dir: &Path, sdk: &Path, name: &str, s: &Value) -> Result<Value> {
     let source = required(s, "source_code")?;
-    let mut metadata = json!({"name":name,"description":s["description"].as_str().unwrap_or_default(),"source":"strategy.rs"});
+    let mut metadata = json!({
+        "market": s["market"].as_str().unwrap_or("cn_a"),
+        "name": name,
+        "description": s["description"].as_str().unwrap_or_default(),
+        "source": "strategy.rs"
+    });
     for k in ["factor_slots", "param_specs"] {
         metadata[k] = s.get(k).cloned().unwrap_or(json!([]));
     }
@@ -189,9 +201,14 @@ fn push(c: &Client, path: PathBuf, compile: bool, force: bool, wait: bool) -> Re
             .join(s["source"].as_str().unwrap_or("strategy.rs")),
     )?;
     let sha = project::hash(&source);
-    let body = compact(
-        json!({"name":name,"description":s["description"],"source_code":source,"factor_slots":s["factor_slots"],"param_specs":s["param_specs"]}),
-    );
+    let body = compact(json!({
+        "market": s["market"].as_str().unwrap_or("cn_a"),
+        "name": name,
+        "description": s["description"],
+        "source_code": source,
+        "factor_slots": s["factor_slots"],
+        "param_specs": s["param_specs"]
+    }));
     let path = format!("strategies/{}", encode(name));
     let detail = match c.get(&path) {
         Ok(_) => c.put(&path, body)?,

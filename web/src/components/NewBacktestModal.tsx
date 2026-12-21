@@ -1,14 +1,14 @@
 import { useCallback, useState } from 'react';
 import { api } from '../api/client';
-import type { BacktestFactorBinding, FactorKind, StrategyBuildSummary, StudyRecord } from '../api/types';
+import type { BacktestFactorBinding, FactorKind, MarketDomain, StrategyBuildSummary, StudyRecord } from '../api/types';
 import { dateLabel, Dialog, Empty, ErrorText, errorMessage, Pagination, useQuery } from './ui';
 import { FactorKindPill } from './FactorDrawer';
 import { usePageSearch } from './usePageSearch';
 
 type Props = { study: StudyRecord; onClose: () => void; onSubmitted: () => void; openLibrary: () => void };
 
-function Picker({ studyId, choose, openLibrary }: {
-  studyId?: number; choose: (id: number, name: string | null, kind?: FactorKind) => void; openLibrary: () => void;
+function Picker({ studyId, market, choose, openLibrary }: {
+  studyId?: number; market?: MarketDomain; choose: (id: number, name: string | null, kind?: FactorKind) => void; openLibrary: () => void;
 }) {
   const { page, setPage, offset, search, setSearch, q } = usePageSearch(20);
   const [accepted, setAccepted] = useState(true);
@@ -21,11 +21,11 @@ function Picker({ studyId, choose, openLibrary }: {
         description: factor.description,
       })) };
     }
-    const result = await api.strategies({ status: 'ready', q, limit: 20, offset }, signal);
+    const result = await api.strategies({ market, status: 'ready', q, limit: 20, offset }, signal);
     return { total: result.total, items: result.items.map(s => ({
       id: s.id, name: s.name, kind: undefined, label: s.latest_build ? 'v' + s.latest_build.build_seq : '', description: s.description,
     })) };
-  }, [studyId, accepted, kind, offset, q]));
+  }, [studyId, market, accepted, kind, offset, q]));
 
   return <div className="surface factor-card view">
     <input autoFocus placeholder={studyId ? '搜索课题因子' : '搜索策略名称或说明'} value={search}
@@ -62,7 +62,7 @@ export default function NewBacktestModal(props: Props) {
         <strong>{data?.strategy.name ?? '选择策略'}</strong>
         {!!id && <button className="text-button" disabled={busy} onClick={() => setPicking(!picking)}>{picking ? '收起' : '更换策略'}</button>}
       </div>
-      {picking && !busy && <Picker openLibrary={props.openLibrary} choose={next => { setId(next); setBuildId(0); setPicking(false); }} />}
+      {picking && !busy && <Picker market={props.study.market ?? 'cn_a'} openLibrary={props.openLibrary} choose={next => { setId(next); setBuildId(0); setPicking(false); }} />}
       <ErrorText message={error} retry={retry} />
       {build && data && <>
         <select aria-label="构建版本" disabled={busy} value={build.id} onChange={e => setBuildId(+e.target.value)}>
@@ -83,9 +83,20 @@ const costs = [
   ['max_volume_ratio', '最大成交量占比', '0.10'],
 ] as const;
 
+const cryptoCosts = [
+  ['initial_cash', '初始保证金 (USDT)', '100000'],
+  ['max_leverage', '最大杠杆倍数', '1'],
+  ['spot_maker_fee_rate', '现货 Maker 费率', '0.0010'],
+  ['spot_taker_fee_rate', '现货 Taker 费率', '0.0010'],
+  ['perp_maker_fee_rate', '永续 Maker 费率', '0.0002'],
+  ['perp_taker_fee_rate', '永续 Taker 费率', '0.0005'],
+  ['slippage_bps', '滑点（基点）', '0'],
+] as const;
+
 function RunForm({ study, openLibrary, build, onSubmitted, busy, setBusy }: Props & {
   build: StrategyBuildSummary; busy: boolean; setBusy: (busy: boolean) => void;
 }) {
+  const isCrypto = study.market === 'crypto';
   const segment = study.segments.find(s => s.seq === study.current_segment_seq)!;
   const [slots, setSlots] = useState<(typeof build.factor_slots[number] & { binding?: BacktestFactorBinding })[]>(build.factor_slots);
   const [picker, setPicker] = useState<number>();
@@ -93,6 +104,7 @@ function RunForm({ study, openLibrary, build, onSubmitted, busy, setBusy }: Prop
   const [error, setError] = useState('');
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
+  const [intrabar1m, setIntrabar1m] = useState(false);
 
   return <form className="form-stack" onSubmit={async e => {
     e.preventDefault();
@@ -106,10 +118,12 @@ function RunForm({ study, openLibrary, build, onSubmitted, busy, setBusy }: Prop
     setBusy(true);
     setError('');
     try {
+      const fields = isCrypto ? cryptoCosts : costs;
       await api.submitStudyBacktestTask(study.id, {
         strategy_id: build.strategy_id, strategy_build_id: build.id, name: String(form.get('name')).trim() || undefined,
         request: {
-          ...Object.fromEntries(costs.map(([key]) => [key, String(form.get(key)).trim()])),
+          ...Object.fromEntries(fields.map(([key]) => [key, String(form.get(key)).trim()])),
+          ...(isCrypto ? { bar_interval: study.bar_interval ?? '1h', intrabar_1m: intrabar1m } : {}),
           start_date: start || undefined, end_date: end || undefined, factor_bindings,
           params: Object.fromEntries(params.map((p, i) => [keys[i], p.default_value])),
         },
@@ -153,10 +167,11 @@ function RunForm({ study, openLibrary, build, onSubmitted, busy, setBusy }: Prop
           onClick={() => setParams(params.filter((_, n) => n !== i))}>移除</button>}
       </div>;
     })}
-    <details><summary>交易制度与成本设置</summary>
+    <details><summary>{isCrypto ? '保证金、费率与撮合设置' : '交易制度与成本设置'}</summary>
       <div className="field-grid three">
-          {costs.map(([key, label, value]) => <label key={key}>{label}<input required name={key} defaultValue={value}
+          {(isCrypto ? cryptoCosts : costs).map(([key, label, value]) => <label key={key}>{label}<input required name={key} defaultValue={value}
             onInvalid={e => e.currentTarget.closest('details')?.setAttribute('open', '')} /></label>)}
+        {isCrypto && <label><input type="checkbox" checked={intrabar1m} onChange={e => setIntrabar1m(e.target.checked)} /> 启用 1 分钟线盘中回放</label>}
         <label>开始日期<input type="date" min={segment.start_date} max={end || segment.end_date || undefined}
           value={start} onChange={e => setStart(e.target.value)} /></label>
         <label>结束日期<input type="date" min={start || segment.start_date} max={segment.end_date ?? undefined}

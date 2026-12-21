@@ -1,8 +1,6 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
 mod window;
-#[cfg(test)]
-use crate::FeaturePreprocess;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -24,8 +22,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     CombineConfig, CombineError, CombineFactorMeta, CombineInputFactor, CombineReport,
-    FeatureImportanceRow, FoldMemberModel, FoldModelSnapshot, FoldSummary, LabelMode,
-    LabelNeutralize, SampleWeightMode, WindowMode, preprocess, validate_fold_models,
+    FeatureImportanceRow, FeaturePreprocess, FoldMemberModel, FoldModelSnapshot, FoldSummary,
+    LabelMode, LabelNeutralize, SampleWeightMode, TsCombineReport, TsFoldModelSnapshot,
+    TsFoldSummary, WindowMode, preprocess, validate_fold_models,
 };
 
 #[derive(Debug, Clone)]
@@ -83,6 +82,10 @@ pub fn schedule(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item
                 pred: start..start.saturating_add(config.retrain_every).min(oos.end),
             }
         })
+}
+
+pub fn schedule_strict(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
+    schedule(oos, config)
 }
 
 const IN_MEMORY_GRID_LIMIT_BYTES: usize = 512 * 1024 * 1024;
@@ -480,6 +483,9 @@ fn prepare_labels(
                 }
                 LabelMode::CsRank if section.len() >= 2 => preprocess::rank(&mut section),
                 LabelMode::CsRank => continue,
+                LabelMode::VolScaledReturn => {
+                    unreachable!("cross-sectional combine does not support VolScaledReturn")
+                }
             }
             for (idx, &(sample, value)) in section.iter().enumerate() {
                 labels[sample] = finite_f32(value);
@@ -603,7 +609,7 @@ fn combo_hash(
     let eval_details = (
         ctx.eval_dates()[0].to_string(),
         ctx.eval_dates().last().map(TradeDate::to_string),
-        ctx.panel().latest_trade_date.to_string(),
+        ctx.panel().latest_trade_date().to_string(),
         &eval_config.universe,
         eval_config.resolved_benchmark().to_string(),
         eval_config.min_list_days,
@@ -817,6 +823,13 @@ fn run_inner<L>(
     let check_stop = || check_stop(&stopped);
     check_stop()?;
     combine_config.validate()?;
+    if combine_config.preprocess == FeaturePreprocess::TsZscore
+        || combine_config.label_mode == LabelMode::VolScaledReturn
+    {
+        return Err(CombineError::InvalidConfig(
+            "ts_zscore and vol_scaled_return require crypto time-series combine (run_time_series_combine)".into(),
+        ));
+    }
     if inputs.len() < 2 {
         return Err(CombineError::InvalidConfig(
             "at least two input factors are required".into(),
@@ -863,7 +876,7 @@ fn run_inner<L>(
         });
     }
     let feature_start_idx = panel.eval_start_idx - history_days;
-    let dates = &panel.dates[feature_start_idx..];
+    let dates = &ctx.dates()[feature_start_idx..];
     let n = panel.securities.len();
     if n == 0 {
         return Err(CombineError::Data("market panel has no securities".into()));
@@ -1455,8 +1468,9 @@ fn predict_combo_signals_impl(
         sim_context: None,
     })?;
     let target_first = if extend_for_ema {
-        let idx = view.panel_view().dates.partition_point(|&d| d < start);
-        view.panel_view().dates.get(idx.saturating_sub(1)).copied()
+        let dates = view.panel_view().cn_a_dates();
+        let idx = dates.partition_point(|&d| d < start);
+        dates.get(idx.saturating_sub(1)).copied()
     } else {
         None
     };
@@ -1534,7 +1548,7 @@ pub fn predict_on_view_with_progress(
     let dates = if view.sim_context.is_some() {
         view.obs_dates()
     } else {
-        &panel.dates[first..]
+        &view.dates()[first..]
     };
     let library = LgbmLibrary::load(library_path)?;
     if panel.securities.is_empty() {
@@ -1758,7 +1772,7 @@ pub fn compute_factor_signals_cancellable(
     let panel = view.panel_view();
     let mask = view.mask();
     let first = panel.eval_start_idx;
-    let dates = &panel.dates[first..];
+    let dates = &view.dates()[first..];
     let securities = panel.securities.len();
     if securities == 0 {
         return Ok(dates.iter().map(|&date| (date, Vec::new())).collect());
@@ -1786,6 +1800,311 @@ pub fn compute_factor_signals_cancellable(
             Ok((date, daily))
         })
         .collect()
+}
+
+/// Runs walk-forward LightGBM factor combination for crypto / CTA time-series panels.
+pub fn run_time_series_combine(
+    view: &qsuite_data_engine::CryptoDataView,
+    factors: &[CombineInputFactor],
+    combine_config: &CombineConfig,
+    eval_config: &qsuite_eval::TimeSeriesEvalConfig,
+    library_path: Option<&Path>,
+    stop: &AtomicBool,
+) -> Result<TsCombineReport, CombineError> {
+    combine_config.validate()?;
+    eval_config
+        .validate()
+        .map_err(|e| CombineError::InvalidConfig(e.to_string()))?;
+    if !matches!(
+        combine_config.preprocess,
+        FeaturePreprocess::TsZscore | FeaturePreprocess::None
+    ) {
+        return Err(CombineError::InvalidConfig(format!(
+            "crypto time-series combine requires preprocess=ts_zscore or none, got {}",
+            combine_config.preprocess
+        )));
+    }
+    if combine_config.label_mode != LabelMode::VolScaledReturn {
+        return Err(CombineError::InvalidConfig(format!(
+            "crypto time-series combine requires label_mode=vol_scaled_return, got {}",
+            combine_config.label_mode
+        )));
+    }
+    if factors.is_empty() {
+        return Err(CombineError::InvalidConfig(
+            "at least one input factor is required".into(),
+        ));
+    }
+    let rows = view.panel.rows();
+    let cols = view.instrument_ids.len();
+    if cols == 0 || rows < 2 {
+        return Err(CombineError::Data(
+            "crypto panel must have at least 2 bars and 1 instrument".into(),
+        ));
+    }
+    let required_history = combine_config.required_history_days();
+    if view.eval_start_idx < required_history {
+        return Err(CombineError::InsufficientHistory {
+            required: required_history,
+            available: view.eval_start_idx,
+        });
+    }
+    let oos_start = view.eval_start_idx;
+    let oos_end = rows - 1;
+    let scheduled: Vec<_> = schedule_strict(oos_start..oos_end, combine_config).collect();
+    if scheduled.is_empty() {
+        return Err(CombineError::Data("no walk-forward folds scheduled".into()));
+    }
+
+    let check_stop = || {
+        if stop.load(Ordering::Relaxed) {
+            Err(CombineError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    let norm_w = combine_config
+        .ts_norm_window
+        .unwrap_or_else(|| eval_config.resolved_norm_window());
+    let halflife = combine_config
+        .vol_halflife_bars
+        .unwrap_or_else(|| ((30 * qsuite_core::DAY_MS) / view.interval.millis()).max(1) as usize);
+
+    let mut factor_metas = Vec::with_capacity(factors.len());
+    let mut feature_cols: Vec<Vec<f32>> = Vec::with_capacity(factors.len());
+    for f in factors {
+        check_stop()?;
+        let checked =
+            qsuite_factor::check_factor_for_market(&f.spec, qsuite_core::MarketDomain::Crypto)?;
+        let out = qsuite_factor::evaluate_on_panel_from(&checked, &view.panel, &view.mask, 0)?;
+        let mut col_f32 = vec![f32::NAN; rows * cols];
+        match combine_config.preprocess {
+            FeaturePreprocess::TsZscore => {
+                for c in 0..cols {
+                    let series: Vec<f64> = (0..rows).map(|t| out.values[t * cols + c]).collect();
+                    let z = preprocess::ts_zscore_column(&series, norm_w);
+                    for t in 0..rows {
+                        col_f32[t * cols + c] = finite_f32(z[t]);
+                    }
+                }
+            }
+            FeaturePreprocess::None => {
+                for (dst, &v) in col_f32.iter_mut().zip(&out.values) {
+                    *dst = finite_f32(v);
+                }
+            }
+            _ => unreachable!(),
+        }
+        factor_metas.push(CombineFactorMeta {
+            id: f.id,
+            name: f.name.clone(),
+            expr_hash: checked.expr_hash.clone(),
+            warmup_days: checked.warmup_days,
+        });
+        feature_cols.push(col_f32);
+    }
+
+    let prices = match eval_config.exec_price {
+        qsuite_eval::ExecPriceMode::Open => &view.exec_open,
+        qsuite_eval::ExecPriceMode::Vwap => &view.exec_vwap,
+    };
+    let labels_f64 =
+        preprocess::vol_scaled_forward_labels(prices, cols, combine_config.label_horizon, halflife);
+    let num_features = feature_cols.len();
+    let build_slice = |range: Range<usize>, require_label: bool| {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut cells = Vec::new();
+        for t in range {
+            for c in 0..cols {
+                let k = t * cols + c;
+                if require_label && !labels_f64[k].is_finite() {
+                    continue;
+                }
+                if view.halted[k] {
+                    continue;
+                }
+                for col in &feature_cols {
+                    x.push(col[k]);
+                }
+                if require_label {
+                    y.push(labels_f64[k] as f32);
+                }
+                cells.push(k);
+            }
+        }
+        (x, y, cells)
+    };
+
+    let library = LgbmLibrary::load(library_path)?;
+    let mut params = combine_config.lgbm.clone();
+    if params.num_threads == 0 {
+        params.num_threads = i32::try_from(qsuite_eval::default_compute_threads().max(1))
+            .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
+    }
+    let stopped = || stop.load(Ordering::Relaxed);
+    let mut oos_raw = vec![f64::NAN; rows * cols];
+    let mut folds = Vec::with_capacity(scheduled.len());
+    let mut fold_models = Vec::with_capacity(scheduled.len());
+    let mut feature_importance: Vec<FeatureImportanceRow> = factor_metas
+        .iter()
+        .map(|m| FeatureImportanceRow {
+            active_folds: 0,
+            total_folds: scheduled.len(),
+            factor_id: m.id,
+            name: m.name.clone(),
+            expr_hash: m.expr_hash.clone(),
+            gain: 0.0,
+            gain_share: 0.0,
+            split: 0.0,
+            split_share: 0.0,
+        })
+        .collect();
+    let mut oos_predicted_cells = 0_usize;
+
+    for (fold_index, fold) in scheduled.into_iter().enumerate() {
+        check_stop()?;
+        let (train_x, train_y, _) = build_slice(fold.train.clone(), true);
+        if train_y.is_empty() {
+            return Err(CombineError::Data(format!(
+                "time-series fold {fold_index} has no labeled training samples"
+            )));
+        }
+        let train_samples = train_y.len();
+        let mut valid_samples = 0_usize;
+        let (booster, summary) = Booster::train_owned_with_cancellation(
+            &library,
+            train_x,
+            train_y,
+            || {
+                let valid = if let Some(vr) = &fold.valid {
+                    let (vx, vy, _) = build_slice(vr.clone(), true);
+                    valid_samples = vy.len();
+                    (!vy.is_empty()).then_some((vx, vy))
+                } else {
+                    None
+                };
+                Ok(valid)
+            },
+            num_features,
+            &params,
+            stopped,
+        )
+        .map_err(|error| match error {
+            CombineError::Lgbm(qsuite_lgbm::LgbmError::Cancelled) => CombineError::Cancelled,
+            other => other,
+        })?;
+        let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
+        let split = booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
+        for ((row, g), s) in feature_importance.iter_mut().zip(gain).zip(split) {
+            row.active_folds += usize::from(g > 0.0);
+            row.gain += g;
+            row.split += s;
+        }
+        let model_str = booster.save_model_to_string(summary.best_iteration)?;
+        let (pred_x, _, pred_cells) = build_slice(fold.pred.clone(), false);
+        let pred_samples = pred_cells.len();
+        if !pred_cells.is_empty() {
+            let preds = booster.predict_row_major_f32(
+                &pred_x,
+                pred_samples,
+                num_features,
+                summary.best_iteration,
+            )?;
+            for (k, p) in pred_cells.into_iter().zip(preds) {
+                oos_raw[k] = p;
+            }
+            oos_predicted_cells += pred_samples;
+        }
+        let pred_start_ms = view.panel.bar_times[fold.pred.start].as_millis();
+        let pred_end_ms = view.panel.bar_times[fold.pred.end - 1].as_millis();
+        folds.push(TsFoldSummary {
+            fold_index,
+            train_start_ms: view.panel.bar_times[fold.train.start].as_millis(),
+            train_end_ms: view.panel.bar_times[fold.train.end - 1].as_millis(),
+            valid_start_ms: fold
+                .valid
+                .as_ref()
+                .map(|r| view.panel.bar_times[r.start].as_millis()),
+            valid_end_ms: fold
+                .valid
+                .as_ref()
+                .map(|r| view.panel.bar_times[r.end - 1].as_millis()),
+            pred_start_ms,
+            pred_end_ms,
+            train_samples,
+            valid_samples,
+            pred_samples,
+            iterations_run: summary.iterations_run,
+            best_iteration: summary.best_iteration,
+            best_valid_loss: summary.best_valid_loss,
+        });
+        fold_models.push(TsFoldModelSnapshot {
+            fold_index,
+            pred_start_ms,
+            pred_end_ms,
+            best_iteration: summary.best_iteration,
+            model_str,
+        });
+    }
+
+    let gain_sum: f64 = feature_importance.iter().map(|r| r.gain).sum();
+    let split_sum: f64 = feature_importance.iter().map(|r| r.split).sum();
+    for row in &mut feature_importance {
+        row.gain_share = if gain_sum > 0.0 {
+            row.gain / gain_sum
+        } else {
+            0.0
+        };
+        row.split_share = if split_sum > 0.0 {
+            row.split / split_sum
+        } else {
+            0.0
+        };
+    }
+
+    let hash_bytes = serde_json::to_vec(&(
+        "ts_combine",
+        &factor_metas,
+        combine_config,
+        eval_config.interval.as_str(),
+        eval_config.start_time_ms,
+        eval_config.end_time_ms,
+        view.data_cutoff_time_ms,
+    ))
+    .map_err(|e| CombineError::Data(e.to_string()))?;
+    let combo_hash = format!("{:x}", Sha256::digest(hash_bytes));
+
+    let positions = qsuite_eval::map_signals_to_positions(
+        &oos_raw,
+        cols,
+        oos_start,
+        norm_w,
+        eval_config.z_max,
+        eval_config.position_mode,
+    );
+    let valid_mask: Vec<bool> = oos_raw[oos_start * cols..]
+        .iter()
+        .map(|v| v.is_finite())
+        .collect();
+    let eval = qsuite_eval::evaluate_time_series_positions(
+        view,
+        &positions,
+        Some(&valid_mask),
+        &combo_hash,
+        eval_config,
+    )?;
+
+    Ok(TsCombineReport {
+        combo_hash,
+        factors: factor_metas,
+        combine_config: combine_config.clone(),
+        eval,
+        folds,
+        fold_models,
+        feature_importance,
+        oos_predicted_cells,
+    })
 }
 
 #[cfg(test)]
@@ -2031,6 +2350,7 @@ mod tests {
                 FeaturePreprocess::None => [1.0, 2.0],
                 FeaturePreprocess::CsRank => [-0.5, 0.5],
                 FeaturePreprocess::CsZscore => [-1.0, 1.0],
+                FeaturePreprocess::TsZscore => unreachable!("cross-sectional grid test"),
             };
             assert_eq!(column[..2], expected);
             assert_eq!(column[4..6], [expected[1], expected[0]]);
@@ -2147,7 +2467,7 @@ mod tests {
             let panel = view.panel_view();
             let mask = view.mask();
             let first = panel.eval_start_idx;
-            let obs_dates = &panel.dates[first..];
+            let obs_dates = &panel.cn_a_dates()[first..];
             let mut features = Features::new(panel, mask, first, &checked, mode, 1, None).unwrap();
             let mut models: Vec<_> = report.fold_models.iter().collect();
             models.sort_by_key(|m| m.pred_start);
@@ -2322,14 +2642,17 @@ fn sector_and_sector_size_neutralize_matches_ols_and_tracks_fallbacks() {
         ColumnBuffer::contiguous(caps.to_vec(), n),
     );
     let panel = MarketPanel {
+        market: qsuite_core::MarketDomain::CnA,
+        interval: qsuite_core::BarInterval::D1,
         calendar_offset: 0,
         loaded: LoadedColumns {
             numeric,
             boolean: HashMap::new(),
         },
-        dates: vec![d0],
+        bar_times: vec![qsuite_core::BarTime::from_cn_a_trade_date(d0)],
         eval_start_idx: 0,
-        latest_trade_date: d0,
+        latest_bar_time: qsuite_core::BarTime::from_cn_a_trade_date(d0),
+        asset_ids: Vec::new(),
         securities,
         adj_factor: ColumnBuffer::contiguous(vec![1.0; n], n),
         trade_status: ColumnBuffer::contiguous(vec![Some(TradeStatus::Trading); n], n),

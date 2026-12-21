@@ -413,8 +413,8 @@ fn signal_matrix_matches_factor_report_and_checks_observation_shape() {
     let first = panel.eval_start_idx;
     let history = evaluate_on_panel_from(&checked, panel, mask, 0).unwrap();
     let output = evaluate_on_panel_from(&checked, panel, mask, first).unwrap();
-    assert_eq!(history.dates, panel.dates);
-    assert_eq!(output.dates, panel.dates[first..]);
+    assert_eq!(history.bar_times, panel.bar_times);
+    assert_eq!(output.bar_times, panel.bar_times[first..]);
     let n = panel.securities.len();
     assert!(
         history.values[first * n..]
@@ -423,17 +423,17 @@ fn signal_matrix_matches_factor_report_and_checks_observation_shape() {
             .all(|(a, b)| a.to_bits() == b.to_bits())
     );
     assert_eq!(
-        &output.dates[..context.obs_dates().len()],
+        &output.cn_a_dates()[..context.obs_dates().len()],
         context.obs_dates()
     );
     assert_eq!(context.eval_dates(), &dates[5..]);
     assert!(
-        evaluate_on_panel_from(&checked, panel, mask, panel.dates.len())
+        evaluate_on_panel_from(&checked, panel, mask, panel.rows())
             .unwrap()
             .values
             .is_empty()
     );
-    assert!(evaluate_on_panel_from(&checked, panel, mask, panel.dates.len() + 1).is_err());
+    assert!(evaluate_on_panel_from(&checked, panel, mask, panel.rows() + 1).is_err());
 
     let signal = &output.values[..context.obs_dates().len() * n];
     let report = context

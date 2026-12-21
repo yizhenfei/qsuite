@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import LoginView from './components/LoginView';
-import type { AuthState } from './api/types';
+import type { AuthState, MarketDomain } from './api/types';
+import { marketLabels } from './components/crypto';
 import { api, setUnauthorizedHandler } from './api/client';
 import StudiesView from './components/StudiesView';
 import StrategiesView from './components/StrategiesView';
@@ -36,21 +37,41 @@ const navGroups: { id: NavGroup; label: string; items: View[] }[] = [
   { id: 'maintenance', label: '维护任务', items: ['curation', 'maintenance', 'pricing', 'settings'] },
 ];
 
+function initialMarket(): MarketDomain {
+  const fromUrl = new URLSearchParams(window.location.search).get('market');
+  if (fromUrl === 'cn_a' || fromUrl === 'crypto') return fromUrl;
+  try {
+    const saved = window.localStorage.getItem('qsuite.market');
+    if (saved === 'cn_a' || saved === 'crypto') return saved;
+  } catch { /* ignore */ }
+  return 'cn_a';
+}
+
 export default function App() {
   const [route, setRoute] = useState<AppRoute>(() => parseRoute(window.location.pathname));
+  const [market, setMarket] = useState<MarketDomain>(initialMarket);
   const view = route.view;
-  const [loadedStrategy, setLoadedStrategy] = useState<{ id: number; name: string }>();
+  const [loadedStrategy, setLoadedStrategy] = useState<{ id: number; name: string; market?: MarketDomain }>();
   const strategyId = route.view === 'strategy' ? route.strategyId : undefined;
   const strategyName = loadedStrategy && loadedStrategy.id === strategyId ? loadedStrategy.name : '#' + strategyId;
-  const onStrategyLoaded = useCallback((name: string) => {
-    if (strategyId) setLoadedStrategy({ id: strategyId, name });
+  const strategyMarket = loadedStrategy && loadedStrategy.id === strategyId ? loadedStrategy.market : market;
+  const onStrategyLoaded = useCallback((name: string, m?: MarketDomain) => {
+    if (strategyId) setLoadedStrategy({ id: strategyId, name, market: m });
   }, [strategyId]);
-  const [loaded, setLoaded] = useState<{ id: number; name: string }>();
+  const [loaded, setLoaded] = useState<{ id: number; name: string; market?: MarketDomain }>();
   const studyId = route.view === 'study' ? route.studyId : undefined;
   const studyName = loaded && loaded.id === studyId ? loaded.name : `#${studyId}`;
-  const onStudyLoaded = useCallback((name: string) => {
-    if (studyId) setLoaded({ id: studyId, name });
+  const studyMarket = loaded && loaded.id === studyId ? loaded.market : market;
+  const onStudyLoaded = useCallback((name: string, m?: MarketDomain) => {
+    if (studyId) setLoaded({ id: studyId, name, market: m });
   }, [studyId]);
+  const changeMarket = useCallback((next: MarketDomain) => {
+    setMarket(next);
+    try { window.localStorage.setItem('qsuite.market', next); } catch { /* ignore */ }
+    const url = new URL(window.location.href);
+    url.searchParams.set('market', next);
+    window.history.replaceState(null, '', url.pathname + url.search);
+  }, []);
   const [openGroup, setOpenGroup] = useState<NavGroup | null>(null);
   const navRef = useRef<HTMLElement>(null);
   const [revision, setRevision] = useState(0);
@@ -196,6 +217,16 @@ export default function App() {
           <span className="brand-divider" aria-hidden="true" />
           <span className="brand-name">QSUITE</span>
         </div>
+        {view !== 'study' && view !== 'strategy' && (
+          <div className="mode-switch market-switch" role="group" aria-label="市场域切换">
+            {(['cn_a', 'crypto'] as const).map((m) => (
+              <button type="button" key={m} className={market === m ? 'active' : ''}
+                aria-pressed={market === m} onClick={() => changeMarket(m)}>
+                {marketLabels[m]}
+              </button>
+            ))}
+          </div>
+        )}
         <nav className="top-nav" aria-label="主导航" ref={navRef}>
           {navGroups.map((group) => {
             const isOpen = openGroup === group.id;
@@ -234,17 +265,23 @@ export default function App() {
           })}
         </nav>
         <div className={activeGroup?.id === 'research' ? 'topbar-breadcrumb research-path' : 'topbar-breadcrumb'}>
-          <span className="muted">{activeGroup?.label}</span>
-          <span className="muted" aria-hidden="true">/</span>
           {view === 'strategy' ? <>
-            <button className="breadcrumb-link" onClick={openLibrary}>策略库</button>
+            <span className="muted">{marketLabels[strategyMarket ?? 'cn_a']}</span>
+            <span className="muted" aria-hidden="true">/</span>
+            <button className="breadcrumb-link" onClick={() => { if (strategyMarket) changeMarket(strategyMarket); openLibrary(); }}>策略库</button>
             <span className="muted" aria-hidden="true">/</span>
             <span className="truncate" title={strategyName}>{strategyName}</span>
           </> : view === 'study' ? <>
-            <button type="button" className="breadcrumb-link" onClick={() => navigate({ view: 'studies', status: 'active' })}>研究课题</button>
+            <span className="muted">{marketLabels[studyMarket ?? 'cn_a']}</span>
+            <span className="muted" aria-hidden="true">/</span>
+            <button type="button" className="breadcrumb-link" onClick={() => { if (studyMarket) changeMarket(studyMarket); navigate({ view: 'studies', status: 'active' }); }}>研究课题</button>
             <span className="muted" aria-hidden="true">/</span>
             <span className="truncate" title={studyName}>{studyName}</span>
-          </> : <span>{views[view]}</span>}
+          </> : <>
+            <span className="muted">{activeGroup?.label}</span>
+            <span className="muted" aria-hidden="true">/</span>
+            <span>{views[view]}</span>
+          </>}
         </div>
         {auth.enabled && (
           <div className="topbar-account">
@@ -255,10 +292,10 @@ export default function App() {
       </header>
       <main className="console">
         <ErrorText message={status.error && `服务状态 · ${status.error}`} retry={status.retry} />
-        {route.view === 'studies' && <StudiesView status={route.status}
+        {route.view === 'studies' && <StudiesView market={market} status={route.status}
           onStatusChange={(status) => navigate({ view: 'studies', status })}
           onOpen={(studyId) => navigate({ view: 'study', studyId, jobTab: 'running', factorTab: 'all' })} />}
-        {route.view === 'strategies' && <StrategiesView status={route.status}
+        {route.view === 'strategies' && <StrategiesView market={market} status={route.status}
           onStatusChange={(status) => navigate({ view: 'strategies', status })}
           onOpen={(strategyId) => navigate({ view: 'strategy', strategyId })} />}
         {route.view === 'strategy' && <StrategyWorkspaceView key={route.strategyId} id={route.strategyId}

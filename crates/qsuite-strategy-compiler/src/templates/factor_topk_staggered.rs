@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 struct CustomStrategy {
     top_k: usize,
     max_bps: i128,
-    buckets: Vec<BTreeMap<Symbol, Qty>>,
+    buckets: Vec<BTreeMap<Symbol, i64>>,
 }
 
 fn tradable(bar: BarView, side: Side) -> bool {
@@ -32,7 +32,7 @@ impl CustomStrategy {
                 .filter_map(|bucket| bucket.get(&p.symbol))
                 .map(|&qty| i128::from(qty))
                 .sum();
-            let actual = i128::from(p.total_qty);
+            let actual = i128::from(p.total_qty.raw());
             if sum == actual {
                 continue;
             }
@@ -44,7 +44,7 @@ impl CustomStrategy {
                 if let Some(qty) = bucket.get_mut(&p.symbol) {
                     prefix += i128::from(*qty);
                     let end = prefix * actual / sum;
-                    *qty = (end - allocated) as Qty;
+                    *qty = (end - allocated) as i64;
                     allocated = end;
                 }
             }
@@ -108,10 +108,10 @@ impl Strategy for CustomStrategy {
             if price <= 0 {
                 return Err("持仓缺少有效估值".into());
             }
-            held += price * i128::from(p.total_qty);
-            other += price * i128::from(p.total_qty - qty);
+            held += price * i128::from(p.total_qty.raw());
+            other += price * i128::from(p.total_qty.raw() - qty);
             let allowed = if bar.is_some_and(|b| tradable(b, Side::Sell)) {
-                qty.min(p.sellable_qty)
+                qty.min(p.sellable_qty.raw())
             } else {
                 0
             };
@@ -146,7 +146,7 @@ impl Strategy for CustomStrategy {
         let mut buys = Vec::new();
         let mut retained = 0;
         for (sym, price) in selected {
-            let desired = (per / price) as Qty;
+            let desired = (per / price) as i64;
             let keep = if let Some((qty, _)) = sellable.get_mut(&sym) {
                 let kept = desired.min(*qty);
                 *qty -= kept;
@@ -167,15 +167,21 @@ impl Strategy for CustomStrategy {
                 .security_info(sym)
                 .ok_or("缺少交易单位")?
                 .order_qty_step
+                .raw()
                 .max(1);
-            let sale = if qty == pos.sellable_qty {
+            let sale = if qty == pos.sellable_qty.raw() {
                 qty
             } else {
                 qty / step * step
             };
             retained += price * i128::from(qty - sale);
             if sale > 0 {
-                ctx.submit_order(&OrderRequest::new(sym, Side::Sell, sale, OrderType::Market))?;
+                ctx.submit_order(&OrderRequest::new(
+                    sym,
+                    Side::Sell,
+                    Qty::shares(sale),
+                    OrderType::Market,
+                ))?;
                 proceeds += price * i128::from(sale);
             }
         }
@@ -183,13 +189,13 @@ impl Strategy for CustomStrategy {
         for (sym, qty, price) in buys {
             let info = ctx.security_info(sym).ok_or("缺少交易单位")?;
             let buy = round_buy_qty(
-                qty.min((remaining / price) as Qty),
+                Qty::shares(qty.min((remaining / price) as i64)),
                 info.min_order_qty,
                 info.order_qty_step,
             );
-            if buy > 0 {
+            if buy.raw() > 0 {
                 ctx.submit_order(&OrderRequest::new(sym, Side::Buy, buy, OrderType::Market))?;
-                remaining -= price * i128::from(buy);
+                remaining -= price * i128::from(buy.raw());
             }
         }
         Ok(())
@@ -203,9 +209,10 @@ impl Strategy for CustomStrategy {
         // 所有委托仅属于当日到期桶，未成交和部分成交均按实际数量更新。
         for fill in ctx.today_fills() {
             let qty = self.buckets[idx].entry(fill.symbol).or_default();
+            let fill_qty = fill.qty.raw();
             match fill.side {
-                Side::Buy => *qty += fill.qty,
-                Side::Sell if *qty >= fill.qty => *qty -= fill.qty,
+                Side::Buy => *qty += fill_qty,
+                Side::Sell if *qty >= fill_qty => *qty -= fill_qty,
                 Side::Sell => return Err("卖出超过子桶持仓".into()),
             }
         }

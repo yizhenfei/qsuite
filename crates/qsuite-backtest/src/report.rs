@@ -279,6 +279,12 @@ impl From<&BacktestResult> for BacktestRunInput {
         let meta = &result.strategy_meta;
         let config = &result.config;
         Self {
+            market: "cn_a".into(),
+            bar_interval: "1d".into(),
+            quote_currency: "CNY".into(),
+            max_leverage: rust_decimal::Decimal::ONE,
+            total_funding_pnl: rust_decimal::Decimal::ZERO,
+            liquidation_count: 0,
             strategy_name: meta.name.clone(),
             strategy_version: meta.version.clone(),
             strategy_description: meta.description.clone(),
@@ -300,13 +306,15 @@ impl From<&BacktestResult> for BacktestRunInput {
                     trade_date: trade.trade_date,
                     security_id: trade.symbol.to_string(),
                     side: format!("{:?}", trade.side),
-                    qty: trade.qty,
+                    qty: rust_decimal::Decimal::from(trade.qty),
                     price: trade.price,
                     amount: trade.amount,
                     commission: trade.commission,
                     stamp_duty: trade.stamp_duty,
                     transfer_fee: trade.transfer_fee,
                     slippage_cost: trade.slippage_cost,
+                    liquidity_role: "taker".into(),
+                    realized_pnl: None,
                 })
                 .collect(),
             timing: None,

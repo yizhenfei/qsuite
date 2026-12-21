@@ -11,9 +11,11 @@ const DEFAULT_MISSING: &str =
 pub(super) fn resolve_id(db: &Connection, target: Option<&str>) -> Result<i64> {
     let Some(raw) = target.map(str::trim) else {
         return db
-            .query_row("SELECT id FROM studies WHERE is_default=1", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT id FROM studies WHERE is_default=1 ORDER BY (market='cn_a') DESC, id ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
             .optional()?
             .ok_or_else(|| StudyNotFound(DEFAULT_MISSING.into()));
     };
@@ -75,6 +77,9 @@ pub(super) fn load_study(db: &Connection, id: Option<i64>) -> Result<StudyRecord
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let study = StudyRecord {
         id,
+        market: r.get("market")?,
+        bar_interval: r.get("bar_interval")?,
+        fee_bps: r.get("fee_bps")?,
         name: r.get("name")?,
         description: r.get("description")?,
         universe: r.get("universe")?,
@@ -133,26 +138,96 @@ fn date(raw: &str) -> Result<TradeDate> {
         .ok_or_else(|| InvalidInput(format!("invalid segment date {raw:?}")))
 }
 
+fn crypto_segment_date(raw: &str) -> Result<String> {
+    if raw.len() == 10 {
+        return Ok(date(raw)?.to_string());
+    }
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.to_utc().format("%Y-%m-%d").to_string())
+        .map_err(|_| InvalidInput(format!("invalid crypto segment date {raw:?}")))
+}
+
 fn validate_contract(input: &CreateStudyInput<'_>) -> Result<()> {
-    let Ok(universe) = input.universe.trim().parse::<UniverseSpec>() else {
-        return Err(InvalidInput("invalid universe".into()));
-    };
-    if input.benchmark.parse::<SecurityId>().is_err() {
-        return Err(InvalidInput("invalid benchmark".into()));
+    if !input.fee_bps.is_finite() || !(0.0..=500.0).contains(&input.fee_bps) {
+        return Err(InvalidInput(
+            "fee_bps must be finite and within 0..=500".into(),
+        ));
     }
-    if input.min_list_days < 0 {
-        return Err(InvalidInput("negative min_list_days".into()));
-    }
-    let Ok(mode) = input.neutralize.parse::<NeutralizeMode>() else {
-        return Err(InvalidInput("invalid neutralize".into()));
-    };
-    if matches!(universe, UniverseSpec::AllEtf) && mode.grouped() {
-        return Err(InvalidInput("invalid neutralize for all-etf".into()));
-    }
-    if !matches!(input.exec_price, "open" | "vwap")
-        || input.exec_price.parse::<ExecPriceMode>().is_err()
-    {
-        return Err(InvalidInput("invalid exec_price".into()));
+    match input.market {
+        "cn_a" => {
+            if input.bar_interval != "1d" {
+                return Err(InvalidInput(
+                    "cn_a studies must use bar_interval '1d'".into(),
+                ));
+            }
+            let Ok(universe) = input.universe.trim().parse::<UniverseSpec>() else {
+                return Err(InvalidInput("invalid universe".into()));
+            };
+            if input.benchmark.parse::<SecurityId>().is_err() {
+                return Err(InvalidInput("invalid benchmark".into()));
+            }
+            if input.min_list_days < 0 {
+                return Err(InvalidInput("negative min_list_days".into()));
+            }
+            let Ok(mode) = input.neutralize.parse::<NeutralizeMode>() else {
+                return Err(InvalidInput("invalid neutralize".into()));
+            };
+            if matches!(universe, UniverseSpec::AllEtf) && mode.grouped() {
+                return Err(InvalidInput("invalid neutralize for all-etf".into()));
+            }
+            if !matches!(input.exec_price, "open" | "vwap")
+                || input.exec_price.parse::<ExecPriceMode>().is_err()
+            {
+                return Err(InvalidInput("invalid exec_price".into()));
+            }
+        }
+        "crypto" => {
+            if !matches!(input.bar_interval, "15m" | "1h" | "4h" | "1d") {
+                return Err(InvalidInput(
+                    "crypto studies must use bar_interval in 15m/1h/4h/1d".into(),
+                ));
+            }
+            if input
+                .universe
+                .trim()
+                .parse::<qsuite_core::CryptoInstrumentId>()
+                .is_err()
+            {
+                return Err(InvalidInput(format!(
+                    "invalid crypto universe instrument {:?}",
+                    input.universe
+                )));
+            }
+            if input
+                .benchmark
+                .trim()
+                .parse::<qsuite_core::CryptoInstrumentId>()
+                .is_err()
+            {
+                return Err(InvalidInput(format!(
+                    "invalid crypto benchmark instrument {:?}",
+                    input.benchmark
+                )));
+            }
+            if input.neutralize != "none" {
+                return Err(InvalidInput(
+                    "crypto studies must use neutralize 'none'".into(),
+                ));
+            }
+            if input.min_list_days != 0 {
+                return Err(InvalidInput(
+                    "crypto studies must use min_list_days 0".into(),
+                ));
+            }
+            if !matches!(input.exec_price, "open" | "vwap")
+                || input.exec_price.parse::<ExecPriceMode>().is_err()
+            {
+                return Err(InvalidInput("invalid exec_price".into()));
+            }
+        }
+        other => {
+            return Err(InvalidInput(format!("invalid market {other:?}")));
+        }
     }
     let n = input.segments.len();
     if !(1..=8).contains(&n) {
@@ -163,8 +238,22 @@ fn validate_contract(input: &CreateStudyInput<'_>) -> Result<()> {
         if s.name.trim().is_empty() {
             return Err(InvalidInput("segment name is required".into()));
         }
-        let start = date(&s.start_date)?;
-        let end = s.end_date.as_deref().map(date).transpose()?;
+        let start = if input.market == "crypto" {
+            date(&crypto_segment_date(&s.start_date)?)?
+        } else {
+            date(&s.start_date)?
+        };
+        let end = s
+            .end_date
+            .as_deref()
+            .map(|raw| {
+                if input.market == "crypto" {
+                    date(&crypto_segment_date(raw)?)
+                } else {
+                    date(raw)
+                }
+            })
+            .transpose()?;
         if end.is_none() && i + 1 < n {
             return Err(InvalidInput("non-final segment needs end_date".into()));
         }
@@ -316,6 +405,32 @@ impl FactorStore {
         load_study(tx, Some(id))
     }
 
+    pub fn resolve_study_for_market(
+        &self,
+        target: Option<&str>,
+        market: Option<&str>,
+    ) -> Result<StudyRecord> {
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Err(StudyNotFound(target.unwrap_or(DEFAULT_MISSING).into()));
+        };
+        let tx = conn.transaction()?;
+        if target.is_none()
+            && let Some(m) = market
+        {
+            let id = tx
+                .query_row(
+                    "SELECT id FROM studies WHERE market=?1 AND is_default=1",
+                    [m],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StudyNotFound(format!("default study for market {m}")))?;
+            return load_study(&tx, Some(id));
+        }
+        let id = resolve_id(&tx, target)?;
+        load_study(&tx, Some(id))
+    }
+
     pub fn list_study_templates(&self) -> Result<Vec<StudyTemplateRecord>> {
         let mut conn = self.initialized_reader()?;
         let tx = conn.transaction()?;
@@ -366,11 +481,12 @@ impl FactorStore {
             return Ok(StudyPage::default());
         };
         let tx = conn.transaction()?;
+        let market = q.market.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let status_counts = tx.query_row(
             "SELECT count(*),count(*) FILTER(WHERE status='active'),count(*)
              FILTER(WHERE status='completed'),count(*) FILTER(WHERE status='voided')
-             FROM studies",
-            [],
+             FROM studies WHERE (?1 IS NULL OR market=?1)",
+            [market],
             |r| {
                 Ok(StudyStatusCounts {
                     total: r.get(0)?,
@@ -381,27 +497,31 @@ impl FactorStore {
             },
         )?;
         let universes = tx
-            .prepare("SELECT DISTINCT universe FROM studies ORDER BY universe")?
-            .query_map([], |r| r.get(0))?
+            .prepare(
+                "SELECT DISTINCT universe FROM studies WHERE (?1 IS NULL OR market=?1) ORDER BY universe",
+            )?
+            .query_map([market], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let status = q.status.map(|s| s.to_string());
         let pattern = q.query.as_deref().and_then(eval::like_pattern);
         const FILTER: &str = r"FROM studies WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR universe=?2)
- AND (?3 IS NULL OR name LIKE ?3 ESCAPE '\' OR description LIKE ?3 ESCAPE '\' OR CAST(id AS TEXT) LIKE ?3 ESCAPE '\')";
+ AND (?3 IS NULL OR name LIKE ?3 ESCAPE '\' OR description LIKE ?3 ESCAPE '\' OR CAST(id AS TEXT) LIKE ?3 ESCAPE '\')
+ AND (?4 IS NULL OR market=?4)";
         let total = tx.query_row(
             &format!("SELECT count(*) {FILTER}"),
-            params![status, q.universe, pattern],
+            params![status, q.universe, pattern, market],
             |r| r.get(0),
         )?;
         let items = tx
             .prepare(&format!(
-                "SELECT id {FILTER} ORDER BY id DESC LIMIT ?4 OFFSET ?5"
+                "SELECT id {FILTER} ORDER BY id DESC LIMIT ?5 OFFSET ?6"
             ))?
             .query_map(
                 params![
                     status,
                     q.universe,
                     pattern,
+                    market,
                     q.limit.min(i64::MAX as usize),
                     q.offset.min(i64::MAX as usize)
                 ],
@@ -733,13 +853,19 @@ impl FactorStore {
             validate_name(db, input.name.trim(), 0)?;
             validate_contract(&input)?;
             if input.set_default {
-                db.execute("UPDATE studies SET is_default=0 WHERE is_default=1", [])?;
+                db.execute(
+                    "UPDATE studies SET is_default=0 WHERE market=?1 AND is_default=1",
+                    [input.market],
+                )?;
             }
             let stamp = now();
             db.execute(
-                "INSERT INTO studies(name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,created_at,updated_at)
- VALUES(?1,?2,?3,?4,?5,?6,?7,NOT EXISTS(SELECT 1 FROM studies WHERE is_default=1),?8,?8)",
+                "INSERT INTO studies(market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,created_at,updated_at)
+ VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NOT EXISTS(SELECT 1 FROM studies WHERE market=?1 AND is_default=1),?11,?11)",
                 params![
+                    input.market,
+                    input.bar_interval,
+                    input.fee_bps,
                     input.name.trim(),
                     input.description,
                     input.universe.trim(),
@@ -769,6 +895,8 @@ impl FactorStore {
         let s = load_study(tx, Some(id))?;
         let change = input.segments.is_some()
             || input.phases.is_some()
+            || input.bar_interval.is_some()
+            || input.fee_bps.is_some()
             || input.universe.is_some()
             || input.benchmark.is_some()
             || input.min_list_days.is_some()
@@ -791,6 +919,9 @@ impl FactorStore {
             })
             .collect();
         let merged = CreateStudyInput {
+            market: &s.market,
+            bar_interval: input.bar_interval.unwrap_or(&s.bar_interval),
+            fee_bps: input.fee_bps.unwrap_or(s.fee_bps),
             name,
             description: input.description.unwrap_or(&s.description),
             universe: input.universe.unwrap_or(&s.universe).trim(),
@@ -822,10 +953,10 @@ impl FactorStore {
             tx.execute("UPDATE studies SET is_default=0 WHERE id=?1", [id])?;
             tx.execute(
                 "UPDATE studies SET is_default=1 WHERE id=(
-                        SELECT id FROM studies WHERE status='active' AND id<>?1
+                        SELECT id FROM studies WHERE status='active' AND market=?2 AND id<>?1
                         ORDER BY updated_at DESC, id DESC LIMIT 1
                     )",
-                [id],
+                params![id, s.market],
             )?;
         }
         if input.segments.is_some() || input.phases.is_some() {
@@ -834,9 +965,11 @@ impl FactorStore {
         }
         tx.execute(
                 "UPDATE studies
-             SET name=?,description=?,universe=?,benchmark=?,min_list_days=?,neutralize=?,exec_price=?,status=?,updated_at=?
+             SET bar_interval=?,fee_bps=?,name=?,description=?,universe=?,benchmark=?,min_list_days=?,neutralize=?,exec_price=?,status=?,updated_at=?
              WHERE id=?",
                 params![
+                    merged.bar_interval,
+                    merged.fee_bps,
                     name,
                     merged.description,
                     merged.universe,
@@ -886,12 +1019,16 @@ impl FactorStore {
     pub fn set_default_study(&self, target: &str) -> Result<StudyRecord> {
         self.write_tx(|db| {
             let id = resolve_id(db, Some(target))?;
-            if load_study(db, Some(id))?.status == StudyStatus::Voided {
+            let study = load_study(db, Some(id))?;
+            if study.status == StudyStatus::Voided {
                 return Err(InvalidStatusTransition(
                     "cannot set a voided study as default".into(),
                 ));
             }
-            db.execute("UPDATE studies SET is_default=0 WHERE is_default=1", [])?;
+            db.execute(
+                "UPDATE studies SET is_default=0 WHERE market=?1 AND is_default=1",
+                [study.market],
+            )?;
             db.execute(
                 "UPDATE studies SET is_default=1,updated_at=? WHERE id=?",
                 params![now(), id],

@@ -370,3 +370,15 @@ export_strategy!(EtfMomentum);
 ```bash
 qsuite backtest run --strategy "$STRATEGY" --param lookback=20 --wait
 ```
+
+---
+
+## 附：ABI v3 多市场单位安全与加密扩展（已生效）
+
+为消除跨币种与跨精度混算风险并支持现货/永续统一账户回测，SDK 已升级至 **ABI v3（`ABI_VERSION = 3`）**：
+
+- **定长符号**：`Symbol` 扩展为 `[u8; 24]`（容纳 `BTCUSDT-PERP.BINANCE`），`#[repr(C)] Copy`。
+- **16 字节自描述定点量纲类型**：`Money`、`Price`、`Qty` 均封装私有 `raw: i64` 与 `(Currency, scale)` 单位元信息（`Currency::{None, Cny, Usdt, Usd, Btc}`），刻意移除跨币种 `PartialOrd`/`Ord` 防止编译期误比较，提供显式 checked 运算与 `SdkError::CurrencyMismatch`。
+- **加密扩展枚举与视图**：新增 `BarIntervalView`（`M1 / M15 / H1 / H4 / D1`）、`LiquidityRole`（`Unknown / Maker / Taker / Liquidation`）、`OrderKind::StopMarket`、`reduce_only`、`post_only`、`RejectReason::{CurrencyMismatch, ReduceOnlyRejected, PostOnlyRejected, InsufficientMargin}`、`SecurityType::{CryptoSpot, CryptoPerp}` 与 `CryptoQuoteView`（标记价、指数价、最近资金费率）。
+- **账户与成交视图**：`AccountView` 增补保证金占用与累计资金费字段；`FillView` 增补 `liquidity_role` 与 `realized_pnl`；`order_target_weight_bps` 支持永续有符号负权重做空。
+- **跨市场模板**：`qsuite-strategy-compiler` 内置模板按 `market` 字段隔离，新增 `crypto_factor_cta` 与 `crypto_funding_arb` 两套加密起始模板。

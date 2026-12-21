@@ -68,7 +68,10 @@ impl Strategy for Rebound {
         let sum10 = last_sum(10);
         let sum20 = last_sum(20);
 
-        if let Some(pos) = ctx.position(symbol).filter(|pos| pos.total_qty > 0) {
+        if let Some(pos) = ctx
+            .position(symbol)
+            .filter(|pos| pos.total_qty > qsuite_strategy_sdk::Qty::ZERO)
+        {
             if let Some((entry_date, entry_price)) = self.entry
                 && day > entry_date
             {
@@ -87,14 +90,14 @@ impl Strategy for Rebound {
                         self.hold_days >= 5
                     };
                 if exit
-                    && pos.sellable_qty > 0
+                    && pos.sellable_qty > qsuite_strategy_sdk::Qty::ZERO
                     && open_bar(ctx, symbol).is_some_and(|bar| {
                         !bar.has_price_limit
                             || i128::from(bar.open.raw()) * 1_000
                                 > i128::from(bar.limit_down.raw()) * 1_001
                     })
                 {
-                    ctx.order_target_qty(symbol, 0, OrderType::Market)?;
+                    ctx.order_target_qty(symbol, qsuite_strategy_sdk::Qty::ZERO, OrderType::Market)?;
                     self.reset();
                 }
             }
@@ -113,7 +116,7 @@ impl Strategy for Rebound {
             && market.len() == 5
             && market
                 .iter()
-                .all(|bar| !bar.close.is_none() && bar.close <= newest.close)
+                .all(|bar| !bar.close.is_none() && bar.close.raw() <= newest.close.raw())
         {
             return Ok(());
         }
@@ -124,7 +127,11 @@ impl Strategy for Rebound {
             let available = cash(ctx);
             let target = approximate_target(ctx, bar, available * 199 / 200, available, 3, 10);
             if ctx
-                .order_target_qty(symbol, target, OrderType::Market)?
+                .order_target_qty(
+                    symbol,
+                    jq_strategy_common::sdk_qty(target),
+                    OrderType::Market,
+                )?
                 .is_some()
             {
                 self.entry = Some((day, bar.open));
@@ -136,7 +143,7 @@ impl Strategy for Rebound {
     fn on_after_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
         if ctx
             .position(self.symbol)
-            .is_none_or(|pos| pos.total_qty == 0)
+            .is_none_or(|pos| pos.total_qty == qsuite_strategy_sdk::Qty::ZERO)
         {
             self.reset();
         }

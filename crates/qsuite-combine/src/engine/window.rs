@@ -29,12 +29,12 @@ pub(super) struct Samples {
 impl Samples {
     fn new(panel: &MarketPanel, mask: &UniverseMask, start: usize) -> Result<Self, CombineError> {
         let securities = panel.securities.len();
-        let rows = panel.dates.len() - start;
+        let rows = panel.rows() - start;
         if !panel
             .loaded
             .numeric
             .get(&BuiltinField::AdjVolume)
-            .is_some_and(|v| v.rows() == panel.dates.len() && v.cols() == securities)
+            .is_some_and(|v| v.rows() == panel.rows() && v.cols() == securities)
         {
             return Err(CombineError::Data(
                 "market panel missing adj_volume column".into(),
@@ -82,6 +82,9 @@ impl Samples {
                 let v = values[self.sample_cells[sample] - first];
                 v.is_finite().then_some((sample - samples.start, v))
             }));
+            if mode == FeaturePreprocess::TsZscore {
+                unreachable!("cross-sectional rolling grid does not support TsZscore");
+            }
             if let Some(reference) = reference {
                 preprocess::preprocess_section(
                     &mut section,

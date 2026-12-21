@@ -69,7 +69,7 @@ pub fn adjustment(ctx: &dyn StrategyContext, sym: Symbol, previous: &HistoryBar)
 pub(crate) fn buy(
     ctx: &mut dyn StrategyContext,
     symbol: Symbol,
-    qty: Qty,
+    qty: i64,
 ) -> StrategyResult<Option<OrderId>> {
     if qty <= 0 {
         return Ok(None);
@@ -77,7 +77,7 @@ pub(crate) fn buy(
     ctx.submit_order(&OrderRequest::new(
         symbol,
         Side::Buy,
-        qty,
+        Qty::shares(qty),
         OrderType::Market,
     ))
     .map(Some)
@@ -90,7 +90,7 @@ pub(crate) fn fund_qty(
     available: i128,
     commission_bps: i128,
     slippage_bps: i128,
-) -> Qty {
+) -> i64 {
     fund_qty_with_tenths_bps(
         ctx,
         bar,
@@ -108,7 +108,7 @@ pub(crate) fn fund_qty_with_tenths_bps(
     available: i128,
     commission_bps: i128,
     slippage_tenths_bps: i128,
-) -> Qty {
+) -> i64 {
     let price = execution_price_tenths_bps(ctx, bar, true, slippage_tenths_bps);
     let affordable = lots(
         (available - 50_000).min(available * 10_000 / (10_000 + commission_bps)),
@@ -123,7 +123,7 @@ pub(crate) fn fund_target(
     target: i128,
     commission_bps: i128,
     slippage_bps: i128,
-) -> Qty {
+) -> i64 {
     fund_qty(
         ctx,
         bar,

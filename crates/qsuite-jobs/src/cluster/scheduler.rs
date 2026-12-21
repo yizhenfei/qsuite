@@ -186,12 +186,12 @@ impl CostBucket {
 fn cold(kind: ComputeKind) -> (&'static str, f64) {
     use ComputeKind::*;
     match kind {
-        RunBacktest => ("trading_day", 0.05),
+        RunBacktest | RunCryptoBacktest => ("trading_day", 0.05),
         CompileStrategy => ("build", 15.),
-        RunGruTrain => ("fold_seed", 60.),
+        RunGruTrain | RunCryptoGru => ("fold_seed", 60.),
         EvalGru => ("segment", 5.),
-        RunCombine => ("fold", 30.),
-        EvalSingleFactor | EvalLgbm => ("segment", 3.),
+        RunCombine | RunCryptoCombine => ("fold", 30.),
+        EvalSingleFactor | EvalLgbm | EvalCryptoFactor => ("segment", 3.),
         ExactDedup | CurateScreen => ("comparison", 0.001),
         EvalCandidates | EvalSeeds => ("factor", 0.5),
         ComputeFingerprints | RefreshFingerprints | CurateInspect => ("factor", 0.2),

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { StrategyDetail, StrategyRecord, CompilerDiagnostic } from '../api/types';
+import type { StrategyDetail, StrategyRecord, CompilerDiagnostic, MarketDomain } from '../api/types';
 import { dateLabel, Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import { validName } from './NewStrategyModal';
 
-type Props = { id: number; onLoaded: (name: string) => void; onDeleted: () => void };
+type Props = { id: number; onLoaded: (name: string, market?: MarketDomain) => void; onDeleted: () => void };
 type Draft = Pick<StrategyRecord, 'source_code' | 'factor_slots' | 'param_specs' | 'name' | 'description'>;
 
 function draftOf({ source_code, factor_slots, param_specs, name, description }: StrategyRecord): Draft {
@@ -38,7 +38,7 @@ function Workspace({ initial, id, onLoaded, onDeleted }: Props & { initial: Stra
   for (const d of diagnostics) {
     if (d.line && (d.level === 'error' || d.level === 'warning') && markers.get(d.line) !== 'error') markers.set(d.line, d.level);
   }
-  useEffect(() => onLoaded(draft.name), [onLoaded, draft.name]);
+  useEffect(() => onLoaded(draft.name, saved.market ?? 'cn_a'), [onLoaded, draft.name, saved.market]);
 
   async function persist(compile: boolean) {
     if (locked || dialog || (!dirty && !compile)) return;

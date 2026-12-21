@@ -17,6 +17,7 @@ qsuite-storage = { workspace = true, features = ["sqlite"] }
 [dev-dependencies]
 arrow-array.workspace = true
 parquet.workspace = true
+sha2.workspace = true
 zip.workspace = true
 tempfile = "3"
 

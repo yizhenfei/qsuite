@@ -179,6 +179,14 @@ impl StorageLayout {
         self.market_dir.join("manifest.history")
     }
 
+    pub fn crypto_market_dir(&self) -> PathBuf {
+        self.market_dir.join("crypto")
+    }
+
+    pub fn crypto_manifest_history_dir(&self) -> PathBuf {
+        self.crypto_market_dir().join("manifest.history")
+    }
+
     pub fn blobs_dir(&self) -> PathBuf {
         self.home_dir.join("blobs")
     }

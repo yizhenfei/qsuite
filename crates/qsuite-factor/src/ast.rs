@@ -1,4 +1,34 @@
+use qsuite_core::MarketDomain;
 use std::fmt;
+
+/// Bitmask of market domains supporting a built-in field or operator.
+/// Single source of truth for bidirectional static type checking, `/api/capabilities`, and LLM prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MarketMask(u8);
+
+impl MarketMask {
+    pub const CN_A: Self = Self(1 << 0);
+    pub const CRYPTO: Self = Self(1 << 1);
+    pub const ALL: Self = Self(Self::CN_A.0 | Self::CRYPTO.0);
+
+    pub const fn supports(self, market: MarketDomain) -> bool {
+        match market {
+            MarketDomain::CnA => self.0 & Self::CN_A.0 != 0,
+            MarketDomain::Crypto => self.0 & Self::CRYPTO.0 != 0,
+        }
+    }
+
+    pub fn market_names(self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(2);
+        if self.0 & Self::CN_A.0 != 0 {
+            out.push(MarketDomain::CnA.as_str());
+        }
+        if self.0 & Self::CRYPTO.0 != 0 {
+            out.push(MarketDomain::Crypto.as_str());
+        }
+        out
+    }
+}
 
 /// Canonical IEEE-754 finite `f64` bit pattern with `-0.0` normalized to `+0.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -187,6 +217,25 @@ define_builtins!(
     (EvtHolderNum, "evt_holder_num", HolderNumber),
     (EvtHolderNumChg, "evt_holder_num_chg", HolderNumber),
     (EtfShare, "etf_share", FundShare),
+    // Append crypto fields after EtfShare to preserve every existing A-share BuiltinField code & expr_hash.
+    // Note: use `ts_ret(close, 1)` instead of a `returns` builtin to avoid colliding with 16 existing WQ101/Alpha191 step names.
+    (TakerBuyVol, "taker_buy_vol"),
+    (TakerBuyAmount, "taker_buy_amount"),
+    (NetTakerVol, "net_taker_vol"),
+    (TakerBuyRatio, "taker_buy_ratio"),
+    (TradeCount, "trade_count"),
+    (MarkClose, "mark_close"),
+    (IndexClose, "index_close"),
+    (SpotClose, "spot_close"),
+    (SpotVolume, "spot_volume"),
+    (PerpBasis, "perp_basis"),
+    (FundingRate, "funding_rate"),
+    (OpenInterest, "open_interest"),
+    (OpenInterestValue, "open_interest_value"),
+    (TopLsPosRatio, "top_ls_pos_ratio"),
+    (TopLsAccRatio, "top_ls_acc_ratio"),
+    (GlobalLsAccRatio, "global_ls_acc_ratio"),
+    (TakerLsVolRatio, "taker_ls_vol_ratio"),
 );
 
 macro_rules! define_ops {
@@ -221,6 +270,18 @@ macro_rules! define_ops {
 
             pub const fn code(self) -> u8 {
                 self as u8
+            }
+
+            pub const fn supported_markets(self) -> MarketMask {
+                match self {
+                    Self::CsRank
+                    | Self::CsZscore
+                    | Self::CsScale
+                    | Self::CsIndNeutralizeSector
+                    | Self::CsIndNeutralizeIndustry
+                    | Self::CsIndNeutralizeSubindustry => MarketMask::CN_A,
+                    _ => MarketMask::ALL,
+                }
             }
         }
     };
@@ -345,6 +406,20 @@ pub enum ExprKind {
     Call { op: Op, args: Vec<Expr> },
 }
 
+impl BuiltinField {
+    pub const fn supported_markets(self) -> MarketMask {
+        use BuiltinField::*;
+        match self {
+            AdjOpen | AdjHigh | AdjLow | AdjClose | AdjVwap | AdjVolume | Amount => MarketMask::ALL,
+            TakerBuyVol | TakerBuyAmount | NetTakerVol | TakerBuyRatio | TradeCount | MarkClose
+            | IndexClose | SpotClose | SpotVolume | PerpBasis | FundingRate | OpenInterest
+            | OpenInterestValue | TopLsPosRatio | TopLsAccRatio | GlobalLsAccRatio
+            | TakerLsVolRatio => MarketMask::CRYPTO,
+            _ => MarketMask::CN_A,
+        }
+    }
+}
+
 #[cfg(test)]
 mod metadata_tests {
     use super::*;
@@ -353,7 +428,49 @@ mod metadata_tests {
     fn builtins_have_unique_parseable_metadata() {
         assert_eq!(
             BuiltinField::ALL.len(),
-            BuiltinField::EtfShare.code() as usize + 1
+            BuiltinField::TakerLsVolRatio.code() as usize + 1
+        );
+        assert_eq!(BuiltinField::EtfShare.code(), 78);
+        assert!(
+            BuiltinField::AdjClose
+                .supported_markets()
+                .supports(MarketDomain::CnA)
+        );
+        assert!(
+            BuiltinField::AdjClose
+                .supported_markets()
+                .supports(MarketDomain::Crypto)
+        );
+        assert!(
+            BuiltinField::FundingRate
+                .supported_markets()
+                .supports(MarketDomain::Crypto)
+        );
+        assert!(
+            !BuiltinField::FundingRate
+                .supported_markets()
+                .supports(MarketDomain::CnA)
+        );
+        assert!(
+            BuiltinField::PeTtm
+                .supported_markets()
+                .supports(MarketDomain::CnA)
+        );
+        assert!(
+            !BuiltinField::PeTtm
+                .supported_markets()
+                .supports(MarketDomain::Crypto)
+        );
+        assert!(
+            !Op::CsRank
+                .supported_markets()
+                .supports(MarketDomain::Crypto)
+        );
+        assert!(Op::CsRank.supported_markets().supports(MarketDomain::CnA));
+        assert!(
+            Op::TsMean
+                .supported_markets()
+                .supports(MarketDomain::Crypto)
         );
         for (code, &field) in BuiltinField::ALL.iter().enumerate() {
             assert_eq!(field.code() as usize, code);

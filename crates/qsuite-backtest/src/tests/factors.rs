@@ -98,13 +98,13 @@ fn check_ex_date_exit(
             }
         }
         fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-            use qsuite_strategy_sdk::{OrderType, StrategyContextExt};
+            use qsuite_strategy_sdk::{OrderType, Qty, StrategyContextExt};
             match ctx.trade_day_index() {
                 0 => {
-                    ctx.order_target_qty(self.0, self.1, OrderType::Market)?;
+                    ctx.order_target_qty(self.0, Qty::shares(self.1), OrderType::Market)?;
                 }
                 1 => {
-                    ctx.order_target_qty(self.0, 0, OrderType::Market)?;
+                    ctx.order_target_qty(self.0, Qty::shares(0), OrderType::Market)?;
                 }
                 _ => {}
             }
@@ -119,7 +119,10 @@ fn check_ex_date_exit(
     )
     .unwrap();
     assert_eq!(fixed.fills[1].qty, original);
-    assert_eq!(fixed.final_positions[0].sellable_qty, adjusted - original);
+    assert_eq!(
+        fixed.final_positions[0].sellable_qty.raw(),
+        adjusted - original
+    );
 }
 
 #[test]
@@ -376,7 +379,11 @@ fn end_of_day_exposures_use_only_current_and_previous_sessions() {
         fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
             if ctx.trade_day_index() == 0 {
                 for &sym in &self.0 {
-                    ctx.order_target_qty(sym, 100, OrderType::Market)?;
+                    ctx.order_target_qty(
+                        sym,
+                        qsuite_strategy_sdk::Qty::shares(100),
+                        OrderType::Market,
+                    )?;
                 }
             }
             Ok(())

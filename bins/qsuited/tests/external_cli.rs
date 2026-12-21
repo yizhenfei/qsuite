@@ -260,7 +260,7 @@ async fn external_cli() {
                     return Err("unexpected ETF visibility".into());
                 }
             }
-            ctx.order_target_qty(target,100,OrderType::Market)?;
+            ctx.order_target_qty(target,qsuite_strategy_sdk::Qty::shares(100),OrderType::Market)?;
         }
     "#,
     );
@@ -310,7 +310,7 @@ async fn external_cli() {
         assert_eq!(fill["security_id"], code);
         assert_eq!(fill["stamp_duty"], "0");
         assert_eq!(fill["price"], "100.007");
-        assert_eq!(fill["qty"], 100);
+        assert_eq!(fill["qty"], "100");
     }
     cli("strategy init strategies/rolling --template factor_topk_staggered");
     assert!(

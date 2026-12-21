@@ -4,7 +4,13 @@ use qsuite_strategy_sdk::{
 };
 
 pub const MIN_TRADE: i128 = 20_000_000;
-pub const LOT: Qty = 100;
+pub const LOT: i64 = 100;
+pub fn sdk_qty(n: i64) -> Qty {
+    Qty::shares(n)
+}
+pub fn whole(q: Qty) -> i64 {
+    q.to_whole_shares().unwrap_or(0)
+}
 const MIN_COMMISSION: i128 = 50_000;
 
 pub fn metadata(name: &str, slug: &str) -> StrategyMeta {
@@ -55,20 +61,21 @@ pub fn open_bar(ctx: &dyn StrategyContext, symbol: Symbol) -> Option<BarView> {
 
 pub fn tradable(ctx: &dyn StrategyContext, symbol: Symbol) -> Option<BarView> {
     open_bar(ctx, symbol).filter(|bar| {
-        !bar.has_price_limit || (bar.limit_down < bar.open && bar.open < bar.limit_up)
+        !bar.has_price_limit
+            || (bar.limit_down.raw() < bar.open.raw() && bar.open.raw() < bar.limit_up.raw())
     })
 }
 
-pub fn held(ctx: &dyn StrategyContext, symbol: Symbol) -> Qty {
-    ctx.position(symbol).map_or(0, |pos| pos.total_qty)
+pub fn held(ctx: &dyn StrategyContext, symbol: Symbol) -> i64 {
+    ctx.position(symbol).map_or(0, |pos| whole(pos.total_qty))
 }
 
-pub fn value(qty: Qty, price: Price) -> i128 {
+pub fn value(qty: i64, price: Price) -> i128 {
     i128::from(qty) * i128::from(price.raw())
 }
 
-pub fn lots(amount: i128, price: Price) -> Qty {
-    (amount.max(0) / i128::from(price.raw()) / i128::from(LOT)) as Qty * LOT
+pub fn lots(amount: i128, price: Price) -> i64 {
+    (amount.max(0) / i128::from(price.raw()) / i128::from(LOT)) as i64 * LOT
 }
 
 pub fn cash(ctx: &dyn StrategyContext) -> i128 {
@@ -87,7 +94,7 @@ pub fn open_equity(ctx: &dyn StrategyContext) -> i128 {
                     .map(|bar| bar.open)
                     .filter(|price| price.raw() > 0)
                     .unwrap_or(pos.last_price);
-                value(pos.total_qty, price)
+                value(whole(pos.total_qty), price)
             })
             .sum::<i128>()
 }
@@ -99,12 +106,12 @@ pub fn rotation_budget(cash_after_reserve: i128, exempt: bool) -> i128 {
     (cash_after_reserve - MIN_COMMISSION).min(cash_after_reserve * 5_000 / 5_001) * 1_000 / 1_001
 }
 
-pub fn sell_qty(pos: PositionView, price: Price, target: i128) -> Qty {
+pub fn sell_qty(pos: PositionView, price: Price, target: i128) -> i64 {
     if target == 0 {
-        pos.sellable_qty
+        whole(pos.sellable_qty)
     } else {
-        pos.sellable_qty
-            .min(lots(value(pos.total_qty, price) - target, price))
+        whole(pos.sellable_qty)
+            .min(lots(value(whole(pos.total_qty), price) - target, price))
     }
 }
 
@@ -130,9 +137,9 @@ fn execution_price_tenths_bps(
     };
     let denominator = tick * scale;
     let rounded = ((open * factor + denominator / 2) / denominator) * tick;
-    let price = Price::from_raw(rounded as i64);
+    let price = Price::cny_raw(rounded as i64);
     if bar.has_price_limit {
-        price.clamp(bar.limit_down, bar.limit_up)
+        Price::cny_raw(price.raw().clamp(bar.limit_down.raw(), bar.limit_up.raw()))
     } else {
         price
     }
@@ -149,8 +156,8 @@ pub fn approximate_target(
     available: i128,
     commission_bps: i128,
     slippage_bps: i128,
-) -> Qty {
-    let desired = (amount / i128::from(bar.open.raw())) as Qty;
+) -> i64 {
+    let desired = (amount / i128::from(bar.open.raw())) as i64;
     let position = held(ctx, bar.symbol);
     if desired <= position {
         return desired;
@@ -167,13 +174,13 @@ pub fn submit_qty(
     ctx: &mut dyn StrategyContext,
     symbol: Symbol,
     side: qsuite_strategy_sdk::Side,
-    qty: Qty,
+    qty: i64,
 ) -> qsuite_strategy_sdk::StrategyResult<()> {
     if qty > 0 {
         ctx.submit_order(&qsuite_strategy_sdk::OrderRequest::new(
             symbol,
             side,
-            qty,
+            Qty::shares(qty),
             OrderType::Market,
         ))?;
     }

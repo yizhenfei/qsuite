@@ -183,8 +183,9 @@ pub(super) fn mask(
     membership: HashMap<SecurityId, Vec<IndexConstituent>>,
 ) -> Result<UniverseMask, DataEngineError> {
     let n = panel.securities.len();
-    let mut mask = Vec::with_capacity(n * panel.dates.len());
-    for (r, &date) in panel.dates.iter().enumerate() {
+    let dates = panel.cn_a_dates();
+    let mut mask = Vec::with_capacity(n * dates.len());
+    for (r, &date) in dates.iter().enumerate() {
         for (i, s) in panel.securities.iter().enumerate() {
             let listed = date >= s.list_date && s.delist_date.is_none_or(|d| date < d);
             let old_enough =
@@ -196,7 +197,7 @@ pub(super) fn mask(
             mask.push(member && panel.trade_status.row(r)[i] == Some(TradeStatus::Trading));
         }
     }
-    Ok(UniverseMask::new(panel.dates.len(), n, mask)?)
+    Ok(UniverseMask::new(dates.len(), n, mask)?)
 }
 
 pub(super) struct Layout {
@@ -276,12 +277,21 @@ impl Layout {
         latest_trade_date: TradeDate,
     ) -> MarketPanel {
         MarketPanel {
+            market: qsuite_core::MarketDomain::CnA,
+            interval: qsuite_core::BarInterval::D1,
+            asset_ids: securities
+                .iter()
+                .map(|s| s.security_id.to_string())
+                .collect(),
             loaded: Default::default(),
-            dates,
+            bar_times: dates
+                .into_iter()
+                .map(qsuite_core::BarTime::from_cn_a_trade_date)
+                .collect(),
             securities,
             calendar_offset,
             eval_start_idx,
-            latest_trade_date,
+            latest_bar_time: qsuite_core::BarTime::from_cn_a_trade_date(latest_trade_date),
             adj_factor: self.column(false, |k| bases[k].adj_factor.clone()),
             trade_status: self.column(false, |k| bases[k].trade_status.clone()),
             risk_status: self.column(false, |k| bases[k].risk_status.clone()),

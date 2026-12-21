@@ -1,6 +1,6 @@
 # QSuite
 
-QSuite 面向沪深 A 股、场内 ETF 与宽基指数研究。用 Web 控制台或远程 `qsuite` 客户端管理研究课题，在同一课题下完成因子挖掘、组合训练和策略回测。
+QSuite 面向沪深 A 股、场内 ETF、宽基指数以及加密货币（币安现货与 U 本位永续合约）双市场研究。用 Web 控制台或远程 `qsuite` 客户端管理研究课题，在同一课题下完成因子挖掘、组合训练和策略回测。
 
 ## 远程研究
 
@@ -55,6 +55,6 @@ QSUITE_BIN_DIR="${CARGO_TARGET_DIR:-target}/debug" scripts/init-dev-home.sh --so
 | --- | --- |
 | 任务与算力 | [总体模型](docs/design/task-compute-model.md) · [Design 01 计量与调度](docs/design/compute-accounting-and-scheduler.md) · [Design 02 快照与等价性](docs/design/snapshot-isolation-and-equivalence.md) · [Design 03 控制面与恢复](docs/design/control-plane-and-recovery.md) |
 | 访问与存储 | [远程 CLI](docs/design/external-repo-cli.md) · [鉴权](docs/design/qsuited-auth.md) · [持久化与备份](docs/design/storage-architecture.md) |
-| 数据 | [历史行情](docs/design/backtest-data.md) · [采集](docs/design/qdata.md) · [Tushare 一期](docs/design/tushare-datasets.md) · [二期](docs/design/tushare-phase2.md) · [交叉对账](docs/design/jq-reconcile.md) |
+| 数据 | [历史行情](docs/design/backtest-data.md) · [采集](docs/design/qdata.md) · [Tushare 一期](docs/design/tushare-datasets.md) · [二期](docs/design/tushare-phase2.md) · [交叉对账](docs/design/jq-reconcile.md) · [加密货币多市场](docs/design/crypto-market.md) |
 | 因子 | [计算](docs/design/factor-compute.md) · [评测](docs/design/factor-eval.md) · [优化](docs/design/factor-optimize.md) · [LightGBM](docs/design/factor-combine.md) · [GRU](docs/design/gru-mining.md) |
-| 策略与研究 | [课题工作流](docs/design/study-workflow.md) · [策略 SDK](docs/design/strategy-sdk.md) · [策略工作台](docs/design/strategy-workbench.md) · [待办](todo.md) |
+| 策略与研究 | [课题工作流](docs/design/study-workflow.md) · [加密货币研究手册](docs/guides/crypto-research.md) · [策略 SDK](docs/design/strategy-sdk.md) · [策略工作台](docs/design/strategy-workbench.md) · [聚宽对账](tools/jq_reconcile/README.md) · [加密对账](tools/crypto_reconcile/README.md) · [待办](todo.md) |

@@ -630,7 +630,7 @@ fn same_day_revision_invalidates_all_four_persistent_hashes() {
         let eval_hash = ctx.base_eval_config_hash(&eval);
         let seed_hash = seed_config_hash(ctx.0, &eval).unwrap();
         let resolved_end = *ctx.eval_dates().last().unwrap();
-        let latest = ctx.panel().latest_trade_date;
+        let latest = ctx.panel().latest_trade_date();
         let gru_hash = gru_cfg
             .spec_hash(&[], &eval, resolved_end, latest, &manifest_id)
             .unwrap();

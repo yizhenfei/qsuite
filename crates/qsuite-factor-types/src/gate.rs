@@ -56,6 +56,22 @@ section! { DedupGateConfig, "dedup_gate",
     replace_max_turnover_ratio: f64 = 1.10 => |v| nonnegative(*v),
 }
 
+section! { TimeSeriesQualityGateConfig, "ts_quality_gate",
+    auto_flip_sign: bool = true,
+    min_net_sharpe: f64 = 1.0 => |v| v.is_finite(),
+    min_profit_factor: f64 = 1.10 => |v| v.is_finite() && *v >= 0.0,
+    min_net_bps_per_turnover: f64 = 1.5 => |v| v.is_finite(),
+    min_positive_subperiod_ratio: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
+    min_active_exposure_ratio: f64 = 0.10 => |v| (0.0..=1.0).contains(v),
+    min_valid_coverage_ratio: f64 = 0.25 => |v| (0.0..=1.0).contains(v),
+    max_drawdown: Option<f64> = None => |v| v.is_none_or(|d| (0.0..=1.0).contains(&d)),
+}
+
+section! { TimeSeriesDedupGateConfig, "ts_dedup_gate",
+    max_corr: f64 = 0.75 => |v| (0.0..=1.0).contains(v),
+    max_buckets: usize = 2048 => |v| *v > 0,
+}
+
 fn nonnegative(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }

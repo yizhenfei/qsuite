@@ -89,6 +89,9 @@ fn result() -> BacktestRunInput {
             drawdown: 0.0,
             position_count: 0,
             turnover_amount: Decimal::ZERO,
+            unrealized_pnl: Decimal::ZERO,
+            margin_used: Decimal::ZERO,
+            cumulative_funding: Decimal::ZERO,
         },
         DailyEquityRow {
             trade_date: end,
@@ -101,9 +104,18 @@ fn result() -> BacktestRunInput {
             drawdown: metrics.max_drawdown,
             position_count: 1,
             turnover_amount: decimal("1000.0000"),
+            unrealized_pnl: Decimal::ZERO,
+            margin_used: Decimal::ZERO,
+            cumulative_funding: Decimal::ZERO,
         },
     ];
     BacktestRunInput {
+        market: "cn_a".into(),
+        bar_interval: "1d".into(),
+        quote_currency: "CNY".into(),
+        max_leverage: Decimal::ONE,
+        total_funding_pnl: Decimal::ZERO,
+        liquidation_count: 0,
         holdings_attribution: None,
         strategy_name: "strategy".into(),
         strategy_version: "1.2.3".into(),
@@ -122,13 +134,15 @@ fn result() -> BacktestRunInput {
             trade_date: end,
             security_id: "510300.SH".into(),
             side: "Buy".into(),
-            qty: 100,
+            qty: Decimal::from(100),
             price: decimal("10.0000"),
             amount: decimal("1000.0000"),
             commission: decimal("5.0000"),
             stamp_duty: Decimal::ZERO,
             transfer_fee: decimal("0.0100"),
             slippage_cost: Decimal::ZERO,
+            liquidity_role: "taker".into(),
+            realized_pnl: None,
         }],
         timing: None,
     }
@@ -397,7 +411,7 @@ fn saves_lists_gets_exports_and_deletes_runs() {
     assert_eq!(
         trades.lines().next(),
         Some(
-            "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost"
+            "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost,liquidity_role,realized_pnl"
         )
     );
     assert!(trades.contains("42,2024-01-03,510300.SH,Buy,100,10.0000,1000.0000,5.0000,0,0.0100,0"));
@@ -447,15 +461,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 9 WHERE namespace = 'backtest' AND version = 8",
+        "UPDATE schema_migrations SET version = 10 WHERE namespace = 'backtest' AND version = 9",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 9,
-            supported: 8
+            found: 10,
+            supported: 9
         })
     ));
 }
@@ -464,6 +478,9 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
     use qsuite_factor_store::*;
     store
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name,
             description: "",
             universe: "all-stock",
@@ -527,11 +544,13 @@ fn backtest_input_round_trips_exactly() {
 }
 
 #[test]
-fn migration_v5_preserves_legacy_runs_and_persists_timing() {
+fn migration_v5_to_v6_preserves_timing_and_supports_fractional_crypto() {
+    use crate::workbench::{CreateStrategyInput, ListStrategiesQuery};
     use qsuite_factor_types::backtest::{BacktestTiming, CacheLookupStatus, FactorSignalTiming};
+
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("legacy_v4.sqlite");
-    // Construct a genuine v4 schema without backtest_runs.timing_json.
+    // Construct a genuine v4 schema without backtest_runs.timing_json or crypto columns.
     {
         let mut conn = Connection::open(&db_path).unwrap();
         sqlite::migrate(&mut conn, "backtest", &BACKTEST_MIGRATIONS[..4]).unwrap();
@@ -539,12 +558,12 @@ fn migration_v5_preserves_legacy_runs_and_persists_timing() {
         let legacy = result();
         conn.execute(
             "INSERT INTO backtest_runs (
-                name, strategy_name, strategy_version, strategy_description, plugin_sha256,
+                id, name, strategy_name, strategy_version, strategy_description, plugin_sha256,
                 start_date, end_date, data_latest_date, benchmark, initial_cash, final_equity,
                 config_json, params_json, metrics_json, created_at, study_id, segment_seq,
                 strategy_id, strategy_build_id, factor_bindings_json
              ) VALUES (
-                'legacy-run', ?1, ?2, ?3, 'sha-legacy', ?4, ?5, ?6, ?7, ?8, ?9,
+                1, 'legacy-run', ?1, ?2, ?3, 'sha-legacy', ?4, ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, '2024-01-04T00:00:00Z', NULL, NULL, NULL, NULL, '[]'
              )",
             rusqlite::params![
@@ -563,18 +582,80 @@ fn migration_v5_preserves_legacy_runs_and_persists_timing() {
             ],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO backtest_trades (id,run_id,order_id,trade_date,security_id,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost)
+             VALUES (1,1,9,'2024-01-02','510300.SH','Buy',100,'3.5','350','5','0','0','0')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Step to v5 first and verify timing_json persists across v5 -> v6.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        sqlite::migrate(&mut conn, "backtest", &BACKTEST_MIGRATIONS[..5]).unwrap();
+        let pre_timing = BacktestTiming {
+            worker_total_ms: 88,
+            factor_signal_ms: 20,
+            market_load_ms: 18,
+            engine_exec_ms: 50,
+            mounted_factor_count: 0,
+            factor_cache_hits: 0,
+            factor_single_flight_waits: 0,
+            market_cache_status: CacheLookupStatus::Miss,
+            factor_details: vec![],
+        };
+        conn.execute(
+            "UPDATE backtest_runs SET timing_json=?1 WHERE id=1",
+            [serde_json::to_string(&pre_timing).unwrap()],
+        )
+        .unwrap();
     }
 
     let store = BacktestStore::open_cli(&db_path).unwrap();
     let legacy = store.get_run("legacy-run").unwrap();
-    assert_eq!(legacy.summary.timing, None);
+    assert_eq!(legacy.summary.market, "cn_a");
+    assert_eq!(legacy.summary.quote_currency, "CNY");
+    assert_eq!(legacy.summary.timing.as_ref().unwrap().worker_total_ms, 88);
+    assert_eq!(legacy.trades[0].qty, "100");
+    assert_eq!(legacy.trades[0].liquidity_role, "taker");
+    assert_eq!(legacy.trades[0].realized_pnl, None);
     let export_dir = dir.path().join("export-legacy");
     let exported = store.export_run("legacy-run", &export_dir).unwrap();
-    assert_eq!(exported.timing, None);
+    assert_eq!(exported.timing.as_ref().unwrap().worker_total_ms, 88);
+
+    // Save a fractional crypto trade and verify lossless roundtrip.
+    let mut crypto = result();
+    crypto.market = "crypto".into();
+    crypto.bar_interval = "1h".into();
+    crypto.quote_currency = "USDT".into();
+    crypto.max_leverage = Decimal::from(3);
+    crypto.total_funding_pnl = decimal("-12.34");
+    crypto.liquidation_count = 1;
+    crypto.trades[0].security_id = "BTCUSDT-PERP.BINANCE".into();
+    crypto.trades[0].qty = decimal("0.0125");
+    crypto.trades[0].liquidity_role = "maker".into();
+    crypto.trades[0].realized_pnl = Some(decimal("42.50"));
+    crypto.equity_curve[1].unrealized_pnl = decimal("15.00");
+    crypto.equity_curve[1].margin_used = decimal("250.00");
+    crypto.equity_curve[1].cumulative_funding = decimal("-12.34");
+    let saved = store.save_run(Some("btc_run"), "hash", crypto).unwrap();
+    assert_eq!(saved.market, "crypto");
+    assert_eq!(saved.bar_interval, "1h");
+    assert_eq!(saved.quote_currency, "USDT");
+    assert_eq!(saved.max_leverage, "3");
+    assert_eq!(saved.total_funding_pnl, "-12.34");
+    assert_eq!(saved.liquidation_count, 1);
+    let loaded = store.get_run(&saved.id.to_string()).unwrap();
+    assert_eq!(loaded.trades[0].qty, "0.0125");
+    assert_eq!(loaded.trades[0].liquidity_role, "maker");
+    assert_eq!(loaded.trades[0].realized_pnl.as_deref(), Some("42.50"));
+    assert_eq!(loaded.equity_curve[1].margin_used, decimal("250.00"));
 
     // Create a strategy/build + running backtest_task and persist timing in a single tx.
     let strat = store
         .create_strategy(&CreateStrategyInput {
+            market: "cn_a".into(),
             name: "s".into(),
             description: "d".into(),
             factor_slots: vec![],
@@ -582,6 +663,23 @@ fn migration_v5_preserves_legacy_runs_and_persists_timing() {
             source_code: "code".into(),
         })
         .unwrap();
+    store
+        .create_strategy(&CreateStrategyInput {
+            market: "crypto".into(),
+            name: "c_strat".into(),
+            source_code: "fn c(){}".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let crypto_strats = store
+        .list_strategies(&ListStrategiesQuery {
+            market: Some("crypto".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(crypto_strats.total, 1);
+    assert_eq!(crypto_strats.items[0].name, "c_strat");
+
     let build = store
         .record_strategy_build_success(
             strat.strategy.id,

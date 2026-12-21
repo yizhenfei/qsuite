@@ -351,8 +351,9 @@ impl KernelSession<'_> {
                         sim_context: None,
                     })?;
                     let target_first = if extend_for_ema {
-                        let idx = view.panel_view().dates.partition_point(|&d| d < start);
-                        view.panel_view().dates.get(idx.saturating_sub(1)).copied()
+                        let dates = view.panel_view().cn_a_dates();
+                        let idx = dates.partition_point(|&d| d < start);
+                        dates.get(idx.saturating_sub(1)).copied()
                     } else {
                         None
                     };

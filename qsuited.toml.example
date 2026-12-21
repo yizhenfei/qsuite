@@ -73,6 +73,10 @@ idle_timeout_secs = 300
 # [lightgbm]
 # library_path = "/usr/local/lib/lib_lightgbm.so"
 
+# 可选：加密货币行情采集配置（宿主机开启 Mihomo TUN 透明分流 binance.vision / binance.com，应用层零代理参数）
+# [crypto]
+# symbols = ["BTCUSDT"]
+
 [llm.api_keys]
 # deepseek = "sk-deepseek-..."
 # kimi = "sk-..."

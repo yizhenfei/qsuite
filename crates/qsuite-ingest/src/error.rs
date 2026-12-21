@@ -32,6 +32,7 @@ pub enum IngestError {
         key: String,
         detail: String,
     },
+    Config(String),
 }
 
 impl fmt::Display for IngestError {
@@ -57,6 +58,7 @@ impl fmt::Display for IngestError {
             } => {
                 write!(f, "quorum failed for {entity}[{key}]: {detail}")
             }
+            Self::Config(msg) => write!(f, "config error: {msg}"),
         }
     }
 }

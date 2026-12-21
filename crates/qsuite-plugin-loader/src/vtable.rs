@@ -1,7 +1,8 @@
 use qsuite_strategy_sdk::{
-    AccountView, AdjustMode, BarView, DATE_NONE, DateInt, FactorView, FillView, HistoryBar,
-    IndexBarView, IndustryView, LogLevel, OrderId, OrderRequest, OrderView, PositionView,
-    SecurityFilter, SecurityInfoView, ShareCapitalView, StrategyContext, Symbol, TradingPhase,
+    AccountView, AdjustMode, BarIntervalView, BarView, CryptoQuoteView, DATE_NONE, DateInt,
+    FactorView, FillView, HistoryBar, IndexBarView, IndustryView, LogLevel, OrderId, OrderRequest,
+    OrderView, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView, StrategyContext,
+    Symbol, TradingPhase,
     ffi::{FfiErrorOut, FfiSlice, FfiStr, HostContextHandle, HostVTable},
 };
 use std::ffi::c_void;
@@ -67,6 +68,8 @@ macro_rules! host_queries {
 
 host_queries! {
     current_date() -> value DateInt;
+    current_time_ms() -> value i64;
+    bar_interval() -> value BarIntervalView;
     trading_phase() -> value TradingPhase;
     trade_day_index() -> value usize;
     prev_trade_date(offset: usize) -> date DateInt;
@@ -84,6 +87,7 @@ host_queries! {
     bar(symbol: Symbol) -> optional BarView;
     all_bars(filter: &SecurityFilter) -> slice BarView;
     history(symbol: Symbol, count: usize, adj: AdjustMode) -> slice HistoryBar;
+    crypto_quote(symbol: Symbol) -> optional CryptoQuoteView;
     index_bar(index_id: Symbol) -> optional IndexBarView;
     index_history(index_id: Symbol, count: usize) -> slice IndexBarView;
 

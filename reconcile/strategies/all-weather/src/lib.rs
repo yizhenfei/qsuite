@@ -206,7 +206,9 @@ impl Strategy for AllWeather {
                 continue;
             };
             let pos = ctx.position(symbol);
-            let current = pos.map_or(0, |pos| value(pos.total_qty, bar.open));
+            let current = pos.map_or(0, |pos| {
+                value(jq_strategy_common::whole(pos.total_qty), bar.open)
+            });
             let diff = target - current;
             if diff.abs() < value(100, bar.open)
                 || (self.initialized && (diff.abs() < MIN_TRADE || diff.abs() * 200 < equity))

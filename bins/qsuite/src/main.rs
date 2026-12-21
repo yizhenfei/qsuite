@@ -41,7 +41,10 @@ enum Command {
     },
     #[command(subcommand)]
     Auth(Auth),
-    Capabilities,
+    Capabilities {
+        #[arg(long)]
+        market: Option<String>,
+    },
     Universes,
     Benchmarks,
     #[command(subcommand)]
@@ -164,7 +167,9 @@ fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool)> {
     let v = match cli.command {
         Command::Init { no_sdk, force } => project::init(&c, no_sdk, force),
         Command::Auth(Auth::Whoami) => c.get("auth/me"),
-        Command::Capabilities => c.get("capabilities"),
+        Command::Capabilities { market } => {
+            c.get(&query("capabilities", json!({ "market": market })))
+        }
         Command::Universes => c.get("mining/universes"),
         Command::Benchmarks => c.get("mining/benchmarks"),
         Command::Sdk(Sdk::Sync { dir }) => project::sync(&c, dir.as_deref().unwrap_or(&c.cfg.sdk)),

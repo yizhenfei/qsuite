@@ -5,6 +5,8 @@ pub enum Factor {
         file: PathBuf,
         #[arg(long)]
         param: Vec<String>,
+        #[arg(long)]
+        market: Option<String>,
     },
     Create {
         file: PathBuf,
@@ -149,9 +151,18 @@ fn study_id(c: &Client) -> Result<Option<i64>> {
 impl Factor {
     pub fn run(self, c: &Client, raw: bool) -> Result<Value> {
         match self {
-            Self::Check { file, param } => c.post(
+            Self::Check {
+                file,
+                param,
+                market,
+            } => c.post(
                 "factors/check",
-                json!({"toml":input(file)?,"params":pairs(param)?}),
+                compact(json!({
+                    "toml": input(file)?,
+                    "params": pairs(param)?,
+                    "market": market,
+                    "study": c.cfg.study
+                })),
             ),
             Self::Create {
                 file,
@@ -457,6 +468,8 @@ pub enum SeedRuns {
 pub enum Study {
     List {
         #[arg(long)]
+        market: Option<String>,
+        #[arg(long)]
         q: Option<String>,
         #[arg(long)]
         status: Option<String>,
@@ -471,14 +484,20 @@ pub enum Study {
         target: Option<String>,
     },
     Create {
+        #[arg(long, default_value = "cn_a")]
+        market: String,
+        #[arg(long)]
+        bar_interval: Option<String>,
+        #[arg(long)]
+        fee_bps: Option<f64>,
         #[arg(long)]
         name: String,
         #[arg(long)]
         template: String,
         #[arg(long)]
         universe: String,
-        #[arg(long, default_value = "market")]
-        neutralize: String,
+        #[arg(long)]
+        neutralize: Option<String>,
         #[arg(long, value_name = "START:END", required = true)]
         segment: Vec<String>,
         #[arg(long)]
@@ -526,6 +545,7 @@ impl Study {
     pub fn run(self, c: &Client) -> Result<Value> {
         match self {
             Self::List {
+                market,
                 q,
                 status,
                 universe,
@@ -534,6 +554,7 @@ impl Study {
             } => c.get(&query(
                 "studies",
                 json!({
+                    "market": market,
                     "q": q,
                     "status": status,
                     "universe": universe,
@@ -605,6 +626,9 @@ impl Study {
                 }
             }
             Self::Create {
+                market,
+                bar_interval,
+                fee_bps,
                 name,
                 template,
                 universe,
@@ -646,6 +670,9 @@ impl Study {
                     }));
                 }
                 let body = json!({
+                    "market": market,
+                    "bar_interval": bar_interval,
+                    "fee_bps": fee_bps,
                     "name": name,
                     "description": description,
                     "set_default": set_default,

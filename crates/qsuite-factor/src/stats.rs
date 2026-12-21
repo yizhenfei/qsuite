@@ -275,14 +275,20 @@ mod tests {
             ),
         );
         let panel = MarketPanel {
+            market: qsuite_core::MarketDomain::CnA,
+            interval: qsuite_core::BarInterval::D1,
             calendar_offset: 0,
             loaded: LoadedColumns {
                 numeric,
                 boolean: HashMap::new(),
             },
-            dates: vec![d0, d1],
+            bar_times: vec![
+                qsuite_core::BarTime::from_cn_a_trade_date(d0),
+                qsuite_core::BarTime::from_cn_a_trade_date(d1),
+            ],
             eval_start_idx: 0,
-            latest_trade_date: d1,
+            latest_bar_time: qsuite_core::BarTime::from_cn_a_trade_date(d1),
+            asset_ids: Vec::new(),
             securities,
             adj_factor: ColumnBuffer::contiguous(vec![1.0; 2 * n], n),
             trade_status: ColumnBuffer::contiguous(

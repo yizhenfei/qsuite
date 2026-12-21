@@ -187,6 +187,32 @@ impl GruModel {
         Err(GruError::Data("empty GRU model".into()))
     }
 
+    /// Runs a single contiguous trajectory `[1, L, F]` strictly causally and returns `[L]`.
+    pub(crate) fn forward_trajectory(
+        &self,
+        input: &Tensor,
+        mut rng: Option<&mut ChaCha8Rng>,
+    ) -> Result<Tensor, GruError> {
+        let mut sequence = input.clone();
+        for (index, layer) in self.layers.iter().enumerate() {
+            let states = layer.seq(&sequence)?;
+            if states.is_empty() {
+                return Err(GruError::Data("empty GRU sequence".into()));
+            }
+            let hidden: Vec<_> = states.iter().map(|state| state.h()).collect();
+            if index + 1 == self.layers.len() {
+                let mut all = Tensor::cat(&hidden, 0)?;
+                if let Some(norm) = &self.norm {
+                    all = norm.forward(&all)?;
+                }
+                let all = self.apply_dropout(all, rng.as_deref_mut())?;
+                return Ok(self.output.forward(&all)?.squeeze(1)?);
+            }
+            sequence = self.apply_dropout(Tensor::stack(&hidden, 1)?, rng.as_deref_mut())?;
+        }
+        Err(GruError::Data("empty GRU model".into()))
+    }
+
     fn apply_dropout(
         &self,
         tensor: Tensor,
@@ -211,6 +237,16 @@ impl GruModel {
 
     pub(crate) fn variables(&self) -> Vec<Var> {
         self.weights.values().cloned().collect()
+    }
+}
+
+pub(crate) fn activate_positions(
+    logits: &Tensor,
+    mode: qsuite_eval::TimeSeriesPositionMode,
+) -> Result<Tensor, GruError> {
+    match mode {
+        qsuite_eval::TimeSeriesPositionMode::LongShort => Ok(logits.tanh()?),
+        qsuite_eval::TimeSeriesPositionMode::LongOnly => Ok(candle_nn::ops::sigmoid(logits)?),
     }
 }
 

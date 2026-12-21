@@ -553,6 +553,9 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
     let factors = manager.factor_store();
     let study = factors
         .create_study(qsuite_factor_store::CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "matrix",
             description: "",
             universe: "000905.SH",

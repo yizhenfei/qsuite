@@ -252,4 +252,169 @@ pub fn should_persist_correlated_reserve(
 ) -> bool {
     corr.is_finite() && corr < INGRESS_CLONE_CORR_CUTOFF && passes_panel_health(health)
 }
+
+/// Gate 1 failure codes for crypto / CTA time-series factor evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeSeriesQualityFailure {
+    Bankrupted,
+    LowValidCoverage,
+    LowActiveExposure,
+    LowNetSharpe,
+    LowProfitFactor,
+    LowNetBpsPerTurnover,
+    UnstableSubperiods,
+    ExcessiveDrawdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeSeriesQualityVerdict {
+    pub passed: bool,
+    pub failures: Vec<TimeSeriesQualityFailure>,
+}
+
+pub fn evaluate_time_series_quality_gate(
+    report: &qsuite_eval::TimeSeriesEvalReport,
+    cfg: &TimeSeriesQualityGateConfig,
+) -> TimeSeriesQualityVerdict {
+    let m = &report.metrics;
+    let mut failures = Vec::new();
+    if m.bankrupted {
+        failures.push(TimeSeriesQualityFailure::Bankrupted);
+    }
+    if !m.valid_coverage_ratio.is_finite() || m.valid_coverage_ratio < cfg.min_valid_coverage_ratio
+    {
+        failures.push(TimeSeriesQualityFailure::LowValidCoverage);
+    }
+    if !m.active_exposure_ratio.is_finite()
+        || m.active_exposure_ratio < cfg.min_active_exposure_ratio
+    {
+        failures.push(TimeSeriesQualityFailure::LowActiveExposure);
+    }
+    if !at_least(m.net_sharpe, cfg.min_net_sharpe) {
+        failures.push(TimeSeriesQualityFailure::LowNetSharpe);
+    }
+    if !at_least(m.profit_factor, cfg.min_profit_factor) {
+        failures.push(TimeSeriesQualityFailure::LowProfitFactor);
+    }
+    if !at_least(m.net_bps_per_turnover, cfg.min_net_bps_per_turnover) {
+        failures.push(TimeSeriesQualityFailure::LowNetBpsPerTurnover);
+    }
+    if !m.positive_subperiod_ratio.is_finite()
+        || m.positive_subperiod_ratio < cfg.min_positive_subperiod_ratio
+    {
+        failures.push(TimeSeriesQualityFailure::UnstableSubperiods);
+    }
+    if let Some(max_dd) = cfg.max_drawdown
+        && (!m.max_drawdown.is_finite() || m.max_drawdown > max_dd)
+    {
+        failures.push(TimeSeriesQualityFailure::ExcessiveDrawdown);
+    }
+    TimeSeriesQualityVerdict {
+        passed: failures.is_empty(),
+        failures,
+    }
+}
+
+pub fn should_flip_time_series_sign(
+    report: &qsuite_eval::TimeSeriesEvalReport,
+    cfg: &TimeSeriesQualityGateConfig,
+) -> bool {
+    cfg.auto_flip_sign
+        && report
+            .metrics
+            .net_sharpe
+            .is_some_and(|s| s.is_finite() && s <= -cfg.min_net_sharpe)
+}
+
+pub fn passes_time_series_dedup(
+    abs_pos_corr: f64,
+    pnl_corr: f64,
+    cfg: &TimeSeriesDedupGateConfig,
+) -> bool {
+    abs_pos_corr.is_finite() && pnl_corr.is_finite() && abs_pos_corr.max(pnl_corr) <= cfg.max_corr
+}
+
 pub use qsuite_factor_types::gate::*;
+
+#[cfg(test)]
+mod ts_gate_tests {
+    use super::*;
+    use qsuite_eval::{TimeSeriesEvalMetrics, TimeSeriesEvalReport, TimeSeriesPositionMode};
+
+    fn sample_report(net_sharpe: Option<f64>) -> TimeSeriesEvalReport {
+        TimeSeriesEvalReport {
+            expr_hash: "h".into(),
+            eval_config_hash: "c".into(),
+            interval: "1h".into(),
+            instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+            position_mode: TimeSeriesPositionMode::LongShort,
+            fee_bps: 5.0,
+            start_time_ms: 0,
+            end_time_ms: 3_600_000,
+            data_cutoff_time_ms: 3_600_000,
+            metrics: TimeSeriesEvalMetrics {
+                bars: 1000,
+                days: 41.6,
+                total_net_return: 0.25,
+                total_gross_return: 0.30,
+                total_funding_drag: 0.01,
+                total_fee_drag: 0.04,
+                ann_net_return: 0.80,
+                net_sharpe,
+                gross_sharpe: Some(1.6),
+                net_sortino: Some(1.8),
+                net_calmar: Some(4.0),
+                max_drawdown: 0.15,
+                max_dd_duration_days: 5.0,
+                profit_factor: Some(1.35),
+                net_bps_per_turnover: Some(4.0),
+                daily_turnover: 0.5,
+                long_net_sharpe: Some(0.9),
+                long_net_return: 0.15,
+                short_net_sharpe: Some(0.6),
+                short_net_return: 0.10,
+                benchmark_net_return: 0.10,
+                excess_vs_hodl: 0.15,
+                positive_subperiod_ratio: 0.75,
+                worst_subperiod_sharpe: Some(0.1),
+                active_exposure_ratio: 0.5,
+                valid_coverage_ratio: 1.0,
+                first_valid_time_ms: Some(0),
+                signal_half_life_bars: Some(12.0),
+                bankrupted: false,
+                bankruptcy_time_ms: None,
+            },
+            subperiods: vec![],
+            daily_curve: vec![],
+        }
+    }
+
+    #[test]
+    fn ts_quality_flip_and_dedup_gates() {
+        let cfg = TimeSeriesQualityGateConfig::default();
+        assert!(evaluate_time_series_quality_gate(&sample_report(Some(1.4)), &cfg).passed);
+
+        let mut bad = sample_report(Some(-1.2));
+        bad.metrics.profit_factor = Some(0.9);
+        bad.metrics.net_bps_per_turnover = Some(0.5);
+        bad.metrics.positive_subperiod_ratio = 0.25;
+        bad.metrics.active_exposure_ratio = 0.05;
+        bad.metrics.valid_coverage_ratio = 0.10;
+        bad.metrics.bankrupted = true;
+        let v = evaluate_time_series_quality_gate(&bad, &cfg);
+        assert!(!v.passed);
+        assert!(v.failures.contains(&TimeSeriesQualityFailure::Bankrupted));
+        assert!(v.failures.contains(&TimeSeriesQualityFailure::LowNetSharpe));
+        assert!(
+            v.failures
+                .contains(&TimeSeriesQualityFailure::LowProfitFactor)
+        );
+        assert!(should_flip_time_series_sign(&bad, &cfg));
+
+        let dcfg = TimeSeriesDedupGateConfig::default();
+        assert!(passes_time_series_dedup(0.4, 0.75, &dcfg));
+        assert!(!passes_time_series_dedup(0.8, 0.2, &dcfg));
+        assert!(!passes_time_series_dedup(0.1, 0.76, &dcfg));
+    }
+}

@@ -46,4 +46,12 @@ pub use market::*;
 pub mod industry;
 pub use industry::*;
 
+pub mod crypto;
+pub use crypto::{
+    BINANCE_FAPI_HOST, BINANCE_MIN_INTERVAL_MS, BINANCE_SPOT_API_HOST, BINANCE_VISION_HOST,
+    CryptoBuildReport, CryptoFetchOptions, CryptoFetchReport, RawFundingRow, RawKlineRow,
+    RawMetricsRow, build_crypto_snapshot, fetch_crypto_raw, normalize_binance_ts_ms,
+    normalize_funding_time_ms, verify_vision_checksum,
+};
+
 pub use market::{BAOSTOCK_MAX_CONCURRENCY, BaoStockPool};

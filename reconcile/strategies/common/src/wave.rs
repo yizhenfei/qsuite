@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use qsuite_strategy_sdk::{
-    AdjustMode, BarView, HistoryBar, OrderId, Qty, Side, Strategy, StrategyContext, StrategyMeta,
+    AdjustMode, BarView, HistoryBar, OrderId, Side, Strategy, StrategyContext, StrategyMeta,
     StrategyResult, Symbol, TradeStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
@@ -97,7 +97,7 @@ impl Indicators {
             let pullback = self.low(p + 1, t);
             let volume: i128 = self.bars[p + 1..t]
                 .iter()
-                .map(|bar| i128::from(bar.volume))
+                .map(|bar| i128::from(crate::whole(bar.volume)))
                 .sum();
             let above = (p..=t).filter(|&i| self.close(i) >= n[i]).count();
             if advance >= d(2) * a[p]
@@ -106,7 +106,8 @@ impl Indicators {
                 && (p + 1..t)
                     .all(|i| self.close(i) <= peak && self.close(i) - n[i] >= -D::new(6, 1) * a[i])
                 && above * 10 >= (t - p + 1) * 7
-                && i128::from(self.bars[t].volume) * (t - p - 1) as i128 * 10 >= volume * 9
+                && i128::from(crate::whole(self.bars[t].volume)) * (t - p - 1) as i128 * 10
+                    >= volume * 9
             {
                 best = best.max(Some((peak, p, pullback, advance / a[p])));
             }
@@ -118,19 +119,22 @@ impl Indicators {
         let t = self.bars.len() - 1;
         let previous = &self.bars[t - 20..t];
         let high = previous.iter().map(|bar| bar.high.raw()).max().unwrap();
-        let volume: i128 = previous.iter().map(|bar| i128::from(bar.volume)).sum();
+        let volume: i128 = previous
+            .iter()
+            .map(|bar| i128::from(crate::whole(bar.volume)))
+            .sum();
         self.bars[t].close.raw() > high
             && self.close(t) > self.ma60[t]
             && (self.ma60[t] >= self.ma60[t - 5]
                 || volume <= 0
-                || i128::from(self.bars[t].volume) * 40 >= 3 * volume)
+                || i128::from(crate::whole(self.bars[t].volume)) * 40 >= 3 * volume)
     }
 }
 
 struct Batch {
     held_bars: usize,
     fill_ratio: D,
-    qty: Qty,
+    qty: i64,
     gross: D,
 }
 
@@ -345,7 +349,7 @@ impl<const BROAD: bool> Strategy for Wave<BROAD> {
                         || row.close.raw() <= 0
                         || row.high.raw() <= 0
                         || row.low.raw() <= 0
-                        || row.volume < 0
+                        || crate::whole(row.volume) < 0
                 })
             {
                 continue;
@@ -363,11 +367,12 @@ impl<const BROAD: bool> Strategy for Wave<BROAD> {
                 if exit {
                     state.exiting = true;
                     let pos = ctx.position(symbol).unwrap();
-                    submit_qty(ctx, symbol, Side::Sell, pos.sellable_qty)?;
-                    if pos.sellable_qty > 0 {
-                        let gross = value(pos.sellable_qty, execution_price(ctx, bar, false, 5));
+                    let sq = crate::whole(pos.sellable_qty);
+                    submit_qty(ctx, symbol, Side::Sell, sq)?;
+                    if sq > 0 {
+                        let gross = value(sq, execution_price(ctx, bar, false, 5));
                         available += gross - commission(gross, 2);
-                        if pos.sellable_qty == pos.total_qty {
+                        if sq == crate::whole(pos.total_qty) {
                             occupied -= 1;
                         }
                     }
@@ -422,7 +427,7 @@ impl<const BROAD: bool> Strategy for Wave<BROAD> {
                 state.batches.push(Batch {
                     held_bars: 0,
                     fill_ratio: d(fill.price.raw()) / d(entry.bar.open.raw()),
-                    qty: fill.qty,
+                    qty: crate::whole(fill.qty),
                     gross: d(fill.amount.raw()),
                 });
                 state.cost += i128::from(fill.amount.raw()) + i128::from(fill.commission.raw());

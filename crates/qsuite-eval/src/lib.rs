@@ -16,6 +16,7 @@ mod metrics;
 pub use health::SignalHealthSummary;
 mod research;
 mod sim;
+pub mod time_series;
 mod timing;
 mod universe;
 
@@ -23,6 +24,12 @@ pub use config::*;
 pub use dedup::*;
 pub use metrics::{
     IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
+};
+pub use time_series::{
+    TimeSeriesDailyRow, TimeSeriesEvalConfig, TimeSeriesEvalMetrics, TimeSeriesEvalReport,
+    TimeSeriesFingerprint, TimeSeriesPositionMode, TimeSeriesSubperiodMetric,
+    build_time_series_fingerprint, evaluate_time_series_factor, evaluate_time_series_on_view,
+    evaluate_time_series_positions, map_signals_to_positions, time_series_fingerprint_similarity,
 };
 
 use qsuite_data_engine::DataEngine;

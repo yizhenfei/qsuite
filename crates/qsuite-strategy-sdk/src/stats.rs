@@ -76,15 +76,27 @@ pub fn avg_amount(bars: &[HistoryBar], window: usize) -> Option<Money> {
     if window == 0 || window > bars.len() {
         return None;
     }
-    let mut amounts = bars
-        .iter()
-        .rev()
-        .filter(|bar| bar.trade_status == TradeStatus::Trading && bar.amount.raw() >= 0)
-        .map(|bar| i128::from(bar.amount.raw()));
-    let sum = (0..window).try_fold(0_i128, |sum, _| sum.checked_add(amounts.next()?))?;
+    let mut currency_scale = None;
+    let mut sum = 0_i128;
+    let mut amounts = bars.iter().rev().filter(|bar| {
+        bar.trade_status == TradeStatus::Trading && !bar.amount.is_none() && bar.amount.raw() >= 0
+    });
+    for _ in 0..window {
+        let bar = amounts.next()?;
+        let cs = (bar.amount.currency, bar.amount.scale);
+        match currency_scale {
+            None => currency_scale = Some(cs),
+            Some(prev) if prev != cs => return None,
+            Some(_) => {}
+        }
+        sum = sum.checked_add(i128::from(bar.amount.raw()))?;
+    }
+    let (currency, scale) = currency_scale?;
     let count = window as i128;
     let rounded = sum.checked_add(count / 2)? / count;
-    i64::try_from(rounded).ok().map(Money::from_raw)
+    i64::try_from(rounded)
+        .ok()
+        .map(|raw| Money::from_raw(raw, currency, scale))
 }
 
 /// 有效收盘相对截至当日最高有效收盘的回撤，首项为零，下跌为负。
@@ -275,20 +287,21 @@ pub fn shrunk_cov(matrix: &[impl AsRef<[f64]>], alpha: f64) -> Option<Vec<Vec<f6
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DATE_NONE, MONEY_NONE, PRICE_NONE, Symbol};
+    use crate::{DATE_NONE, MONEY_NONE, PRICE_NONE, Qty, Symbol};
 
     fn bar(date: i32, close: i64) -> HistoryBar {
         HistoryBar {
             trade_date: DateInt(date),
-            pre_close: Price(100),
-            open: Price(100),
-            high: Price(100.max(close)),
-            low: Price(100.min(close)),
-            close: Price(close),
-            volume: 1,
-            amount: Money(10 + i64::from(date)),
+            time_ms: 0,
+            pre_close: Price::cny_raw(100),
+            open: Price::cny_raw(100),
+            high: Price::cny_raw(100.max(close)),
+            low: Price::cny_raw(100.min(close)),
+            close: Price::cny_raw(close),
+            volume: Qty::shares(1),
+            amount: Money::cny_raw(10 + i64::from(date)),
             trade_status: TradeStatus::Trading,
-            unit_nav: Price(PRICE_NONE),
+            unit_nav: Price::cny_raw(PRICE_NONE),
         }
     }
 
@@ -296,13 +309,13 @@ mod tests {
         IndexBarView {
             symbol: Symbol::from_str("000300.SH"),
             trade_date: DateInt(date),
-            pre_close: Price(200),
-            open: Price(200),
-            high: Price(200.max(close)),
-            low: Price(200.min(close)),
-            close: Price(close),
-            volume: 1,
-            amount: Money(100),
+            pre_close: Price::cny_raw(200),
+            open: Price::cny_raw(200),
+            high: Price::cny_raw(200.max(close)),
+            low: Price::cny_raw(200.min(close)),
+            close: Price::cny_raw(close),
+            volume: Qty::shares(1),
+            amount: Money::cny_raw(100),
         }
     }
 
@@ -346,7 +359,7 @@ mod tests {
         assert!(
             valid_returns(
                 &[HistoryBar {
-                    pre_close: Price(0),
+                    pre_close: Price::cny_raw(0),
                     ..bar(1, 10)
                 }],
                 1
@@ -364,30 +377,33 @@ mod tests {
             bar(1, 10),
             HistoryBar {
                 trade_status: TradeStatus::Suspended,
-                amount: Money(999),
+                amount: Money::cny_raw(999),
                 ..bar(2, 500)
             },
             HistoryBar {
-                amount: Money(12),
+                amount: Money::cny_raw(12),
                 ..bar(3, 8)
             },
             HistoryBar {
-                amount: Money(13),
+                amount: Money::cny_raw(13),
                 ..bar(4, 12)
             },
             HistoryBar {
-                amount: Money(MONEY_NONE),
+                amount: Money::cny_raw(MONEY_NONE),
                 ..bar(5, 0)
             },
         ];
-        assert_eq!(avg_amount(&bars, 2), Some(Money(13)));
+        assert_eq!(avg_amount(&bars, 2), Some(Money::cny_raw(13)));
         assert_eq!(avg_amount(&bars, 4), None);
         assert_eq!(avg_amount(&bars, 0), None);
         let large = |d| HistoryBar {
-            amount: Money(i64::MAX),
+            amount: Money::cny_raw(i64::MAX),
             ..bar(d, 100)
         };
-        assert_eq!(avg_amount(&[large(1), large(2)], 2), Some(Money(i64::MAX)));
+        assert_eq!(
+            avg_amount(&[large(1), large(2)], 2),
+            Some(Money::cny_raw(i64::MAX))
+        );
         let drawdown = rolling_drawdown(&bars).unwrap();
         assert_eq!(drawdown.len(), 3);
         near(drawdown[0], 0.0);

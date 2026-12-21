@@ -13,15 +13,15 @@ use qsuite_core::{
 };
 use qsuite_store::{DataStore, StoreError};
 use qsuite_strategy_sdk::{
-    AdjustMode, BarView, Board, DATE_NONE, DateInt, Exchange, FeeType, HistoryBar, IndexBarView,
-    IndustryView, MONEY_NONE, Money, PRICE_NONE, Price, QTY_NONE, RiskStatus, SecurityFilter,
-    SecurityInfoView, SecurityType, SettlementCycle, ShareCapitalView, Symbol, TradeStatus,
-    TradingPhase,
+    AdjustMode, BarIntervalView, BarView, Board, CryptoQuoteView, Currency, DATE_NONE, DateInt,
+    Exchange, FeeType, HistoryBar, IndexBarView, IndustryView, Money, Price, Qty, RiskStatus,
+    SecurityFilter, SecurityInfoView, SecurityType, SettlementCycle, ShareCapitalView, Symbol,
+    TradeStatus, TradingPhase,
 };
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 
-use crate::{BacktestError, config::validate_dates, date_int, symbol};
+use crate::{BacktestError, config::validate_dates, date_int, date_time_ms, symbol};
 
 const UNIT_FACTOR: i64 = 10_i64.pow(ADJ_FACTOR_SCALE);
 const FLAG_HAS_PRICE_LIMIT: u8 = 1 << 0;
@@ -148,11 +148,11 @@ impl SecurityBase {
             high: Decimal::new(bar.high.raw(), PRICE_SCALE),
             low: Decimal::new(bar.low.raw(), PRICE_SCALE),
             close: Decimal::new(bar.close.raw(), PRICE_SCALE),
-            volume: bar.volume,
+            volume: bar.volume.raw(),
             amount: Decimal::new(bar.amount.raw(), PRICE_SCALE),
             trade_status: match bar.trade_status {
                 TradeStatus::Trading => core::TradeStatus::Trading,
-                TradeStatus::Suspended => core::TradeStatus::Suspended,
+                TradeStatus::Suspended | TradeStatus::Halted => core::TradeStatus::Suspended,
             },
             risk_status: unpack_core_risk_status(flags),
             has_price_limit: unpack_has_price_limit(flags),
@@ -313,7 +313,7 @@ impl MarketSnapshotBase {
                         && let Some(index) = builder.row_on(row.trade_date)
                     {
                         builder.history[index].unit_nav =
-                            Price(to_scaled_i64(row.unit_nav, PRICE_SCALE)?);
+                            Price::cny_raw(to_scaled_i64(row.unit_nav, PRICE_SCALE)?);
                     }
                 }
             }
@@ -784,6 +784,18 @@ impl MarketView {
         self.base.latest_date
     }
 
+    pub fn current_time_ms(&self) -> i64 {
+        date_time_ms(self.date())
+    }
+
+    pub fn bar_interval(&self) -> BarIntervalView {
+        BarIntervalView::D1
+    }
+
+    pub fn crypto_quote(&self, _sym: Symbol) -> Option<CryptoQuoteView> {
+        None
+    }
+
     pub fn security_info(&self, sym: Symbol) -> Option<SecurityInfoView> {
         let info = self.security_info_core(sym)?;
         let date = self.date();
@@ -804,14 +816,15 @@ impl MarketView {
                 core::Board::Etf => Board::Etf,
                 core::Board::Index => Board::Index,
             },
+            quote_currency: Currency::Cny,
             list_date: date_int(info.list_date),
             delist_date: info
                 .delist_date
                 .filter(|&end| end <= date)
                 .map_or(DateInt(DATE_NONE), date_int),
-            tick_size: Price(to_scaled_i64(info.tick_size?, PRICE_SCALE).ok()?),
-            min_order_qty: i64::from(info.min_order_qty?),
-            order_qty_step: i64::from(info.order_qty_step?),
+            tick_size: Price::cny_raw(to_scaled_i64(info.tick_size?, PRICE_SCALE).ok()?),
+            min_order_qty: Qty::shares(i64::from(info.min_order_qty?)),
+            order_qty_step: Qty::shares(i64::from(info.order_qty_step?)),
             settlement_cycle: match info.settlement_cycle? {
                 core::SettlementCycle::TPlus0 => SettlementCycle::T0,
                 core::SettlementCycle::TPlus1 => SettlementCycle::T1,
@@ -932,8 +945,8 @@ impl MarketView {
         let close = bar.and_then(|bar| bar.close_opt());
         Some(ShareCapitalView {
             symbol: sym,
-            total_shares: row.total_shares,
-            circulating_shares: row.circulating_shares,
+            total_shares: Qty::shares(row.total_shares),
+            circulating_shares: Qty::shares(row.circulating_shares),
             total_market_cap: market_cap(close, row.total_shares),
             circulating_market_cap: market_cap(
                 close.filter(|_| {
@@ -1034,14 +1047,14 @@ impl MarketView {
             .ok()?;
         let mut bar = bars[row];
         if self.phase == TradingPhase::BeforeTrading {
-            bar.open = Price(PRICE_NONE);
+            bar.open = Price::NONE;
         }
         if !include_today {
-            bar.high = Price(PRICE_NONE);
-            bar.low = Price(PRICE_NONE);
-            bar.close = Price(PRICE_NONE);
-            bar.volume = QTY_NONE;
-            bar.amount = Money(MONEY_NONE);
+            bar.high = Price::NONE;
+            bar.low = Price::NONE;
+            bar.close = Price::NONE;
+            bar.volume = Qty::NONE;
+            bar.amount = Money::NONE;
         }
         Some(bar)
     }
@@ -1213,14 +1226,15 @@ fn history_bar(row: &DailyBar) -> Result<HistoryBar, core::CoreError> {
     let scaled = |value| to_scaled_i64(value, PRICE_SCALE);
     Ok(HistoryBar {
         trade_date: date_int(row.trade_date),
-        pre_close: Price(scaled(row.pre_close)?),
-        open: Price(scaled(row.open)?),
-        high: Price(scaled(row.high)?),
-        low: Price(scaled(row.low)?),
-        close: Price(scaled(row.close)?),
-        volume: row.volume,
-        amount: Money(scaled(row.amount)?),
-        unit_nav: Price(PRICE_NONE),
+        time_ms: date_time_ms(row.trade_date),
+        pre_close: Price::cny_raw(scaled(row.pre_close)?),
+        open: Price::cny_raw(scaled(row.open)?),
+        high: Price::cny_raw(scaled(row.high)?),
+        low: Price::cny_raw(scaled(row.low)?),
+        close: Price::cny_raw(scaled(row.close)?),
+        volume: Qty::shares(row.volume),
+        amount: Money::cny_raw(scaled(row.amount)?),
+        unit_nav: Price::NONE,
         trade_status: match row.trade_status {
             core::TradeStatus::Trading => TradeStatus::Trading,
             core::TradeStatus::Suspended => TradeStatus::Suspended,
@@ -1237,13 +1251,14 @@ fn visible_bar(
     let known = includes_today(phase)?;
     let bar = &sec.history[row];
     let flags = sec.rule_flags[row];
-    let price = |value| if known { value } else { Price(PRICE_NONE) };
+    let price = |value| if known { value } else { Price::NONE };
     Some(BarView {
         symbol: sym,
         trade_date: bar.trade_date,
+        time_ms: bar.time_ms,
         pre_close: bar.pre_close,
         open: if phase == TradingPhase::BeforeTrading {
-            Price(PRICE_NONE)
+            Price::NONE
         } else {
             bar.open
         },
@@ -1251,13 +1266,21 @@ fn visible_bar(
         low: price(bar.low),
         close: price(bar.close),
         unit_nav: price(bar.unit_nav),
-        volume: if known { bar.volume } else { QTY_NONE },
-        amount: if known { bar.amount } else { Money(MONEY_NONE) },
+        volume: if known { bar.volume } else { Qty::NONE },
+        amount: if known { bar.amount } else { Money::NONE },
         trade_status: bar.trade_status,
         risk_status: unpack_sdk_risk_status(flags),
         has_price_limit: unpack_has_price_limit(flags),
-        limit_up: Price(sec.limit_up[row]),
-        limit_down: Price(sec.limit_down[row]),
+        limit_up: if sec.limit_up[row] == Price::NONE.raw() {
+            Price::NONE
+        } else {
+            Price::cny_raw(sec.limit_up[row])
+        },
+        limit_down: if sec.limit_down[row] == Price::NONE.raw() {
+            Price::NONE
+        } else {
+            Price::cny_raw(sec.limit_down[row])
+        },
     })
 }
 
@@ -1266,13 +1289,13 @@ fn index_bar(row: &IndexDailyBar) -> Result<IndexBarView, core::CoreError> {
     Ok(IndexBarView {
         symbol: symbol(row.index_id),
         trade_date: date_int(row.trade_date),
-        pre_close: Price(scaled(row.pre_close)?),
-        open: Price(scaled(row.open)?),
-        high: Price(scaled(row.high)?),
-        low: Price(scaled(row.low)?),
-        close: Price(scaled(row.close)?),
-        volume: row.volume,
-        amount: Money(scaled(row.amount)?),
+        pre_close: Price::cny_raw(scaled(row.pre_close)?),
+        open: Price::cny_raw(scaled(row.open)?),
+        high: Price::cny_raw(scaled(row.high)?),
+        low: Price::cny_raw(scaled(row.low)?),
+        close: Price::cny_raw(scaled(row.close)?),
+        volume: Qty::shares(row.volume),
+        amount: Money::cny_raw(scaled(row.amount)?),
     })
 }
 
@@ -1280,7 +1303,7 @@ fn adjusted_price(price: Price, factor: i64, base: i64) -> Price {
     let numerator = i128::from(price.raw()) * i128::from(factor);
     let denominator = i128::from(base);
     let rounded = (numerator + denominator / 2) / denominator;
-    i64::try_from(rounded).map_or(Price(PRICE_NONE), Price)
+    i64::try_from(rounded).map_or(Price::NONE, Price::cny_raw)
 }
 
 fn industry_label(value: &str) -> ([u8; 16], u8) {
@@ -1296,5 +1319,5 @@ fn industry_label(value: &str) -> ([u8; 16], u8) {
 fn market_cap(price: Option<Price>, shares: i64) -> Money {
     price
         .and_then(|price| price.raw().checked_mul(shares))
-        .map_or(Money(MONEY_NONE), Money)
+        .map_or(Money::NONE, Money::cny_raw)
 }

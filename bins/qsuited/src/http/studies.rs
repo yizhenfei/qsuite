@@ -34,6 +34,7 @@ async fn study_templates(
 
 #[derive(Deserialize)]
 struct ListStudiesParams {
+    market: Option<String>,
     status: Option<StudyStatus>,
     universe: Option<String>,
     q: Option<String>,
@@ -46,6 +47,11 @@ async fn list_studies(
     ApiQuery(params): ApiQuery<ListStudiesParams>,
 ) -> Result<Json<StudyPage>, ApiError> {
     let query = ListStudiesQuery {
+        market: params
+            .market
+            .as_deref()
+            .and_then(non_blank)
+            .map(str::to_owned),
         status: params.status,
         universe: params
             .universe
@@ -64,13 +70,16 @@ async fn list_studies(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateStudyBody {
+    market: Option<String>,
+    bar_interval: Option<String>,
+    fee_bps: Option<f64>,
     name: String,
     #[serde(default)]
     description: String,
     universe: String,
     benchmark: Option<String>,
     min_list_days: Option<i32>,
-    neutralize: String,
+    neutralize: Option<String>,
     exec_price: Option<String>,
     segments: Vec<StudySegmentInput>,
     phases: Vec<StudyPhaseBinding>,
@@ -86,21 +95,40 @@ async fn create_study(
     auth::authorize_create_study(principal.role, body.set_default)
         .map_err(|msg| ApiError(StatusCode::FORBIDDEN, "forbidden_role", msg.into()))?;
     let study = blocking(move || {
+        let market = body.market.as_deref().and_then(non_blank).unwrap_or("cn_a");
+        let is_crypto = market == "crypto";
         let universe = body.universe.trim();
         let benchmark = body.benchmark.as_deref().unwrap_or_else(|| {
-            if universe.parse::<qsuite_core::SecurityId>().is_ok() {
+            if is_crypto {
+                "BTCUSDT.BINANCE"
+            } else if universe.parse::<qsuite_core::SecurityId>().is_ok() {
                 universe
             } else {
                 "000300.SH"
             }
         });
+        let bar_interval = body
+            .bar_interval
+            .as_deref()
+            .and_then(non_blank)
+            .unwrap_or(if is_crypto { "1h" } else { "1d" });
+        let fee_bps = body.fee_bps.unwrap_or(if is_crypto { 5.0 } else { 0.0 });
+        let neutralize = body
+            .neutralize
+            .as_deref()
+            .and_then(non_blank)
+            .unwrap_or(if is_crypto { "none" } else { "market" });
+        let min_list_days = body.min_list_days.unwrap_or(if is_crypto { 0 } else { 60 });
         factor_store(&manager).create_study(CreateStudyInput {
+            market,
+            bar_interval,
+            fee_bps,
             name: &body.name,
             description: &body.description,
             universe,
             benchmark,
-            min_list_days: body.min_list_days.unwrap_or(60),
-            neutralize: &body.neutralize,
+            min_list_days,
+            neutralize,
             exec_price: body.exec_price.as_deref().unwrap_or("open"),
             segments: &body.segments,
             phases: &body.phases,
@@ -138,6 +166,8 @@ async fn get_study(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateStudyBody {
+    bar_interval: Option<String>,
+    fee_bps: Option<f64>,
     name: Option<String>,
     description: Option<String>,
     status: Option<StudyStatus>,
@@ -162,6 +192,8 @@ async fn update_study(
         let updated = manager.update_study(
             &target,
             UpdateStudyInput {
+                bar_interval: body.bar_interval.as_deref(),
+                fee_bps: body.fee_bps,
                 name: body.name.as_deref(),
                 description: body.description.as_deref(),
                 status: body.status,

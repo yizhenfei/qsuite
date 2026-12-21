@@ -146,6 +146,49 @@ pub fn strategy_sdk_fingerprint() -> String {
     format!("sdk-v{ABI_VERSION}-{LAYOUT_HASH:016x}")
 }
 
+fn default_liquidity_role() -> String {
+    "taker".to_string()
+}
+
+fn default_market_cn_a() -> String {
+    "cn_a".to_string()
+}
+
+fn default_bar_interval_1d() -> String {
+    "1d".to_string()
+}
+
+fn default_quote_cny() -> String {
+    "CNY".to_string()
+}
+
+fn default_one() -> Decimal {
+    Decimal::ONE
+}
+
+pub mod decimal_or_i64 {
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Int(i64),
+        Str(String),
+    }
+
+    pub fn serialize<S: Serializer>(value: &Decimal, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
+        match Repr::deserialize(deserializer)? {
+            Repr::Int(v) => Ok(Decimal::from(v)),
+            Repr::Str(s) => s.parse().map_err(D::Error::custom),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredTradeInput {
     pub order_id: u64,
@@ -153,13 +196,18 @@ pub struct StoredTradeInput {
     pub trade_date: TradeDate,
     pub security_id: String,
     pub side: String,
-    pub qty: i64,
+    #[serde(with = "decimal_or_i64")]
+    pub qty: Decimal,
     pub price: Decimal,
     pub amount: Decimal,
     pub commission: Decimal,
     pub stamp_duty: Decimal,
     pub transfer_fee: Decimal,
     pub slippage_cost: Decimal,
+    #[serde(default = "default_liquidity_role")]
+    pub liquidity_role: String,
+    #[serde(default, with = "optional_string")]
+    pub realized_pnl: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +272,18 @@ pub struct HoldingsAttribution {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRunInput {
+    #[serde(default = "default_market_cn_a")]
+    pub market: String,
+    #[serde(default = "default_bar_interval_1d")]
+    pub bar_interval: String,
+    #[serde(default = "default_quote_cny")]
+    pub quote_currency: String,
+    #[serde(default = "default_one", with = "exact_decimal")]
+    pub max_leverage: Decimal,
+    #[serde(default, with = "exact_decimal")]
+    pub total_funding_pnl: Decimal,
+    #[serde(default)]
+    pub liquidation_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holdings_attribution: Option<HoldingsAttribution>,
     pub strategy_name: String,
@@ -263,6 +323,12 @@ pub struct DailyEquityRow {
     pub position_count: usize,
     #[serde(with = "exact_decimal")]
     pub turnover_amount: Decimal,
+    #[serde(default, with = "exact_decimal")]
+    pub unrealized_pnl: Decimal,
+    #[serde(default, with = "exact_decimal")]
+    pub margin_used: Decimal,
+    #[serde(default, with = "exact_decimal")]
+    pub cumulative_funding: Decimal,
 }
 
 use optional_string as optional_decimal;
@@ -279,6 +345,14 @@ pub struct RejectStats {
     pub price_out_of_limit: usize,
     pub zero_volume: usize,
     pub invalid_phase: usize,
+    #[serde(default)]
+    pub currency_mismatch: usize,
+    #[serde(default)]
+    pub reduce_only_rejected: usize,
+    #[serde(default)]
+    pub post_only_rejected: usize,
+    #[serde(default)]
+    pub insufficient_margin: usize,
     pub total_rejected: usize,
     pub partial_fill_count: usize,
 }

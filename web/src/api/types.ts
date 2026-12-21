@@ -79,7 +79,91 @@ interface PortfolioMetrics {
   margin_bps: number | null;
 }
 
+export type MarketDomain = 'cn_a' | 'crypto';
+
+export interface TimeSeriesSubperiodMetric {
+  label: string;
+  start_time_ms: number;
+  end_time_ms: number;
+  bars: number;
+  total_net_return: number;
+  net_sharpe: number | null;
+  max_drawdown: number;
+  daily_turnover: number;
+}
+
+export interface TimeSeriesEvalMetrics {
+  bars: number;
+  days: number;
+  total_net_return: number;
+  total_gross_return: number;
+  total_funding_drag: number;
+  total_fee_drag: number;
+  ann_net_return: number;
+  net_sharpe: number | null;
+  gross_sharpe: number | null;
+  net_sortino: number | null;
+  net_calmar: number | null;
+  max_drawdown: number;
+  max_dd_duration_days: number;
+  profit_factor: number | null;
+  net_bps_per_turnover: number | null;
+  daily_turnover: number;
+  long_net_sharpe: number | null;
+  long_net_return: number;
+  short_net_sharpe: number | null;
+  short_net_return: number;
+  benchmark_net_return: number;
+  excess_vs_hodl: number;
+  positive_subperiod_ratio: number;
+  worst_subperiod_sharpe: number | null;
+  active_exposure_ratio: number;
+  valid_coverage_ratio: number;
+  first_valid_time_ms: number | null;
+  signal_half_life_bars: number | null;
+  bankrupted: boolean;
+  bankruptcy_time_ms: number | null;
+}
+
+export interface TimeSeriesDailyRow {
+  day_utc_ms: number;
+  avg_position: number;
+  net_return: number;
+  gross_return: number;
+  fee_drag: number;
+  funding_drag: number;
+  turnover: number;
+  equity: number;
+  benchmark_equity: number;
+}
+
+export interface TimeSeriesEvalReport {
+  expr_hash: string;
+  eval_config_hash: string;
+  interval: string;
+  instruments: string[];
+  position_mode: string;
+  fee_bps: number;
+  start_time_ms: number;
+  end_time_ms: number;
+  data_cutoff_time_ms: number;
+  metrics: TimeSeriesEvalMetrics;
+  subperiods: TimeSeriesSubperiodMetric[];
+  daily_curve: TimeSeriesDailyRow[];
+}
+
+export interface CryptoMarketStatus {
+  available: boolean;
+  latest_bar_time_ms: number | null;
+  instruments_count: number;
+  intervals: string[];
+}
+
 export interface FactorEvalSummary extends PortfolioMetrics {
+  market?: MarketDomain;
+  bar_interval?: string;
+  fee_bps?: number;
+  ts_metrics_json?: string | null;
   id: number;
   eval_config_hash: string;
   data_latest_date: string;
@@ -511,6 +595,7 @@ export interface ServiceStatus {
   pending_pricing_changes?: number;
   qworker_available: boolean;
   usd_to_cny: Decimal;
+  crypto_market?: CryptoMarketStatus;
   storage: StorageStatus;
 }
 
@@ -962,6 +1047,9 @@ export interface StudySegment extends StudySegmentInput {
 
 export interface StudyRecord {
   id: number;
+  market?: MarketDomain;
+  bar_interval?: string;
+  fee_bps?: number;
   name: string;
   description: string;
   universe: string;
@@ -1007,12 +1095,15 @@ export interface StudyDetail extends StudyListItem {
 }
 
 export interface CreateStudyInput {
+  market?: MarketDomain;
+  bar_interval?: string;
+  fee_bps?: number;
   name: string;
   description?: string;
   universe: string;
   benchmark?: string;
   min_list_days?: number;
-  neutralize: string;
+  neutralize?: string;
   exec_price?: string;
   segments: StudySegmentInput[];
   phases: StudyPhaseBinding[];
@@ -1438,6 +1529,7 @@ export interface StrategyBuildRecord extends StrategyBuildSummary {
 
 export interface StrategySummary {
   id: number;
+  market?: MarketDomain;
   name: string;
   description: string;
   factor_slots: StrategyFactorSlot[];
@@ -1528,6 +1620,15 @@ export interface BacktestTaskRequest {
   slippage_ticks?: number | null;
   risk_free_rate?: string | null;
   max_volume_ratio?: string | null;
+  bar_interval?: string | null;
+  max_leverage?: string | null;
+  spot_maker_fee_rate?: string | null;
+  spot_taker_fee_rate?: string | null;
+  perp_maker_fee_rate?: string | null;
+  perp_taker_fee_rate?: string | null;
+  maintenance_margin_rate?: string | null;
+  liquidation_fee_rate?: string | null;
+  intrabar_1m?: boolean | null;
   factor_bindings: BacktestFactorBinding[];
   params: Record<string, string>;
 }
@@ -1581,6 +1682,7 @@ export type StrategyCompileStatus = 'never' | 'building' | 'succeeded' | 'failed
 export type StrategyFilterStatus = 'ready' | 'failed' | 'never';
 export type BacktestTaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export interface CreateStrategyInput extends UpdateStrategyInput {
+  market?: MarketDomain;
   name: string;
   template_key?: string;
 }
@@ -1593,6 +1695,7 @@ export interface SubmitBacktestTaskInput {
 }
 
 export interface StrategyTemplate {
+  market?: MarketDomain;
   key: string;
   name: string;
   description: string;
@@ -1701,6 +1804,12 @@ export interface HoldingsAttribution {
 }
 
 export interface BacktestRunSummary {
+  market?: MarketDomain;
+  bar_interval?: string;
+  quote_currency?: string;
+  max_leverage?: string;
+  total_funding_pnl?: string;
+  liquidation_count?: number;
   holdings_attribution?: HoldingsAttribution;
   id: number;
   study_id: number | null;
@@ -1731,13 +1840,15 @@ export interface StoredBacktestTrade {
   trade_date: string;
   security_id: string;
   side: string;
-  qty: number;
+  qty: string | number;
   price: Decimal;
   amount: Decimal;
   commission: Decimal;
   stamp_duty: Decimal;
   transfer_fee: Decimal;
   slippage_cost: Decimal;
+  liquidity_role?: string;
+  realized_pnl?: string | null;
 }
 
 export type GruBackendCapability = 'cpu' | 'metal' | 'cuda';

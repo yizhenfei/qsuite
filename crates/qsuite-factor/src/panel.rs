@@ -1,5 +1,7 @@
 use crate::{BuiltinField, FactorError};
-use qsuite_core::{RiskStatus, SecurityInfo, TradeDate, TradeStatus};
+use qsuite_core::{
+    BarInterval, BarTime, MarketDomain, RiskStatus, SecurityInfo, TradeDate, TradeStatus,
+};
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, Clone)]
@@ -109,8 +111,8 @@ impl UniverseMask {
 
     pub fn all_trading(panel: &MarketPanel) -> Self {
         Self {
-            rows: panel.dates.len(),
-            cols: panel.securities.len(),
+            rows: panel.rows(),
+            cols: panel.cols(),
             mask: panel
                 .trade_status
                 .iter()
@@ -138,11 +140,14 @@ impl UniverseMask {
 
 #[derive(Debug, Clone)]
 pub struct MarketPanel {
+    pub market: MarketDomain,
+    pub interval: BarInterval,
+    pub bar_times: Vec<BarTime>,
+    pub asset_ids: Vec<String>,
     pub calendar_offset: usize,
     pub loaded: LoadedColumns,
-    pub dates: Vec<TradeDate>,
     pub eval_start_idx: usize,
-    pub latest_trade_date: TradeDate,
+    pub latest_bar_time: BarTime,
     pub securities: Vec<SecurityInfo>,
     pub adj_factor: ColumnBuffer<f64>,
     pub trade_status: ColumnBuffer<Option<TradeStatus>>,
@@ -158,7 +163,7 @@ pub fn is_base_investable(
     row: usize,
     col: usize,
 ) -> bool {
-    if row >= panel.dates.len()
+    if row >= panel.rows()
         || col >= panel.securities.len()
         || row >= mask.rows()
         || col >= mask.cols()
@@ -180,9 +185,11 @@ pub fn is_base_investable(
     let vol = *volumes.get(row, col);
     vol.is_finite()
         && vol > 0.0
-        && panel.securities[col]
-            .delist_date
-            .is_none_or(|delist| panel.dates[row] < delist)
+        && panel.securities[col].delist_date.is_none_or(|delist| {
+            panel.bar_times[row]
+                .to_cn_a_trade_date()
+                .is_ok_and(|date| date < delist)
+        })
 }
 
 pub fn fill_base_investable_row(
@@ -192,7 +199,7 @@ pub fn fill_base_investable_row(
     out: &mut [bool],
 ) {
     out.fill(false);
-    if row >= panel.dates.len() || row >= mask.rows() || out.len() != panel.securities.len() {
+    if row >= panel.rows() || row >= mask.rows() || out.len() != panel.securities.len() {
         return;
     }
     let Some(volumes) = panel.loaded.numeric.get(&BuiltinField::AdjVolume) else {
@@ -201,7 +208,9 @@ pub fn fill_base_investable_row(
     if row >= volumes.rows() || volumes.cols() != panel.securities.len() {
         return;
     }
-    let date = panel.dates[row];
+    let date = panel.bar_times[row]
+        .to_cn_a_trade_date()
+        .expect("cn_a bar_time");
     let mask_row = mask.row(row);
     let risk_row = panel.risk_status.row(row);
     let trade_row = panel.trade_status.row(row);
@@ -214,5 +223,37 @@ pub fn fill_base_investable_row(
             && vol.is_finite()
             && vol > 0.0
             && security.delist_date.is_none_or(|delist| date < delist);
+    }
+}
+
+impl MarketPanel {
+    pub fn rows(&self) -> usize {
+        self.bar_times.len()
+    }
+
+    pub fn cols(&self) -> usize {
+        if !self.asset_ids.is_empty() {
+            self.asset_ids.len()
+        } else {
+            self.securities.len()
+        }
+    }
+
+    pub fn cn_a_dates(&self) -> Vec<TradeDate> {
+        self.bar_times
+            .iter()
+            .map(|bt| bt.to_cn_a_trade_date().expect("cn_a bar_time"))
+            .collect()
+    }
+
+    pub fn latest_trade_date(&self) -> TradeDate {
+        self.latest_bar_time
+            .to_cn_a_trade_date()
+            .expect("cn_a bar_time")
+    }
+
+    pub fn index_of_date(&self, date: TradeDate) -> Result<usize, usize> {
+        self.bar_times
+            .binary_search(&BarTime::from_cn_a_trade_date(date))
     }
 }

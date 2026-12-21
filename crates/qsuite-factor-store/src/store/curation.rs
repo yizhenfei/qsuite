@@ -761,7 +761,8 @@ fn sync_scope(study: &StudyRecord) -> &'static str {
 }
 const SYNC_FILTER: &str = "FROM factors f LEFT JOIN factor_curations c ON c.factor_id=f.id
                 LEFT JOIN study_factors sf ON sf.study_id=?1 AND sf.factor_id=f.id
-                WHERE f.kind='expr' AND COALESCE(sf.status, '')!='rejected'  AND
+                WHERE f.market=(SELECT market FROM studies WHERE id=?1)
+                AND f.kind='expr' AND COALESCE(sf.status, '')!='rejected'  AND
                 (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?2))  AND
                 COALESCE(c.manual_override, '')!='force_skip'  AND (c.factor_id IS
                 NULL OR c.manual_override='force_keep' OR c.verdict='keep'  OR

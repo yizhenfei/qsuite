@@ -45,7 +45,7 @@ pub fn init(c: &Client, no_sdk: bool, force: bool) -> Result<Value> {
         fs::write(
             "AGENTS.md",
             format!(
-                "# QSuite\n\nStudy {study}\n\nKeep factors in `factors/` and strategies in `strategies/`. Run `qsuite capabilities --json` before research. Keep OOS data out of parameter selection.\n"
+                "# QSuite\n\nStudy {study}\n\nKeep factors in `factors/` and strategies in `strategies/`. Markets supported: `cn_a` (cross-sectional) and `crypto` (time-series CTA). Run `qsuite capabilities --json` (or `qsuite capabilities --market crypto --json`) before research. Keep OOS data out of parameter selection.\n"
             ),
         )?;
     }

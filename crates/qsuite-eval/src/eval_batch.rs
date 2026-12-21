@@ -338,7 +338,7 @@ mod tests {
         let (mut view, _) = fixture();
         let p = Arc::make_mut(&mut view);
         let width = p.securities().len();
-        let rows = p.panel.dates.len();
+        let rows = p.panel.rows();
         assert!(p.panel.eval_start_idx >= 2);
         p.mask = UniverseMask::new(rows, width, vec![true; width * rows]).unwrap();
         p.panel.loaded.numeric.insert(

@@ -691,6 +691,9 @@ fn combine_study(manager: &JobManager, name: &str) -> i64 {
     let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let study = store
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name,
             description: "",
             universe: "all-stock",

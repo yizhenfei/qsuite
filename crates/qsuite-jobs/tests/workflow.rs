@@ -651,6 +651,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("backtest", 6, "backtest_archive_chunks"),
                 ("backtest", 7, "converge_backtest_tasks"),
                 ("backtest", 8, "backtest_tasks_run_lookup"),
+                (
+                    "backtest",
+                    9,
+                    qsuite_backtest_store::BACKTEST_MIGRATIONS[8].name
+                ),
                 ("factor", 1, "init_factors"),
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),
@@ -699,6 +704,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     "factor",
                     21,
                     qsuite_factor_store::FACTOR_MIGRATIONS[20].name
+                ),
+                (
+                    "factor",
+                    22,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[21].name
                 ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
@@ -1952,6 +1962,9 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
     use qsuite_factor_store::*;
     let study = store
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "fifo",
             description: "",
             universe: "all-stock",
@@ -2213,6 +2226,9 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
     use qsuite_factor_store::*;
     store
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name,
             description: "",
             universe: "all-stock",
@@ -2821,6 +2837,9 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
     let factors = qsuite_factor_store::FactorStore::from_pool(manager.db_pool().clone());
     let study = factors
         .create_study(qsuite_factor_store::CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "cte_snapshot_study",
             description: "snapshot test",
             universe: "all-stock",
@@ -3201,6 +3220,9 @@ fn seed_auto_curate_single_slot_shares_curation_and_isolates_cancel() {
     let factors = manager.factor_store();
     let study = factors
         .create_study(qsuite_factor_store::CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "s-auto",
             description: "",
             universe: "all-stock",

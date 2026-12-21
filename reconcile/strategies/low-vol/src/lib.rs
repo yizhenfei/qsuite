@@ -63,12 +63,15 @@ impl Strategy for LowVolatility {
             if pos.symbol == target {
                 continue;
             }
-            ctx.order_target_qty(pos.symbol, 0, OrderType::Market)?;
+            ctx.order_target_qty(pos.symbol, qsuite_strategy_sdk::Qty::ZERO, OrderType::Market)?;
             if let Some(bar) = open_bar(ctx, pos.symbol)
-                && (!bar.has_price_limit || bar.open > bar.limit_down)
+                && (!bar.has_price_limit || bar.open.raw() > bar.limit_down.raw())
                 && pos.total_qty == pos.sellable_qty
             {
-                let proceeds = value(pos.sellable_qty, execution_price(ctx, bar, false, 0));
+                let proceeds = value(
+                    jq_strategy_common::whole(pos.sellable_qty),
+                    execution_price(ctx, bar, false, 0),
+                );
                 available += proceeds - commission(proceeds, 2);
             }
         }
@@ -76,10 +79,10 @@ impl Strategy for LowVolatility {
         if let Some(bar) = open_bar(ctx, target) {
             let current = ctx
                 .position(target)
-                .map_or(0, |pos| value(pos.sellable_qty, bar.open));
+                .map_or(0, |pos| value(jq_strategy_common::whole(pos.sellable_qty), bar.open));
             if current * 100 > equity * 105 || current * 100 < equity * 95 {
                 let qty = approximate_target(ctx, bar, equity, available, 2, 0);
-                ctx.order_target_qty(target, qty, OrderType::Market)?;
+                ctx.order_target_qty(target, qsuite_strategy_sdk::Qty::shares(qty), OrderType::Market)?;
             }
         }
         Ok(())

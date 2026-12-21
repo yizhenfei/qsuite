@@ -23,6 +23,9 @@ fn evaluations_keep_their_benchmark_across_idempotent_opens() {
     let store = FactorStore::open_pool_default(fixture.0.join("factors.db")).unwrap();
     let study = store
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "benchmark",
             description: "",
             universe: "000905.SH",

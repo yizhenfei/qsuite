@@ -4,7 +4,7 @@ use qsuite_core::{
     ActionKind, Board, CALENDAR_START_DATE, IndexConstituent, IndexDailyBar, RiskStatus,
     SecurityIndustry, SecurityInfo, SettlementCycle, ShareCapital, TradeStatus,
 };
-use qsuite_strategy_sdk::{AdjustMode, Money, Price, SecurityFilter, Symbol, TradingPhase};
+use qsuite_strategy_sdk::{AdjustMode, Money, Price, Qty, SecurityFilter, Symbol, TradingPhase};
 use rust_decimal::Decimal;
 
 use super::{ETF, INDEX, STOCK, action, bar, change_manifest, d, day, fixture, id, stock};
@@ -29,7 +29,7 @@ fn minimal_store_requires_only_three_tables() {
         .unwrap();
     assert_eq!(
         market.bar(sym).unwrap().close_opt(),
-        Some(Price::from_yuan(10))
+        Some(Price::cny_yuan(10))
     );
     assert_eq!(market.history(sym, 5, AdjustMode::Forward).len(), 1);
     assert!(market.industry(sym).is_none());
@@ -136,18 +136,24 @@ fn quote_and_history_visibility_and_slice_stability() {
         let tail = market.history(sym, 1, AdjustMode::Forward);
         assert!(std::ptr::eq(tail.first().unwrap(), forward.last().unwrap()));
         let bar = market.bar(sym).unwrap();
-        assert_eq!(bar.pre_close_opt(), Some(Price::from_yuan(10)));
-        assert_eq!(bar.open_opt(), has_open.then_some(Price::from_yuan(10)));
-        assert_eq!(bar.close_opt(), has_close.then_some(Price(102_000)));
-        assert_eq!(bar.high_opt(), has_close.then_some(Price(102_000)));
-        assert_eq!(bar.low_opt(), has_close.then_some(Price(100_000)));
-        assert_eq!(bar.amount_opt(), has_close.then_some(Money(10_200_000)));
-        assert_eq!(bar.volume_opt(), has_close.then_some(100));
+        assert_eq!(bar.pre_close_opt(), Some(Price::cny_yuan(10)));
+        assert_eq!(bar.open_opt(), has_open.then_some(Price::cny_yuan(10)));
+        assert_eq!(
+            bar.close_opt(),
+            has_close.then_some(Price::cny_raw(102_000))
+        );
+        assert_eq!(bar.high_opt(), has_close.then_some(Price::cny_raw(102_000)));
+        assert_eq!(bar.low_opt(), has_close.then_some(Price::cny_raw(100_000)));
+        assert_eq!(
+            bar.amount_opt(),
+            has_close.then_some(Money::cny_raw(10_200_000))
+        );
+        assert_eq!(bar.volume_opt(), has_close.then_some(Qty::shares(100)));
         assert_eq!(bar.risk_status, qsuite_strategy_sdk::RiskStatus::St);
         assert_eq!(bar.trade_status, qsuite_strategy_sdk::TradeStatus::Trading);
         assert!(bar.has_price_limit);
-        assert_eq!(bar.limit_up_opt(), Some(Price(105_000)));
-        assert_eq!(bar.limit_down_opt(), Some(Price(95_000)));
+        assert_eq!(bar.limit_up_opt(), Some(Price::cny_raw(105_000)));
+        assert_eq!(bar.limit_down_opt(), Some(Price::cny_raw(95_000)));
         assert_eq!(market.all_bars(&filter), &[bar]);
         let bars = market.all_bars(&filter);
         let strict = SecurityFilter {
@@ -196,7 +202,7 @@ fn forward_adjustment_uses_visible_ex_date_and_seed_factor() {
     market
         .set_day_phase(before_ex, TradingPhase::BeforeTrading)
         .unwrap();
-    assert_eq!(history(&market)[0].close, Price(100_400));
+    assert_eq!(history(&market)[0].close, Price::cny_raw(100_400));
     assert!(market.raw_bar_on(sym, seed).is_none());
     market
         .set_day_phase(ex, TradingPhase::BeforeTrading)
@@ -209,20 +215,26 @@ fn forward_adjustment_uses_visible_ex_date_and_seed_factor() {
         market.history(sym, 1, AdjustMode::Forward).as_ptr()
     ));
     assert_eq!(history(&market).len(), 2);
-    assert_eq!(history(&market)[0].close, Price(3_138));
-    assert_eq!(history(&market)[0].amount, Money(10_040_000));
-    assert_eq!(history(&market)[0].volume, 100);
+    assert_eq!(history(&market)[0].close, Price::cny_raw(3_138));
+    assert_eq!(history(&market)[0].amount, Money::cny_raw(10_040_000));
+    assert_eq!(history(&market)[0].volume, Qty::shares(100));
     assert_eq!(
         market.history(sym, 20, AdjustMode::Raw)[0].close,
-        Price(100_400)
+        Price::cny_raw(100_400)
     );
     assert_eq!(market.corporate_actions_on(ex)[0].cum_adj_factor, d("48"));
     market.set_day_phase(ex, TradingPhase::OnBarClose).unwrap();
-    assert_eq!(history(&market).last().unwrap().close, Price(3_200));
+    assert_eq!(
+        history(&market).last().unwrap().close,
+        Price::cny_raw(3_200)
+    );
     market
         .set_day_phase(after_ex, TradingPhase::OnBarOpen)
         .unwrap();
-    assert_eq!(history(&market).last().unwrap().close, Price(1_600));
+    assert_eq!(
+        history(&market).last().unwrap().close,
+        Price::cny_raw(1_600)
+    );
 }
 
 #[test]
@@ -371,8 +383,8 @@ fn point_in_time_membership_industry_and_share_capital() {
     assert_eq!(sector.sector_str(), "银行");
     assert_eq!(sector.industry_str(), "股份制银行");
     let cap = market.share_capital(a).unwrap();
-    assert_eq!(cap.total_shares, 1_000);
-    assert_eq!(cap.total_market_cap, Money::from_yuan(10_000));
+    assert_eq!(cap.total_shares, Qty::shares(1_000));
+    assert_eq!(cap.total_market_cap, Money::cny_yuan(10_000));
     assert!(cap.circulating_market_cap.is_none());
 
     market
@@ -381,7 +393,7 @@ fn point_in_time_membership_industry_and_share_capital() {
     assert!(market.index_constituents(index).is_empty());
     assert!(market.industry(a).is_none());
     let cap = market.share_capital(a).unwrap();
-    assert_eq!(cap.total_shares, 1500);
+    assert_eq!(cap.total_shares, Qty::shares(1500));
     assert!(cap.total_market_cap.is_none());
     let bar = market.index_bar(index).unwrap();
     assert!(bar.open.is_none() && bar.close.is_none() && bar.amount.is_none());
@@ -389,7 +401,7 @@ fn point_in_time_membership_industry_and_share_capital() {
         .set_day_phase(change, TradingPhase::OnBarOpen)
         .unwrap();
     let bar = market.index_bar(index).unwrap();
-    assert_eq!(bar.open, Price::from_yuan(4050));
+    assert_eq!(bar.open, Price::cny_yuan(4050));
     assert!(bar.high.is_none() && bar.low.is_none() && bar.close.is_none());
     assert_eq!(market.index_history(index, 5).len(), 1);
 
@@ -403,7 +415,7 @@ fn point_in_time_membership_industry_and_share_capital() {
     assert_eq!(market.industry(a).unwrap().industry_str(), "半导体设备");
     assert_eq!(
         market.share_capital(a).unwrap().circulating_market_cap,
-        Money::from_yuan(12_000)
+        Money::cny_yuan(12_000)
     );
     assert_eq!(market.index_close_on(index, new), Some(d("4100")));
     let history = market.index_history(index, 3);
@@ -416,8 +428,8 @@ fn point_in_time_membership_industry_and_share_capital() {
         .set_day_phase(last, TradingPhase::AfterTrading)
         .unwrap();
     let cap = market.share_capital(a).unwrap();
-    assert_eq!(cap.total_shares, 2000);
-    assert_eq!(cap.total_market_cap, Money::from_yuan(24_000));
+    assert_eq!(cap.total_shares, Qty::shares(2000));
+    assert_eq!(cap.total_market_cap, Money::cny_yuan(24_000));
     assert!(cap.circulating_market_cap.is_none());
     assert_eq!(market.last_known_close(a, last), Some(d("12")));
 }
@@ -482,7 +494,7 @@ fn cross_section_filters_asset_lifecycle_regime_and_listing_age() {
         info.settlement_cycle,
         qsuite_strategy_sdk::SettlementCycle::T0
     );
-    assert_eq!(info.tick_size, Price(10));
+    assert_eq!(info.tick_size, Price::cny_raw(10));
     assert!(market.security_info(old).unwrap().delist_date.is_none());
     market
         .set_day_phase(end, TradingPhase::BeforeTrading)
@@ -584,7 +596,7 @@ fn etf_nav_is_visible_after_close_and_unadjusted_in_history() {
         (TradingPhase::AfterTrading, true),
     ] {
         market.set_day_phase(today, phase).unwrap();
-        let expected = visible.then_some(Price(6789));
+        let expected = visible.then_some(Price::cny_raw(6789));
         assert_eq!(market.bar(sym).unwrap().unit_nav_opt(), expected);
         assert_eq!(
             market.all_bars(&SecurityFilter::all_tradable())[0].unit_nav_opt(),
@@ -593,15 +605,15 @@ fn etf_nav_is_visible_after_close_and_unadjusted_in_history() {
         for mode in [AdjustMode::Raw, AdjustMode::Forward] {
             let history = market.history(sym, 3, mode);
             assert_eq!(history[0].trade_date, date_int(prev));
-            assert_eq!(history[0].unit_nav_opt(), Some(Price(12_345)));
+            assert_eq!(history[0].unit_nav_opt(), Some(Price::cny_raw(12_345)));
             assert_eq!(history.len(), 1 + usize::from(visible));
             if visible {
-                assert_eq!(history[1].unit_nav_opt(), Some(Price(6789)));
+                assert_eq!(history[1].unit_nav_opt(), Some(Price::cny_raw(6789)));
             }
         }
         assert_eq!(
             market.history(sym, 3, AdjustMode::Forward)[0].close,
-            Price(50_000)
+            Price::cny_raw(50_000)
         );
     }
     market
@@ -770,8 +782,9 @@ fn compact_market_base_matches_reference_and_enforces_phase_and_window_bounds() 
     // plus HS300 index (120) = 455 bar cells total.
     let wide = MarketSnapshotBase::load_range(&store, dates[0], dates[119]).unwrap();
     let total_cells = 120 * 3 + 95;
+    // ABI v3 self-describing Price/Money/Qty (16 B each) + time_ms add ~70 B/cell over ABI v2.
     assert!(
-        wide.heap_bytes() / total_cells <= 115,
+        wide.heap_bytes() / total_cells <= 185,
         "compact base bytes/cell too large: {} / {}",
         wide.heap_bytes(),
         total_cells
@@ -872,11 +885,13 @@ fn compact_market_base_matches_reference_and_enforces_phase_and_window_bounds() 
                 let _ = ctx.submit_order(&OrderRequest {
                     symbol: self.target,
                     side: Side::Buy,
-                    qty: self.qty,
+                    qty: Qty::shares(self.qty),
                     order_kind: OrderKind::Market,
-                    limit_price: Price(0),
+                    limit_price: Price::NONE,
                     tag: [0; 32],
                     tag_len: 0,
+                    reduce_only: false,
+                    post_only: false,
                 });
                 self.bought = true;
             }

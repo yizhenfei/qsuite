@@ -50,7 +50,13 @@ impl Strategy for EtfDiscount {
             if !ranked.iter().any(|(_, bar)| bar.symbol == position.symbol)
                 && let Some(bar) = open_bar(ctx, position.symbol)
             {
-                orders.sell(ctx, bar, position, position.total_qty, OrderType::Market)?;
+                orders.sell(
+                    ctx,
+                    bar,
+                    position,
+                    jq_strategy_common::whole(position.total_qty),
+                    OrderType::Market,
+                )?;
             }
         }
 

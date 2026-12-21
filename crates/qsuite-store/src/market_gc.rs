@@ -643,8 +643,27 @@ pub(crate) fn archive_previous_manifest(
     if previous == new_bytes {
         return Ok(());
     }
-    let old_id = manifest_id_of_bytes(&previous);
-    let history = store.root().join(HISTORY_DIR);
+    archive_manifest_bytes(store.root(), &previous)
+}
+
+pub(crate) fn archive_previous_manifest_at(root: &Path) -> Result<(), StoreError> {
+    let manifest_path = root.join(crate::store::MANIFEST_FILE);
+    let Some(meta) = optional_metadata(&manifest_path)? else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Err(StoreError::InvariantViolation(format!(
+            "market manifest must be a regular file: {}",
+            manifest_path.display()
+        )));
+    }
+    let previous = fs::read(&manifest_path)?;
+    archive_manifest_bytes(root, &previous)
+}
+
+fn archive_manifest_bytes(root: &Path, previous: &[u8]) -> Result<(), StoreError> {
+    let old_id = manifest_id_of_bytes(previous);
+    let history = root.join(HISTORY_DIR);
     if !history_exists(&history)? {
         fs::create_dir(&history)?;
     }
@@ -669,11 +688,11 @@ pub(crate) fn archive_previous_manifest(
             });
         }
         None => {
-            write_manifest_atomic(&dest, &previous)?;
+            write_manifest_atomic(&dest, previous)?;
             sync_dir(&history)?;
         }
     }
-    sync_dir(store.root())
+    sync_dir(root)
 }
 
 pub(crate) fn is_hex_manifest_id(value: &str) -> bool {

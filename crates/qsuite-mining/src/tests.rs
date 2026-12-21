@@ -354,7 +354,15 @@ fn library_coverage_counts_unique_accepted_factors_and_keeps_zeroes() {
     let all = LibraryCoverageStats::build(&records, false);
     assert_eq!(all.field_usage["limit_up"], 1);
     assert_eq!(all.field_usage["is_st"], 0);
-    assert_eq!(all.field_usage.len(), BuiltinField::ALL.len() - 1);
+    let cna_non_etf_count = BuiltinField::ALL
+        .iter()
+        .filter(|f| {
+            f.supported_markets()
+                .supports(qsuite_core::MarketDomain::CnA)
+                && **f != BuiltinField::EtfShare
+        })
+        .count();
+    assert_eq!(all.field_usage.len(), cna_non_etf_count);
     assert_eq!(all.operator_usage, filtered.operator_usage);
 }
 
@@ -429,6 +437,10 @@ fn system_prompt_lists_supported_fields_functions_and_limits() {
     let expected_fields = |exclude_market_specific: bool| {
         BuiltinField::ALL
             .iter()
+            .filter(|f| {
+                f.supported_markets()
+                    .supports(qsuite_core::MarketDomain::CnA)
+            })
             .filter(|f| **f != BuiltinField::EtfShare)
             .filter(|f| !exclude_market_specific || !market_specific.contains(&f.as_str()))
             .map(|field| {
@@ -1406,6 +1418,9 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
     use qsuite_factor_store::*;
     store
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name,
             description: "",
             universe: "all-stock",
@@ -1441,4 +1456,67 @@ fn benchmark_changes_config_hash_and_rejects_invalid_ids() {
     assert!(
         matches!(config.validate(), Err(qsuite_llm_client::LlmError::Config(msg)) if msg.starts_with("eval.benchmark:"))
     );
+}
+
+#[test]
+fn crypto_prompt_is_isolated_from_a_share_fields_and_cs_ops() {
+    let llm = LlmConfig {
+        model: "test".into(),
+        ..LlmConfig::default()
+    };
+    let cg = ComplexityGateConfig::default();
+    let wp = WindowProbeConfig::default();
+    let crypto_prompt = build_system_prompt_for_market(
+        &llm,
+        &cg,
+        &wp,
+        qsuite_core::MarketDomain::Crypto,
+        "BTCUSDT-PERP.BINANCE",
+        Some(qsuite_core::BarInterval::H1),
+    );
+    for required in [
+        "funding_rate",
+        "open_interest",
+        "perp_basis",
+        "taker_buy_ratio",
+        "ts_mean",
+        "1 day = 24 bars",
+        "1..=2880",
+    ] {
+        assert!(
+            crypto_prompt.contains(required),
+            "missing {required} in crypto prompt"
+        );
+    }
+    for forbidden in [
+        "cs_rank",
+        "cs_ind_neutralize",
+        "limit_up",
+        "is_st",
+        "pe_ttm",
+    ] {
+        assert!(
+            !crypto_prompt.contains(forbidden),
+            "unexpected {forbidden} in crypto prompt"
+        );
+    }
+    let cna_prompt = build_system_prompt_for_market(
+        &llm,
+        &cg,
+        &wp,
+        qsuite_core::MarketDomain::CnA,
+        "all-stock",
+        None,
+    );
+    for forbidden in [
+        "funding_rate",
+        "open_interest",
+        "perp_basis",
+        "taker_buy_vol",
+    ] {
+        assert!(
+            !cna_prompt.contains(forbidden),
+            "unexpected crypto field {forbidden} in cn_a prompt"
+        );
+    }
 }

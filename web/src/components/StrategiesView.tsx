@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
+import type { MarketDomain } from '../api/types';
 import type { StrategyFilter } from '../routes';
 import { dateLabel, Empty, ErrorText, Pagination, useQuery } from './ui';
 import { usePageSearch } from './usePageSearch';
@@ -8,15 +9,15 @@ import NewStrategyModal from './NewStrategyModal';
 const filters = { all: '全部', ready: '已就绪', failed: '编译失败', never: '未编译' };
 const statuses = { succeeded: '已就绪', failed: '编译失败', never: '未编译', building: '编译中' };
 
-export default function StrategiesView({ status, onStatusChange, onOpen }: {
-  status: StrategyFilter; onStatusChange: (status: StrategyFilter) => void; onOpen: (id: number) => void;
+export default function StrategiesView({ market, status, onStatusChange, onOpen }: {
+  market: MarketDomain; status: StrategyFilter; onStatusChange: (status: StrategyFilter) => void; onOpen: (id: number) => void;
 }) {
   const [creating, setCreating] = useState(false);
   const { search, setSearch, q, page, setPage, offset } = usePageSearch();
-  useEffect(() => setPage(0), [status, setPage]);
+  useEffect(() => setPage(0), [status, market, setPage]);
   const { data, error, retry, loading } = useQuery(useCallback((signal: AbortSignal) =>
-    api.strategies({ status: status === 'all' ? undefined : status, q, limit: 50, offset }, signal),
-  [status, q, offset]));
+    api.strategies({ market, status: status === 'all' ? undefined : status, q, limit: 50, offset }, signal),
+  [market, status, q, offset]));
 
   return <section className="view" aria-label="策略库">
     <div className="toolbar">

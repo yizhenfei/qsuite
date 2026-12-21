@@ -144,6 +144,12 @@ impl<'a> EvalContext<'a> {
         let stop = dates.partition_point(|&date| date <= end);
         use qsuite_factor::ColumnBuffer;
         let panel = MarketPanel {
+            market: qsuite_core::MarketDomain::CnA,
+            interval: qsuite_core::BarInterval::D1,
+            asset_ids: securities
+                .iter()
+                .map(|s| s.security_id.to_string())
+                .collect(),
             calendar_offset: 0,
             loaded: qsuite_factor::LoadedColumns {
                 numeric: [(
@@ -154,9 +160,13 @@ impl<'a> EvalContext<'a> {
                 ..Default::default()
             },
             eval_start_idx,
-            dates: dates.clone(),
+            bar_times: dates
+                .iter()
+                .copied()
+                .map(qsuite_core::BarTime::from_cn_a_trade_date)
+                .collect(),
             securities,
-            latest_trade_date: latest,
+            latest_bar_time: qsuite_core::BarTime::from_cn_a_trade_date(latest),
             adj_factor: ColumnBuffer::contiguous(vec![1.0; cells], n),
             sector_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; cells], n),
             industry_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; cells], n),
@@ -184,6 +194,7 @@ impl<'a> EvalContext<'a> {
             first: start - eval_start_idx - 1,
             prices: vec![vec![1.0; n]; eval_dates.len()],
             limits: vec![vec![Restrictions::default(); n]; eval_dates.len() - 1],
+            dates: dates.clone(),
             eval_dates,
             obs_dates,
             panel,
@@ -261,7 +272,7 @@ impl<'a> EvalContext<'a> {
     ) -> Result<&'s [f64], EvalError> {
         self.check_warmup(warmup_days)?;
         let cols = self.security_count();
-        let full_len = (self.panel.dates.len() - self.panel.eval_start_idx) * cols;
+        let full_len = (self.panel.rows() - self.panel.eval_start_idx) * cols;
         let values = if values.len() == full_len {
             &values[..self.obs_dates.len() * cols]
         } else {

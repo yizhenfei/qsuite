@@ -1043,7 +1043,7 @@ mod tests {
         let dates: Vec<_> = (0..rows)
             .map(|i| TradeDate::from_days_since_epoch(18000 + i as i32).unwrap())
             .collect();
-        let securities = (0..width)
+        let securities: Vec<qsuite_core::SecurityInfo> = (0..width)
             .map(|i| SecurityInfo {
                 security_id: SecurityId::new(&format!("{:06}", 600000 + i), Exchange::Sse).unwrap(),
                 security_type: SecurityType::Stock,
@@ -1128,10 +1128,19 @@ mod tests {
         );
         let groups = || ColumnBuffer::contiguous(vec![0; len], width);
         MarketPanel {
+            market: qsuite_core::MarketDomain::CnA,
+            interval: qsuite_core::BarInterval::D1,
+            asset_ids: securities
+                .iter()
+                .map(|s| s.security_id.to_string())
+                .collect(),
             calendar_offset: 0,
             loaded,
-            latest_trade_date: dates[rows - 1],
-            dates,
+            latest_bar_time: qsuite_core::BarTime::from_cn_a_trade_date(dates[rows - 1]),
+            bar_times: dates
+                .into_iter()
+                .map(qsuite_core::BarTime::from_cn_a_trade_date)
+                .collect(),
             eval_start_idx: 0,
             securities,
             adj_factor: ColumnBuffer::contiguous(vec![1.; len], width),
@@ -1321,7 +1330,7 @@ mod tests {
         for extra in [1, 5, 13, 27, 51] {
             let mut short = fixture(rows - extra, width, false);
             short.calendar_offset = full.calendar_offset + extra;
-            short.dates = full.dates[extra..].to_vec();
+            short.bar_times = full.bar_times[extra..].to_vec();
             for (&field, column) in &full.loaded.numeric {
                 let cols = column.cols();
                 short.loaded.numeric.insert(
@@ -1346,7 +1355,7 @@ mod tests {
                 let first = checked.warmup_days;
                 let a = evaluate_on_panel_from(&checked, &full, &mask, extra + first).unwrap();
                 let b = evaluate_on_panel_from(&checked, &short, &short_mask, first).unwrap();
-                assert_eq!(a.dates, b.dates);
+                assert_eq!(a.bar_times, b.bar_times);
                 assert!(a.values.iter().any(|v| v.is_finite()));
                 assert!(
                     a.values

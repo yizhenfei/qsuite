@@ -7,7 +7,7 @@ use clap::Parser;
 use config::Config;
 use qsuite_data_engine::SharedDataEngine;
 use qsuite_eval::{ComputePool, DedupPanelCache};
-use qsuite_store::DataStore;
+use qsuite_store::{CryptoDataStore, DataStore};
 use qsuite_worker_proto::{
     ws::{WebSocket, WsMessage},
     *,
@@ -205,6 +205,9 @@ impl SessionReports {
         if let Some(cas) = &worker.cas {
             telemetry.cas_disk_used_mb = cas.used_disk_bytes() / 1048576;
         }
+        if let Some(cas) = &worker.crypto_cas {
+            telemetry.cas_disk_used_mb += cas.used_disk_bytes() / 1048576;
+        }
         telemetry.session_id.clone_from(&self.session_id);
         {
             let mut seq = self.sequence.lock().unwrap();
@@ -257,6 +260,7 @@ struct Worker {
     kernel: ComputeKernel,
     cas: Option<Arc<CasMarketStore>>,
     builder: Option<StrategyBuilder>,
+    crypto_cas: Option<Arc<CasMarketStore>>,
     warm: Mutex<Vec<String>>,
     guard: Arc<IncrementalMemoryGuard>,
     capabilities: WorkerCapabilities,
@@ -264,23 +268,40 @@ struct Worker {
 impl Worker {
     fn new(cfg: &Config) -> Result<Self, ProtoError> {
         let hello = &cfg.hello;
-        let cas = if hello.kind == WorkerKind::Remote {
-            Some(Arc::new(
-                CasMarketStore::new(
-                    cfg.root.clone(),
-                    hello.cas_disk_limit_mb.saturating_mul(1048576),
-                    cfg.master.clone(),
-                    cfg.token.clone(),
-                )
-                .map_err(|e| ProtoError::Config(e.to_string()))?,
-            ))
+        let (cas, crypto_cas) = if hello.kind == WorkerKind::Remote {
+            let limit = hello.cas_disk_limit_mb.saturating_mul(1048576);
+            (
+                Some(Arc::new(
+                    CasMarketStore::new(
+                        cfg.root.clone(),
+                        limit,
+                        cfg.master.clone(),
+                        cfg.token.clone(),
+                    )
+                    .map_err(|e| ProtoError::Config(e.to_string()))?,
+                )),
+                Some(Arc::new(
+                    CasMarketStore::new_crypto(
+                        cfg.root.join("crypto"),
+                        limit,
+                        cfg.master.clone(),
+                        cfg.token.clone(),
+                    )
+                    .map_err(|e| ProtoError::Config(e.to_string()))?,
+                )),
+            )
         } else {
-            None
+            (None, None)
         };
         let store = if let Some(cas) = &cas {
             DataStore::with_resolver(&cfg.root, cas.clone())
         } else {
             DataStore::new(&cfg.root)
+        };
+        let crypto_store = if let Some(cas) = &crypto_cas {
+            CryptoDataStore::with_resolver(cfg.root.join("crypto"), cas.clone())
+        } else {
+            CryptoDataStore::new(cfg.root.join("crypto"))
         };
         let shared_cache_bytes = (hello
             .field_cache_limit_mb
@@ -315,6 +336,7 @@ impl Worker {
                 panel_cap.unwrap_or(shared_cache_bytes),
             )),
         )
+        .with_crypto_store(crypto_store)
         .with_shared_cache_budget(shared_cache_bytes)
         .with_explicit_cache_caps(field_cap, panel_cap, Some(screen_cap))
         .with_lgbm_library_path(cfg.lightgbm_library_path.clone())
@@ -325,6 +347,7 @@ impl Worker {
             kernel,
             cas,
             builder,
+            crypto_cas,
             warm: Mutex::default(),
         })
     }
@@ -365,17 +388,22 @@ impl Worker {
                     .map(|out| ComputeResponse::StrategyCompiled(Box::new(out)));
             }
             let fetch = Instant::now();
-            let _batch = self.cas.as_ref().map(|c| c.pin());
-            let resolved_manifest = if let Some(cas) = &self.cas {
-                let (id, _) = cas
-                    .ensure_manifest(manifest.as_deref())
-                    .map_err(|e| match e {
-                        qsuite_store::StoreError::IntegrityMismatch { .. } => {
-                            ProtoError::ManifestMismatch(e.to_string())
-                        }
-                        _ => ProtoError::Storage(e.to_string()),
-                    })?;
-                Some(id)
+            let is_crypto = payload.is_crypto();
+            let active_cas = if is_crypto {
+                &self.crypto_cas
+            } else {
+                &self.cas
+            };
+            let _batch = active_cas.as_ref().map(|c| c.pin());
+            let resolved_manifest = if let Some(cas) = active_cas {
+                let expected = if is_crypto { None } else { manifest.as_deref() };
+                let (id, _) = cas.ensure_manifest(expected).map_err(|e| match e {
+                    qsuite_store::StoreError::IntegrityMismatch { .. } => {
+                        ProtoError::ManifestMismatch(e.to_string())
+                    }
+                    _ => ProtoError::Storage(e.to_string()),
+                })?;
+                if is_crypto { manifest } else { Some(id) }
             } else {
                 manifest
             };

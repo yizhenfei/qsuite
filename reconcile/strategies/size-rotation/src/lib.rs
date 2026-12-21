@@ -52,10 +52,18 @@ impl Strategy for SizeRotation {
         for pos in positions {
             if Some(pos.symbol) != target
                 && let Some(bar) = tradable(ctx, pos.symbol)
-                && value(pos.sellable_qty, bar.open) >= MIN_TRADE
+                && value(jq_strategy_common::whole(pos.sellable_qty), bar.open) >= MIN_TRADE
             {
-                submit_qty(ctx, pos.symbol, Side::Sell, pos.sellable_qty)?;
-                let proceeds = value(pos.sellable_qty, execution_price(ctx, bar, false, 5));
+                submit_qty(
+                    ctx,
+                    pos.symbol,
+                    Side::Sell,
+                    jq_strategy_common::whole(pos.sellable_qty),
+                )?;
+                let proceeds = value(
+                    jq_strategy_common::whole(pos.sellable_qty),
+                    execution_price(ctx, bar, false, 5),
+                );
                 available += proceeds - commission(proceeds, 2);
             }
         }

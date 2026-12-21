@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { PhaseKind, ServiceStatus, StudyDetail, StudySegment, TaskKind } from '../api/types';
+import type { MarketDomain, PhaseKind, ServiceStatus, StudyDetail, StudySegment, TaskKind } from '../api/types';
+import { barIntervalLabel, cryptoInstrumentLabel } from './crypto';
 import { taskKinds } from './taskLabels';
 import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
@@ -41,7 +42,13 @@ function Overview({ detail, canSync, syncBusy, hasActiveSync, onSync, onVoid }: 
 }) {
   const { study } = detail;
   const labels = useStudyLabels();
-  const fields = [['股票池', labels.universe(study.universe)], ['基准指数', labels.benchmark(study.benchmark)],
+  const fields = study.market === 'crypto' ? [
+    ['交易标的', cryptoInstrumentLabel(study.universe)],
+    ['K 线周期', barIntervalLabel(study.bar_interval)],
+    ['基准标的', cryptoInstrumentLabel(study.benchmark)],
+    ['单边手续费率', `${study.fee_bps ?? 5} bps`],
+    ['成交价口径', labels.exec_price(study.exec_price)],
+  ] : [['股票池', labels.universe(study.universe)], ['基准指数', labels.benchmark(study.benchmark)],
     ['行业中性化', labels.neutralize(study.neutralize)], ['成交价口径', labels.exec_price(study.exec_price)]];
   return <section className="view" aria-label="概览">
     {canSync && (
@@ -138,7 +145,7 @@ interface Props {
   route: StudyRoute;
   openLibrary: () => void;
   onCompare: (ids: number[]) => void;
-  onStudyLoaded: (name: string) => void;
+  onStudyLoaded: (name: string, market?: MarketDomain) => void;
   onSubviewChange: (view: StudySubview, options?: { replace: boolean }) => void;
   onJobTabChange: (tab: JobTab) => void;
   onFactorTabChange: (tab: FactorTab) => void;
@@ -207,7 +214,7 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   useEffect(() => {
     if (study) {
       setPoll(study.status === 'active');
-      onStudyLoaded(study.name);
+      onStudyLoaded(study.name, study.market);
     }
   }, [study?.name, study?.status, onStudyLoaded]);
   useEffect(() => {

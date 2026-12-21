@@ -3,7 +3,8 @@ use crate::{Account, MarketView, broker::Broker};
 use qsuite_core::{FeeType, SettlementCycle};
 use qsuite_store::safe_haven::{SYMBOLS, request};
 use qsuite_strategy_sdk::{
-    AdjustMode, OrderRequest, OrderType, RejectReason, SecurityFilter, Side, Symbol, TradingPhase,
+    AdjustMode, OrderRequest, OrderType, Qty, RejectReason, SecurityFilter, Side, Symbol,
+    TradingPhase,
 };
 
 fn etfs(first: TradeDate) -> Vec<SecurityInfo> {
@@ -98,7 +99,7 @@ fn access_is_per_view_and_prevents_direct_orders_and_lookback() {
         for (symbol, qty) in [(hidden, 100), (sym, 99), (sym, 100)] {
             broker
                 .submit(
-                    &OrderRequest::new(symbol, Side::Buy, qty, OrderType::Market),
+                    &OrderRequest::new(symbol, Side::Buy, Qty::shares(qty), OrderType::Market),
                     days[1],
                     TradingPhase::OnBarOpen,
                     None,
@@ -124,7 +125,7 @@ fn access_is_per_view_and_prevents_direct_orders_and_lookback() {
         }
         broker
             .submit(
-                &OrderRequest::new(sym, Side::Sell, 100, OrderType::Market),
+                &OrderRequest::new(sym, Side::Sell, Qty::shares(100), OrderType::Market),
                 days[1],
                 TradingPhase::OnBarClose,
                 Some(days[2]),

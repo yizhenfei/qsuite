@@ -13,7 +13,8 @@ use qsuite_factor_store::{FactorKind, FactorStore, StudyStatus};
 use qsuite_strategy_compiler::CompileOutcome;
 use qsuite_worker_proto::{
     BlobRef, ComputeRequest, ComputeResponse, ProtoError, RunBacktestOutput, RunBacktestRequest,
-    WireBacktestFactor, WireBacktestFactorSource,
+    RunCryptoBacktestRequest, WireBacktestFactor, WireBacktestFactorSource,
+    WireCryptoBacktestFactor,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -346,6 +347,12 @@ impl JobManager {
             cost_parameters(&request)?;
             let store = manager.backtest_store();
             let detail = store.get_strategy_detail(&strategy_target)?;
+            if detail.strategy.market != study.market {
+                return Err(JobsError::Invalid(format!(
+                    "strategy market {:?} does not match study market {:?}",
+                    detail.strategy.market, study.market
+                )));
+            }
             let build = match strategy_build_id {
                 Some(id) => store.get_strategy_build(&detail.strategy.id.to_string(), id)?,
                 None => detail.latest_build.ok_or_else(|| {
@@ -655,8 +662,22 @@ impl JobManager {
         cancel_tx: watch::Sender<bool>,
     ) -> Result<Option<(String, Box<RunBacktestOutput>)>> {
         let log = self.backtest_log(task.id);
-        let req = self.backtest_request_with_plugin(&task, cached, include_plugin_bytes)?;
-        let hash = req.plugin_sha256.clone();
+        let study = self
+            .factor_store()
+            .resolve_study(Some(&task.study_id.to_string()))?;
+        let (hash, compute_req) = if study.market == "crypto" {
+            let req = self.crypto_backtest_request(&task, &study)?;
+            (
+                req.plugin_sha256.clone(),
+                ComputeRequest::RunCryptoBacktest(Box::new(req)),
+            )
+        } else {
+            let req = self.backtest_request_with_plugin(&task, cached, include_plugin_bytes)?;
+            (
+                req.plugin_sha256.clone(),
+                ComputeRequest::RunBacktest(Box::new(req)),
+            )
+        };
         let changes = self.inner.bt_changes.clone();
         let waiting = AtomicBool::new(false);
         let task_id = task.id;
@@ -729,17 +750,21 @@ impl JobManager {
                     last_write = Some(std::time::Instant::now());
                     bt_changes.send_replace(());
                 };
-                let req_enum = ComputeRequest::RunBacktest(Box::new(req));
-                let bt_mem_mb = if let ComputeRequest::RunBacktest(ref b) = req_enum {
-                    ((b.blobs.len() as u64).saturating_add(64 * 1024 * 1024)).div_ceil(1024 * 1024)
-                } else {
-                    64
+                let bt_mem_mb = match &compute_req {
+                    ComputeRequest::RunBacktest(b) => {
+                        ((b.blobs.len() as u64).saturating_add(64 * 1024 * 1024)).div_ceil(1024 * 1024)
+                    }
+                    ComputeRequest::RunCryptoBacktest(b) => {
+                        ((b.blobs.len() as u64).saturating_add(64 * 1024 * 1024)).div_ceil(1024 * 1024)
+                    }
+                    _ => 64,
                 };
-                let bt_spec = qsuite_worker_proto::ComputeDemandSpec::from_request(&req_enum, bt_mem_mb);
-                let bt_units = req_enum.estimated_units().max(1);
+                let bt_spec =
+                    qsuite_worker_proto::ComputeDemandSpec::from_request(&compute_req, bt_mem_mb);
+                let bt_units = compute_req.estimated_units().max(1);
                 backend.report_supply_spec("backtest", bt_spec.clone(), bt_units, 1);
                 let bt_result = backend.execute_request_with_progress(
-                    req_enum,
+                    compute_req,
                     &stop,
                     Some(&mut on_progress),
                 );
@@ -840,6 +865,110 @@ impl JobManager {
             dividend_tax: setting(&request.dividend_tax, "statutory").into(),
             params: request.params.clone(),
             mounted_factors,
+        })
+    }
+
+    fn crypto_backtest_request(
+        &self,
+        task: &BacktestTaskRecord,
+        study: &StudyRecord,
+    ) -> Result<RunCryptoBacktestRequest> {
+        let request = &task.request;
+        let segment = study
+            .current_segment()
+            .filter(|s| s.seq == task.segment_seq)
+            .ok_or_else(|| JobsError::Conflict("课题阶段已变更".into()))?;
+        let build = self
+            .backtest_store()
+            .get_strategy_build(&task.strategy_id.to_string(), task.strategy_build_id)?;
+        let cached = match self
+            .strategy_compiler()
+            .ensure_compiled(&build.source_sha256, &build.source_code)?
+        {
+            Ok(cached) => cached,
+            Err(CompileOutcome::Failed {
+                compiler_output, ..
+            }) => {
+                return Err(JobsError::Invalid(format!(
+                    "策略构建版本 v{} 在当前平台/SDK 下自动编译失败：\n{}",
+                    build.build_seq, compiler_output
+                )));
+            }
+            Err(CompileOutcome::Succeeded { .. }) => unreachable!(),
+        };
+        let blobs = cached.bytes;
+        let plugin_len = blobs.len();
+        let date_ms = |s: &str| -> Result<i64> {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                return Ok(dt.timestamp_millis());
+            }
+            let d: chrono::NaiveDate = s
+                .parse()
+                .map_err(|_| JobsError::Invalid(format!("invalid date {s:?}")))?;
+            Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis())
+        };
+        let start_time_ms = date_ms(request.start_date.as_deref().unwrap_or(&segment.start_date))?;
+        let end_time_ms = match request.end_date.as_deref().or(segment.end_date.as_deref()) {
+            Some(s) => date_ms(s)?,
+            None => {
+                let manifest =
+                    qsuite_store::CryptoDataStore::new(self.layout().market_dir().join("crypto"))
+                        .read_manifest()
+                        .map_err(|e| JobsError::External(e.to_string()))?;
+                manifest.cutoff_time_ms
+            }
+        };
+        let interval = request
+            .bar_interval
+            .as_deref()
+            .unwrap_or(&study.bar_interval)
+            .to_owned();
+        let factors = self.factor_store();
+        let mut grouped = BTreeMap::<_, Vec<_>>::new();
+        for b in &request.factor_bindings {
+            grouped.entry(b.factor_id).or_default().push(b.slot.clone());
+        }
+        let mut mounted_factors = Vec::new();
+        for (id, slots) in grouped {
+            let detail =
+                factors.get_factor_detail_in_study(Some(task.study_id), &id.to_string())?;
+            if detail.factor.kind != FactorKind::Expr {
+                return Err(JobsError::Invalid(
+                    "crypto backtest currently supports expression factors only".into(),
+                ));
+            }
+            mounted_factors.push(WireCryptoBacktestFactor {
+                slots,
+                expr_toml: detail.factor.expr_toml,
+            });
+        }
+        Ok(RunCryptoBacktestRequest {
+            plugin_sha256: cached.plugin_sha256,
+            plugin_target_abi: qsuite_worker_proto::WorkerTargetAbi::current(),
+            plugin_blob: BlobRef {
+                offset: 0,
+                len: plugin_len
+                    .try_into()
+                    .map_err(|_| JobsError::Invalid("plugin too large".into()))?,
+            },
+            blobs,
+            interval,
+            start_time_ms,
+            end_time_ms,
+            lookback_bars: 250,
+            benchmark: Some(study.benchmark.clone()),
+            initial_cash: parse(setting(&request.initial_cash, "100000"))?,
+            spot_maker_fee_rate: parse(setting(&request.spot_maker_fee_rate, "0.0010"))?,
+            spot_taker_fee_rate: parse(setting(&request.spot_taker_fee_rate, "0.0010"))?,
+            perp_maker_fee_rate: parse(setting(&request.perp_maker_fee_rate, "0.0002"))?,
+            perp_taker_fee_rate: parse(setting(&request.perp_taker_fee_rate, "0.0005"))?,
+            slippage_bps: parse(setting(&request.slippage_bps, "0"))?,
+            max_leverage: parse(setting(&request.max_leverage, "1"))?,
+            maintenance_margin_rate: parse(setting(&request.maintenance_margin_rate, "0.005"))?,
+            liquidation_fee_rate: parse(setting(&request.liquidation_fee_rate, "0.005"))?,
+            intrabar_1m: request.intrabar_1m.unwrap_or(false),
+            mounted_factors,
+            params: request.params.clone(),
         })
     }
 

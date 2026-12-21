@@ -1,13 +1,21 @@
 use crate::{BuiltinField, Dataset, Expr, ExprKind, FactorError, FactorSpec, Op, ParamValue};
+use qsuite_core::MarketDomain;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-pub(crate) const fn sma_warmup(n: usize, m: usize) -> usize {
+pub const fn max_window_for_market(market: MarketDomain) -> i64 {
+    match market {
+        MarketDomain::CnA => 252,
+        MarketDomain::Crypto => 2880,
+    }
+}
+
+pub(crate) const fn sma_warmup_for_market(n: usize, m: usize, max_w: usize) -> usize {
     if m == n {
         return 0;
     }
     let days = (5 * n).div_ceil(m);
-    if days > 252 { 252 } else { days }
+    if days > max_w { max_w } else { days }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -89,9 +97,8 @@ impl BuiltinField {
             Shape::Panel
         };
         let value_type = match self {
-            AdjOpen | AdjHigh | AdjLow | AdjClose | AdjVwap | BenchOpen | BenchClose => {
-                ValueType::AdjPrice
-            }
+            AdjOpen | AdjHigh | AdjLow | AdjClose | AdjVwap | BenchOpen | BenchClose
+            | MarkClose | IndexClose | SpotClose => ValueType::AdjPrice,
             Amount
             | BenchAmount
             | Cap
@@ -125,16 +132,23 @@ impl BuiltinField {
             | EvtForecastNetProfit
             | EvtExpressRevenue
             | EvtExpressNetProfit
-            | EvtRepurchaseAmount90d => ValueType::Amount,
+            | EvtRepurchaseAmount90d
+            | TakerBuyAmount
+            | OpenInterestValue => ValueType::Amount,
             RawClose | PreClose | LimitUp | LimitDown => ValueType::RawPrice,
             HasPriceLimit | IsSt | EvtForecastIsLoss => ValueType::Bool,
             ListDays | TurnoverRate | TurnoverRateF | Pe | PeTtm | Pb | Ps | PsTtm | DvRatio
             | DvTtm | FinRevenueYoy | FinNetProfitYoy | FinRoe | FinRoeDt | FinRoa
             | FinGrossMargin | EvtForecastPchg | EvtExpressRoe | EvtFloatRatio30d
             | EvtFloatRatio90d | EvtHolderNetRatio60d | EvtPledgeRatio | EvtHolderNum
-            | EvtHolderNumChg => ValueType::Number,
+            | EvtHolderNumChg | TakerBuyRatio | TradeCount | PerpBasis | FundingRate
+            | TopLsPosRatio | TopLsAccRatio | GlobalLsAccRatio | TakerLsVolRatio => {
+                ValueType::Number
+            }
             AdjVolume | ShortVolume | ShortSellVolume | ShortRepayVolume | MfNetVol
-            | MfMainNetVol | EtfShare => ValueType::AdjVolume,
+            | MfMainNetVol | EtfShare | TakerBuyVol | NetTakerVol | SpotVolume | OpenInterest => {
+                ValueType::AdjVolume
+            }
         };
         ExprType { shape, value_type }
     }
@@ -264,9 +278,10 @@ pub fn dsl_typing_rules() -> &'static [&'static str] {
 }
 
 impl Program {
-    pub fn compile(
+    pub fn compile_for_market(
         spec: &FactorSpec,
         params: &[(String, ParamValue)],
+        market: MarketDomain,
     ) -> Result<Self, FactorError> {
         let mut p = Self::default();
         let mut names = HashMap::new();
@@ -275,7 +290,7 @@ impl Program {
             names.insert(name.as_str(), id);
         }
         for step in &spec.steps {
-            let id = p.expr(&step.expr, &step.name, &names, params)?;
+            let id = p.expr(&step.expr, &step.name, &names, params, market)?;
             names.insert(&step.name, id);
             p.steps.push((step.name.clone(), p.nodes[id].ty));
             p.output = id;
@@ -315,15 +330,30 @@ impl Program {
         step: &str,
         names: &HashMap<&str, usize>,
         params: &[(String, ParamValue)],
+        market: MarketDomain,
     ) -> Result<usize, FactorError> {
         use Op::*;
         use ValueType::*;
         let err = |msg| FactorError::ty(step, expr.offset, msg);
+        let max_w = max_window_for_market(market);
         let (op, args) = match &expr.kind {
             ExprKind::IntLit(i) => return Ok(self.constant(ParamValue::Int(*i))),
             ExprKind::FloatLit(f) => return Ok(self.constant(ParamValue::Float(*f))),
             ExprKind::Ident(name) => {
                 return if let Some(f) = BuiltinField::from_ident(name) {
+                    if !f.supported_markets().supports(market) {
+                        let msg = match market {
+                            MarketDomain::Crypto => format!(
+                                "field '{}' is not supported in crypto time-series mode; run `qsuite capabilities --market crypto` for allowed fields",
+                                f.as_str()
+                            ),
+                            MarketDomain::CnA => format!(
+                                "field '{}' is crypto-only and not supported in cn_a mode; run `qsuite capabilities --market cn-a` for allowed fields",
+                                f.as_str()
+                            ),
+                        };
+                        return Err(FactorError::ty(step, expr.offset, msg));
+                    }
                     Ok(self.push(Instruction::Field(f), f.expr_type(), 0))
                 } else {
                     names
@@ -334,12 +364,25 @@ impl Program {
             }
             ExprKind::Call { op, args } => (*op, args),
         };
+        if !op.supported_markets().supports(market) {
+            let msg = match market {
+                MarketDomain::Crypto => format!(
+                    "operator '{}' is cross-sectional or A-share only and is not supported in crypto time-series mode; use ts_* operators and run `qsuite capabilities --market crypto`",
+                    op.func_name()
+                ),
+                MarketDomain::CnA => format!(
+                    "operator '{}' is not supported in cn_a mode",
+                    op.func_name()
+                ),
+            };
+            return Err(FactorError::ty(step, expr.offset, msg));
+        }
         if args.len() != op.arity() {
             return Err(err("incorrect argument count"));
         }
         let ids = args
             .iter()
-            .map(|a| self.expr(a, step, names, params))
+            .map(|a| self.expr(a, step, names, params, market))
             .collect::<Result<Vec<_>, _>>()?;
         let ty = |i: usize| self.nodes[ids[i]].ty;
         let vt = |i| ty(i).value_type;
@@ -413,12 +456,14 @@ impl Program {
                     return Err(err("ts_sma input requires a numeric series or panel"));
                 }
                 let n = integer_arg(&args[1], params)
-                    .filter(|n| (1..=252).contains(n))
+                    .filter(|n| (1..=max_w).contains(n))
                     .ok_or_else(|| {
                         FactorError::ty(
                             step,
                             args[1].offset,
-                            "ts_sma window n requires an integer literal or parameter in 1..=252",
+                            format!(
+                                "ts_sma window n requires an integer literal or parameter in 1..={max_w}"
+                            ),
                         )
                     })?;
                 let m = integer_arg(&args[2], params)
@@ -430,7 +475,7 @@ impl Program {
                             "ts_sma weight m requires an integer literal or parameter in 1..=n",
                         )
                     })?;
-                warmup += sma_warmup(n as usize, m as usize);
+                warmup += sma_warmup_for_market(n as usize, m as usize, max_w as usize);
                 first
             }
             TsRegBetaIf => {
@@ -449,12 +494,14 @@ impl Program {
                     ));
                 }
                 let d = integer_arg(&args[3], params)
-                    .filter(|d| (2..=252).contains(d))
+                    .filter(|d| (2..=max_w).contains(d))
                     .ok_or_else(|| {
                         FactorError::ty(
                             step,
                             args[3].offset,
-                            "ts_regbeta_if window requires an integer literal or parameter in 2..=252",
+                            format!(
+                                "ts_regbeta_if window requires an integer literal or parameter in 2..={max_w}"
+                            ),
                         )
                     })?;
                 warmup += d as usize;
@@ -466,12 +513,14 @@ impl Program {
                 }
                 let window = args.last().unwrap();
                 let d = integer_arg(window, params)
-                    .filter(|d| (1..=252).contains(d))
+                    .filter(|d| (1..=max_w).contains(d))
                     .ok_or_else(|| {
                         FactorError::ty(
                             step,
                             window.offset,
-                            "window requires an integer literal or parameter in 1..=252",
+                            format!(
+                                "window requires an integer literal or parameter in 1..={max_w}"
+                            ),
                         )
                     })?;
                 if (0..ids.len() - 1).any(|i| vt(i) == Bool || ty(i).shape == Shape::Scalar) {
@@ -569,6 +618,9 @@ enum Group {
     FlowMargin,
     Event,
     Etf,
+    CryptoOrderflow,
+    CryptoPerp,
+    CryptoSentiment,
 }
 
 impl Group {
@@ -582,6 +634,9 @@ impl Group {
             Self::FlowMargin => "flow_margin",
             Self::Event => "event",
             Self::Etf => "etf",
+            Self::CryptoOrderflow => "crypto_orderflow",
+            Self::CryptoPerp => "crypto_perp",
+            Self::CryptoSentiment => "crypto_sentiment",
         }
     }
 
@@ -592,6 +647,14 @@ impl Group {
             EtfShare => Self::Etf,
             IsSt | Cap | CircCap | FreeCap | TurnoverRateF | Pe | PeTtm | Pb | Ps | PsTtm
             | DvRatio | DvTtm => Self::CapValuation,
+            TakerBuyVol | TakerBuyAmount | NetTakerVol | TakerBuyRatio | TradeCount => {
+                Self::CryptoOrderflow
+            }
+            MarkClose | IndexClose | SpotClose | SpotVolume | PerpBasis | FundingRate => {
+                Self::CryptoPerp
+            }
+            OpenInterest | OpenInterestValue | TopLsPosRatio | TopLsAccRatio | GlobalLsAccRatio
+            | TakerLsVolRatio => Self::CryptoSentiment,
             _ => match field.dataset() {
                 Some(Dataset::FinancialReport) => Self::Fundamental,
                 Some(Dataset::MarginTrading | Dataset::MoneyFlow) => Self::FlowMargin,
@@ -633,9 +696,17 @@ fn scope(
             _ => continue,
         };
     }
-    let stock = groups
-        .iter()
-        .any(|g| !matches!(g, Group::Ohlcv | Group::Benchmark | Group::Etf));
+    let stock = groups.iter().any(|g| {
+        !matches!(
+            g,
+            Group::Ohlcv
+                | Group::Benchmark
+                | Group::Etf
+                | Group::CryptoOrderflow
+                | Group::CryptoPerp
+                | Group::CryptoSentiment
+        )
+    });
     let scope = match (stock, groups.contains(&Group::Etf)) {
         (true, true) => {
             return Err(FactorError::ty(
@@ -927,8 +998,15 @@ impl Canonical {
 }
 
 pub fn check_factor(spec: &FactorSpec) -> Result<CheckedFactor, FactorError> {
-    let defaults = Program::compile(spec, &spec.default_params)?;
-    let uses = crate::engine::reachable_uses(&defaults);
+    check_factor_for_market(spec, MarketDomain::CnA)
+}
+
+pub fn check_factor_for_market(
+    spec: &FactorSpec,
+    market: MarketDomain,
+) -> Result<CheckedFactor, FactorError> {
+    let defaults = Program::compile_for_market(spec, &spec.default_params, market)?;
+    let uses = crate::engine::reachable_uses_for_market(&defaults, market);
     let has_standard_windows = defaults.nodes.iter().zip(&uses).all(|(node, &count)| {
         let Instruction::Call(op, args) = &node.instruction else {
             return true;
@@ -942,13 +1020,34 @@ pub fn check_factor(spec: &FactorSpec) -> Result<CheckedFactor, FactorError> {
             op if op.rolling() => &args[args.len() - 1..],
             _ => return true,
         };
-        windows.iter().all(|&i| {
-            matches!(
+        windows.iter().all(|&i| match market {
+            MarketDomain::CnA => matches!(
                 defaults.nodes[i].instruction,
                 Instruction::Constant(ParamValue::Int(
                     1 | 2 | 3 | 5 | 10 | 15 | 20 | 30 | 40 | 60 | 120 | 240
                 ))
-            )
+            ),
+            MarketDomain::Crypto => matches!(
+                defaults.nodes[i].instruction,
+                Instruction::Constant(ParamValue::Int(
+                    1 | 2
+                        | 3
+                        | 4
+                        | 6
+                        | 8
+                        | 12
+                        | 24
+                        | 48
+                        | 72
+                        | 96
+                        | 120
+                        | 168
+                        | 240
+                        | 336
+                        | 360
+                        | 720
+                ))
+            ),
         })
     });
     let (asset_scope, field_groups) = scope(&defaults, &uses, spec)?;
@@ -963,7 +1062,7 @@ pub fn check_factor(spec: &FactorSpec) -> Result<CheckedFactor, FactorError> {
     let program = if spec.default_params == spec.effective_params {
         defaults
     } else {
-        Program::compile(spec, &spec.effective_params)?
+        Program::compile_for_market(spec, &spec.effective_params, market)?
     };
     let node = &program.nodes[program.output];
     Ok(CheckedFactor {
@@ -975,7 +1074,7 @@ pub fn check_factor(spec: &FactorSpec) -> Result<CheckedFactor, FactorError> {
         skeleton_hash: hex(arena.nodes[core].skeleton),
         has_outer_ind_neut,
         has_standard_windows,
-        fields: crate::engine::program_fields(&program),
+        fields: crate::engine::program_fields_for_market(&program, market),
         spec: spec.clone(),
         step_types: program.steps,
         output_type: node.ty,

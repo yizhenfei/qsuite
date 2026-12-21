@@ -190,7 +190,7 @@ impl FactorStore {
             )));
         }
         check_range(&study, seq, &start, &end)?;
-        let id = resolve(tx, target)?;
+        let id = resolve_in_market(tx, &study.market, target)?;
         let factor = match record(tx, study_id, id) {
             Ok(f) => f,
             Err(FactorStoreError::NotFound(_)) => {
@@ -232,6 +232,166 @@ impl FactorStore {
         let eval_id = archive_eval(tx, &study, seq, &factor, report)?;
         let factor = record(tx, study_id, id)?;
 
+        Ok((factor, eval_id))
+    }
+
+    pub fn save_time_series_eval_in_study(
+        &self,
+        study_id: i64,
+        segment_seq: Option<i32>,
+        target: &str,
+        report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        self.require_database(target)?;
+        self.write_tx(|tx| {
+            Self::save_time_series_eval_in_study_in(tx, study_id, segment_seq, target, report)
+        })
+    }
+
+    pub fn save_time_series_eval_in_study_in(
+        tx: &Transaction<'_>,
+        study_id: i64,
+        segment_seq: Option<i32>,
+        target: &str,
+        report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        let study = load_study(tx, Some(study_id))?;
+        if study.market != "crypto" {
+            return Err(FactorStoreError::InvalidInput(format!(
+                "study {} is market {:?}, not crypto",
+                study.name, study.market
+            )));
+        }
+        if study.status != StudyStatus::Active {
+            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                "study {} is {} and read-only",
+                study.name, study.status
+            )));
+        }
+        let fmt_ms = |ms: i64| -> Result<String> {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .ok_or_else(|| FactorStoreError::InvalidInput(format!("invalid epoch ms {ms}")))
+        };
+        let start = fmt_ms(report.start_time_ms)?;
+        let end = fmt_ms(report.end_time_ms)?;
+        let cutoff = fmt_ms(report.data_cutoff_time_ms)?;
+        let seq = segment_seq.unwrap_or(study.current_segment_seq);
+        if seq != study.current_segment_seq {
+            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                "segment {seq} is frozen or locked; current segment is {}",
+                study.current_segment_seq
+            )));
+        }
+        check_range(&study, seq, &start, &end)?;
+        let id = resolve_in_market(tx, &study.market, target)?;
+        let factor = match record(tx, study_id, id) {
+            Ok(f) => f,
+            Err(FactorStoreError::NotFound(_)) => {
+                let (kind, source): (String, String) =
+                    tx.query_row("SELECT kind,source FROM factors WHERE id=?", [id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                let kind = parse_stored(kind)?;
+                require_phase(&study, production_phase(kind))?;
+                let origin = match kind {
+                    FactorKind::Lgbm => StudyFactorOrigin::Combined,
+                    FactorKind::Gru if source == "gru" => StudyFactorOrigin::Mined,
+                    FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
+                    _ => StudyFactorOrigin::Manual,
+                };
+                attach(tx, study_id, id, origin)?;
+                record(tx, study_id, id)?
+            }
+            Err(e) => return Err(e),
+        };
+        if factor.expr_hash != report.expr_hash {
+            return Err(FactorStoreError::Storage(format!(
+                "evaluation expression hash differs from factor #{id}"
+            )));
+        }
+        let ts_json = serde_json::to_string(report)?;
+        let m = &report.metrics;
+        let detail = serde_json::to_string(&StoredEvalDetail {
+            research: Default::default(),
+            yearly_breakdown: Vec::new(),
+            quantiles: None,
+        })?;
+        let timestamp = now();
+        let eval_id = archive!(tx, id, report.eval_config_hash,
+            market => "crypto",
+            bar_interval => report.interval.as_str(),
+            fee_bps => report.fee_bps,
+            ts_metrics_json => Some(ts_json),
+            data_latest_date => cutoff,
+            start_date => start,
+            end_date => end,
+            trading_days => m.days.round().max(0.0) as i64,
+            universe => study.universe.as_str(),
+            benchmark => study.benchmark.as_str(),
+            min_list_days => 0i64,
+            neutralize => "none",
+            exec_price => study.exec_price.as_str(),
+            truncation => 0.0f64,
+            decay => 0i64,
+            booksize => 1.0f64,
+            ic_horizon => 1i64,
+            param_overrides_json => "{}",
+            ic_periods => 0i64,
+            ic_mean => Option::<f64>::None,
+            ic_std => Option::<f64>::None,
+            ic_ir => Option::<f64>::None,
+            ic_ann_ir => Option::<f64>::None,
+            ic_t_stat => Option::<f64>::None,
+            ic_win_rate => Option::<f64>::None,
+            rank_ic_mean => Option::<f64>::None,
+            rank_ic_std => Option::<f64>::None,
+            rank_ic_ir => Option::<f64>::None,
+            rank_ic_ann_ir => Option::<f64>::None,
+            rank_ic_t_stat => Option::<f64>::None,
+            rank_ic_win_rate => Option::<f64>::None,
+            excess_pnl => m.excess_vs_hodl,
+            total_excess_return => m.total_net_return,
+            ann_excess_return => m.ann_net_return,
+            ann_raw_return => m.ann_net_return,
+            ann_excess_vol => Option::<f64>::None,
+            ir => m.net_sharpe.unwrap_or(0.0),
+            max_drawdown => m.max_drawdown,
+            max_dd_days => m.max_dd_duration_days.round().max(0.0) as i64,
+            calmar => m.net_calmar.unwrap_or(0.0),
+            win_days_ratio => m.positive_subperiod_ratio,
+            fitness => m.net_sharpe,
+            avg_long_count => m.active_exposure_ratio,
+            avg_pool_count => report.instruments.len() as f64,
+            one_sided_turnover => Some(m.daily_turnover),
+            two_sided_turnover => Some(m.daily_turnover),
+            margin_bps => m.net_bps_per_turnover,
+            limit_up_blocked_count => 0i64,
+            limit_up_blocked_ratio => 0.0f64,
+            limit_down_blocked_count => 0i64,
+            suspended_blocked_count => 0i64,
+            monotonicity_corr => Option::<f64>::None,
+            top_bottom_spread_ann => Option::<f64>::None,
+            detail_json => detail,
+            evaluated_at => timestamp,
+        )?;
+        tx.execute(
+            "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id)
+                 VALUES(?,?,?,?)
+                 ON CONFLICT(study_id,factor_id,segment_seq) DO UPDATE
+                 SET eval_id=excluded.eval_id",
+            params![study.id, id, seq, eval_id],
+        )?;
+        if factor.status == FactorStatus::Draft
+            && study.is_phase_active(production_phase(factor.kind))
+        {
+            tx.execute(
+                "UPDATE study_factors SET status='evaluated',updated_at=?
+                 WHERE study_id=? AND factor_id=?",
+                params![now(), study.id, id],
+            )?;
+        }
+        let factor = record(tx, study_id, id)?;
         Ok((factor, eval_id))
     }
     pub fn list_factors(&self, query: &ListFactorsQuery) -> Result<Vec<FactorListItem>> {
@@ -472,7 +632,7 @@ impl FactorStore {
             .ok_or_else(|| FactorStoreError::NotFound(target.into()))?;
         let tx = conn.transaction()?;
         let study = load_study(&tx, study_id)?;
-        let id = resolve(&tx, target)?;
+        let id = resolve_in_market(&tx, &study.market, target)?;
         let factor = record(&tx, study.id, id)?;
         let max_end = study.current_segment().and_then(|s| s.end_date.as_deref());
         let mut stmt = tx.prepare(
@@ -798,6 +958,10 @@ pub(super) fn archive_seed_eval(
     let p = &report.portfolio;
     let timestamp = now();
     let eval_id = archive!(tx,id,report.eval_config_hash,
+        market => "cn_a",
+        bar_interval => "1d",
+        fee_bps => 0.0f64,
+        ts_metrics_json => Option::<String>::None,
         data_latest_date => c.data_latest_date.to_string(),
         start_date => c.start_date.to_string(),
         end_date => c.end_date.to_string(),

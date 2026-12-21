@@ -71,6 +71,9 @@ fn study_input<'a>(
     phases: &'a [StudyPhaseBinding],
 ) -> CreateStudyInput<'a> {
     CreateStudyInput {
+        market: "cn_a",
+        bar_interval: "1d",
+        fee_bps: 0.0,
         name,
         description: "",
         universe: "all-stock",

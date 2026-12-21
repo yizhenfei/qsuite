@@ -3,13 +3,11 @@ use std::collections::BTreeMap;
 use qsuite_core::{
     CoreError, PRICE_SCALE, SecurityId, SecurityInfo, SettlementCycle, TradeDate, round_half_up,
 };
-use qsuite_strategy_sdk::{
-    AccountView, MONEY_NONE, Money, PRICE_NONE, PositionView, Price, Symbol,
-};
+use qsuite_strategy_sdk::{AccountView, Currency, Money, PositionView, Qty, Symbol};
 use rust_decimal::Decimal;
 
 use crate::{
-    BacktestError, DividendTaxMode, MarketView,
+    BacktestError, DividendTaxMode, MarketView, cny_money, cny_price,
     config::validate_ratio,
     corporate_action::{DelistEvent, SettlementEvent, apply_corporate_action},
     sdk_raw, symbol,
@@ -100,12 +98,12 @@ impl Position {
     fn view(&self) -> PositionView {
         PositionView {
             symbol: self.symbol,
-            total_qty: self.total_qty,
-            sellable_qty: self.sellable_qty,
-            today_bought_qty: self.today_bought_qty,
-            frozen_sell_qty: self.frozen_sell_qty,
-            avg_cost: sdk_raw(self.avg_cost).map_or(Price(PRICE_NONE), Price),
-            last_price: sdk_raw(self.last_price).map_or(Price(PRICE_NONE), Price),
+            total_qty: Qty::shares(self.total_qty),
+            sellable_qty: Qty::shares(self.sellable_qty),
+            today_bought_qty: Qty::shares(self.today_bought_qty),
+            frozen_sell_qty: Qty::shares(self.frozen_sell_qty),
+            avg_cost: cny_price(self.avg_cost),
+            last_price: cny_price(self.last_price),
             market_value: money_view(self.market_value()),
             unrealized_pnl: money_view(self.unrealized_pnl()),
         }
@@ -329,6 +327,10 @@ impl Account {
             total_equity: money_view(self.available_cash + self.frozen_cash + market_value),
             realized_pnl: money_view(self.realized_pnl),
             unrealized_pnl: money_view(unrealized_pnl),
+            margin_used: Money::zero(Currency::Cny, 4),
+            available_margin: money_view(self.available_cash),
+            effective_leverage_bps: 0,
+            cumulative_funding: Money::zero(Currency::Cny, 4),
         }
     }
 
@@ -451,7 +453,7 @@ pub(crate) fn amount(qty: i64, price: Decimal) -> Result<Decimal, CoreError> {
 }
 
 fn money_view(value: Decimal) -> Money {
-    sdk_raw(value).map_or(Money(MONEY_NONE), Money)
+    cny_money(value)
 }
 
 fn nonnegative_money(value: Decimal, name: &str) -> Result<Decimal, BacktestError> {

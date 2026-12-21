@@ -524,3 +524,216 @@ pub mod optional_display {
             .transpose()
     }
 }
+
+/// Position mode for crypto / CTA time-series evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeSeriesPositionMode {
+    #[default]
+    LongShort,
+    LongOnly,
+}
+
+impl fmt::Display for TimeSeriesPositionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::LongShort => "long_short",
+            Self::LongOnly => "long_only",
+        })
+    }
+}
+
+impl FromStr for TimeSeriesPositionMode {
+    type Err = EvalTypeError;
+    fn from_str(s: &str) -> Result<Self, EvalTypeError> {
+        match s {
+            "long_short" | "long-short" => Ok(Self::LongShort),
+            "long_only" | "long-only" => Ok(Self::LongOnly),
+            _ => Err(EvalTypeError::InvalidConfig(format!(
+                "invalid time-series position_mode {s}"
+            ))),
+        }
+    }
+}
+
+/// Returns the default causal normalization window (in bars) for a given bar interval.
+pub const fn default_norm_window_bars(interval: qsuite_core::BarInterval) -> usize {
+    use qsuite_core::BarInterval;
+    match interval {
+        BarInterval::M1 => 14_400,
+        BarInterval::M5 => 8_640,
+        BarInterval::M15 => 2_880,
+        BarInterval::H1 => 720,
+        BarInterval::H4 => 360,
+        BarInterval::D1 => 180,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeSeriesEvalConfig {
+    #[serde(with = "crate::display_serde")]
+    pub interval: qsuite_core::BarInterval,
+    pub start_time_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time_ms: Option<i64>,
+    #[serde(default)]
+    pub position_mode: TimeSeriesPositionMode,
+    #[serde(default = "default_exec_price_open")]
+    pub exec_price: ExecPriceMode,
+    /// One-sided taker fee in basis points (e.g. 5.0 bps = 0.05% for Binance UM Perp, 10.0 bps for Spot).
+    #[serde(default = "default_perp_fee_bps")]
+    pub fee_bps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub norm_window_bars: Option<usize>,
+    #[serde(default = "default_z_max")]
+    pub z_max: f64,
+    #[serde(default)]
+    pub param_overrides: Vec<(String, String)>,
+}
+
+fn default_exec_price_open() -> ExecPriceMode {
+    ExecPriceMode::Open
+}
+
+fn default_perp_fee_bps() -> f64 {
+    5.0
+}
+
+fn default_z_max() -> f64 {
+    2.0
+}
+
+impl TimeSeriesEvalConfig {
+    pub fn new(interval: qsuite_core::BarInterval, start_time_ms: i64) -> Self {
+        Self {
+            interval,
+            start_time_ms,
+            end_time_ms: None,
+            position_mode: TimeSeriesPositionMode::LongShort,
+            exec_price: ExecPriceMode::Open,
+            fee_bps: 5.0,
+            norm_window_bars: None,
+            z_max: 2.0,
+            param_overrides: Vec::new(),
+        }
+    }
+
+    pub fn resolved_norm_window(&self) -> usize {
+        self.norm_window_bars
+            .unwrap_or_else(|| default_norm_window_bars(self.interval))
+    }
+
+    pub fn validate(&self) -> Result<(), EvalTypeError> {
+        if let Some(end) = self.end_time_ms
+            && end <= self.start_time_ms
+        {
+            return Err(EvalTypeError::InvalidConfig(
+                "end_time_ms must be after start_time_ms".into(),
+            ));
+        }
+        if !self.fee_bps.is_finite() || !(0.0..=500.0).contains(&self.fee_bps) {
+            return Err(EvalTypeError::InvalidConfig(
+                "fee_bps must be finite and within 0..=500".into(),
+            ));
+        }
+        if !self.z_max.is_finite() || self.z_max <= 0.0 || self.z_max > 10.0 {
+            return Err(EvalTypeError::InvalidConfig(
+                "z_max must be finite and within (0, 10]".into(),
+            ));
+        }
+        let w = self.resolved_norm_window();
+        if w < 10 {
+            return Err(EvalTypeError::InvalidConfig(
+                "norm_window_bars must be >= 10".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeSeriesSubperiodMetric {
+    pub index: usize,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub bars: usize,
+    pub net_return: f64,
+    pub net_sharpe: Option<f64>,
+    pub max_drawdown: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeSeriesEvalMetrics {
+    pub bars: usize,
+    pub days: f64,
+    pub total_net_return: f64,
+    pub total_gross_return: f64,
+    pub total_funding_drag: f64,
+    pub total_fee_drag: f64,
+    pub ann_net_return: f64,
+    pub net_sharpe: Option<f64>,
+    pub gross_sharpe: Option<f64>,
+    pub net_sortino: Option<f64>,
+    pub net_calmar: Option<f64>,
+    /// Positive fraction in `[0, 1]` matching A-share `PortfolioMetrics::max_drawdown` convention.
+    pub max_drawdown: f64,
+    pub max_dd_duration_days: f64,
+    pub profit_factor: Option<f64>,
+    pub net_bps_per_turnover: Option<f64>,
+    pub daily_turnover: f64,
+    pub long_net_sharpe: Option<f64>,
+    pub long_net_return: f64,
+    pub short_net_sharpe: Option<f64>,
+    pub short_net_return: f64,
+    pub benchmark_net_return: f64,
+    pub excess_vs_hodl: f64,
+    pub positive_subperiod_ratio: f64,
+    pub worst_subperiod_sharpe: Option<f64>,
+    pub active_exposure_ratio: f64,
+    pub valid_coverage_ratio: f64,
+    pub first_valid_time_ms: Option<i64>,
+    pub signal_half_life_bars: Option<f64>,
+    pub bankrupted: bool,
+    pub bankruptcy_time_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeSeriesDailyRow {
+    pub day_utc_ms: i64,
+    pub avg_position: f64,
+    pub net_return: f64,
+    pub gross_return: f64,
+    pub fee_drag: f64,
+    pub funding_drag: f64,
+    pub turnover: f64,
+    pub equity: f64,
+    pub benchmark_equity: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeSeriesEvalReport {
+    pub expr_hash: String,
+    pub eval_config_hash: String,
+    pub interval: String,
+    pub instruments: Vec<String>,
+    pub position_mode: TimeSeriesPositionMode,
+    pub fee_bps: f64,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub data_cutoff_time_ms: i64,
+    pub metrics: TimeSeriesEvalMetrics,
+    pub subperiods: Vec<TimeSeriesSubperiodMetric>,
+    pub daily_curve: Vec<TimeSeriesDailyRow>,
+}
+
+/// Compact Gate 2 deduplication fingerprint for time-series CTA signals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimeSeriesFingerprint {
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub bucket_count: usize,
+    /// Quantized average position in `[-1.0, 1.0]` scaled to `[-32767, 32767]`.
+    pub position_q16: Vec<i16>,
+    /// Bucketed net return series.
+    pub net_return_f32: Vec<f32>,
+}

@@ -1,4 +1,5 @@
 mod config;
+pub mod crypto;
 mod error;
 mod grid;
 mod loader;
@@ -13,6 +14,7 @@ mod tests;
 mod timing;
 
 pub use config::*;
+pub use crypto::{CryptoDataRequest, CryptoDataView, CryptoFundingEvent, load_crypto_view};
 pub use error::DataEngineError;
 use grid::Layout;
 pub use panel::PanelLoadTiming;
@@ -120,6 +122,7 @@ pub struct DataView {
     pub price_history: Vec<f64>,
     pub sim_context: Option<SimContextRequest>,
     pub latest: TradeDate,
+    pub dates: Vec<TradeDate>,
     pub eval_dates: Vec<TradeDate>,
     pub obs_dates: Vec<TradeDate>,
     pub panel: MarketPanel,
@@ -173,7 +176,7 @@ impl DataView {
     }
 
     pub fn dates(&self) -> &[TradeDate] {
-        &self.panel.dates
+        &self.dates
     }
 
     pub fn securities(&self) -> &[qsuite_core::SecurityInfo] {
@@ -617,7 +620,7 @@ impl JobDataSession {
                     )
                 }
                 (None, Some(r)) => estimate_sim_output_bytes(
-                    r.view.panel.dates.len(),
+                    r.view.panel.rows(),
                     r.view.eval_dates.len(),
                     r.view.panel.eval_start_idx,
                     r.view.panel.securities.len(),
@@ -698,7 +701,7 @@ impl JobDataSession {
             timing.panel_load.cols = securities.len();
             let panel = layout.panel(
                 &self.active_bases,
-                dates,
+                dates.clone(),
                 securities,
                 calendar_offset,
                 eval_start_idx,
@@ -708,14 +711,15 @@ impl JobDataSession {
             let mask = grid::mask(&panel, c, membership)?;
             timing.build_universe_mask_us = dur_us(stage.elapsed());
             let has_industry = snap.manifest.tables.security_industry.is_some();
-            let start = panel.dates.partition_point(|date| *date < c.eval_start);
+            let start = dates.partition_point(|date| *date < c.eval_start);
 
             let view = DataView {
                 sample_source: Some(self.shared.clone()),
                 manifest_id: snap.id.clone(),
                 prepare_stats: PrepareStats::default(),
-                latest: panel.latest_trade_date,
-                eval_dates: panel.dates[start..].to_vec(),
+                latest: panel.latest_trade_date(),
+                eval_dates: dates[start..].to_vec(),
+                dates,
                 obs_dates: vec![],
                 panel,
                 mask,

@@ -245,8 +245,8 @@ macro_rules! modes {
 }
 
 modes!(WindowMode { Rolling => "rolling", Expanding => "expanding" });
-modes!(LabelMode { ExcessReturn => "excess_return", CsRank => "cs_rank" });
-modes!(FeaturePreprocess { None => "none", CsZscore => "cs_zscore", CsRank => "cs_rank" });
+modes!(LabelMode { ExcessReturn => "excess_return", CsRank => "cs_rank", VolScaledReturn => "vol_scaled_return" });
+modes!(FeaturePreprocess { None => "none", CsZscore => "cs_zscore", CsRank => "cs_rank", TsZscore => "ts_zscore" });
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -341,6 +341,10 @@ pub struct CombineConfig {
     pub rank_within_filtered: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub predict_scope: Option<crate::combine::PredictScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_norm_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vol_halflife_bars: Option<usize>,
     pub lgbm: TrainParams,
 }
 
@@ -362,6 +366,8 @@ impl Default for CombineConfig {
             sample_filter: None,
             rank_within_filtered: None,
             predict_scope: None,
+            ts_norm_window: None,
+            vol_halflife_bars: None,
             lgbm: TrainParams::default(),
         }
     }
@@ -652,6 +658,47 @@ pub struct CombineReport {
     pub folds: Vec<FoldSummary>,
     #[serde(skip_serializing, default)]
     pub fold_models: Vec<FoldModelSnapshot>,
+    pub feature_importance: Vec<FeatureImportanceRow>,
+    pub oos_predicted_cells: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TsFoldSummary {
+    pub fold_index: usize,
+    pub train_start_ms: i64,
+    pub train_end_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_end_ms: Option<i64>,
+    pub pred_start_ms: i64,
+    pub pred_end_ms: i64,
+    pub train_samples: usize,
+    pub valid_samples: usize,
+    pub pred_samples: usize,
+    pub iterations_run: usize,
+    pub best_iteration: usize,
+    pub best_valid_loss: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TsFoldModelSnapshot {
+    pub fold_index: usize,
+    pub pred_start_ms: i64,
+    pub pred_end_ms: i64,
+    pub best_iteration: usize,
+    pub model_str: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TsCombineReport {
+    pub combo_hash: String,
+    pub factors: Vec<CombineFactorMeta>,
+    pub combine_config: CombineConfig,
+    pub eval: crate::eval::TimeSeriesEvalReport,
+    pub folds: Vec<TsFoldSummary>,
+    #[serde(skip_serializing, default)]
+    pub fold_models: Vec<TsFoldModelSnapshot>,
     pub feature_importance: Vec<FeatureImportanceRow>,
     pub oos_predicted_cells: usize,
 }

@@ -1,5 +1,5 @@
 use qsuite_strategy_sdk::{
-    BarView, HistoryBar, PositionView, Qty, Side, StrategyContext, StrategyResult,
+    BarView, HistoryBar, PositionView, Side, StrategyContext, StrategyResult,
 };
 
 use crate::{
@@ -72,7 +72,7 @@ impl OpeningCash {
         ctx: &mut dyn StrategyContext,
         bar: BarView,
         budget: i128,
-    ) -> StrategyResult<Qty> {
+    ) -> StrategyResult<i64> {
         let price = execution_price_tenths_bps(ctx, bar, true, self.slippage_tenths_bps);
         let max_gross = (self.available - MIN_COMMISSION)
             .min(self.available * 10_000 / (10_000 + self.commission_bps));
@@ -95,7 +95,7 @@ impl OpeningCash {
         bar: BarView,
         pos: PositionView,
         target: i128,
-    ) -> StrategyResult<Qty> {
+    ) -> StrategyResult<i64> {
         let qty = crate::sell_qty(pos, bar.open, target);
         if qty > 0 {
             submit_qty(ctx, bar.symbol, Side::Sell, qty)?;

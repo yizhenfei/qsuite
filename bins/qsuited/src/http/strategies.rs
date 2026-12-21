@@ -55,6 +55,7 @@ async fn with_store<T: Send + 'static>(
 
 #[derive(Deserialize)]
 struct ListParams {
+    market: Option<String>,
     status: Option<StrategyFilterStatus>,
     q: Option<String>,
     limit: Option<usize>,
@@ -66,6 +67,7 @@ async fn list(
     ApiQuery(params): ApiQuery<ListParams>,
 ) -> Result<Json<StrategyPage>, ApiError> {
     let query = ListStrategiesQuery {
+        market: params.market.filter(|s| !s.trim().is_empty()),
         status: params.status,
         query: params.q,
         limit: page_limit(params.limit)?,
@@ -76,6 +78,7 @@ async fn list(
 
 #[derive(Deserialize)]
 struct CreateBody {
+    market: Option<String>,
     name: String,
     description: Option<String>,
     template_key: Option<String>,
@@ -95,11 +98,13 @@ async fn create(
             .into_iter()
             .find(|t| t.key == key)
             .ok_or_else(|| JobsError::Invalid(format!("unknown strategy template {key:?}")))?;
+        body.market.get_or_insert_with(|| template.market.into());
         body.source_code = Some(template.source_code.into());
         body.factor_slots.get_or_insert(template.factor_slots);
         body.param_specs.get_or_insert(template.param_specs);
     }
     let input = CreateStrategyInput {
+        market: body.market.unwrap_or_else(|| "cn_a".into()),
         name: body.name,
         description: body.description.unwrap_or_default(),
         source_code: body.source_code.unwrap_or_default(),

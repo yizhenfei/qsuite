@@ -19,7 +19,7 @@ mod tests;
 mod ts_ops;
 mod typecheck;
 
-pub use ast::{BuiltinField, Dataset, Expr, ExprKind, FloatBits, Op, ParamValue};
+pub use ast::{BuiltinField, Dataset, Expr, ExprKind, FloatBits, MarketMask, Op, ParamValue};
 pub use engine::{
     ExprEvalTiming, FactorOutput, FactorStream, OpTiming, evaluate_on_panel,
     evaluate_on_panel_from, evaluate_on_panel_from_with_loaded, evaluate_on_panel_with_loaded,
@@ -35,5 +35,6 @@ pub use panel::{
 pub use parser::{SYNTAX_OPERATORS, SyntaxOperatorSpec, parse_expr};
 pub use spec::{AstComplexity, FactorSpec, StepDef, measure_complexity};
 pub use typecheck::{
-    AssetScope, CheckedFactor, ExprType, Shape, ValueType, check_factor, dsl_typing_rules,
+    AssetScope, CheckedFactor, ExprType, Shape, ValueType, check_factor, check_factor_for_market,
+    dsl_typing_rules, max_window_for_market,
 };

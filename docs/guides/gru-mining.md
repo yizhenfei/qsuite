@@ -35,3 +35,11 @@ qsuite backtest run --help
 ```
 
 `FACTOR_ID` 使用已采纳条目的因子编号。选择已编译的策略，核对其因子槽位后按 `--factor 槽位名=因子编号` 绑定。比较相同样本段和交易成本下的回测结果。参见[研究指标](factor-research-metrics.md)、[截面统计与滚动样本语义](../design/quantitative-sample-semantics.md)与[快照隔离和数值等价性](../design/snapshot-isolation-and-equivalence.md)。
+
+## 加密货币时序 GRU（`GruLoss::NetSharpe`）
+
+加密课题下（`train_crypto_gru`）支持端到端可微扣费夏普优化：
+
+- **输入网格**：`TsFeatureGrid` 仅支持 `FeaturePreprocess::TsZscore` 或 `None`，杜绝跨时点/横截面泄露。
+- **损失函数**：推荐 `GruLoss::NetSharpe`（连续轨迹前向 `forward_trajectory`、`tanh` 多空 / `sigmoid` 仅多仓位头、平滑换手惩罚、严格 `Delay = 1 Bar` 对齐与多种子有界平均）。
+- **回归对比**：若使用 `Mse`/`Huber` 回归损失，标签须为 `LabelMode::VolScaledReturn`。

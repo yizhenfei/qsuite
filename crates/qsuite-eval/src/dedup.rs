@@ -1874,7 +1874,10 @@ mod tests {
             v.panel.securities.resize(width, sec);
             let days = 73;
             let end = days + v.panel.eval_start_idx + 2;
-            v.panel.dates.resize(end, v.latest);
+            v.panel
+                .bar_times
+                .resize(end, qsuite_core::BarTime::from_cn_a_trade_date(v.latest));
+            v.dates.resize(end, v.latest);
             v.obs_dates.resize(days, v.latest);
             let groups: Vec<_> = (0..width)
                 .map(|i| {

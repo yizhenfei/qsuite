@@ -24,6 +24,7 @@ rust_decimal.workspace = true
 tempfile = { workspace = true, optional = true }
 qsuite-factor-types.workspace = true
 qsuite-core.workspace = true
+qsuite-store.workspace = true
 qsuite-data-engine.workspace = true
 qsuite-factor.workspace = true
 qsuite-eval.workspace = true

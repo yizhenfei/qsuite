@@ -221,7 +221,15 @@ fn builtin_typing_metadata_matches_the_typechecker() {
             field.as_str()
         ))
         .unwrap();
-        let checked = check_factor(&spec).unwrap();
+        let market = if field
+            .supported_markets()
+            .supports(qsuite_core::MarketDomain::CnA)
+        {
+            qsuite_core::MarketDomain::CnA
+        } else {
+            qsuite_core::MarketDomain::Crypto
+        };
+        let checked = check_factor_for_market(&spec, market).unwrap();
         assert_eq!(field.expr_type(), checked.step_types[0].1, "{field:?}");
     }
     for &op in Op::ALL {
@@ -654,10 +662,13 @@ fn fill_nan_respects_universe_before_rolling() {
         ColumnBuffer::contiguous(vec![f64::NAN, 6., f64::NAN, 8.], 1),
     );
     let panel = MarketPanel {
+        market: qsuite_core::MarketDomain::CnA,
+        interval: qsuite_core::BarInterval::D1,
+        asset_ids: vec!["600000.SH".into()],
         calendar_offset: 0,
         loaded,
         eval_start_idx: 0,
-        latest_trade_date: dates[3],
+        latest_bar_time: qsuite_core::BarTime::from_cn_a_trade_date(dates[3]),
         securities: vec![
             SecurityInfo::stock(
                 "600000.SH".parse().unwrap(),
@@ -668,7 +679,10 @@ fn fill_nan_respects_universe_before_rolling() {
             )
             .unwrap(),
         ],
-        dates,
+        bar_times: dates
+            .into_iter()
+            .map(qsuite_core::BarTime::from_cn_a_trade_date)
+            .collect(),
         adj_factor: ColumnBuffer::contiguous(vec![1.; 4], 1),
         trade_status: ColumnBuffer::contiguous(vec![None; 4], 1),
         risk_status: ColumnBuffer::contiguous(vec![None; 4], 1),
@@ -698,4 +712,93 @@ fn standard_windows_only_inspect_reachable_defaults() {
     let spec =
         FactorSpec::parse_toml("[steps]\ndead = 'ts_mean(close, 19)'\noutput = 'close'").unwrap();
     assert!(check_factor(&spec).unwrap().has_standard_windows);
+}
+
+#[test]
+fn bidirectional_market_checks_and_crypto_window_limit() {
+    use qsuite_core::MarketDomain;
+    let parse =
+        |expr: &str| FactorSpec::parse_toml(&format!("[steps]\noutput = '{expr}'")).unwrap();
+
+    // Crypto rejects cross-sectional ops & A-share exclusive fields.
+    for expr in [
+        "cs_rank(close)",
+        "cs_ind_neutralize_sector(close)",
+        "pe_ttm",
+        "bench_close",
+        "limit_up",
+        "is_st",
+    ] {
+        let err = check_factor_for_market(&parse(expr), MarketDomain::Crypto).unwrap_err();
+        assert!(
+            err.to_string().contains("crypto") || err.to_string().contains("capabilities"),
+            "expr={expr} err={err}"
+        );
+    }
+
+    // CnA symmetrically rejects crypto-only fields.
+    for expr in [
+        "funding_rate",
+        "open_interest",
+        "perp_basis",
+        "taker_buy_vol",
+    ] {
+        let err = check_factor_for_market(&parse(expr), MarketDomain::CnA).unwrap_err();
+        assert!(
+            err.to_string().contains("cn_a") || err.to_string().contains("crypto-only"),
+            "expr={expr} err={err}"
+        );
+    }
+
+    // Crypto accepts rolling window up to 2880 (and marks 720 as standard), CnA caps at 252.
+    let c720 =
+        check_factor_for_market(&parse("ts_mean(close, 720)"), MarketDomain::Crypto).unwrap();
+    assert_eq!(c720.warmup_days, 720);
+    assert!(c720.has_standard_windows);
+    assert!(check_factor_for_market(&parse("ts_mean(close, 720)"), MarketDomain::CnA).is_err());
+    assert!(check_factor_for_market(&parse("ts_mean(close, 2881)"), MarketDomain::Crypto).is_err());
+}
+
+#[test]
+fn evaluates_crypto_factor_on_single_asset_panel() {
+    use qsuite_core::{BarInterval, BarTime, MarketDomain, TradeStatus};
+    let bar_times: Vec<_> = (0..4)
+        .map(|i| BarTime::from_millis(1_735_689_600_000 + i * BarInterval::H1.millis()))
+        .collect();
+    let mut loaded = LoadedColumns::default();
+    loaded.numeric.insert(
+        BuiltinField::AdjClose,
+        ColumnBuffer::contiguous(vec![100., 102., 104., 106.], 1),
+    );
+    loaded.numeric.insert(
+        BuiltinField::FundingRate,
+        ColumnBuffer::contiguous(vec![0.0001, 0.0001, 0.0002, 0.0003], 1),
+    );
+    let panel = MarketPanel {
+        market: MarketDomain::Crypto,
+        interval: BarInterval::H1,
+        asset_ids: vec!["BTCUSDT-PERP.BINANCE".into()],
+        latest_bar_time: bar_times[3],
+        bar_times,
+        calendar_offset: 0,
+        loaded,
+        eval_start_idx: 0,
+        securities: vec![],
+        adj_factor: ColumnBuffer::contiguous(vec![1.; 4], 1),
+        trade_status: ColumnBuffer::contiguous(vec![Some(TradeStatus::Trading); 4], 1),
+        risk_status: ColumnBuffer::contiguous(vec![None; 4], 1),
+        sector_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; 4], 1),
+        industry_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; 4], 1),
+        subindustry_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; 4], 1),
+    };
+    let mask = UniverseMask::all_trading(&panel);
+    let spec =
+        FactorSpec::parse_toml("[steps]\nr = 'ts_ret(close, 1)'\noutput = 'r - funding_rate'")
+            .unwrap();
+    let checked = check_factor_for_market(&spec, MarketDomain::Crypto).unwrap();
+    let out = evaluate_on_panel(&checked, &panel, &mask).unwrap();
+    assert_eq!(out.asset_ids, vec!["BTCUSDT-PERP.BINANCE"]);
+    assert_eq!(out.bar_times.len(), 4);
+    assert!(out.values[0].is_nan());
+    assert!((out.values[1] - (0.02 - 0.0001)).abs() < 1e-12);
 }

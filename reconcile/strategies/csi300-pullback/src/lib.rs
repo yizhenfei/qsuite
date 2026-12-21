@@ -108,17 +108,30 @@ fn score(
     if !(0.30..=2.00).contains(&pullback) {
         return None;
     }
-    let vol20 = mean(bars[60..].iter().map(|bar| bar.volume.max(0) as f64), 20);
+    let vol20 = mean(
+        bars[60..]
+            .iter()
+            .map(|bar| jq_strategy_common::whole(bar.volume).max(0) as f64),
+        20,
+    );
     if vol20 <= 0.0 {
         return None;
     }
-    let vol_ratio = mean(bars[75..].iter().map(|bar| bar.volume.max(0) as f64), 5) / vol20;
+    let vol_ratio = mean(
+        bars[75..]
+            .iter()
+            .map(|bar| jq_strategy_common::whole(bar.volume).max(0) as f64),
+        5,
+    ) / vol20;
     let pair_return =
         |pair: &[HistoryBar]| pair[1].close.raw() as f64 / pair[0].close.raw() as f64 - 1.0;
     if vol_ratio >= 0.92
         || bars[76..]
             .windows(2)
-            .any(|pair| pair_return(pair) < -0.05 && pair[1].volume as f64 > 2.0 * vol20)
+            .any(|pair| {
+                pair_return(pair) < -0.05
+                    && jq_strategy_common::whole(pair[1].volume) as f64 > 2.0 * vol20
+            })
     {
         return None;
     }
@@ -262,7 +275,7 @@ fn protection(bar: BarView, side: Side) -> OrderType {
         Side::Sell => ((open * 98 + 5000) / 10_000 * 100).max(bar.limit_down.raw()),
     };
     OrderType::Limit {
-        price: Price::from_raw(raw),
+        price: Price::cny_raw(raw),
     }
 }
 
@@ -349,7 +362,7 @@ impl Strategy for Pullback {
                     ctx,
                     bar,
                     *pos,
-                    pos.sellable_qty,
+                    jq_strategy_common::whole(pos.sellable_qty),
                     protection(bar, Side::Sell),
                 )?;
                 let gross_return = if pos.avg_cost.raw() > 0 {
@@ -389,8 +402,14 @@ impl Strategy for Pullback {
         for (_, bar, stat) in candidates {
             let kind = protection(bar, Side::Buy);
             let budget_price = match kind {
-                OrderType::Market => bar.open,
-                OrderType::Limit { price } => price.max(bar.open),
+                OrderType::Market | OrderType::StopMarket { .. } => bar.open,
+                OrderType::Limit { price } => {
+                    if price.raw() >= bar.open.raw() {
+                        price
+                    } else {
+                        bar.open
+                    }
+                }
             };
             let qty =
                 lots(slot_value, bar.open).min(lots(orders.available * 985 / 1000, budget_price));
@@ -421,7 +440,7 @@ impl Strategy for Pullback {
                 Side::Sell => {
                     if ctx
                         .position(fill.symbol)
-                        .is_none_or(|pos| pos.total_qty == 0)
+                        .is_none_or(|pos| pos.total_qty == qsuite_strategy_sdk::Qty::ZERO)
                         && let Some(ret) = self.pending_exits.remove(&fill.symbol)
                     {
                         self.results.push(ret);

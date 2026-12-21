@@ -1,10 +1,11 @@
 pub mod cli;
+pub mod crypto_runner;
 pub mod cutoff;
 pub mod runner;
 mod status;
 mod tushare_runner;
 
-pub use cli::{Cli, Command, CutoffArgs, Dataset};
+pub use cli::{Cli, CliMarket, Command, CryptoUntilLatest, CutoffArgs, Dataset};
 pub use cutoff::resolve_cutoff_date;
 pub use runner::{
     default_http_client, format_bytes, format_download_line, run_live, run_live_tty,

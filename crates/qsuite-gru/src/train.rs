@@ -10,7 +10,9 @@ fn check_stop(stop: &AtomicBool) -> Result<(), GruError> {
 }
 use candle_core::{Device, Tensor};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW};
-use qsuite_combine::{fill_forward_label_row, schedule, select_fold_index, standardize};
+use qsuite_combine::{
+    fill_forward_label_row, schedule, schedule_strict, select_fold_index, standardize,
+};
 use qsuite_data_engine::DataEngine;
 use qsuite_eval::EvalConfigExt;
 use qsuite_eval::{EvalConfig, EvalContext, FactorEvalReport, FingerprintConfig};
@@ -92,8 +94,8 @@ impl<'a> ProgressEmitter<'a> {
 }
 
 use crate::{
-    GruError, GruFoldSummary, GruHyperParams, GruLoss, GruModel, GruModelEntry, GruSeedSummary,
-    GruTrainConfig, SequenceBatch,
+    FeaturePreprocess, GruError, GruFoldSummary, GruHyperParams, GruLoss, GruModel, GruModelEntry,
+    GruSeedSummary, GruTrainConfig, LabelMode, SequenceBatch, TsGruFoldSummary, TsGruModelEntry,
     features::{RollingFeatureWindow, feature_fields},
     model::clip_gradients,
     required_warmup_days, resolve_device,
@@ -199,6 +201,15 @@ pub fn run_gru_train_cancellable_with_progress(
     on_progress: Option<&mut dyn FnMut(GruTrainProgress)>,
 ) -> Result<GruTrainOutput, GruError> {
     check_stop(stop)?;
+    if config.gru.loss == GruLoss::NetSharpe
+        || config.label_mode == LabelMode::VolScaledReturn
+        || config.preprocess == crate::FeaturePreprocess::TsZscore
+    {
+        return Err(GruError::InvalidConfig(
+            "net_sharpe, vol_scaled_return, and ts_zscore require crypto GRU (train_crypto_gru)"
+                .into(),
+        ));
+    }
     let extras = check_extras(extra_factors)?;
     let warmup = total_warmup(config, &extras)?;
     let mut emitter = ProgressEmitter::new(on_progress);
@@ -265,7 +276,7 @@ fn train_checked(
     }
     let history = config.required_history_days();
     let feature_start = oos_start - history;
-    let dates = &panel.dates[feature_start..];
+    let dates = &ctx.dates()[feature_start..];
     let spec_hash = config.spec_hash(
         &extras
             .iter()
@@ -275,7 +286,7 @@ fn train_checked(
         *ctx.eval_dates()
             .last()
             .ok_or_else(|| GruError::Data("no evaluation dates".into()))?,
-        panel.latest_trade_date,
+        panel.latest_trade_date(),
         ctx.0.manifest_id.as_str(),
     )?;
     let device = resolve_device(config.gru.device)?;
@@ -286,7 +297,7 @@ fn train_checked(
     let first_obs_idx = ctx
         .obs_dates()
         .first()
-        .and_then(|d| panel.dates.binary_search(d).ok())
+        .and_then(|d| panel.cn_a_dates().binary_search(d).ok())
         .unwrap_or(oos_start);
     let oos_feature_start = first_obs_idx
         .min(oos_start)
@@ -306,7 +317,7 @@ fn train_checked(
         .transpose()?;
 
     let filtered = pool.is_some();
-    let label_rows = panel.dates.len() - feature_start;
+    let label_rows = panel.rows() - feature_start;
     let mut members = vec![false; label_rows * n];
     for row in 0..label_rows {
         fill_base_investable_row(
@@ -775,6 +786,516 @@ pub(crate) fn section_loss(
             let clipped = abs.clamp(0.0, 1.0)?;
             ((clipped.sqr()? * 0.5)? + (&abs - &clipped)?)?.mean_all()?
         }
+        GruLoss::NetSharpe => {
+            return Err(GruError::InvalidConfig(
+                "net_sharpe loss requires crypto time-series GRU (train_crypto_gru)".into(),
+            ));
+        }
+    })
+}
+
+/// Differentiable fee- and funding-aware negative Sharpe loss over a contiguous trajectory `[L]`.
+pub(crate) fn net_sharpe_loss(
+    positions: &Tensor,
+    step_returns: &Tensor,
+    step_funding_unit: &Tensor,
+    fee_rate: f64,
+    ann_bars: f64,
+    turnover_penalty: f64,
+) -> Result<Tensor, GruError> {
+    let len = positions.dim(0)?;
+    if len < 2 {
+        return Err(GruError::Data(
+            "net_sharpe_loss requires trajectory length >= 2".into(),
+        ));
+    }
+    let w_curr = positions.narrow(0, 1, len - 1)?;
+    let w_prev = positions.narrow(0, 0, len - 1)?;
+    let r = step_returns.narrow(0, 1, len - 1)?;
+    let f = step_funding_unit.narrow(0, 1, len - 1)?;
+    let dw = (&w_curr - &w_prev)?;
+    // Smooth absolute value sqrt(dw^2 + delta^2) with delta = 1e-4 (delta^2 = 1e-8).
+    let smooth_turn = (dw.sqr()? + 1e-8_f64)?.sqrt()?;
+    let gross = (&w_curr * &r)?;
+    let net_r = ((&gross - (&smooth_turn * fee_rate)?)? - (&w_curr * &f)?)?;
+    let mu = net_r.mean_all()?;
+    let centered = net_r.broadcast_sub(&mu)?;
+    let sigma = (centered.sqr()?.mean_all()? + 1e-10_f64)?.sqrt()?;
+    let neg_sharpe = ((&mu / &sigma)?.neg()? * ann_bars.sqrt())?;
+    if turnover_penalty > 0.0 {
+        let tv = smooth_turn.mean_all()?;
+        Ok((&neg_sharpe + (&tv * turnover_penalty)?)?)
+    } else {
+        Ok(neg_sharpe)
+    }
+}
+
+pub struct TsGruTrainOutput {
+    pub oos_positions: Vec<f64>,
+    pub eval: qsuite_eval::TimeSeriesEvalReport,
+    pub fingerprint: Option<qsuite_eval::TimeSeriesFingerprint>,
+    pub folds: Vec<TsGruFoldSummary>,
+    pub fold_models: Vec<TsGruModelEntry>,
+    pub oos_predicted_cells: usize,
+    pub spec_hash: String,
+}
+
+fn precompute_ts_step_returns_and_funding(
+    view: &qsuite_data_engine::CryptoDataView,
+    eval_config: &qsuite_eval::TimeSeriesEvalConfig,
+) -> (Vec<f32>, Vec<f32>) {
+    let rows = view.panel.rows();
+    let cols = view.instrument_ids.len();
+    let prices = match eval_config.exec_price {
+        qsuite_eval::ExecPriceMode::Open => &view.exec_open,
+        qsuite_eval::ExecPriceMode::Vwap => &view.exec_vwap,
+    };
+    let mut step_r = vec![0.0_f32; rows * cols];
+    let mut step_f = vec![0.0_f32; rows * cols];
+    for (col, inst) in view.instrument_ids.iter().enumerate() {
+        let mut fr_cursor = 0_usize;
+        let events = &view.funding_by_asset[col];
+        for t in 0..rows.saturating_sub(1) {
+            let k = t * cols + col;
+            let k_next = (t + 1) * cols + col;
+            let p0 = prices[k];
+            let p1 = prices[k_next];
+            if p0.is_finite() && p1.is_finite() && p0 > 0.0 {
+                let r = p1 / p0 - 1.0;
+                if r.is_finite() {
+                    step_r[k] = r as f32;
+                }
+            }
+            if inst.product_kind() == qsuite_core::CryptoProductKind::UsdtPerp
+                && p0.is_finite()
+                && p0 > 0.0
+            {
+                let t_open = view.panel.bar_times[t].as_millis();
+                let t_next = view.panel.bar_times[t + 1].as_millis();
+                while fr_cursor < events.len() && events[fr_cursor].funding_time_ms <= t_open {
+                    fr_cursor += 1;
+                }
+                let mut f_sum = 0.0_f64;
+                while fr_cursor < events.len() && events[fr_cursor].funding_time_ms <= t_next {
+                    let ev = events[fr_cursor];
+                    let mark = ev.mark_price.unwrap_or(view.mark_close[k]);
+                    if mark.is_finite() && mark > 0.0 {
+                        f_sum += ev.funding_rate * (mark / p0);
+                    }
+                    fr_cursor += 1;
+                }
+                if f_sum.is_finite() {
+                    step_f[k] = f_sum as f32;
+                }
+            }
+        }
+    }
+    (step_r, step_f)
+}
+
+/// Trains a walk-forward crypto / CTA GRU model supporting both `GruLoss::NetSharpe`
+/// (contiguous trajectory batching + `tanh`/`sigmoid` position head) and regression
+/// losses (`Mse`/`Huber`) with `LabelMode::VolScaledReturn`.
+pub fn train_crypto_gru(
+    view: &qsuite_data_engine::CryptoDataView,
+    extras: &[CheckedFactor],
+    config: &GruTrainConfig,
+    eval_config: &qsuite_eval::TimeSeriesEvalConfig,
+    build_fingerprint: bool,
+    stop: &AtomicBool,
+) -> Result<TsGruTrainOutput, GruError> {
+    config.validate(extras.len())?;
+    eval_config
+        .validate()
+        .map_err(|e| GruError::InvalidConfig(e.to_string()))?;
+    if !matches!(
+        config.preprocess,
+        FeaturePreprocess::TsZscore | FeaturePreprocess::None
+    ) {
+        return Err(GruError::InvalidConfig(format!(
+            "crypto GRU requires preprocess=ts_zscore or none, got {}",
+            config.preprocess
+        )));
+    }
+    if config.gru.loss != GruLoss::NetSharpe && config.label_mode != LabelMode::VolScaledReturn {
+        return Err(GruError::InvalidConfig(
+            "crypto GRU regression requires label_mode=vol_scaled_return".into(),
+        ));
+    }
+    let rows = view.panel.rows();
+    let cols = view.instrument_ids.len();
+    if cols == 0 || rows < 3 {
+        return Err(GruError::Data(
+            "crypto GRU needs at least 3 bars and 1 instrument".into(),
+        ));
+    }
+    let history = config.required_history_days();
+    if view.eval_start_idx < history {
+        return Err(GruError::Data(format!(
+            "insufficient history for crypto GRU: need {history} warmup bars, have {}",
+            view.eval_start_idx
+        )));
+    }
+    let oos_start = view.eval_start_idx;
+    let oos_end = rows - 1;
+    let common = config.walk_forward();
+    let scheduled: Vec<_> = schedule_strict(oos_start..oos_end, &common).collect();
+    if scheduled.is_empty() {
+        return Err(GruError::Data("no walk-forward folds scheduled".into()));
+    }
+
+    let norm_w = eval_config.resolved_norm_window();
+    let halflife = ((30 * qsuite_core::DAY_MS) / view.interval.millis()).max(1) as usize;
+    let fee_rate = eval_config.fee_bps / 10_000.0;
+    let ann_bars = 365.0 * (86_400_000.0 / view.interval.millis() as f64);
+    let traj_len = config.gru.trajectory_len.unwrap_or(256).max(2);
+    let device = resolve_device(config.gru.device)?;
+    let grid = crate::features::TsFeatureGrid::build(view, extras, config, norm_w)?;
+    let (step_r, step_f) = precompute_ts_step_returns_and_funding(view, eval_config);
+    let prices = match eval_config.exec_price {
+        qsuite_eval::ExecPriceMode::Open => &view.exec_open,
+        qsuite_eval::ExecPriceMode::Vwap => &view.exec_vwap,
+    };
+    let vol_labels: Vec<f32> = if config.gru.loss != GruLoss::NetSharpe {
+        qsuite_combine::vol_scaled_forward_labels(prices, cols, config.label_horizon, halflife)
+            .into_iter()
+            .map(|v| if v.is_finite() { v as f32 } else { f32::NAN })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut oos_raw = vec![f64::NAN; rows * cols];
+    let mut folds = Vec::with_capacity(scheduled.len());
+    let mut fold_models = Vec::with_capacity(scheduled.len() * config.gru.seeds.len());
+    let mut oos_predicted_cells = 0_usize;
+
+    let chunk_ranges = |range: Range<usize>| -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        let mut s = range.start;
+        while s + 1 < range.end {
+            let e = (s + traj_len).min(range.end);
+            if e - s >= 2 {
+                out.push(s..e);
+            }
+            s = e;
+        }
+        out
+    };
+
+    for (fold_index, fold) in scheduled.into_iter().enumerate() {
+        check_stop(stop)?;
+        let train_chunks = chunk_ranges(fold.train.clone());
+        let valid_chunks = fold.valid.clone().map(chunk_ranges).unwrap_or_default();
+        if train_chunks.is_empty() {
+            return Err(GruError::Data(format!(
+                "crypto fold {fold_index} has fewer than 2 training bars"
+            )));
+        }
+        let mut models = Vec::with_capacity(config.gru.seeds.len());
+        let mut seeds = Vec::with_capacity(config.gru.seeds.len());
+        let pred_start_ms = view.panel.bar_times[fold.pred.start].as_millis();
+        let pred_end_ms = view.panel.bar_times[fold.pred.end - 1].as_millis();
+
+        for &seed in &config.gru.seeds {
+            check_stop(stop)?;
+            let model = GruModel::new(grid.feature_count(), &config.gru, seed, &device)?;
+            let vars = model.variables();
+            let mut optimizer = AdamW::new(
+                vars.clone(),
+                ParamsAdamW {
+                    lr: config.gru.learning_rate,
+                    weight_decay: config.gru.weight_decay,
+                    ..ParamsAdamW::default()
+                },
+            )?;
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut order: Vec<(usize, Range<usize>)> = (0..cols)
+                .flat_map(|col| train_chunks.iter().cloned().map(move |r| (col, r)))
+                .collect();
+            let mut summary = GruSeedSummary {
+                seed,
+                epochs_run: 0,
+                best_epoch: config.gru.epochs,
+                best_valid_loss: None,
+            };
+            let mut best_weights = None;
+
+            for epoch in 1..=config.gru.epochs {
+                order.shuffle(&mut rng);
+                for &(col, ref range) in &order {
+                    check_stop(stop)?;
+                    let input = grid.trajectory_tensor(col, range.clone(), &device)?;
+                    let logits = model.forward_trajectory(&input, Some(&mut rng))?;
+                    let loss = if config.gru.loss == GruLoss::NetSharpe {
+                        let pos =
+                            crate::model::activate_positions(&logits, eval_config.position_mode)?;
+                        // Signal emitted at bar `t` close executes at bar `t + 1` (Delay = 1 Bar).
+                        let r_vec: Vec<f32> = range
+                            .clone()
+                            .map(|t| {
+                                if t + 1 < rows - 1 {
+                                    step_r[(t + 1) * cols + col]
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .collect();
+                        let f_vec: Vec<f32> = range
+                            .clone()
+                            .map(|t| {
+                                if t + 1 < rows - 1 {
+                                    step_f[(t + 1) * cols + col]
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .collect();
+                        let r_t = Tensor::from_vec(r_vec, range.len(), &device)?;
+                        let f_t = Tensor::from_vec(f_vec, range.len(), &device)?;
+                        net_sharpe_loss(
+                            &pos,
+                            &r_t,
+                            &f_t,
+                            fee_rate,
+                            ann_bars,
+                            config.gru.turnover_penalty,
+                        )?
+                    } else {
+                        let y_vec: Vec<f32> =
+                            range.clone().map(|t| vol_labels[t * cols + col]).collect();
+                        let valid_idx: Vec<u32> = y_vec
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, v)| v.is_finite().then_some(i as u32))
+                            .collect();
+                        if valid_idx.is_empty() {
+                            continue;
+                        }
+                        let idx_t = Tensor::from_vec(valid_idx.clone(), valid_idx.len(), &device)?;
+                        let pred_v = logits.index_select(&idx_t, 0)?;
+                        let tgt_v: Vec<f32> =
+                            valid_idx.iter().map(|&i| y_vec[i as usize]).collect();
+                        let tgt_t = Tensor::from_vec(tgt_v, valid_idx.len(), &device)?;
+                        section_loss(&pred_v, &tgt_t, config.gru.loss)?
+                    };
+                    scalar_loss(&loss)?;
+                    let mut grads = loss.backward()?;
+                    clip_gradients(&vars, &mut grads, config.gru.grad_clip)?;
+                    optimizer.step(&grads)?;
+                }
+                summary.epochs_run = epoch;
+                if valid_chunks.is_empty() {
+                    continue;
+                }
+                let mut val_sum = 0.0;
+                let mut val_cnt = 0_usize;
+                for col in 0..cols {
+                    for range in &valid_chunks {
+                        check_stop(stop)?;
+                        let input = grid.trajectory_tensor(col, range.clone(), &device)?;
+                        let logits = model.forward_trajectory(&input, None)?;
+                        let loss = if config.gru.loss == GruLoss::NetSharpe {
+                            let pos = crate::model::activate_positions(
+                                &logits,
+                                eval_config.position_mode,
+                            )?;
+                            let r_vec: Vec<f32> = range
+                                .clone()
+                                .map(|t| {
+                                    if t + 1 < rows - 1 {
+                                        step_r[(t + 1) * cols + col]
+                                    } else {
+                                        0.0
+                                    }
+                                })
+                                .collect();
+                            let f_vec: Vec<f32> = range
+                                .clone()
+                                .map(|t| {
+                                    if t + 1 < rows - 1 {
+                                        step_f[(t + 1) * cols + col]
+                                    } else {
+                                        0.0
+                                    }
+                                })
+                                .collect();
+                            let r_t = Tensor::from_vec(r_vec, range.len(), &device)?;
+                            let f_t = Tensor::from_vec(f_vec, range.len(), &device)?;
+                            net_sharpe_loss(
+                                &pos,
+                                &r_t,
+                                &f_t,
+                                fee_rate,
+                                ann_bars,
+                                config.gru.turnover_penalty,
+                            )?
+                        } else {
+                            let y_vec: Vec<f32> =
+                                range.clone().map(|t| vol_labels[t * cols + col]).collect();
+                            let valid_idx: Vec<u32> = y_vec
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, v)| v.is_finite().then_some(i as u32))
+                                .collect();
+                            if valid_idx.is_empty() {
+                                continue;
+                            }
+                            let idx_t =
+                                Tensor::from_vec(valid_idx.clone(), valid_idx.len(), &device)?;
+                            let pred_v = logits.index_select(&idx_t, 0)?;
+                            let tgt_v: Vec<f32> =
+                                valid_idx.iter().map(|&i| y_vec[i as usize]).collect();
+                            let tgt_t = Tensor::from_vec(tgt_v, valid_idx.len(), &device)?;
+                            section_loss(&pred_v, &tgt_t, config.gru.loss)?
+                        };
+                        val_sum += scalar_loss(&loss)?;
+                        val_cnt += 1;
+                    }
+                }
+                if val_cnt == 0 {
+                    continue;
+                }
+                let val_loss = val_sum / val_cnt as f64;
+                if summary.best_valid_loss.is_none_or(|b| val_loss < b) {
+                    summary.best_valid_loss = Some(val_loss);
+                    summary.best_epoch = epoch;
+                    best_weights = Some(model.to_bytes()?);
+                } else if epoch - summary.best_epoch >= config.gru.early_stopping_patience {
+                    break;
+                }
+            }
+            if let Some(w) = best_weights {
+                model.restore(&w)?;
+            }
+            fold_models.push(TsGruModelEntry {
+                fold_index,
+                seed,
+                pred_start_ms,
+                pred_end_ms,
+                best_epoch: summary.best_epoch,
+                safetensors_bytes: model.to_bytes()?,
+            });
+            seeds.push(summary);
+            models.push(model);
+        }
+
+        // OOS inference: for NetSharpe average bounded seed positions directly without cross-sectional z-score.
+        let mut pred_samples = 0_usize;
+        for col in 0..cols {
+            let input = grid.trajectory_tensor(col, fold.pred.clone(), &device)?;
+            let mut acc = vec![0.0_f64; fold.pred.len()];
+            for model in &models {
+                let logits = model.forward_trajectory(&input, None)?;
+                let out_t = if config.gru.loss == GruLoss::NetSharpe {
+                    crate::model::activate_positions(&logits, eval_config.position_mode)?
+                } else {
+                    logits
+                };
+                let vals: Vec<f32> = out_t.to_vec1()?;
+                for (a, v) in acc.iter_mut().zip(vals) {
+                    *a += f64::from(v);
+                }
+            }
+            let inv = 1.0 / models.len() as f64;
+            for (offset, a) in acc.into_iter().enumerate() {
+                let t = fold.pred.start + offset;
+                let k = t * cols + col;
+                if !view.halted[k] {
+                    oos_raw[k] = a * inv;
+                    pred_samples += 1;
+                }
+            }
+        }
+        oos_predicted_cells += pred_samples;
+        folds.push(TsGruFoldSummary {
+            fold_index,
+            train_start_ms: view.panel.bar_times[fold.train.start].as_millis(),
+            train_end_ms: view.panel.bar_times[fold.train.end - 1].as_millis(),
+            valid_start_ms: fold
+                .valid
+                .as_ref()
+                .map(|r| view.panel.bar_times[r.start].as_millis()),
+            valid_end_ms: fold
+                .valid
+                .as_ref()
+                .map(|r| view.panel.bar_times[r.end - 1].as_millis()),
+            pred_start_ms,
+            pred_end_ms,
+            train_samples: fold.train.len() * cols,
+            valid_samples: fold.valid.as_ref().map_or(0, |r| r.len() * cols),
+            pred_samples,
+            seeds,
+        });
+    }
+
+    let hash_bytes = serde_json::to_vec(&(
+        "crypto_gru",
+        config,
+        extras
+            .iter()
+            .map(|e| e.expr_hash.as_str())
+            .collect::<Vec<_>>(),
+        eval_config.interval.as_str(),
+        eval_config.start_time_ms,
+        eval_config.end_time_ms,
+        view.data_cutoff_time_ms,
+    ))
+    .map_err(|e| GruError::Data(e.to_string()))?;
+    let spec_hash = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(hash_bytes))
+    };
+
+    let (oos_positions, valid_mask) = if config.gru.loss == GruLoss::NetSharpe {
+        // Apply Delay = 1 Bar so signal generated at bar `t - 1` close is held during bar `t`.
+        let mut pos = vec![0.0; rows * cols];
+        let mut mask = vec![false; (rows - oos_start) * cols];
+        for t in oos_start..rows {
+            for col in 0..cols {
+                if t > 0 {
+                    let v = oos_raw[(t - 1) * cols + col];
+                    if v.is_finite() {
+                        pos[t * cols + col] = v;
+                        mask[(t - oos_start) * cols + col] = true;
+                    }
+                }
+            }
+        }
+        (pos, mask)
+    } else {
+        let pos = qsuite_eval::map_signals_to_positions(
+            &oos_raw,
+            cols,
+            oos_start,
+            norm_w,
+            eval_config.z_max,
+            eval_config.position_mode,
+        );
+        let mask: Vec<bool> = oos_raw[oos_start * cols..]
+            .iter()
+            .map(|v| v.is_finite())
+            .collect();
+        (pos, mask)
+    };
+    let eval = qsuite_eval::evaluate_time_series_positions(
+        view,
+        &oos_positions,
+        Some(&valid_mask),
+        &spec_hash,
+        eval_config,
+    )?;
+    let fingerprint =
+        build_fingerprint.then(|| qsuite_eval::build_time_series_fingerprint(&eval, 2048));
+
+    Ok(TsGruTrainOutput {
+        oos_positions,
+        eval,
+        fingerprint,
+        folds,
+        fold_models,
+        oos_predicted_cells,
+        spec_hash,
     })
 }
 
@@ -829,6 +1350,15 @@ pub fn predict_gru_signals_cancellable(
     stop: &AtomicBool,
 ) -> Result<Vec<f64>, GruError> {
     check_stop(stop)?;
+    if config.gru.loss == GruLoss::NetSharpe
+        || config.label_mode == LabelMode::VolScaledReturn
+        || config.preprocess == crate::FeaturePreprocess::TsZscore
+    {
+        return Err(GruError::InvalidConfig(
+            "net_sharpe, vol_scaled_return, and ts_zscore require crypto GRU (train_crypto_gru)"
+                .into(),
+        ));
+    }
     let extras = check_extras(extra_factors)?;
     config.validate(extras.len())?;
     let warmup = gru_inference_warmup(config, extras.iter().map(|e| e.warmup_days));
@@ -881,7 +1411,7 @@ pub fn predict_gru_signals_on_view_for_backtest(
     on_progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Result<GruDailySignals, GruError> {
     let panel = view.panel();
-    let dates = &panel.dates[panel.eval_start_idx..];
+    let dates = &view.dates()[panel.eval_start_idx..];
     let mut config = config.clone();
     config.gru.device = crate::DevicePreference::Auto;
     let scores = predict_gru_signals_on_view_with_threads(
@@ -984,7 +1514,7 @@ pub fn predict_gru_signals_on_view_with_threads(
     let threads = compute_threads.unwrap_or(1).max(1);
     let first_obs_idx = obs_dates
         .first()
-        .and_then(|d| panel.dates.binary_search(d).ok())
+        .and_then(|d| panel.cn_a_dates().binary_search(d).ok())
         .unwrap_or(panel.eval_start_idx);
     let oos_feature_start = first_obs_idx
         .min(panel.eval_start_idx)
@@ -1010,7 +1540,7 @@ pub fn predict_gru_signals_on_view_with_threads(
     let mut grouped: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
     for (offset, &date) in obs_dates.iter().enumerate() {
         check_stop(stop)?;
-        let day = panel.dates.binary_search(&date).map_err(|_| {
+        let day = panel.index_of_date(date).map_err(|_| {
             GruError::Data(format!("observation date {date} is absent from the panel"))
         })?;
         if date < ranges[0].0 {

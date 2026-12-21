@@ -11,6 +11,7 @@ import CombineDiffCard from './CombineDiffCard';
 import { features, losses } from './gru';
 import { preprocessing, targets, windows } from './combine';
 import { useStudyLabels, universeLabel, neutralizeLabel, execPriceLabel } from './studyLabels';
+import { barIntervalLabel, parseTsEval } from './crypto';
 import type { Notify } from './ui';
 
 export const factorStatuses = {
@@ -255,11 +256,90 @@ function Quantiles({ data }: { data: QuantileSummary | null }) {
   );
 }
 
+function TsEquityCurve({ rows }: { rows: { day_utc_ms: number; equity: number; benchmark_equity: number }[] }) {
+  if (rows.length < 2) return null;
+  const w = 640;
+  const h = 180;
+  const pad = 12;
+  const all = rows.flatMap((r) => [r.equity, r.benchmark_equity]);
+  const lo = Math.min(...all);
+  const hi = Math.max(...all);
+  const span = Math.max(hi - lo, 1e-6);
+  const x = (i: number) => pad + (i / (rows.length - 1)) * (w - pad * 2);
+  const y = (v: number) => h - pad - ((v - lo) / span) * (h - pad * 2);
+  const eqPath = rows.map((r, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(r.equity).toFixed(1)}`).join('');
+  const bmPath = rows.map((r, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(r.benchmark_equity).toFixed(1)}`).join('');
+  return (
+    <section className="surface factor-card">
+      <div className="section-heading">
+        <h3>净值曲线 vs BTC 买入持有</h3>
+        <span className="muted">蓝线策略净值 · 灰线基准净值</span>
+      </div>
+      <svg className="cta-curve" viewBox={`0 0 ${w} ${h}`} role="img" aria-label="策略与基准净值曲线">
+        <path d={bmPath} fill="none" stroke="var(--muted)" strokeWidth="1.5" strokeDasharray="4 3" />
+        <path d={eqPath} fill="none" stroke="var(--blue, #3b82f6)" strokeWidth="2" />
+      </svg>
+    </section>
+  );
+}
+
 function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
   const labels = useStudyLabels();
   const [selectedId, setSelectedId] = useState<number>();
   const selected = items.find((item) => item.id === selectedId) ?? items[0];
   if (!selected) return <Empty>暂无评估记录</Empty>;
+  const ts = parseTsEval(selected);
+  if (ts) {
+    const m = ts.metrics;
+    return (
+      <>
+        <div className="factor-eval-options" role="group" aria-label="历史评估">
+          {items.map((item) => {
+            const t = parseTsEval(item);
+            return <button type="button" key={item.id} aria-pressed={item.id === selected.id}
+              className={`filter ${item.id === selected.id ? 'selected' : ''}`} onClick={() => setSelectedId(item.id)}>
+              <span className="mono">{barIntervalLabel(item.bar_interval)}　净夏普 {metric(t?.metrics.net_sharpe ?? item.ir)}　回撤 {percent(t?.metrics.max_drawdown ?? item.max_drawdown)}</span>
+              <span className="muted">{dateRange(item.start_date, item.end_date)}　费率 {item.fee_bps ?? ts.fee_bps} bps</span>
+            </button>;
+          })}
+        </div>
+        <FactGrid items={[
+          ['扣费净夏普 / 毛夏普', `${metric(m.net_sharpe)} / ${metric(m.gross_sharpe)}`],
+          ['索提诺 / 卡玛', `${metric(m.net_sortino)} / ${metric(m.net_calmar)}`],
+          ['总净收益 / 年化净收益', `${percent(m.total_net_return)} / ${percent(m.ann_net_return)}`],
+          ['最大回撤', percent(m.max_drawdown)],
+          ['获利因子', metric(m.profit_factor)],
+          ['日均换手 / 边际 (bps)', `${percent(m.daily_turnover)} / ${metric(m.net_bps_per_turnover, 1)}`],
+          ['多头净夏普 / 收益', `${metric(m.long_net_sharpe)} / ${percent(m.long_net_return)}`],
+          ['空头净夏普 / 收益', `${metric(m.short_net_sharpe)} / ${percent(m.short_net_return)}`],
+          ['手续费 / 资金费拖累', `${percent(m.total_fee_drag)} / ${percent(m.total_funding_drag)}`],
+          ['相对 HODL 超额', percent(m.excess_vs_hodl)],
+          ['跨段正收益比', percent(m.positive_subperiod_ratio)],
+          ['有效覆盖率', percent(m.valid_coverage_ratio)],
+        ]} />
+        <TsEquityCurve rows={ts.daily_curve} />
+        {ts.subperiods.length > 0 && (
+          <section className="surface factor-card">
+            <h3>分时段稳健性</h3>
+            <div className="table-scroll"><table className="data-table compact">
+              <thead><tr><th>时段</th><th className="numeric">Bar 数</th><th className="numeric">净收益</th>
+                <th className="numeric">净夏普</th><th className="numeric">最大回撤</th><th className="numeric">日均换手</th></tr></thead>
+              <tbody>{ts.subperiods.map((sp) => (
+                <tr key={sp.label} className="mono">
+                  <td>{sp.label}</td>
+                  <td className="numeric">{sp.bars}</td>
+                  <td className="numeric">{percent(sp.total_net_return)}</td>
+                  <td className="numeric">{metric(sp.net_sharpe)}</td>
+                  <td className="numeric">{percent(sp.max_drawdown)}</td>
+                  <td className="numeric">{percent(sp.daily_turnover)}</td>
+                </tr>
+              ))}</tbody>
+            </table></div>
+          </section>
+        )}
+      </>
+    );
+  }
   const { detail } = selected;
   return (
     <>

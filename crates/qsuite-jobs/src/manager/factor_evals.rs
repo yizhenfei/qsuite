@@ -3,8 +3,10 @@ use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, ExecPriceMode, FactorEvalReport, NeutralizeMode};
 use qsuite_factor_store::{BackfillTarget, FactorKind};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
-use qsuite_worker_proto::{ComputeRequest, ComputeResponse, EvalSingleFactorRequest};
-use qsuite_worker_proto::{EvalGruRequest, EvalGruResponse, GruEvalTask};
+use qsuite_worker_proto::{
+    ComputeRequest, ComputeResponse, EvalCryptoFactorRequest, EvalGruRequest, EvalGruResponse,
+    EvalSingleFactorRequest, GruEvalTask,
+};
 use rusqlite::{OptionalExtension, params};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,6 +23,8 @@ pub struct FactorEvalJobRecord {
     pub finished_at: Option<String>,
     pub error: Option<String>,
     pub report: Option<FactorEvalReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_report: Option<qsuite_factor_types::eval::TimeSeriesEvalReport>,
 }
 
 #[derive(Deserialize, Default)]
@@ -56,7 +60,12 @@ struct FactorEvalTaskSpec {
     backfill: Option<BackfillTarget>,
     factor_name: String,
     effective_params: BTreeMap<String, String>,
-    eval_config: EvalConfig,
+    #[serde(default)]
+    eval_config: Option<EvalConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ts_config: Option<qsuite_factor_types::eval::TimeSeriesEvalConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    instruments: Vec<String>,
     include_series: bool,
 }
 
@@ -144,10 +153,23 @@ fn load_factor_eval_row(
         return Ok(None);
     };
     let spec: FactorEvalTaskSpec = serde_json::from_str(&request_json)?;
-    let report = result_summary_json
-        .as_deref()
-        .map(serde_json::from_str::<FactorEvalReport>)
-        .transpose()?;
+    let (report, ts_report) = if spec.ts_config.is_some() {
+        (
+            None,
+            result_summary_json
+                .as_deref()
+                .map(serde_json::from_str::<qsuite_factor_types::eval::TimeSeriesEvalReport>)
+                .transpose()?,
+        )
+    } else {
+        (
+            result_summary_json
+                .as_deref()
+                .map(serde_json::from_str::<FactorEvalReport>)
+                .transpose()?,
+            None,
+        )
+    };
     Ok(Some(FactorEvalJobRecord {
         eval_id: format!("fe_{task_id}"),
         task_id,
@@ -160,6 +182,7 @@ fn load_factor_eval_row(
         finished_at,
         error,
         report,
+        ts_report,
     }))
 }
 
@@ -277,6 +300,94 @@ impl JobManager {
                 factor.kind
             )));
         }
+        if study.market == "crypto" {
+            let interval: qsuite_core::BarInterval = study
+                .bar_interval
+                .parse()
+                .map_err(|e| JobsError::Invalid(format!("invalid bar_interval: {e}")))?;
+            let segment = study
+                .segment(segment_seq)
+                .ok_or_else(|| JobsError::Invalid("missing segment".into()))?;
+            let date_ms = |s: &str| -> Result<i64> {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                    return Ok(dt.timestamp_millis());
+                }
+                let d: chrono::NaiveDate = s
+                    .parse()
+                    .map_err(|_| JobsError::Invalid(format!("invalid segment date {s:?}")))?;
+                Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis())
+            };
+            let start_time_ms = date_ms(&segment.start_date)?;
+            let end_time_ms = segment.end_date.as_deref().map(date_ms).transpose()?;
+            let ts_config = qsuite_factor_types::eval::TimeSeriesEvalConfig {
+                interval,
+                start_time_ms,
+                end_time_ms,
+                fee_bps: study.fee_bps,
+                exec_price: study.exec_price.parse().unwrap_or(ExecPriceMode::Open),
+                param_overrides: input.params.clone().into_iter().collect(),
+                ..qsuite_factor_types::eval::TimeSeriesEvalConfig::new(interval, start_time_ms)
+            };
+            ts_config
+                .validate()
+                .map_err(|e| JobsError::Invalid(e.to_string()))?;
+            let factor_id = factor.id;
+            let factor_name = factor.name.unwrap_or_else(|| factor_id.to_string());
+            let target_kind = factor.kind.to_string();
+            let spec = FactorEvalTaskSpec {
+                backfill: None,
+                factor_name: factor_name.clone(),
+                effective_params: input.params,
+                eval_config: None,
+                ts_config: Some(ts_config),
+                instruments: vec![study.universe.clone()],
+                include_series: input.include_series,
+            };
+            let request_json = serde_json::to_string(&spec)?;
+            let stamp = timestamp(Utc::now());
+            let task_id = self.db_pool().write_tx(|tx| {
+                let task_id = TaskStore::create_task_in(
+                    tx,
+                    TaskKind::FactorEval,
+                    &format!("单因子评测 · {factor_name}"),
+                    Some(study_id),
+                    TaskPriority::Normal,
+                    None,
+                    &stamp,
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factor_eval_tasks(
+                        task_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    params![
+                        task_id,
+                        study_id,
+                        segment_seq,
+                        factor_id,
+                        target_kind,
+                        request_json,
+                        stamp
+                    ],
+                )?;
+                Ok::<_, JobsError>(task_id)
+            })?;
+            self.wake_tasks();
+            return Ok(FactorEvalJobRecord {
+                eval_id: format!("fe_{task_id}"),
+                task_id,
+                study_id,
+                factor_id,
+                factor_name,
+                segment_seq,
+                status: "queued".into(),
+                created_at: stamp,
+                finished_at: None,
+                error: None,
+                report: None,
+                ts_report: None,
+            });
+        }
+
         let opts = input.overrides;
         let (effective_params, eval_config) = if let Some(locked) =
             store.holdout_locked_eval_settings(study_id, factor.id, segment_seq)?
@@ -342,7 +453,9 @@ impl JobManager {
             backfill: input.backfill,
             factor_name: factor_name.clone(),
             effective_params,
-            eval_config,
+            eval_config: Some(eval_config),
+            ts_config: None,
+            instruments: Vec::new(),
             include_series: input.include_series,
         };
         let request_json = serde_json::to_string(&spec)?;
@@ -387,6 +500,7 @@ impl JobManager {
             finished_at: None,
             error: None,
             report: None,
+            ts_report: None,
         })
     }
 
@@ -447,6 +561,52 @@ impl JobManager {
             move |m| {
                 let store = m.factor_store();
                 let factor = store.get_factor_in_study(Some(study_id), &factor_id.to_string())?;
+                if let Some(ts_config) = spec.ts_config {
+                    let req = ComputeRequest::EvalCryptoFactor(Box::new(EvalCryptoFactorRequest {
+                        spec_toml: factor.expr_toml,
+                        params: spec.effective_params,
+                        instruments: spec.instruments,
+                        eval_config: ts_config,
+                        include_series: spec.include_series,
+                    }));
+                    let report = m.with_backend(
+                        WorkloadId::FactorEval(task_id as u64),
+                        rx,
+                        drain,
+                        None,
+                        |backend| match backend
+                            .execute_request(req, &stop)
+                            .map_err(|e| JobsError::External(e.to_string()))?
+                        {
+                            ComputeResponse::CryptoFactorEvaluated(out) => Ok(*out),
+                            _ => Err(JobsError::External(
+                                "unexpected crypto factor evaluation response".into(),
+                            )),
+                        },
+                    )?;
+                    let report_json = serde_json::to_string(&report)?;
+                    let stamp = timestamp(Utc::now());
+                    m.db_pool().write_tx(|tx| {
+                        FactorStore::save_time_series_eval_in_study_in(
+                            tx,
+                            study_id,
+                            Some(segment_seq),
+                            &factor_id.to_string(),
+                            &report,
+                        )?;
+                        tx.execute(
+                            "UPDATE study_factor_eval_tasks
+                             SET result_summary_json = ?1, updated_at = ?2
+                             WHERE task_id = ?3",
+                            params![report_json, stamp, task_id],
+                        )?;
+                        Ok::<_, JobsError>(())
+                    })?;
+                    return Ok(());
+                }
+                let eval_config = spec
+                    .eval_config
+                    .ok_or_else(|| JobsError::Invalid("missing factor eval config".into()))?;
                 let request = match factor.kind {
                     FactorKind::Gru => {
                         let detail = store
@@ -462,7 +622,7 @@ impl JobManager {
                             &mut blobs,
                         )?;
                         ComputeRequest::EvalGru(EvalGruRequest {
-                            eval: spec.eval_config,
+                            eval: eval_config,
                             fp: Default::default(),
                             task: GruEvalTask::Evaluate(Box::new(source)),
                             blobs,
@@ -477,7 +637,7 @@ impl JobManager {
                         qsuite_research::lgbm_eval_request(
                             lgbm_spec,
                             factor.expr_hash,
-                            spec.eval_config,
+                            eval_config,
                             &m.layout().blobs_dir(),
                         )?
                     }
@@ -485,7 +645,7 @@ impl JobManager {
                         ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
                             spec_toml: factor.expr_toml,
                             params: spec.effective_params,
-                            eval_config: spec.eval_config,
+                            eval_config,
                             include_series: spec.include_series,
                         }))
                     }

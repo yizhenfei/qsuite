@@ -1,6 +1,38 @@
+use qsuite_core::MarketDomain;
 use qsuite_factor::{BuiltinField, Op, SYNTAX_OPERATORS, Shape, ValueType, dsl_typing_rules};
-use qsuite_store::DataStore;
+use qsuite_store::{CryptoDataStore, DataStore};
 use serde::Serialize;
+
+#[derive(Default, Serialize)]
+pub struct CryptoDataStoreCapabilities {
+    pub available: bool,
+    pub error: Option<String>,
+    pub schema_version: Option<u32>,
+    pub generated_at: Option<String>,
+    pub latest_bar_time_ms: Option<i64>,
+    pub intervals: Vec<String>,
+    pub instruments: Vec<String>,
+}
+
+impl CryptoDataStoreCapabilities {
+    fn read(store: &CryptoDataStore) -> Self {
+        match store.read_manifest() {
+            Ok(m) => Self {
+                available: true,
+                error: None,
+                schema_version: Some(m.schema_version),
+                generated_at: Some(m.generated_at),
+                latest_bar_time_ms: Some(m.cutoff_time_ms),
+                intervals: m.intervals,
+                instruments: m.symbols,
+            },
+            Err(error) => Self {
+                error: Some(error.to_string()),
+                ..Self::default()
+            },
+        }
+    }
+}
 #[derive(Default, Serialize)]
 pub struct DataStoreCapabilities {
     pub available: bool,
@@ -131,6 +163,7 @@ pub struct FactorDslCapabilities {
     pub toml_sections: [&'static str; 2],
     pub output_step: &'static str,
     pub output_requirement: &'static str,
+    pub research_modes: Vec<&'static str>,
     pub builtin_fields: Vec<Field>,
     pub operators: Vec<Operator>,
     pub syntax_operators: Vec<SyntaxOperator>,
@@ -142,6 +175,7 @@ pub struct Field {
     pub name: &'static str,
     pub shape: &'static str,
     pub value_type: &'static str,
+    pub markets: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -151,6 +185,7 @@ pub struct Operator {
     pub category: &'static str,
     pub signature: &'static str,
     pub type_rule: &'static str,
+    pub markets: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -167,35 +202,56 @@ pub struct TypingRules {
     pub shapes: Vec<&'static str>,
     pub value_types: Vec<&'static str>,
     pub rules: &'static [&'static str],
+    pub market_constraints: &'static [&'static str],
 }
 
 pub fn build_data_store_capabilities(market_dir: &std::path::Path) -> DataStoreCapabilities {
     DataStoreCapabilities::read(&DataStore::new(market_dir))
 }
+pub fn build_crypto_data_store_capabilities(
+    market_dir: &std::path::Path,
+) -> CryptoDataStoreCapabilities {
+    CryptoDataStoreCapabilities::read(&CryptoDataStore::new(market_dir.join("crypto")))
+}
 pub fn build_factor_dsl_capabilities() -> FactorDslCapabilities {
+    build_factor_dsl_capabilities_for_market(None)
+}
+pub fn build_factor_dsl_capabilities_for_market(
+    market: Option<MarketDomain>,
+) -> FactorDslCapabilities {
+    let research_modes = match market {
+        Some(MarketDomain::CnA) => vec!["cross_sectional"],
+        Some(MarketDomain::Crypto) => vec!["time_series_cta"],
+        None => vec!["cross_sectional", "time_series_cta"],
+    };
     FactorDslCapabilities {
         toml_sections: ["params", "steps"],
         output_step: "output",
         output_requirement: "final step named 'output' must have shape Panel and non-Bool value_type",
+        research_modes,
         builtin_fields: BuiltinField::ALL
             .iter()
+            .filter(|&&f| market.is_none_or(|m| f.supported_markets().supports(m)))
             .map(|&field| {
                 let ty = field.expr_type();
                 Field {
                     name: field.as_str(),
                     shape: ty.shape.as_str(),
                     value_type: ty.value_type.as_str(),
+                    markets: field.supported_markets().market_names(),
                 }
             })
             .collect(),
         operators: Op::ALL_FUNCS
             .iter()
+            .filter(|&&op| market.is_none_or(|m| op.supported_markets().supports(m)))
             .map(|&op| Operator {
                 name: op.func_name(),
                 arity: op.arity(),
                 category: op.category(),
                 signature: op.signature(),
                 type_rule: op.type_rule(),
+                markets: op.supported_markets().market_names(),
             })
             .collect(),
         syntax_operators: SYNTAX_OPERATORS
@@ -215,6 +271,10 @@ pub fn build_factor_dsl_capabilities() -> FactorDslCapabilities {
                 .map(|value_type| value_type.as_str())
                 .collect(),
             rules: dsl_typing_rules(),
+            market_constraints: &[
+                "cn_a rejects crypto-only builtin fields (funding_rate, mark_close, taker_buy_*, open_interest, etc.)",
+                "crypto rejects A-share-only fields (limit_up/down, industry, share capital, st, suspended, etc.) and cross-sectional cs_*/ind_* operators",
+            ],
         },
     }
 }

@@ -139,7 +139,12 @@ mod tests {
         let dates: Vec<_> = (1..=n + 2)
             .map(|d| format!("2024-01-{d:02}").parse().unwrap())
             .collect();
-        view.panel.dates = dates.clone();
+        view.panel.bar_times = dates
+            .iter()
+            .copied()
+            .map(qsuite_core::BarTime::from_cn_a_trade_date)
+            .collect();
+        view.dates = dates.clone();
         view.eval_dates = dates[1..].to_vec();
         view.obs_dates = dates[..n].to_vec();
         view.obs_groups = vec![vec![qsuite_factor::MISSING_GROUP; width]; n];

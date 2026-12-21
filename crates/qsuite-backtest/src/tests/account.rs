@@ -85,14 +85,14 @@ fn ex_date_bonus_shares_are_sellable_but_new_buys_are_locked() {
         };
         let (mut account, _) = apply_action(&sec, bonus, original, "100000", "7.14");
         let view = account.position_views()[0];
-        assert_eq!(view.total_qty, adjusted);
-        assert_eq!(view.sellable_qty, adjusted);
+        assert_eq!(view.total_qty.raw(), adjusted);
+        assert_eq!(view.sellable_qty.raw(), adjusted);
         account
             .apply_sell_fill(sym, adjusted, d("7.14"), FillFees::default(), false)
             .unwrap();
         assert!(account.position_views().is_empty());
         buy(&mut account, &sec, ex, 100, "7.14");
-        assert_eq!(account.position_views()[0].sellable_qty, 0);
+        assert_eq!(account.position_views()[0].sellable_qty.raw(), 0);
     }
 }
 
@@ -162,9 +162,9 @@ fn fills_reservations_fees_and_partial_sell_cost() {
     assert_eq!(account.total_transfer_fee, d("0.01"));
     assert_eq!(account.total_slippage_cost, d("0.4"));
     let view = account.position_views()[0];
-    assert_eq!(view.avg_cost, Price(104_149));
-    assert_eq!(view.last_price, Price::from_yuan(12));
-    assert_eq!(view.market_value, Money::from_yuan(24));
+    assert_eq!(view.avg_cost, Price::cny_raw(104_149));
+    assert_eq!(view.last_price, Price::cny_yuan(12));
+    assert_eq!(view.market_value, Money::cny_yuan(24));
     assert_pnl_identity(&account);
     account
         .apply_sell_fill(sym, 2, d("12"), FillFees::default(), false)
@@ -366,7 +366,7 @@ fn etf_split_and_reverse_merge_settle_integer_and_fractional_shares() {
             account.positions.get(&sym).map(|p| p.sellable_qty),
             (qty_after > 0).then_some(qty_after)
         );
-        assert_eq!(account.account_view().total_equity, Money::from_yuan(40));
+        assert_eq!(account.account_view().total_equity, Money::cny_yuan(40));
     }
 }
 
@@ -423,7 +423,7 @@ fn restructuring_without_allocation_records_market_loss() {
     assert_eq!(event.qty_before, event.qty_after);
     assert_eq!(event.total_cost_before, event.total_cost_after);
     assert_eq!(account.available_cash, Decimal::ZERO);
-    assert_eq!(account.account_view().unrealized_pnl, Money::from_yuan(-40));
+    assert_eq!(account.account_view().unrealized_pnl, Money::cny_yuan(-40));
     assert_eq!(account.realized_pnl, Decimal::ZERO);
 }
 

@@ -29,7 +29,8 @@ pub(crate) fn load_tushare_columns(
     panel: &MarketPanel,
     fields: impl IntoIterator<Item = BuiltinField>,
 ) -> Result<Buffers, FactorError> {
-    let cells = panel.dates.len() * panel.securities.len();
+    let dates = panel.cn_a_dates();
+    let cells = dates.len() * panel.securities.len();
     let mut columns = Buffers::default();
     for field in fields.into_iter().filter(|field| field.dataset().is_some()) {
         if field == BuiltinField::EvtForecastIsLoss {
@@ -48,9 +49,9 @@ pub(crate) fn load_tushare_columns(
         return Ok(columns);
     }
 
-    let start = panel.dates[0].year();
-    let end = panel.dates[panel.dates.len() - 1].year();
-    let first_date = panel.dates[0];
+    let start = dates[0].year();
+    let end = dates[dates.len() - 1].year();
+    let first_date = dates[0];
     for (dataset, name, coverage_start) in [
         (Dataset::DailyBasic, "daily_basic", (2005, 1, 4)),
         (Dataset::MarginTrading, "margin_trading", (2010, 3, 31)),
@@ -201,7 +202,8 @@ fn load_daily(
             field => requested.push(parquet_column(**field)),
         }
     }
-    let day_rows = TradingDayRows::new(&panel.dates);
+    let panel_dates = panel.cn_a_dates();
+    let day_rows = TradingDayRows::new(&panel_dates);
     let mut batch_error = None;
     let visit = |batch: &RecordBatch| {
         populate_batch(panel, &day_rows, fields, dataset, batch).map_err(|error| {
@@ -353,7 +355,9 @@ fn populate_batch(
         let Some(col) = current else {
             continue;
         };
-        let date = panel.dates[t];
+        let date = panel.bar_times[t]
+            .to_cn_a_trade_date()
+            .expect("cn_a bar_time");
         let security = &panel.securities[col];
         let cell = t * width + col;
         if !listed(security, date)
@@ -430,7 +434,8 @@ fn populate_financial(
         let mut visible = VisibleReports::new();
         let mut incoming = history.iter().peekable();
         projected.fill(f64::NAN);
-        for (t, &date) in panel.dates.iter().enumerate() {
+        let panel_dates = panel.cn_a_dates();
+        for (t, &date) in panel_dates.iter().enumerate() {
             if incoming
                 .peek()
                 .is_some_and(|report| report.ann_date <= date)
@@ -576,10 +581,11 @@ mod tests {
     #[test]
     fn daily_key_validation_also_covers_skipped_cells() {
         let panel = crate::tests::daily_dataset_panel();
-        let rows = TradingDayRows::new(&panel.dates);
-        let mut output = vec![f64::NAN; panel.dates.len() * panel.securities.len()];
+        let dates = panel.cn_a_dates();
+        let rows = TradingDayRows::new(&dates);
+        let mut output = vec![f64::NAN; dates.len() * panel.securities.len()];
         let unknown = Some("000001.SZ");
-        let day = Some(panel.dates[0].days_since_epoch());
+        let day = Some(dates[0].days_since_epoch());
         for (id, date, error) in [
             (unknown, Some(i32::MAX), "invalid trade_date"),
             (unknown, Some(i32::MIN), "invalid trade_date"),
@@ -603,16 +609,13 @@ mod tests {
     #[test]
     fn daily_rows_follow_symbol_changes_and_trading_calendar() {
         let panel = crate::tests::daily_dataset_panel();
-        let rows = TradingDayRows::new(&panel.dates);
+        let dates = panel.cn_a_dates();
+        let rows = TradingDayRows::new(&dates);
         let a = Some("600000.SH");
         let b = Some("600001.SH");
         let etf = Some("510300.SH");
-        let days: Vec<_> = panel
-            .dates
-            .iter()
-            .map(|d| Some(d.days_since_epoch()))
-            .collect();
-        let gap = Some(panel.dates[2].days_since_epoch() + 1);
+        let days: Vec<_> = dates.iter().map(|d| Some(d.days_since_epoch())).collect();
+        let gap = Some(dates[2].days_since_epoch() + 1);
         let width = panel.securities.len();
         let mut output = vec![f64::NAN; days.len() * width];
         let first = batch(

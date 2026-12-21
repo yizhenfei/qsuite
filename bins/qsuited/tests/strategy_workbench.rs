@@ -80,7 +80,7 @@ fn remote(manager: &JobManager, bin: &std::path::Path) -> tokio::process::Child 
 
 async fn compile(router: &Router) -> (i64, i64, Value) {
     let templates = get(router, "/api/strategy-templates").await;
-    assert_eq!(templates.as_array().unwrap().len(), 4);
+    assert_eq!(templates.as_array().unwrap().len(), 6);
     let body = json!({"name":"momentum", "template_key":"factor_topk_rebalance"});
     let created = api(
         router,

@@ -305,6 +305,14 @@ pub struct LogChunk {
     pub eof: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CryptoMarketStatus {
+    pub available: bool,
+    pub latest_bar_time_ms: Option<i64>,
+    pub instruments_count: usize,
+    pub intervals: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ServiceStatus {
     pub version: &'static str,
@@ -325,6 +333,7 @@ pub struct ServiceStatus {
     pub qworker_available: bool,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
+    pub crypto_market: CryptoMarketStatus,
 }
 
 #[derive(Deserialize)]
@@ -909,6 +918,17 @@ impl JobManager {
             qworker_available: (!cluster.local_enabled && online_remote_workers > 0)
                 || executable_available(&self.inner.cfg.qworker_bin),
             usd_to_cny: runtime.usd_to_cny,
+            crypto_market: qsuite_store::CryptoDataStore::new(
+                self.layout().market_dir().join("crypto"),
+            )
+            .read_manifest()
+            .map(|m| CryptoMarketStatus {
+                available: true,
+                latest_bar_time_ms: Some(m.cutoff_time_ms),
+                instruments_count: m.symbols.len(),
+                intervals: m.intervals,
+            })
+            .unwrap_or_default(),
         })
     }
 

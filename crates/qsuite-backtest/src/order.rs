@@ -1,12 +1,12 @@
 use qsuite_core::TradeDate;
 pub use qsuite_factor_types::backtest::{DailyEquityRow, RejectStats};
 use qsuite_strategy_sdk::{
-    FillView, LogLevel, MONEY_NONE, Money, OrderId, OrderKind, OrderRequest, OrderStatus,
-    OrderType, OrderView, PRICE_NONE, Price, Qty, RejectReason, Side, Symbol, TradingPhase,
+    FillView, LiquidityRole, LogLevel, Money, OrderId, OrderKind, OrderRequest, OrderStatus,
+    OrderType, OrderView, Price, Qty, RejectReason, Side, Symbol, TradingPhase,
 };
 use rust_decimal::Decimal;
 
-use crate::{date_int, sdk_raw};
+use crate::{cny_money, cny_price, date_int, date_time_ms};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderRecord {
@@ -18,8 +18,8 @@ pub struct OrderRecord {
     pub side: Side,
     pub order_kind: OrderKind,
     pub limit_price: Option<Decimal>,
-    pub order_qty: Qty,
-    pub filled_qty: Qty,
+    pub order_qty: i64,
+    pub filled_qty: i64,
     pub avg_fill_price: Option<Decimal>,
     pub status: OrderStatus,
     pub reject_reason: RejectReason,
@@ -28,19 +28,26 @@ pub struct OrderRecord {
 
 impl OrderRecord {
     pub fn to_view(&self) -> OrderView {
-        let tag = OrderRequest::new(self.symbol, self.side, self.order_qty, OrderType::Market)
-            .with_tag(&self.tag);
+        let tag = OrderRequest::new(
+            self.symbol,
+            self.side,
+            Qty::shares(self.order_qty),
+            OrderType::Market,
+        )
+        .with_tag(&self.tag);
         OrderView {
             order_id: self.order_id,
             symbol: self.symbol,
             side: self.side,
             order_kind: self.order_kind,
             limit_price: price_view(self.limit_price),
-            order_qty: self.order_qty,
-            filled_qty: self.filled_qty,
+            order_qty: Qty::shares(self.order_qty),
+            filled_qty: Qty::shares(self.filled_qty),
             avg_fill_price: price_view(self.avg_fill_price),
             status: self.status,
             reject_reason: self.reject_reason as u8,
+            reduce_only: false,
+            post_only: false,
             tag: tag.tag,
             tag_len: tag.tag_len,
         }
@@ -53,7 +60,7 @@ pub struct FillRecord {
     pub trade_date: TradeDate,
     pub symbol: Symbol,
     pub side: Side,
-    pub qty: Qty,
+    pub qty: i64,
     pub price: Decimal,
     pub amount: Decimal,
     pub commission: Decimal,
@@ -64,28 +71,26 @@ pub struct FillRecord {
 
 impl FillRecord {
     pub fn to_view(&self) -> FillView {
-        let money = |value| Money(sdk_raw(value).unwrap_or(MONEY_NONE));
         FillView {
             order_id: self.order_id,
             trade_date: date_int(self.trade_date),
+            time_ms: date_time_ms(self.trade_date),
             symbol: self.symbol,
             side: self.side,
-            qty: self.qty,
+            qty: Qty::shares(self.qty),
             price: price_view(Some(self.price)),
-            amount: money(self.amount),
-            commission: money(self.commission),
-            stamp_duty: money(self.stamp_duty),
-            transfer_fee: money(self.transfer_fee),
+            amount: cny_money(self.amount),
+            commission: cny_money(self.commission),
+            stamp_duty: cny_money(self.stamp_duty),
+            transfer_fee: cny_money(self.transfer_fee),
+            liquidity_role: LiquidityRole::Unknown,
+            realized_pnl: Money::NONE,
         }
     }
 }
 
 fn price_view(value: Option<Decimal>) -> Price {
-    Price(
-        value
-            .and_then(|value| sdk_raw(value).ok())
-            .unwrap_or(PRICE_NONE),
-    )
+    value.map_or(Price::NONE, cny_price)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +127,7 @@ impl RejectStatsExt for RejectStats {
     }
 
     fn breakdown(&self) -> impl Iterator<Item = (RejectReason, usize)> + '_ {
-        (1..=RejectReason::InvalidPhase as u8)
+        (1..=RejectReason::InsufficientMargin as u8)
             .filter_map(RejectReason::from_u8)
             .map(|reason| (reason, self.count(reason)))
     }
@@ -158,6 +163,10 @@ impl RejectCounters for RejectStats {
             RejectReason::PriceOutOfLimit => &mut self.price_out_of_limit,
             RejectReason::ZeroVolume => &mut self.zero_volume,
             RejectReason::InvalidPhase => &mut self.invalid_phase,
+            RejectReason::CurrencyMismatch => &mut self.currency_mismatch,
+            RejectReason::ReduceOnlyRejected => &mut self.reduce_only_rejected,
+            RejectReason::PostOnlyRejected => &mut self.post_only_rejected,
+            RejectReason::InsufficientMargin => &mut self.insufficient_margin,
         })
     }
 }

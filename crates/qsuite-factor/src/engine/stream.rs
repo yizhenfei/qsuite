@@ -26,9 +26,15 @@ impl<'a> FactorStream<'a> {
         start: usize,
     ) -> Result<Self, FactorError> {
         validate_panel(panel, mask, start)?;
-        let program = Program::compile(&checked.spec, &checked.spec.effective_params)?;
+        let program = Program::compile_for_market(
+            &checked.spec,
+            &checked.spec.effective_params,
+            panel.market,
+        )?;
         let warmup = checked.warmup_days;
-        let (uses, first) = node_plan(&program, program.output, warmup, true, |_| false);
+        let (uses, first) = node_plan(&program, program.output, warmup, panel.market, true, |_| {
+            false
+        });
         let mut state = StreamState::default();
         for (id, node) in program.nodes.iter().enumerate() {
             if uses[id] > 0
@@ -62,7 +68,7 @@ impl<'a> FactorStream<'a> {
 
     /// 计算从当前位置到 end（不含）的逐日、逐证券数值。调用失败后应丢弃此流。
     pub fn advance(&mut self, end: usize) -> Result<Vec<f64>, FactorError> {
-        if end < self.next || end > self.panel.dates.len() {
+        if end < self.next || end > self.panel.rows() {
             return Err(FactorError::DataError("invalid factor stream range".into()));
         }
         if end == self.next {
@@ -80,7 +86,7 @@ impl<'a> FactorStream<'a> {
             cross: CrossSection::new(self.panel, self.mask, offset),
             start_idx: self.next - offset,
             rows: end - offset,
-            cols: self.panel.securities.len(),
+            cols: self.panel.cols(),
             shared: &[],
         };
         let data = execution.run(

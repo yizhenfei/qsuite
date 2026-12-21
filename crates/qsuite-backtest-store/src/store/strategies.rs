@@ -117,7 +117,7 @@ fn build(db: &Connection, owner: i64, id: i64) -> Result<StrategyBuildRecord> {
     .ok_or_else(|| Error::NotFound(format!("strategy build {id}")))
 }
 
-const SUMMARY:&str="SELECT s.id, s.name, s.description, s.factor_slots_json, s.param_specs_json, s.last_compile_status, s.last_compiled_at, s.created_at, s.updated_at, s.latest_build_id,
+const SUMMARY:&str="SELECT s.id, s.market, s.name, s.description, s.factor_slots_json, s.param_specs_json, s.last_compile_status, s.last_compiled_at, s.created_at, s.updated_at, s.latest_build_id,
  (SELECT count(*)
              FROM backtest_runs
              WHERE strategy_id=s.id) AS run_count
@@ -136,6 +136,7 @@ fn summary(db: &Connection, r: &Row<'_>) -> rusqlite::Result<StrategySummary> {
         .transpose()?;
     Ok(StrategySummary {
         id: r.get("id")?,
+        market: r.get("market")?,
         name: r.get("name")?,
         description: r.get("description")?,
         factor_slots: json_column(r, "factor_slots_json")?,
@@ -176,6 +177,7 @@ fn detail(db: &Connection, id: i64) -> Result<StrategyDetail> {
     Ok(StrategyDetail {
         strategy: StrategyRecord {
             id,
+            market: s.market,
             name: s.name,
             description: s.description,
             factor_slots: s.factor_slots,
@@ -210,6 +212,10 @@ impl BacktestStore {
 
     pub fn create_strategy(&self, input: &CreateStrategyInput) -> Result<StrategyDetail> {
         let name = input.name.trim();
+        let market = input.market.trim();
+        if !matches!(market, "cn_a" | "crypto") {
+            return Err(Error::InvalidInput(format!("invalid market {market:?}")));
+        }
         validate(
             name,
             &input.source_code,
@@ -218,14 +224,15 @@ impl BacktestStore {
         )?;
         self.pool.write_tx(|tx| {
             let sql = "INSERT INTO strategies (
-                name, description, source_code, factor_slots_json, param_specs_json,
+                market, name, description, source_code, factor_slots_json, param_specs_json,
                 created_at, updated_at
              )
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
              ON CONFLICT(name) DO NOTHING";
             if tx.execute(
                 sql,
                 params![
+                    market,
                     name,
                     input.description,
                     input.source_code,
@@ -255,12 +262,12 @@ impl BacktestStore {
     pub fn list_strategies(&self, q: &ListStrategiesQuery) -> Result<StrategyPage> {
         let conn = self.pool.read();
         let tx = conn.unchecked_transaction()?;
-        let filter =
-            "WHERE (instr(lower(name),lower(?1))>0 OR instr(lower(description),lower(?1))>0)";
+        let market = q.market.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let filter = "WHERE (?1 IS NULL OR market=?1) AND (instr(lower(name),lower(?2))>0 OR instr(lower(description),lower(?2))>0)";
         let search = q.query.as_deref().unwrap_or_default().trim();
         let counts_sql=format!("SELECT count(*), count(latest_build_id), count(*) FILTER(WHERE last_compile_status='failed'), count(*) FILTER(WHERE last_compile_status='never')
              FROM strategies {filter}");
-        let counts = tx.query_row(&counts_sql, [search], |r| {
+        let counts = tx.query_row(&counts_sql, params![market, search], |r| {
             Ok(StrategyStatusCounts {
                 total: r.get(0)?,
                 ready: r.get(1)?,
@@ -278,9 +285,11 @@ impl BacktestStore {
             .prepare(&format!(
                 "{SUMMARY} {filter}
              AND {condition}
-             ORDER BY updated_at DESC, id DESC LIMIT ?2 OFFSET ?3"
+             ORDER BY updated_at DESC, id DESC LIMIT ?3 OFFSET ?4"
             ))?
-            .query_map(params![search, q.limit, q.offset], |r| summary(&tx, r))?
+            .query_map(params![market, search, q.limit, q.offset], |r| {
+                summary(&tx, r)
+            })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(StrategyPage {
             items,

@@ -416,3 +416,17 @@ qsuite-strategy-sdk = { path = "../../.qsuite/sdk/qsuite-strategy-sdk" }
 | **Phase 2：服务端 API 补齐与自省迁移** | 将 DSL capabilities 迁入共享库；新增 `GET /api/capabilities`、`GET /api/strategy-sdk`、`POST /api/factors/check`、`POST /api/factors`、单因子 `qworker` 评测端点、`backtests/{id}/export`；`qworker inspect-strategy` 替代 `qbacktest inspect` | 集成测试打通端到端 HTTP 调用、`qworker` 单因子评测（含样本段越界拦截与评测持久化）及在线策略编译自省 |
 | **Phase 3：薄客户端 `bins/qsuite`** | 完整 `qsuite` CLI（配置隔离、全命令 `--json`/`--wait`、`sdk sync`、`strategy push/pull/init`、`init` 脚手架） | 离线 mock HTTP server 集成测试覆盖全部子命令、`strategy.toml` 同步、`sdk sync` 校验与本地 `cargo check` 验证 |
 | **Phase 4：退役 `qfactor`/`qbacktest`、Skill 升级与全量验收** | 删除 `bins/qfactor` 与 `bins/qbacktest`；适配 `Cargo.toml`、`Dockerfile`、`scripts/deploy-local.sh`、`deploy/install-host-clis.sh`、`tools/jq_reconcile/factor_reconcile.py`；更新 `README.md` 与 `docs/guides/aliyun-deploy.md`；迁移全局 Skill 为 `qsuite-research` | 全量 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo nextest run` 通过，并在真实临时外部目录跑通 `qsuite init` → `cargo check` → `push --compile` → `backtest` 端到端链路 |
+
+---
+
+## 9. 多市场扩展契约（`cn_a` / `crypto`）
+
+- **`GET /api/capabilities[?market=cn_a|crypto]`**：返回 `crypto_data_store` 快照水位线、`factor_dsl.research_modes`、`factor_dsl.typing_rules.market_constraints`，并在每个 `builtin_fields[]` / `operators[]` 上标注 `markets`；传入 `?market=` 时直接过滤。`strategy_sdk.templates[]` 标注所属 `market`。
+- **`POST /api/factors/check`**：新增可选 `market` 与 `study` 字段，按解析出的市场域调用 `check_factor_for_market`。
+- **`qsuite` CLI 多市场选项**：
+  - `qsuite capabilities [--market cn_a|crypto] --json`
+  - `qsuite factor check <file> [--market cn_a|crypto] --json`
+  - `qsuite study list [--market cn_a|crypto] --json`
+  - `qsuite study create --market crypto --bar-interval 1h --fee-bps 5 --universe BTCUSDT-PERP.BINANCE ...`
+  - `qsuite strategy list [--market cn_a|crypto] --json`（`strategy init`/`push` 自动读写 `strategy.toml` 中的 `market` 字段）。
+- `qsuite init` 生成的 `AGENTS.md` 同步提醒多市场自省入口。

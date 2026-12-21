@@ -193,8 +193,8 @@ fn register(
     let parents: BTreeSet<_> = input.parent_ids.iter().copied().collect();
     for parent_id in &parents {
         let is_expr = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM factors WHERE id=?1 AND kind='expr')",
-            [parent_id],
+            "SELECT EXISTS(SELECT 1 FROM factors WHERE id=?1 AND market=?2 AND kind='expr')",
+            params![parent_id, study.market],
             |row| row.get::<_, bool>(0),
         )?;
         if !is_expr {
@@ -214,11 +214,11 @@ fn register(
 
         id
     } else {
-        check_name(tx, input.name, 0)?;
+        check_name(tx, &study.market, input.name, 0)?;
         tx.execute(
-            "INSERT INTO factors (name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
-             VALUES (?1,?2,'',?3,'lgbm','manual',?4,?4)",
-            params![input.name, input.description, report.combo_hash, now()],
+            "INSERT INTO factors (market,name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
+             VALUES (?1,?2,?3,'',?4,'lgbm','manual',?5,?5)",
+            params![study.market, input.name, input.description, report.combo_hash, now()],
         )?;
         let id = tx.last_insert_rowid();
         for parent_id in parents {

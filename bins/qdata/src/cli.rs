@@ -47,11 +47,47 @@ impl Dataset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum CliMarket {
+    #[default]
+    #[value(name = "cn-a", alias = "cn_a")]
+    CnA,
+    Crypto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CryptoUntilLatest {
+    #[value(name = "1m")]
+    M1,
+    #[value(name = "15m")]
+    M15,
+    #[value(name = "1h")]
+    H1,
+    #[value(name = "4h")]
+    H4,
+    #[value(name = "1d")]
+    D1,
+}
+
+impl CryptoUntilLatest {
+    pub fn into_interval(self) -> qsuite_core::BarInterval {
+        match self {
+            Self::M1 => qsuite_core::BarInterval::M1,
+            Self::M15 => qsuite_core::BarInterval::M15,
+            Self::H1 => qsuite_core::BarInterval::H1,
+            Self::H4 => qsuite_core::BarInterval::H4,
+            Self::D1 => qsuite_core::BarInterval::D1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(name = "qdata", version, about = "QSuite historical market data CLI")]
 pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
+    #[arg(long, global = true, value_enum, default_value_t = CliMarket::CnA)]
+    pub market: CliMarket,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -62,6 +98,12 @@ pub struct CutoffArgs {
     pub include_today: bool,
     #[arg(long, value_name = "YYYY-MM-DD")]
     pub until: Option<TradeDate>,
+    /// Crypto market only: explicit UTC cutoff (`YYYY-MM-DD` or RFC 3339).
+    #[arg(long, value_name = "UTC_TIME")]
+    pub until_utc: Option<String>,
+    /// Crypto market only: align cutoff to the latest closed bar of this interval.
+    #[arg(long, value_enum)]
+    pub until_latest: Option<CryptoUntilLatest>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -70,6 +112,9 @@ pub enum Command {
     Fetch {
         #[arg(long, value_enum)]
         only: Option<Dataset>,
+        /// Crypto market only: restrict fetch to the given symbol(s) (repeatable).
+        #[arg(long = "symbol", value_name = "SYMBOL")]
+        symbols: Vec<String>,
         #[command(flatten)]
         cutoff: CutoffArgs,
         #[arg(long)]
@@ -82,6 +127,9 @@ pub enum Command {
     Build {
         #[arg(long, value_enum)]
         only: Option<Dataset>,
+        /// Crypto market only: restrict build to the given symbol(s) (repeatable).
+        #[arg(long = "symbol", value_name = "SYMBOL")]
+        symbols: Vec<String>,
         #[command(flatten)]
         cutoff: CutoffArgs,
         #[arg(long)]
@@ -112,6 +160,9 @@ pub enum Command {
     Sync {
         #[arg(long, value_enum)]
         only: Option<Dataset>,
+        /// Crypto market only: restrict sync to the given symbol(s) (repeatable).
+        #[arg(long = "symbol", value_name = "SYMBOL")]
+        symbols: Vec<String>,
         #[command(flatten)]
         cutoff: CutoffArgs,
         #[arg(long)]

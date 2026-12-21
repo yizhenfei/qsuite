@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use qsuite_strategy_sdk::{
-    AdjustMode, OrderType, Strategy, StrategyContext, StrategyContextExt, StrategyMeta,
+    AdjustMode, OrderType, Qty, Strategy, StrategyContext, StrategyContextExt, StrategyMeta,
     StrategyResult, Symbol,
 };
 
@@ -80,7 +80,7 @@ impl Strategy for EtfMomentum {
             .filter(|&symbol| Some(symbol) != target)
             .collect();
         for symbol in exits {
-            ctx.order_target_qty(symbol, 0, OrderType::Market)?;
+            ctx.order_target_qty(symbol, Qty::ZERO, OrderType::Market)?;
         }
         if let Some(symbol) = target {
             ctx.info(&format!("Monthly ETF allocation: {symbol}"));

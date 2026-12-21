@@ -21,15 +21,16 @@ pub(super) fn build_sim(
     let history_days = sim.history_days;
     let panel = &view.panel;
     let n = panel.securities.len();
-    let eval_start = panel.dates.len() - view.eval_dates.len();
+    let dates = &view.dates;
+    let eval_start = dates.len() - view.eval_dates.len();
     if view.eval_dates.len() < 2 || eval_start <= panel.eval_start_idx {
         return Err(DataEngineError::DataError(
             "evaluation requires two trading dates and a prior observation".into(),
         ));
     }
     let stage = Instant::now();
-    let obs_dates = panel.dates[panel.eval_start_idx..panel.dates.len() - 2].to_vec();
-    let obs_groups = (panel.eval_start_idx..panel.dates.len() - 2)
+    let obs_dates = dates[panel.eval_start_idx..dates.len() - 2].to_vec();
+    let obs_groups = (panel.eval_start_idx..dates.len() - 2)
         .map(|row| match mode {
             NeutralizeMode::Sector => panel.sector_group.row(row).to_vec(),
             NeutralizeMode::Industry => panel.industry_group.row(row).to_vec(),
@@ -51,7 +52,7 @@ pub(super) fn build_sim(
     }
     let stage = Instant::now();
     let exec_start = eval_start;
-    let end = panel.dates.len();
+    let end = dates.len();
     let quote_start =
         history_days.map_or(exec_start, |days| panel.eval_start_idx.saturating_sub(days));
     let mut prices = vec![vec![f64::NAN; n]; end - exec_start];
@@ -71,7 +72,7 @@ pub(super) fn build_sim(
             if row + 1 < end {
                 let delisted = panel.securities[col]
                     .delist_date
-                    .is_some_and(|d| panel.dates[row] >= d);
+                    .is_some_and(|d| dates[row] >= d);
                 let (up, down) = flags.unwrap_or_default();
                 limits[row - exec_start][col] =
                     Restrictions::from_flags(delisted, !delisted && flags.is_none(), up, down);
@@ -98,8 +99,7 @@ pub(super) fn build_sim(
             layout.raw_sim_column(raw_sim, RawSimCol::High),
         ),
     };
-    for row in 0..end {
-        let date = panel.dates[row];
+    for (row, &date) in dates.iter().enumerate().take(end) {
         let trade_row = panel.trade_status.row(row);
         let close_row = adj_close.row(row);
         let vol_row = adj_volume.row(row);

@@ -9,6 +9,25 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+fn default_market_cn_a() -> String {
+    "cn_a".to_string()
+}
+fn default_bar_interval_1d() -> String {
+    "1d".to_string()
+}
+fn default_quote_cny() -> String {
+    "CNY".to_string()
+}
+fn default_one_str() -> String {
+    "1".to_string()
+}
+fn default_zero_str() -> String {
+    "0".to_string()
+}
+fn default_liquidity_role() -> String {
+    "taker".to_string()
+}
+
 // Retain the flat metrics_json format for older archives.
 #[derive(Serialize)]
 pub(crate) struct StoredMetrics<'a> {
@@ -20,6 +39,18 @@ pub(crate) struct StoredMetrics<'a> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRunSummary {
+    #[serde(default = "default_market_cn_a")]
+    pub market: String,
+    #[serde(default = "default_bar_interval_1d")]
+    pub bar_interval: String,
+    #[serde(default = "default_quote_cny")]
+    pub quote_currency: String,
+    #[serde(default = "default_one_str")]
+    pub max_leverage: String,
+    #[serde(default = "default_zero_str")]
+    pub total_funding_pnl: String,
+    #[serde(default)]
+    pub liquidation_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holdings_attribution: Option<HoldingsAttribution>,
     pub strategy_id: Option<i64>,
@@ -67,6 +98,12 @@ impl BacktestRunSummary {
             Ok::<_, serde_json::Error>((metrics, stats))
         })?;
         Ok(Self {
+            market: row.get("market")?,
+            bar_interval: row.get("bar_interval")?,
+            quote_currency: row.get("quote_currency")?,
+            max_leverage: row.get("max_leverage")?,
+            total_funding_pnl: row.get("total_funding_pnl")?,
+            liquidation_count: row.get("liquidation_count")?,
             id: row.get("id")?,
             strategy_id: row.get("strategy_id")?,
             strategy_build_id: row.get("strategy_build_id")?,
@@ -108,13 +145,17 @@ pub struct StoredBacktestTrade {
     pub trade_date: String,
     pub security_id: String,
     pub side: String,
-    pub qty: i64,
+    pub qty: String,
     pub price: String,
     pub amount: String,
     pub commission: String,
     pub stamp_duty: String,
     pub transfer_fee: String,
     pub slippage_cost: String,
+    #[serde(default = "default_liquidity_role")]
+    pub liquidity_role: String,
+    #[serde(default)]
+    pub realized_pnl: Option<String>,
 }
 
 impl StoredBacktestTrade {
@@ -131,22 +172,26 @@ impl StoredBacktestTrade {
             stamp_duty: row.get("stamp_duty")?,
             transfer_fee: row.get("transfer_fee")?,
             slippage_cost: row.get("slippage_cost")?,
+            liquidity_role: row.get("liquidity_role")?,
+            realized_pnl: row.get("realized_pnl")?,
         })
     }
 
-    pub(crate) fn csv_row(self) -> [String; 11] {
+    pub(crate) fn csv_row(self) -> [String; 13] {
         [
             self.order_id.to_string(),
             self.trade_date,
             self.security_id,
             self.side,
-            self.qty.to_string(),
+            self.qty,
             self.price,
             self.amount,
             self.commission,
             self.stamp_duty,
             self.transfer_fee,
             self.slippage_cost,
+            self.liquidity_role,
+            self.realized_pnl.unwrap_or_default(),
         ]
     }
 }
@@ -167,6 +212,9 @@ pub(crate) fn equity_from_row(row: &Row<'_>) -> rusqlite::Result<DailyEquityRow>
         drawdown: row.get("drawdown")?,
         position_count: row.get("position_count")?,
         turnover_amount: text_column(row, "turnover_amount", str::parse::<Decimal>)?,
+        unrealized_pnl: text_column(row, "unrealized_pnl", str::parse::<Decimal>)?,
+        margin_used: text_column(row, "margin_used", str::parse::<Decimal>)?,
+        cumulative_funding: text_column(row, "cumulative_funding", str::parse::<Decimal>)?,
     })
 }
 

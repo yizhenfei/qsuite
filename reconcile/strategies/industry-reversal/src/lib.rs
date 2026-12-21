@@ -5,7 +5,7 @@ use jq_strategy_common::{
     history, metadata, open_bar, open_equity, value,
 };
 use qsuite_strategy_sdk::{
-    AdjustMode, BarView, Board, DateInt, OrderType, PositionView, Price, Qty, RiskStatus,
+    AdjustMode, BarView, Board, DateInt, OrderType, PositionView, Price, RiskStatus,
     SecurityFilter, Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol,
 };
 
@@ -105,7 +105,7 @@ fn build_targets(
         };
         let Some(shares) = ctx
             .share_capital(symbol)
-            .map(|capital| capital.circulating_shares)
+            .map(|capital| jq_strategy_common::whole(capital.circulating_shares))
         else {
             continue;
         };
@@ -151,7 +151,7 @@ fn protection(bar: BarView, buy: bool) -> Option<Price> {
     (bar.has_price_limit && price.raw() > 0).then_some(price)
 }
 
-fn quantity(ctx: &dyn StrategyContext, symbol: Symbol, qty: Qty, sellable: Option<Qty>) -> Qty {
+fn quantity(ctx: &dyn StrategyContext, symbol: Symbol, qty: i64, sellable: Option<i64>) -> i64 {
     let max = ctx.security_info(symbol).map_or(1_000_000, |info| {
         if info.board == Board::Star {
             50_000
@@ -173,10 +173,15 @@ fn sell(
     orders: &mut OpenOrders,
     bar: BarView,
     pos: PositionView,
-    desired: Qty,
+    desired: i64,
 ) -> StrategyResult<()> {
     if let Some(price) = protection(bar, false) {
-        let qty = quantity(ctx, bar.symbol, desired, Some(pos.sellable_qty));
+        let qty = quantity(
+            ctx,
+            bar.symbol,
+            desired,
+            Some(jq_strategy_common::whole(pos.sellable_qty)),
+        );
         orders.sell(ctx, bar, pos, qty, OrderType::Limit { price })?;
     }
     Ok(())
@@ -191,7 +196,13 @@ fn exit_unselected(
         if !targets.contains_key(&pos.symbol)
             && let Some(bar) = open_bar(ctx, pos.symbol)
         {
-            sell(ctx, orders, bar, pos, pos.sellable_qty)?;
+            sell(
+                ctx,
+                orders,
+                bar,
+                pos,
+                jq_strategy_common::whole(pos.sellable_qty),
+            )?;
         }
     }
     Ok(())
@@ -215,9 +226,9 @@ fn rebalance(
         if close.raw() <= 0 {
             continue;
         }
-        let desired = ((equity - reserve) * budget / denominator / i128::from(close.raw())) as Qty;
+        let desired = ((equity - reserve) * budget / denominator / i128::from(close.raw())) as i64;
         let pos = ctx.position(symbol);
-        let delta = desired - pos.map_or(0, |p| p.total_qty);
+        let delta = desired - pos.map_or(0, |p| jq_strategy_common::whole(p.total_qty));
         if delta < 0
             && let Some(pos) = pos
         {
@@ -242,7 +253,7 @@ fn rebalance(
     for (bar, wanted, price) in buys {
         let cap = available.max(0) / i128::from(price.raw());
         let scaled = i128::from(wanted) * buying_cash / required;
-        let qty = quantity(ctx, bar.symbol, scaled.min(cap) as Qty, None);
+        let qty = quantity(ctx, bar.symbol, scaled.min(cap) as i64, None);
         let before = orders.available;
         orders.buy(ctx, bar, qty, OrderType::Limit { price })?;
         available -= before - orders.available;

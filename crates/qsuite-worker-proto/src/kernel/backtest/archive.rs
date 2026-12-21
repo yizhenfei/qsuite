@@ -2,7 +2,7 @@ use flate2::{Compression, write::GzEncoder};
 use std::io::{self, Write};
 
 #[derive(Default)]
-pub(super) struct Archive {
+pub(in crate::kernel) struct Archive {
     pub bytes: Vec<u8>,
     lengths: Vec<u32>,
     pending: Vec<u8>,
@@ -19,7 +19,7 @@ impl Archive {
         Ok(())
     }
 
-    pub(super) fn finish_file(&mut self) -> io::Result<Vec<u32>> {
+    pub(in crate::kernel) fn finish_file(&mut self) -> io::Result<Vec<u32>> {
         if !self.pending.is_empty() || self.lengths.is_empty() {
             self.seal()?;
         }

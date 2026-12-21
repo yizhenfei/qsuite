@@ -112,13 +112,14 @@ impl FactorStore {
             eval::check_end(&study, seq, &load_spec(tx, id)?.train_end_date)?;
             id
         } else {
-            check_name(tx, input.name, 0)?;
+            check_name(tx, &study.market, input.name, 0)?;
             const INSERT_FACTOR: &str =
-                "INSERT INTO factors(name, description, expr_toml, expr_hash, kind, source,
-                 created_at, updated_at) VALUES(?1, ?2, '', ?3, 'gru', ?4, ?5, ?5)";
+                "INSERT INTO factors(market, name, description, expr_toml, expr_hash, kind, source,
+                 created_at, updated_at) VALUES(?1, ?2, ?3, '', ?4, 'gru', ?5, ?6, ?6)";
             tx.execute(
                 INSERT_FACTOR,
                 params![
+                    study.market,
                     input.name,
                     input.description,
                     report.expr_hash,

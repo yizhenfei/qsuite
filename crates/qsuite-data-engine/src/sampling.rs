@@ -112,18 +112,19 @@ impl DataView {
         })?;
         let snap = source.snapshot_for(Some(self.manifest_id.as_str()))?;
         let panel = &self.panel;
+        let dates = panel.cn_a_dates();
         let n = panel.securities.len();
         if !panel
             .loaded
             .numeric
             .get(&BuiltinField::AdjVolume)
-            .is_some_and(|v| v.rows() == panel.dates.len() && v.cols() == n)
+            .is_some_and(|v| v.rows() == dates.len() && v.cols() == n)
         {
             return Err(DataEngineError::DataError(
                 "sample_pool requires adj_volume column in market panel".into(),
             ));
         }
-        let cells = n * panel.dates.len();
+        let cells = n * dates.len();
         let amount = f.min_avg_amount_20d_wan.is_some() || f.min_avg_amount_pct.is_some();
         let capital = f.min_circ_cap_yi.is_some() || f.min_circ_cap_pct.is_some();
         let price = capital || f.min_price.is_some();
@@ -139,7 +140,7 @@ impl DataView {
             fields.extend(["high", "low", "has_price_limit", "limit_up"]);
         }
         let mut windows = vec![AmountWindow::default(); n];
-        if amount && let Some(&first) = panel.dates.first() {
+        if amount && let Some(&first) = dates.first() {
             // 向前逐年读取，每个证券只保留最近 20 个非停牌日。首年也截断到面板起点之前。
             let calendar = snap.calendar.dates();
             let mut end = calendar.partition_point(|&d| d < first);
@@ -197,15 +198,13 @@ impl DataView {
         let mut members = vec![false; cells];
         let mut counts = Vec::new();
         let mut start = 0;
-        while start < panel.dates.len() {
-            let end = panel
-                .dates
-                .partition_point(|d| d.year() <= panel.dates[start].year());
+        while start < dates.len() {
+            let end = dates.partition_point(|d| d.year() <= dates[start].year());
             let mut quotes = vec![(0i64, 0i64); (end - start) * n];
             if !fields.is_empty() {
                 visit(
                     &snap.store,
-                    &panel.dates[start..end],
+                    &dates[start..end],
                     &panel.securities,
                     &fields,
                     |batch, rows| {
@@ -231,8 +230,7 @@ impl DataView {
             }
             let mut candidates = Vec::with_capacity(n);
             let mut base_row = vec![false; n];
-            for row in start..end {
-                let date = panel.dates[row];
+            for (row, &date) in dates.iter().enumerate().take(end).skip(start) {
                 fill_base_investable_row(panel, &self.mask, row, &mut base_row);
                 candidates.clear();
                 let mut before = 0;

@@ -1520,6 +1520,9 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     let store = m.factor_store();
     let study = store
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "combo",
             description: "",
             universe: "all-stock",
@@ -1776,6 +1779,9 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
     let store = m.factor_store();
     let study = store
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "combo_restart",
             description: "",
             universe: "all-stock",
@@ -2144,6 +2150,9 @@ async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
     let make_study = |name: &str| {
         let study = store
             .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
                 name,
                 description: "",
                 universe: "all-stock",

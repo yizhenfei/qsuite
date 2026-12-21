@@ -849,6 +849,7 @@ impl<'a> MineOrchestrator<'a> {
                         curation = Default::default();
                         local = KernelSession {
                             lgbm_library_path: None,
+                            crypto_store: None,
                             data,
                             pool,
                             broker: None,

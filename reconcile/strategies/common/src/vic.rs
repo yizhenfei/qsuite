@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use qsuite_strategy_sdk::{
-    AdjustMode, BarView, DateInt, HistoryBar, OrderId, OrderRequest, OrderType, PRICE_NONE, Price,
+    AdjustMode, BarView, DateInt, HistoryBar, OrderId, OrderRequest, OrderType, Price,
     Qty, RiskStatus, Side, Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol,
     TradeStatus,
 };
@@ -55,11 +55,11 @@ impl Sample {
             } else if let Some(&prev) = rows.last() {
                 rows.push(HistoryBar {
                     trade_date,
-                    unit_nav: Price(PRICE_NONE),
+                    unit_nav: Price::NONE,
                     open: prev.close,
                     high: prev.close,
                     low: prev.close,
-                    volume: 0,
+                    volume: Qty::ZERO,
                     trade_status: TradeStatus::Suspended,
                     ..prev
                 });
@@ -104,7 +104,9 @@ impl Sample {
         } else {
             d((last.close.raw() - prev.close.raw()).signum())
         };
-        if atr <= D::ZERO || last.close <= last.open || clv < D::new(if TWO_B { 10 } else { 25 }, 2)
+        if atr <= D::ZERO
+            || last.close.raw() <= last.open.raw()
+            || clv < D::new(if TWO_B { 10 } else { 25 }, 2)
         {
             return None;
         }
@@ -118,12 +120,12 @@ impl Sample {
         } else {
             let volumes: i128 = rows[n - 20..]
                 .iter()
-                .map(|row| i128::from(row.volume))
+                .map(|row| i128::from(crate::whole(row.volume)))
                 .sum();
-            if last.close <= prev.close
+            if last.close.raw() <= prev.close.raw()
                 || ma120 < D::new(998, 3) * mean_close(&rows[n - 130..n - 10])
                 || ma60 < D::new(995, 3) * mean_close(&rows[n - 70..n - 10])
-                || i128::from(last.volume) * 2000 < 115 * volumes
+                || i128::from(crate::whole(last.volume)) * 2000 < 115 * volumes
             {
                 return None;
             }
@@ -139,8 +141,8 @@ fn pattern_123(rows: &[HistoryBar], atr: D) -> Option<(D, D)> {
     let n = rows.len();
     let high = |i: usize| d(rows[i].high.raw());
     let low = |i: usize| d(rows[i].low.raw());
-    let peak = (0..n - 7).max_by_key(|&i| (rows[i].high, std::cmp::Reverse(i)))?;
-    let trough = (peak + 3..n - 4).min_by_key(|&i| rows[i].low)?;
+    let peak = (0..n - 7).max_by_key(|&i| (rows[i].high.raw(), std::cmp::Reverse(i)))?;
+    let trough = (peak + 3..n - 4).min_by_key(|&i| rows[i].low.raw())?;
     let top = high(peak);
     let bottom = low(trough);
     if top - bottom < D::new(18, 1) * atr {
@@ -153,7 +155,7 @@ fn pattern_123(rows: &[HistoryBar], atr: D) -> Option<(D, D)> {
     if slope >= D::ZERO || close <= top + slope * D::from(n - 1 - peak) {
         return None;
     }
-    let neck = (trough + 1..n - 2).max_by_key(|&i| (rows[i].high, std::cmp::Reverse(i)))?;
+    let neck = (trough + 1..n - 2).max_by_key(|&i| (rows[i].high.raw(), std::cmp::Reverse(i)))?;
     let neckline = high(neck);
     if neckline >= top
         || rows[trough + 1..n - 1]
@@ -174,27 +176,27 @@ fn pattern_123(rows: &[HistoryBar], atr: D) -> Option<(D, D)> {
 
 fn pattern_2b(rows: &[HistoryBar], atr: D) -> Option<(D, D)> {
     let n = rows.len();
-    let sweep = rows[n - 3..].iter().map(|bar| bar.low).min()?;
+    let sweep = rows[n - 3..].iter().map(|bar| bar.low.raw()).min()?;
     let [third, second, last] = rows[n - 3..] else {
         unreachable!()
     };
     for k in (n - 48..n - 4).rev() {
-        let l1 = rows[k].low;
-        if sweep >= l1 || d(l1.raw() - sweep.raw()) > D::new(15, 1) * atr || last.close <= l1 {
+        let l1 = rows[k].low.raw();
+        if sweep >= l1 || d(l1 - sweep) > D::new(15, 1) * atr || last.close.raw() <= l1 {
             continue;
         }
-        let reclaim = (last.low < l1 && !(second.low < l1 && second.close > l1))
-            || (second.low < l1 && second.close <= l1)
-            || (third.low < l1 && third.close <= l1 && second.close <= l1);
+        let reclaim = (last.low.raw() < l1 && !(second.low.raw() < l1 && second.close.raw() > l1))
+            || (second.low.raw() < l1 && second.close.raw() <= l1)
+            || (third.low.raw() < l1 && third.close.raw() <= l1 && second.close.raw() <= l1);
         if !reclaim
-            || rows[k - 3..=k + 3].iter().any(|bar| bar.low < l1)
-            || rows[k + 1..n - 3].iter().any(|bar| bar.low < l1)
+            || rows[k - 3..=k + 3].iter().any(|bar| bar.low.raw() < l1)
+            || rows[k + 1..n - 3].iter().any(|bar| bar.low.raw() < l1)
         {
             continue;
         }
-        let top = rows[k + 1..].iter().map(|bar| bar.high).max()?;
-        if top > last.close && d(top.raw() - l1.raw()) >= D::new(12, 1) * atr {
-            return Some((d(sweep.raw()), d(top.raw())));
+        let top = rows[k + 1..].iter().map(|bar| bar.high.raw()).max()?;
+        if top > last.close.raw() && d(top - l1) >= D::new(12, 1) * atr {
+            return Some((d(sweep), d(top)));
         }
     }
     None
@@ -248,7 +250,7 @@ fn order(
     ctx: &mut dyn StrategyContext,
     bar: BarView,
     side: Side,
-    qty: Qty,
+    qty: i64,
 ) -> StrategyResult<OrderId> {
     let style = if bar.symbol.as_str().starts_with("688") {
         let bps = 200;
@@ -258,7 +260,7 @@ fn order(
     } else {
         OrderType::Market
     };
-    ctx.submit_order(&OrderRequest::new(bar.symbol, side, qty, style))
+    ctx.submit_order(&OrderRequest::new(bar.symbol, side, Qty::shares(qty), style))
 }
 
 fn sectors(ctx: &dyn StrategyContext, members: &BTreeSet<Symbol>) -> HashMap<Symbol, String> {
@@ -354,13 +356,14 @@ impl<const TWO_B: bool> Strategy for Vic<TWO_B> {
                 && let Some(sample) = samples.get(&pos.symbol)
                 && state.exit::<TWO_B>(ctx, pos.symbol, sample)
                 && let Some(bar) = open_bar(ctx, pos.symbol)
-                && (!bar.has_price_limit || bar.open > bar.limit_down)
-                && pos.sellable_qty > 0
+                && (!bar.has_price_limit || bar.open.raw() > bar.limit_down.raw())
+                && crate::whole(pos.sellable_qty) > 0
             {
-                order(ctx, bar, Side::Sell, pos.sellable_qty)?;
-                let gross = value(pos.sellable_qty, execution_price(ctx, bar, false, 10));
+                let sq = crate::whole(pos.sellable_qty);
+                order(ctx, bar, Side::Sell, sq)?;
+                let gross = value(sq, execution_price(ctx, bar, false, 10));
                 available += gross - commission(gross, 2) - (gross + 1000) / 2000;
-                remains = pos.total_qty > pos.sellable_qty;
+                remains = crate::whole(pos.total_qty) > sq;
                 if !remains {
                     occupied -= 1;
                 }
@@ -431,13 +434,13 @@ impl<const TWO_B: bool> Strategy for Vic<TWO_B> {
             };
             let n = industry_holdings.entry(sw).or_default();
             if *n >= 2
-                || (bar.has_price_limit && bar.open >= bar.limit_up)
+                || (bar.has_price_limit && bar.open.raw() >= bar.limit_up.raw())
                 || (!TWO_B && bar.risk_status == RiskStatus::St)
             {
                 continue;
             }
             let budget = slot_value.min((available - 50_000).max(0) * 1000 / 1003);
-            let shares = (budget / i128::from(bar.open.raw())) as Qty;
+            let shares = (budget / i128::from(bar.open.raw())) as i64;
             let star = symbol.as_str().starts_with("688");
             let qty = if star && !TWO_B {
                 shares

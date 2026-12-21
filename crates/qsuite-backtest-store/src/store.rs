@@ -94,6 +94,13 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
               ON backtest_tasks(run_id, study_id, segment_seq)
               WHERE run_id IS NOT NULL;",
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 9,
+        name: "multi_market_crypto",
+        sql: include_str!("schema_v9.sql"),
+    },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 
@@ -360,13 +367,20 @@ impl BacktestStore {
         };
         let changed = tx.execute(
             "INSERT INTO backtest_runs (
+                market, bar_interval, quote_currency, max_leverage, total_funding_pnl, liquidation_count,
                 name, strategy_name, strategy_version, strategy_description, plugin_sha256,
                 start_date, end_date, data_latest_date, benchmark, initial_cash, final_equity,
                 config_json, params_json, metrics_json, created_at, study_id, segment_seq,
                 strategy_id, strategy_build_id, factor_bindings_json, timing_json
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
              ON CONFLICT(name) DO NOTHING",
             params![
+                result.market,
+                result.bar_interval,
+                result.quote_currency,
+                result.max_leverage.to_string(),
+                result.total_funding_pnl.to_string(),
+                result.liquidation_count,
                 name,
                 result.strategy_name,
                 result.strategy_version,
@@ -401,8 +415,9 @@ impl BacktestStore {
             let mut insert = tx.prepare(
                 "INSERT INTO backtest_equity (
                     run_id, trade_date, cash, market_value, total_equity, daily_return,
-                    benchmark_close, benchmark_nav, drawdown, position_count, turnover_amount
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    benchmark_close, benchmark_nav, drawdown, position_count, turnover_amount,
+                    unrealized_pnl, margin_used, cumulative_funding
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             )?;
             for row in &result.equity_curve {
                 insert.execute(params![
@@ -417,6 +432,9 @@ impl BacktestStore {
                     row.drawdown,
                     row.position_count,
                     row.turnover_amount.to_string(),
+                    row.unrealized_pnl.to_string(),
+                    row.margin_used.to_string(),
+                    row.cumulative_funding.to_string(),
                 ])?;
             }
         }
@@ -424,8 +442,8 @@ impl BacktestStore {
             let mut insert = tx.prepare(
                 "INSERT INTO backtest_trades (
                     run_id, order_id, trade_date, security_id, side, qty, price, amount,
-                    commission, stamp_duty, transfer_fee, slippage_cost
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    commission, stamp_duty, transfer_fee, slippage_cost, liquidity_role, realized_pnl
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             )?;
             for trade in &result.trades {
                 insert.execute(params![
@@ -434,13 +452,15 @@ impl BacktestStore {
                     trade.trade_date.to_string(),
                     trade.security_id,
                     trade.side,
-                    trade.qty,
+                    trade.qty.to_string(),
                     trade.price.to_string(),
                     trade.amount.to_string(),
                     trade.commission.to_string(),
                     trade.stamp_duty.to_string(),
                     trade.transfer_fee.to_string(),
                     trade.slippage_cost.to_string(),
+                    trade.liquidity_role,
+                    trade.realized_pnl.map(|v| v.to_string()),
                 ])?;
             }
         }
@@ -534,7 +554,7 @@ impl BacktestStore {
         write_csv(
             out_dir,
             "trades.csv",
-            "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost",
+            "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost,liquidity_role,realized_pnl",
             run.trades.into_iter().map(StoredBacktestTrade::csv_row),
         )?;
         Ok(run.summary)

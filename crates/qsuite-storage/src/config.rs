@@ -440,10 +440,61 @@ pub struct ConfigFile {
     pub worker: WorkerConfig,
     pub worker_server: Option<WorkerServerConfig>,
     pub tushare: Option<TushareConfig>,
+    pub crypto: CryptoConfig,
     pub server: ServerConfig,
     pub binaries: BinariesConfig,
     pub llm: MiningLlmConfig,
     pub scheduler: SchedulerConfig,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CryptoConfig {
+    pub symbols: Vec<String>,
+}
+
+impl Default for CryptoConfig {
+    fn default() -> Self {
+        Self {
+            symbols: vec!["BTCUSDT".to_owned()],
+        }
+    }
+}
+
+impl CryptoConfig {
+    pub fn normalized_symbols(&self) -> Vec<String> {
+        self.symbols.iter().map(|s| s.trim().to_owned()).collect()
+    }
+
+    pub fn validate(&self, path: &Path) -> Result<()> {
+        let invalid = |msg: &str| StorageError::InvalidConfig {
+            path: path.to_path_buf(),
+            location: format!(" ([crypto].symbols {msg})"),
+        };
+        if self.symbols.is_empty() {
+            return Err(invalid("must not be empty"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for raw in &self.symbols {
+            let sym = raw.trim();
+            if !(2..=16).contains(&sym.len())
+                || !sym
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Err(invalid(
+                    "entries must be 2..=16 uppercase ASCII alphanumeric characters",
+                ));
+            }
+            if !sym.ends_with("USDT") || sym == "USDT" {
+                return Err(invalid("entries must be USDT-quoted pairs (e.g. BTCUSDT)"));
+            }
+            if !seen.insert(sym) {
+                return Err(invalid("must not contain duplicate symbols"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Deserialize)]
@@ -630,6 +681,7 @@ fn read_config(mut file: File, path: &Path) -> Result<ConfigFile> {
     config
         .autoscaler
         .validate(config.worker_server.as_ref(), path)?;
+    config.crypto.validate(path)?;
     if config.worker.memory_limit_mb.is_some_and(|mb| mb < 512) {
         return Err(StorageError::InvalidConfig {
             path: path.to_path_buf(),
@@ -1088,6 +1140,41 @@ instance_types=["ecs.c8a.4xlarge"]"#;
                 resolve(Some(path.clone())),
                 Err(StorageError::InvalidConfig { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn crypto_config_defaults_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qsuited.toml");
+        std::fs::write(&path, "[paths]\nhome_dir = 'home'\n").unwrap();
+        let (parsed, _) = load(Some(path.clone())).unwrap();
+        assert_eq!(parsed.crypto.symbols, vec!["BTCUSDT"]);
+
+        std::fs::write(
+            &path,
+            "[paths]\nhome_dir = 'home'\n[crypto]\nsymbols = ['BTCUSDT', 'ETHUSDT']\n",
+        )
+        .unwrap();
+        let (parsed, _) = load(Some(path.clone())).unwrap();
+        assert_eq!(parsed.crypto.symbols, vec!["BTCUSDT", "ETHUSDT"]);
+
+        for raw in [
+            "[paths]\nhome_dir = 'home'\n[crypto]\nsymbols = []\n",
+            "[paths]\nhome_dir = 'home'\n[crypto]\nsymbols = ['btcusdt']\n",
+            "[paths]\nhome_dir = 'home'\n[crypto]\nsymbols = ['BTCUSDC']\n",
+            "[paths]\nhome_dir = 'home'\n[crypto]\nsymbols = ['USDT']\n",
+            "[paths]\nhome_dir = 'home'\n[crypto]\nsymbols = ['BTCUSDT', 'BTCUSDT']\n",
+            "[paths]\nhome_dir = 'home'\n[crypto]\nproxy_url = 'http://127.0.0.1:7890'\n",
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(
+                matches!(
+                    load(Some(path.clone())),
+                    Err(StorageError::InvalidConfig { .. })
+                ),
+                "expected InvalidConfig for {raw:?}"
+            );
         }
     }
 

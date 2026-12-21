@@ -159,3 +159,13 @@ output       = "-cs_rank(pressure)"
 ### 5.2 分步顺序求值与缓冲区复用
 
 类型检查通过后，编译器将 `[steps]` 按定义顺序展平为线性指令序列并统计每个中间变量的剩余引用计数。执行器按指令顺序依次求值：每条命名步骤仅计算一次并供后续步骤直接读取；当某个中间数组在最后一次被消费后引用计数归零，其底层 `Vec<f64>` 立即归还缓冲区池供后续步骤复用，控制峰值内存占用。
+
+## 6. 多市场作用域（`MarketMask`）与静态类型拦截
+
+为支持 A 股（`cn_a`）与加密货币（`crypto`）共享统一 AST 与求值引擎，同时防止跨市场语义误用，`BuiltinField` 与 `Op` 均通过单一真源 `supported_markets() -> MarketMask` 声明适用市场域：
+
+- **`check_factor_for_market(&spec, market)`** 在静态检查阶段直接拦截越界字段与算子：
+  - `cn_a` 拒绝 17 个加密专属字段（`funding_rate`、`mark_close`、`mark_high`、`mark_low`、`index_close`、`perp_basis`、`open_interest`、`oi_value`、`taker_buy_volume`、`taker_buy_quote`、`net_taker_vol`、`trade_count`、`top_long_short_ratio`、`long_short_ratio`、`taker_ls_vol_ratio`、`funding_cum_24h`、`is_perp`）。
+  - `crypto` 拒绝 A 股专属字段（涨跌停、行业、股本、ST/停牌、ETF 份额等）与全部横截面算子（`cs_rank`、`cs_zscore`、`cs_scale`、`cs_ind_neutralize_sector`、`cs_ind_neutralize_industry`）。
+- **窗口上限按市场动态缩放**（`max_window_for_market`）：`cn_a` 保持 `252`；`crypto` 提升至 `2880`（满足 `1h` 120 天 / `15m` 30 天回看）。
+- `GET /api/capabilities[?market=cn_a|crypto]` 直接读取 `supported_markets()` 输出每项字段与算子的 `markets` 列表。

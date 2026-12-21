@@ -2275,6 +2275,9 @@ fn study_input<'a>(
     phases: &'a [StudyPhaseBinding],
 ) -> CreateStudyInput<'a> {
     CreateStudyInput {
+        market: "cn_a",
+        bar_interval: "1d",
+        fee_bps: 0.0,
         name,
         description: "",
         universe: "all-stock",
@@ -4420,6 +4423,9 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
     let s = &f.store;
     let study_a = s
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "study_a",
             description: "",
             universe: "000300.SH",
@@ -4449,6 +4455,9 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
         .unwrap();
     let study_b = s
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "study_b",
             description: "",
             universe: "000300.SH",
@@ -4619,11 +4628,233 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
 }
 
 #[test]
+fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
+    use qsuite_storage::sqlite;
+
+    let f = Fixture::empty();
+    let db_path = f.dir.join("legacy_v17.db");
+    let mut conn = sqlite::open_read_write(&db_path, &sqlite::SqliteConfig::default()).unwrap();
+    let v17: Vec<_> = FACTOR_MIGRATIONS
+        .iter()
+        .filter(|m| m.version <= 17)
+        .copied()
+        .collect();
+    sqlite::migrate(&mut conn, "factor", &v17).unwrap();
+    conn.execute(
+        "INSERT INTO studies(id,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,created_at,updated_at)
+         VALUES(1,'legacy','d','all-stock','000300.SH',60,'market','open',1,'2025-01-01T00:00:00Z','2025-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO study_segments(study_id,seq,name,start_date,end_date,unlocked_at)
+         VALUES(1,1,'train','2024-01-01',NULL,'2025-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO study_phases(study_id,phase_kind,segment_seq) VALUES(1,'factor_mining',1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO factors(id,name,description,expr_toml,expr_hash,source,created_at,updated_at,kind)
+         VALUES(7,'mom_v1','d','[steps]\noutput = \"close\"','hash_legacy','manual','2025-01-01T00:00:00Z','2025-01-01T00:00:00Z','expr')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+         VALUES(1,7,'draft','manual','2025-01-01T00:00:00Z','2025-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Trigger v22 migration via FactorStore.
+    let store = FactorStore::open_pool_default(&db_path).unwrap();
+    let legacy_study = store.resolve_study(Some("1")).unwrap();
+    assert_eq!(legacy_study.market, "cn_a");
+    assert_eq!(legacy_study.bar_interval, "1d");
+    assert_eq!(legacy_study.fee_bps, 0.0);
+    assert!(legacy_study.is_default);
+
+    // Create a crypto study alongside cn_a: both can be is_default=1 simultaneously.
+    let crypto_study = store
+        .create_study(CreateStudyInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "btc_perp_1h",
+            description: "btc",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Mining".into(),
+                start_date: "2024-01-01".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorMining,
+                segment_seq: 1,
+            }],
+            set_default: true,
+        })
+        .unwrap();
+    assert!(crypto_study.is_default);
+    assert!(store.resolve_study(Some("1")).unwrap().is_default);
+    assert_eq!(
+        store
+            .resolve_study_for_market(None, Some("crypto"))
+            .unwrap()
+            .id,
+        crypto_study.id
+    );
+    assert_eq!(
+        store
+            .resolve_study_for_market(None, Some("cn_a"))
+            .unwrap()
+            .id,
+        legacy_study.id
+    );
+
+    // Identical factor name & formula can coexist in cn_a and crypto.
+    let expr = "[steps]\noutput = \"close\"\n";
+    let cn_f = store
+        .create_factor_in_study(
+            legacy_study.id,
+            CreateFactorInput {
+                expr_toml: expr,
+                name: Some("shared_close"),
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            },
+        )
+        .unwrap();
+    let crypto_f = store
+        .create_factor_in_study(
+            crypto_study.id,
+            CreateFactorInput {
+                expr_toml: expr,
+                name: Some("shared_close"),
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            },
+        )
+        .unwrap();
+    assert_ne!(cn_f.id, crypto_f.id);
+
+    // Duplicate name inside the same market is still rejected.
+    assert!(matches!(
+        store.create_factor_in_study(
+            crypto_study.id,
+            CreateFactorInput {
+                expr_toml: "[steps]\noutput = \"open\"\n",
+                name: Some("shared_close"),
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            },
+        ),
+        Err(FactorStoreError::DuplicateName { .. })
+    ));
+
+    // list_studies filters strictly by market.
+    let cn_only = store
+        .list_studies(&ListStudiesQuery {
+            market: Some("cn_a".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(cn_only.total, 1);
+    let crypto_only = store
+        .list_studies(&ListStudiesQuery {
+            market: Some("crypto".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(crypto_only.total, 1);
+
+    // save_time_series_eval_in_study roundtrip persists ts_metrics_json & updates draft->evaluated.
+    let ts_report = qsuite_factor_types::eval::TimeSeriesEvalReport {
+        expr_hash: crypto_f.expr_hash.clone(),
+        eval_config_hash: "ts_cfg_1".into(),
+        interval: "1h".into(),
+        instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+        position_mode: qsuite_factor_types::eval::TimeSeriesPositionMode::LongShort,
+        fee_bps: 5.0,
+        start_time_ms: 1_704_067_200_000, // 2024-01-01T00:00:00Z
+        end_time_ms: 1_706_745_600_000,   // 2024-02-01T00:00:00Z
+        data_cutoff_time_ms: 1_706_745_600_000,
+        metrics: qsuite_factor_types::eval::TimeSeriesEvalMetrics {
+            bars: 744,
+            days: 31.0,
+            total_net_return: 0.12,
+            total_gross_return: 0.15,
+            total_funding_drag: 0.01,
+            total_fee_drag: 0.02,
+            ann_net_return: 1.4,
+            net_sharpe: Some(1.85),
+            gross_sharpe: Some(2.1),
+            net_sortino: Some(2.4),
+            net_calmar: Some(3.2),
+            max_drawdown: 0.08,
+            max_dd_duration_days: 5.0,
+            profit_factor: Some(1.6),
+            net_bps_per_turnover: Some(12.0),
+            daily_turnover: 0.4,
+            long_net_sharpe: Some(1.2),
+            long_net_return: 0.07,
+            short_net_sharpe: Some(1.1),
+            short_net_return: 0.05,
+            benchmark_net_return: 0.04,
+            excess_vs_hodl: 0.08,
+            positive_subperiod_ratio: 0.75,
+            worst_subperiod_sharpe: Some(0.5),
+            active_exposure_ratio: 0.9,
+            valid_coverage_ratio: 1.0,
+            first_valid_time_ms: Some(1_704_067_200_000),
+            signal_half_life_bars: Some(4.0),
+            bankrupted: false,
+            bankruptcy_time_ms: None,
+        },
+        subperiods: Vec::new(),
+        daily_curve: Vec::new(),
+    };
+    let (updated, _eval_id) = store
+        .save_time_series_eval_in_study(crypto_study.id, None, &crypto_f.id.to_string(), &ts_report)
+        .unwrap();
+    assert_eq!(updated.status, FactorStatus::Evaluated);
+    let detail = store
+        .get_factor_detail_in_study(Some(crypto_study.id), &crypto_f.id.to_string())
+        .unwrap();
+    assert_eq!(detail.evals.len(), 1);
+    assert_eq!(detail.evals[0].market, "crypto");
+    assert_eq!(detail.evals[0].bar_interval, "1h");
+    assert!(detail.evals[0].ts_metrics_json.is_some());
+
+    // Foreign key integrity check after v18 rebuild.
+    let conn = sqlite::open_read_only(&db_path, &sqlite::SqliteConfig::default()).unwrap();
+    assert_fk(&conn);
+}
+
+#[test]
 fn holdout_audit_enforces_zero_tuning_contract_and_preserves_locked_eval() {
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "qa_audit",
             description: "",
             universe: "000300.SH",
@@ -4877,6 +5108,9 @@ fn advance_study_enqueues_and_deduplicates_segment_eval_tasks() {
     let s = FactorStore::from_pool(pool.clone());
     let study = s
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "seg_eval_study",
             description: "",
             universe: "000300.SH",
@@ -4985,6 +5219,9 @@ fn saved_study_cancels_all_active_and_paused_task_kinds() {
     let s = FactorStore::from_pool(pool.clone());
     let study = s
         .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
             name: "cancel_all",
             description: "",
             universe: "000300.SH",

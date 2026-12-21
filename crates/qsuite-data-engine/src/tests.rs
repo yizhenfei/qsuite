@@ -253,7 +253,7 @@ fn market_panel_and_point_in_time_returns() {
         0,
     )
     .unwrap();
-    assert_eq!(&output.dates, dates);
+    assert_eq!(&output.cn_a_dates(), dates);
     for (t, _) in dates.iter().enumerate() {
         for (s, &id) in ids[..3].iter().enumerate() {
             let v = output.values[t * 3 + col(id)];
@@ -275,7 +275,7 @@ fn market_panel_and_point_in_time_returns() {
         &UniverseMask::all_trading(&p),
     )
     .unwrap();
-    assert_eq!(sliced.dates, dates[1..]);
+    assert_eq!(sliced.cn_a_dates(), dates[1..]);
     assert_eq!(sliced.values[a].to_bits(), 3_f64.to_bits());
 }
 
@@ -316,7 +316,7 @@ fn market_cap_uses_raw_close_and_point_in_time_share_capital() {
     ] {
         let checked = check_factor(&formula(expr)).unwrap();
         let output = evaluate_on_panel(&checked, &panel, &universe).unwrap();
-        assert_eq!(output.dates, dates[..5]);
+        assert_eq!(output.cn_a_dates(), dates[..5]);
         let width = output.securities.len();
         for (id, expected) in [
             (first, expected_first),
@@ -367,10 +367,10 @@ fn filtered_market_panel_preserves_selected_columns() {
         filtered.securities,
         columns.map(|i| unfiltered.securities[i].clone())
     );
-    assert_eq!(filtered.dates, unfiltered.dates);
+    assert_eq!(filtered.cn_a_dates(), unfiltered.cn_a_dates());
     assert_eq!(filtered.calendar_offset, unfiltered.calendar_offset);
     assert_eq!(filtered.eval_start_idx, unfiltered.eval_start_idx);
-    assert_eq!(filtered.latest_trade_date, unfiltered.latest_trade_date);
+    assert_eq!(filtered.latest_trade_date(), unfiltered.latest_trade_date());
     assert_eq!((timing.rows, timing.cols), (dates.len(), columns.len()));
     assert_eq!(timing.daily_bar_rows, 16);
 
@@ -579,8 +579,8 @@ fn ts_sma_matches_observation_day_forward_adjusted_prices_and_ranks() {
         &universe,
     )
     .unwrap();
-    assert_eq!(smooth.dates, fixture.dates[1..]);
-    assert_eq!(ranked.dates, smooth.dates);
+    assert_eq!(smooth.cn_a_dates(), fixture.dates[1..]);
+    assert_eq!(ranked.cn_a_dates(), smooth.cn_a_dates());
 
     let factors = [[1., 1., 2., 2., 2.5, 2.5], [1.; 6], [1.; 6]];
     let width = panel.securities.len();
@@ -742,7 +742,7 @@ fn industry_neutralization_uses_point_in_time_groups_and_adjustment() {
         evaluate_on_panel(&checked, &panel, &universe).unwrap()
     };
     let assert_row = |output: &FactorOutput, date, expected: [Option<f64>; 3]| {
-        let row = output.dates.iter().position(|&d| d == date).unwrap();
+        let row = output.cn_a_dates().iter().position(|&d| d == date).unwrap();
         let width = output.securities.len();
         for (id, expected) in [first, second, etf].into_iter().zip(expected) {
             let col = output.securities.iter().position(|&s| s == id).unwrap();
@@ -877,10 +877,7 @@ fn tushare_fields_are_nan_when_optional_tables_are_absent() {
             &load_test_columns(&fixture.store, &panel, [*field]).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            output.values.len(),
-            panel.dates.len() * panel.securities.len()
-        );
+        assert_eq!(output.values.len(), panel.rows() * panel.securities.len());
         assert!(
             output.values.iter().all(|value| value.is_nan()),
             "{field:?}"
@@ -2385,7 +2382,7 @@ fn expanding_window_reads_only_missing_year() {
     );
     let checked = check_factor(&formula("cs_rank(ts_sma(close,2,1))")).unwrap();
     let output = evaluate_on_panel_from(&checked, view.panel_view(), view.mask(), 1).unwrap();
-    assert_eq!(output.dates, &calendar[2..]);
+    assert_eq!(output.cn_a_dates(), &calendar[2..]);
 }
 
 #[test]

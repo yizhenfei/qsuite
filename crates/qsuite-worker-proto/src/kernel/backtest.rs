@@ -1,4 +1,4 @@
-mod archive;
+pub(super) mod archive;
 use super::backtest_cache::{
     BacktestSignalCache, BacktestSignalKey, CacheOrigin, MarketSnapshotCache, MarketSnapshotKey,
     SignalClaim, SignalLeaderGuard,
@@ -418,9 +418,9 @@ impl KernelSession<'_> {
                                     sim_context: None,
                                 })?;
                                 let target_first = if extend_for_ema {
-                                    let idx =
-                                        view.panel_view().dates.partition_point(|&d| d < start);
-                                    view.panel_view().dates.get(idx.saturating_sub(1)).copied()
+                                    let dates = view.panel_view().cn_a_dates();
+                                    let idx = dates.partition_point(|&d| d < start);
+                                    dates.get(idx.saturating_sub(1)).copied()
                                 } else {
                                     None
                                 };
@@ -590,11 +590,11 @@ impl KernelSession<'_> {
         };
         let (base, market_origin) =
             market_cache.get_or_load(market_key, admission.as_deref(), stop, || {
-                // Compact SoA base uses 97 B/cell; reserve 112 B/cell for transient load buffers
-                // using the exact trading-day count from the calendar.
+                // ABI v3 compact SoA base uses ~166 B/cell (self-describing Price/Money/Qty + time_ms);
+                // reserve 192 B/cell for transient load buffers using the exact trading-day count.
                 let reserve = (window.loaded_trading_days.max(1) as u64)
                     .saturating_mul(sec_hint)
-                    .saturating_mul(112);
+                    .saturating_mul(192);
                 let _held = admission
                     .as_deref()
                     .filter(|_| reserve > 0)

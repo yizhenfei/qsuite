@@ -1,6 +1,8 @@
 use super::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    mem::{align_of, size_of},
     ptr,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -9,29 +11,130 @@ fn symbol() -> Symbol {
     Symbol::from_str("600000.SH")
 }
 
+fn perp_symbol() -> Symbol {
+    Symbol::from_str("BTCUSDT-PERP.BINANCE")
+}
+
+fn hash_of<T: Hash>(value: &T) -> u64 {
+    let mut h = DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
 #[test]
 fn symbol_inline_ascii_and_checked_parsing() {
     let sym = symbol();
-    assert_eq!(sym.bytes, *b"600000.SH\0\0\0");
+    let mut expected = [0u8; 24];
+    expected[..9].copy_from_slice(b"600000.SH");
+    assert_eq!(sym.bytes, expected);
     assert_eq!(sym.len, 9);
     assert_eq!(sym.as_str(), "600000.SH");
     assert_eq!(sym.to_string(), "600000.SH");
     assert_eq!(format!("{sym:?}"), r#"Symbol("600000.SH")"#);
     assert_eq!("600000.SH".parse(), Ok(sym));
-    assert_eq!(Symbol::parse("ABCDEFGHIJKL").unwrap().len, 12);
-    for invalid in ["", "ABCDEFGHIJKLM", "股票", "SH\0", "SH A"] {
+    let perp = perp_symbol();
+    assert_eq!(perp.len, 20);
+    assert_eq!(perp.as_str(), "BTCUSDT-PERP.BINANCE");
+    assert_eq!(Symbol::parse("ABCDEFGHIJKLMNOPQRSTUVWX").unwrap().len, 24);
+    for invalid in ["", "ABCDEFGHIJKLMNOPQRSTUVWXY", "股票", "SH\0", "SH A"] {
         assert_eq!(Symbol::parse(invalid), None);
         assert!(invalid.parse::<Symbol>().is_err());
     }
-    assert_eq!(Symbol { len: 13, ..sym }.as_str(), "");
+    assert_eq!(Symbol { len: 25, ..sym }.as_str(), "");
     assert_eq!(
         Symbol {
-            bytes: [0xff; 12],
+            bytes: [0xff; 24],
             ..sym
         }
         .as_str(),
         ""
     );
+}
+
+#[test]
+fn abi_v3_fixed_point_sizes_currency_safety_and_cross_scale_math() {
+    assert_eq!(ABI_VERSION, 3);
+    assert_eq!(size_of::<Money>(), 16);
+    assert_eq!(align_of::<Money>(), 8);
+    assert_eq!(size_of::<Price>(), 16);
+    assert_eq!(align_of::<Price>(), 8);
+    assert_eq!(size_of::<Qty>(), 16);
+    assert_eq!(align_of::<Qty>(), 8);
+
+    // Cross-scale equality & hash consistency
+    let a = Money::from_decimal_str("100.5", Currency::Usdt, 2).unwrap();
+    let b = Money::usdt_str("100.5000").unwrap();
+    assert_eq!(a, b);
+    assert_eq!(hash_of(&a), hash_of(&b));
+    assert_eq!(b.to_string(), "100.5000 USDT");
+    assert_eq!(Money::NONE.to_string(), "NONE");
+
+    // Cross-currency isolation
+    let cny = Money::cny_str("100.50").unwrap();
+    assert_ne!(cny, b);
+    assert!(matches!(
+        cny.checked_add(b),
+        Err(SdkError::CurrencyMismatch {
+            lhs: Currency::Cny,
+            rhs: Currency::Usdt
+        })
+    ));
+    assert!(matches!(
+        cny.checked_sub(b),
+        Err(SdkError::CurrencyMismatch { .. })
+    ));
+    assert!(matches!(
+        cny.checked_cmp(b),
+        Err(SdkError::CurrencyMismatch { .. })
+    ));
+
+    // Price rounding & cross-currency tick rejection
+    let px = Price::usdt_str("104250.56").unwrap();
+    let tick = Price::usdt_str("0.1").unwrap();
+    assert_eq!(
+        px.round_to_tick(tick).unwrap(),
+        Price::usdt_str("104250.6").unwrap()
+    );
+    assert!(matches!(
+        px.round_to_tick(Price::cny_str("0.01").unwrap()),
+        Err(SdkError::CurrencyMismatch { .. })
+    ));
+
+    // notional & affordable_qty
+    let qty = Qty::from_decimal_str("0.025", 8).unwrap();
+    assert_eq!(qty.to_string(), "0.02500000");
+    let notional = px.notional(qty).unwrap();
+    assert_eq!(notional.currency, Currency::Usdt);
+    assert_eq!(notional, Money::usdt_str("2606.2640").unwrap());
+
+    let budget = Money::usdt_str("5000").unwrap();
+    let step = Qty::from_decimal_str("0.001", 8).unwrap();
+    let affordable = budget
+        .affordable_qty(Price::usdt_str("100000").unwrap(), step)
+        .unwrap();
+    assert_eq!(affordable, Qty::from_decimal_str("0.050", 8).unwrap());
+    assert!(matches!(
+        Money::cny_str("5000")
+            .unwrap()
+            .affordable_qty(Price::usdt_str("100000").unwrap(), step),
+        Err(SdkError::CurrencyMismatch { .. })
+    ));
+
+    // StopMarket & flags
+    let req = OrderRequest::new(
+        perp_symbol(),
+        Side::Sell,
+        qty,
+        OrderType::StopMarket { trigger_price: px },
+    )
+    .with_reduce_only(true)
+    .with_post_only(false)
+    .with_tag("sl");
+    assert_eq!(req.order_kind, OrderKind::StopMarket);
+    assert_eq!(req.limit_price, px);
+    assert!(req.reduce_only);
+    assert!(!req.post_only);
+    assert_eq!(req.tag_str(), "sl");
 }
 
 #[test]
@@ -76,15 +179,15 @@ fn date_ymd_roundtrip_across_eras_and_offset_limits() {
 
 #[test]
 fn fixed_point_conversions_and_tick_rounding() {
-    assert_eq!(Price::from_yuan(12).raw(), 120_000);
-    assert_eq!(Money::from_yuan(-7).raw(), -70_000);
+    assert_eq!(Price::cny_yuan(12).raw(), 120_000);
+    assert_eq!(Money::cny_yuan(-7).raw(), -70_000);
     assert_eq!(
-        Price::from_raw(123_400).to_f64().to_bits(),
+        Price::cny_raw(123_400).to_f64().to_bits(),
         12.34_f64.to_bits()
     );
-    assert!(Money::from_yuan(i64::MAX).is_none());
+    assert!(Money::cny_yuan(i64::MAX).is_none());
 
-    let tick = Price(100);
+    let tick = Price::cny_raw(100);
     for (raw, expected) in [
         (0, 0),
         (100, 100),
@@ -93,26 +196,53 @@ fn fixed_point_conversions_and_tick_rounding() {
         (-149, -100),
         (-150, -200),
     ] {
-        assert_eq!(Price(raw).round_to_tick(tick), Price(expected));
+        assert_eq!(
+            Price::cny_raw(raw).round_to_tick(tick).unwrap(),
+            Price::cny_raw(expected)
+        );
     }
-    assert_eq!(Price(7).round_to_tick(Price(3)), Price(6));
-    assert_eq!(Price(8).round_to_tick(Price(3)), Price(9));
-    assert!(Price(PRICE_NONE).round_to_tick(tick).is_none());
-    assert!(Price(100).round_to_tick(Price(0)).is_none());
-    assert!(Price(i64::MAX).round_to_tick(Price(10)).is_none());
+    assert_eq!(
+        Price::cny_raw(7).round_to_tick(Price::cny_raw(3)).unwrap(),
+        Price::cny_raw(6)
+    );
+    assert_eq!(
+        Price::cny_raw(8).round_to_tick(Price::cny_raw(3)).unwrap(),
+        Price::cny_raw(9)
+    );
+    assert!(Price::NONE.round_to_tick(tick).is_err());
+    assert!(
+        Price::cny_raw(100)
+            .round_to_tick(Price::cny_raw(0))
+            .is_err()
+    );
+    assert!(
+        Price::cny_raw(i64::MAX)
+            .round_to_tick(Price::cny_raw(10))
+            .is_err()
+    );
 }
 
 #[test]
 fn buy_quantity_obeys_minimum_and_step() {
-    assert_eq!(round_buy_qty(99, 100, 100), 0);
-    assert_eq!(round_buy_qty(100, 100, 100), 100);
-    assert_eq!(round_buy_qty(299, 100, 100), 200);
-    assert_eq!(round_buy_qty(199, 200, 1), 0);
-    assert_eq!(round_buy_qty(203, 200, 1), 203);
-    assert_eq!(round_buy_qty(23, 12, 5), 22);
-    assert_eq!(round_buy_qty(-10, 100, 100), 0);
-    assert_eq!(round_buy_qty(100, 100, 0), 0);
-    assert_eq!(round_buy_qty(i64::MAX, 1, i64::MAX), 1);
+    let s = Qty::shares;
+    assert_eq!(round_buy_qty(s(99), s(100), s(100)), s(0));
+    assert_eq!(round_buy_qty(s(100), s(100), s(100)), s(100));
+    assert_eq!(round_buy_qty(s(299), s(100), s(100)), s(200));
+    assert_eq!(round_buy_qty(s(199), s(200), s(1)), s(0));
+    assert_eq!(round_buy_qty(s(203), s(200), s(1)), s(203));
+    assert_eq!(round_buy_qty(s(23), s(12), s(5)), s(22));
+    assert_eq!(round_buy_qty(s(-10), s(100), s(100)), s(0));
+    assert_eq!(round_buy_qty(s(100), s(100), s(0)), s(0));
+    assert_eq!(round_buy_qty(s(i64::MAX), s(1), s(i64::MAX)), s(1));
+    // Fractional crypto quantities
+    assert_eq!(
+        round_buy_qty(
+            Qty::from_decimal_str("0.0257", 8).unwrap(),
+            Qty::from_decimal_str("0.001", 8).unwrap(),
+            Qty::from_decimal_str("0.001", 8).unwrap(),
+        ),
+        Qty::from_decimal_str("0.025", 8).unwrap()
+    );
 }
 
 struct TestContext {
@@ -141,52 +271,55 @@ impl Default for TestContext {
                 security_type: SecurityType::Stock,
                 exchange: Exchange::Sse,
                 board: Board::Main,
+                quote_currency: Currency::Cny,
                 list_date: DateInt(0),
                 delist_date: DateInt(DATE_NONE),
-                tick_size: Price(100),
-                min_order_qty: 100,
-                order_qty_step: 100,
+                tick_size: Price::cny_raw(100),
+                min_order_qty: Qty::shares(100),
+                order_qty_step: Qty::shares(100),
                 settlement_cycle: SettlementCycle::T1,
                 fee_type: FeeType::Stock,
             }),
             bars: [BarView {
-                unit_nav: Price(PRICE_NONE),
+                unit_nav: Price::NONE,
                 symbol,
                 trade_date: DateInt(10),
-                pre_close: Price::from_yuan(4),
-                open: Price::from_yuan(8),
-                high: Price(PRICE_NONE),
-                low: Price(PRICE_NONE),
-                close: Price::from_yuan(10),
-                volume: QTY_NONE,
-                amount: Money(MONEY_NONE),
+                time_ms: 864_000_000,
+                pre_close: Price::cny_yuan(4),
+                open: Price::cny_yuan(8),
+                high: Price::NONE,
+                low: Price::NONE,
+                close: Price::cny_yuan(10),
+                volume: Qty::NONE,
+                amount: Money::NONE,
                 trade_status: TradeStatus::Trading,
                 risk_status: RiskStatus::Normal,
                 has_price_limit: false,
-                limit_up: Price(PRICE_NONE),
-                limit_down: Price(PRICE_NONE),
+                limit_up: Price::NONE,
+                limit_down: Price::NONE,
             }],
             positions: [PositionView {
                 symbol,
-                total_qty: 0,
-                sellable_qty: 0,
-                today_bought_qty: 0,
-                frozen_sell_qty: 0,
-                avg_cost: Price(PRICE_NONE),
-                last_price: Price(PRICE_NONE),
-                market_value: Money(0),
-                unrealized_pnl: Money(0),
+                total_qty: Qty::ZERO,
+                sellable_qty: Qty::ZERO,
+                today_bought_qty: Qty::ZERO,
+                frozen_sell_qty: Qty::ZERO,
+                avg_cost: Price::NONE,
+                last_price: Price::NONE,
+                market_value: Money::zero(Currency::Cny, 4),
+                unrealized_pnl: Money::zero(Currency::Cny, 4),
             }],
             history: [HistoryBar {
-                unit_nav: Price(PRICE_NONE),
+                unit_nav: Price::NONE,
                 trade_date: DateInt(9),
-                pre_close: Price::from_yuan(3),
-                open: Price::from_yuan(3),
-                high: Price::from_yuan(4),
-                low: Price::from_yuan(3),
-                close: Price::from_yuan(4),
-                volume: 100,
-                amount: Money::from_yuan(400),
+                time_ms: 777_600_000,
+                pre_close: Price::cny_yuan(3),
+                open: Price::cny_yuan(3),
+                high: Price::cny_yuan(4),
+                low: Price::cny_yuan(3),
+                close: Price::cny_yuan(4),
+                volume: Qty::shares(100),
+                amount: Money::cny_yuan(400),
                 trade_status: TradeStatus::Trading,
             }],
             orders: Vec::new(),
@@ -195,7 +328,7 @@ impl Default for TestContext {
                 symbol,
                 value: 0.75,
             }],
-            equity: Money::from_yuan(10_000),
+            equity: Money::cny_yuan(10_000),
             reject_submit: false,
             requests: Vec::new(),
             cancelled: Vec::new(),
@@ -211,13 +344,17 @@ impl StrategyContext for TestContext {
             .find(|entry| entry.symbol == symbol)
             .map(|entry| entry.value)
     }
-
     fn factors(&self, name: &str) -> &[FactorView] {
         if name == "动量" { &self.factors } else { &[] }
     }
-
     fn current_date(&self) -> DateInt {
         DateInt(10)
+    }
+    fn current_time_ms(&self) -> i64 {
+        864_000_000
+    }
+    fn bar_interval(&self) -> BarIntervalView {
+        BarIntervalView::D1
     }
     fn trading_phase(&self) -> TradingPhase {
         TradingPhase::OnBarClose
@@ -272,6 +409,9 @@ impl StrategyContext for TestContext {
             &[]
         }
     }
+    fn crypto_quote(&self, _: Symbol) -> Option<CryptoQuoteView> {
+        None
+    }
     fn index_bar(&self, _: Symbol) -> Option<IndexBarView> {
         None
     }
@@ -282,11 +422,15 @@ impl StrategyContext for TestContext {
         AccountView {
             initial_cash: self.equity,
             available_cash: self.equity,
-            frozen_cash: Money(0),
-            market_value: Money(0),
+            frozen_cash: Money::zero(Currency::Cny, 4),
+            market_value: Money::zero(Currency::Cny, 4),
             total_equity: self.equity,
-            realized_pnl: Money(0),
-            unrealized_pnl: Money(0),
+            realized_pnl: Money::zero(Currency::Cny, 4),
+            unrealized_pnl: Money::zero(Currency::Cny, 4),
+            margin_used: Money::zero(Currency::Cny, 4),
+            available_margin: self.equity,
+            effective_leverage_bps: 0,
+            cumulative_funding: Money::zero(Currency::Cny, 4),
         }
     }
     fn position(&self, symbol: Symbol) -> Option<PositionView> {
@@ -326,18 +470,20 @@ impl StrategyContext for TestContext {
     }
 }
 
-fn pending(symbol: Symbol, side: Side, qty: Qty, filled: Qty) -> OrderView {
+fn pending(symbol: Symbol, side: Side, qty: i64, filled: i64) -> OrderView {
     OrderView {
         order_id: 1,
         symbol,
         side,
         order_kind: OrderKind::Market,
-        limit_price: Price(PRICE_NONE),
-        order_qty: qty,
-        filled_qty: filled,
-        avg_fill_price: Price(PRICE_NONE),
+        limit_price: Price::NONE,
+        order_qty: Qty::shares(qty),
+        filled_qty: Qty::shares(filled),
+        avg_fill_price: Price::NONE,
         status: OrderStatus::PartiallyFilled,
         reject_reason: RejectReason::None as u8,
+        reduce_only: false,
+        post_only: false,
         tag: [0; 32],
         tag_len: 0,
     }
@@ -347,38 +493,90 @@ fn pending(symbol: Symbol, side: Side, qty: Qty, filled: Qty) -> OrderView {
 fn target_qty_accounts_for_open_orders_rounds_buys_and_allows_odd_lot_exit() {
     let mut ctx = TestContext::default();
     let sym = symbol();
-    ctx.positions[0].total_qty = 215;
+    ctx.positions[0].total_qty = Qty::shares(215);
     ctx.orders = vec![
         pending(sym, Side::Buy, 200, 100),
         pending(sym, Side::Sell, 100, 60),
         pending(Symbol::from_str("000001.SZ"), Side::Buy, 200, 100),
     ];
-    assert_eq!(ctx.order_target_qty(sym, 275, OrderType::Market), Ok(None));
-    assert_eq!(ctx.order_target_qty(sym, 374, OrderType::Market), Ok(None));
-    let kind = OrderType::Limit {
-        price: Price::from_yuan(10),
-    };
-    assert_eq!(ctx.order_target_qty(sym, 550, kind), Ok(Some(42)));
-    assert_eq!(ctx.requests, [OrderRequest::new(sym, Side::Buy, 200, kind)]);
-    ctx.orders.clear();
-    assert_eq!(ctx.order_target_qty(sym, 150, OrderType::Market), Ok(None));
     assert_eq!(
-        ctx.order_target_qty(sym, 100, OrderType::Market),
+        ctx.order_target_qty(sym, Qty::shares(275), OrderType::Market),
+        Ok(None)
+    );
+    assert_eq!(
+        ctx.order_target_qty(sym, Qty::shares(374), OrderType::Market),
+        Ok(None)
+    );
+    let kind = OrderType::Limit {
+        price: Price::cny_yuan(10),
+    };
+    assert_eq!(
+        ctx.order_target_qty(sym, Qty::shares(550), kind),
+        Ok(Some(42))
+    );
+    assert_eq!(
+        ctx.requests,
+        [OrderRequest::new(sym, Side::Buy, Qty::shares(200), kind)]
+    );
+    ctx.orders.clear();
+    assert_eq!(
+        ctx.order_target_qty(sym, Qty::shares(150), OrderType::Market),
+        Ok(None)
+    );
+    assert_eq!(
+        ctx.order_target_qty(sym, Qty::shares(100), OrderType::Market),
         Ok(Some(42))
     );
     assert_eq!(
         ctx.requests[1],
-        OrderRequest::new(sym, Side::Sell, 100, OrderType::Market)
+        OrderRequest::new(sym, Side::Sell, Qty::shares(100), OrderType::Market)
     );
     assert_eq!(
-        ctx.order_target_qty(sym, 0, OrderType::Market),
+        ctx.order_target_qty(sym, Qty::ZERO, OrderType::Market),
         Ok(Some(42))
     );
     assert_eq!(
         ctx.requests[2],
-        OrderRequest::new(sym, Side::Sell, 215, OrderType::Market)
+        OrderRequest::new(sym, Side::Sell, Qty::shares(215), OrderType::Market)
     );
     assert!(ctx.logs.is_empty());
+}
+
+#[test]
+fn signed_perp_target_weight_bps_handles_short_and_flip() {
+    let mut ctx = TestContext::default();
+    let sym = perp_symbol();
+    ctx.universe = [sym];
+    ctx.security = Some(SecurityInfoView {
+        symbol: sym,
+        security_type: SecurityType::CryptoPerp,
+        exchange: Exchange::Binance,
+        board: Board::CryptoPerp,
+        quote_currency: Currency::Usdt,
+        list_date: DateInt(0),
+        delist_date: DateInt(DATE_NONE),
+        tick_size: Price::usdt_str("0.01").unwrap(),
+        min_order_qty: Qty::from_decimal_str("0.001", 8).unwrap(),
+        order_qty_step: Qty::from_decimal_str("0.001", 8).unwrap(),
+        settlement_cycle: SettlementCycle::T0,
+        fee_type: FeeType::CryptoPerp,
+    });
+    ctx.bars[0].symbol = sym;
+    ctx.bars[0].close = Price::usdt_str("100000").unwrap();
+    ctx.equity = Money::usdt_str("10000").unwrap();
+    ctx.positions[0].symbol = sym;
+    ctx.positions[0].total_qty = Qty::from_decimal_str("0.05", 8).unwrap();
+
+    // Target -100% notional => -0.10 BTC from +0.05 BTC => sell 0.15 BTC
+    assert_eq!(
+        ctx.order_target_weight_bps(sym, -10_000, OrderType::Market),
+        Ok(Some(42))
+    );
+    assert_eq!(ctx.requests[0].side, Side::Sell);
+    assert_eq!(
+        ctx.requests[0].qty,
+        Qty::from_decimal_str("0.15", 8).unwrap()
+    );
 }
 
 #[test]
@@ -386,23 +584,23 @@ fn target_value_uses_close_then_open_then_previous_close() {
     let mut ctx = TestContext::default();
     for expected in [400, 500, 1000] {
         assert_eq!(
-            ctx.order_target_value(symbol(), Money::from_yuan(4_005), OrderType::Market),
+            ctx.order_target_value(symbol(), Money::cny_yuan(4_005), OrderType::Market),
             Ok(Some(42))
         );
-        assert_eq!(ctx.requests.last().unwrap().qty, expected);
+        assert_eq!(ctx.requests.last().unwrap().qty, Qty::shares(expected));
         if ctx.bars[0].close.is_none() {
-            ctx.bars[0].open = Price(PRICE_NONE);
+            ctx.bars[0].open = Price::NONE;
         } else {
-            ctx.bars[0].close = Price(PRICE_NONE);
+            ctx.bars[0].close = Price::NONE;
         }
     }
-    ctx.bars[0].pre_close = Price(PRICE_NONE);
-    ctx.positions[0].total_qty = 15;
+    ctx.bars[0].pre_close = Price::NONE;
+    ctx.positions[0].total_qty = Qty::shares(15);
     assert_eq!(
-        ctx.order_target_value(symbol(), Money(0), OrderType::Market),
+        ctx.order_target_value(symbol(), Money::zero(Currency::Cny, 4), OrderType::Market),
         Ok(Some(42))
     );
-    assert_eq!(ctx.requests.last().unwrap().qty, 15);
+    assert_eq!(ctx.requests.last().unwrap().qty, Qty::shares(15));
     assert_eq!(ctx.requests.last().unwrap().side, Side::Sell);
 }
 
@@ -418,14 +616,14 @@ fn target_weight_uses_fixed_point_equity_with_wide_intermediate() {
         ctx.order_target_weight_bps(sym, 2_500, OrderType::Market),
         Ok(Some(42))
     );
-    assert_eq!(ctx.requests[0].qty, 200);
-    ctx.equity = Money(i64::MAX);
-    ctx.bars[0].close = Price(i64::MAX / 100);
+    assert_eq!(ctx.requests[0].qty, Qty::shares(200));
+    ctx.equity = Money::cny_raw(i64::MAX);
+    ctx.bars[0].close = Price::cny_raw(i64::MAX / 100);
     assert_eq!(
         ctx.order_target_weight_bps(sym, 10_000, OrderType::Market),
         Ok(Some(42))
     );
-    assert_eq!(ctx.requests[1].qty, 100);
+    assert_eq!(ctx.requests[1].qty, Qty::shares(100));
 }
 
 #[test]
@@ -439,22 +637,22 @@ fn every_target_failure_logs_the_operation_symbol_and_reason_once() {
     let results = [
         (
             "order_target_qty",
-            ctx.order_target_qty(sym, -1, kind),
+            ctx.order_target_qty(sym, Qty::shares(-1), kind),
             "negative target quantity",
         ),
         (
             "order_target_qty",
-            ctx.order_target_qty(sym, 100, kind),
+            ctx.order_target_qty(sym, Qty::shares(100), kind),
             "order rejected",
         ),
         (
             "order_target_value",
-            ctx.order_target_value(sym, Money(-1), kind),
+            ctx.order_target_value(sym, Money::cny_raw(-1), kind),
             "negative target value",
         ),
         (
             "order_target_value",
-            ctx.order_target_value(sym, Money::from_yuan(1_000), kind),
+            ctx.order_target_value(sym, Money::cny_yuan(1_000), kind),
             "order rejected",
         ),
         (
@@ -478,15 +676,21 @@ fn every_target_failure_logs_the_operation_symbol_and_reason_once() {
 
     ctx.logs.clear();
     ctx.security = None;
-    assert!(ctx.order_target_qty(sym, 100, kind).is_err());
-    ctx.bars[0].close = Price(PRICE_NONE);
-    ctx.bars[0].open = Price(PRICE_NONE);
-    ctx.bars[0].pre_close = Price(PRICE_NONE);
-    assert!(ctx.order_target_value(sym, Money(1), kind).is_err());
-    ctx.equity = Money(-1);
+    assert!(ctx.order_target_qty(sym, Qty::shares(100), kind).is_err());
+    ctx.bars[0].close = Price::NONE;
+    ctx.bars[0].open = Price::NONE;
+    ctx.bars[0].pre_close = Price::NONE;
+    assert!(
+        ctx.order_target_value(sym, Money::cny_raw(1), kind)
+            .is_err()
+    );
+    ctx.equity = Money::cny_raw(-1);
     assert!(ctx.order_target_weight_bps(sym, 1_000, kind).is_err());
     ctx.orders.push(pending(sym, Side::Sell, i64::MAX, 0));
-    assert!(ctx.order_target_qty(sym, i64::MAX, kind).is_err());
+    assert!(
+        ctx.order_target_qty(sym, Qty::shares(i64::MAX), kind)
+            .is_err()
+    );
     assert_eq!(
         ctx.logs
             .iter()
@@ -496,7 +700,7 @@ fn every_target_failure_logs_the_operation_symbol_and_reason_once() {
             "order_target_qty 600000.SH: missing security info",
             "order_target_value 600000.SH: missing or invalid reference price",
             "order_target_weight_bps 600000.SH: invalid total equity",
-            "order_target_qty 600000.SH: order quantity overflow",
+            "order_target_qty 600000.SH: fixed-point overflow",
         ]
     );
 }
@@ -629,14 +833,17 @@ fn ffi_context_roundtrips_queries_trades_and_logs() {
     host.fills.push(FillView {
         order_id: 1,
         trade_date: DateInt(10),
+        time_ms: 864_000_000,
         symbol: sym,
         side: Side::Buy,
-        qty: 150,
-        price: Price::from_yuan(10),
-        amount: Money::from_yuan(1_500),
-        commission: Money(0),
-        stamp_duty: Money(0),
-        transfer_fee: Money(0),
+        qty: Qty::shares(150),
+        price: Price::cny_yuan(10),
+        amount: Money::cny_yuan(1_500),
+        commission: Money::zero(Currency::Cny, 4),
+        stamp_duty: Money::zero(Currency::Cny, 4),
+        transfer_fee: Money::zero(Currency::Cny, 4),
+        liquidity_role: LiquidityRole::Unknown,
+        realized_pnl: Money::NONE,
     });
 
     let mut handle = HostContextHandle {
@@ -650,6 +857,8 @@ fn ffi_context_roundtrips_queries_trades_and_logs() {
     let factor_ptr = native.factors.as_ptr();
     let mut ctx = unsafe { FfiContext::new(&mut handle) };
     assert_eq!(ctx.current_date(), DateInt(10));
+    assert_eq!(ctx.current_time_ms(), 864_000_000);
+    assert_eq!(ctx.bar_interval(), BarIntervalView::D1);
     assert_eq!(ctx.trading_phase(), TradingPhase::OnBarClose);
     assert_eq!(ctx.trade_day_index(), 5);
     assert_eq!(ctx.prev_trade_date(1), Some(DateInt(9)));
@@ -658,7 +867,10 @@ fn ffi_context_roundtrips_queries_trades_and_logs() {
     assert!(ctx.is_month_end());
     assert!(!ctx.is_week_start());
     assert!(ctx.is_week_end());
-    assert_eq!(ctx.security_info(sym).unwrap().min_order_qty, 100);
+    assert_eq!(
+        ctx.security_info(sym).unwrap().min_order_qty,
+        Qty::shares(100)
+    );
     assert_eq!(ctx.all_securities(&SecurityFilter::stocks_only()), [sym]);
     assert!(ctx.all_securities(&SecurityFilter::etfs_only()).is_empty());
     assert_eq!(ctx.index_constituents(sym), [sym]);
@@ -672,9 +884,10 @@ fn ffi_context_roundtrips_queries_trades_and_logs() {
     let history = ctx.history(sym, 1, AdjustMode::Raw);
     assert_eq!(ctx.history(sym, 1, AdjustMode::Forward), []);
     assert_eq!(history.as_ptr(), history_ptr);
+    assert!(ctx.crypto_quote(sym).is_none());
     assert!(ctx.index_bar(sym).is_none());
     assert!(ctx.index_history(sym, 1).is_empty());
-    assert_eq!(ctx.account().total_equity, Money::from_yuan(10_000));
+    assert_eq!(ctx.account().total_equity, Money::cny_yuan(10_000));
     assert_eq!(ctx.position(sym), ctx.positions().first().copied());
     assert_eq!(ctx.open_orders().as_ptr(), order_ptr);
     assert_eq!(ctx.today_orders().as_ptr(), order_ptr);
@@ -683,7 +896,8 @@ fn ffi_context_roundtrips_queries_trades_and_logs() {
     assert_eq!(ctx.factors("动量").as_ptr(), factor_ptr);
     assert_eq!(ctx.factor("missing", sym), None);
     assert!(ctx.factors("missing").is_empty());
-    let req = OrderRequest::new(sym, Side::Sell, 50, OrderType::Market).with_tag("调仓");
+    let req =
+        OrderRequest::new(sym, Side::Sell, Qty::shares(50), OrderType::Market).with_tag("调仓");
     assert_eq!(ctx.submit_order(&req), Ok(42));
     assert_eq!(ctx.cancel_order(42), Ok(()));
     assert_eq!(ctx.cancel_order(0), Err("unknown order".into()));
@@ -706,7 +920,6 @@ impl Strategy for TestStrategy {
             description: "标".repeat(100),
         }
     }
-
     fn init(
         &mut self,
         ctx: &mut dyn StrategyContext,
@@ -716,23 +929,19 @@ impl Strategy for TestStrategy {
         ctx.info("initialized");
         Ok(())
     }
-
     fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
         if !self.initialized {
             return Err("missing parameters".into());
         }
-        ctx.order_target_qty(symbol(), 200, OrderType::Market)?;
+        ctx.order_target_qty(symbol(), Qty::shares(200), OrderType::Market)?;
         Ok(())
     }
-
     fn on_bar_close(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
         Err("strategy error".into())
     }
-
     fn on_after_trading(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
         panic!("strategy panic");
     }
-
     fn on_finish(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
         struct PanickingPayload;
         impl Drop for PanickingPayload {
@@ -818,7 +1027,7 @@ fn export_strategy_dispatches_metadata_init_and_callbacks() {
         0
     );
     assert_eq!(host.logs, [(LogLevel::Info, "initialized".into())]);
-    assert_eq!(host.requests[0].qty, 200);
+    assert_eq!(host.requests[0].qty, Qty::shares(200));
     unsafe { (plugin.destroy)(state) };
 }
 

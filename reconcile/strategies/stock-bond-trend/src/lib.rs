@@ -40,7 +40,9 @@ impl Strategy for StockBondTrend {
             let atr = atr(&rows, 14);
             let high = rows.iter().map(|bar| bar.high.raw()).max().unwrap();
             let low = rows.iter().map(|bar| bar.low.raw()).min().unwrap();
-            let pos = ctx.position(symbol).filter(|pos| pos.total_qty > 0);
+            let pos = ctx
+                .position(symbol)
+                .filter(|pos| pos.total_qty > qsuite_strategy_sdk::Qty::ZERO);
             if let Some(pos) = pos {
                 if state.tranches == 0 {
                     state.tranches = 1;

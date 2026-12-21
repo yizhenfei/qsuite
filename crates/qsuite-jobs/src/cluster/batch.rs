@@ -198,6 +198,12 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
+            RunCryptoBacktest(b) => {
+                let days = ((b.end_time_ms - b.start_time_ms) / qsuite_core::DAY_MS).max(1);
+                work_units = days as usize;
+                max_parallelism = 1;
+                Vec::new()
+            }
             PrepareCuration(_) | PrepareSeedEval(_) => {
                 max_parallelism = 1;
                 Vec::new()
@@ -239,7 +245,7 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
-            EvalLgbm(_) => Vec::new(),
+            EvalLgbm(_) | EvalCryptoFactor(_) | RunCryptoCombine(_) | RunCryptoGru(_) => Vec::new(),
             FinalizeRound(_) => {
                 return Err(ProtoError::Invalid("control message in compute queue"));
             }
@@ -248,6 +254,7 @@ impl Input {
             + match &payload {
                 RunBacktest(b) => b.blobs.len(),
                 ExportFactorScores(b) => b.blobs.len(),
+                RunCryptoBacktest(b) => b.blobs.len(),
                 EvalGru(b) => b.blobs.len(),
                 EvalLgbm(b) => b.blobs.len(),
                 CurateScreen(b) => b.blobs.len(),
