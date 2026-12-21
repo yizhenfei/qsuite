@@ -10,7 +10,9 @@ usage() {
 Usage: scripts/qa-check.sh <mode>
 
 Modes:
-  guards      Run architecture, script, DevBox, doctest and strategy guards
+  shell       Check shell syntax and ShellCheck (error/warning block QA)
+  shell-review  Also report optional exit-status and set -e diagnostics
+  guards      Run shell, architecture, script, DevBox, doctest and strategy guards
   web         Run Web console TypeScript typecheck and production Vite build
   reconcile   Run offline unit tests in tools/jq_reconcile
   fast        Run cargo fmt --check + guards + web + reconcile
@@ -50,18 +52,22 @@ check_strategies() (
     done
 )
 
-run_guards() {
-    local script py
+run_shell() {
+    echo "==> [shell] Syntax and ShellCheck"
+    local py
     py="$(find_guard_python)"
-    echo "==> [guards] Checking shell syntax and ShellCheck"
-    local scripts=(scripts/*.sh deploy/*.sh infra/devbox/*.sh infra/devbox/heartbeat/heartbeat)
-    for script in "${scripts[@]}"; do
-        bash -n "$script"
-    done
-    shellcheck "${scripts[@]}"
+    "$py" scripts/check-shell.py "$@"
+}
+
+run_guards() {
+    local py
+    py="$(find_guard_python)"
+    run_shell
     echo "==> [guards] Checking architectural invariants"
     "$py" scripts/check-invariants.py
     "$py" -m unittest discover -s scripts -p 'test_invariants.py' -v
+    echo "==> [guards] Testing ShellCheck policy and deployment guards"
+    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py -v
     echo "==> [guards] Testing scripts/gh-issue-flow.sh state machine"
     "$py" -m unittest scripts/test_gh_issue_flow.py -v
     echo "==> [guards] Testing read-only SRE inspections"
@@ -152,6 +158,12 @@ run_rust() {
 
 MODE="${1:-all}"
 case "$MODE" in
+    shell)
+        run_shell
+        ;;
+    shell-review)
+        run_shell --review
+        ;;
     guards)
         run_guards
         ;;

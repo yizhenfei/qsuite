@@ -28,7 +28,8 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
             fetch --no-tags --depth=1 origin "${GITHUB_REF}"
           git checkout --detach FETCH_HEAD
-          if [ "$(git rev-parse HEAD)" != "${GITHUB_SHA}" ]; then
+          checkout_sha=$(git rev-parse HEAD)
+          if [ "$checkout_sha" != "${GITHUB_SHA}" ]; then
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
               fetch --no-tags origin "${GITHUB_SHA}"
             git checkout --detach "${GITHUB_SHA}"
@@ -37,6 +38,13 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --check
+      - name: Ensure ShellCheck is available
+        run: |
+          if ! command -v shellcheck >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck --version
       - run: scripts/qa-check.sh guards
 
   web:
@@ -54,7 +62,8 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
             fetch --no-tags --depth=1 origin "${GITHUB_REF}"
           git checkout --detach FETCH_HEAD
-          if [ "$(git rev-parse HEAD)" != "${GITHUB_SHA}" ]; then
+          checkout_sha=$(git rev-parse HEAD)
+          if [ "$checkout_sha" != "${GITHUB_SHA}" ]; then
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
               fetch --no-tags origin "${GITHUB_SHA}"
             git checkout --detach "${GITHUB_SHA}"
@@ -82,7 +91,8 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
             fetch --no-tags --depth=1 origin "${GITHUB_REF}"
           git checkout --detach FETCH_HEAD
-          if [ "$(git rev-parse HEAD)" != "${GITHUB_SHA}" ]; then
+          checkout_sha=$(git rev-parse HEAD)
+          if [ "$checkout_sha" != "${GITHUB_SHA}" ]; then
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
               fetch --no-tags origin "${GITHUB_SHA}"
             git checkout --detach "${GITHUB_SHA}"
@@ -114,7 +124,8 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
             fetch --no-tags --depth=1 origin "${GITHUB_REF}"
           git checkout --detach FETCH_HEAD
-          if [ "$(git rev-parse HEAD)" != "${GITHUB_SHA}" ]; then
+          checkout_sha=$(git rev-parse HEAD)
+          if [ "$checkout_sha" != "${GITHUB_SHA}" ]; then
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
               fetch --no-tags origin "${GITHUB_SHA}"
             git checkout --detach "${GITHUB_SHA}"

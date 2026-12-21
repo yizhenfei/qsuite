@@ -45,6 +45,14 @@ QSUITE_BIN_DIR="${CARGO_TARGET_DIR:-target}/debug" scripts/init-dev-home.sh --so
 
 ## 工单与发布
 
+### Shell 脚本检查
+
+本地 QA 需要 ShellCheck（macOS: `brew install shellcheck`，Debian/Ubuntu: `sudo apt-get install shellcheck`）。CI 在 `guards` 作业中检查并按需安装。
+
+- `scripts/qa-check.sh shell`：检查 `scripts/`、`deploy/`、`infra/devbox/` 下的 Shell 脚本及部署脚本内嵌远端/容器片段；语法错误、error/warning 或工具异常阻断 QA，info/style 仅提示。
+- `scripts/qa-check.sh shell-review`：额外报告被掩盖的退出码与 `set -e` 失效风险（仅建议复核）。
+- `scripts/qa-check.sh guards`：包含默认 Shell 检查、架构不变量与离线回归测试。
+
 [角色协作](docs/guides/agent-workflow.md) · [DevBox 自动化](docs/design/devbox-automation.md) · [搭建与迁移](docs/guides/devbox-setup.md) · [日常运维](docs/guides/devbox-operations.md)
 
 工单研发在独立分支完成自测后交给 QA。QA 验证精确合并结果。推送只触发 CI，生产发布由 Release Manager 依据[持续部署与长任务恢复](docs/design/continuous-release.md)执行。主节点、网络和扩容配置见[阿里云部署指南](docs/guides/aliyun-deploy.md)。

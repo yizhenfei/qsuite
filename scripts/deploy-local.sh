@@ -180,12 +180,19 @@ command -v python3 >/dev/null || fail "python3 is required"
 os=$(uname -s)
 [[ $os == Darwin || $os == Linux ]] || fail "Unsupported operating system: $os"
 
+local_env_vars=$(git rev-parse --local-env-vars) || fail "Cannot read Git environment variables"
 while IFS= read -r name; do
-    unset "$name"
-done < <(git rev-parse --local-env-vars)
+    [[ -z $name ]] || unset "$name"
+done <<< "$local_env_vars"
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 common_dir=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
-exec 8< <(git -C "$repo" worktree list --porcelain -z)
+worktree_list=$(mktemp) || fail "Cannot create worktree list"
+if ! git -C "$repo" worktree list --porcelain -z > "$worktree_list"; then
+    rm -f -- "$worktree_list"
+    fail "Cannot read Git worktree list"
+fi
+exec 8< "$worktree_list"
+rm -f -- "$worktree_list"
 if ! IFS= read -r -d '' primary <&8 || [[ $primary != "worktree "* ]]; then
     fail "Cannot locate the primary worktree"
 fi
