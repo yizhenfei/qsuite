@@ -102,12 +102,20 @@ impl<'a> ProgressEmitter<'a> {
 }
 
 use crate::{
-    FeaturePreprocess, GruError, GruFoldSummary, GruHyperParams, GruLoss, GruModel, GruModelEntry,
-    GruSeedSummary, GruTrainConfig, LabelMode, SequenceBatch, TsGruFoldSummary, TsGruModelEntry,
-    features::{FoldTensorCache, RollingFeatureWindow, feature_fields},
+    FeaturePreprocess, GruError, GruFoldSummary, GruHyperParams, GruInferenceView, GruLoss,
+    GruModel, GruModelEntry, GruSeedSummary, GruTrainConfig, LabelMode, TsGruFoldSummary,
+    TsGruModelEntry,
+    features::{
+        FoldTensorCache, PredictDaySection, RollingFeatureWindow, feature_fields,
+        pack_cached_days_tfb, pack_predict_days_tfb,
+    },
     model::clip_gradients,
     required_warmup_days, resolve_device,
 };
+
+const CPU_TRAIN_MICRO_BATCH_DAYS: usize = 1;
+const VAL_BATCH_DAYS: usize = 1;
+const PREDICT_BATCH_DAYS: usize = 1;
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -158,10 +166,15 @@ pub fn estimate_gru_fold_bytes(
     let width = (config.gru.hidden_size.saturating_mul(3))
         .max(features)
         .max(1);
-    let autograd_bytes = config
-        .gru
-        .days_per_batch
-        .max(1)
+    let effective_batch_days = if matches!(config.gru.device, crate::DevicePreference::Cpu) {
+        config
+            .gru
+            .days_per_batch
+            .clamp(1, CPU_TRAIN_MICRO_BATCH_DAYS)
+    } else {
+        config.gru.days_per_batch.max(1)
+    };
+    let autograd_bytes = effective_batch_days
         .saturating_mul(securities)
         .saturating_mul(config.seq_len.max(1))
         .saturating_mul(width)
@@ -377,7 +390,7 @@ struct FoldWork {
     valid_samples: usize,
     pool_summary: Option<qsuite_factor_types::combine::PoolSummary>,
     cache: Arc<FoldTensorCache>,
-    pred_batches: Vec<SequenceBatch>,
+    pred_batches: Vec<PredictDaySection>,
 }
 
 struct FoldOutput {
@@ -623,14 +636,22 @@ fn execute_fold_work(
 
     let mut pred_rows = vec![f64::NAN; work.pred_batches.len() * securities];
     let mut pred_samples = 0usize;
-    for (offset, batch) in work.pred_batches.iter().enumerate() {
-        check_stop_pair(stop, abort)?;
-        pred_samples += predict_section(
-            &models,
-            batch,
-            &mut pred_rows[offset * securities..(offset + 1) * securities],
-        )?;
-    }
+    let views: Vec<GruInferenceView> = models
+        .iter()
+        .map(GruModel::inference_view)
+        .collect::<Result<Vec<_>, _>>()?;
+    pred_samples += predict_tfb_chunks(
+        &views,
+        &work.pred_batches,
+        config.seq_len,
+        feature_count,
+        securities,
+        device,
+        PREDICT_BATCH_DAYS,
+        stop,
+        abort,
+        &mut pred_rows,
+    )?;
 
     Ok(FoldOutput {
         fold_index: work.fold_index,
@@ -863,7 +884,7 @@ fn train_checked(
         let mut pred_batches = Vec::with_capacity(fold.pred.len());
         for day in fold.pred.clone() {
             check_stop(stop)?;
-            pred_batches.push(pred_grid.sequence_window(feature_start + day));
+            pred_batches.push(pred_grid.extract_predict_day_tfb(feature_start + day));
         }
         let pool_summary = pool.as_ref().map(|p| {
             p.summary(
@@ -1113,17 +1134,43 @@ fn train_checked(
     })
 }
 
-fn cached_section_tensors(
-    section: &crate::features::CachedDaySection,
-    steps: usize,
-    features: usize,
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_seed_for_test(
+    model: &GruModel,
+    cache: &FoldTensorCache,
+    config: &GruHyperParams,
+    seed: u64,
     device: &Device,
-) -> Result<(Tensor, Tensor), GruError> {
-    let rows = section.securities;
-    Ok((
-        Tensor::from_slice(&section.values, (rows, steps, features), device)?,
-        Tensor::from_slice(&section.targets, rows, device)?,
-    ))
+    micro_batch_days: usize,
+    val_batch_days: usize,
+    use_detached_val: bool,
+    stop: &AtomicBool,
+    abort: &AtomicBool,
+    fold_index: usize,
+    folds_total: usize,
+    completed: &AtomicUsize,
+) -> Result<GruSeedSummary, GruError> {
+    let mut noop = |_p: GruTrainProgress, _force: bool| {};
+    fit_seed_with_micro_batch(
+        model,
+        cache,
+        config,
+        seed,
+        device,
+        micro_batch_days,
+        val_batch_days,
+        use_detached_val,
+        stop,
+        abort,
+        &mut noop,
+        fold_index,
+        folds_total,
+        0,
+        1,
+        completed,
+        folds_total,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1133,6 +1180,52 @@ fn fit_seed(
     config: &GruHyperParams,
     seed: u64,
     device: &Device,
+    stop: &AtomicBool,
+    abort: &AtomicBool,
+    emit: &mut dyn FnMut(GruTrainProgress, bool),
+    fold_index: usize,
+    folds_total: usize,
+    seed_index: usize,
+    seeds_total: usize,
+    completed: &AtomicUsize,
+    total_fold_seeds: usize,
+) -> Result<GruSeedSummary, GruError> {
+    let micro_batch_days = if matches!(device, Device::Cpu) {
+        CPU_TRAIN_MICRO_BATCH_DAYS
+    } else {
+        config.days_per_batch.max(1)
+    };
+    fit_seed_with_micro_batch(
+        model,
+        cache,
+        config,
+        seed,
+        device,
+        micro_batch_days,
+        VAL_BATCH_DAYS,
+        true,
+        stop,
+        abort,
+        emit,
+        fold_index,
+        folds_total,
+        seed_index,
+        seeds_total,
+        completed,
+        total_fold_seeds,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_seed_with_micro_batch(
+    model: &GruModel,
+    cache: &FoldTensorCache,
+    config: &GruHyperParams,
+    seed: u64,
+    device: &Device,
+    micro_batch_days: usize,
+    val_batch_days: usize,
+    use_detached_val: bool,
     stop: &AtomicBool,
     abort: &AtomicBool,
     emit: &mut dyn FnMut(GruTrainProgress, bool),
@@ -1164,29 +1257,67 @@ fn fit_seed(
     let total_batches = days.len().div_ceil(config.days_per_batch.max(1)).max(1);
     let epochs_denom = config.epochs.max(1) as f64;
     let fs_denom = total_fold_seeds.max(1) as f64;
+    let micro_cap = micro_batch_days.max(1);
+    let val_cap = val_batch_days.max(1);
     for epoch in 1..=config.epochs {
         days.shuffle(&mut rng);
         for (batch_idx, day_indices) in days.chunks(config.days_per_batch).enumerate() {
             check_stop_pair(stop, abort)?;
-            let losses = day_indices
+            let batch_days: Vec<_> = day_indices
                 .iter()
-                .map(|&idx| {
-                    let (input, target) = cached_section_tensors(
-                        &cache.train_days[idx],
-                        cache.steps,
-                        cache.features,
-                        device,
-                    )?;
-                    section_loss(
-                        &model.forward(&input, Some(&mut rng))?,
-                        &target,
-                        config.loss,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let loss = Tensor::stack(&losses, 0)?.mean_all()?;
-            scalar_loss(&loss)?;
-            let mut gradients = loss.backward()?;
+                .map(|&idx| &cache.train_days[idx])
+                .collect();
+            let mut gradients = if batch_days.len() <= micro_cap {
+                let (x_tfb, counts) =
+                    pack_cached_days_tfb(&batch_days, cache.steps, cache.features, device)?;
+                let preds = model.forward_tfb(&x_tfb, Some(&mut rng))?;
+                let mut losses = Vec::with_capacity(batch_days.len());
+                let mut offset = 0usize;
+                for (day_sec, &len) in batch_days.iter().zip(&counts) {
+                    let pred_d = preds.narrow(0, offset, len)?;
+                    let target_d = Tensor::from_slice(&day_sec.targets, len, device)?;
+                    losses.push(section_loss(&pred_d, &target_d, config.loss)?);
+                    offset += len;
+                }
+                let loss = Tensor::stack(&losses, 0)?.mean_all()?;
+                scalar_loss(&loss)?;
+                loss.backward()?
+            } else {
+                let inv_d = 1.0 / batch_days.len() as f64;
+                let mut acc_grads: Option<candle_core::backprop::GradStore> = None;
+                for chunk in batch_days.chunks(micro_cap) {
+                    check_stop_pair(stop, abort)?;
+                    let (x_tfb, counts) =
+                        pack_cached_days_tfb(chunk, cache.steps, cache.features, device)?;
+                    let preds = model.forward_tfb(&x_tfb, Some(&mut rng))?;
+                    let mut losses = Vec::with_capacity(chunk.len());
+                    let mut offset = 0usize;
+                    for (day_sec, &len) in chunk.iter().zip(&counts) {
+                        let pred_d = preds.narrow(0, offset, len)?;
+                        let target_d = Tensor::from_slice(&day_sec.targets, len, device)?;
+                        losses.push(section_loss(&pred_d, &target_d, config.loss)?);
+                        offset += len;
+                    }
+                    let chunk_loss = (Tensor::stack(&losses, 0)?.sum_all()? * inv_d)?;
+                    scalar_loss(&chunk_loss)?;
+                    let mut chunk_grads = chunk_loss.backward()?;
+                    if let Some(acc) = acc_grads.as_mut() {
+                        for var in &vars {
+                            if let Some(g) = chunk_grads.remove(var) {
+                                let merged = if let Some(prev) = acc.remove(var) {
+                                    (prev + g)?
+                                } else {
+                                    g
+                                };
+                                acc.insert(var, merged);
+                            }
+                        }
+                    } else {
+                        acc_grads = Some(chunk_grads);
+                    }
+                }
+                acc_grads.ok_or_else(|| GruError::Data("empty GRU batch".into()))?
+            };
             clip_gradients(&vars, &mut gradients, config.grad_clip)?;
             optimizer.step(&gradients)?;
             let sub =
@@ -1231,13 +1362,27 @@ fn fit_seed(
         if cache.valid_days.is_empty() {
             continue;
         }
+        let val_view = use_detached_val
+            .then(|| model.inference_view())
+            .transpose()?;
         let mut validation_loss = 0.0;
-        for section in &cache.valid_days {
+        for chunk in cache.valid_days.chunks(val_cap) {
             check_stop_pair(stop, abort)?;
-            let (input, target) =
-                cached_section_tensors(section, cache.steps, cache.features, device)?;
-            let loss = section_loss(&model.forward(&input, None)?, &target, config.loss)?;
-            validation_loss += scalar_loss(&loss)?;
+            let refs: Vec<_> = chunk.iter().collect();
+            let (x_tfb, counts) = pack_cached_days_tfb(&refs, cache.steps, cache.features, device)?;
+            let preds = if let Some(view) = &val_view {
+                view.forward_tfb(&x_tfb)?
+            } else {
+                model.forward_tfb(&x_tfb, None)?
+            };
+            let mut offset = 0usize;
+            for (day_sec, &len) in refs.iter().zip(&counts) {
+                let pred_d = preds.narrow(0, offset, len)?;
+                let target_d = Tensor::from_slice(&day_sec.targets, len, device)?;
+                let loss = section_loss(&pred_d, &target_d, config.loss)?;
+                validation_loss += scalar_loss(&loss)?;
+                offset += len;
+            }
         }
         validation_loss /= cache.valid_days.len() as f64;
         if summary
@@ -1635,13 +1780,14 @@ pub fn train_crypto_gru_with_options(
                 if valid_chunks.is_empty() {
                     continue;
                 }
+                let val_view = model.inference_view()?;
                 let mut val_sum = 0.0;
                 let mut val_cnt = 0_usize;
                 for col in 0..cols {
                     for range in &valid_chunks {
                         check_stop_pair(stop, abort)?;
                         let input = grid.trajectory_tensor(col, range.clone(), &device)?;
-                        let logits = model.forward_trajectory(&input, None)?;
+                        let logits = val_view.forward_trajectory(&input)?;
                         let loss = if config.gru.loss == GruLoss::NetSharpe {
                             let pos = crate::model::activate_positions(
                                 &logits,
@@ -1728,14 +1874,18 @@ pub fn train_crypto_gru_with_options(
         }
 
         // OOS inference: for NetSharpe average bounded seed positions directly without cross-sectional z-score.
+        let views: Vec<GruInferenceView> = models
+            .iter()
+            .map(GruModel::inference_view)
+            .collect::<Result<Vec<_>, _>>()?;
         let mut pred_values = vec![f64::NAN; fold.pred.len() * cols];
         let mut pred_samples = 0_usize;
         for col in 0..cols {
             check_stop_pair(stop, abort)?;
             let input = grid.trajectory_tensor(col, fold.pred.clone(), &device)?;
             let mut acc = vec![0.0_f64; fold.pred.len()];
-            for model in &models {
-                let logits = model.forward_trajectory(&input, None)?;
+            for model_view in &views {
+                let logits = model_view.forward_trajectory(&input)?;
                 let out_t = if config.gru.loss == GruLoss::NetSharpe {
                     crate::model::activate_positions(&logits, eval_config.position_mode)?
                 } else {
@@ -1905,30 +2055,71 @@ pub fn train_crypto_gru_with_options(
     })
 }
 
-fn predict_section(
-    models: &[GruModel],
-    batch: &SequenceBatch,
-    scores: &mut [f64],
+#[allow(clippy::too_many_arguments)]
+fn predict_tfb_chunks(
+    views: &[GruInferenceView],
+    days: &[PredictDaySection],
+    steps: usize,
+    features: usize,
+    securities: usize,
+    device: &Device,
+    batch_days: usize,
+    stop: &AtomicBool,
+    abort: &AtomicBool,
+    out_rows: &mut [f64],
 ) -> Result<usize, GruError> {
-    for &col in &batch.securities {
-        scores[col] = 0.0;
-    }
-    for model in models {
-        let mut section: Vec<_> = batch
-            .securities
+    let mut total_samples = 0usize;
+    let inv_models = 1.0 / views.len().max(1) as f64;
+    let cap = batch_days.max(1);
+    for (chunk_idx, chunk) in days.chunks(cap).enumerate() {
+        check_stop_pair(stop, abort)?;
+        let non_empty: Vec<(usize, &PredictDaySection)> = chunk
             .iter()
-            .copied()
-            .zip(model.predict(batch)?.into_iter().map(f64::from))
+            .enumerate()
+            .filter(|(_, d)| !d.securities.is_empty())
             .collect();
-        if section.iter().any(|&(_, value)| !value.is_finite()) {
-            return Err(GruError::Data("non-finite GRU prediction".into()));
+        if non_empty.is_empty() {
+            continue;
         }
-        standardize(&mut section);
-        for (col, score) in section {
-            scores[col] += score / models.len() as f64;
+        let refs: Vec<_> = non_empty.iter().map(|(_, d)| *d).collect();
+        let (x_tfb, counts) = pack_predict_days_tfb(&refs, steps, features, device)?;
+        let base_day = chunk_idx * cap;
+        for (local_idx, day_sec) in &non_empty {
+            let row = &mut out_rows
+                [(base_day + local_idx) * securities..(base_day + local_idx + 1) * securities];
+            for &col in &day_sec.securities {
+                row[col] = 0.0;
+            }
+            total_samples += day_sec.securities.len();
+        }
+        for view in views {
+            let all_preds = view.predict_tfb(&x_tfb)?;
+            let mut offset = 0usize;
+            for ((local_idx, day_sec), &len) in non_empty.iter().zip(&counts) {
+                let mut section: Vec<(usize, f64)> = day_sec
+                    .securities
+                    .iter()
+                    .copied()
+                    .zip(
+                        all_preds[offset..offset + len]
+                            .iter()
+                            .map(|&v| f64::from(v)),
+                    )
+                    .collect();
+                if section.iter().any(|&(_, value)| !value.is_finite()) {
+                    return Err(GruError::Data("non-finite GRU prediction".into()));
+                }
+                standardize(&mut section);
+                let row = &mut out_rows
+                    [(base_day + local_idx) * securities..(base_day + local_idx + 1) * securities];
+                for (col, score) in section {
+                    row[col] += score * inv_models;
+                }
+                offset += len;
+            }
         }
     }
-    Ok(batch.securities.len())
+    Ok(total_samples)
 }
 
 pub fn predict_gru_signals(
@@ -2163,7 +2354,7 @@ pub fn predict_gru_signals_on_view_with_threads(
         check_stop(stop)?;
         let max_day = day_entries.iter().map(|&(_, d)| d).max().unwrap_or(0);
         window.advance_to(max_day + 1, threads, stop)?;
-        let models = folds[*fold_idx]
+        let views = folds[*fold_idx]
             .1
             .iter()
             .map(|model| {
@@ -2172,18 +2363,23 @@ pub fn predict_gru_signals_on_view_with_threads(
                     &config.gru,
                     &model.safetensors_bytes,
                     &device,
-                )
+                )?
+                .inference_view()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if matches!(device, Device::Cpu) && threads > 1 && day_entries.len() > 1 {
-            let next = std::sync::atomic::AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        if matches!(device, Device::Cpu) && threads > 1 && day_entries.len() > PREDICT_BATCH_DAYS {
+            let chunks: Vec<&[(usize, usize)]> = day_entries.chunks(PREDICT_BATCH_DAYS).collect();
+            let next = AtomicUsize::new(0);
             let next_ref = &next;
-            let entries_ref = day_entries.as_slice();
-            let models_ref = &models;
+            let chunks_ref = chunks.as_slice();
+            let views_ref = &views;
             let window_ref = &window;
-            let workers = threads.min(day_entries.len());
-            type DayPreds = Vec<(usize, Vec<f64>)>;
-            let results: Vec<Result<DayPreds, GruError>> = std::thread::scope(|scope| {
+            let abort_ref = &abort;
+            let device_ref = &device;
+            let workers = threads.min(chunks.len());
+            type ChunkPreds = Vec<(usize, Vec<f64>)>;
+            let results: Vec<Result<ChunkPreds, GruError>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers)
                     .map(|_| {
                         scope.spawn(move || {
@@ -2191,16 +2387,29 @@ pub fn predict_gru_signals_on_view_with_threads(
                             loop {
                                 check_stop(stop)?;
                                 let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                                let Some(&(offset, day)) = entries_ref.get(idx) else {
+                                let Some(&chunk_entries) = chunks_ref.get(idx) else {
                                     break;
                                 };
-                                let mut row = vec![f64::NAN; n];
-                                predict_section(
-                                    models_ref,
-                                    &window_ref.sequence_window(day),
-                                    &mut row,
+                                let day_sections: Vec<_> = chunk_entries
+                                    .iter()
+                                    .map(|&(_, day)| window_ref.extract_predict_day_tfb(day))
+                                    .collect();
+                                let mut buf = vec![f64::NAN; chunk_entries.len() * n];
+                                predict_tfb_chunks(
+                                    views_ref,
+                                    &day_sections,
+                                    config.seq_len,
+                                    feature_count,
+                                    n,
+                                    device_ref,
+                                    PREDICT_BATCH_DAYS,
+                                    stop,
+                                    abort_ref,
+                                    &mut buf,
                                 )?;
-                                out.push((offset, row));
+                                for (i, &(offset, _)) in chunk_entries.iter().enumerate() {
+                                    out.push((offset, buf[i * n..(i + 1) * n].to_vec()));
+                                }
                             }
                             Ok(out)
                         })
@@ -2217,13 +2426,25 @@ pub fn predict_gru_signals_on_view_with_threads(
                 }
             }
         } else {
-            for &(offset, day) in day_entries {
-                check_stop(stop)?;
-                predict_section(
-                    &models,
-                    &window.sequence_window(day),
-                    &mut signals[offset * n..(offset + 1) * n],
-                )?;
+            let day_sections: Vec<_> = day_entries
+                .iter()
+                .map(|&(_, day)| window.extract_predict_day_tfb(day))
+                .collect();
+            let mut buf = vec![f64::NAN; day_entries.len() * n];
+            predict_tfb_chunks(
+                &views,
+                &day_sections,
+                config.seq_len,
+                feature_count,
+                n,
+                &device,
+                PREDICT_BATCH_DAYS,
+                stop,
+                &abort,
+                &mut buf,
+            )?;
+            for (i, &(offset, _)) in day_entries.iter().enumerate() {
+                signals[offset * n..(offset + 1) * n].copy_from_slice(&buf[i * n..(i + 1) * n]);
             }
         }
         if let Some(cb) = &mut on_progress {

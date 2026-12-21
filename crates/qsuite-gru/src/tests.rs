@@ -1798,3 +1798,318 @@ fn p0_parallel_training_stops_cleanly_on_cancel() {
     );
     assert!(matches!(res, Err(GruError::Cancelled)));
 }
+
+#[test]
+fn p1_fused_gru_matches_candle_nn_reference_and_batched_gradients() {
+    use candle_nn::{GRUConfig, Init, Module, RNN, VarBuilder, VarMap};
+
+    // Verify auto-vectorizable fast math helpers against libm across near-zero and saturation.
+    let mut xs = vec![
+        -80.0_f32, -20.0, -10.0, -1.0, -0.1, -1e-3, -1e-6, 0.0, 1e-6, 1e-3, 0.1, 1.0, 10.0, 20.0,
+        80.0,
+    ];
+    for k in -200..=200 {
+        xs.push(k as f32 * 0.1);
+    }
+    for x in xs {
+        let exact_exp = x.exp();
+        let approx_exp = model::fast_exp_f32(x);
+        let rel = (approx_exp - exact_exp).abs() / exact_exp.max(1e-30);
+        assert!(
+            rel < 1e-6,
+            "fast_exp({x}): {approx_exp} vs {exact_exp} (rel={rel})"
+        );
+
+        let exact_sig = 1.0 / (1.0 + (-x).exp());
+        let approx_sig = model::fast_sigmoid_f32(x);
+        assert!(
+            (approx_sig - exact_sig).abs() < 1e-6,
+            "fast_sigmoid({x}): {approx_sig} vs {exact_sig}"
+        );
+
+        let exact_tanh = x.tanh();
+        let approx_tanh = model::fast_tanh_f32(x);
+        assert!(
+            (approx_tanh - exact_tanh).abs() < 1e-6,
+            "fast_tanh({x}): {approx_tanh} vs {exact_tanh}"
+        );
+    }
+
+    let device = Device::Cpu;
+    let features = 6usize;
+    let batch = 9usize;
+    let steps = 5usize;
+    let x_vec: Vec<f32> = (0..batch * steps * features)
+        .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.03)
+        .collect();
+    let target_vec: Vec<f32> = (0..batch)
+        .map(|i| ((i * 19) % 50) as f32 * 0.02 - 0.5)
+        .collect();
+    let target = Tensor::from_vec(target_vec, batch, &device).unwrap();
+    let x_btf = Tensor::from_vec(x_vec.clone(), (batch, steps, features), &device).unwrap();
+    let x_tfb = x_btf.permute((1, 2, 0)).unwrap().contiguous().unwrap();
+
+    for num_layers in [1usize, 2] {
+        for layer_norm in [false, true] {
+            let hyper = GruHyperParams {
+                hidden_size: 8,
+                num_layers,
+                layer_norm,
+                dropout: 0.0,
+                loss: GruLoss::Mse,
+                epochs: 1,
+                early_stopping_patience: 1,
+                days_per_batch: 2,
+                seeds: vec![42],
+                device: DevicePreference::Cpu,
+                ..Default::default()
+            };
+            let model = GruModel::new(features, &hyper, 123, &device).unwrap();
+            let bytes = model.to_bytes().unwrap();
+
+            // Build reference candle_nn::GRU from the exact same safetensors bytes.
+            let loaded = candle_core::safetensors::load_buffer(&bytes, &device).unwrap();
+            let vars = VarMap::new();
+            let vb = VarBuilder::from_varmap(&vars, candle_core::DType::F32, &device);
+            let zero = Init::Const(0.0);
+            let init = GRUConfig {
+                w_ih_init: zero,
+                w_hh_init: zero,
+                ..GRUConfig::default()
+            };
+            let ref_layers: Vec<_> = (0..num_layers)
+                .map(|l| {
+                    let in_dim = if l == 0 { features } else { hyper.hidden_size };
+                    candle_nn::gru(in_dim, hyper.hidden_size, init, vb.pp(format!("gru_{l}")))
+                        .unwrap()
+                })
+                .collect();
+            let ref_norm = layer_norm
+                .then(|| candle_nn::layer_norm(hyper.hidden_size, 1e-5, vb.pp("norm")).unwrap());
+            let ref_out = candle_nn::Linear::new(
+                vb.pp("output")
+                    .get_with_hints((1, hyper.hidden_size), "weight", zero)
+                    .unwrap(),
+                Some(vb.pp("output").get_with_hints(1, "bias", zero).unwrap()),
+            );
+            for (name, var) in vars.data().lock().unwrap().iter() {
+                var.set(&loaded[name]).unwrap();
+            }
+            let mut seq = x_btf.clone();
+            let mut ref_pred = None;
+            for (i, layer) in ref_layers.iter().enumerate() {
+                let states = layer.seq(&seq).unwrap();
+                if i + 1 == ref_layers.len() {
+                    let mut h = states.last().unwrap().h().clone();
+                    if let Some(n) = &ref_norm {
+                        h = n.forward(&h).unwrap();
+                    }
+                    ref_pred = Some(ref_out.forward(&h).unwrap().squeeze(1).unwrap());
+                } else {
+                    let hs: Vec<_> = states.iter().map(|s| s.h()).collect();
+                    seq = Tensor::stack(&hs, 1).unwrap();
+                }
+            }
+            let ref_pred_t = ref_pred.unwrap();
+            let ref_vals: Vec<f32> = ref_pred_t.to_vec1().unwrap();
+            let ref_loss = section_loss(&ref_pred_t, &target, GruLoss::Mse).unwrap();
+            let ref_grads = ref_loss.backward().unwrap();
+
+            let fused_pred_t = model.forward_tfb(&x_tfb, None).unwrap();
+            let fused_vals: Vec<f32> = fused_pred_t.to_vec1().unwrap();
+            let fused_loss = section_loss(&fused_pred_t, &target, GruLoss::Mse).unwrap();
+            let fused_grads = fused_loss.backward().unwrap();
+
+            let view = model.inference_view().unwrap();
+            let view_vals: Vec<f32> = view.predict_tfb(&x_tfb).unwrap();
+
+            for i in 0..batch {
+                let err_train = (fused_vals[i] - ref_vals[i]).abs();
+                let err_view = (view_vals[i] - ref_vals[i]).abs();
+                assert!(
+                    err_train < 1e-5,
+                    "layers={num_layers} ln={layer_norm} i={i} train={:.8} ref={:.8}",
+                    fused_vals[i],
+                    ref_vals[i]
+                );
+                assert!(
+                    err_view < 1e-5,
+                    "layers={num_layers} ln={layer_norm} i={i} view={:.8} ref={:.8}",
+                    view_vals[i],
+                    ref_vals[i]
+                );
+            }
+
+            // Direct backward gradient parity against candle_nn::GRU for every parameter.
+            let ref_map = vars.data().lock().unwrap();
+            for (name, fused_var) in model.named_variables() {
+                let ref_var = &ref_map[name];
+                match (fused_grads.get(fused_var), ref_grads.get(ref_var)) {
+                    (None, None) => continue,
+                    (Some(fg), Some(rg)) => {
+                        let fv: Vec<f32> = fg.flatten_all().unwrap().to_vec1().unwrap();
+                        let rv: Vec<f32> = rg.flatten_all().unwrap().to_vec1().unwrap();
+                        for (k, (a, b)) in fv.iter().zip(&rv).enumerate() {
+                            assert!(
+                                (a - b).abs() < 1e-4,
+                                "layers={num_layers} ln={layer_norm} param={name}[{k}]: fused={a} ref={b}"
+                            );
+                        }
+                    }
+                    (a, b) => panic!(
+                        "layers={num_layers} ln={layer_norm} param={name} grad presence mismatch: fused={}, ref={}",
+                        a.is_some(),
+                        b.is_some()
+                    ),
+                }
+            }
+            drop(ref_map);
+
+            // Verify safetensors round-trip via from_bytes matches bit-for-bit.
+            let reloaded = GruModel::from_bytes(features, &hyper, &bytes, &device).unwrap();
+            let re_vals: Vec<f32> = reloaded
+                .inference_view()
+                .unwrap()
+                .predict_tfb(&x_tfb)
+                .unwrap();
+            assert_eq!(re_vals, view_vals);
+        }
+    }
+
+    // Verify batched multi-day gradients and chunked gradient accumulation match (< 1e-4),
+    // including AdamW step parity.
+    let hyper = GruHyperParams {
+        hidden_size: 8,
+        num_layers: 1,
+        layer_norm: true,
+        dropout: 0.0,
+        loss: GruLoss::IcLoss,
+        epochs: 1,
+        early_stopping_patience: 1,
+        days_per_batch: 4,
+        seeds: vec![42],
+        device: DevicePreference::Cpu,
+        ..Default::default()
+    };
+    let model = GruModel::new(features, &hyper, 77, &device).unwrap();
+    let make_day = |seed: usize, rows: usize| features::CachedDaySection {
+        securities: rows,
+        values: (0..steps * features * rows)
+            .map(|i| (((i + seed * 13) % 89) as f32 - 44.0) * 0.02)
+            .collect(),
+        targets: (0..rows)
+            .map(|i| (((i + seed * 7) % 100) as f32 / 100.0) - 0.5)
+            .collect(),
+    };
+    let d1 = make_day(1, 14);
+    let d2 = make_day(2, 18);
+    let d3 = make_day(3, 12);
+    let d4 = make_day(4, 16);
+    let days = [&d1, &d2, &d3, &d4];
+    let (x_batched, counts) =
+        features::pack_cached_days_tfb(&days, steps, features, &device).unwrap();
+    let p_batched = model.forward_tfb(&x_batched, None).unwrap();
+    let mut losses = Vec::new();
+    let mut offset = 0usize;
+    for (d, &len) in days.iter().zip(&counts) {
+        let t = Tensor::from_slice(&d.targets, len, &device).unwrap();
+        losses.push(
+            section_loss(
+                &p_batched.narrow(0, offset, len).unwrap(),
+                &t,
+                GruLoss::IcLoss,
+            )
+            .unwrap(),
+        );
+        offset += len;
+    }
+    let grads_batched = Tensor::stack(&losses, 0)
+        .unwrap()
+        .mean_all()
+        .unwrap()
+        .backward()
+        .unwrap();
+
+    let mut sep_losses = Vec::new();
+    for d in days {
+        let (x, _) = features::pack_cached_days_tfb(&[d], steps, features, &device).unwrap();
+        let t = Tensor::from_slice(&d.targets, d.securities, &device).unwrap();
+        sep_losses.push(
+            section_loss(&model.forward_tfb(&x, None).unwrap(), &t, GruLoss::IcLoss).unwrap(),
+        );
+    }
+    let grads_sep = Tensor::stack(&sep_losses, 0)
+        .unwrap()
+        .mean_all()
+        .unwrap()
+        .backward()
+        .unwrap();
+
+    for var in model.variables() {
+        match (grads_batched.get(&var), grads_sep.get(&var)) {
+            (None, None) => continue,
+            (Some(b_t), Some(s_t)) => {
+                let gb: Vec<f32> = b_t.flatten_all().unwrap().to_vec1().unwrap();
+                let gs: Vec<f32> = s_t.flatten_all().unwrap().to_vec1().unwrap();
+                for (a, b) in gb.iter().zip(&gs) {
+                    assert!((a - b).abs() < 1e-4, "grad mismatch: batched={a} sep={b}");
+                }
+            }
+            (a, b) => panic!(
+                "grad presence mismatch: batched={}, sep={}",
+                a.is_some(),
+                b.is_some()
+            ),
+        }
+    }
+
+    // Verify chunked gradient accumulation (micro_batch_days=1 and 2) matches single-pass (4)
+    // after a full AdamW step. Use Mse so output.bias has a non-degenerate gradient
+    // (under mean-centered IcLoss, output.bias gradient is pure fp32 cancellation ~1e-9).
+    let mse_hyper = GruHyperParams {
+        loss: GruLoss::Mse,
+        ..hyper.clone()
+    };
+    let cache = features::FoldTensorCache {
+        steps,
+        features,
+        train_days: vec![
+            make_day(1, 14),
+            make_day(2, 18),
+            make_day(3, 12),
+            make_day(4, 16),
+        ],
+        valid_days: vec![make_day(9, 15)],
+    };
+    let stop = AtomicBool::new(false);
+    let abort = AtomicBool::new(false);
+    let completed = std::sync::atomic::AtomicUsize::new(0);
+    let m_full = GruModel::new(features, &mse_hyper, 77, &device).unwrap();
+    let init_bytes = m_full.to_bytes().unwrap();
+    train::fit_seed_for_test(
+        &m_full, &cache, &mse_hyper, 42, &device, 4, 4, true, &stop, &abort, 0, 1, &completed,
+    )
+    .unwrap();
+    let full_bytes = m_full.to_bytes().unwrap();
+    let full_w = candle_core::safetensors::load_buffer(&full_bytes, &device).unwrap();
+    for micro in [1usize, 2] {
+        let m_acc = GruModel::from_bytes(features, &mse_hyper, &init_bytes, &device).unwrap();
+        train::fit_seed_for_test(
+            &m_acc, &cache, &mse_hyper, 42, &device, micro, 1, true, &stop, &abort, 0, 1,
+            &completed,
+        )
+        .unwrap();
+        let acc_bytes = m_acc.to_bytes().unwrap();
+        let acc_w = candle_core::safetensors::load_buffer(&acc_bytes, &device).unwrap();
+        for (name, ft) in &full_w {
+            let fv: Vec<f32> = ft.flatten_all().unwrap().to_vec1().unwrap();
+            let av: Vec<f32> = acc_w[name].flatten_all().unwrap().to_vec1().unwrap();
+            for (a, b) in fv.iter().zip(&av) {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "micro={micro} param={name}: acc={b} full={a}"
+                );
+            }
+        }
+    }
+}

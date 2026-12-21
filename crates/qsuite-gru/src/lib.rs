@@ -7,7 +7,7 @@ pub use error::GruError;
 pub use features::{
     FeatureGrid, SequenceBatch, TsFeatureGrid, feature_fields, required_warmup_days,
 };
-pub use model::{GruModel, resolve_device};
+pub use model::{GruInferenceView, GruModel, resolve_device};
 pub use train::*;
 
 pub use qsuite_factor_types::gru::*;
