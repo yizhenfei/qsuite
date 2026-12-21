@@ -203,9 +203,7 @@ impl TaskManager {
                 }
             })?;
             if wake_backoff {
-                m.inner
-                    .retry_signal
-                    .send_modify(|p| *p = (id, p.1.wrapping_add(1)));
+                m.notify_retry(id);
             } else {
                 m.retry_for_actor_with_snapshot(
                     &actor,
