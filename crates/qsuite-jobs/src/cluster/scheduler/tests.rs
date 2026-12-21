@@ -3903,6 +3903,7 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsZscore,
         sampling: None,
         signal_ema_halflife: None,
+        winsor_clip_sigma: None,
         inputs: vec![],
         fold_count: Some(4),
         model_sha256: "0".repeat(64),

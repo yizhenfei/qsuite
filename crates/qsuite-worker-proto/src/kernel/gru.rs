@@ -119,6 +119,7 @@ fn dedup_panel_and_fp(
             preprocess,
             sampling,
             signal_ema_halflife,
+            winsor_clip_sigma,
             input_exprs,
             model_sha256,
             model_blob,
@@ -145,6 +146,7 @@ fn dedup_panel_and_fp(
                 preprocess: *preprocess,
                 sampling: sampling.clone(),
                 signal_ema_halflife: *signal_ema_halflife,
+                winsor_clip_sigma: *winsor_clip_sigma,
             };
             let mut signals = if signal_ema_halflife.is_some()
                 && ctx.obs_dates().first().is_some_and(|&d| earliest < d)

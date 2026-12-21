@@ -652,3 +652,42 @@ qsuite backtest run "$STRATEGY_ID" \
 - **回退方案**：
   - 尚未产生 `kind = 'linear'` 记录及 v3 CAS 对象前，可利用升级前备份成套回退 `qsuited` / `qworker` / `qsuite` / Web 至 `PROTOCOL_VERSION = 26` 版本；
   - 一旦库中已写入 `kind = 'linear'` 因子或 v3 CAS 模型包，严禁直接降级至不认识 `'linear'` 与 `factor_combine_specs` 的旧二进制，应采用停止新写线性任务并前向修复的策略，保留所有既有模型包与配置。
+
+---
+
+## 9. 统计合成扩展（`equal_rank` / `winsor_zscore` / `ic_ir_linear`）与 CLI `--model-type`
+
+> 本节记录基于已合入 `kind = 'linear'` 底座（PR #128）的增量扩展，协议版本升级至 **`PROTOCOL_VERSION = 31`**（零 SQLite Schema 迁移，复用 `factors.kind = 'linear'`、`factor_combine_specs`、`LinearFoldModel` 与 CAS v3）。
+
+### 9.1 新增 `LinearMethod` 模式与公式
+
+| `linear.method` | 预测区间 | 数学定义 | 默认 / 专属参数 |
+| --- | --- | --- | --- |
+| `regularized` | Walk-Forward | 既有 Ridge / ElasticNet / Huber 凸优化 | `loss`, `alpha`, `alpha_grid`, `l1_ratio`, `huber_delta`, `non_negative`（默认 `false`） |
+| `equal_rank` | **全 Segment 单折**（`required_history_days = 0`） | 每日截面平均秩中心化 `[-0.5, 0.5]`，缺失填 `0`，等权 `1/F` 平均 | 零参数；支持 `sample_filter`、`min_valid_feature_ratio`、`signal_ema_halflife` |
+| `winsor_zscore` | **全 Segment 单折**（`required_history_days = 0`） | 每日截面 MAD 去极值（`clip_sigma * 1.4826 * MAD`）+ 标准化，缺失填 `0`，等权 `1/F` 平均 | `clip_sigma`（默认 `3.0`，与既有 `cs_zscore` 逐位一致） |
+| `ic_ir_linear` | Walk-Forward（严格隔离 `embargo_days >= label_horizon + 1`） | 滚动/扩张窗内逐日计算各因子（缺失填 `0`）与中性化远期标签的 Spearman RankIC → `ICIR = mean / std`（支持指数时间衰减）→ 可选非负截断（全 `≤ 0` 平滑退化等权 `1/F`）→ L1 归一化 → `w = (1-λ) w_icir + λ/F` | `shrinkage`（`[0, 1]`，默认 `0.0`）、`non_negative`（默认 `true`）、可选 `time_decay_halflife` |
+
+- **全链路透传 `winsor_clip_sigma`**：`Projection`、`EvalCombineRequest`、`WireBacktestFactorSource::Combine` 及 `BacktestSignalKey::for_combine`（`combine:v6`）同步携带 `winsor_clip_sigma: Option<f64>`，确保训练期 OOS 信号与跨段重评、导出、相关性矩阵及回测推理 100% 逐位一致。
+- **校验不变量**：`equal_rank` / `winsor_zscore` 禁止设置 `alpha_grid / huber_delta / time_decay_halflife / non_negative / shrinkage`；`ic_ir_linear` 禁止设置 `alpha_grid / huber_delta / clip_sigma`；三者均禁止在 Crypto 时序路径使用；`validate_linear_fold_model` 放宽 `selected_alpha >= 0.0`（统计模式写 `0.0`，`FoldSummary.selected_alpha` 为 `None`）。
+- **零参数规范哈希**：`combo_hash` 对 `equal_rank` / `winsor_zscore` 仅纳入 `effective_preprocess`、`winsor_clip_sigma`、采样/EMA 与 `linear`，忽略无意义的训练窗/标签参数。
+
+### 9.2 CLI 快捷用法（`--model-type`）
+
+```bash
+# 等权截面秩（全 Segment 每日输出，零训练窗消耗）
+qsuite combine run --factor-set "$SET_ID" --model-type equal_rank \
+  --overrides '{"target_name":"eq_rank_100f","signal_ema_halflife":3.0}' --wait --json
+
+# 自定义 2.5σ 去极值标准化等权
+qsuite combine run --factor-set "$SET_ID" --model-type winsor_zscore \
+  --overrides '{"target_name":"wz_2p5","linear":{"clip_sigma":2.5,"min_valid_feature_ratio":0.5}}' --wait --json
+
+# 无前视滚动 IC-IR 加权（默认 non_negative=true, valid_window=0）
+qsuite combine run --factor-set "$SET_ID" --model-type ic_ir_linear \
+  --overrides '{"target_name":"icir_s03","train_window":240,"retrain_every":20,"label_horizon":5,"preprocess":"cs_rank","linear":{"shrinkage":0.3}}' --wait --json
+
+# Ridge 快捷入口
+qsuite combine run --factor-set "$SET_ID" --model-type ridge \
+  --overrides '{"target_name":"ridge_nn_a10","train_window":240,"valid_window":40,"retrain_every":20,"linear":{"alpha":10.0,"non_negative":true}}' --wait --json
+```

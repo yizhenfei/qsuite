@@ -65,11 +65,23 @@ impl Samples {
         self.row_offsets[rows.start]..self.row_offsets[rows.end]
     }
 
+    #[cfg(test)]
     pub fn preprocess(
         &self,
         rows: Range<usize>,
         values: &[f64],
         mode: FeaturePreprocess,
+        reference: Option<&[bool]>,
+    ) -> Vec<f32> {
+        self.preprocess_with_sigma(rows, values, mode, None, reference)
+    }
+
+    pub fn preprocess_with_sigma(
+        &self,
+        rows: Range<usize>,
+        values: &[f64],
+        mode: FeaturePreprocess,
+        winsor_clip_sigma: Option<f64>,
         reference: Option<&[bool]>,
     ) -> Vec<f32> {
         let samples = self.samples(rows.clone());
@@ -86,13 +98,19 @@ impl Samples {
                 unreachable!("cross-sectional rolling grid does not support TsZscore");
             }
             if let Some(reference) = reference {
-                preprocess::preprocess_section(
+                preprocess::preprocess_section_with_sigma(
                     &mut section,
                     mode,
+                    winsor_clip_sigma,
                     Some(&|i| reference[self.sample_cells[samples.start + i]]),
                 );
             } else {
-                preprocess::preprocess_section(&mut section, mode, None);
+                preprocess::preprocess_section_with_sigma(
+                    &mut section,
+                    mode,
+                    winsor_clip_sigma,
+                    None,
+                );
             }
             for &(i, value) in &section {
                 column[i] = finite_f32(value);
@@ -138,6 +156,7 @@ pub(super) struct Features<'a> {
     streams: Vec<FactorStream<'a>>,
     overrides: Vec<(usize, FactorStream<'a>)>,
     mode: FeaturePreprocess,
+    winsor_clip_sigma: Option<f64>,
     threads: usize,
 }
 
@@ -220,8 +239,14 @@ impl<'a> Features<'a> {
             streams,
             overrides,
             mode,
+            winsor_clip_sigma: None,
             threads: clamped_threads,
         })
+    }
+
+    pub fn with_winsor_clip_sigma(mut self, winsor_clip_sigma: Option<f64>) -> Self {
+        self.winsor_clip_sigma = winsor_clip_sigma;
+        self
     }
 
     pub fn extra_columns(&self) -> usize {
@@ -283,9 +308,13 @@ impl<'a> Features<'a> {
             check_stop(stopped)?;
             let raw = stream.advance(self.origin + end)?;
             check_stop(stopped)?;
-            Ok(self
-                .layout
-                .preprocess(rows.clone(), &raw, self.mode, self.reference))
+            Ok(self.layout.preprocess_with_sigma(
+                rows.clone(),
+                &raw,
+                self.mode,
+                self.winsor_clip_sigma,
+                self.reference,
+            ))
         };
         let columns =
             qsuite_eval::evaluate_batch(self.streams.iter_mut().collect(), self.threads, evaluate)

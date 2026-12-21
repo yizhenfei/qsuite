@@ -1055,6 +1055,20 @@ pub enum Combine {
     Run {
         #[arg(long)]
         factor_set: i64,
+        /// Shortcut for model family: lgbm, ridge, elastic_net, huber, equal_rank, winsor_zscore, ic_ir_linear
+        #[arg(
+            long,
+            value_parser = [
+                "lgbm",
+                "ridge",
+                "elastic_net",
+                "huber",
+                "equal_rank",
+                "winsor_zscore",
+                "ic_ir_linear"
+            ]
+        )]
+        model_type: Option<String>,
         #[arg(long)]
         wait: bool,
         #[arg(long, default_value = "{}", value_parser=parse_json)]
@@ -1083,6 +1097,7 @@ impl Combine {
             Self::Cancel { run_id } => c.post(&format!("{path}/{run_id}/cancel"), json!({})),
             Self::Run {
                 factor_set,
+                model_type,
                 wait,
                 mut overrides,
             } => {
@@ -1106,6 +1121,7 @@ impl Combine {
                     "signal_ema_halflife",
                     "preprocess",
                     "lgbm",
+                    "linear",
                     "sample_filter",
                     "rank_within_filtered",
                     "predict_scope",
@@ -1116,6 +1132,7 @@ impl Combine {
                         return Err(format!("duplicate combine_config.{name}").into());
                     }
                 }
+                apply_combine_model_type(settings, model_type.as_deref())?;
                 fields.insert("combine_config".into(), config);
                 let run = c.post(&path, overrides)?;
                 if wait {
@@ -1126,6 +1143,89 @@ impl Combine {
             }
         }
     }
+}
+
+fn apply_combine_model_type(
+    settings: &mut serde_json::Map<String, Value>,
+    model_type: Option<&str>,
+) -> Result<()> {
+    let Some(kind) = model_type else {
+        return Ok(());
+    };
+    if kind == "lgbm" {
+        if settings.get("linear").is_some_and(|v| !v.is_null()) {
+            return Err("--model-type lgbm conflicts with combine_config.linear".into());
+        }
+        return Ok(());
+    }
+    let linear_val = settings.entry("linear").or_insert_with(|| json!({}));
+    if linear_val.is_null() {
+        *linear_val = json!({});
+    }
+    let linear = linear_val
+        .as_object_mut()
+        .ok_or("combine_config.linear must be an object")?;
+
+    let enforce_str =
+        |obj: &mut serde_json::Map<String, Value>, field: &str, expected: &str| -> Result<()> {
+            match obj.get(field) {
+                None | Some(Value::Null) => {
+                    obj.insert(field.into(), json!(expected));
+                    Ok(())
+                }
+                Some(Value::String(existing)) if existing == expected => Ok(()),
+                Some(other) => Err(format!(
+                    "--model-type {kind} conflicts with combine_config.linear.{field}={other}"
+                )
+                .into()),
+            }
+        };
+
+    match kind {
+        "ridge" => {
+            enforce_str(linear, "method", "regularized")?;
+            enforce_str(linear, "loss", "squared")?;
+            match linear.get("l1_ratio") {
+                None | Some(Value::Null) => {
+                    linear.insert("l1_ratio".into(), json!(0.0));
+                }
+                Some(v) if v.as_f64() == Some(0.0) => {}
+                Some(other) => {
+                    return Err(format!(
+                        "--model-type ridge conflicts with combine_config.linear.l1_ratio={other}"
+                    )
+                    .into());
+                }
+            }
+        }
+        "elastic_net" => {
+            enforce_str(linear, "method", "regularized")?;
+            enforce_str(linear, "loss", "squared")?;
+            if matches!(linear.get("l1_ratio"), None | Some(Value::Null)) {
+                linear.insert("l1_ratio".into(), json!(0.5));
+            }
+        }
+        "huber" => {
+            enforce_str(linear, "method", "regularized")?;
+            enforce_str(linear, "loss", "huber")?;
+        }
+        "equal_rank" => {
+            enforce_str(linear, "method", "equal_rank")?;
+        }
+        "winsor_zscore" => {
+            enforce_str(linear, "method", "winsor_zscore")?;
+        }
+        "ic_ir_linear" => {
+            enforce_str(linear, "method", "ic_ir_linear")?;
+            if matches!(settings.get("valid_window"), None | Some(Value::Null)) {
+                settings.insert("valid_window".into(), json!(0));
+            }
+        }
+        other => {
+            return Err(format!("unsupported --model-type {other}").into());
+        }
+    }
+    Ok(())
 }
 
 fn parse_json(s: &str) -> serde_json::Result<Value> {
@@ -1498,5 +1598,100 @@ mod tests {
             fs::read_to_string(out).unwrap(),
             "day_utc_ms,day_utc,avg_position,net_return,gross_return,fee_drag,funding_drag,turnover,equity,benchmark_equity\n1735689600000,2025-01-01,0.5,0.01,0.012,0.001,0.001,0.2,1.01,1.005\n"
         );
+    }
+
+    #[test]
+    fn combine_model_type_expands_and_rejects_conflicts() {
+        for mt in [
+            "lgbm",
+            "ridge",
+            "elastic_net",
+            "huber",
+            "equal_rank",
+            "winsor_zscore",
+            "ic_ir_linear",
+        ] {
+            let parsed = Cli::try_parse_from([
+                "qsuite",
+                "combine",
+                "run",
+                "--factor-set",
+                "7",
+                "--model-type",
+                mt,
+            ]);
+            assert!(parsed.is_ok(), "expected --model-type {mt} to parse");
+        }
+        assert!(
+            Cli::try_parse_from([
+                "qsuite",
+                "combine",
+                "run",
+                "--factor-set",
+                "7",
+                "--model-type",
+                "unknown_mode",
+            ])
+            .is_err()
+        );
+
+        let mut eq = json!({}).as_object().unwrap().clone();
+        apply_combine_model_type(&mut eq, Some("equal_rank")).unwrap();
+        assert_eq!(eq["linear"]["method"], "equal_rank");
+
+        let mut wz = json!({"linear": {"clip_sigma": 2.5}})
+            .as_object()
+            .unwrap()
+            .clone();
+        apply_combine_model_type(&mut wz, Some("winsor_zscore")).unwrap();
+        assert_eq!(wz["linear"]["method"], "winsor_zscore");
+        assert_eq!(wz["linear"]["clip_sigma"], 2.5);
+
+        let mut icir = json!({}).as_object().unwrap().clone();
+        apply_combine_model_type(&mut icir, Some("ic_ir_linear")).unwrap();
+        assert_eq!(icir["linear"]["method"], "ic_ir_linear");
+        assert_eq!(icir["valid_window"], 0);
+
+        let mut icir_explicit = json!({"valid_window": 20}).as_object().unwrap().clone();
+        apply_combine_model_type(&mut icir_explicit, Some("ic_ir_linear")).unwrap();
+        assert_eq!(icir_explicit["valid_window"], 20);
+
+        let mut ridge = json!({}).as_object().unwrap().clone();
+        apply_combine_model_type(&mut ridge, Some("ridge")).unwrap();
+        assert_eq!(ridge["linear"]["method"], "regularized");
+        assert_eq!(ridge["linear"]["loss"], "squared");
+        assert_eq!(ridge["linear"]["l1_ratio"], 0.0);
+
+        let mut enet = json!({}).as_object().unwrap().clone();
+        apply_combine_model_type(&mut enet, Some("elastic_net")).unwrap();
+        assert_eq!(enet["linear"]["method"], "regularized");
+        assert_eq!(enet["linear"]["loss"], "squared");
+        assert_eq!(enet["linear"]["l1_ratio"], 0.5);
+
+        let mut huber = json!({}).as_object().unwrap().clone();
+        apply_combine_model_type(&mut huber, Some("huber")).unwrap();
+        assert_eq!(huber["linear"]["method"], "regularized");
+        assert_eq!(huber["linear"]["loss"], "huber");
+
+        let mut lgbm_conflict = json!({"linear": {}}).as_object().unwrap().clone();
+        assert!(apply_combine_model_type(&mut lgbm_conflict, Some("lgbm")).is_err());
+
+        let mut ridge_loss_conflict = json!({"linear": {"loss": "huber"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(apply_combine_model_type(&mut ridge_loss_conflict, Some("ridge")).is_err());
+
+        let mut ridge_l1_conflict = json!({"linear": {"l1_ratio": 0.5}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(apply_combine_model_type(&mut ridge_l1_conflict, Some("ridge")).is_err());
+
+        let mut method_conflict = json!({"linear": {"method": "ic_ir_linear"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(apply_combine_model_type(&mut method_conflict, Some("equal_rank")).is_err());
     }
 }

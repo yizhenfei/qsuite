@@ -279,10 +279,12 @@ export interface SampleOptions {
 }
 
 export type CombineModelKind = 'lgbm' | 'linear';
+export type LinearMethod = 'regularized' | 'equal_rank' | 'winsor_zscore' | 'ic_ir_linear';
 export type LinearLoss = 'squared' | 'huber';
 export type LinearValidMetric = 'rank_ic' | 'loss';
 
 export interface LinearTrainParams {
+  method?: LinearMethod;
   loss: LinearLoss;
   alpha: number;
   alpha_grid?: number[] | null;
@@ -291,8 +293,10 @@ export interface LinearTrainParams {
   huber_delta?: number | null;
   standardize_features: boolean;
   fit_intercept: boolean;
-  non_negative: boolean;
+  non_negative?: boolean | null;
   time_decay_halflife?: number | null;
+  clip_sigma?: number | null;
+  shrinkage?: number | null;
   min_valid_feature_ratio: number;
   max_iter: number;
   tol: number;

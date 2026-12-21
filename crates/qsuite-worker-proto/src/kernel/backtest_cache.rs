@@ -99,6 +99,7 @@ impl BacktestSignalKey {
         preprocess: FeaturePreprocess,
         sampling: Option<&qsuite_combine::Sampling>,
         signal_ema_halflife: Option<f64>,
+        winsor_clip_sigma: Option<f64>,
         train_universe: &UniverseSpec,
         train_benchmark: SecurityId,
         train_min_list_days: i32,
@@ -107,7 +108,7 @@ impl BacktestSignalKey {
         model_sha256: &str,
     ) -> Self {
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"combine:v5");
+        feed_bytes(&mut h, b"combine:v6");
         feed_bytes(&mut h, model_kind.to_string().as_bytes());
         feed_json(&mut h, &preprocess);
         if let Some(s) = sampling {
@@ -115,6 +116,9 @@ impl BacktestSignalKey {
         }
         if let Some(hl) = signal_ema_halflife {
             h.update(hl.to_bits().to_le_bytes());
+        }
+        if let Some(sigma) = winsor_clip_sigma {
+            h.update(sigma.to_bits().to_le_bytes());
         }
         feed_json(&mut h, train_universe);
         feed_bytes(&mut h, train_benchmark.to_string().as_bytes());
@@ -1856,5 +1860,42 @@ mod tests {
         )
         .unwrap();
         assert!(!sma.is_start_date_invariant());
+    }
+
+    #[test]
+    fn combine_cache_key_tracks_winsor_clip_sigma() {
+        let start = TradeDate::from_ymd(2024, 1, 2).unwrap();
+        let end = TradeDate::from_ymd(2024, 1, 10).unwrap();
+        let bench: SecurityId = "000300.SH".parse().unwrap();
+        let expr = "[steps]\noutput = 'close'".to_string();
+        let checked = vec![
+            qsuite_factor::check_factor(&qsuite_factor::FactorSpec::parse_toml(&expr).unwrap())
+                .unwrap(),
+        ];
+        let exprs = vec![expr];
+        let key = |sigma: Option<f64>| {
+            BacktestSignalKey::for_combine(
+                "m1".into(),
+                start,
+                end,
+                qsuite_factor_types::combine::CombineModelKind::Linear,
+                FeaturePreprocess::CsZscore,
+                None,
+                Some(3.0),
+                sigma,
+                &UniverseSpec::AllStock,
+                bench,
+                60,
+                &checked,
+                &exprs,
+                "sha-1",
+            )
+        };
+        let k_none = key(None);
+        let k_25 = key(Some(2.5));
+        let k_30 = key(Some(3.0));
+        assert_ne!(k_none, k_25);
+        assert_ne!(k_25, k_30);
+        assert_eq!(k_25, key(Some(2.5)));
     }
 }

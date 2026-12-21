@@ -833,6 +833,8 @@ pub struct EvalCombineRequest {
     pub sampling: Option<qsuite_combine::Sampling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_ema_halflife: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winsor_clip_sigma: Option<f64>,
     pub inputs: Vec<WireCombineInputFactor>,
     pub fold_count: Option<usize>,
     pub model_sha256: String,
@@ -1549,6 +1551,8 @@ pub enum WireBacktestFactorSource {
         sampling: Option<qsuite_combine::Sampling>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signal_ema_halflife: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        winsor_clip_sigma: Option<f64>,
         train_universe: UniverseSpec,
         #[serde(with = "qsuite_eval::display_serde")]
         train_benchmark: SecurityId,
@@ -1700,6 +1704,7 @@ fn signal_affinity_scope(
             preprocess,
             sampling,
             signal_ema_halflife,
+            winsor_clip_sigma,
             train_universe,
             train_benchmark,
             train_min_list_days,
@@ -1724,6 +1729,13 @@ fn signal_affinity_scope(
             feed(
                 &mut h,
                 &signal_ema_halflife
+                    .map(f64::to_bits)
+                    .unwrap_or(u64::MAX)
+                    .to_le_bytes(),
+            );
+            feed(
+                &mut h,
+                &winsor_clip_sigma
                     .map(f64::to_bits)
                     .unwrap_or(u64::MAX)
                     .to_le_bytes(),
@@ -1928,6 +1940,7 @@ impl RunBacktestRequest {
                 preprocess,
                 sampling,
                 signal_ema_halflife,
+                winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
                 train_min_list_days,
@@ -1945,6 +1958,9 @@ impl RunBacktestRequest {
                 }
                 if let Some(hl) = signal_ema_halflife {
                     h.update(hl.to_bits().to_le_bytes());
+                }
+                if let Some(sigma) = winsor_clip_sigma {
+                    h.update(sigma.to_bits().to_le_bytes());
                 }
                 feed(
                     &mut h,
@@ -2300,6 +2316,7 @@ fn gru_device_and_lightgbm_requirements() {
                     preprocess: FeaturePreprocess::CsZscore,
                     sampling: None,
                     signal_ema_halflife: None,
+                    winsor_clip_sigma: None,
                     train_universe: eval.universe.clone(),
                     train_benchmark: eval.resolved_benchmark(),
                     train_min_list_days: 60,
@@ -2463,6 +2480,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
             preprocess: FeaturePreprocess::CsRank,
             sampling: None,
             signal_ema_halflife: None,
+            winsor_clip_sigma: None,
             train_universe: UniverseSpec::AllStock,
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 60,
@@ -2493,6 +2511,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
         preprocess: FeaturePreprocess::CsRank,
         sampling: None,
         signal_ema_halflife: None,
+        winsor_clip_sigma: None,
         inputs: vec![],
         fold_count: None,
         model_sha256: lgbm_sha.clone(),
@@ -2577,6 +2596,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                         preprocess: FeaturePreprocess::CsRank,
                         sampling: None,
                         signal_ema_halflife: None,
+                        winsor_clip_sigma: None,
                         train_universe: UniverseSpec::AllStock,
                         train_benchmark: "000300.SH".parse().unwrap(),
                         train_min_list_days: 60,
@@ -2772,4 +2792,83 @@ fn eval_gp_batch_uses_binary_attachment_and_protocol_v28() {
             .unwrap(),
         fp_bytes
     );
+}
+
+#[test]
+fn combine_affinity_scope_tracks_winsor_clip_sigma() {
+    let start = TradeDate::from_ymd(2024, 1, 2).unwrap();
+    let end = TradeDate::from_ymd(2024, 1, 10).unwrap();
+    let bench: SecurityId = "000300.SH".parse().unwrap();
+    let mk_source = |sigma: Option<f64>| WireBacktestFactorSource::Combine {
+        model_kind: qsuite_factor_types::combine::CombineModelKind::Linear,
+        preprocess: FeaturePreprocess::CsZscore,
+        sampling: None,
+        signal_ema_halflife: Some(3.0),
+        winsor_clip_sigma: sigma,
+        train_universe: UniverseSpec::AllStock,
+        train_benchmark: bench,
+        train_min_list_days: 60,
+        input_exprs: vec!["[steps]\noutput='close'".into()],
+        model_sha256: "sha-1".into(),
+        model_blob: BlobRef { offset: 0, len: 0 },
+    };
+
+    let export_req = |sigma: Option<f64>| ExportFactorScoresRequest {
+        blobs: vec![],
+        market_manifest: "m1".into(),
+        window_start: start,
+        window_end: end,
+        export_start: start,
+        export_end: end,
+        study_universe: UniverseSpec::AllStock,
+        study_benchmark: Some(bench),
+        study_min_list_days: 60,
+        source: mk_source(sigma),
+        top_k: 10,
+        bottom_k: 10,
+        format: ExportScoreFormat::Parquet,
+    };
+    let e_none = export_req(None).affinity_scope();
+    let e_25 = export_req(Some(2.5)).affinity_scope();
+    let e_30 = export_req(Some(3.0)).affinity_scope();
+    assert_ne!(e_none, e_25);
+    assert_ne!(e_25, e_30);
+
+    let bt_req = |sigma: Option<f64>| RunBacktestRequest {
+        plugin_sha256: "plugin".into(),
+        plugin_target_abi: WorkerTargetAbi::current(),
+        plugin_blob: None,
+        blobs: vec![],
+        start_date: start,
+        end_date: Some(end),
+        lookback_days: 0,
+        study_universe: UniverseSpec::AllStock,
+        study_benchmark: Some(bench),
+        study_min_list_days: 60,
+        benchmark: None,
+        stamp_duty: "historical".into(),
+        dividend_tax: "statutory".into(),
+        initial_cash: Decimal::from(1_000_000),
+        commission_rate: Decimal::ZERO,
+        min_commission: Decimal::ZERO,
+        etf_min_commission: Decimal::ZERO,
+        transfer_fee_rate: Decimal::ZERO,
+        slippage_bps: Decimal::ZERO,
+        slippage_ticks: 0,
+        risk_free_rate: Decimal::ZERO,
+        holdings_attribution: false,
+        safe_haven_guard: false,
+        market_manifest: None,
+        max_volume_ratio: Decimal::ONE,
+        mounted_factors: vec![WireBacktestFactor {
+            slots: vec!["a".into()],
+            source: mk_source(sigma),
+        }],
+        params: Default::default(),
+    };
+    let b_none = bt_req(None).affinity_scope();
+    let b_25 = bt_req(Some(2.5)).affinity_scope();
+    let b_30 = bt_req(Some(3.0)).affinity_scope();
+    assert_ne!(b_none, b_25);
+    assert_ne!(b_25, b_30);
 }

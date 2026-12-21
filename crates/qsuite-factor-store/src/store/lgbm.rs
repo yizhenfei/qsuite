@@ -443,6 +443,28 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
             cl.valid_metric.to_string(),
         );
         compare(
+            "linear.method",
+            "线性合成方法",
+            bl.method.to_string(),
+            cl.method.to_string(),
+        );
+        compare(
+            "linear.clip_sigma",
+            "去极值倍数",
+            bl.clip_sigma
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+            cl.clip_sigma
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+        );
+        compare(
+            "linear.shrinkage",
+            "等权收缩系数",
+            bl.shrinkage
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+            cl.shrinkage
+                .map_or_else(|| "默认".into(), |v| v.to_string()),
+        );
+        compare(
             "linear.l1_ratio",
             "L1 比例",
             bl.l1_ratio.to_string(),
@@ -459,8 +481,8 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
         compare(
             "linear.non_negative",
             "非负权重约束",
-            bl.non_negative.to_string(),
-            cl.non_negative.to_string(),
+            bl.resolved_non_negative().to_string(),
+            cl.resolved_non_negative().to_string(),
         );
         compare(
             "linear.time_decay_halflife",
@@ -566,5 +588,61 @@ impl LgbmFactorSpec {
                     .map_err(FactorStoreError::Factor)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::param_changes;
+    use qsuite_factor_types::combine::{CombineConfig, LinearMethod, LinearTrainParams};
+
+    #[test]
+    fn param_changes_reports_statistical_linear_diffs() {
+        let base = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::WinsorZscore,
+                clip_sigma: Some(2.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let current = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                shrinkage: Some(0.3),
+                non_negative: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let changes = param_changes(&base, &current);
+        let find = |path: &str| {
+            changes
+                .iter()
+                .find(|c| c.field == path)
+                .unwrap_or_else(|| panic!("missing diff for {path}: {changes:?}"))
+        };
+        assert_eq!(find("linear.method").before, "winsor_zscore");
+        assert_eq!(find("linear.method").after, "ic_ir_linear");
+        assert_eq!(find("linear.clip_sigma").before, "2.5");
+        assert_eq!(find("linear.clip_sigma").after, "默认");
+        assert_eq!(find("linear.shrinkage").before, "默认");
+        assert_eq!(find("linear.shrinkage").after, "0.3");
+        assert!(changes.iter().all(|c| c.field != "linear.non_negative"));
+
+        let default_icir = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let default_changes = param_changes(&base, &default_icir);
+        let nn = default_changes
+            .iter()
+            .find(|c| c.field == "linear.non_negative")
+            .unwrap();
+        assert_eq!(nn.before, "false");
+        assert_eq!(nn.after, "true");
     }
 }

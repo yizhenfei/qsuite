@@ -5,20 +5,23 @@ import type { CombineConfig, LgbmTrainParams, StudyRecord, StudyCombineRunRecord
 import { Dialog, Empty, ErrorText, Pagination, errorMessage, useQuery } from './ui';
 import { SetTable } from './FactorSetTables';
 import { factorName, metric, percent } from './FactorDrawer';
-import { combineModelKinds, linearLosses, linearValidMetrics, loadFactors, objectives, preprocessing, targets, toggleId, windows } from './combine';
+import { combineModelKinds, linearLosses, linearMethods, linearValidMetrics, loadFactors, objectives, preprocessing, targets, toggleId, windows } from './combine';
 import type { CombineModalDraft } from './combine';
 import { useStudyLabels } from './studyLabels';
-import type { LinearTrainParams } from '../api/types';
+import type { LinearMethod, LinearTrainParams } from '../api/types';
 
 export type { CombineModalDraft } from './combine';
 
 const standardLinear: LinearTrainParams = {
-  loss: 'squared', alpha: 10, alpha_grid: null, valid_metric: 'rank_ic',
+  method: 'regularized', loss: 'squared', alpha: 10, alpha_grid: null, valid_metric: 'rank_ic',
   l1_ratio: 0, huber_delta: null, standardize_features: true, fit_intercept: true,
-  non_negative: false, time_decay_halflife: null, min_valid_feature_ratio: 0,
-  max_iter: 1000, tol: 1e-7,
+  non_negative: false, time_decay_halflife: null, clip_sigma: null, shrinkage: null,
+  min_valid_feature_ratio: 0, max_iter: 1000, tol: 1e-7,
 };
 const linearPresets: [string, LinearTrainParams][] = [
+  ['等权截面秩', { ...standardLinear, method: 'equal_rank', non_negative: null }],
+  ['去极值 Z-score', { ...standardLinear, method: 'winsor_zscore', clip_sigma: 3, non_negative: null }],
+  ['滚动 IC-IR', { ...standardLinear, method: 'ic_ir_linear', shrinkage: 0.3, non_negative: true }],
   ['Ridge 均衡', standardLinear],
   ['ElasticNet 自动选参', { ...standardLinear, alpha: 1, alpha_grid: [0.001, 0.01, 0.1, 1, 10, 100], l1_ratio: 0.5, min_valid_feature_ratio: 0.5 }],
   ['Huber 稳健非负', { ...standardLinear, loss: 'huber', huber_delta: 1.35, alpha: 1, alpha_grid: [0.01, 0.1, 1, 10], non_negative: true, time_decay_halflife: 120 }],
@@ -71,6 +74,8 @@ function Training({ config: c, change, study }: {
   const [alphaGridText, setAlphaGridText] = useState(() => c.linear?.alpha_grid?.join(', ') ?? '');
   const t = c.lgbm;
   const lin = c.linear;
+  const linMethod: LinearMethod = lin?.method ?? 'regularized';
+  const isZeroParam = lin != null && (linMethod === 'equal_rank' || linMethod === 'winsor_zscore');
   const horizon = c.label_horizon || 1;
   const embargo = c.embargo_days ?? horizon + 1;
   const lookbackDays = c.train_window + (c.valid_window > 0 ? c.valid_window + embargo * 2 : embargo);
@@ -78,6 +83,26 @@ function Training({ config: c, change, study }: {
   const days = segment.end_date ? (Date.parse(segment.end_date) - Date.parse(segment.start_date)) / 86400000 + 1 : 0;
   const tree = (patch: Partial<LgbmTrainParams>) => change({ ...c, lgbm: { ...t, ...patch } });
   const linearPatch = (patch: Partial<LinearTrainParams>) => change({ ...c, linear: { ...(lin ?? standardLinear), ...patch } });
+  const switchLinearMethod = (method: LinearMethod) => {
+    const base: LinearTrainParams = {
+      ...standardLinear,
+      method,
+      min_valid_feature_ratio: lin?.min_valid_feature_ratio ?? 0,
+      alpha_grid: method === 'regularized' ? lin?.alpha_grid ?? null : null,
+      huber_delta: method === 'regularized' && lin?.loss === 'huber' ? lin?.huber_delta ?? 1.35 : null,
+      time_decay_halflife: method === 'regularized' || method === 'ic_ir_linear' ? lin?.time_decay_halflife ?? null : null,
+      clip_sigma: method === 'winsor_zscore' ? lin?.clip_sigma ?? 3 : null,
+      shrinkage: method === 'ic_ir_linear' ? lin?.shrinkage ?? 0 : null,
+      non_negative: method === 'ic_ir_linear' ? (lin?.non_negative ?? true) : method === 'regularized' ? (lin?.non_negative ?? false) : null,
+    };
+    setAlphaGridText(base.alpha_grid?.join(', ') ?? '');
+    change({
+      ...c,
+      preprocess: method === 'equal_rank' ? 'cs_rank' : method === 'winsor_zscore' ? 'cs_zscore' : c.preprocess,
+      valid_window: method === 'ic_ir_linear' ? 0 : c.valid_window,
+      linear: base,
+    });
+  };
   const invalidDepth = !lin && t.max_depth === 0;
   function toggleAdvanced() {
     const invalid = advanced.current?.querySelector<HTMLInputElement>('input:invalid');
@@ -96,56 +121,81 @@ function Training({ config: c, change, study }: {
         }}>{combineModelKinds.linear}</button>
       </div>
     </div>
-    <div className="field-grid four">
-      <Numeric label="预测收益周期（交易日）" value={c.label_horizon} change={(n) =>
-        change({ ...c, label_horizon: n, embargo_days: c.embargo_days == null || !Number.isFinite(n)
-          ? c.embargo_days : Math.max(n + 1, c.embargo_days || 0) })} />
-      <Choice label="预测目标" value={c.label_mode} options={targets} change={(label_mode) => change({ ...c, label_mode })} />
-      <Choice label="特征预处理" value={c.preprocess} options={preprocessing} change={(preprocess) => change({ ...c, preprocess })} />
-      <Choice label="窗口模式" value={c.window_mode} options={windows} change={(window_mode) => change({ ...c, window_mode })} />
-      <Numeric label="训练窗口（日）" value={c.train_window} change={(train_window) => change({ ...c, train_window })} />
-      <Numeric label="验证窗口（日）" min={0} value={c.valid_window} change={(valid_window) => change({
-        ...c, valid_window, lgbm: valid_window === 0 && !Number.isFinite(t.early_stopping_rounds)
-          ? { ...t, early_stopping_rounds: standard.early_stopping_rounds } : t,
-      })} />
-      <Numeric label="重训步长（日）" value={c.retrain_every} change={(retrain_every) => change({ ...c, retrain_every })} />
-      <Numeric label={`双侧隔离期 (≥${horizon + 1})`} min={horizon + 1} value={embargo}
-        change={(embargo_days) => change({ ...c, embargo_days })} />
-    </div>
-    <div className="toolbar-actions muted" aria-live="polite">
-      {Number.isFinite(lookbackDays) && <span>单折前置回看 {lookbackDays} 交易日</span>}
-      {days > 0 && c.retrain_every > 0 && <span title="按每年约 242 个交易日估算">预计 {Math.ceil(days * 242 / 365 / c.retrain_every)} 折</span>}
-    </div>
+    {!isZeroParam && <>
+      <div className="field-grid four">
+        <Numeric label="预测收益周期（交易日）" value={c.label_horizon} change={(n) =>
+          change({ ...c, label_horizon: n, embargo_days: c.embargo_days == null || !Number.isFinite(n)
+            ? c.embargo_days : Math.max(n + 1, c.embargo_days || 0) })} />
+        <Choice label="预测目标" value={c.label_mode} options={targets} change={(label_mode) => change({ ...c, label_mode })} />
+        <Choice label="特征预处理" value={c.preprocess} options={preprocessing} change={(preprocess) => change({ ...c, preprocess })} />
+        <Choice label="窗口模式" value={c.window_mode} options={windows} change={(window_mode) => change({ ...c, window_mode })} />
+        <Numeric label="训练窗口（日）" value={c.train_window} change={(train_window) => change({ ...c, train_window })} />
+        <Numeric label="验证窗口（日）" min={0} value={c.valid_window} change={(valid_window) => change({
+          ...c, valid_window, lgbm: valid_window === 0 && !Number.isFinite(t.early_stopping_rounds)
+            ? { ...t, early_stopping_rounds: standard.early_stopping_rounds } : t,
+        })} />
+        <Numeric label="重训步长（日）" value={c.retrain_every} change={(retrain_every) => change({ ...c, retrain_every })} />
+        <Numeric label={`双侧隔离期 (≥${horizon + 1})`} min={horizon + 1} value={embargo}
+          change={(embargo_days) => change({ ...c, embargo_days })} />
+      </div>
+      <div className="toolbar-actions muted" aria-live="polite">
+        {Number.isFinite(lookbackDays) && <span>单折前置回看 {lookbackDays} 交易日</span>}
+        {days > 0 && c.retrain_every > 0 && <span title="按每年约 242 个交易日估算">预计 {Math.ceil(days * 242 / 365 / c.retrain_every)} 折</span>}
+      </div>
+    </>}
     {lin ? <>
       <div className="toolbar-actions">{linearPresets.map(([name, params]) =>
         <button type="button" className="button" key={name} onClick={() => {
+          const m: LinearMethod = params.method ?? 'regularized';
           setAlphaGridText(params.alpha_grid?.join(', ') ?? '');
-          change({ ...c, linear: params });
+          change({
+            ...c,
+            preprocess: m === 'equal_rank' ? 'cs_rank' : m === 'winsor_zscore' ? 'cs_zscore' : c.preprocess,
+            valid_window: m === 'ic_ir_linear' ? 0 : c.valid_window,
+            linear: params,
+          });
         }}>{name}</button>)}</div>
       <div className="field-grid four">
-        <Choice label="损失函数" options={linearLosses} value={lin.loss}
-          change={(loss) => linearPatch({ loss, huber_delta: loss === 'huber' ? (lin.huber_delta ?? 1.35) : null })} />
-        <Choice label="验证选参指标" options={linearValidMetrics} value={lin.valid_metric}
-          change={(valid_metric) => linearPatch({ valid_metric })} />
-        <Numeric label="正则强度 α" decimal min={Number.MIN_VALUE} value={lin.alpha}
-          change={(alpha) => linearPatch({ alpha })} />
-        <Numeric label="L1 比例 (0=Ridge)" decimal min={0} max={1} value={lin.l1_ratio}
-          change={(l1_ratio) => linearPatch({ l1_ratio })} />
-        <label>正则网格（逗号分隔，选填）<input className="mono" placeholder="如 0.01, 0.1, 1, 10"
-          value={alphaGridText} onChange={(e) => {
-            setAlphaGridText(e.target.value);
-            linearPatch({ alpha_grid: parseAlphaGrid(e.target.value) });
-          }} /></label>
-        {lin.loss === 'huber' && <Numeric label="Huber 阈值倍数" decimal min={Number.MIN_VALUE}
-          value={lin.huber_delta ?? 1.35} change={(huber_delta) => linearPatch({ huber_delta })} />}
-        <Numeric label="时间衰减半衰期（留空关闭）" decimal min={0}
-          value={lin.time_decay_halflife ?? 0}
-          change={(n) => linearPatch({ time_decay_halflife: Number.isFinite(n) && n > 0 ? n : null })} />
+        <Choice label="合成方法" options={linearMethods} value={linMethod} change={switchLinearMethod} />
+        {linMethod === 'winsor_zscore' && <Numeric label="去极值倍数（σ）" decimal min={Number.MIN_VALUE}
+          value={lin.clip_sigma ?? 3} change={(clip_sigma) => linearPatch({ clip_sigma })} />}
+        {linMethod === 'ic_ir_linear' && <>
+          <Numeric label="等权收缩系数" decimal min={0} max={1}
+            value={lin.shrinkage ?? 0} change={(shrinkage) => linearPatch({ shrinkage })} />
+          <Numeric label="时间衰减半衰期（留空关闭）" decimal min={0}
+            value={lin.time_decay_halflife ?? 0}
+            change={(n) => linearPatch({ time_decay_halflife: Number.isFinite(n) && n > 0 ? n : null })} />
+        </>}
+        {linMethod === 'regularized' && <>
+          <Choice label="损失函数" options={linearLosses} value={lin.loss}
+            change={(loss) => linearPatch({ loss, huber_delta: loss === 'huber' ? (lin.huber_delta ?? 1.35) : null })} />
+          <Choice label="验证选参指标" options={linearValidMetrics} value={lin.valid_metric}
+            change={(valid_metric) => linearPatch({ valid_metric })} />
+          <Numeric label="正则强度 α" decimal min={Number.MIN_VALUE} value={lin.alpha}
+            change={(alpha) => linearPatch({ alpha })} />
+          <Numeric label="L1 比例 (0=Ridge)" decimal min={0} max={1} value={lin.l1_ratio}
+            change={(l1_ratio) => linearPatch({ l1_ratio })} />
+          <label>正则网格（逗号分隔，选填）<input className="mono" placeholder="如 0.01, 0.1, 1, 10"
+            value={alphaGridText} onChange={(e) => {
+              setAlphaGridText(e.target.value);
+              linearPatch({ alpha_grid: parseAlphaGrid(e.target.value) });
+            }} /></label>
+          {lin.loss === 'huber' && <Numeric label="Huber 阈值倍数" decimal min={Number.MIN_VALUE}
+            value={lin.huber_delta ?? 1.35} change={(huber_delta) => linearPatch({ huber_delta })} />}
+          <Numeric label="时间衰减半衰期（留空关闭）" decimal min={0}
+            value={lin.time_decay_halflife ?? 0}
+            change={(n) => linearPatch({ time_decay_halflife: Number.isFinite(n) && n > 0 ? n : null })} />
+        </>}
         <Numeric label="有效特征最小占比" decimal min={0} max={1} value={lin.min_valid_feature_ratio}
           change={(min_valid_feature_ratio) => linearPatch({ min_valid_feature_ratio })} />
       </div>
-      <label className="toolbar-actions"><input type="checkbox" checked={lin.non_negative}
-        onChange={(e) => linearPatch({ non_negative: e.target.checked })} /><span>非负权重约束 (β ≥ 0)</span></label>
+      {(linMethod === 'regularized' || linMethod === 'ic_ir_linear') &&
+        <label className="toolbar-actions"><input type="checkbox"
+          checked={lin.non_negative ?? (linMethod === 'ic_ir_linear')}
+          onChange={(e) => linearPatch({ non_negative: e.target.checked })} />
+          <span>{linMethod === 'ic_ir_linear' ? '非负截断（负 IC-IR 置 0，全 ≤ 0 退化等权）' : '非负权重约束 (β ≥ 0)'}</span>
+        </label>}
+      {isZeroParam && <p className="muted">零参数截面合成不消耗前置训练窗，直接在当前样本段每个交易日输出合成信号（缺失值填 0）。</p>}
     </> : <>
       <button type="button" className="toolbar combine-advanced" aria-expanded={advancedOpen}
         onClick={toggleAdvanced}>
