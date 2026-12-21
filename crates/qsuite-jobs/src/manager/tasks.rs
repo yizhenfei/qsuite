@@ -1965,46 +1965,13 @@ fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
                     mode: qsuite_factor_store::CurationRunMode::Incremental,
                     batch_size: None,
                 };
-                let summary = serde_json::json!({
-                    "mode": options.mode,
-                    "kept_count": 0,
-                    "dup_count": 0,
-                    "low_quality_count": 0,
-                    "detail": {},
-                });
-                let new_id = TaskStore::create_task_with_submitter_in(
+                crate::store::Store::insert_curation_task_in(
                     tx,
-                    TaskKind::Curation,
-                    "因子库增量治理",
-                    None,
-                    TaskPriority::Normal,
-                    None,
+                    &options,
+                    pending_count,
                     submitted_by.as_deref(),
                     &stamp,
-                )?;
-                tx.execute(
-                    "UPDATE tasks SET stage='排队等待执行', progress_total=?1, progress_unit='因子', updated_at=?2
-                     WHERE task_id=?3",
-                    params![pending_count, &stamp, new_id],
-                )?;
-                tx.execute(
-                    "INSERT INTO curation_tasks(task_id, params_json, summary_json, active_ms)
-                     VALUES(?1, ?2, ?3, 0)",
-                    params![
-                        new_id,
-                        serde_json::to_string(&options)?,
-                        summary.to_string()
-                    ],
-                )?;
-                let cp =
-                    serde_json::json!({"initialized": false, "wave": null, "last_run_id": null})
-                        .to_string();
-                tx.execute(
-                    "INSERT INTO task_checkpoints(task_id, schema_version, cursor_json, artifacts_json, updated_at)
-                     VALUES(?1, 1, ?2, '[]', ?3)",
-                    params![new_id, cp, &stamp],
-                )?;
-                new_id
+                )?
             }
         };
         tx.execute(
@@ -2018,4 +1985,169 @@ fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qsuite_factor_store::{
+        CreateFactorInput, CreateStudyInput, FactorSource, FactorStore, PhaseKind,
+        StudyPhaseBinding, StudySeedOptions, StudySegmentInput,
+    };
+    use qsuite_storage::{PathSource, StorageLayout, StorageSettings};
+
+    fn create_test_study(factors: &FactorStore, name: &str, set_default: bool) {
+        factors
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name,
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                set_default,
+                segments: &[StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-03".into(),
+                    end_date: None,
+                }],
+                phases: &[StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                }],
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn reconcile_seed_auto_curate_creates_valid_curation_checkpoint_and_claims_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
+        let store = crate::store::Store::open(&layout, &StorageSettings::default(), false).unwrap();
+        let factors = FactorStore::from_pool(store.pool().clone());
+
+        create_test_study(&factors, "s-auto-1", true);
+        let f1 = factors
+            .create_factor(CreateFactorInput {
+                expr_toml: "[steps]\noutput = 'close'",
+                name: Some("f_pending_1"),
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            })
+            .unwrap();
+        let f2 = factors
+            .create_factor(CreateFactorInput {
+                expr_toml: "[steps]\noutput = 'open'",
+                name: Some("f_pending_2"),
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            })
+            .unwrap();
+        assert!(f2.id > f1.id);
+
+        let seed1 = factors
+            .create_study_seed_run(Some("s-auto-1"), &StudySeedOptions { auto_curate: true })
+            .unwrap();
+
+        let claimed = store
+            .pool()
+            .write_tx(|tx| {
+                reconcile_seed_curation_prereqs_in(tx)?;
+                Ok::<_, JobsError>(TaskStore::claim_next_task_in(tx, 1, &now())?)
+            })
+            .unwrap()
+            .expect("prerequisite curation task must be claimed");
+        let cur_id = claimed.task_id;
+        assert_eq!(claimed.kind, TaskKind::Curation);
+        assert_ne!(cur_id, seed1.id);
+
+        let (schema_version, commit_seq): (i64, i64) = store
+            .pool()
+            .read()
+            .query_row(
+                "SELECT schema_version, commit_seq FROM task_checkpoints WHERE task_id = ?1",
+                [cur_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(schema_version, 1);
+        assert_eq!(commit_seq, 1);
+
+        let cp = store.background_checkpoint(cur_id).unwrap();
+        assert!(!cp.initialized);
+        assert!(cp.wave.is_none());
+        assert!(cp.last_run_id.is_none());
+
+        let bg = store.get_background_task(cur_id).unwrap();
+        assert_eq!(bg.progress_total, 2);
+        let cur = store.curation_task(cur_id).unwrap();
+        assert_eq!(cur.task_id, cur_id);
+
+        let (bound_cur, max_fid): (Option<i64>, Option<i64>) = store
+            .pool()
+            .read()
+            .query_row(
+                "SELECT curation_task_id, curation_target_max_factor_id
+                 FROM study_seed_runs WHERE task_id = ?1",
+                [seed1.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bound_cur, Some(cur_id));
+        assert_eq!(max_fid, Some(f2.id));
+
+        let (seed_status, seed_stage): (String, Option<String>) = store
+            .pool()
+            .read()
+            .query_row(
+                "SELECT status, stage FROM tasks WHERE task_id = ?1",
+                [seed1.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(seed_status, "queued");
+        assert_eq!(seed_stage.as_deref(), Some("curating"));
+
+        // A second queued auto_curate seed must reuse the active curation task.
+        create_test_study(&factors, "s-auto-2", false);
+        let seed2 = factors
+            .create_study_seed_run(Some("s-auto-2"), &StudySeedOptions { auto_curate: true })
+            .unwrap();
+        store
+            .pool()
+            .write_tx(|tx| {
+                reconcile_seed_curation_prereqs_in(tx)?;
+                Ok::<_, JobsError>(())
+            })
+            .unwrap();
+
+        let (bound_cur_2, cur_count): (Option<i64>, i64) = {
+            let db = store.pool().read();
+            let bound = db
+                .query_row(
+                    "SELECT curation_task_id FROM study_seed_runs WHERE task_id = ?1",
+                    [seed2.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let count = db
+                .query_row(
+                    "SELECT count(*) FROM tasks WHERE kind = 'curation'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (bound, count)
+        };
+        assert_eq!(bound_cur_2, Some(cur_id));
+        assert_eq!(cur_count, 1);
+    }
 }
