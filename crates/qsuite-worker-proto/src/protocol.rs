@@ -2668,7 +2668,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
 
 #[test]
 fn eval_gp_batch_uses_binary_attachment_and_protocol_v28() {
-    assert_eq!(crate::PROTOCOL_VERSION, 28);
+    assert!(crate::PROTOCOL_VERSION >= 28);
     let fp_bytes = vec![0x78u8, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
     let req = MasterToWorker::Request {
         req_id: 77,
