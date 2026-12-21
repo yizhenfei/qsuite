@@ -180,7 +180,7 @@ impl ComputePool {
         jobs: Vec<T>,
         evaluate: impl Fn(T) -> U + Send + Sync + 'static,
     ) -> (Vec<U>, BatchPoolStats) {
-        self.run_batch(jobs, evaluate, None)
+        self.run_batch(jobs, evaluate, None, None)
     }
 
     pub fn evaluate_cancellable<T: Send + 'static, U: Send + 'static>(
@@ -189,9 +189,24 @@ impl ComputePool {
         stop: &AtomicBool,
         evaluate: impl Fn(T, &AtomicBool) -> U + Send + Sync + 'static,
     ) -> (Vec<U>, BatchPoolStats) {
+        self.evaluate_cancellable_with_progress(jobs, stop, None, evaluate)
+    }
+
+    pub fn evaluate_cancellable_with_progress<T: Send + 'static, U: Send + 'static>(
+        &self,
+        jobs: Vec<T>,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(usize, usize)>,
+        evaluate: impl Fn(T, &AtomicBool) -> U + Send + Sync + 'static,
+    ) -> (Vec<U>, BatchPoolStats) {
         let flag = Arc::new(AtomicBool::new(stop.load(Ordering::Acquire)));
         let shared = flag.clone();
-        self.run_batch(jobs, move |job| evaluate(job, &shared), Some((stop, &flag)))
+        self.run_batch(
+            jobs,
+            move |job| evaluate(job, &shared),
+            Some((stop, &flag)),
+            on_progress,
+        )
     }
 
     fn run_batch<T: Send + 'static, U: Send + 'static>(
@@ -199,6 +214,7 @@ impl ComputePool {
         jobs: Vec<T>,
         evaluate: impl Fn(T) -> U + Send + Sync + 'static,
         cancellation: Option<(&AtomicBool, &AtomicBool)>,
+        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
     ) -> (Vec<U>, BatchPoolStats) {
         let count = jobs.len();
         if count == 0 {
@@ -228,6 +244,7 @@ impl ComputePool {
         let mut queue_wait = Duration::ZERO;
         let mut max_wait = Duration::ZERO;
         let mut results = Vec::with_capacity(count);
+        let mut last_progress_at: Option<Instant> = None;
         while results.len() < count {
             let (index, result, started, elapsed) = if let Some((stop, flag)) = cancellation {
                 if stop.load(Ordering::Acquire) {
@@ -247,6 +264,22 @@ impl ComputePool {
             max_wait = max_wait.max(wait);
             busy += elapsed;
             results.push((index, result));
+            let cancelled = cancellation.is_some_and(|(stop, flag)| {
+                stop.load(Ordering::Acquire) || flag.load(Ordering::Acquire)
+            });
+            if !cancelled && let Some(cb) = on_progress.as_deref_mut() {
+                let done = results.len();
+                let now = Instant::now();
+                if done == 1
+                    || done == count
+                    || last_progress_at.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) >= Duration::from_millis(250)
+                    })
+                {
+                    last_progress_at = Some(now);
+                    cb(done, count);
+                }
+            }
         }
         assert_eq!(results.len(), count);
         let wall = start.elapsed();
@@ -403,5 +436,62 @@ mod batch_tests {
             release.send(()).unwrap();
         });
         assert_eq!(rx.into_iter().collect::<Vec<_>>(), [1, 2, 5, 3, 6, 4]);
+    }
+
+    #[test]
+    fn progress_callback_reports_first_throttled_and_last_items_monotonically() {
+        let pool = ComputePool::new(1);
+        let stop = AtomicBool::new(false);
+        let mut updates = Vec::new();
+        let (values, _) = pool.evaluate_cancellable_with_progress(
+            vec![1, 2, 3, 4],
+            &stop,
+            Some(&mut |done, total| updates.push((done, total))),
+            |item, _| {
+                if item == 3 {
+                    thread::sleep(Duration::from_millis(270));
+                }
+                item
+            },
+        );
+        assert_eq!(values, [1, 2, 3, 4]);
+        assert_eq!(updates.first(), Some(&(1, 4)));
+        assert_eq!(updates.last(), Some(&(4, 4)));
+        assert!(updates.contains(&(3, 4)));
+        assert!(!updates.contains(&(2, 4)));
+        assert!(updates.windows(2).all(|w| w[0].0 < w[1].0 && w[1].1 == 4));
+    }
+
+    #[test]
+    fn progress_callback_stops_after_cancellation() {
+        let pool = ComputePool::new(1);
+        let stop = AtomicBool::new(false);
+        let stop_ref = &stop;
+        let (first_reported, wait_first) = mpsc::channel();
+        let wait_first = Mutex::new(wait_first);
+        let mut updates = Vec::new();
+        let (values, _) = pool.evaluate_cancellable_with_progress(
+            vec![1, 2, 3],
+            stop_ref,
+            Some(&mut |done, total| {
+                updates.push((done, total));
+                if done == 1 {
+                    first_reported.send(()).unwrap();
+                }
+            }),
+            move |item, flag| {
+                if item == 2 {
+                    wait_first
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    flag.store(true, Ordering::Release);
+                }
+                item
+            },
+        );
+        assert_eq!(values, [1, 2, 3]);
+        assert_eq!(updates, [(1, 3)]);
     }
 }
