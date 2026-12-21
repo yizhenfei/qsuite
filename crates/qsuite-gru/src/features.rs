@@ -425,6 +425,21 @@ impl<'a> RollingFeatureWindow<'a> {
         origin: usize,
         pool: Option<&'a SamplePool>,
     ) -> Result<Self, GruError> {
+        let never = AtomicBool::new(false);
+        Self::new_for_range(panel, mask, extras, config, origin, origin, pool, &never)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_for_range(
+        panel: &'a MarketPanel,
+        mask: &'a UniverseMask,
+        extras: &[CheckedFactor],
+        config: &'a GruTrainConfig,
+        origin: usize,
+        start_row: usize,
+        pool: Option<&'a SamplePool>,
+        stop: &AtomicBool,
+    ) -> Result<Self, GruError> {
         config.validate(extras.len())?;
         if config.sample_filter.is_some() != pool.is_some() {
             return Err(GruError::Data(
@@ -464,10 +479,30 @@ impl<'a> RollingFeatureWindow<'a> {
                 "incompatible market panel dimensions".into(),
             ));
         }
-        let streams = extras
-            .iter()
-            .map(|extra| FactorStream::new(extra, panel, mask, origin))
-            .collect::<Result<Vec<_>, _>>()?;
+        let target = start_row.max(origin).min(rows);
+        let mut streams = Vec::with_capacity(extras.len());
+        for extra in extras {
+            if stop.load(Ordering::Acquire) {
+                return Err(GruError::Cancelled);
+            }
+            let mut stream = FactorStream::new(extra, panel, mask, origin)?;
+            if target > origin {
+                if stream.depends_on_start() {
+                    let mut cur = origin;
+                    while cur < target {
+                        if stop.load(Ordering::Acquire) {
+                            return Err(GruError::Cancelled);
+                        }
+                        let end = target.min(cur + ROLLING_CHUNK_DAYS);
+                        let _ = stream.advance(end)?;
+                        cur = end;
+                    }
+                } else {
+                    stream = FactorStream::new(extra, panel, mask, target)?;
+                }
+            }
+            streams.push(stream);
+        }
         Ok(Self {
             panel,
             mask,
@@ -480,8 +515,8 @@ impl<'a> RollingFeatureWindow<'a> {
             securities,
             rows,
             origin,
-            next_row: origin,
-            base_row: origin,
+            next_row: target,
+            base_row: target,
             window: VecDeque::new(),
             daily: vec![f64::NAN; securities * features],
             section: Vec::with_capacity(securities),

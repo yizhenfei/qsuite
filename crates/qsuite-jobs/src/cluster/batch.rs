@@ -25,6 +25,7 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
         + match out {
             SeedsEvaluated(v) => v.blobs.len(),
             RunGruTrain(v) => v.blobs.len(),
+            GruShardCompleted(v) => v.blobs.len(),
             CombineShardCompleted(v) => v.blobs.len(),
             CombineCompleted(v) => v.blobs.len(),
             CurationInspected(v) => v.blobs.len(),
@@ -70,6 +71,7 @@ impl OrderedStreamInput {
                 ComputeRequest::EvalGru(b) => b.blobs.len(),
                 ComputeRequest::EvalCombine(b) => b.blobs.len(),
                 ComputeRequest::FinalizeCombine(b) => b.blobs.len(),
+                ComputeRequest::FinalizeGru(b) => b.blobs.len(),
                 ComputeRequest::CurateScreen(b) => b.blobs.len(),
                 _ => 0,
             })
@@ -232,7 +234,23 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
+            PrepareGru(_) | FinalizeGru(_) => {
+                max_parallelism = 1;
+                Vec::new()
+            }
             RunGruTrain(r) => {
+                if matches!(
+                    r.device_preference,
+                    qsuite_factor_types::gru::DevicePreference::Cuda
+                        | qsuite_factor_types::gru::DevicePreference::Metal
+                ) {
+                    max_parallelism = 1;
+                } else {
+                    max_parallelism = work_units.max(1);
+                }
+                Vec::new()
+            }
+            RunGruShard(r) => {
                 if matches!(
                     r.device_preference,
                     qsuite_factor_types::gru::DevicePreference::Cuda
@@ -275,6 +293,7 @@ impl Input {
                 EvalGru(b) => b.blobs.len(),
                 EvalCombine(b) => b.blobs.len(),
                 FinalizeCombine(b) => b.blobs.len(),
+                FinalizeGru(b) => b.blobs.len(),
                 CurateScreen(b) => b.blobs.len(),
                 _ => 0,
             };
@@ -532,7 +551,37 @@ fn validate_pair(
         (CurateScreen(b), CurationScreened(CurateScreenOutput::NeedsFullSync)) => {
             b.scope == ScreenScope::Bucket && b.base_revision != 0
         }
+        (ComputeRequest::PrepareGru(_), ComputeResponse::GruPrepared(_)) => true,
+        (ComputeRequest::RunGruShard(req), ComputeResponse::GruShardCompleted(o)) => {
+            let model = o.model_blob.bytes(&o.blobs)?;
+            verify_blob_sha256(model, &o.model_sha256)?;
+            let signal = o.signal_blob.bytes(&o.blobs)?;
+            verify_blob_sha256(signal, &o.signal_sha256)?;
+            !model.is_empty()
+                && o.fold_start == req.fold_start
+                && o.fold_end == req.fold_end
+                && o.folds.len() == o.fold_end.saturating_sub(o.fold_start)
+        }
         (ComputeRequest::RunGruTrain(b), ComputeResponse::RunGruTrain(o)) => {
+            let model = o.model_blob.bytes(&o.blobs)?;
+            verify_blob_sha256(model, &o.model_sha256)?;
+            if o.model_blob.offset != 0 {
+                return Err(ProtoError::Invalid("GRU model blob must start at offset 0"));
+            }
+            let mut end = model.len();
+            if let Some(fp) = &o.fingerprint {
+                if fp.data.offset as usize != end {
+                    return Err(ProtoError::Invalid("GRU fingerprint offset mismatch"));
+                }
+                let fp_bytes = fp.verify_compressed_attachment(&o.blobs)?;
+                end += fp_bytes.len();
+            }
+            if end != o.blobs.len() {
+                return Err(ProtoError::Invalid("unclaimed GRU response bytes"));
+            }
+            !model.is_empty() && b.fingerprint.is_some() == o.fingerprint.is_some()
+        }
+        (ComputeRequest::FinalizeGru(b), ComputeResponse::RunGruTrain(o)) => {
             let model = o.model_blob.bytes(&o.blobs)?;
             verify_blob_sha256(model, &o.model_sha256)?;
             if o.model_blob.offset != 0 {

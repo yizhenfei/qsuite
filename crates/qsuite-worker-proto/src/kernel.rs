@@ -736,7 +736,34 @@ impl ComputeKernel {
                     .min(SPILL_CAP_BYTES)
                     .saturating_add(sample_bytes(r.sampling.is_some(), days, sec))
             }
+            ComputeRequest::PrepareGru(_) => 0,
+            ComputeRequest::FinalizeGru(r) => (r.blobs.len() as u64).saturating_mul(4),
             ComputeRequest::RunGruTrain(r) => {
+                let days = trading_days(r.eval.start, r.eval.end)
+                    .saturating_add(r.gru_config.required_history_days() as u64);
+                let builtin = match r.gru_config.feature_set {
+                    qsuite_factor_types::gru::BuiltinFeatureSet::None => 0u64,
+                    qsuite_factor_types::gru::BuiltinFeatureSet::OhlcvBasic => 8,
+                    qsuite_factor_types::gru::BuiltinFeatureSet::PriceVolumeStd => 16,
+                };
+                let features = builtin.saturating_add(r.extra_factors.len() as u64).max(1);
+                let gru_cap = adaptive_gru_memory_limit_bytes(safe_limit_bytes) as u64;
+                let fold_bytes =
+                    estimate_gru_fold_bytes(&r.gru_config, sec as usize, features as usize) as u64;
+                let grid = days
+                    .saturating_mul(sec)
+                    .saturating_mul(features)
+                    .saturating_mul(4)
+                    .min(gru_cap);
+                let cache_budget = fold_bytes.min(gru_cap);
+                grid.saturating_add(cache_budget)
+                    .saturating_add(sample_bytes(
+                        r.gru_config.sample_filter.is_some(),
+                        days,
+                        sec,
+                    ))
+            }
+            ComputeRequest::RunGruShard(r) => {
                 let days = trading_days(r.eval.start, r.eval.end)
                     .saturating_add(r.gru_config.required_history_days() as u64);
                 let builtin = match r.gru_config.feature_set {
@@ -1017,6 +1044,8 @@ fn should_release_idle_data(request: &ComputeRequest) -> bool {
             | ComputeRequest::EvalCombine(_)
             | ComputeRequest::EvalSingleFactor(_)
             | ComputeRequest::RunGruTrain(_)
+            | ComputeRequest::RunGruShard(_)
+            | ComputeRequest::FinalizeGru(_)
             | ComputeRequest::EvalGru(_)
             | ComputeRequest::RunBacktest(_)
             | ComputeRequest::ExportFactorScores(_)
@@ -1223,8 +1252,15 @@ impl KernelSession<'_> {
             check_stop(stop)?
         }
         Ok(match request {
+            ComputeRequest::PrepareGru(req) => GruPrepared(self.prepare_gru(req, stop)?),
             ComputeRequest::RunGruTrain(req) => {
                 RunGruTrain(Box::new(self.run_gru_train(req, stop, on_progress)?))
+            }
+            ComputeRequest::RunGruShard(req) => {
+                GruShardCompleted(Box::new(self.run_gru_shard(req, stop, on_progress)?))
+            }
+            ComputeRequest::FinalizeGru(req) => {
+                RunGruTrain(Box::new(self.finalize_gru(req, stop)?))
             }
             ComputeRequest::EvalGru(req) => EvalGru(Box::new(self.eval_gru(req, stop)?)),
             ComputeRequest::PrepareCombine(req) => {
