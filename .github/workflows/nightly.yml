@@ -65,18 +65,29 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          cargo audit 2>&1 | tee /tmp/cargo-audit.log
+          cargo audit -f Cargo.lock 2>&1 | tee /tmp/cargo-audit-root.log
+          root_rc=${PIPESTATUS[0]}
+          cargo audit -f reconcile/strategies/Cargo.lock 2>&1 | tee /tmp/cargo-audit-strategies.log
+          strat_rc=${PIPESTATUS[0]}
           set -e
           {
-            echo "## Dependency Audit"
+            echo "## Dependency Audit (Cargo.lock)"
             echo '```text'
-            cat /tmp/cargo-audit.log
+            cat /tmp/cargo-audit-root.log
+            echo '```'
+            echo "## Dependency Audit (reconcile/strategies/Cargo.lock)"
+            echo '```text'
+            cat /tmp/cargo-audit-strategies.log
             echo '```'
             echo "## Duplicate Crates (depth 1)"
             echo '```text'
             cargo tree -d --depth 1 | head -n 120 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$root_rc" -ne 0 || "$strat_rc" -ne 0 ]]; then
+            echo "cargo-audit failed: root_rc=${root_rc}, strategies_rc=${strat_rc}" >&2
+            exit 1
+          fi
 
   coverage-summary:
     name: coverage-summary
