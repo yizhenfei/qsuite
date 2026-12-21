@@ -138,12 +138,14 @@ pub(super) enum CostBucket {
     GruScreen,
     GruExact,
     LgbmFold,
+    CombineFoldSeed,
 }
 
 impl From<ComputeKind> for CostBucket {
     fn from(kind: ComputeKind) -> Self {
         match kind {
             ComputeKind::EvalLgbm => Self::LgbmFold,
+            ComputeKind::RunCombine => Self::CombineFoldSeed,
             _ => Self::Kind(kind),
         }
     }
@@ -171,6 +173,7 @@ impl CostBucket {
             Self::GruScreen => "EvalGru.Screen".into(),
             Self::GruExact => "EvalGru.Exact".into(),
             Self::LgbmFold => "EvalLgbm.Fold".into(),
+            Self::CombineFoldSeed => "RunCombine.FoldSeed".into(),
         }
     }
     fn cold(self) -> (&'static str, f64) {
@@ -179,6 +182,7 @@ impl CostBucket {
             Self::GruPrepare | Self::GruEvaluate => cold(ComputeKind::EvalGru),
             Self::GruScreen | Self::GruExact => cold(ComputeKind::ExactDedup),
             Self::LgbmFold => ("fold", cold(ComputeKind::EvalLgbm).1),
+            Self::CombineFoldSeed => ("fold_seed", 15.),
         }
     }
 }
@@ -190,7 +194,8 @@ fn cold(kind: ComputeKind) -> (&'static str, f64) {
         CompileStrategy => ("build", 15.),
         RunGruTrain | RunCryptoGru => ("fold_seed", 60.),
         EvalGru => ("segment", 5.),
-        RunCombine | RunCryptoCombine => ("fold", 30.),
+        PrepareCombine | FinalizeCombine => ("request", 1.),
+        RunCombine | RunCryptoCombine => ("fold_seed", 15.),
         EvalSingleFactor | EvalLgbm | EvalCryptoFactor => ("segment", 3.),
         ExactDedup | CurateScreen => ("comparison", 0.001),
         EvalCandidates | EvalSeeds => ("factor", 0.5),
@@ -622,7 +627,14 @@ fn demand_for_batch(
             exact: d.exact,
         };
     }
-    match &batch.input.payload {
+    let ordered_req = if batch.input.is_ordered() {
+        let idx = chunk.map_or(batch.cursor, |c| c.range.start);
+        batch.input.ordered_request(idx)
+    } else {
+        None
+    };
+    let req_ref = ordered_req.as_ref().unwrap_or(&batch.input.payload);
+    match req_ref {
         ComputeRequest::RunCombine(r) => {
             let max_fold_days = r
                 .combine_config
@@ -652,6 +664,50 @@ fn demand_for_batch(
                 exact: sec_hint > 0,
             }
         }
+        ComputeRequest::RunCombineShard(r) => {
+            let max_fold_days = r
+                .combine_config
+                .train_window
+                .saturating_add(r.combine_config.valid_window)
+                .max(1);
+            let features = r.inputs.len().max(1);
+            let logical = qsuite_worker_proto::estimate_combine_window_bytes(
+                max_fold_days,
+                sec_hint,
+                features,
+            )
+            .unwrap_or(u64::MAX);
+            let scratch_bytes =
+                qsuite_worker_proto::combine_scratch_required_bytes(logical, SPILL_CAP_BYTES)
+                    .unwrap_or(u64::MAX)
+                    .max(min_scratch);
+            let mem_bytes = if logical == u64::MAX {
+                SPILL_CAP_BYTES.saturating_mul(2)
+            } else {
+                logical.min(SPILL_CAP_BYTES).saturating_mul(2)
+            };
+            ResourceDemand {
+                memory_mb: mem_bytes.div_ceil(MIB),
+                scratch_bytes,
+                combine_slots: 1,
+                exact: sec_hint > 0,
+            }
+        }
+        ComputeRequest::FinalizeCombine(r) => {
+            let mem_bytes = (r.blobs.len() as u64).saturating_mul(4);
+            ResourceDemand {
+                memory_mb: mem_bytes.div_ceil(MIB),
+                scratch_bytes: min_scratch,
+                combine_slots: 0,
+                exact: false,
+            }
+        }
+        ComputeRequest::PrepareCombine(_) => ResourceDemand {
+            memory_mb: 0,
+            scratch_bytes: min_scratch,
+            combine_slots: 0,
+            exact: false,
+        },
         ComputeRequest::RunBacktest(r) => {
             let mem_bytes = (r.blobs.len() as u64).saturating_add(64 * MIB);
             ResourceDemand {
@@ -1345,13 +1401,17 @@ impl ComputeScheduler {
         let max_par = item_spec
             .as_ref()
             .map_or(b.input.max_parallelism, |s| s.max_parallelism);
-        let threads = max_par
-            .min(n.effective_threads())
-            .min(if b.input.len() > 1 {
-                chunk.range.len()
-            } else {
-                usize::MAX
-            });
+        let threads = if b.input.is_ordered() {
+            max_par.min(n.effective_threads()).max(1)
+        } else {
+            max_par
+                .min(n.effective_threads())
+                .min(if b.input.len() > 1 {
+                    chunk.range.len()
+                } else {
+                    usize::MAX
+                })
+        };
         let serial = if b.input.is_ordered() {
             matches!(
                 item_kind,
@@ -1360,6 +1420,8 @@ impl ComputeScheduler {
                     | ComputeKind::RunGruTrain
                     | ComputeKind::EvalSingleFactor
                     | ComputeKind::CompileStrategy
+                    | ComputeKind::PrepareCombine
+                    | ComputeKind::FinalizeCombine
             )
         } else {
             matches!(
@@ -1369,6 +1431,8 @@ impl ComputeScheduler {
                     | ComputeRequest::RunGruTrain(_)
                     | ComputeRequest::EvalSingleFactor(_)
                     | ComputeRequest::CompileStrategy(_)
+                    | ComputeRequest::PrepareCombine(_)
+                    | ComputeRequest::FinalizeCombine(_)
             ) || matches!(
                 &b.input.payload,
                 ComputeRequest::EvalGru(r)
@@ -1540,12 +1604,28 @@ impl ComputeScheduler {
             if b.cursor < enqueued {
                 let w = b.input.units(b.cursor..enqueued) as f64 * self.unit(batch_kind);
                 s.unassigned += w;
-                let limit = if b.input.len() > 1 {
+                let limit = if b.input.is_ordered() {
+                    (b.cursor..enqueued)
+                        .map(|idx| {
+                            b.input
+                                .ordered_spec(idx)
+                                .map_or(1, |spec| spec.max_parallelism.max(1))
+                        })
+                        .sum::<usize>()
+                } else if b.input.len() > 1 {
                     enqueued - b.cursor
                 } else {
                     b.input.work_units
                 };
-                s.work.push(slice(w, b.input.max_parallelism.min(limit), 0));
+                s.work.push(slice(
+                    w,
+                    if b.input.is_ordered() {
+                        limit.max(1)
+                    } else {
+                        b.input.max_parallelism.min(limit)
+                    },
+                    0,
+                ));
             }
             for c in &b.retries {
                 s.unassigned += c.estimate;

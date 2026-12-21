@@ -9,14 +9,18 @@ pub use preprocess::{
 };
 
 pub use engine::{
-    CombineFoldProgress, CombineProgressEvent, ScratchAdmission, ScratchLease, ScratchVolumeStats,
-    combine_scratch_required_bytes, compute_factor_signals, compute_factor_signals_cancellable,
-    default_scratch_dir, estimate_combine_window_bytes, predict_combo_signals,
-    predict_combo_signals_cancellable, predict_combo_signals_with_threads, predict_on_view,
-    predict_on_view_with_progress, predict_on_view_with_runtime, probe_scratch_volume, run_combine,
-    run_combine_with_hooks, run_combine_with_lease, run_combine_with_lease_and_scratch,
-    run_combine_with_library, run_combine_with_progress, run_combine_with_runtime,
-    run_time_series_combine, scratch_reserve_bytes, select_fold_index, signal_matrix,
+    CombineFoldProgress, CombinePrepareInfo, CombineProgressEvent, CombineRuntimeOptions,
+    CombineShardFinalInput, CombineShardResult, ScratchAdmission, ScratchLease, ScratchVolumeStats,
+    adaptive_combine_memory_limit_bytes, combine_scratch_required_bytes, compute_factor_signals,
+    compute_factor_signals_cancellable, decode_signals_blob, default_scratch_dir,
+    detect_physical_cores, encode_signals_blob, estimate_combine_window_bytes,
+    finalize_combine_shards, predict_combo_signals, predict_combo_signals_cancellable,
+    predict_combo_signals_with_threads, predict_on_view, predict_on_view_with_progress,
+    predict_on_view_with_runtime, prepare_combine_schedule, probe_scratch_volume, run_combine,
+    run_combine_shard_with_options, run_combine_with_hooks, run_combine_with_lease,
+    run_combine_with_lease_and_scratch, run_combine_with_library, run_combine_with_options,
+    run_combine_with_progress, run_combine_with_runtime, run_time_series_combine,
+    scratch_reserve_bytes, select_fold_index, signal_matrix,
 };
 pub use qsuite_factor_types::combine::*;
 

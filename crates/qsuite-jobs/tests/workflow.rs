@@ -2117,6 +2117,32 @@ async fn combine_spill_failure_before_first_fold_reaches_only_the_owning_study()
     let (stop, task) = scheduler(&manager);
     let mut ws = seed_worker(&manager).await;
     let MasterToWorker::Request {
+        req_id: prep_req_id,
+        payload: ComputeRequest::PrepareCombine(prep),
+        ..
+    } = seed_message(&mut ws).await
+    else {
+        panic!("expected a combine prepare request");
+    };
+    let prep_reply = WorkerToMaster::Response {
+        req_id: prep_req_id,
+        result: Ok(qsuite_worker_proto::ComputeResponse::CombinePrepared(
+            qsuite_worker_proto::PrepareCombineOutput {
+                panel_scope: "test".into(),
+                resolved_start: prep.segment_start,
+                resolved_end: prep.segment_end.unwrap_or(prep.segment_start),
+                obs_days: 1,
+                total_folds: 1,
+                securities_count: 1,
+            },
+        )),
+        stats: Default::default(),
+        telemetry: Default::default(),
+    };
+    ws.send(WsMessage::Binary(prep_reply.encode().unwrap()))
+        .await
+        .unwrap();
+    let MasterToWorker::Request {
         req_id,
         payload: ComputeRequest::RunCombine(_),
         ..

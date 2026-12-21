@@ -505,6 +505,8 @@ impl Worker {
         {
             let mut warm = self.warm.lock().unwrap();
             let scope = match &result {
+                Ok(ComputeResponse::CombinePrepared(out)) => Some(&out.panel_scope),
+                Ok(ComputeResponse::CombineShardCompleted(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::CombineCompleted(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::LgbmEvaluated(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::CurationPrepared(out)) => Some(&out.stock_panel_scope),

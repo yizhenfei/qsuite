@@ -656,7 +656,11 @@ fn validate_hello(
             && h.capabilities.compute_kinds.iter().any(|k| {
                 matches!(
                     k,
-                    ComputeKind::RunCombine | ComputeKind::EvalLgbm | ComputeKind::RunCryptoCombine
+                    ComputeKind::PrepareCombine
+                        | ComputeKind::RunCombine
+                        | ComputeKind::FinalizeCombine
+                        | ComputeKind::EvalLgbm
+                        | ComputeKind::RunCryptoCombine
                 )
             }))
     {

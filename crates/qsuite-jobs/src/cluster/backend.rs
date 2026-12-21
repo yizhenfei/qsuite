@@ -1497,6 +1497,10 @@ impl ClusterComputeBackend {
             ComputeResponse::CurationScreened(_) | ComputeResponse::DedupCompleted(_) => {
                 self.dispatch.affinity = Some(id)
             }
+            ComputeResponse::CombinePrepared(v) => self.dispatch.scope.clone_from(&v.panel_scope),
+            ComputeResponse::CombineShardCompleted(v) => {
+                self.dispatch.scope.clone_from(&v.panel_scope)
+            }
             ComputeResponse::CombineCompleted(v) => self.dispatch.scope.clone_from(&v.panel_scope),
             ComputeResponse::LgbmEvaluated(v) => self.dispatch.scope.clone_from(&v.panel_scope),
             ComputeResponse::BacktestCompleted(v) => self.dispatch.scope.clone_from(&v.panel_scope),

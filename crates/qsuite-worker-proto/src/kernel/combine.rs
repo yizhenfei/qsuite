@@ -1,6 +1,8 @@
 use super::*;
 use qsuite_combine::{
-    CombineInputFactor, predict_on_view_with_runtime, run_combine_with_lease_and_scratch,
+    CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput, decode_signals_blob,
+    encode_signals_blob, finalize_combine_shards, predict_on_view_with_runtime,
+    prepare_combine_schedule, run_combine_shard_with_options, run_combine_with_options,
     signal_matrix,
 };
 use qsuite_core::TradeDate;
@@ -28,6 +30,51 @@ fn segment_config(
 }
 
 impl KernelSession<'_> {
+    fn combine_runtime_options(&self) -> CombineRuntimeOptions {
+        match self.combine_memory_limit_bytes {
+            Some(limit) => CombineRuntimeOptions {
+                max_in_memory_bytes: limit,
+                train_memory_budget_bytes: limit,
+            },
+            None => CombineRuntimeOptions::default(),
+        }
+    }
+
+    pub(super) fn prepare_combine(
+        &mut self,
+        req: PrepareCombineRequest,
+        stop: &AtomicBool,
+    ) -> Result<PrepareCombineOutput, ProtoError> {
+        check_stop(stop)?;
+        let eval = segment_config(
+            self.data,
+            req.segment_start,
+            req.segment_end,
+            req.eval_template,
+        )?;
+        let inputs = req
+            .inputs
+            .into_iter()
+            .map(|f| {
+                Ok(CombineInputFactor {
+                    id: f.id,
+                    name: f.name,
+                    spec: FactorSpec::parse_toml(&f.expr_toml)?,
+                })
+            })
+            .collect::<Result<Vec<_>, ProtoError>>()?;
+        let info = prepare_combine_schedule(self.data, &inputs, &eval, &req.combine_config)?;
+        check_stop(stop)?;
+        Ok(PrepareCombineOutput {
+            panel_scope: info.panel_scope,
+            resolved_start: info.resolved_start,
+            resolved_end: info.resolved_end,
+            obs_days: info.obs_days,
+            total_folds: info.total_folds,
+            securities_count: info.securities_count,
+        })
+    }
+
     pub(super) fn run_combine(
         &mut self,
         req: RunCombineRequest,
@@ -52,7 +99,8 @@ impl KernelSession<'_> {
             })
             .collect::<Result<Vec<_>, ProtoError>>()?;
         let scratch_ref = self.scratch.as_deref();
-        let (panel_scope, mut report) = run_combine_with_lease_and_scratch(
+        let options = self.combine_runtime_options();
+        let (panel_scope, mut report) = run_combine_with_options(
             self.data,
             &inputs,
             &eval,
@@ -87,6 +135,208 @@ impl KernelSession<'_> {
                 }
             }),
             scratch_ref,
+            options,
+        )?;
+        check_stop(stop)?;
+        let fold_models = std::mem::take(&mut report.fold_models);
+        let fold_summaries = fold_models
+            .iter()
+            .map(|m| qsuite_factor_types::combine::LgbmFoldMeta {
+                fold_index: m.fold_index,
+                pred_start: m.pred_start,
+                pred_end: m.pred_end,
+                best_iteration: m.best_iteration,
+            })
+            .collect();
+        let blobs = qsuite_factor_types::combine::encode_fold_models_blob(&fold_models)
+            .map_err(|e| ProtoError::Parse(e.to_string()))?;
+        let model_sha256 = sha256_hex(&blobs);
+        let model_blob = BlobRef {
+            offset: 0,
+            len: u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?,
+        };
+        Ok(RunCombineOutput {
+            panel_scope,
+            report,
+            fold_summaries,
+            model_sha256,
+            model_blob,
+            blobs,
+        })
+    }
+
+    pub(super) fn run_combine_shard(
+        &mut self,
+        req: RunCombineShardRequest,
+        stop: &AtomicBool,
+        mut progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<RunCombineShardOutput, ProtoError> {
+        let eval = segment_config(
+            self.data,
+            req.segment_start,
+            req.segment_end,
+            req.eval_template,
+        )?;
+        let inputs = req
+            .inputs
+            .into_iter()
+            .map(|f| {
+                Ok(CombineInputFactor {
+                    id: f.id,
+                    name: f.name,
+                    spec: FactorSpec::parse_toml(&f.expr_toml)?,
+                })
+            })
+            .collect::<Result<Vec<_>, ProtoError>>()?;
+        let scratch_ref = self.scratch.as_deref();
+        let options = self.combine_runtime_options();
+        let shard = run_combine_shard_with_options(
+            self.data,
+            &inputs,
+            &eval,
+            &req.combine_config,
+            self.lgbm_library_path,
+            req.fold_start..req.fold_end,
+            || {
+                let lease = self
+                    .broker
+                    .map(|b| b.lease_external(self.pool.num_threads(), stop))
+                    .transpose()
+                    .map_err(|_| qsuite_combine::CombineError::Cancelled)?;
+                let threads = lease.as_ref().map_or_else(
+                    || self.pool.effective_threads(),
+                    ExternalThreadLease::threads,
+                );
+                Ok((Some(threads), lease))
+            },
+            || stop.load(Ordering::Acquire),
+            Some(&mut |event| {
+                if let Some(callback) = &mut progress {
+                    #[allow(clippy::float_arithmetic, reason = "progress fraction ratio")]
+                    let fraction = (event.total_folds > 0).then(|| {
+                        (event.done_folds as f64 / event.total_folds as f64).clamp(0.0, 1.0)
+                    });
+                    callback(KernelProgress {
+                        stage: None,
+                        done: event.done_folds,
+                        total: event.total_folds,
+                        line: event.line,
+                        fraction,
+                    });
+                }
+            }),
+            scratch_ref,
+            options,
+        )?;
+        check_stop(stop)?;
+        let fold_summaries = shard
+            .fold_models
+            .iter()
+            .map(|m| qsuite_factor_types::combine::LgbmFoldMeta {
+                fold_index: m.fold_index,
+                pred_start: m.pred_start,
+                pred_end: m.pred_end,
+                best_iteration: m.best_iteration,
+            })
+            .collect();
+        let model_bytes = qsuite_factor_types::combine::encode_fold_models_blob(&shard.fold_models)
+            .map_err(|e| ProtoError::Parse(e.to_string()))?;
+        let signal_bytes = encode_signals_blob(&shard.oos_raw_signals)
+            .map_err(|e| ProtoError::Parse(e.to_string()))?;
+        let model_sha256 = sha256_hex(&model_bytes);
+        let signal_sha256 = sha256_hex(&signal_bytes);
+        let model_len = u32::try_from(model_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+        let signal_offset = u32::try_from(model_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+        let signal_len = u32::try_from(signal_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+        let mut blobs = Vec::with_capacity(model_bytes.len().saturating_add(signal_bytes.len()));
+        blobs.extend_from_slice(&model_bytes);
+        blobs.extend_from_slice(&signal_bytes);
+        Ok(RunCombineShardOutput {
+            panel_scope: shard.panel_scope,
+            fold_start: shard.fold_start,
+            fold_end: shard.fold_end,
+            oos_row_start: shard.oos_row_start,
+            oos_row_end: shard.oos_row_end,
+            securities_count: shard.securities_count,
+            factors: shard.factors,
+            folds: shard.folds,
+            fold_summaries,
+            per_fold_gain: shard.per_fold_gain,
+            per_fold_split: shard.per_fold_split,
+            model_sha256,
+            model_blob: BlobRef {
+                offset: 0,
+                len: model_len,
+            },
+            signal_sha256,
+            signal_blob: BlobRef {
+                offset: signal_offset,
+                len: signal_len,
+            },
+            blobs,
+        })
+    }
+
+    pub(super) fn finalize_combine(
+        &mut self,
+        req: FinalizeCombineRequest,
+        stop: &AtomicBool,
+    ) -> Result<RunCombineOutput, ProtoError> {
+        check_stop(stop)?;
+        let eval = segment_config(
+            self.data,
+            req.segment_start,
+            req.segment_end,
+            req.eval_template,
+        )?;
+        let inputs = req
+            .inputs
+            .into_iter()
+            .map(|f| {
+                Ok(CombineInputFactor {
+                    id: f.id,
+                    name: f.name,
+                    spec: FactorSpec::parse_toml(&f.expr_toml)?,
+                })
+            })
+            .collect::<Result<Vec<_>, ProtoError>>()?;
+        let mut decoded_shards = Vec::with_capacity(req.shards.len());
+        for part in req.shards {
+            check_stop(stop)?;
+            let model_bytes = part.model_blob.bytes(&req.blobs)?;
+            verify_blob_sha256(model_bytes, &part.model_sha256)?;
+            let fold_models = qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
+                .map_err(|e| ProtoError::Parse(e.to_string()))?;
+            let signal_bytes = part.signal_blob.bytes(&req.blobs)?;
+            verify_blob_sha256(signal_bytes, &part.signal_sha256)?;
+            let expected_len = part
+                .oos_row_end
+                .checked_sub(part.oos_row_start)
+                .and_then(|rows| rows.checked_mul(part.securities_count))
+                .ok_or(ProtoError::Invalid("shard signal dimensions overflow"))?;
+            let oos_raw_signals = decode_signals_blob(signal_bytes, expected_len)
+                .map_err(|e| ProtoError::Parse(e.to_string()))?;
+            decoded_shards.push(CombineShardFinalInput {
+                fold_start: part.fold_start,
+                fold_end: part.fold_end,
+                oos_row_start: part.oos_row_start,
+                oos_row_end: part.oos_row_end,
+                securities_count: part.securities_count,
+                folds: part.folds,
+                fold_models,
+                per_fold_gain: part.per_fold_gain,
+                per_fold_split: part.per_fold_split,
+                oos_raw_signals,
+            });
+        }
+        let (panel_scope, mut report) = finalize_combine_shards(
+            self.data,
+            &inputs,
+            &eval,
+            &req.combine_config,
+            req.factors,
+            decoded_shards,
+            || stop.load(Ordering::Acquire),
         )?;
         check_stop(stop)?;
         let fold_models = std::mem::take(&mut report.fold_models);

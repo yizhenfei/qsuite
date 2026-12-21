@@ -649,8 +649,17 @@ impl ComputeKernel {
             None,
         )
     }
+    #[cfg(test)]
     fn estimate_private_bytes(&self, request: &ComputeRequest) -> Result<u64, ProtoError> {
+        self.estimate_private_bytes_for_limit(request, 0)
+    }
+    fn estimate_private_bytes_for_limit(
+        &self,
+        request: &ComputeRequest,
+        safe_limit_bytes: u64,
+    ) -> Result<u64, ProtoError> {
         const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
+        let combine_cap = adaptive_combine_memory_limit_bytes(safe_limit_bytes) as u64;
         let trading_days =
             |start: qsuite_core::TradeDate, end: Option<qsuite_core::TradeDate>| -> u64 {
                 let end_naive = end
@@ -675,6 +684,8 @@ impl ComputeKernel {
                 estimate_eval_gru_private_bytes(r, days, sec, self.pool.num_threads())?
             }
             ComputeRequest::RunCryptoBacktest(r) => r.blobs.len() as u64,
+            ComputeRequest::PrepareCombine(_) => 0,
+            ComputeRequest::FinalizeCombine(r) => (r.blobs.len() as u64).saturating_mul(4),
             ComputeRequest::RunCombine(r) => {
                 let days = trading_days(r.segment_start, r.segment_end)
                     .saturating_add(r.combine_config.required_history_days() as u64);
@@ -683,15 +694,36 @@ impl ComputeKernel {
                     .saturating_mul(sec)
                     .saturating_mul(features)
                     .saturating_mul(4)
-                    .min(SPILL_CAP_BYTES);
+                    .min(combine_cap);
                 let lgbm_train = (r.combine_config.train_window as u64)
                     .saturating_mul(sec)
                     .saturating_mul(features)
                     .saturating_mul(4)
-                    .min(SPILL_CAP_BYTES);
+                    .min(combine_cap);
                 grid.saturating_add(lgbm_train).saturating_add(sample_bytes(
                     r.combine_config.sample_filter.is_some(),
                     days,
+                    sec,
+                ))
+            }
+            ComputeRequest::RunCombineShard(r) => {
+                let shard_days = (r.fold_end.saturating_sub(r.fold_start).max(1) as u64)
+                    .saturating_mul(r.combine_config.retrain_every.max(1) as u64)
+                    .saturating_add(r.combine_config.required_history_days() as u64);
+                let features = r.inputs.len().max(1) as u64;
+                let grid = shard_days
+                    .saturating_mul(sec)
+                    .saturating_mul(features)
+                    .saturating_mul(4)
+                    .min(combine_cap);
+                let lgbm_train = (r.combine_config.train_window as u64)
+                    .saturating_mul(sec)
+                    .saturating_mul(features)
+                    .saturating_mul(4)
+                    .min(combine_cap);
+                grid.saturating_add(lgbm_train).saturating_add(sample_bytes(
+                    r.combine_config.sample_filter.is_some(),
+                    shard_days,
                     sec,
                 ))
             }
@@ -758,7 +790,10 @@ impl ComputeKernel {
             manifest,
         } = context;
         let admission = guard.enter(req_id, stop.clone(), drain, manifest);
-        let _combine_slot = if matches!(request, ComputeRequest::RunCombine(_)) {
+        let _combine_slot = if matches!(
+            request,
+            ComputeRequest::RunCombine(_) | ComputeRequest::RunCombineShard(_)
+        ) {
             Some(
                 guard
                     .try_acquire_combine_slot()
@@ -767,7 +802,7 @@ impl ComputeKernel {
         } else {
             None
         };
-        let bytes = self.estimate_private_bytes(&request)?;
+        let bytes = self.estimate_private_bytes_for_limit(&request, guard.safe_limit_bytes())?;
         let held = admission.reserve_entry(bytes);
         stats.memory_wait_ms = admission.wait.lock().unwrap().as_millis() as u64;
         let _private = held?;
@@ -833,6 +868,9 @@ impl ComputeKernel {
         let scratch = admission
             .as_ref()
             .map(|a| a.guard().scratch_admission() as Arc<dyn qsuite_combine::ScratchAdmission>);
+        let combine_memory_limit_bytes = admission
+            .as_ref()
+            .map(|a| adaptive_combine_memory_limit_bytes(a.guard().safe_limit_bytes()));
         let mut session = KernelSession {
             lgbm_library_path: self.lgbm_library_path.as_deref(),
             crypto_store: self.crypto_store.as_ref(),
@@ -843,6 +881,7 @@ impl ComputeKernel {
             stash: &self.stash,
             curation: &self.curation,
             scratch,
+            combine_memory_limit_bytes,
         };
         let release = should_release_idle_data(&request);
         let is_curate_inspect = matches!(request, ComputeRequest::CurateInspect(_));
@@ -968,6 +1007,8 @@ fn should_release_idle_data(request: &ComputeRequest) -> bool {
         request,
         ComputeRequest::FinalizeRound(_)
             | ComputeRequest::RunCombine(_)
+            | ComputeRequest::RunCombineShard(_)
+            | ComputeRequest::FinalizeCombine(_)
             | ComputeRequest::EvalLgbm(_)
             | ComputeRequest::EvalSingleFactor(_)
             | ComputeRequest::RunGruTrain(_)
@@ -1008,6 +1049,7 @@ pub struct KernelSession<'a> {
     pub stash: &'a EphemeralPanelStash,
     pub curation: &'a CurationRepCache,
     pub scratch: Option<Arc<dyn qsuite_combine::ScratchAdmission>>,
+    pub combine_memory_limit_bytes: Option<usize>,
 }
 fn check_stop(stop: &AtomicBool) -> Result<(), ProtoError> {
     if stop.load(Ordering::Relaxed) {
@@ -1152,6 +1194,7 @@ impl KernelSession<'_> {
             stash: &EphemeralPanelStash::new(LIMIT, Duration::from_secs(180)),
             curation: &CurationRepCache::default(),
             scratch: None,
+            combine_memory_limit_bytes: None,
         })
     }
 
@@ -1177,8 +1220,17 @@ impl KernelSession<'_> {
                 RunGruTrain(Box::new(self.run_gru_train(req, stop, on_progress)?))
             }
             ComputeRequest::EvalGru(req) => EvalGru(Box::new(self.eval_gru(req, stop)?)),
+            ComputeRequest::PrepareCombine(req) => {
+                CombinePrepared(self.prepare_combine(req, stop)?)
+            }
             ComputeRequest::RunCombine(req) => {
                 CombineCompleted(Box::new(self.run_combine(req, stop, on_progress)?))
+            }
+            ComputeRequest::RunCombineShard(req) => {
+                CombineShardCompleted(Box::new(self.run_combine_shard(req, stop, on_progress)?))
+            }
+            ComputeRequest::FinalizeCombine(req) => {
+                CombineCompleted(Box::new(self.finalize_combine(req, stop)?))
             }
             ComputeRequest::EvalSingleFactor(req) => {
                 let _lease = self.lease_external(1, stop)?;

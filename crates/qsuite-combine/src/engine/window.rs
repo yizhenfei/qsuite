@@ -151,15 +151,61 @@ impl<'a> Features<'a> {
         threads: usize,
         pool: Option<&'a SamplePool>,
     ) -> Result<Self, CombineError> {
+        Self::new_for_range(
+            panel,
+            mask,
+            origin,
+            checked,
+            mode,
+            threads,
+            pool,
+            0,
+            None,
+            &|| false,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_for_range(
+        panel: &'a MarketPanel,
+        mask: &'a UniverseMask,
+        origin: usize,
+        checked: &[CheckedFactor],
+        mode: FeaturePreprocess,
+        threads: usize,
+        pool: Option<&'a SamplePool>,
+        start_row: usize,
+        override_start_row: Option<usize>,
+        stopped: &(impl Fn() -> bool + Sync),
+    ) -> Result<Self, CombineError> {
+        let clamped_threads = threads.clamp(1, MAX_FEATURE_THREADS);
+        let oos_start = panel.eval_start_idx.saturating_sub(origin);
+        let target_abs = origin + start_row;
+        let override_target_abs = origin + override_start_row.unwrap_or(oos_start).max(oos_start);
         let mut streams = Vec::with_capacity(checked.len());
         let mut overrides = Vec::new();
         for (i, factor) in checked.iter().enumerate() {
-            let stream = FactorStream::new(factor, panel, mask, origin)?;
-            if origin < panel.eval_start_idx && stream.depends_on_start() {
-                overrides.push((
-                    i,
-                    FactorStream::new(factor, panel, mask, panel.eval_start_idx)?,
-                ));
+            check_stop(stopped)?;
+            let mut stream = FactorStream::new(factor, panel, mask, origin)?;
+            let depends = stream.depends_on_start();
+            if depends {
+                if start_row > 0 {
+                    fast_forward_stream(&mut stream, origin, target_abs, stopped)?;
+                }
+                if origin < panel.eval_start_idx {
+                    let mut ov = FactorStream::new(factor, panel, mask, panel.eval_start_idx)?;
+                    if override_target_abs > panel.eval_start_idx {
+                        fast_forward_stream(
+                            &mut ov,
+                            panel.eval_start_idx,
+                            override_target_abs,
+                            stopped,
+                        )?;
+                    }
+                    overrides.push((i, ov));
+                }
+            } else if start_row > 0 {
+                stream = FactorStream::new(factor, panel, mask, target_abs)?;
             }
             streams.push(stream);
         }
@@ -168,13 +214,13 @@ impl<'a> Features<'a> {
             reference: pool
                 .filter(|p| p.policy.rank_within_filtered)
                 .map(|p| &p.members[origin * panel.securities.len()..]),
-            next: 0,
+            next: start_row,
             origin,
-            oos_start: panel.eval_start_idx - origin,
+            oos_start,
             streams,
             overrides,
             mode,
-            threads: threads.clamp(1, MAX_FEATURE_THREADS),
+            threads: clamped_threads,
         })
     }
 
@@ -197,8 +243,28 @@ impl<'a> Features<'a> {
     pub fn advance(
         &mut self,
         limit: usize,
+        cache: Option<&mut TrainingWindow>,
+        stopped: &(impl Fn() -> bool + Sync + ?Sized),
+    ) -> Result<FeatureBlock, CombineError> {
+        self.advance_inner(limit, cache, true, stopped)
+    }
+
+    pub fn advance_window_only(
+        &mut self,
+        limit: usize,
+        cache: Option<&mut TrainingWindow>,
+        stopped: &(impl Fn() -> bool + Sync + ?Sized),
+    ) -> Result<(), CombineError> {
+        let _ = self.advance_inner(limit, cache, false, stopped)?;
+        Ok(())
+    }
+
+    fn advance_inner(
+        &mut self,
+        limit: usize,
         mut cache: Option<&mut TrainingWindow>,
-        stopped: &(impl Fn() -> bool + Sync),
+        want_predictions: bool,
+        stopped: &(impl Fn() -> bool + Sync + ?Sized),
     ) -> Result<FeatureBlock, CombineError> {
         check_stop(stopped)?;
         if limit <= self.next || limit > self.layout.rows {
@@ -207,7 +273,7 @@ impl<'a> Features<'a> {
         let end = self.block_end(limit);
         let rows = self.next..end;
         let samples = self.layout.samples(rows.clone());
-        let predicting = rows.start >= self.oos_start;
+        let predicting = want_predictions && rows.start >= self.oos_start;
         if predicting && cache.as_ref().is_none_or(|c| c.finished()) {
             for (index, stream) in self.overrides.drain(..) {
                 self.streams[index] = stream;
@@ -249,6 +315,21 @@ impl<'a> Features<'a> {
         self.next = end;
         Ok(block)
     }
+}
+
+fn fast_forward_stream(
+    stream: &mut FactorStream<'_>,
+    mut cur: usize,
+    target: usize,
+    stopped: &(impl Fn() -> bool + Sync),
+) -> Result<(), CombineError> {
+    while cur < target {
+        check_stop(stopped)?;
+        let end = cur.saturating_add(MAX_BLOCK_DAYS).min(target);
+        let _ = stream.advance(end)?;
+        cur = end;
+    }
+    Ok(())
 }
 
 enum Storage<F> {
@@ -399,7 +480,7 @@ impl<F: WindowFile> TrainingWindow<F> {
     fn append(
         &mut self,
         block: &FeatureBlock,
-        stopped: &impl Fn() -> bool,
+        stopped: &(impl Fn() -> bool + ?Sized),
     ) -> Result<(), CombineError> {
         let end = self.offsets[block.rows.end];
         debug_assert_eq!(self.written, self.offsets[block.rows.start]);
@@ -444,7 +525,7 @@ impl<F: WindowFile> TrainingWindow<F> {
         fold: usize,
         stage: &str,
         need_groups: bool,
-        stopped: &impl Fn() -> bool,
+        stopped: &(impl Fn() -> bool + ?Sized),
     ) -> Result<(Vec<f32>, Vec<f32>, Option<Vec<f32>>, Option<Vec<i32>>), CombineError> {
         let range = self.offsets[rows.start]..self.offsets[rows.end];
         if range.is_empty() {
