@@ -568,7 +568,8 @@ if [[ "${BUILD_ONLY}" -ne 1 ]]; then
   else
     TARGET_SHA="$(git rev-parse --verify origin/main)" || fail "无法解析 origin/main"
   fi
-  if ! git rev-list --first-parent origin/main | grep -Fxq "${TARGET_SHA}"; then
+  first_parent_list="$(git rev-list --first-parent origin/main)"
+  if ! grep -Fxq "${TARGET_SHA}" <<< "${first_parent_list}"; then
     fail "目标提交 ${TARGET_SHA} 不在 origin/main 的 --first-parent 主线链上（禁止发布分支中间提交或未合并提交）"
   fi
   LOCAL_HEAD="$(git rev-parse HEAD)"
