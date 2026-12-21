@@ -591,6 +591,26 @@ async fn fatal_errors_stop_fallback_and_disk_retry_stays_on_candidate() {
     s.supply(200);
     let failed = s.wait(|v| v.last_error.is_some()).await;
     assert!(failed.last_error.unwrap().contains("NotEnoughBalance"));
+    let (alert_status, alert_detail): (String, Option<String>) = s
+        .manager
+        .store()
+        .pool()
+        .read()
+        .query_row(
+            "SELECT status, detail_json FROM system_alerts WHERE target_kind='autoscaler' AND target_id='aliyun' AND alert_reason='cloud_op_failed' ORDER BY alert_id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(alert_status, "active");
+    let detail_json: serde_json::Value =
+        serde_json::from_str(alert_detail.as_deref().unwrap()).unwrap();
+    assert!(
+        detail_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("InvalidAccountStatus.NotEnoughBalance")
+    );
     {
         let mut ecs = mock.lock().unwrap();
         assert_eq!(ecs.launches.len(), 1);
@@ -606,6 +626,18 @@ async fn fatal_errors_stop_fallback_and_disk_retry_stays_on_candidate() {
         .unwrap();
     s.wait(|v| v.instances.len() == 1 && v.last_error.is_none())
         .await;
+    let resolved_status: String = s
+        .manager
+        .store()
+        .pool()
+        .read()
+        .query_row(
+            "SELECT status FROM system_alerts WHERE target_kind='autoscaler' AND target_id='aliyun' AND alert_reason='cloud_op_failed' ORDER BY alert_id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resolved_status, "resolved");
     s.finish().await;
     let ecs = mock.lock().unwrap();
     assert_eq!(ecs.launches.len(), 3);
