@@ -75,6 +75,7 @@ fn result() -> BacktestRunInput {
         total_dividend_tax: Decimal::ZERO,
         total_slippage_cost: Decimal::ZERO,
         reject_stats: Default::default(),
+        notices: Vec::new(),
         yearly: Vec::new(),
     };
     let equity_curve = vec![

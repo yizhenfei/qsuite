@@ -248,9 +248,9 @@ impl JobManager {
             qsuite_store::safe_haven::request(&request.params)
                 .map_err(|e| JobsError::Invalid(e.into()))?
         } else {
-            None
+            Vec::new()
         };
-        if count.is_none() && requested.is_none() {
+        if count.is_none() && requested.is_empty() {
             return Ok(vec![request]);
         };
         let segment = study
@@ -269,7 +269,7 @@ impl JobManager {
         let calendar = store
             .read_trading_calendar()
             .map_err(|e| JobsError::External(e.to_string()))?;
-        let catalog = if requested.is_some() {
+        let catalog = if !requested.is_empty() {
             Some(
                 store
                     .read_manifest()
@@ -289,21 +289,37 @@ impl JobManager {
             .map(date)
             .transpose()?
             .unwrap_or(calendar.last());
-        if let (Some(id), Some(catalog)) = (requested, catalog) {
-            let days = calendar.dates();
-            let a = days.partition_point(|&d| d < start);
-            let b = days.partition_point(|&d| d <= end);
-            if end > calendar.last() || a >= b || !catalog.covers(id, days[a], days[b - 1]) {
-                return Err(JobsError::Invalid(format!(
-                    "safe_haven_etf {id} 未覆盖所选回测区间"
-                )));
+        let days = calendar.dates();
+        let validate_safe_haven = |w_start: TradeDate, w_end: TradeDate| -> Result<()> {
+            if let Some(catalog) = catalog.as_ref() {
+                let a = days.partition_point(|&d| d < w_start);
+                let b = days.partition_point(|&d| d <= w_end);
+                for &id in &requested {
+                    if w_end > calendar.last()
+                        || a >= b
+                        || catalog.resolve_window(id, &days[a..b]).is_none()
+                    {
+                        return Err(JobsError::Invalid(format!(
+                            "safe_haven_etf {id} 未覆盖所选回测区间"
+                        )));
+                    }
+                }
             }
+            Ok(())
+        };
+        if !requested.is_empty() {
             request.safe_haven_manifest = Some(manifest_id.clone());
         }
         let Some(count) = count else {
+            validate_safe_haven(start, end)?;
             return Ok(vec![request]);
         };
-        let windows = phase_windows(calendar.dates(), start, end, count)?;
+        let windows = phase_windows(days, start, end, count)?;
+        if !requested.is_empty() {
+            for &(a, b) in &windows {
+                validate_safe_haven(a, b)?;
+            }
+        }
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|e| JobsError::External(e.to_string()))?;
         let group_id = format!("{:032x}", u128::from_be_bytes(bytes));

@@ -370,6 +370,8 @@ async fn strategy_workbench() {
     let body = |name: &str| json!({"name":name,"strategy_id":strategy,"factor_bindings":[binding]});
     for invalid in [
         json!({"strategy_id":strategy,"factor_bindings":[binding],"params":{"safe_haven_etf":"511260.SH"}}),
+        json!({"strategy_id":strategy,"factor_bindings":[binding],"params":{"safe_haven_etf":"511260.SH,511260.SH"}}),
+        json!({"strategy_id":strategy,"factor_bindings":[binding],"params":{"safe_haven_etf":"511260.SH,511990.SH"}}),
         json!({"strategy_id":strategy,"factor_bindings":[binding],"safe_haven_guard":true}),
         json!({"strategy_id":strategy,"factor_bindings":[binding],"safe_haven_manifest":"forged"}),
         json!({"strategy_id":strategy,"factor_bindings":[binding],"end_date":dates[93].to_string(),"params":{"safe_haven_etf":"511880.SH"}}),

@@ -437,9 +437,15 @@ enum BenchmarkPrior {
     Security(Symbol, TradeDate, Decimal),
 }
 
+struct AllowedSafeHaven {
+    symbol: Symbol,
+    active_from: TradeDate,
+}
+
 struct StockAccess {
     candidates: [Symbol; qsuite_store::safe_haven::SYMBOLS.len()],
-    allowed: Option<Symbol>,
+    allowed: Vec<AllowedSafeHaven>,
+    notices: Vec<String>,
 }
 
 pub struct MarketView {
@@ -536,19 +542,46 @@ impl MarketView {
     ) -> Result<Self, BacktestError> {
         let requested = qsuite_store::safe_haven::request(params)
             .map_err(|e| BacktestError::InvalidConfig(e.into()))?;
-        if let Some(id) = requested {
+        let mut allowed = Vec::with_capacity(requested.len());
+        let mut notices = Vec::new();
+        if !requested.is_empty() {
             let catalog = store.read_manifest()?.safe_haven_catalog();
             let days = self.trading_days();
-            if manifest_digest(store)? != self.base.manifest_id()
-                || !catalog.covers(id, days[0], self.range_last())
-                || self.base.security(symbol(id)).is_none_or(|sec| {
-                    days.iter()
-                        .any(|&d| !listed_on(&sec.info, d) || sec.row_on(d).is_none())
-                })
-            {
-                return Err(BacktestError::InvalidConfig(format!(
-                    "unverified ETF coverage for {id}"
-                )));
+            if manifest_digest(store)? != self.base.manifest_id() {
+                return Err(BacktestError::InvalidConfig(
+                    "market manifest changed while resolving safe-haven ETF coverage".into(),
+                ));
+            }
+            for id in requested {
+                let coverage = catalog.resolve_window(id, days).ok_or_else(|| {
+                    BacktestError::InvalidConfig(format!("unverified ETF coverage for {id}"))
+                })?;
+                let active_from = coverage.active_from();
+                let sym = symbol(id);
+                let active_days = days.iter().copied().filter(|&d| d >= active_from);
+                let mut missing = false;
+                if let Some(sec) = self.base.security(sym) {
+                    for d in active_days {
+                        if !listed_on(&sec.info, d) || sec.row_on(d).is_none() {
+                            missing = true;
+                            break;
+                        }
+                    }
+                } else if active_from <= self.range_last() {
+                    missing = true;
+                }
+                if missing {
+                    return Err(BacktestError::InvalidConfig(format!(
+                        "unverified ETF coverage for {id}"
+                    )));
+                }
+                if let Some(notice) = coverage.notice(id) {
+                    notices.push(notice);
+                }
+                allowed.push(AllowedSafeHaven {
+                    symbol: sym,
+                    active_from,
+                });
             }
         }
         if self.stock_access.is_some() || self.phase != TradingPhase::Init {
@@ -560,33 +593,43 @@ impl MarketView {
         self.stock_access = Some(StockAccess {
             candidates: qsuite_store::safe_haven::SYMBOLS
                 .map(|code| symbol(code.parse().expect("known ETF"))),
-            allowed: requested.map(symbol),
+            allowed,
+            notices,
         });
         Ok(self)
     }
 
-    fn accessible(&self, sym: Symbol) -> bool {
+    pub fn safe_haven_notices(&self) -> &[String] {
         self.stock_access
             .as_ref()
-            .is_none_or(|access| access.allowed == Some(sym) || !access.candidates.contains(&sym))
+            .map_or(&[], |access| access.notices.as_slice())
+    }
+
+    fn accessible_on(&self, sym: Symbol, date: TradeDate) -> bool {
+        self.stock_access.as_ref().is_none_or(|access| {
+            !access.candidates.contains(&sym)
+                || access
+                    .allowed
+                    .iter()
+                    .any(|entry| entry.symbol == sym && date >= entry.active_from)
+        })
     }
 
     pub(crate) fn is_safe_haven(&self, sym: Symbol) -> bool {
         self.stock_access
             .as_ref()
-            .is_some_and(|access| access.allowed == Some(sym))
+            .is_some_and(|access| access.allowed.iter().any(|entry| entry.symbol == sym))
     }
 
     fn history_start(&self, sym: Symbol) -> TradeDate {
-        if self.is_safe_haven(sym) {
-            self.trading_days()[0]
-        } else {
-            self.window_first
-        }
+        self.stock_access
+            .as_ref()
+            .and_then(|access| access.allowed.iter().find(|entry| entry.symbol == sym))
+            .map_or(self.window_first, |entry| entry.active_from)
     }
 
     fn visible_security(&self, sym: Symbol) -> Option<&SecurityBase> {
-        if !self.accessible(sym) {
+        if !self.accessible_on(sym, self.date()) {
             return None;
         }
         self.base.security(sym)
@@ -857,7 +900,7 @@ impl MarketView {
                     .filter_map(|&(sym, ref sec)| {
                         let mask = security_type(sec.info.security_type) as u8;
                         if sec.info.security_type == core::SecurityType::Index
-                            || !self.accessible(sym)
+                            || !self.accessible_on(sym, date)
                             || filter.security_type_mask & mask == 0
                             || !listed_on(&sec.info, date)
                             || date.days_since_epoch() - sec.info.list_date.days_since_epoch()
@@ -906,7 +949,7 @@ impl MarketView {
                 .iter()
                 .filter(|row| row.is_active_on(self.date()))
                 .map(|row| symbol(row.security_id))
-                .filter(|&sym| self.accessible(sym))
+                .filter(|&sym| self.accessible_on(sym, self.date()))
                 .collect();
             members.sort_unstable();
             members.dedup();
@@ -965,7 +1008,7 @@ impl MarketView {
     }
 
     pub fn history(&self, sym: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar] {
-        if !self.accessible(sym) {
+        if !self.accessible_on(sym, self.date()) {
             return &[];
         }
         let Some(sec_idx) = self.base.security_index(sym) else {
