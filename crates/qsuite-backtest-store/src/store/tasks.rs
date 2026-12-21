@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 
 const SELECT: &str = "SELECT
-    t.task_id, t.study_id, t.segment_seq, t.name, t.strategy_id, t.strategy_build_id,
+    t.task_id, t.study_id, t.segment_seq, t.source_run_id, t.name, t.strategy_id, t.strategy_build_id,
     t.request_json, t.run_id,
     CASE tk.status
         WHEN 'pausing' THEN 'running'
@@ -35,6 +35,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<BacktestTaskRecord> {
         id: r.get("task_id")?,
         study_id: r.get("study_id")?,
         segment_seq: r.get("segment_seq")?,
+        source_run_id: r.get("source_run_id").unwrap_or(None),
         name: r.get("name")?,
         strategy_id: r.get("strategy_id")?,
         strategy_name: r.get("strategy_name")?,
@@ -229,26 +230,95 @@ impl BacktestStore {
         request: &BacktestTaskRequest,
         submitted_by: Option<&str>,
     ) -> Result<BacktestTaskRecord> {
-        if request.phase.is_some()
-            && let Some(label) = name
-            && tx.query_row(
+        Self::create_backtest_task_with_source_in(
+            tx,
+            study,
+            segment,
+            None,
+            name,
+            strategy,
+            build,
+            request,
+            submitted_by,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_backtest_task_with_source_in(
+        tx: &rusqlite::Transaction<'_>,
+        study: i64,
+        segment: i32,
+        source_run_id: Option<i64>,
+        name: Option<&str>,
+        strategy: i64,
+        build: i64,
+        request: &BacktestTaskRequest,
+        submitted_by: Option<&str>,
+    ) -> Result<BacktestTaskRecord> {
+        let name_occupied = |candidate: &str| -> rusqlite::Result<bool> {
+            tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM backtest_runs WHERE name=?1)
                  OR EXISTS(
                      SELECT 1 FROM backtest_tasks bt
                      INNER JOIN tasks tk ON tk.task_id = bt.task_id
-                     WHERE bt.name=?1 AND tk.status IN ('queued','running','pausing','paused')
+                     WHERE bt.name=?1 AND tk.status IN ('queued','running','pausing','paused','cancelling')
                  )",
-                [label],
+                [candidate],
                 |row| row.get::<_, bool>(0),
-            )?
-        {
-            return Err(Error::Conflict(format!("相位名称 {label} 已占用")));
+            )
+        };
+        if let Some(src_id) = source_run_id {
+            let duplicated: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM backtest_runs
+                    WHERE study_id=?1 AND segment_seq=?2 AND source_run_id=?3
+                 ) OR EXISTS(
+                    SELECT 1 FROM backtest_tasks bt
+                    INNER JOIN tasks tk ON tk.task_id = bt.task_id
+                    WHERE bt.study_id=?1 AND bt.segment_seq=?2 AND bt.source_run_id=?3
+                      AND tk.status IN ('queued','running','pausing','paused','cancelling')
+                 )",
+                params![study, segment, src_id],
+                |row| row.get(0),
+            )?;
+            if duplicated {
+                return Err(Error::Conflict(format!(
+                    "上游回测 #{src_id} 已在当前样本外段验收或正在运行中"
+                )));
+            }
         }
+        let resolved_name: Option<String> = if let Some(src_id) = source_run_id {
+            match name.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(base) => {
+                    let primary = format!("{base} [样本外]");
+                    if !name_occupied(&primary)? {
+                        Some(primary)
+                    } else {
+                        Some(format!("{base} [样本外 #{study}-{segment}-src{src_id}]"))
+                    }
+                }
+                None => None,
+            }
+        } else {
+            if request.phase.is_some()
+                && let Some(label) = name
+                && name_occupied(label)?
+            {
+                return Err(Error::Conflict(format!("相位名称 {label} 已占用")));
+            }
+            name.map(str::to_owned)
+        };
+        let effective_name = resolved_name.as_deref();
         let stamp = now();
+        let task_title = match (effective_name, source_run_id) {
+            (Some(n), _) => n.to_owned(),
+            (None, Some(src_id)) => format!("样本外重放 #{src_id}"),
+            (None, None) => "回测".to_owned(),
+        };
         let task_id = TaskStore::create_task_with_submitter_in(
             tx,
             TaskKind::Backtest,
-            name.unwrap_or("回测"),
+            &task_title,
             Some(study),
             TaskPriority::Normal,
             None,
@@ -260,18 +330,19 @@ impl BacktestStore {
             params![stamp, task_id],
         )?;
         let sql = "INSERT INTO backtest_tasks (
-                task_id, study_id, segment_seq, name, strategy_id, strategy_build_id, request_json
+                task_id, study_id, segment_seq, source_run_id, name, strategy_id, strategy_build_id, request_json
              )
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
              FROM strategy_builds
-             WHERE strategy_id=?5 AND id=?6";
+             WHERE strategy_id=?6 AND id=?7";
         if tx.execute(
             sql,
             params![
                 task_id,
                 study,
                 segment,
-                name,
+                source_run_id,
+                effective_name,
                 strategy,
                 build,
                 serde_json::to_string(request)?,
@@ -367,7 +438,7 @@ impl BacktestStore {
         let limit_param = params_vec.len();
         let sql = format!(
             "SELECT
-                t.task_id, t.run_id, t.name, s.name AS strategy_name,
+                t.task_id, t.run_id, t.source_run_id, t.name, s.name AS strategy_name,
                 t.strategy_build_id AS build_id,
                 tk.status AS status,
                 tk.stage,
@@ -393,6 +464,7 @@ impl BacktestStore {
                 Ok(BacktestTaskSummary {
                     task_id: r.get("task_id")?,
                     run_id: r.get("run_id")?,
+                    source_run_id: r.get("source_run_id").unwrap_or(None),
                     name: r.get("name")?,
                     strategy_name: r.get("strategy_name")?,
                     build_id: r.get("build_id")?,
@@ -520,6 +592,7 @@ impl BacktestStore {
                 tx,
                 Some(t.study_id),
                 Some(t.segment_seq),
+                t.source_run_id,
                 t.name.as_deref(),
                 plugin_sha256,
                 Some(t.strategy_id),

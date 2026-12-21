@@ -13,6 +13,15 @@ use qsuite_worker_proto::{
 use rusqlite::{OptionalExtension, params};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldoutEvalSubmitResult {
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub segment_eval_task_id: Option<i64>,
+    pub factor_eval_task_ids: Vec<i64>,
+    pub enqueued_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FactorEvalJobRecord {
     pub eval_id: String,
@@ -51,7 +60,7 @@ pub struct FactorEvalOverrides {
     pub z_max: Option<f64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitFactorEval {
     pub backfill: Option<BackfillTarget>,
@@ -675,6 +684,77 @@ impl JobManager {
         input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
         self.submit_factor_eval_for_actor(&TaskActor::Admin, target, input)
+    }
+
+    pub fn submit_holdout_evals_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: &str,
+        role: Option<qsuite_factor_store::StudySignalRole>,
+    ) -> Result<HoldoutEvalSubmitResult> {
+        let store = self.factor_store();
+        let study = store.resolve_study(Some(target))?;
+        if study.status != StudyStatus::Active {
+            return Err(JobsError::Conflict(format!(
+                "study {} is {} and read-only",
+                study.name, study.status
+            )));
+        }
+        let holdout_seq = study
+            .phase_segment_seq(PhaseKind::HoldoutAudit)
+            .ok_or_else(|| JobsError::Invalid("该课题未启用样本外验收环节".into()))?;
+        if study.current_segment_seq != holdout_seq {
+            return Err(JobsError::Conflict("当前课题尚未进入样本外验收阶段".into()));
+        }
+        let include_models =
+            role.is_none() || role == Some(qsuite_factor_store::StudySignalRole::Models);
+        let include_factors =
+            role.is_none() || role == Some(qsuite_factor_store::StudySignalRole::Factors);
+
+        let mut segment_eval_task_id = None;
+        let mut model_enqueued = 0usize;
+        if include_models && study.phase_segment_seq(PhaseKind::FactorCombine).is_some() {
+            let pending_lgbm = store
+                .pending_lgbm_evaluations(study.id, holdout_seq)?
+                .1
+                .len();
+            let pending_gru = store
+                .pending_gru_evaluations(study.id, holdout_seq)?
+                .1
+                .len();
+            let pending_models = pending_lgbm + pending_gru;
+            if let Some(tid) = store.enqueue_study_segment_eval(study.id, holdout_seq)? {
+                segment_eval_task_id = Some(tid);
+                model_enqueued = pending_models;
+                self.wake_tasks();
+            }
+        }
+
+        let mut factor_eval_task_ids = Vec::new();
+        if include_factors {
+            let pending_factors = store.pending_accepted_single_factors(study.id, holdout_seq)?;
+            let study_key = study.id.to_string();
+            for factor in pending_factors {
+                let job = self.submit_factor_eval_for_actor(
+                    actor,
+                    &study_key,
+                    SubmitFactorEval {
+                        factor: factor.id.to_string(),
+                        segment_seq: Some(holdout_seq),
+                        ..SubmitFactorEval::default()
+                    },
+                )?;
+                factor_eval_task_ids.push(job.task_id);
+            }
+        }
+
+        Ok(HoldoutEvalSubmitResult {
+            study_id: study.id,
+            segment_seq: holdout_seq,
+            segment_eval_task_id,
+            enqueued_count: model_enqueued + factor_eval_task_ids.len(),
+            factor_eval_task_ids,
+        })
     }
 
     pub fn submit_factor_eval_for_actor(

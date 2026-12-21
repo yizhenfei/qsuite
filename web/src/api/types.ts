@@ -27,6 +27,7 @@ export type FactorSort =
   | 'created_at'
   | 'updated_at';
 export type FactorSortOrder = 'asc' | 'desc';
+export type StudySignalRole = 'models' | 'factors';
 
 export interface FactorQuery {
   study_id?: number;
@@ -37,6 +38,7 @@ export interface FactorQuery {
   status?: FactorStatus;
   kind?: FactorKind;
   kinds?: string;
+  signal_role?: StudySignalRole;
   source?: FactorSource;
   universe?: string;
   q?: string;
@@ -1115,12 +1117,30 @@ export interface AdvanceWarning {
   message: string;
 }
 
+export interface HoldoutEvalStatus {
+  accepted_model_count: number;
+  evaluated_model_count: number;
+  accepted_factor_count: number;
+  evaluated_factor_count: number;
+  active_eval_task_count: number;
+}
+
+export interface HoldoutEvalSubmitResult {
+  study_id: number;
+  segment_seq: number;
+  segment_eval_task_id: number | null;
+  factor_eval_task_ids: number[];
+  enqueued_count: number;
+}
+
 export interface StudyDetail extends StudyListItem {
   pending_sync_count: number;
   firewall_blocked_count?: number;
   accepted_lgbm_count?: number;
   accepted_gru_count?: number;
   advance_warnings: AdvanceWarning[];
+  complete_warnings?: AdvanceWarning[];
+  holdout_eval_status?: HoldoutEvalStatus;
   is_draft: boolean;
   active_task_counts?: Partial<Record<TaskKind, number>>;
 }
@@ -1697,6 +1717,7 @@ export interface BacktestTaskRecord {
   id: number;
   study_id: number;
   segment_seq: number;
+  source_run_id?: number | null;
   name: string | null;
   strategy_id: number;
   strategy_name: string;
@@ -1853,6 +1874,7 @@ export interface BacktestRunSummary {
   id: number;
   study_id: number | null;
   segment_seq: number | null;
+  source_run_id?: number | null;
   name: string | null;
   strategy_id: number | null;
   strategy_build_id: number | null;
@@ -1888,6 +1910,64 @@ export interface StoredBacktestTrade {
   slippage_cost: Decimal;
   liquidity_role?: string;
   realized_pnl?: string | null;
+}
+
+export interface BacktestStrategyOption {
+  id: number;
+  name: string;
+}
+
+export type BacktestRunSort =
+  | 'id'
+  | 'created_at'
+  | 'annualized_return'
+  | 'annualized_excess_return'
+  | 'sharpe_ratio'
+  | 'max_drawdown'
+  | 'calmar_ratio'
+  | 'annualized_turnover'
+  | 'total_fills'
+  | 'total_funding_pnl';
+
+export type BacktestSortOrder = 'asc' | 'desc';
+
+export interface HoldoutBacktestListQuery {
+  q?: string;
+  strategy_id?: number;
+  sort?: BacktestRunSort;
+  order?: BacktestSortOrder;
+  limit?: number;
+  offset?: number;
+}
+
+export interface HoldoutBacktestCandidateItem {
+  upstream: BacktestRunSummary;
+  build_seq: number | null;
+  holdout_run_id: number | null;
+  active_task_id: number | null;
+}
+
+export interface HoldoutBacktestCandidatePage {
+  items: HoldoutBacktestCandidateItem[];
+  total: number;
+  strategies: BacktestStrategyOption[];
+}
+
+export interface HoldoutBacktestPairItem {
+  holdout: BacktestRunSummary;
+  upstream: BacktestRunSummary;
+  build_seq: number | null;
+}
+
+export interface HoldoutBacktestPairPage {
+  items: HoldoutBacktestPairItem[];
+  total: number;
+  strategies: BacktestStrategyOption[];
+}
+
+export interface HoldoutBacktestPairDetail {
+  holdout: BacktestRunDetail;
+  upstream: BacktestCompareItem;
 }
 
 export type GruBackendCapability = 'cpu' | 'metal' | 'cuda';

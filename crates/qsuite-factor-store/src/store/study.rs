@@ -672,6 +672,128 @@ impl FactorStore {
                 }
             }
         }
+        let mut complete_warnings = Vec::new();
+        let holdout_eval_status = if study.phase_segment_seq(PhaseKind::HoldoutAudit)
+            == Some(study.current_segment_seq)
+        {
+            let seq = study.current_segment_seq;
+            let evaluated_model_count: usize = tx.query_row(
+                "SELECT count(*)
+                 FROM study_factors sf
+                 JOIN factors f ON f.id = sf.factor_id
+                 JOIN study_segment_evals sse
+                   ON sse.study_id = sf.study_id AND sse.factor_id = f.id AND sse.segment_seq = ?2
+                 WHERE sf.study_id = ?1 AND sf.status = 'accepted'
+                   AND (
+                       f.kind IN ('lgbm', 'linear')
+                       OR (
+                           f.kind = 'gru'
+                           AND EXISTS (
+                               SELECT 1 FROM factor_gru_specs g
+                               WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL
+                           )
+                       )
+                   )",
+                params![study.id, seq],
+                |r| r.get(0),
+            )?;
+            let accepted_factor_count: usize = tx.query_row(
+                "SELECT count(*)
+                 FROM study_factors sf
+                 JOIN factors f ON f.id = sf.factor_id
+                 WHERE sf.study_id = ?1 AND sf.status = 'accepted'
+                   AND (
+                       f.kind = 'expr'
+                       OR (
+                           f.kind = 'gru'
+                           AND NOT EXISTS (
+                               SELECT 1 FROM factor_gru_specs g
+                               WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL
+                           )
+                       )
+                   )",
+                [study.id],
+                |r| r.get(0),
+            )?;
+            let evaluated_factor_count: usize = tx.query_row(
+                "SELECT count(*)
+                 FROM study_factors sf
+                 JOIN factors f ON f.id = sf.factor_id
+                 JOIN study_segment_evals sse
+                   ON sse.study_id = sf.study_id AND sse.factor_id = f.id AND sse.segment_seq = ?2
+                 WHERE sf.study_id = ?1 AND sf.status = 'accepted'
+                   AND (
+                       f.kind = 'expr'
+                       OR (
+                           f.kind = 'gru'
+                           AND NOT EXISTS (
+                               SELECT 1 FROM factor_gru_specs g
+                               WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL
+                           )
+                       )
+                   )",
+                params![study.id, seq],
+                |r| r.get(0),
+            )?;
+            let mut active_eval_task_count = 0usize;
+            if has_table(tx, "study_segment_eval_tasks")? && has_table(tx, "tasks")? {
+                let n: usize = tx.query_row(
+                    "SELECT count(*) FROM study_segment_eval_tasks se JOIN tasks t USING(task_id)
+                     WHERE se.study_id=?1 AND se.segment_seq=?2
+                       AND t.status IN ('queued','running','pausing','paused','cancelling')",
+                    params![study.id, seq],
+                    |r| r.get(0),
+                )?;
+                active_eval_task_count += n;
+            }
+            if has_table(tx, "factor_eval_tasks")? && has_table(tx, "tasks")? {
+                let n: usize = tx.query_row(
+                    "SELECT count(*) FROM factor_eval_tasks fe JOIN tasks t USING(task_id)
+                     WHERE fe.study_id=?1 AND fe.segment_seq=?2
+                       AND t.status IN ('queued','running','pausing','paused','cancelling')",
+                    params![study.id, seq],
+                    |r| r.get(0),
+                )?;
+                active_eval_task_count += n;
+            }
+            if study.status == StudyStatus::Active && study.segment(next).is_none() {
+                if active_eval_task_count > 0 {
+                    complete_warnings.push(AdvanceWarning {
+                        code: "active_holdout_eval_tasks".into(),
+                        message: format!(
+                            "当前仍有 {active_eval_task_count} 个运行或排队中的样本外信号评测任务，确认完成课题后将自动取消。"
+                        ),
+                    });
+                }
+                let missing_models = accepted_combo_count.saturating_sub(evaluated_model_count);
+                let missing_factors = accepted_factor_count.saturating_sub(evaluated_factor_count);
+                let has_combine = study.phase_segment_seq(PhaseKind::FactorCombine).is_some();
+                if missing_models > 0 {
+                    complete_warnings.push(AdvanceWarning {
+                        code: "missing_holdout_model_evals".into(),
+                        message: format!(
+                            "仍有 {missing_models} 个已采纳组合模型尚未完成样本外留出段评测。"
+                        ),
+                    });
+                } else if !has_combine && missing_factors > 0 {
+                    complete_warnings.push(AdvanceWarning {
+                        code: "missing_holdout_factor_evals".into(),
+                        message: format!(
+                            "仍有 {missing_factors} 个已采纳信号尚未完成样本外留出段评测。"
+                        ),
+                    });
+                }
+            }
+            Some(HoldoutEvalStatus {
+                accepted_model_count: accepted_combo_count,
+                evaluated_model_count,
+                accepted_factor_count,
+                evaluated_factor_count,
+                active_eval_task_count,
+            })
+        } else {
+            None
+        };
         Ok(StudyDetail {
             pending_sync_count: curation::pending_sync_count(tx, &study)?,
             firewall_blocked_count: curation::firewall_blocked_count(tx, &study)?,
@@ -683,6 +805,8 @@ impl FactorStore {
             accepted_gru_count,
             is_draft,
             advance_warnings,
+            complete_warnings,
+            holdout_eval_status,
         })
     }
 

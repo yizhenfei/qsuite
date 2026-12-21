@@ -22,6 +22,7 @@ const studySubviews = [
   'combine-importance',
   'backtest-runs',
   'backtest-compare',
+  'audit-signals',
   'audit',
 ] as const;
 export type StudySubview = typeof studySubviews[number];

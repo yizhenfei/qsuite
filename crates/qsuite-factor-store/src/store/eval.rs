@@ -473,6 +473,11 @@ impl FactorStore {
                 "cannot specify both kind and kinds".into(),
             ));
         }
+        if query.signal_role.is_some() && query.study_id.is_none() {
+            return Err(FactorStoreError::InvalidInput(
+                "signal_role filter requires study_id".into(),
+            ));
+        }
         let mut effective_kinds: Vec<FactorKind> = Vec::new();
         if let Some(k) = query.kind {
             effective_kinds.push(k);
@@ -520,6 +525,9 @@ impl FactorStore {
             for k in &effective_kinds {
                 values.push(rusqlite::types::Value::Text(k.to_string()));
             }
+        }
+        if let Some(role) = query.signal_role {
+            conditions.push_str(signal_role_sql_clause(role));
         }
         if let Some(after) = query.missing_research_after {
             if after < 0
@@ -630,7 +638,7 @@ impl FactorStore {
                     |row| row.get(0),
                 )?
                 .collect::<rusqlite::Result<_>>()?;
-            page.status_counts = status_counts(&tx, study.id, &effective_kinds)?;
+            page.status_counts = status_counts(&tx, study.id, &effective_kinds, query.signal_role)?;
         }
         Ok(page)
     }
@@ -937,6 +945,11 @@ impl FactorStore {
 
     pub fn list_global_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
         query.research.validate()?;
+        if query.signal_role.is_some() {
+            return Err(FactorStoreError::InvalidInput(
+                "signal_role filter requires study_id".into(),
+            ));
+        }
         let since = query.since.as_deref().map(normalize_since).transpose()?;
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(FactorPage::default());
@@ -1283,19 +1296,33 @@ pub(super) fn like_pattern(keyword: &str) -> Option<String> {
     Some(pattern)
 }
 
+fn signal_role_sql_clause(role: StudySignalRole) -> &'static str {
+    match role {
+        StudySignalRole::Models => {
+            " AND (f.kind IN ('lgbm','linear') OR (f.kind='gru' AND EXISTS (SELECT 1 FROM factor_gru_specs g WHERE g.factor_id=f.id AND g.factor_set_id IS NOT NULL)))"
+        }
+        StudySignalRole::Factors => {
+            " AND (f.kind='expr' OR (f.kind='gru' AND NOT EXISTS (SELECT 1 FROM factor_gru_specs g WHERE g.factor_id=f.id AND g.factor_set_id IS NOT NULL)))"
+        }
+    }
+}
+
 fn status_counts(
     conn: &Connection,
     study_id: i64,
     kinds: &[FactorKind],
+    signal_role: Option<StudySignalRole>,
 ) -> Result<FactorStatusCounts> {
     let mut counts = FactorStatusCounts::default();
+    let role_clause = signal_role.map_or("", signal_role_sql_clause);
     let (sql, args): (String, Vec<rusqlite::types::Value>) = if kinds.is_empty() {
         (
-            "SELECT sf.status, count(*)
-             FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-             WHERE sf.study_id=?1
-             GROUP BY sf.status"
-                .into(),
+            format!(
+                "SELECT sf.status, count(*)
+                 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+                 WHERE sf.study_id=?1{role_clause}
+                 GROUP BY sf.status"
+            ),
             vec![rusqlite::types::Value::Integer(study_id)],
         )
     } else {
@@ -1308,7 +1335,7 @@ fn status_counts(
             format!(
                 "SELECT sf.status, count(*)
                  FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-                 WHERE sf.study_id=?1 AND f.kind IN ({placeholders})
+                 WHERE sf.study_id=?1 AND f.kind IN ({placeholders}){role_clause}
                  GROUP BY sf.status"
             ),
             args,

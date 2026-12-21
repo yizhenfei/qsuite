@@ -767,3 +767,13 @@ select.work-select, input.work-select:not([type='checkbox']) { width: auto; max-
 .drawer-body.view { align-content: start; }
 .data-table tr.linked-task { background: var(--surface); outline: 1px solid var(--blue); outline-offset: -1px; }
 .drawer-body.view > * { flex-shrink: 0; }
+
+.drawer.drawer-wide { width: min(1060px, 100vw); }
+.holdout-cell-sub { margin-top: 2px; font-size: 11px; }
+.holdout-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.holdout-kpi-value { font-size: 16px; font-weight: 600; margin-top: 2px; }
+.holdout-contract { display: grid; gap: 6px; padding: 12px 14px; border-radius: 6px; background: var(--raised); overflow-wrap: anywhere; }
+.holdout-contract-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; }
+@media (max-width: 640px) {
+  .holdout-kpi-grid, .holdout-contract-grid { grid-template-columns: minmax(0, 1fr); }
+}

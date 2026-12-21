@@ -806,3 +806,166 @@ fn list_run_summaries_by_ids_preserves_order_and_checks_bounds() {
         Err(BacktestStoreError::NotFound(_))
     ));
 }
+
+#[test]
+fn v9_to_v10_holdout_replay_lineage_enforces_uniqueness_name_disambiguation_and_delete_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = qsuite_storage::sqlite::SqlitePool::open_with_init(
+        tmp.path().join("v10.db"),
+        &qsuite_storage::sqlite::SqliteConfig::default(),
+        2,
+        migrate_backtest_schema,
+    )
+    .unwrap();
+    let db = BacktestStore::from_pool(pool.clone());
+    let created = db.create_strategy(&draft()).unwrap().strategy;
+    let build = build(&db, created.id);
+    let mut named_input = result();
+    named_input.strategy_name = "sample".into();
+    let src1 = db
+        .save_run_with_lineage(
+            Some(1),
+            Some(1),
+            Some("top40_base"),
+            "sha_u1",
+            Some(build.strategy_id),
+            Some(build.id),
+            &[BacktestFactorBinding {
+                slot: "signal".into(),
+                factor_id: 42,
+                factor_name: Some("alpha_42".into()),
+                factor_kind: "lgbm".into(),
+            }],
+            named_input.clone(),
+        )
+        .unwrap();
+    // Occupy `"top40_base [样本外]"` in another study to force fallback disambiguation.
+    db.save_run_with_lineage(
+        Some(99),
+        Some(1),
+        Some("top40_base [样本外]"),
+        "sha_other",
+        Some(build.strategy_id),
+        Some(build.id),
+        &[],
+        named_input.clone(),
+    )
+    .unwrap();
+
+    // Candidate listing before holdout replay.
+    let cands_before = db
+        .list_holdout_candidates_in_study(1, 1, 2, &ListHoldoutBacktestsQuery::default())
+        .unwrap();
+    assert_eq!(cands_before.total, 1);
+    assert_eq!(cands_before.items[0].upstream.id, src1.id);
+    assert_eq!(cands_before.items[0].holdout_run_id, None);
+    assert_eq!(cands_before.items[0].active_task_id, None);
+
+    let req = BacktestTaskRequest {
+        factor_bindings: src1.factor_bindings.clone(),
+        ..BacktestTaskRequest::default()
+    };
+    let task = pool
+        .write_tx(|tx| {
+            BacktestStore::create_backtest_task_with_source_in(
+                tx,
+                1,
+                2,
+                Some(src1.id),
+                src1.name.as_deref(),
+                build.strategy_id,
+                build.id,
+                &req,
+                Some("tester"),
+            )
+        })
+        .unwrap();
+    assert_eq!(task.source_run_id, Some(src1.id));
+    assert_eq!(
+        task.name.as_deref(),
+        Some(format!("top40_base [样本外 #1-2-src{}]", src1.id).as_str())
+    );
+
+    // Duplicate active replay for the same (study_id, segment_seq, source_run_id) is rejected.
+    let dup_active = pool.write_tx(|tx| {
+        BacktestStore::create_backtest_task_with_source_in(
+            tx,
+            1,
+            2,
+            Some(src1.id),
+            src1.name.as_deref(),
+            build.strategy_id,
+            build.id,
+            &req,
+            None,
+        )
+    });
+    assert!(matches!(dup_active, Err(BacktestStoreError::Conflict(_))));
+
+    // Candidate query reports active_task_id while queued/running.
+    let cands_active = db
+        .list_holdout_candidates_in_study(1, 1, 2, &ListHoldoutBacktestsQuery::default())
+        .unwrap();
+    assert_eq!(cands_active.items[0].active_task_id, Some(task.id));
+
+    // Mark task running and complete it -> persists source_run_id onto backtest_runs.
+    pool.write_tx(|tx| {
+        tx.execute(
+            "UPDATE tasks SET status='running' WHERE task_id=?1",
+            [task.id],
+        )?;
+        Ok::<_, BacktestStoreError>(())
+    })
+    .unwrap();
+    let completed = db
+        .save_and_complete_backtest_task(task.id, "sha_oos", named_input)
+        .unwrap();
+    pool.write_tx(|tx| {
+        tx.execute(
+            "UPDATE tasks SET status='completed' WHERE task_id=?1",
+            [task.id],
+        )?;
+        Ok::<_, BacktestStoreError>(())
+    })
+    .unwrap();
+    let holdout_run_id = completed.run_id.unwrap();
+
+    // Re-submitting already completed source_run_id is rejected.
+    let dup_done = pool.write_tx(|tx| {
+        BacktestStore::create_backtest_task_with_source_in(
+            tx,
+            1,
+            2,
+            Some(src1.id),
+            src1.name.as_deref(),
+            build.strategy_id,
+            build.id,
+            &req,
+            None,
+        )
+    });
+    assert!(matches!(dup_done, Err(BacktestStoreError::Conflict(_))));
+
+    // Deleting holdout replay run is rejected even in its own segment.
+    assert!(matches!(
+        db.delete_run_in_study(1, 2, holdout_run_id),
+        Err(BacktestStoreError::Conflict(_))
+    ));
+
+    // Paired list and detail queries link holdout <-> upstream 1:1.
+    let pairs = db
+        .list_holdout_pairs_in_study(1, 2, &ListHoldoutBacktestsQuery::default())
+        .unwrap();
+    assert_eq!(pairs.total, 1);
+    assert_eq!(pairs.items[0].holdout.id, holdout_run_id);
+    assert_eq!(pairs.items[0].holdout.source_run_id, Some(src1.id));
+    assert_eq!(pairs.items[0].upstream.id, src1.id);
+
+    let detail = db
+        .get_holdout_pair_detail_in_study(1, 2, holdout_run_id)
+        .unwrap();
+    assert_eq!(detail.holdout.summary.id, holdout_run_id);
+    assert_eq!(detail.upstream.summary.id, src1.id);
+    assert!(!detail.holdout.equity_curve.is_empty());
+    assert!(!detail.upstream.equity_curve.is_empty());
+}
