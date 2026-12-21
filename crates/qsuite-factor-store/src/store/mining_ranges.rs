@@ -79,7 +79,7 @@ fn validate_range_contract(
             let Ok(mode) = neutralize.parse::<NeutralizeMode>() else {
                 return Err(InvalidInput("invalid neutralize".into()));
             };
-            if matches!(spec, UniverseSpec::AllEtf) && mode.grouped() {
+            if matches!(spec, UniverseSpec::AllEtf) && mode.requires_stock_universe() {
                 return Err(InvalidInput("invalid neutralize for all-etf".into()));
             }
             if !matches!(exec_price, "open" | "vwap")

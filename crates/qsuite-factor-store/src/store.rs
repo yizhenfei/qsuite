@@ -26,7 +26,7 @@ pub use lgbm::SegmentEvalTaskRecord;
 pub use lgbm::active_model_blob_hashes_in;
 #[cfg(test)]
 pub(crate) use lgbm::enqueue_segment_eval_in;
-mod migrate_v23;
+pub(crate) mod migrate_v23;
 pub(crate) mod mining;
 pub mod mining_ranges;
 pub(crate) mod upgrade_v20;
@@ -203,6 +203,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "global_factor_mining",
         sql: include_str!("schema_v23.sql"),
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 24,
+        name: "size_neutralize_modes",
+        sql: include_str!("schema_v24.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -258,6 +265,9 @@ pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
             }
             if migration.version == 23 {
                 migrate_v23::apply(tx)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 24 {
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             Ok(())
@@ -326,6 +336,9 @@ pub fn migrate_factor_namespace_with_paths(
             }
             if migration.version == 23 {
                 migrate_v23::apply(tx)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 24 {
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             Ok(())

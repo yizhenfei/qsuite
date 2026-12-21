@@ -1,4 +1,5 @@
 import { UniverseSelect } from './UniverseSelect';
+import { isStockOnlyNeutralize } from './studyLabels';
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
@@ -24,7 +25,7 @@ export default function MiningSettingsCard({ notify }: { notify: Notify }) {
   function change(path: string, value: string | boolean) {
     const next = { ...edits, [path]: value };
     const neutralize = next['eval.neutralize'] ?? config?.eval.neutralize;
-    if (path === 'eval.universe' && value === 'all-etf' && (neutralize === 'sector' || neutralize === 'industry')) {
+    if (path === 'eval.universe' && value === 'all-etf' && isStockOnlyNeutralize(String(neutralize ?? ''))) {
       next['eval.neutralize'] = 'market';
     }
     setEdits(next);
@@ -141,7 +142,7 @@ export default function MiningSettingsCard({ notify }: { notify: Notify }) {
                         {optional && <option value="">未指定</option>}
                         {value && !Object.hasOwn(options, String(value)) && <option>{String(value)}</option>}
                         {Object.entries(options).map(([id, text]) => (
-                          <option key={id} value={id} disabled={etf && key === 'neutralize' && (id === 'sector' || id === 'industry')}>
+                          <option key={id} value={id} disabled={etf && key === 'neutralize' && isStockOnlyNeutralize(id)}>
                             {text}
                           </option>
                         ))}
