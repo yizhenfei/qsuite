@@ -316,6 +316,7 @@ impl From<&crate::crypto::CryptoBacktestResult>
             total_transfer_fee: Decimal::ZERO,
             total_slippage_cost: m.total_slippage_cost,
             reject_stats: m.reject_stats.clone(),
+            notices: Vec::new(),
             yearly: Vec::new(),
         };
         let trades = result

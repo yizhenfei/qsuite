@@ -1827,6 +1827,7 @@ export interface BacktestYearlyMetrics extends PeriodMetrics {
 }
 
 export interface BacktestMetrics extends PeriodMetrics {
+  notices?: string[];
   yearly: BacktestYearlyMetrics[];
 }
 
