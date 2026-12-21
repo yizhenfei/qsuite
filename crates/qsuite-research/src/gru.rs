@@ -187,7 +187,14 @@ impl OrderedRequestSource for GruTrialSource<'_> {
         OrderedItemSpec {
             kind: ComputeKind::RunGruTrain,
             work_units,
-            max_parallelism: 1,
+            max_parallelism: if matches!(
+                self.ctx.cfg.device,
+                DevicePreference::Cuda | DevicePreference::Metal
+            ) {
+                1
+            } else {
+                work_units.max(1)
+            },
             requires_lightgbm: false,
             device_preference: Some(self.ctx.cfg.device),
             required_gru_backend: self.required_gru_backend,
@@ -374,12 +381,15 @@ fn run_trials(
         required_target_abi: None,
         min_memory_mb: 0,
     };
-    backend.report_supply_spec(
-        "gru_train",
-        gru_demand_spec.clone(),
-        units,
-        remaining_non_dup,
-    );
+    let supply_par = if matches!(
+        ctx.cfg.device,
+        DevicePreference::Cuda | DevicePreference::Metal
+    ) {
+        remaining_non_dup
+    } else {
+        units.max(remaining_non_dup)
+    };
+    backend.report_supply_spec("gru_train", gru_demand_spec.clone(), units, supply_par);
 
     let mut next_commit = 0usize;
     let mut callback_err: Option<FactorStoreError> = None;
@@ -811,10 +821,10 @@ impl Run<'_> {
             FactorKind::Expr => Ok(WireBacktestFactorSource::Expr {
                 expr_toml: factor.expr_toml,
             }),
-            FactorKind::Lgbm => {
+            FactorKind::Lgbm | FactorKind::Linear => {
                 let spec = detail()?
                     .lgbm_spec
-                    .ok_or_else(|| invalid("missing LightGBM specification"))?;
+                    .ok_or_else(|| invalid("missing combine specification"))?;
                 let bytes = read_blob(self.blobs_dir, &spec.model_blob_sha256)?;
                 let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
                 qsuite_worker_proto::verify_blob_sha256(&bytes, &model_sha256)
@@ -826,7 +836,8 @@ impl Run<'_> {
                     &bytes,
                 )
                 .map_err(proto_error)?;
-                Ok(WireBacktestFactorSource::Lgbm {
+                Ok(WireBacktestFactorSource::Combine {
+                    model_kind: spec.combine_config.model_kind(),
                     preprocess: spec.combine_config.preprocess,
                     sampling: spec.combine_config.sampling(),
                     signal_ema_halflife: spec.combine_config.signal_ema_halflife,

@@ -272,7 +272,7 @@ fn read_only_missing_db_never_creates_file_and_open_pool_validates_schema() {
         ("index", "idx_mining_attempts_run"),
         ("table", "mining_messages"),
         ("index", "idx_mining_messages_run"),
-        ("table", "factor_lgbm_specs"),
+        ("table", "factor_combine_specs"),
         ("table", "study_seed_runs"),
         ("table", "study_seed_run_items"),
         ("index", "idx_study_seed_runs_study"),
@@ -1625,6 +1625,8 @@ fn migrates_v4_and_archives_lgbm_factor() {
             best_valid_loss: Some(0.25),
             neutralize_fallbacks: 0,
             member_best_iterations: Vec::new(),
+            selected_alpha: None,
+            active_features: None,
         }],
         feature_importance: vec![FeatureImportanceRow {
             active_folds: 1,
@@ -1636,6 +1638,8 @@ fn migrates_v4_and_archives_lgbm_factor() {
             gain_share: 1.0,
             split: 5.0,
             split_share: 1.0,
+            mean_coef: None,
+            coef_std: None,
         }],
         fold_models: Vec::new(),
         oos_predicted_cells: 7,
@@ -2621,7 +2625,7 @@ fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
             "11,12,13,14,15",
         ),
         (
-            "SELECT CAST(oos_predicted_cells AS TEXT) FROM factor_lgbm_specs WHERE factor_id=9",
+            "SELECT CAST(oos_predicted_cells AS TEXT) FROM factor_combine_specs WHERE factor_id=9",
             "123",
         ),
         (
@@ -3152,7 +3156,7 @@ fn v12_preserves_model_specs_and_allows_queued_runs() {
     assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert_eq!(
         db.query_row(
-            "SELECT oos_predicted_cells,base_factor_id FROM factor_lgbm_specs",
+            "SELECT oos_predicted_cells,base_factor_id FROM factor_combine_specs",
             [],
             |r| Ok((r.get::<_, usize>(0)?, r.get::<_, Option<i64>>(1)?))
         )
@@ -3910,7 +3914,7 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
     );
     let sha: String = db
         .query_row(
-            "SELECT model_blob_sha256 FROM factor_lgbm_specs WHERE factor_id=7",
+            "SELECT model_blob_sha256 FROM factor_combine_specs WHERE factor_id=7",
             [],
             |r| r.get(0),
         )
@@ -3929,6 +3933,7 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
             best_iteration: 3,
             model_str: text.into(),
             members: Vec::new(),
+            linear: None,
         }]
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), text);
@@ -3967,7 +3972,7 @@ UPDATE sqlite_sequence SET seq=99 WHERE name='factors';").unwrap();
     assert!(db.prepare("SELECT 1 FROM factors f JOIN study_factors sf ON sf.factor_id=f.id JOIN studies s ON s.id=sf.study_id
 JOIN factor_evals e ON e.factor_id=f.id JOIN factor_fingerprints fp ON fp.factor_id=f.id
 JOIN study_factor_set_items i ON i.factor_id=f.id JOIN study_factor_sets fs ON fs.id=i.set_id
-JOIN factor_parents p ON p.parent_id=f.id JOIN factor_lgbm_specs l ON l.factor_id=p.child_id AND l.factor_set_id=fs.id
+JOIN factor_parents p ON p.parent_id=f.id JOIN factor_combine_specs l ON l.factor_id=p.child_id AND l.factor_set_id=fs.id
 JOIN factors m ON m.id=l.factor_id
 WHERE f.kind='expr' AND f.source_model='model' AND f.canonical_hash='h' AND sf.status='accepted' AND sf.status_note='keep' AND e.id=11 AND fp.id=4 AND m.kind='lgbm' AND l.model_blob_sha256='lgbm-blob'").unwrap().exists([]).unwrap());
     db.execute_batch("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru','','gru-hash','gru','old','new');").unwrap();
@@ -6873,4 +6878,115 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
         }),
         Err(FactorStoreError::Conflict(_))
     ));
+}
+
+#[test]
+fn migration_v25_linear_combine_preserves_data_and_triggers() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut db).unwrap();
+    qsuite_storage::sqlite::migrate_with(&mut db, "factor", &FACTOR_MIGRATIONS[..24], |tx, m| {
+        if m.version == 14 {
+            tx.execute_batch("ALTER TABLE factor_lgbm_specs DROP COLUMN model_artifacts_json;")?;
+        } else if m.version == 18 {
+            crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+        } else if m.version == 20 {
+            crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+        } else if m.version == 21 {
+            crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?;
+        } else if m.version == 23 {
+            crate::store::migrate_v23::apply(tx)?;
+        }
+        Ok::<_, FactorStoreError>(())
+    })
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO factors(id,market,name,expr_toml,expr_hash,source,created_at,updated_at,kind,discovery_end_date)
+         VALUES (1,'cn_a','expr_a','close','h_expr','manual','t','t','expr','2024-06-30'),
+                (2,'cn_a','lgbm_a','','h_lgbm','manual','t','t','lgbm',NULL),
+                (3,'cn_a','gru_a','','h_gru','gru','t','t','gru',NULL);
+         INSERT INTO factor_lgbm_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,folds_json,feature_importance_json,oos_predicted_cells,model_blob_sha256)
+         VALUES (2,'all-stock','000300.SH',60,'2020-01-01','2022-12-31','{}','[]','[]','[]',42,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+         INSERT INTO factor_gru_specs VALUES (3,'all-stock','000300.SH',60,'2020-01-01','2022-12-31','{}','[]','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','[]',99,NULL);",
+    )
+    .unwrap();
+
+    // Run full migration (applies v25).
+    qsuite_storage::sqlite::migrate(&mut db, "factor", FACTOR_MIGRATIONS).unwrap();
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
+    assert_fk(&db);
+
+    // Existing table renamed, old name gone, data and discovery_end_date intact.
+    assert!(
+        !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='factor_lgbm_specs'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='factor_combine_specs'"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT discovery_end_date FROM factors WHERE id=1",
+            [],
+            |r| r.get::<_, Option<String>>(0)
+        )
+        .unwrap()
+        .as_deref(),
+        Some("2024-06-30")
+    );
+    assert_eq!(
+        active_model_blob_hashes_in(&db).unwrap(),
+        [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        ]
+        .into()
+    );
+
+    // All 7 triggers recreated.
+    let trigger_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN (
+                'trg_study_factors_accepted_expr_insert',
+                'trg_study_factors_accepted_expr_update',
+                'trg_study_factors_accepted_expr_delete',
+                'trg_mining_range_factors_accepted_expr_insert',
+                'trg_mining_range_factors_accepted_expr_update',
+                'trg_mining_range_factors_accepted_expr_delete',
+                'trg_factors_accepted_expr_update'
+            )",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(trigger_count, 7);
+
+    // All 3 indexes recreated.
+    let idx_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN (
+                'idx_factors_market_kind',
+                'idx_factors_market_canonical_hash',
+                'idx_factors_discovery_end'
+            )",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx_count, 3);
+
+    // 'linear' kind is now accepted by CHECK constraint.
+    db.execute(
+        "INSERT INTO factors(market,name,expr_toml,expr_hash,source,created_at,updated_at,kind)
+         VALUES ('cn_a','lin_a','','h_lin','manual','t','t','linear')",
+        [],
+    )
+    .unwrap();
 }

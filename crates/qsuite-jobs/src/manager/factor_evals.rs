@@ -45,6 +45,10 @@ pub struct FactorEvalOverrides {
     pub booksize: Option<f64>,
     pub ic_horizon: Option<usize>,
     pub min_list_days: Option<i32>,
+    pub position_mode: Option<qsuite_factor_types::eval::TimeSeriesPositionMode>,
+    pub fee_bps: Option<f64>,
+    pub norm_window_bars: Option<usize>,
+    pub z_max: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -121,14 +125,110 @@ fn locked_param_map(json_text: &str) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
-fn date_ms(s: &str) -> Result<i64> {
+fn parse_date_ms(s: &str, inclusive_end: bool) -> Result<i64> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return Ok(dt.timestamp_millis());
     }
     let d: chrono::NaiveDate = s
         .parse()
         .map_err(|_| JobsError::Invalid(format!("invalid date {s:?}")))?;
-    Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis())
+    if inclusive_end {
+        let next = d
+            .succ_opt()
+            .ok_or_else(|| JobsError::Invalid(format!("date out of range {s:?}")))?;
+        let next_ms = next
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| JobsError::Invalid(format!("invalid date {s:?}")))?
+            .and_utc()
+            .timestamp_millis();
+        Ok(next_ms - 1)
+    } else {
+        let start_ms = d
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| JobsError::Invalid(format!("invalid date {s:?}")))?
+            .and_utc()
+            .timestamp_millis();
+        Ok(start_ms)
+    }
+}
+
+fn start_date_ms(s: &str) -> Result<i64> {
+    parse_date_ms(s, false)
+}
+
+fn end_date_ms(s: &str) -> Result<i64> {
+    parse_date_ms(s, true)
+}
+
+fn validate_market_overrides(market: &str, opts: &FactorEvalOverrides) -> Result<()> {
+    let mut unsupported = Vec::new();
+    if market == "crypto" {
+        if opts.neutralize.is_some() {
+            unsupported.push("neutralize");
+        }
+        if opts.decay.is_some() {
+            unsupported.push("decay");
+        }
+        if opts.truncation.is_some() {
+            unsupported.push("truncation");
+        }
+        if opts.booksize.is_some() {
+            unsupported.push("booksize");
+        }
+        if opts.ic_horizon.is_some() {
+            unsupported.push("ic_horizon");
+        }
+        if opts.min_list_days.is_some() {
+            unsupported.push("min_list_days");
+        }
+        if opts.quantiles.is_some() {
+            unsupported.push("quantiles");
+        }
+        if !unsupported.is_empty() {
+            return Err(JobsError::Invalid(format!(
+                "crypto factor evaluation does not support A-share override(s): {}",
+                unsupported.join(", ")
+            )));
+        }
+    } else {
+        if opts.position_mode.is_some() {
+            unsupported.push("position_mode");
+        }
+        if opts.fee_bps.is_some() {
+            unsupported.push("fee_bps");
+        }
+        if opts.norm_window_bars.is_some() {
+            unsupported.push("norm_window_bars");
+        }
+        if opts.z_max.is_some() {
+            unsupported.push("z_max");
+        }
+        if !unsupported.is_empty() {
+            return Err(JobsError::Invalid(format!(
+                "{market} factor evaluation does not support crypto override(s): {}",
+                unsupported.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn has_conflicting_ts_overrides(
+    opts: &FactorEvalOverrides,
+    default_ts: &qsuite_factor_types::eval::TimeSeriesEvalConfig,
+) -> bool {
+    opts.position_mode
+        .is_some_and(|m| m != default_ts.position_mode)
+        || opts
+            .fee_bps
+            .is_some_and(|f| f64_bits(f) != f64_bits(default_ts.fee_bps))
+        || opts.exec_price.is_some_and(|e| e != default_ts.exec_price)
+        || opts
+            .norm_window_bars
+            .is_some_and(|w| w != default_ts.resolved_norm_window())
+        || opts
+            .z_max
+            .is_some_and(|z| f64_bits(z) != f64_bits(default_ts.z_max))
 }
 
 fn range_factor_origin(source: FactorSource) -> MiningRangeFactorOrigin {
@@ -403,113 +503,133 @@ impl JobManager {
             )));
         }
         let opts = input.overrides;
-        if opts
-            .neutralize
-            .is_some_and(|m| m.to_string() != range.neutralize)
-            || opts
-                .exec_price
-                .is_some_and(|m| m.to_string() != range.exec_price)
-            || opts.min_list_days.is_some_and(|d| d != range.min_list_days)
-        {
-            return Err(JobsError::Conflict(
-                "mining range forbids overriding neutralize, exec_price, or min_list_days".into(),
-            ));
-        }
+        validate_market_overrides(&range.market, &opts)?;
         let factor_id = factor.id;
         let factor_name = factor.name.unwrap_or_else(|| factor_id.to_string());
         let target_kind = factor.kind.to_string();
-        let spec =
-            if range.market == "crypto" {
-                let interval: qsuite_core::BarInterval = range
-                    .bar_interval
-                    .parse()
-                    .map_err(|e| JobsError::Invalid(format!("invalid bar_interval: {e}")))?;
-                let start_time_ms = date_ms(&range.start_date)?;
-                let end_time_ms = Some(date_ms(&range.end_date)?);
-                let ts_config = qsuite_factor_types::eval::TimeSeriesEvalConfig {
-                    interval,
-                    start_time_ms,
-                    end_time_ms,
-                    fee_bps: range.fee_bps,
-                    exec_price: range.exec_price.parse().unwrap_or(ExecPriceMode::Open),
-                    param_overrides: input.params.clone().into_iter().collect(),
-                    ..qsuite_factor_types::eval::TimeSeriesEvalConfig::new(interval, start_time_ms)
-                };
-                ts_config
-                    .validate()
-                    .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                FactorEvalTaskSpec {
-                    backfill: None,
-                    factor_name: factor_name.clone(),
-                    effective_params: input.params,
-                    eval_config: None,
-                    ts_config: Some(ts_config),
-                    instruments: vec![range.universe.clone()],
-                    include_series: input.include_series,
-                    register_in_range: input.register_in_range,
-                    stamp_watermark: input.stamp_watermark,
-                }
-            } else {
-                let mut cfg =
-                    EvalConfig::new(range.start_date.parse().map_err(|e| {
-                        JobsError::Invalid(format!("invalid range start_date: {e}"))
-                    })?);
-                cfg.end = Some(
-                    range
-                        .end_date
-                        .parse()
-                        .map_err(|e| JobsError::Invalid(format!("invalid range end_date: {e}")))?,
-                );
-                cfg.universe = range
-                    .universe
-                    .parse()
-                    .map_err(|e| JobsError::Invalid(format!("invalid range universe: {e}")))?;
-                cfg.benchmark =
-                    Some(range.benchmark.parse().map_err(|e| {
-                        JobsError::Invalid(format!("invalid range benchmark: {e}"))
-                    })?);
-                cfg.neutralize = Some(if range.neutralize == "none" {
-                    NeutralizeMode::None
-                } else {
-                    range
-                        .neutralize
-                        .parse()
-                        .map_err(|e| JobsError::Invalid(format!("invalid range neutralize: {e}")))?
-                });
-                cfg.exec_price = range
-                    .exec_price
-                    .parse()
-                    .map_err(|e| JobsError::Invalid(format!("invalid range exec_price: {e}")))?;
-                cfg.min_list_days = range.min_list_days;
-                if let Some(d) = opts.decay {
-                    cfg.decay = d;
-                }
-                if let Some(t) = opts.truncation {
-                    cfg.truncation = t;
-                }
-                if let Some(b) = opts.booksize {
-                    cfg.booksize = b;
-                }
-                if let Some(h) = opts.ic_horizon {
-                    cfg.ic_horizon = h;
-                }
-                if let Some(q) = opts.quantiles {
-                    cfg.quantiles = q;
-                }
-                cfg.validate_mode()
-                    .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                FactorEvalTaskSpec {
-                    backfill: None,
-                    factor_name: factor_name.clone(),
-                    effective_params: input.params,
-                    eval_config: Some(cfg),
-                    ts_config: None,
-                    instruments: Vec::new(),
-                    include_series: input.include_series,
-                    register_in_range: input.register_in_range,
-                    stamp_watermark: input.stamp_watermark,
-                }
+        let spec = if range.market == "crypto" {
+            let interval: qsuite_core::BarInterval = range
+                .bar_interval
+                .parse()
+                .map_err(|e| JobsError::Invalid(format!("invalid bar_interval: {e}")))?;
+            let start_time_ms = start_date_ms(&range.start_date)?;
+            let end_time_ms = end_date_ms(&range.end_date)?;
+            if start_time_ms > end_time_ms {
+                return Err(JobsError::Invalid(format!(
+                    "start_time_ms ({start_time_ms}) must not exceed end_time_ms ({end_time_ms})"
+                )));
+            }
+            let default_exec_price: ExecPriceMode = range
+                .exec_price
+                .parse()
+                .map_err(|e| JobsError::Invalid(format!("invalid range exec_price: {e}")))?;
+            let ts_config = qsuite_factor_types::eval::TimeSeriesEvalConfig {
+                interval,
+                start_time_ms,
+                end_time_ms: Some(end_time_ms),
+                fee_bps: range.fee_bps,
+                exec_price: default_exec_price,
+                param_overrides: input.params.clone().into_iter().collect(),
+                ..qsuite_factor_types::eval::TimeSeriesEvalConfig::new(interval, start_time_ms)
             };
+            if has_conflicting_ts_overrides(&opts, &ts_config) {
+                return Err(JobsError::Conflict(
+                    "crypto mining range forbids overriding exec_price, fee_bps, position_mode, norm_window_bars, or z_max"
+                        .into(),
+                ));
+            }
+            ts_config
+                .validate()
+                .map_err(|e| JobsError::Invalid(e.to_string()))?;
+            FactorEvalTaskSpec {
+                backfill: None,
+                factor_name: factor_name.clone(),
+                effective_params: input.params,
+                eval_config: None,
+                ts_config: Some(ts_config),
+                instruments: vec![range.universe.clone()],
+                include_series: input.include_series,
+                register_in_range: input.register_in_range,
+                stamp_watermark: input.stamp_watermark,
+            }
+        } else {
+            if opts
+                .neutralize
+                .is_some_and(|m| m.to_string() != range.neutralize)
+                || opts
+                    .exec_price
+                    .is_some_and(|m| m.to_string() != range.exec_price)
+                || opts.min_list_days.is_some_and(|d| d != range.min_list_days)
+            {
+                return Err(JobsError::Conflict(
+                    "mining range forbids overriding neutralize, exec_price, or min_list_days"
+                        .into(),
+                ));
+            }
+            let mut cfg = EvalConfig::new(
+                range
+                    .start_date
+                    .parse()
+                    .map_err(|e| JobsError::Invalid(format!("invalid range start_date: {e}")))?,
+            );
+            cfg.end = Some(
+                range
+                    .end_date
+                    .parse()
+                    .map_err(|e| JobsError::Invalid(format!("invalid range end_date: {e}")))?,
+            );
+            cfg.universe = range
+                .universe
+                .parse()
+                .map_err(|e| JobsError::Invalid(format!("invalid range universe: {e}")))?;
+            cfg.benchmark = Some(
+                range
+                    .benchmark
+                    .parse()
+                    .map_err(|e| JobsError::Invalid(format!("invalid range benchmark: {e}")))?,
+            );
+            cfg.neutralize = Some(if range.neutralize == "none" {
+                NeutralizeMode::None
+            } else {
+                range
+                    .neutralize
+                    .parse()
+                    .map_err(|e| JobsError::Invalid(format!("invalid range neutralize: {e}")))?
+            });
+            cfg.exec_price = range
+                .exec_price
+                .parse()
+                .map_err(|e| JobsError::Invalid(format!("invalid range exec_price: {e}")))?;
+            cfg.min_list_days = range.min_list_days;
+            if let Some(d) = opts.decay {
+                cfg.decay = d;
+            }
+            if let Some(t) = opts.truncation {
+                cfg.truncation = t;
+            }
+            if let Some(b) = opts.booksize {
+                cfg.booksize = b;
+            }
+            if let Some(h) = opts.ic_horizon {
+                cfg.ic_horizon = h;
+            }
+            if let Some(q) = opts.quantiles {
+                cfg.quantiles = q;
+            }
+            cfg.validate_mode()
+                .map_err(|e| JobsError::Invalid(e.to_string()))?;
+            FactorEvalTaskSpec {
+                backfill: None,
+                factor_name: factor_name.clone(),
+                effective_params: input.params,
+                eval_config: Some(cfg),
+                ts_config: None,
+                instruments: Vec::new(),
+                include_series: input.include_series,
+                register_in_range: input.register_in_range,
+                stamp_watermark: input.stamp_watermark,
+            }
+        };
         let request_json = serde_json::to_string(&spec)?;
         let stamp = timestamp(Utc::now());
         let range_id = range.id;
@@ -580,39 +700,23 @@ impl JobManager {
             )));
         }
         let factor = store.get_factor_in_study(Some(study_id), &input.factor)?;
+        let factor_id = factor.id;
+        let factor_name = factor.name.unwrap_or_else(|| factor_id.to_string());
+        let target_kind = factor.kind.to_string();
 
-        let mut defaults = qsuite_research::segment_template(&study, segment_seq)?;
-        if let Some(target) = &input.backfill {
-            let source = store.backfill_source(study_id, segment_seq, factor.id, target)?;
-            let invalid = || JobsError::Invalid("invalid archived evaluation settings".into());
-            defaults.start = source.start_date.parse().map_err(|_| invalid())?;
-            defaults.end = Some(source.end_date.parse().map_err(|_| invalid())?);
-            if defaults.universe.to_string() != source.universe
-                || source.benchmark != study.benchmark
-            {
-                return Err(JobsError::Conflict(
-                    "archived universe or benchmark differs from study".into(),
+        let spec = if study.market == "crypto" {
+            if input.backfill.is_some() {
+                return Err(JobsError::Invalid(
+                    "backfill is not supported for crypto factor evaluations".into(),
                 ));
             }
-            input.params = locked_param_map(&source.param_overrides_json)?;
-            input.overrides = FactorEvalOverrides {
-                neutralize: Some(source.neutralize.parse().map_err(|_| invalid())?),
-                exec_price: Some(source.exec_price.parse().map_err(|_| invalid())?),
-                min_list_days: Some(source.min_list_days.try_into().map_err(|_| invalid())?),
-                decay: Some(source.decay.try_into().map_err(|_| invalid())?),
-                truncation: Some(source.truncation),
-                booksize: Some(source.booksize),
-                ic_horizon: Some(source.ic_horizon.try_into().map_err(|_| invalid())?),
-                quantiles: Some(source.top_bottom_spread_ann.is_some()),
-            };
-        }
-        if factor.kind != FactorKind::Expr && !input.params.is_empty() {
-            return Err(JobsError::Invalid(format!(
-                "{} factors do not support parameter overrides",
-                factor.kind
-            )));
-        }
-        if study.market == "crypto" {
+            if factor.kind != FactorKind::Expr && !input.params.is_empty() {
+                return Err(JobsError::Invalid(format!(
+                    "{} factors do not support parameter overrides",
+                    factor.kind
+                )));
+            }
+            validate_market_overrides(&study.market, &input.overrides)?;
             let interval: qsuite_core::BarInterval = study
                 .bar_interval
                 .parse()
@@ -620,151 +724,178 @@ impl JobManager {
             let segment = study
                 .segment(segment_seq)
                 .ok_or_else(|| JobsError::Invalid("missing segment".into()))?;
-            let start_time_ms = date_ms(&segment.start_date)?;
-            let end_time_ms = segment.end_date.as_deref().map(date_ms).transpose()?;
-            let ts_config = qsuite_factor_types::eval::TimeSeriesEvalConfig {
+            let start_time_ms = start_date_ms(&segment.start_date)?;
+            let end_time_ms = segment.end_date.as_deref().map(end_date_ms).transpose()?;
+            if let Some(end) = end_time_ms
+                && start_time_ms > end
+            {
+                return Err(JobsError::Invalid(format!(
+                    "start_time_ms ({start_time_ms}) must not exceed end_time_ms ({end})"
+                )));
+            }
+            let default_exec_price: ExecPriceMode = study
+                .exec_price
+                .parse()
+                .map_err(|e| JobsError::Invalid(format!("invalid study exec_price: {e}")))?;
+            let default_ts = qsuite_factor_types::eval::TimeSeriesEvalConfig {
                 interval,
                 start_time_ms,
                 end_time_ms,
                 fee_bps: study.fee_bps,
-                exec_price: study.exec_price.parse().unwrap_or(ExecPriceMode::Open),
-                param_overrides: input.params.clone().into_iter().collect(),
+                exec_price: default_exec_price,
                 ..qsuite_factor_types::eval::TimeSeriesEvalConfig::new(interval, start_time_ms)
+            };
+            let opts = input.overrides;
+            let (effective_params, ts_config) = if let Some(locked) =
+                store.holdout_locked_eval_settings(study_id, factor_id, segment_seq)?
+            {
+                let locked_params = locked_param_map(&locked.param_overrides_json)?;
+                if !input.params.is_empty() && input.params != locked_params {
+                    return Err(JobsError::Conflict(format!(
+                        "holdout_audit segment {segment_seq} forbids parameter overrides (locked to {})",
+                        locked.param_overrides_json
+                    )));
+                }
+                if has_conflicting_ts_overrides(&opts, &default_ts) {
+                    return Err(JobsError::Conflict(format!(
+                        "holdout_audit segment {segment_seq} forbids evaluation config overrides"
+                    )));
+                }
+                let cfg = qsuite_factor_types::eval::TimeSeriesEvalConfig {
+                    param_overrides: locked_params.clone().into_iter().collect(),
+                    ..default_ts
+                };
+                (locked_params, cfg)
+            } else {
+                let cfg = qsuite_factor_types::eval::TimeSeriesEvalConfig {
+                    position_mode: opts.position_mode.unwrap_or(default_ts.position_mode),
+                    fee_bps: opts.fee_bps.unwrap_or(default_ts.fee_bps),
+                    exec_price: opts.exec_price.unwrap_or(default_ts.exec_price),
+                    norm_window_bars: opts.norm_window_bars.or(default_ts.norm_window_bars),
+                    z_max: opts.z_max.unwrap_or(default_ts.z_max),
+                    param_overrides: input.params.clone().into_iter().collect(),
+                    ..default_ts
+                };
+                (input.params, cfg)
             };
             ts_config
                 .validate()
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
-            let factor_id = factor.id;
-            let factor_name = factor.name.unwrap_or_else(|| factor_id.to_string());
-            let target_kind = factor.kind.to_string();
-            let spec = FactorEvalTaskSpec {
+            FactorEvalTaskSpec {
                 backfill: None,
                 factor_name: factor_name.clone(),
-                effective_params: input.params,
+                effective_params,
                 eval_config: None,
                 ts_config: Some(ts_config),
                 instruments: vec![study.universe.clone()],
                 include_series: input.include_series,
                 register_in_range: false,
                 stamp_watermark: false,
-            };
-            let request_json = serde_json::to_string(&spec)?;
-            let stamp = timestamp(Utc::now());
-            let task_id = self.db_pool().write_tx(|tx| {
-                let task_id = TaskStore::create_task_in(
-                    tx,
-                    TaskKind::FactorEval,
-                    &format!("单因子评测 · {factor_name}"),
-                    Some(study_id),
-                    TaskPriority::Normal,
-                    None,
-                    &stamp,
-                )?;
-                tx.execute(
-                    "INSERT INTO factor_eval_tasks(
-                        task_id, mining_range_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
-                     ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                    params![
-                        task_id,
-                        study_id,
-                        segment_seq,
-                        factor_id,
-                        target_kind,
-                        request_json,
-                        stamp
-                    ],
-                )?;
-                Ok::<_, JobsError>(task_id)
-            })?;
-            self.wake_tasks();
-            return Ok(FactorEvalJobRecord {
-                eval_id: format!("fe_{task_id}"),
-                task_id,
-                mining_range_id: None,
-                study_id: Some(study_id),
-                factor_id,
-                factor_name,
-                segment_seq: Some(segment_seq),
-                status: "queued".into(),
-                created_at: stamp,
-                finished_at: None,
-                error: None,
-                report: None,
-                ts_report: None,
-            });
-        }
-
-        let opts = input.overrides;
-        let (effective_params, eval_config) = if let Some(locked) =
-            store.holdout_locked_eval_settings(study_id, factor.id, segment_seq)?
-        {
-            let locked_params = locked_param_map(&locked.param_overrides_json)?;
-            if !input.params.is_empty() && input.params != locked_params {
-                return Err(JobsError::Conflict(format!(
-                    "holdout_audit segment {segment_seq} forbids parameter overrides (locked to {})",
-                    locked.param_overrides_json
-                )));
             }
-            if opts
-                .neutralize
-                .is_some_and(|m| m.to_string() != study.neutralize)
-                || opts
-                    .exec_price
-                    .is_some_and(|m| m.to_string() != study.exec_price)
-                || opts.min_list_days.is_some_and(|d| d != study.min_list_days)
-                || opts.decay.is_some_and(|d| d != locked.decay)
-                || opts
-                    .truncation
-                    .is_some_and(|t| f64_bits(t) != f64_bits(locked.truncation))
-                || opts
-                    .booksize
-                    .is_some_and(|b| f64_bits(b) != f64_bits(locked.booksize))
-                || opts.ic_horizon.is_some_and(|h| h != locked.ic_horizon)
-            {
-                return Err(JobsError::Conflict(format!(
-                    "holdout_audit segment {segment_seq} forbids evaluation config overrides"
-                )));
-            }
-            let cfg = EvalConfig {
-                decay: locked.decay,
-                truncation: locked.truncation,
-                booksize: locked.booksize,
-                ic_horizon: locked.ic_horizon,
-                quantiles: opts.quantiles.unwrap_or(defaults.quantiles),
-                ..defaults
-            };
-            (locked_params, cfg)
         } else {
-            let cfg = EvalConfig {
-                neutralize: opts.neutralize.or(defaults.neutralize),
-                exec_price: opts.exec_price.unwrap_or(defaults.exec_price),
-                min_list_days: opts.min_list_days.unwrap_or(defaults.min_list_days),
-                truncation: opts.truncation.unwrap_or(defaults.truncation),
-                decay: opts.decay.unwrap_or(defaults.decay),
-                booksize: opts.booksize.unwrap_or(defaults.booksize),
-                ic_horizon: opts.ic_horizon.unwrap_or(defaults.ic_horizon),
-                quantiles: opts.quantiles.unwrap_or(defaults.quantiles),
-                ..defaults
-            };
-            (input.params, cfg)
-        };
-        eval_config
-            .validate_mode()
-            .map_err(|e| JobsError::Invalid(e.to_string()))?;
+            validate_market_overrides(&study.market, &input.overrides)?;
+            let mut defaults = qsuite_research::segment_template(&study, segment_seq)?;
+            if let Some(target) = &input.backfill {
+                let source = store.backfill_source(study_id, segment_seq, factor_id, target)?;
+                let invalid = || JobsError::Invalid("invalid archived evaluation settings".into());
+                defaults.start = source.start_date.parse().map_err(|_| invalid())?;
+                defaults.end = Some(source.end_date.parse().map_err(|_| invalid())?);
+                if defaults.universe.to_string() != source.universe
+                    || source.benchmark != study.benchmark
+                {
+                    return Err(JobsError::Conflict(
+                        "archived universe or benchmark differs from study".into(),
+                    ));
+                }
+                input.params = locked_param_map(&source.param_overrides_json)?;
+                input.overrides = FactorEvalOverrides {
+                    neutralize: Some(source.neutralize.parse().map_err(|_| invalid())?),
+                    exec_price: Some(source.exec_price.parse().map_err(|_| invalid())?),
+                    min_list_days: Some(source.min_list_days.try_into().map_err(|_| invalid())?),
+                    decay: Some(source.decay.try_into().map_err(|_| invalid())?),
+                    truncation: Some(source.truncation),
+                    booksize: Some(source.booksize),
+                    ic_horizon: Some(source.ic_horizon.try_into().map_err(|_| invalid())?),
+                    quantiles: Some(source.top_bottom_spread_ann.is_some()),
+                    ..FactorEvalOverrides::default()
+                };
+            }
+            if factor.kind != FactorKind::Expr && !input.params.is_empty() {
+                return Err(JobsError::Invalid(format!(
+                    "{} factors do not support parameter overrides",
+                    factor.kind
+                )));
+            }
 
-        let factor_id = factor.id;
-        let factor_name = factor.name.unwrap_or_else(|| factor_id.to_string());
-        let target_kind = factor.kind.to_string();
-        let spec = FactorEvalTaskSpec {
-            backfill: input.backfill,
-            factor_name: factor_name.clone(),
-            effective_params,
-            eval_config: Some(eval_config),
-            ts_config: None,
-            instruments: Vec::new(),
-            include_series: input.include_series,
-            register_in_range: false,
-            stamp_watermark: false,
+            let opts = input.overrides;
+            let (effective_params, eval_config) = if let Some(locked) =
+                store.holdout_locked_eval_settings(study_id, factor_id, segment_seq)?
+            {
+                let locked_params = locked_param_map(&locked.param_overrides_json)?;
+                if !input.params.is_empty() && input.params != locked_params {
+                    return Err(JobsError::Conflict(format!(
+                        "holdout_audit segment {segment_seq} forbids parameter overrides (locked to {})",
+                        locked.param_overrides_json
+                    )));
+                }
+                if opts
+                    .neutralize
+                    .is_some_and(|m| m.to_string() != study.neutralize)
+                    || opts
+                        .exec_price
+                        .is_some_and(|m| m.to_string() != study.exec_price)
+                    || opts.min_list_days.is_some_and(|d| d != study.min_list_days)
+                    || opts.decay.is_some_and(|d| d != locked.decay)
+                    || opts
+                        .truncation
+                        .is_some_and(|t| f64_bits(t) != f64_bits(locked.truncation))
+                    || opts
+                        .booksize
+                        .is_some_and(|b| f64_bits(b) != f64_bits(locked.booksize))
+                    || opts.ic_horizon.is_some_and(|h| h != locked.ic_horizon)
+                {
+                    return Err(JobsError::Conflict(format!(
+                        "holdout_audit segment {segment_seq} forbids evaluation config overrides"
+                    )));
+                }
+                let cfg = EvalConfig {
+                    decay: locked.decay,
+                    truncation: locked.truncation,
+                    booksize: locked.booksize,
+                    ic_horizon: locked.ic_horizon,
+                    quantiles: opts.quantiles.unwrap_or(defaults.quantiles),
+                    ..defaults
+                };
+                (locked_params, cfg)
+            } else {
+                let cfg = EvalConfig {
+                    neutralize: opts.neutralize.or(defaults.neutralize),
+                    exec_price: opts.exec_price.unwrap_or(defaults.exec_price),
+                    min_list_days: opts.min_list_days.unwrap_or(defaults.min_list_days),
+                    truncation: opts.truncation.unwrap_or(defaults.truncation),
+                    decay: opts.decay.unwrap_or(defaults.decay),
+                    booksize: opts.booksize.unwrap_or(defaults.booksize),
+                    ic_horizon: opts.ic_horizon.unwrap_or(defaults.ic_horizon),
+                    quantiles: opts.quantiles.unwrap_or(defaults.quantiles),
+                    ..defaults
+                };
+                (input.params, cfg)
+            };
+            eval_config
+                .validate_mode()
+                .map_err(|e| JobsError::Invalid(e.to_string()))?;
+
+            FactorEvalTaskSpec {
+                backfill: input.backfill,
+                factor_name: factor_name.clone(),
+                effective_params,
+                eval_config: Some(eval_config),
+                ts_config: None,
+                instruments: Vec::new(),
+                include_series: input.include_series,
+                register_in_range: false,
+                stamp_watermark: false,
+            }
         };
         let request_json = serde_json::to_string(&spec)?;
         let stamp = timestamp(Utc::now());
@@ -977,7 +1108,7 @@ impl JobManager {
                             blobs,
                         })
                     }
-                    FactorKind::Lgbm => {
+                    FactorKind::Lgbm | FactorKind::Linear => {
                         let detail = if mining_range_id.is_some() {
                             store.get_global_factor_detail(&factor_id.to_string())?
                         } else {
@@ -1012,7 +1143,7 @@ impl JobManager {
                             ComputeRequest::EvalGru(r) => ((r.blobs.len() as u64)
                                 .saturating_add(64 * 1024 * 1024))
                             .div_ceil(1024 * 1024),
-                            ComputeRequest::EvalLgbm(r) => ((r.blobs.len() as u64)
+                            ComputeRequest::EvalCombine(r) => ((r.blobs.len() as u64)
                                 .saturating_add(64 * 1024 * 1024))
                             .div_ceil(1024 * 1024),
                             _ => 0,
@@ -1026,7 +1157,7 @@ impl JobManager {
                         backend.report_supply_spec("factor_eval", fe_spec, 0, 0);
                         match fe_res.map_err(|e| JobsError::External(e.to_string()))? {
                             ComputeResponse::SingleFactorEvaluated(out) => Ok(out.report),
-                            ComputeResponse::LgbmEvaluated(out) => Ok(out.report),
+                            ComputeResponse::CombineEvaluated(out) => Ok(out.report),
                             ComputeResponse::EvalGru(out) => match *out {
                                 EvalGruResponse::Evaluated(report) => Ok(*report),
                                 _ => Err(JobsError::External(
@@ -1108,5 +1239,67 @@ impl JobManager {
             return Ok(());
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qsuite_factor_types::eval::TimeSeriesPositionMode;
+
+    #[test]
+    fn start_and_end_date_ms_semantics() {
+        assert_eq!(
+            start_date_ms("2024-12-31").unwrap(),
+            chrono::DateTime::parse_from_rfc3339("2024-12-31T00:00:00.000Z")
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(
+            end_date_ms("2024-12-31").unwrap(),
+            chrono::DateTime::parse_from_rfc3339("2024-12-31T23:59:59.999Z")
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(
+            end_date_ms("2024-02-29").unwrap(),
+            chrono::DateTime::parse_from_rfc3339("2024-02-29T23:59:59.999Z")
+                .unwrap()
+                .timestamp_millis()
+        );
+        let exact = "2024-12-31T12:00:00Z";
+        let expected = chrono::DateTime::parse_from_rfc3339(exact)
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(start_date_ms(exact).unwrap(), expected);
+        assert_eq!(end_date_ms(exact).unwrap(), expected);
+        assert!(matches!(
+            start_date_ms("not-a-date"),
+            Err(JobsError::Invalid(_))
+        ));
+        assert!(matches!(
+            end_date_ms("2024-13-01"),
+            Err(JobsError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn factor_eval_overrides_serde_backward_and_crypto_fields() {
+        let legacy: FactorEvalOverrides = serde_json::from_str(r#"{"decay":3}"#).unwrap();
+        assert_eq!(legacy.decay, Some(3));
+        assert_eq!(legacy.position_mode, None);
+        assert_eq!(legacy.fee_bps, None);
+        assert_eq!(legacy.norm_window_bars, None);
+        assert_eq!(legacy.z_max, None);
+
+        let crypto: FactorEvalOverrides = serde_json::from_str(
+            r#"{"position_mode":"long_only","fee_bps":7.5,"norm_window_bars":360,"z_max":2.5,"exec_price":"vwap"}"#,
+        )
+        .unwrap();
+        assert_eq!(crypto.position_mode, Some(TimeSeriesPositionMode::LongOnly));
+        assert_eq!(crypto.fee_bps, Some(7.5));
+        assert_eq!(crypto.norm_window_bars, Some(360));
+        assert_eq!(crypto.z_max, Some(2.5));
+        assert_eq!(crypto.exec_price, Some(ExecPriceMode::Vwap));
     }
 }

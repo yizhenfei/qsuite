@@ -111,10 +111,19 @@ class PrRiskGateTest(unittest.TestCase):
                 "+#[allow(clippy::too_many_arguments)]",
             ]
         )
-        result = self.classify(["scripts/check-invariants.py", "Cargo.toml", "crates/foo/src/lib.rs"], diff)
+        result = self.classify(
+            [
+                "scripts/check-invariants.py",
+                "scripts/classify-ci-changes.py",
+                "Cargo.toml",
+                "crates/foo/src/lib.rs",
+            ],
+            diff,
+        )
         anti = result["anti_hack"]
         self.assertTrue(anti["has_findings"])
         self.assertIn("scripts/check-invariants.py", anti["gate_tampering"])
+        self.assertIn("scripts/classify-ci-changes.py", anti["gate_tampering"])
         self.assertIn("Cargo.toml ([workspace.lints])", anti["gate_tampering"])
         self.assertEqual(len(anti["allowlist_additions"]), 1)
         self.assertEqual(len(anti["unreasoned_clippy_allows"]), 1)

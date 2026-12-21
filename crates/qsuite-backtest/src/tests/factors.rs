@@ -309,6 +309,38 @@ fn daily_factor_table_sorts_searches_and_reports_heap_bytes() {
 }
 
 #[test]
+fn daily_factor_table_windowed_shares_storage_and_masks_outside_dates() {
+    let d1 = day("2024-01-05");
+    let d2 = day("2024-01-08");
+    let d3 = day("2024-01-09");
+    let s1 = id("600000.SH");
+    let s2 = id("000001.SZ");
+    let table = crate::DailyFactorTable::from_daily_rows(BTreeMap::from([
+        (d1, vec![(s1, 1.0)]),
+        (d2, vec![(s1, 2.0), (s2, 3.0)]),
+        (d3, vec![(s2, 4.0)]),
+    ]));
+    let win = table.windowed(d2, d2);
+    assert!(win.shares_storage_with(&table));
+    assert!(win.slice_on(d1).is_empty());
+    assert!(win.slice_on(d3).is_empty());
+    assert_eq!(win.slice_on(d2), table.slice_on(d2));
+    assert_eq!(win.dates_len(), 1);
+    assert_eq!(win.entries_len(), 2);
+    assert!(!win.is_empty());
+    assert_eq!(win.heap_bytes(), table.heap_bytes());
+    let expected = crate::DailyFactorTable::from_daily_rows(BTreeMap::from([(
+        d2,
+        vec![(s1, 2.0), (s2, 3.0)],
+    )]));
+    assert_eq!(win, expected);
+    let empty_win = win.windowed(d1, d1);
+    assert!(empty_win.is_empty());
+    assert_eq!(empty_win.dates_len(), 0);
+    assert_eq!(empty_win.entries_len(), 0);
+}
+
+#[test]
 fn staggered_sells_only_due_fills_and_keeps_limit_down_inventory() {
     use qsuite_strategy_sdk::Side;
     let days = (2..=7)

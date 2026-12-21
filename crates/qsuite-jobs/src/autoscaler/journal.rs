@@ -9,7 +9,12 @@ pub(super) struct Journal {
     pub version: i64,
 }
 
-fn alert(tx: &rusqlite::Transaction<'_>, reason: &str, active: bool) -> qsuite_storage::Result<()> {
+fn alert(
+    tx: &rusqlite::Transaction<'_>,
+    reason: &str,
+    active: bool,
+    detail_json: Option<String>,
+) -> qsuite_storage::Result<()> {
     let now = Utc::now().to_rfc3339();
     TaskStore::upsert_or_resolve_alert_in(
         tx,
@@ -24,7 +29,7 @@ fn alert(tx: &rusqlite::Transaction<'_>, reason: &str, active: bool) -> qsuite_s
             first_seen_at: now.clone(),
             last_seen_at: now,
             resolved_at: None,
-            detail_json: None,
+            detail_json,
         },
     )?;
     Ok(())
@@ -137,13 +142,20 @@ impl Journal {
             if let Some(event) = &event {
                 TaskStore::record_autoscaler_event_in(tx, event)?;
             }
-            alert(tx, "capacity_capped", cap_alert)
+            alert(tx, "capacity_capped", cap_alert, None)
         })?;
         Ok(())
     }
-    pub fn failure_alert(&self, active: bool) -> Result<()> {
+    pub fn failure_alert(&self, active: bool, detail: Option<&str>) -> Result<()> {
+        let detail_json = if active {
+            detail
+                .filter(|msg| !msg.is_empty())
+                .map(|msg| serde_json::json!({ "error": msg }).to_string())
+        } else {
+            None
+        };
         self.pool
-            .write_tx(|tx| alert(tx, "cloud_op_failed", active))?;
+            .write_tx(|tx| alert(tx, "cloud_op_failed", active, detail_json))?;
         Ok(())
     }
 }

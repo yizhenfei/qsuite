@@ -544,6 +544,12 @@ impl JobManager {
         FactorStore::from_pool(self.db_pool().clone()).with_blobs_dir(self.layout().blobs_dir())
     }
 
+    /// Prevents `wake_tasks()` from spawning detached background dispatch loops.
+    /// Intended for HTTP/RBAC tests exercising control-plane endpoints without a live scheduler.
+    pub fn disable_auto_dispatch(&self) {
+        self.inner.seed_shutdown.send_replace(true);
+    }
+
     async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(Self) -> Result<T> + Send + 'static,

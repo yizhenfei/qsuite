@@ -1,9 +1,11 @@
 mod engine;
+mod linear;
 mod preprocess;
 pub use engine::{
     Fold, combine_fields, combine_fields_for_config, fill_forward_label_row, schedule,
     schedule_strict,
 };
+pub use linear::{predict_linear_matrix, predict_linear_row};
 pub use preprocess::{
     preprocess_section, rank, standardize, ts_zscore_column, vol_scaled_forward_labels, zscore,
 };

@@ -518,6 +518,11 @@ impl<F: WindowFile> TrainingWindow<F> {
             .map(|(x, y, _, _)| (x, y))
     }
 
+    pub fn day_counts(&self, rows: Range<usize>) -> Vec<usize> {
+        rows.map(|r| self.offsets[r + 1] - self.offsets[r])
+            .collect()
+    }
+
     #[expect(clippy::type_complexity)]
     pub fn dataset_bundle(
         &mut self,

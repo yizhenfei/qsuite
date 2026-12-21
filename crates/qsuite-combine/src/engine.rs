@@ -587,7 +587,7 @@ fn prepare_labels(
     pool: Option<&qsuite_data_engine::SamplePool>,
     origin: usize,
 ) -> PreparedLabels {
-    let is_ranking = config.lgbm.objective.is_ranking();
+    let is_ranking = !config.is_linear() && config.lgbm.objective.is_ranking();
     let use_weights = config.sample_weight_mode == SampleWeightMode::TopHeavy;
     if config.label_neutralize == LabelNeutralize::None && !use_weights && !is_ranking {
         return PreparedLabels {
@@ -780,6 +780,28 @@ fn fuse_day_members(
     }
 }
 
+fn linear_config_hash_view(c: &CombineConfig) -> serde_json::Value {
+    serde_json::json!({
+        "window_mode": c.window_mode,
+        "train_window": c.train_window,
+        "valid_window": c.valid_window,
+        "retrain_every": c.retrain_every,
+        "embargo_days": c.embargo_days,
+        "label_horizon": c.label_horizon,
+        "label_mode": c.label_mode,
+        "preprocess": c.preprocess,
+        "label_neutralize": c.label_neutralize,
+        "sample_weight_mode": c.sample_weight_mode,
+        "signal_ema_halflife": c.signal_ema_halflife,
+        "sample_filter": c.sample_filter,
+        "rank_within_filtered": c.rank_within_filtered,
+        "predict_scope": c.predict_scope,
+        "ts_norm_window": c.ts_norm_window,
+        "vol_halflife_bars": c.vol_halflife_bars,
+        "linear": c.linear,
+    })
+}
+
 fn combo_hash(
     factors: &[CombineFactorMeta],
     combine_config: &CombineConfig,
@@ -804,13 +826,23 @@ fn combo_hash(
         eval_config.ic_horizon,
         eval_config.quantiles,
     );
-    let bytes = serde_json::to_vec(&(
-        "combine_v3",
-        ctx.0.manifest_id.as_str(),
-        hashes,
-        combine_config,
-        eval_details,
-    ))
+    let bytes = if combine_config.is_linear() {
+        serde_json::to_vec(&(
+            "combine_linear_v1",
+            ctx.0.manifest_id.as_str(),
+            hashes,
+            linear_config_hash_view(combine_config),
+            eval_details,
+        ))
+    } else {
+        serde_json::to_vec(&(
+            "combine_v3",
+            ctx.0.manifest_id.as_str(),
+            hashes,
+            combine_config,
+            eval_details,
+        ))
+    }
     .map_err(|err| CombineError::Data(format!("cannot fingerprint combination: {err}")))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
@@ -829,6 +861,57 @@ fn normalize_importance(rows: &mut [FeatureImportanceRow], fold_count: usize) {
         row.total_folds = fold_count;
         row.gain /= n;
         row.split /= n;
+    }
+    rows.sort_by(|a, b| b.gain.total_cmp(&a.gain));
+}
+
+fn finalize_linear_importance(
+    rows: &mut [FeatureImportanceRow],
+    models: &[&qsuite_factor_types::combine::LinearFoldModel],
+) {
+    let fold_count = models.len();
+    if fold_count == 0 {
+        return;
+    }
+    let n = fold_count as f64;
+    let mut total_gain = 0.0;
+    for (j, row) in rows.iter_mut().enumerate() {
+        let mut sum_abs = 0.0;
+        let mut sum_coef = 0.0;
+        let mut active = 0usize;
+        for m in models {
+            let w = m.weights[j];
+            sum_abs += w.abs();
+            sum_coef += w;
+            if w.abs() > 1e-12 {
+                active += 1;
+            }
+        }
+        let mean_abs = sum_abs / n;
+        let mean_coef = sum_coef / n;
+        let var = models
+            .iter()
+            .map(|m| {
+                let d = m.weights[j] - mean_coef;
+                d * d
+            })
+            .sum::<f64>()
+            / n;
+        row.gain = mean_abs;
+        row.split = 0.0;
+        row.split_share = 0.0;
+        row.active_folds = active;
+        row.total_folds = fold_count;
+        row.mean_coef = Some(mean_coef);
+        row.coef_std = Some(var.max(0.0).sqrt());
+        total_gain += mean_abs;
+    }
+    for row in rows.iter_mut() {
+        row.gain_share = if total_gain > 0.0 {
+            row.gain / total_gain
+        } else {
+            0.0
+        };
     }
     rows.sort_by(|a, b| b.gain.total_cmp(&a.gain));
 }
@@ -1217,6 +1300,8 @@ pub fn finalize_combine_shards(
             split_share: 0.0,
             active_folds: 0,
             total_folds: 0,
+            mean_coef: None,
+            coef_std: None,
         })
         .collect();
     let mut ema = combine_config
@@ -1269,7 +1354,20 @@ pub fn finalize_combine_shards(
             "combination shards do not cover full OOS range".into(),
         ));
     }
-    normalize_importance(&mut feature_importance, folds.len());
+    if combine_config.is_linear() {
+        let linear_models: Vec<_> = fold_models
+            .iter()
+            .filter_map(|m| m.linear.as_ref())
+            .collect();
+        if linear_models.len() != fold_models.len() {
+            return Err(CombineError::Data(
+                "missing linear fold model in combination shard".into(),
+            ));
+        }
+        finalize_linear_importance(&mut feature_importance, &linear_models);
+    } else {
+        normalize_importance(&mut feature_importance, folds.len());
+    }
     let combo_hash = combo_hash(&factors, combine_config, eval_config, &ctx)?;
     check_stop()?;
     let eval =
@@ -1310,6 +1408,7 @@ struct FoldDatasetBundle {
     y: Vec<f32>,
     w: Option<Vec<f32>>,
     g: Option<Vec<i32>>,
+    day_counts: Option<Vec<usize>>,
 }
 
 struct FoldJob {
@@ -1339,7 +1438,8 @@ struct FoldOutput {
 }
 
 struct FoldExecShared<'a> {
-    library: &'a LgbmLibrary,
+    library: Option<&'a LgbmLibrary>,
+    linear_params: Option<&'a qsuite_factor_types::combine::LinearTrainParams>,
     params: &'a qsuite_lgbm::TrainParams,
     seeds: &'a [i32],
     is_ensemble: bool,
@@ -1356,9 +1456,111 @@ fn execute_fold_job(
     stopped: &(impl Fn() -> bool + Sync),
 ) -> Result<FoldOutput, CombineError> {
     check_stop(stopped)?;
+    if let Some(linear_params) = shared.linear_params {
+        let train_ds = crate::linear::LinearDataset {
+            x: &job.train_data.x,
+            y: &job.train_data.y,
+            base_weights: job.train_data.w.as_deref(),
+            day_counts: job.train_data.day_counts.as_deref(),
+        };
+        let valid_ds = job
+            .valid_data
+            .as_ref()
+            .map(|vd| crate::linear::LinearDataset {
+                x: &vd.x,
+                y: &vd.y,
+                base_weights: vd.w.as_deref(),
+                day_counts: vd.day_counts.as_deref(),
+            });
+        let fit = crate::linear::fit_linear_fold(
+            &train_ds,
+            valid_ds.as_ref(),
+            shared.feature_count,
+            linear_params,
+            stopped,
+        )?;
+        let n = shared.securities;
+        let mut member_rows = vec![vec![f64::NAN; n]];
+        let mut active_cols = Vec::with_capacity(n);
+        let mut rank_sorter = RankSorter::default();
+        let mut rank_order = Vec::new();
+        let mut daily_fused = Vec::new();
+        for block in &job.pred_blocks {
+            let preds = crate::linear::predict_linear_matrix(
+                &fit.model,
+                &block.matrix,
+                block.sample_count,
+                shared.feature_count,
+            );
+            check_stop(stopped)?;
+            for day in &block.days {
+                member_rows[0].fill(f64::NAN);
+                active_cols.clear();
+                for &(local, col) in &day.active {
+                    active_cols.push(col);
+                    member_rows[0][col] = preds[day.offset + local];
+                }
+                let mut fused_row = vec![f64::NAN; n];
+                fuse_day_members(
+                    &member_rows,
+                    &active_cols,
+                    n,
+                    shared.use_unit_rank,
+                    &mut rank_sorter,
+                    &mut rank_order,
+                    &mut fused_row,
+                );
+                daily_fused.push((day.row, fused_row));
+            }
+        }
+        let fold_gain: Vec<f64> = fit.model.weights.iter().map(|w| w.abs()).collect();
+        let fold_split = vec![0.0_f64; shared.feature_count];
+        let selected_alpha = fit.model.selected_alpha;
+        let active_features = fit.active_features;
+        let snapshot = FoldModelSnapshot {
+            fold_index: job.fold_index,
+            pred_start: job.pred_start,
+            pred_end: job.pred_end,
+            best_iteration: 1,
+            model_str: String::new(),
+            members: Vec::new(),
+            linear: Some(fit.model),
+        };
+        let fold_summary = FoldSummary {
+            fold_index: job.fold_index,
+            train_start: job.train_start,
+            train_end: job.train_end,
+            valid_start: job.valid_start,
+            valid_end: job.valid_end,
+            pred_start: job.pred_start,
+            pred_end: job.pred_end,
+            train_samples: job.train_samples,
+            valid_samples: job.valid_samples,
+            pred_samples: 0,
+            pool: job.pool_summary,
+            iterations_run: fit.iterations_run,
+            best_iteration: 1,
+            best_valid_loss: fit.best_valid_metric,
+            neutralize_fallbacks: job.neutralize_fallbacks,
+            member_best_iterations: Vec::new(),
+            selected_alpha: Some(selected_alpha),
+            active_features: Some(active_features),
+        };
+        return Ok(FoldOutput {
+            fold_index: job.fold_index,
+            fold_summary,
+            snapshot,
+            fold_gain,
+            fold_split,
+            daily_fused,
+        });
+    }
+    let library = shared
+        .library
+        .ok_or_else(|| CombineError::Data("missing LightGBM library handle".into()))?;
     let train_data = job.train_data;
     let train_ds = Dataset::build_with_library(
-        shared.library,
+        library,
         &train_data.x,
         &train_data.y,
         train_data.w.as_deref(),
@@ -1371,7 +1573,7 @@ fn execute_fold_job(
     check_stop(stopped)?;
     let valid_ds = if let Some(valid_data) = job.valid_data {
         let ds = Dataset::build_with_library(
-            shared.library,
+            library,
             &valid_data.x,
             &valid_data.y,
             valid_data.w.as_deref(),
@@ -1461,7 +1663,7 @@ fn execute_fold_job(
     let archived: Vec<(usize, Booster)> = member_models
         .iter()
         .map(|m| {
-            let (b, _) = Booster::load_from_string(shared.library, &m.model_str)?;
+            let (b, _) = Booster::load_from_string(library, &m.model_str)?;
             Ok::<_, CombineError>((m.best_iteration, b))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1521,6 +1723,7 @@ fn execute_fold_job(
             best_iteration: first_best_iter,
             model_str: String::new(),
             members: member_models,
+            linear: None,
         }
     } else {
         let only = member_models.pop().expect("single seed member");
@@ -1531,6 +1734,7 @@ fn execute_fold_job(
             best_iteration: only.best_iteration,
             model_str: only.model_str,
             members: Vec::new(),
+            linear: None,
         }
     };
     let fold_summary = FoldSummary {
@@ -1554,6 +1758,8 @@ fn execute_fold_job(
         } else {
             Vec::new()
         },
+        selected_alpha: None,
+        active_features: None,
     };
     Ok(FoldOutput {
         fold_index: job.fold_index,
@@ -1737,6 +1943,8 @@ fn run_folds_inner(
             split_share: 0.0,
             active_folds: 0,
             total_folds: 0,
+            mean_coef: None,
+            coef_std: None,
         });
     }
 
@@ -1795,25 +2003,39 @@ fn run_folds_inner(
     }
     check_stop()?;
 
+    let is_linear = combine_config.is_linear();
     let seeds = combine_config.resolved_seeds()?;
-    let is_ranking = combine_config.lgbm.objective.is_ranking();
-    let is_ensemble = seeds.len() > 1;
+    let is_ranking = !is_linear && combine_config.lgbm.objective.is_ranking();
+    let is_ensemble = !is_linear && seeds.len() > 1;
     let use_unit_rank = is_ensemble || combine_config.signal_ema_halflife.is_some();
     let per_fold_resident_bytes = window.bytes().max(1);
-    let (fold_concurrency, seed_concurrency, booster_threads) = plan_fold_parallelism(
-        shard_folds,
-        seeds.len(),
-        threads,
-        physical_cores,
-        explicit_lgbm_threads,
-        per_fold_resident_bytes.max(1),
-        options.train_memory_budget_bytes.max(1),
-    );
+    let (fold_concurrency, seed_concurrency, booster_threads) = if is_linear {
+        let max_by_mem =
+            (options.train_memory_budget_bytes.max(1) / per_fold_resident_bytes).max(1);
+        let par = shard_folds
+            .max(1)
+            .min(threads.max(1))
+            .min(physical_cores.max(1))
+            .min(max_by_mem);
+        (par.max(1), 1usize, 1usize)
+    } else {
+        plan_fold_parallelism(
+            shard_folds,
+            seeds.len(),
+            threads,
+            physical_cores,
+            explicit_lgbm_threads,
+            per_fold_resident_bytes.max(1),
+            options.train_memory_budget_bytes.max(1),
+        )
+    };
     // Keep Dataset construction and concurrent Booster threads on the same OpenMP
     // thread count so LightGBM's process-wide OMP_SET_NUM_THREADS does not jitter
     // L2 eval reduction order mid-run.
-    params.num_threads = i32::try_from(booster_threads.max(1))
-        .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
+    if !is_linear {
+        params.num_threads = i32::try_from(booster_threads.max(1))
+            .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
+    }
 
     if let Some(callback) = &mut on_progress {
         let storage = if window.on_disk() {
@@ -1821,11 +2043,16 @@ fn run_folds_inner(
         } else {
             "内存"
         };
+        let label = if is_linear {
+            "正则化线性"
+        } else {
+            "LightGBM"
+        };
         callback(CombineProgressEvent {
             done_folds: 0,
             total_folds: shard_folds,
             line: format!(
-                "首折特征与远期标签就绪，开始 LightGBM 滚动训练（共 {shard_folds} 折，{storage}窗口上限 {} MiB，{} 项特征需要独立的样本外计算，并发 {fold_concurrency} 折 × {seed_concurrency} 种子 × {booster_threads} 线程）...\n",
+                "首折特征与远期标签就绪，开始 {label} 滚动训练（共 {shard_folds} 折，{storage}窗口上限 {} MiB，{} 项特征需要独立的样本外计算，并发 {fold_concurrency} 折 × {seed_concurrency} 种子 × {booster_threads} 线程）...\n",
                 window.bytes().div_ceil(1024 * 1024),
                 features.extra_columns()
             ),
@@ -1840,7 +2067,11 @@ fn run_folds_inner(
     let mut fold_models = Vec::with_capacity(shard_folds);
     let mut per_fold_gain = Vec::with_capacity(shard_folds);
     let mut per_fold_split = Vec::with_capacity(shard_folds);
-    let library = LgbmLibrary::load(library_path)?;
+    let library = if is_linear {
+        None
+    } else {
+        Some(LgbmLibrary::load(library_path)?)
+    };
     let inv_seeds = 1.0 / seeds.len() as f64;
     let mut ema = if apply_ema {
         combine_config
@@ -1851,7 +2082,8 @@ fn run_folds_inner(
     };
 
     let shared = FoldExecShared {
-        library: &library,
+        library: library.as_ref(),
+        linear_params: combine_config.linear.as_ref(),
         params: &params,
         seeds: &seeds,
         is_ensemble,
@@ -1898,10 +2130,25 @@ fn run_folds_inner(
             });
         }
         if let Some(callback) = &mut on_progress {
-            callback(CombineProgressEvent {
-                done_folds: done_local,
-                total_folds: shard_folds,
-                line: format!(
+            let line = if is_linear {
+                format!(
+                    "Fold {done_local}/{shard_folds}  {}..{}  alpha={}  active_features={}  train_samples={} valid_samples={} {}\n",
+                    out.fold_summary.pred_start,
+                    out.fold_summary.pred_end,
+                    out.fold_summary
+                        .selected_alpha
+                        .map_or_else(|| "-".into(), |a| format!("{a:.4e}")),
+                    out.fold_summary.active_features.unwrap_or(0),
+                    out.fold_summary.train_samples,
+                    out.fold_summary.valid_samples,
+                    out.fold_summary
+                        .pool
+                        .as_ref()
+                        .map(|p| p.log())
+                        .unwrap_or_default()
+                )
+            } else {
+                format!(
                     "Fold {done_local}/{shard_folds}  {}..{}  best_iteration={}  train_samples={} valid_samples={} {}\n",
                     out.fold_summary.pred_start,
                     out.fold_summary.pred_end,
@@ -1913,7 +2160,12 @@ fn run_folds_inner(
                         .as_ref()
                         .map(|p| p.log())
                         .unwrap_or_default()
-                ),
+                )
+            };
+            callback(CombineProgressEvent {
+                done_folds: done_local,
+                total_folds: shard_folds,
+                line,
             });
         }
         fold_models.push(out.snapshot);
@@ -1935,11 +2187,13 @@ fn run_folds_inner(
             stop_fn,
         )?;
         let train_samples = train_y.len();
+        let train_day_counts = is_linear.then(|| window.day_counts(fold.train.clone()));
         let train_data = FoldDatasetBundle {
             x: train_x,
             y: train_y,
             w: train_w,
             g: train_g,
+            day_counts: train_day_counts,
         };
         check_stop()?;
         let (valid_data, valid_samples) = if let Some(valid_rows) = fold.valid.as_ref() {
@@ -1951,12 +2205,14 @@ fn run_folds_inner(
                 stop_fn,
             )?;
             let vcount = vy.len();
+            let vday_counts = is_linear.then(|| window.day_counts(valid_rows.clone()));
             (
                 Some(FoldDatasetBundle {
                     x: vx,
                     y: vy,
                     w: vw,
                     g: vg,
+                    day_counts: vday_counts,
                 }),
                 vcount,
             )
@@ -2327,7 +2583,16 @@ fn run_inner<L>(
         options,
         scratch,
     )?;
-    normalize_importance(&mut out.feature_importance, out.folds.len());
+    if combine_config.is_linear() {
+        let linear_models: Vec<_> = out
+            .fold_models
+            .iter()
+            .filter_map(|m| m.linear.as_ref())
+            .collect();
+        finalize_linear_importance(&mut out.feature_importance, &linear_models);
+    } else {
+        normalize_importance(&mut out.feature_importance, out.folds.len());
+    }
     let combo_hash = combo_hash(&out.factors, combine_config, eval_config, &ctx)?;
     let eval = ctx.evaluate_signal_matrix(
         &out.oos_signals,
@@ -2600,7 +2865,15 @@ pub fn predict_on_view_with_progress(
     } else {
         &view.dates()[first..]
     };
-    let library = LgbmLibrary::load(library_path)?;
+    validate_fold_models(fold_models)?;
+    let mut models: Vec<_> = fold_models.iter().collect();
+    models.sort_by_key(|model| model.pred_start);
+    let is_linear = models[0].linear.is_some();
+    let library = if is_linear {
+        None
+    } else {
+        Some(LgbmLibrary::load(library_path)?)
+    };
     if panel.securities.is_empty() {
         return Ok(dates.iter().map(|&date| (date, Vec::new())).collect());
     }
@@ -2619,14 +2892,11 @@ pub fn predict_on_view_with_progress(
         threads,
         pool.as_ref(),
     )?;
-    validate_fold_models(fold_models)?;
-    let mut models: Vec<_> = fold_models.iter().collect();
-    models.sort_by_key(|model| model.pred_start);
     let folds: Vec<_> = models
         .iter()
         .map(|model| (model.pred_start, model.pred_end))
         .collect();
-    let is_ensemble = !models[0].members.is_empty();
+    let is_ensemble = !is_linear && !models[0].members.is_empty();
     let use_unit_rank = is_ensemble || projection.signal_ema_halflife.is_some();
     let n = panel.securities.len();
     let mut ema = projection.signal_ema_halflife.map(|h| SignalEma::new(n, h));
@@ -2637,9 +2907,12 @@ pub fn predict_on_view_with_progress(
     };
     let mut rank_sorter = RankSorter::default();
     let mut rank_order = Vec::new();
-    let mut member_rows: Vec<Vec<f64>> = (0..models[0].member_models().len())
-        .map(|_| vec![f64::NAN; n])
-        .collect();
+    let member_count = if is_linear {
+        1
+    } else {
+        models[0].member_models().len()
+    };
+    let mut member_rows: Vec<Vec<f64>> = (0..member_count).map(|_| vec![f64::NAN; n]).collect();
     let mut active_cols = Vec::with_capacity(n);
     let mut fused_row = vec![f64::NAN; n];
     let mut boosters: Vec<Option<Vec<(usize, Booster)>>> = Vec::with_capacity(models.len());
@@ -2668,32 +2941,47 @@ pub fn predict_on_view_with_progress(
             }
             let batch_samples = features.layout.samples(r..r_end);
             let snapshot = models[fold_idx];
-            let member_boosters = match &mut boosters[fold_idx] {
-                Some(list) => list,
-                slot => {
-                    let loaded = snapshot
-                        .member_models()
-                        .into_iter()
-                        .map(|(_, best_iter, model_str)| {
-                            let (b, _) = Booster::load_from_string(&library, model_str)?;
-                            Ok::<_, CombineError>((best_iter, b))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    slot.insert(loaded)
-                }
-            };
             let matrix = block.matrix(batch_samples.clone());
-            let mut all_scores = Vec::with_capacity(member_boosters.len());
-            for &(best_iter, ref booster) in member_boosters.iter() {
-                all_scores.push(booster.predict_row_major_f32_with_threads(
+            let mut all_scores = if let Some(linear_model) = &snapshot.linear {
+                vec![crate::linear::predict_linear_matrix(
+                    linear_model,
                     &matrix,
                     batch_samples.len(),
                     checked.len(),
-                    best_iter,
-                    Some(threads),
-                )?);
-                check_stop(&stopped)?;
-            }
+                )]
+            } else {
+                let lib = library
+                    .as_ref()
+                    .ok_or_else(|| CombineError::Data("missing LightGBM library handle".into()))?;
+                let member_boosters = match &mut boosters[fold_idx] {
+                    Some(list) => list,
+                    slot => {
+                        let loaded = snapshot
+                            .member_models()
+                            .into_iter()
+                            .map(|(_, best_iter, model_str)| {
+                                let (b, _) = Booster::load_from_string(lib, model_str)?;
+                                Ok::<_, CombineError>((best_iter, b))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        slot.insert(loaded)
+                    }
+                };
+                let mut scores = Vec::with_capacity(member_boosters.len());
+                for &(best_iter, ref booster) in member_boosters.iter() {
+                    scores.push(booster.predict_row_major_f32_with_threads(
+                        &matrix,
+                        batch_samples.len(),
+                        checked.len(),
+                        best_iter,
+                        Some(threads),
+                    )?);
+                    check_stop(&stopped)?;
+                }
+                scores
+            };
+            check_stop(&stopped)?;
+            let _ = &mut all_scores;
             let mut offset = 0usize;
             for (row, &date) in dates.iter().enumerate().take(r_end).skip(r) {
                 let day_samples = features.layout.samples(row..row + 1);
@@ -3006,7 +3294,12 @@ fn run_time_series_combine_with_threads(
         (x, y, cells)
     };
 
-    let library = LgbmLibrary::load(library_path)?;
+    let is_linear = combine_config.is_linear();
+    let library = if is_linear {
+        None
+    } else {
+        Some(LgbmLibrary::load(library_path)?)
+    };
     let threads = threads.max(1);
     let phys_cores = detect_physical_cores();
     let per_fold_bytes = (combine_config
@@ -3016,18 +3309,34 @@ fn run_time_series_combine_with_threads(
     .saturating_mul(num_features)
     .saturating_mul(size_of::<f32>())
     .max(1);
-    let (fold_concurrency, _seed_concurrency, booster_threads) = plan_fold_parallelism(
-        scheduled.len(),
-        1,
-        threads,
-        phys_cores,
-        combine_config.lgbm.num_threads,
-        per_fold_bytes,
-        IN_MEMORY_GRID_LIMIT_BYTES,
-    );
+    let (fold_concurrency, _seed_concurrency, booster_threads) = if is_linear {
+        let max_by_mem = (IN_MEMORY_GRID_LIMIT_BYTES / per_fold_bytes).max(1);
+        (
+            scheduled
+                .len()
+                .max(1)
+                .min(threads)
+                .min(phys_cores.max(1))
+                .min(max_by_mem),
+            1usize,
+            1usize,
+        )
+    } else {
+        plan_fold_parallelism(
+            scheduled.len(),
+            1,
+            threads,
+            phys_cores,
+            combine_config.lgbm.num_threads,
+            per_fold_bytes,
+            IN_MEMORY_GRID_LIMIT_BYTES,
+        )
+    };
     let mut params = combine_config.lgbm.clone();
-    params.num_threads = i32::try_from(booster_threads)
-        .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
+    if !is_linear {
+        params.num_threads = i32::try_from(booster_threads)
+            .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
+    }
     let stopped = || stop.load(Ordering::Relaxed);
     let mut oos_raw = vec![f64::NAN; rows * cols];
     let mut folds = Vec::with_capacity(scheduled.len());
@@ -3044,6 +3353,8 @@ fn run_time_series_combine_with_threads(
             gain_share: 0.0,
             split: 0.0,
             split_share: 0.0,
+            mean_coef: None,
+            coef_std: None,
         })
         .collect();
     let mut oos_predicted_cells = 0_usize;
@@ -3071,9 +3382,97 @@ fn run_time_series_combine_with_threads(
             )));
         }
         let train_samples = train_y.len();
+        let pred_start_ms = view.panel.bar_times[fold.pred.start].as_millis();
+        let pred_end_ms = view.panel.bar_times[fold.pred.end - 1].as_millis();
+        if let Some(linear_params) = &combine_config.linear {
+            let train_ds = crate::linear::LinearDataset {
+                x: &train_x,
+                y: &train_y,
+                base_weights: None,
+                day_counts: None,
+            };
+            let valid_owned = if let Some(vr) = &fold.valid {
+                let (vx, vy, _) = build_slice(vr.clone(), true);
+                (!vy.is_empty()).then_some((vx, vy))
+            } else {
+                None
+            };
+            let valid_samples = valid_owned.as_ref().map_or(0, |(_, vy)| vy.len());
+            let valid_ds = valid_owned
+                .as_ref()
+                .map(|(vx, vy)| crate::linear::LinearDataset {
+                    x: vx,
+                    y: vy,
+                    base_weights: None,
+                    day_counts: None,
+                });
+            let fit = crate::linear::fit_linear_fold(
+                &train_ds,
+                valid_ds.as_ref(),
+                num_features,
+                linear_params,
+                stop_fn,
+            )?;
+            let (pred_x, _, pred_cells) = build_slice(fold.pred.clone(), false);
+            let pred_samples = pred_cells.len();
+            let preds = if !pred_cells.is_empty() {
+                crate::linear::predict_linear_matrix(
+                    &fit.model,
+                    &pred_x,
+                    pred_samples,
+                    num_features,
+                )
+            } else {
+                Vec::new()
+            };
+            let gain: Vec<f64> = fit.model.weights.iter().map(|w| w.abs()).collect();
+            let split = vec![0.0_f64; num_features];
+            let summary_row = TsFoldSummary {
+                fold_index,
+                train_start_ms: view.panel.bar_times[fold.train.start].as_millis(),
+                train_end_ms: view.panel.bar_times[fold.train.end - 1].as_millis(),
+                valid_start_ms: fold
+                    .valid
+                    .as_ref()
+                    .map(|r| view.panel.bar_times[r.start].as_millis()),
+                valid_end_ms: fold
+                    .valid
+                    .as_ref()
+                    .map(|r| view.panel.bar_times[r.end - 1].as_millis()),
+                pred_start_ms,
+                pred_end_ms,
+                train_samples,
+                valid_samples,
+                pred_samples,
+                iterations_run: fit.iterations_run,
+                best_iteration: 1,
+                best_valid_loss: fit.best_valid_metric,
+                selected_alpha: Some(fit.model.selected_alpha),
+                active_features: Some(fit.active_features),
+            };
+            let model = TsFoldModelSnapshot {
+                fold_index,
+                pred_start_ms,
+                pred_end_ms,
+                best_iteration: 1,
+                model_str: String::new(),
+                linear: Some(fit.model),
+            };
+            return Ok(TsFoldOutput {
+                summary_row,
+                model,
+                gain,
+                split,
+                pred_cells,
+                preds,
+            });
+        }
+        let lib = library
+            .as_ref()
+            .ok_or_else(|| CombineError::Data("missing LightGBM library handle".into()))?;
         let mut valid_samples = 0_usize;
         let (booster, summary) = Booster::train_owned_with_cancellation(
-            &library,
+            lib,
             train_x,
             train_y,
             || {
@@ -3110,8 +3509,6 @@ fn run_time_series_combine_with_threads(
         } else {
             Vec::new()
         };
-        let pred_start_ms = view.panel.bar_times[fold.pred.start].as_millis();
-        let pred_end_ms = view.panel.bar_times[fold.pred.end - 1].as_millis();
         let summary_row = TsFoldSummary {
             fold_index,
             train_start_ms: view.panel.bar_times[fold.train.start].as_millis(),
@@ -3132,6 +3529,8 @@ fn run_time_series_combine_with_threads(
             iterations_run: summary.iterations_run,
             best_iteration: summary.best_iteration,
             best_valid_loss: summary.best_valid_loss,
+            selected_alpha: None,
+            active_features: None,
         };
         let model = TsFoldModelSnapshot {
             fold_index,
@@ -3139,6 +3538,7 @@ fn run_time_series_combine_with_threads(
             pred_end_ms,
             best_iteration: summary.best_iteration,
             model_str,
+            linear: None,
         };
         Ok(TsFoldOutput {
             summary_row,
@@ -3235,30 +3635,50 @@ fn run_time_series_combine_with_threads(
         fold_models.push(model);
     }
 
-    let gain_sum: f64 = feature_importance.iter().map(|r| r.gain).sum();
-    let split_sum: f64 = feature_importance.iter().map(|r| r.split).sum();
-    for row in &mut feature_importance {
-        row.gain_share = if gain_sum > 0.0 {
-            row.gain / gain_sum
-        } else {
-            0.0
-        };
-        row.split_share = if split_sum > 0.0 {
-            row.split / split_sum
-        } else {
-            0.0
-        };
+    if is_linear {
+        let linear_models: Vec<_> = fold_models
+            .iter()
+            .filter_map(|m| m.linear.as_ref())
+            .collect();
+        finalize_linear_importance(&mut feature_importance, &linear_models);
+    } else {
+        let gain_sum: f64 = feature_importance.iter().map(|r| r.gain).sum();
+        let split_sum: f64 = feature_importance.iter().map(|r| r.split).sum();
+        for row in &mut feature_importance {
+            row.gain_share = if gain_sum > 0.0 {
+                row.gain / gain_sum
+            } else {
+                0.0
+            };
+            row.split_share = if split_sum > 0.0 {
+                row.split / split_sum
+            } else {
+                0.0
+            };
+        }
     }
 
-    let hash_bytes = serde_json::to_vec(&(
-        "ts_combine",
-        &factor_metas,
-        combine_config,
-        eval_config.interval.as_str(),
-        eval_config.start_time_ms,
-        eval_config.end_time_ms,
-        view.data_cutoff_time_ms,
-    ))
+    let hash_bytes = if is_linear {
+        serde_json::to_vec(&(
+            "ts_combine_linear_v1",
+            &factor_metas,
+            linear_config_hash_view(combine_config),
+            eval_config.interval.as_str(),
+            eval_config.start_time_ms,
+            eval_config.end_time_ms,
+            view.data_cutoff_time_ms,
+        ))
+    } else {
+        serde_json::to_vec(&(
+            "ts_combine",
+            &factor_metas,
+            combine_config,
+            eval_config.interval.as_str(),
+            eval_config.start_time_ms,
+            eval_config.end_time_ms,
+            view.data_cutoff_time_ms,
+        ))
+    }
     .map_err(|e| CombineError::Data(e.to_string()))?;
     let combo_hash = format!("{:x}", Sha256::digest(hash_bytes));
 
@@ -3744,6 +4164,7 @@ fn predict_combo_signals_with_threads_validates_before_prepare() {
         best_iteration: 1,
         model_str: String::new(),
         members: Vec::new(),
+        linear: None,
     }];
 
     // Pre-cancelled stops before DataEngine::prepare (which would return Store/ManifestNotFound).
@@ -4328,6 +4749,61 @@ fn time_series_combine_parallel_folds_match_serial_bit_for_bit() {
             serde_json::to_vec(&serial.eval).unwrap()
         );
     }
+
+    // Linear crypto time-series combine runs without lib_lightgbm and is bit-exact.
+    let mut linear_cfg = combine_config.clone();
+    linear_cfg.linear = Some(qsuite_factor_types::combine::LinearTrainParams {
+        loss: qsuite_factor_types::combine::LinearLoss::Huber,
+        alpha: 1.0,
+        alpha_grid: Some(vec![0.1, 1.0, 10.0]),
+        valid_metric: qsuite_factor_types::combine::LinearValidMetric::RankIc,
+        l1_ratio: 0.25,
+        time_decay_halflife: Some(8.0),
+        ..Default::default()
+    });
+    let no_lgbm = Some(Path::new("/nonexistent/lib_lightgbm.so"));
+    let lin_serial = run_time_series_combine_with_threads(
+        &view,
+        &factors,
+        &linear_cfg,
+        &eval_config,
+        no_lgbm,
+        &stop,
+        1,
+    )
+    .unwrap();
+    let lin_par = run_time_series_combine_with_threads(
+        &view,
+        &factors,
+        &linear_cfg,
+        &eval_config,
+        no_lgbm,
+        &stop,
+        4,
+    )
+    .unwrap();
+    assert!(lin_serial.fold_models.iter().all(|m| m.linear.is_some()));
+    assert!(lin_serial.folds.iter().all(|f| f.selected_alpha.is_some()));
+    assert!(lin_serial.folds.iter().all(|f| f.active_features.is_some()));
+    assert_eq!(lin_serial.combo_hash, lin_par.combo_hash);
+    assert_eq!(lin_serial.fold_models, lin_par.fold_models);
+    assert_eq!(lin_serial.feature_importance, lin_par.feature_importance);
+    assert_eq!(
+        serde_json::to_vec(&lin_serial.eval).unwrap(),
+        serde_json::to_vec(&lin_par.eval).unwrap()
+    );
+    linear_cfg.lgbm.num_leaves = 99;
+    let lin_lgbm_ignored = run_time_series_combine_with_threads(
+        &view,
+        &factors,
+        &linear_cfg,
+        &eval_config,
+        no_lgbm,
+        &stop,
+        1,
+    )
+    .unwrap();
+    assert_eq!(lin_serial.combo_hash, lin_lgbm_ignored.combo_hash);
 
     let cancelled = run_time_series_combine_with_threads(
         &view,

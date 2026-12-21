@@ -1924,7 +1924,7 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
     let expected_units = gru_req.estimated_units();
     let gru_in = Arc::new(Input::new(gru_req, None).unwrap());
     assert_eq!(gru_in.work_units, expected_units);
-    assert_eq!(gru_in.max_parallelism, 1);
+    assert_eq!(gru_in.max_parallelism, expected_units);
     assert!(gru_in.work_units > 1);
     let units = gru_in.work_units;
     let mut gru_b = batch(10, 10, gru_in);
@@ -1953,9 +1953,29 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
     let now = Instant::now();
     let c = s.next(&mut nodes, true, now).unwrap().unwrap();
     let a = s.charge(c, &nodes[&1], 1, 1, now);
-    assert!(a.load.serial);
-    assert_eq!(a.load.threads, 1);
+    assert!(!a.load.serial);
+    assert_eq!(a.load.threads, expected_units.min(16));
     assert!(a.deadline >= now + Duration::from_secs(7200));
+
+    // Explicit GPU preference remains serial / 1 host thread.
+    let gpu_req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+        eval: gru_eval.clone(),
+        gru_config: Default::default(),
+        extra_factors: vec![],
+        device_preference: qsuite_factor_types::gru::DevicePreference::Cuda,
+        fingerprint: None,
+    });
+    let gpu_in = Arc::new(Input::new(gpu_req, None).unwrap());
+    assert_eq!(gpu_in.max_parallelism, 1);
+    let (mut gpu_n, _gpu_rx) = node(2, 16);
+    gpu_n.hello.capabilities.gru_backend = qsuite_worker_proto::GruBackendCapability::Cuda;
+    let mut gpu_nodes = BTreeMap::from([(2, gpu_n)]);
+    let mut gpu_s = ComputeScheduler::default();
+    gpu_s.submit(batch(12, 12, gpu_in), TaskPriority::Normal);
+    let c_gpu = gpu_s.next(&mut gpu_nodes, true, now).unwrap().unwrap();
+    let a_gpu = gpu_s.charge(c_gpu, &gpu_nodes[&2], 3, 3, now);
+    assert!(a_gpu.load.serial);
+    assert_eq!(a_gpu.load.threads, 1);
 
     let comb_req = ComputeRequest::RunCombine(RunCombineRequest {
         segment_start: start,
@@ -2353,7 +2373,7 @@ fn gru_eval_buckets_and_lgbm_folds_learn_independently() {
         }
         assert!((s.unit(bucket) - (0.9 * previous[i] + 1.)).abs() < 1e-10);
     }
-    assert_eq!(s.costs["EvalLgbm.Fold"].work_unit, "fold");
+    assert_eq!(s.costs["EvalCombine.Fold"].work_unit, "fold");
     assert_eq!(s.costs["EvalGru.Screen"].work_unit, "comparison");
     assert_eq!(s.costs.len(), 5);
 }
@@ -3837,4 +3857,72 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
     let bucket = CostBucket::from(ComputeKind::RunCombine);
     assert_eq!(bucket.key(), "RunCombine.FoldSeed");
     assert_eq!(bucket.cold().0, "fold_seed");
+}
+
+#[test]
+fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
+    use qsuite_core::TradeDate;
+    use qsuite_eval::EvalConfig;
+    use qsuite_factor_types::combine::{CombineConfig, CombineModelKind, LinearTrainParams};
+    let no_lgbm = WorkerCapabilities::new(false);
+    let with_lgbm = WorkerCapabilities::new(true);
+    let day: TradeDate = "2024-01-02".parse().unwrap();
+
+    let linear_cfg = CombineConfig {
+        linear: Some(LinearTrainParams::default()),
+        ..Default::default()
+    };
+    let lgbm_cfg = CombineConfig::default();
+
+    let req_linear = ComputeRequest::RunCombine(RunCombineRequest {
+        segment_start: day,
+        segment_end: Some(day),
+        eval_template: EvalConfig::new(day),
+        combine_config: linear_cfg,
+        inputs: vec![],
+    });
+    let req_lgbm = ComputeRequest::RunCombine(RunCombineRequest {
+        segment_start: day,
+        segment_end: Some(day),
+        eval_template: EvalConfig::new(day),
+        combine_config: lgbm_cfg,
+        inputs: vec![],
+    });
+    assert!(!req_linear.requires_lightgbm());
+    assert!(req_lgbm.requires_lightgbm());
+    assert!(no_lgbm.supports(&req_linear));
+    assert!(!no_lgbm.supports(&req_lgbm));
+    assert!(with_lgbm.supports(&req_lgbm));
+
+    let eval_linear = ComputeRequest::EvalCombine(EvalCombineRequest {
+        segment_start: day,
+        segment_end: Some(day),
+        eval_template: EvalConfig::new(day),
+        factor_expr_hash: String::new(),
+        model_kind: CombineModelKind::Linear,
+        preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsZscore,
+        sampling: None,
+        signal_ema_halflife: None,
+        inputs: vec![],
+        fold_count: Some(4),
+        model_sha256: "0".repeat(64),
+        model_blob: BlobRef { offset: 0, len: 0 },
+        blobs: vec![],
+    });
+    let eval_lgbm = ComputeRequest::EvalCombine(EvalCombineRequest {
+        model_kind: CombineModelKind::Lgbm,
+        ..match eval_linear.clone() {
+            ComputeRequest::EvalCombine(r) => r,
+            _ => unreachable!(),
+        }
+    });
+    assert!(no_lgbm.supports(&eval_linear));
+    assert!(!no_lgbm.supports(&eval_lgbm));
+
+    let lin_bucket = CostBucket::from(&req_linear);
+    let lgbm_bucket = CostBucket::from(&req_lgbm);
+    assert_eq!(lin_bucket, CostBucket::CombineLinearFold);
+    assert_eq!(lin_bucket.key(), "RunCombineLinear.Fold");
+    assert_eq!(lin_bucket.cold(), ("fold", 1.0));
+    assert_eq!(lgbm_bucket, CostBucket::CombineFoldSeed);
 }

@@ -727,7 +727,7 @@ impl ComputeKernel {
                     sec,
                 ))
             }
-            ComputeRequest::EvalLgbm(r) => {
+            ComputeRequest::EvalCombine(r) => {
                 let days = trading_days(r.segment_start, r.segment_end);
                 let features = r.inputs.len().max(1) as u64;
                 days.saturating_mul(sec)
@@ -745,20 +745,21 @@ impl ComputeKernel {
                     qsuite_factor_types::gru::BuiltinFeatureSet::PriceVolumeStd => 16,
                 };
                 let features = builtin.saturating_add(r.extra_factors.len() as u64).max(1);
+                let gru_cap = adaptive_gru_memory_limit_bytes(safe_limit_bytes) as u64;
+                let fold_bytes =
+                    estimate_gru_fold_bytes(&r.gru_config, sec as usize, features as usize) as u64;
                 let grid = days
                     .saturating_mul(sec)
                     .saturating_mul(features)
-                    .saturating_mul(4);
-                let autograd = (r.gru_config.gru.days_per_batch.max(1) as u64)
-                    .saturating_mul(sec)
-                    .saturating_mul(r.gru_config.seq_len.max(1) as u64)
-                    .saturating_mul(features)
-                    .saturating_mul(16);
-                grid.saturating_add(autograd).saturating_add(sample_bytes(
-                    r.gru_config.sample_filter.is_some(),
-                    days,
-                    sec,
-                ))
+                    .saturating_mul(4)
+                    .min(gru_cap);
+                let cache_budget = fold_bytes.min(gru_cap);
+                grid.saturating_add(cache_budget)
+                    .saturating_add(sample_bytes(
+                        r.gru_config.sample_filter.is_some(),
+                        days,
+                        sec,
+                    ))
             }
             ComputeRequest::RunBacktest(r) => {
                 // Both shared compact MarketSnapshotBase and shared DailyFactorTable are
@@ -871,6 +872,9 @@ impl ComputeKernel {
         let combine_memory_limit_bytes = admission
             .as_ref()
             .map(|a| adaptive_combine_memory_limit_bytes(a.guard().safe_limit_bytes()));
+        let gru_memory_limit_bytes = admission
+            .as_ref()
+            .map(|a| adaptive_gru_memory_limit_bytes(a.guard().safe_limit_bytes()));
         let mut session = KernelSession {
             lgbm_library_path: self.lgbm_library_path.as_deref(),
             crypto_store: self.crypto_store.as_ref(),
@@ -882,6 +886,7 @@ impl ComputeKernel {
             curation: &self.curation,
             scratch,
             combine_memory_limit_bytes,
+            gru_memory_limit_bytes,
         };
         let release = should_release_idle_data(&request);
         let is_curate_inspect = matches!(request, ComputeRequest::CurateInspect(_));
@@ -1009,7 +1014,7 @@ fn should_release_idle_data(request: &ComputeRequest) -> bool {
             | ComputeRequest::RunCombine(_)
             | ComputeRequest::RunCombineShard(_)
             | ComputeRequest::FinalizeCombine(_)
-            | ComputeRequest::EvalLgbm(_)
+            | ComputeRequest::EvalCombine(_)
             | ComputeRequest::EvalSingleFactor(_)
             | ComputeRequest::RunGruTrain(_)
             | ComputeRequest::EvalGru(_)
@@ -1050,6 +1055,7 @@ pub struct KernelSession<'a> {
     pub curation: &'a CurationRepCache,
     pub scratch: Option<Arc<dyn qsuite_combine::ScratchAdmission>>,
     pub combine_memory_limit_bytes: Option<usize>,
+    pub gru_memory_limit_bytes: Option<usize>,
 }
 fn check_stop(stop: &AtomicBool) -> Result<(), ProtoError> {
     if stop.load(Ordering::Relaxed) {
@@ -1195,6 +1201,7 @@ impl KernelSession<'_> {
             curation: &CurationRepCache::default(),
             scratch: None,
             combine_memory_limit_bytes: None,
+            gru_memory_limit_bytes: None,
         })
     }
 
@@ -1246,7 +1253,9 @@ impl KernelSession<'_> {
                 }
                 SingleFactorEvaluated(Box::new(EvalSingleFactorOutput { report }))
             }
-            ComputeRequest::EvalLgbm(req) => LgbmEvaluated(Box::new(self.eval_lgbm(req, stop)?)),
+            ComputeRequest::EvalCombine(req) => {
+                CombineEvaluated(Box::new(self.eval_combine(req, stop)?))
+            }
             ComputeRequest::RunBacktest(_) | ComputeRequest::RunCryptoBacktest(_) => {
                 return Err(ProtoError::Invalid("backtest requires qworker"));
             }
@@ -2244,7 +2253,7 @@ fn estimate_source_recompute_bytes(
     let signal_f64 = checked_mul(cells, 8, "signal_f64")?;
     match source {
         WireBacktestFactorSource::Expr { .. } => Ok(signal_f64),
-        WireBacktestFactorSource::Lgbm { input_exprs, .. } => {
+        WireBacktestFactorSource::Combine { input_exprs, .. } => {
             let features = (input_exprs.len().max(1)) as u64;
             let raw_grid =
                 checked_mul(checked_mul(cells, features, "lgbm_cells")?, 4, "lgbm_grid")?;
@@ -2389,7 +2398,7 @@ pub(crate) fn estimate_factor_signal_bytes(
     const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
     let retained_signals = eval_days.saturating_mul(sec).saturating_mul(24);
     let signal_gen = match source {
-        WireBacktestFactorSource::Lgbm { input_exprs, .. } => eval_days
+        WireBacktestFactorSource::Combine { input_exprs, .. } => eval_days
             .saturating_mul(sec)
             .saturating_mul(input_exprs.len().max(1) as u64)
             .saturating_mul(4)
@@ -2415,7 +2424,7 @@ pub(crate) fn estimate_factor_signal_bytes(
         WireBacktestFactorSource::Expr { .. } => eval_days.saturating_mul(sec).saturating_mul(16),
     };
     let filtered = match source {
-        WireBacktestFactorSource::Lgbm { sampling, .. } => sampling.is_some(),
+        WireBacktestFactorSource::Combine { sampling, .. } => sampling.is_some(),
         WireBacktestFactorSource::Gru { gru_config, .. } => gru_config.sample_filter.is_some(),
         _ => false,
     };
@@ -2759,7 +2768,8 @@ mod broker_tests {
         // and mounted factor signals are reserved on-demand exclusively by single-flight Leaders.
         assert_eq!(plain_bytes, 64 * 1024 * 1024);
 
-        let lgbm_source = |inputs: usize| WireBacktestFactorSource::Lgbm {
+        let lgbm_source = |inputs: usize| WireBacktestFactorSource::Combine {
+            model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
             preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
             sampling: None,
             signal_ema_halflife: None,

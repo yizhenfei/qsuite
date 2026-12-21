@@ -764,6 +764,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ),
                 (
                     "factor",
+                    25,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[24].name
+                ),
+                (
+                    "factor",
                     26,
                     qsuite_factor_store::FACTOR_MIGRATIONS[25].name
                 ),
@@ -2042,12 +2047,14 @@ mod market;
 #[path = "common/worker.rs"]
 mod worker;
 
+const COMBINE_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn wait_combine(
     store: &FactorStore,
     id: i64,
     condition: impl Fn(&qsuite_factor_store::StudyCombineRunRecord) -> bool,
 ) {
-    timeout(JOB_TIMEOUT, async {
+    timeout(COMBINE_TIMEOUT, async {
         loop {
             if condition(&store.get_study_combine_run(id).unwrap().run) {
                 break;
@@ -2056,7 +2063,12 @@ async fn wait_combine(
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for combine run {id}: {:?}",
+            store.get_study_combine_run(id).map(|d| d.run)
+        )
+    });
 }
 
 fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
@@ -2264,6 +2276,15 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
     .await
     .unwrap();
     wait_combine(&store, 1, |r| r.consecutive_failures == 1).await;
+    let first = store.get_study_combine_run(1).unwrap().run;
+    assert_eq!(first.status, StudyCombineRunStatus::Running);
+    assert_eq!(first.consecutive_failures, 1);
+    assert!(
+        first
+            .error_message
+            .unwrap()
+            .contains("transient write failure")
+    );
     manager
         .db_pool()
         .write_tx(|tx| -> std::result::Result<(), rusqlite::Error> {
@@ -2302,20 +2323,11 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
     ));
     wait_combine(&store, 3, |r| r.status == StudyCombineRunStatus::Cancelled).await;
     wait_combine(&store, 2, |r| r.status == StudyCombineRunStatus::Failed).await;
-    let first = store.get_study_combine_run(1).unwrap().run;
-    assert_eq!(first.status, StudyCombineRunStatus::Running);
-    assert_eq!(first.consecutive_failures, 1);
-    assert!(
-        first
-            .error_message
-            .unwrap()
-            .contains("transient write failure")
-    );
     wait_combine(&store, 1, |r| r.status == StudyCombineRunStatus::Failed).await;
     let mut input = CreateStudyCombineRunInput::default();
     input.combine_config.label_horizon = 4;
     let failed = timeout(
-        JOB_TIMEOUT,
+        COMBINE_TIMEOUT,
         manager.start_study_combine("fifo".into(), input, true),
     )
     .await
@@ -3474,6 +3486,7 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_delete;
          DROP TRIGGER IF EXISTS trg_factors_accepted_expr_update;
          DROP INDEX IF EXISTS idx_factors_discovery_end;
+         ALTER TABLE factor_combine_specs RENAME TO factor_lgbm_specs;
          ALTER TABLE factors DROP COLUMN discovery_end_date;
          ALTER TABLE study_seed_runs DROP COLUMN firewall_blocked_count;
          DROP TABLE IF EXISTS mining_range_factors;

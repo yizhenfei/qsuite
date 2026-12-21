@@ -1021,6 +1021,7 @@ impl WorkerCluster {
         let mut cmd = Command::new(&self.bin);
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         configure_allocator(&mut cmd, |key| std::env::var_os(key).is_some());
+        configure_gru_threads(&mut cmd, |key| std::env::var_os(key).is_some());
         Ok(cmd
             .arg("--config")
             .arg(path)
@@ -1347,6 +1348,14 @@ impl WorkerCluster {
         }
     }
 }
+fn configure_gru_threads(cmd: &mut Command, mut defined: impl FnMut(&str) -> bool) {
+    for (key, value) in [("CANDLE_NUM_THREADS", "1"), ("RAYON_NUM_THREADS", "1")] {
+        if !defined(key) {
+            cmd.env(key, value);
+        }
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 fn configure_allocator(cmd: &mut Command, mut defined: impl FnMut(&str) -> bool) {
     for (key, value) in [
@@ -1358,6 +1367,23 @@ fn configure_allocator(cmd: &mut Command, mut defined: impl FnMut(&str) -> bool)
             cmd.env(key, value);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn gru_thread_settings_only_fill_worker_defaults() {
+    let mut cmd = Command::new("qworker");
+    configure_gru_threads(&mut cmd, |key| key == "RAYON_NUM_THREADS");
+    let vars = cmd
+        .as_std()
+        .get_envs()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(vars.len(), 1);
+    assert_eq!(
+        vars[std::ffi::OsStr::new("CANDLE_NUM_THREADS")],
+        Some(std::ffi::OsStr::new("1"))
+    );
+    assert!(!vars.contains_key(std::ffi::OsStr::new("RAYON_NUM_THREADS")));
 }
 
 #[cfg(test)]

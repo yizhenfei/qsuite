@@ -1,8 +1,16 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 fn check_stop(stop: &AtomicBool) -> Result<(), GruError> {
     if stop.load(Ordering::Acquire) {
+        Err(GruError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+fn check_stop_pair(stop: &AtomicBool, abort: &AtomicBool) -> Result<(), GruError> {
+    if stop.load(Ordering::Acquire) || abort.load(Ordering::Acquire) {
         Err(GruError::Cancelled)
     } else {
         Ok(())
@@ -94,12 +102,108 @@ impl<'a> ProgressEmitter<'a> {
 }
 
 use crate::{
-    FeaturePreprocess, GruError, GruFoldSummary, GruHyperParams, GruLoss, GruModel, GruModelEntry,
-    GruSeedSummary, GruTrainConfig, LabelMode, SequenceBatch, TsGruFoldSummary, TsGruModelEntry,
-    features::{RollingFeatureWindow, feature_fields},
+    FeaturePreprocess, GruError, GruFoldSummary, GruHyperParams, GruInferenceView, GruLoss,
+    GruModel, GruModelEntry, GruSeedSummary, GruTrainConfig, LabelMode, TsGruFoldSummary,
+    TsGruModelEntry,
+    features::{
+        FoldTensorCache, PredictDaySection, RollingFeatureWindow, feature_fields,
+        pack_cached_days_tfb, pack_predict_days_tfb,
+    },
     model::clip_gradients,
     required_warmup_days, resolve_device,
 };
+
+const CPU_TRAIN_MICRO_BATCH_DAYS: usize = 1;
+const VAL_BATCH_DAYS: usize = 1;
+const PREDICT_BATCH_DAYS: usize = 1;
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+
+#[derive(Debug, Clone, Copy)]
+pub struct GruRuntimeOptions {
+    pub compute_threads: Option<usize>,
+    pub train_memory_budget_bytes: usize,
+}
+
+impl Default for GruRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            compute_threads: None,
+            train_memory_budget_bytes: adaptive_gru_memory_limit_bytes(0),
+        }
+    }
+}
+
+/// Computes an adaptive per-task GRU training cache memory budget from the worker's safe limit.
+pub fn adaptive_gru_memory_limit_bytes(worker_memory_limit_bytes: u64) -> usize {
+    if worker_memory_limit_bytes == 0 {
+        return GIB as usize;
+    }
+    let bytes = if worker_memory_limit_bytes < 2 * GIB {
+        (worker_memory_limit_bytes / 4).max(128 * MIB)
+    } else {
+        (worker_memory_limit_bytes / 4).clamp(GIB, 16 * GIB)
+    };
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+/// Estimates peak memory bytes for one fold's cached tensors plus one autograd batch.
+pub fn estimate_gru_fold_bytes(
+    config: &GruTrainConfig,
+    securities: usize,
+    features: usize,
+) -> usize {
+    let window_days = config
+        .train_window
+        .saturating_add(config.valid_window)
+        .max(1);
+    let cache_bytes = window_days
+        .saturating_mul(securities)
+        .saturating_mul(config.seq_len.max(1))
+        .saturating_mul(features.max(1))
+        .saturating_mul(std::mem::size_of::<f32>());
+    let width = (config.gru.hidden_size.saturating_mul(3))
+        .max(features)
+        .max(1);
+    let effective_batch_days = if matches!(config.gru.device, crate::DevicePreference::Cpu) {
+        config
+            .gru
+            .days_per_batch
+            .clamp(1, CPU_TRAIN_MICRO_BATCH_DAYS)
+    } else {
+        config.gru.days_per_batch.max(1)
+    };
+    let autograd_bytes = effective_batch_days
+        .saturating_mul(securities)
+        .saturating_mul(config.seq_len.max(1))
+        .saturating_mul(width)
+        .saturating_mul(16);
+    cache_bytes.saturating_add(autograd_bytes)
+}
+
+pub(crate) fn plan_gru_parallelism(
+    is_cpu: bool,
+    effective_threads: usize,
+    physical_cores: usize,
+    folds_in_range: usize,
+    seeds: usize,
+    est_fold_bytes: usize,
+    budget_bytes: usize,
+) -> (usize, usize) {
+    if !is_cpu {
+        return (1, 1);
+    }
+    let worker_budget = effective_threads.min(physical_cores).max(1);
+    let max_folds_by_mem = (budget_bytes / est_fold_bytes.max(1)).max(1);
+    let fold_concurrency = folds_in_range
+        .max(1)
+        .min(worker_budget)
+        .min(max_folds_by_mem)
+        .max(1);
+    let seed_concurrency = seeds.max(1).min(worker_budget / fold_concurrency).max(1);
+    (fold_concurrency, seed_concurrency)
+}
 
 #[derive(Debug)]
 pub struct GruTrainOutput {
@@ -200,6 +304,29 @@ pub fn run_gru_train_cancellable_with_progress(
     stop: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(GruTrainProgress)>,
 ) -> Result<GruTrainOutput, GruError> {
+    run_gru_train_with_options(
+        engine,
+        extra_factors,
+        eval_config,
+        config,
+        fingerprint,
+        GruRuntimeOptions::default(),
+        stop,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_gru_train_with_options(
+    engine: &mut DataEngine,
+    extra_factors: &[FactorSpec],
+    eval_config: &EvalConfig,
+    config: &GruTrainConfig,
+    fingerprint: Option<&FingerprintConfig>,
+    options: GruRuntimeOptions,
+    stop: &AtomicBool,
+    on_progress: Option<&mut dyn FnMut(GruTrainProgress)>,
+) -> Result<GruTrainOutput, GruError> {
     check_stop(stop)?;
     if config.gru.loss == GruLoss::NetSharpe
         || config.label_mode == LabelMode::VolScaledReturn
@@ -244,9 +371,309 @@ pub fn run_gru_train_cancellable_with_progress(
         config,
         warmup,
         fingerprint,
+        options,
         stop,
         &mut emitter,
     )
+}
+
+struct FoldWork {
+    fold_index: usize,
+    train_start: qsuite_core::TradeDate,
+    train_end: qsuite_core::TradeDate,
+    valid_start: Option<qsuite_core::TradeDate>,
+    valid_end: Option<qsuite_core::TradeDate>,
+    pred_start: qsuite_core::TradeDate,
+    pred_end: qsuite_core::TradeDate,
+    pred_day_start: usize,
+    train_samples: usize,
+    valid_samples: usize,
+    pool_summary: Option<qsuite_factor_types::combine::PoolSummary>,
+    cache: Arc<FoldTensorCache>,
+    pred_batches: Vec<PredictDaySection>,
+}
+
+struct FoldOutput {
+    fold_index: usize,
+    pred_day_start: usize,
+    pred_rows: Vec<f64>,
+    pred_samples: usize,
+    summary: GruFoldSummary,
+    models: Vec<GruModelEntry>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fold_cache(
+    grid: &RollingFeatureWindow<'_>,
+    labels: &[f32],
+    feature_start: usize,
+    securities: usize,
+    train_range: Range<usize>,
+    valid_range: Option<Range<usize>>,
+    loss: GruLoss,
+) -> (Arc<FoldTensorCache>, usize, usize) {
+    let min_samples = if loss == GruLoss::IcLoss { 10 } else { 1 };
+    let mut train_days = Vec::with_capacity(train_range.len());
+    let mut train_samples = 0usize;
+    for day in train_range {
+        let label_row = &labels[day * securities..(day + 1) * securities];
+        if let Some(section) =
+            grid.extract_labeled_day_section(feature_start + day, label_row, min_samples)
+        {
+            train_samples += section.securities;
+            train_days.push(section);
+        }
+    }
+    let mut valid_days = Vec::new();
+    let mut valid_samples = 0usize;
+    if let Some(range) = valid_range {
+        valid_days.reserve(range.len());
+        for day in range {
+            let label_row = &labels[day * securities..(day + 1) * securities];
+            if let Some(section) =
+                grid.extract_labeled_day_section(feature_start + day, label_row, min_samples)
+            {
+                valid_samples += section.securities;
+                valid_days.push(section);
+            }
+        }
+    }
+    (
+        Arc::new(FoldTensorCache {
+            steps: train_days
+                .first()
+                .or_else(|| valid_days.first())
+                .map_or(0, |d| {
+                    d.values.len() / (d.securities.max(1) * grid.feature_count().max(1))
+                }),
+            features: grid.feature_count(),
+            train_days,
+            valid_days,
+        }),
+        train_samples,
+        valid_samples,
+    )
+}
+
+enum FoldMsg {
+    Progress(GruTrainProgress, bool),
+    Done(Result<FoldOutput, GruError>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_fold_work(
+    work: FoldWork,
+    config: &GruTrainConfig,
+    feature_count: usize,
+    securities: usize,
+    device: &Device,
+    folds_total: usize,
+    total_fold_seeds: usize,
+    seed_concurrency: usize,
+    completed: &AtomicUsize,
+    stop: &AtomicBool,
+    abort: &AtomicBool,
+    tx: Option<&mpsc::Sender<FoldMsg>>,
+    inline_emitter: Option<&mut ProgressEmitter<'_>>,
+) -> Result<FoldOutput, GruError> {
+    let seeds_total = config.gru.seeds.len();
+    let denom = total_fold_seeds.max(1) as f64;
+    let inline_cell = inline_emitter.map(std::cell::RefCell::new);
+
+    let emit_progress = |p: GruTrainProgress, force: bool| {
+        if let Some(cell) = &inline_cell {
+            cell.borrow_mut().emit(p, force);
+        } else if let Some(tx) = tx {
+            let _ = tx.send(FoldMsg::Progress(p, force));
+        }
+    };
+
+    let train_one_seed = |seed_index: usize,
+                          seed: u64,
+                          emit: &mut dyn FnMut(GruTrainProgress, bool)|
+     -> Result<(usize, GruModel, GruSeedSummary, Vec<u8>), GruError> {
+        check_stop_pair(stop, abort)?;
+        let done = completed.load(Ordering::Relaxed);
+        emit(
+            GruTrainProgress {
+                phase: GruTrainPhase::Training,
+                fold_index: work.fold_index,
+                folds_total,
+                seed_index,
+                seeds_total,
+                seed,
+                epoch: 0,
+                epochs_total: config.gru.epochs,
+                completed_fold_seeds: done,
+                total_fold_seeds,
+                fraction: done as f64 / denom,
+            },
+            true,
+        );
+        let model = GruModel::new(feature_count, &config.gru, seed, device)?;
+        let summary = fit_seed(
+            &model,
+            &work.cache,
+            &config.gru,
+            seed,
+            device,
+            stop,
+            abort,
+            emit,
+            work.fold_index,
+            folds_total,
+            seed_index,
+            seeds_total,
+            completed,
+            total_fold_seeds,
+        )?;
+        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(
+            GruTrainProgress {
+                phase: GruTrainPhase::Training,
+                fold_index: work.fold_index,
+                folds_total,
+                seed_index,
+                seeds_total,
+                seed,
+                epoch: summary.epochs_run,
+                epochs_total: config.gru.epochs,
+                completed_fold_seeds: done,
+                total_fold_seeds,
+                fraction: done as f64 / denom,
+            },
+            true,
+        );
+        let bytes = model.to_bytes()?;
+        Ok((seed_index, model, summary, bytes))
+    };
+
+    let mut seed_results: Vec<(usize, GruModel, GruSeedSummary, Vec<u8>)> =
+        if seed_concurrency > 1 && seeds_total > 1 {
+            let tx_seed = tx.expect("concurrent seeds require progress channel");
+            let next_seed = AtomicUsize::new(0);
+            let next_seed_ref = &next_seed;
+            let workers = seed_concurrency.min(seeds_total);
+            let parts: Vec<Result<Vec<_>, GruError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let tx_local = tx_seed.clone();
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            let mut emit = |p: GruTrainProgress, force: bool| {
+                                let _ = tx_local.send(FoldMsg::Progress(p, force));
+                            };
+                            loop {
+                                let idx = next_seed_ref.fetch_add(1, Ordering::Relaxed);
+                                let Some(&seed) = config.gru.seeds.get(idx) else {
+                                    break;
+                                };
+                                match train_one_seed(idx, seed, &mut emit) {
+                                    Ok(item) => local.push(item),
+                                    Err(err) => {
+                                        abort.store(true, Ordering::Release);
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("GRU seed worker"))
+                    .collect()
+            });
+            let mut merged = Vec::with_capacity(seeds_total);
+            for part in parts {
+                merged.extend(part?);
+            }
+            merged.sort_by_key(|(idx, _, _, _)| *idx);
+            merged
+        } else {
+            let mut merged = Vec::with_capacity(seeds_total);
+            let mut emit = |p: GruTrainProgress, force: bool| emit_progress(p, force);
+            for (seed_index, &seed) in config.gru.seeds.iter().enumerate() {
+                merged.push(train_one_seed(seed_index, seed, &mut emit)?);
+            }
+            merged
+        };
+
+    let mut models = Vec::with_capacity(seed_results.len());
+    let mut seeds = Vec::with_capacity(seed_results.len());
+    let mut fold_models = Vec::with_capacity(seed_results.len());
+    for (_, model, summary, safetensors_bytes) in seed_results.drain(..) {
+        fold_models.push(GruModelEntry {
+            fold_index: work.fold_index,
+            seed: summary.seed,
+            pred_start: work.pred_start,
+            pred_end: work.pred_end,
+            best_epoch: summary.best_epoch,
+            safetensors_bytes,
+        });
+        seeds.push(summary);
+        models.push(model);
+    }
+
+    let done = completed.load(Ordering::Relaxed);
+    emit_progress(
+        GruTrainProgress {
+            phase: GruTrainPhase::Predicting,
+            fold_index: work.fold_index,
+            folds_total,
+            seed_index: seeds_total,
+            seeds_total,
+            seed: config.gru.seeds.last().copied().unwrap_or(0),
+            epoch: 0,
+            epochs_total: config.gru.epochs,
+            completed_fold_seeds: done,
+            total_fold_seeds,
+            fraction: done as f64 / denom,
+        },
+        true,
+    );
+
+    let mut pred_rows = vec![f64::NAN; work.pred_batches.len() * securities];
+    let mut pred_samples = 0usize;
+    let views: Vec<GruInferenceView> = models
+        .iter()
+        .map(GruModel::inference_view)
+        .collect::<Result<Vec<_>, _>>()?;
+    pred_samples += predict_tfb_chunks(
+        &views,
+        &work.pred_batches,
+        config.seq_len,
+        feature_count,
+        securities,
+        device,
+        PREDICT_BATCH_DAYS,
+        stop,
+        abort,
+        &mut pred_rows,
+    )?;
+
+    Ok(FoldOutput {
+        fold_index: work.fold_index,
+        pred_day_start: work.pred_day_start,
+        pred_rows,
+        pred_samples,
+        summary: GruFoldSummary {
+            pool: work.pool_summary,
+            fold_index: work.fold_index,
+            train_start: work.train_start,
+            train_end: work.train_end,
+            valid_start: work.valid_start,
+            valid_end: work.valid_end,
+            pred_start: work.pred_start,
+            pred_end: work.pred_end,
+            train_samples: work.train_samples,
+            valid_samples: work.valid_samples,
+            pred_samples,
+            seeds,
+        },
+        models: fold_models,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -257,6 +684,7 @@ fn train_checked(
     config: &GruTrainConfig,
     warmup: usize,
     fingerprint: Option<&FingerprintConfig>,
+    options: GruRuntimeOptions,
     stop: &AtomicBool,
     emitter: &mut ProgressEmitter<'_>,
 ) -> Result<GruTrainOutput, GruError> {
@@ -290,6 +718,7 @@ fn train_checked(
         ctx.0.manifest_id.as_str(),
     )?;
     let device = resolve_device(config.gru.device)?;
+    let is_cpu = matches!(device, Device::Cpu);
     let pool = ctx.sample_pool(config.walk_forward().sampling(), true)?;
     let mut train_window =
         RollingFeatureWindow::new(panel, ctx.mask(), extras, config, 0, pool.as_ref())?;
@@ -346,11 +775,44 @@ fn train_checked(
     let folds_total = schedule.len();
     let seeds_total = config.gru.seeds.len();
     let total_fold_seeds = folds_total.saturating_mul(seeds_total);
-    let mut completed_fold_seeds = 0usize;
-    let denom = total_fold_seeds.max(1) as f64;
     let seq_lookback = config.seq_len.saturating_sub(1);
     let feature_count = train_window.feature_count();
-    for (fold_index, fold) in schedule.iter().enumerate() {
+
+    let physical_cores = qsuite_combine::detect_physical_cores();
+    let effective_threads = options.compute_threads.unwrap_or(physical_cores).max(1);
+    let est_fold_bytes = estimate_gru_fold_bytes(config, n, feature_count);
+    let (fold_concurrency, seed_concurrency) = plan_gru_parallelism(
+        is_cpu,
+        effective_threads,
+        physical_cores,
+        folds_total,
+        seeds_total,
+        est_fold_bytes,
+        options.train_memory_budget_bytes,
+    );
+    let feature_threads = if is_cpu {
+        effective_threads
+            .min(physical_cores)
+            .min(extras.len().max(1))
+            .max(1)
+    } else {
+        1
+    };
+
+    let completed = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+
+    let mut commit_output = |out: FoldOutput| {
+        let target_start = out.pred_day_start * n;
+        oos_signals[target_start..target_start + out.pred_rows.len()]
+            .copy_from_slice(&out.pred_rows);
+        oos_predicted_cells += out.pred_samples;
+        folds.push(out.summary);
+        fold_models.extend(out.models);
+    };
+
+    let mut build_next_fold = |fold_index: usize| -> Result<FoldWork, GruError> {
+        let fold = &schedule[fold_index];
         let train_end_rel = fold.valid.as_ref().map_or(fold.train.end, |v| v.end);
         let train_req_end = feature_start + train_end_rel;
         let pred_req_end = feature_start + fold.pred.end;
@@ -359,7 +821,7 @@ fn train_checked(
         } else {
             train_req_end.max(pred_req_end)
         };
-        train_window.advance_to(window_end, 1, stop)?;
+        train_window.advance_to(window_end, feature_threads, stop)?;
         if train_end_rel > labels_built_until {
             let new_until = train_end_rel.min(label_rows);
             for row in labels_built_until..new_until {
@@ -399,143 +861,38 @@ fn train_checked(
             }
             labels_built_until = new_until;
         }
-        let labeled = LabeledGrid {
-            grid: &train_window,
-            labels: &labels,
+        let (cache, train_samples, valid_samples) = build_fold_cache(
+            &train_window,
+            &labels,
             feature_start,
-            securities: n,
-        };
-        let (train_days, train_samples) = labeled.usable_days(fold.train.clone(), config.gru.loss);
-        let (valid_days, valid_samples) = fold.valid.clone().map_or((Vec::new(), 0), |days| {
-            labeled.usable_days(days, config.gru.loss)
-        });
-        if train_days.is_empty() || (fold.valid.is_some() && valid_days.is_empty()) {
+            n,
+            fold.train.clone(),
+            fold.valid.clone(),
+            config.gru.loss,
+        );
+        if cache.train_days.is_empty() || (fold.valid.is_some() && cache.valid_days.is_empty()) {
             return Err(GruError::Data(format!(
                 "fold {fold_index} has no usable training or validation sections"
             )));
         }
-        let pred_start = dates[fold.pred.start];
-        let pred_end = dates[fold.pred.end - 1];
-        let mut models = Vec::new();
-        let mut seeds = Vec::new();
-        for (seed_index, &seed) in config.gru.seeds.iter().enumerate() {
-            check_stop(stop)?;
-            emitter.emit(
-                GruTrainProgress {
-                    phase: GruTrainPhase::Training,
-                    fold_index,
-                    folds_total,
-                    seed_index,
-                    seeds_total,
-                    seed,
-                    epoch: 0,
-                    epochs_total: config.gru.epochs,
-                    completed_fold_seeds,
-                    total_fold_seeds,
-                    fraction: completed_fold_seeds as f64 / denom,
-                },
-                true,
-            );
-            let model = GruModel::new(feature_count, &config.gru, seed, &device)?;
-            let summary = fit_seed(
-                &model,
-                &labeled,
-                &train_days,
-                &valid_days,
-                &config.gru,
-                seed,
-                &device,
-                stop,
-                emitter,
-                fold_index,
-                folds_total,
-                seed_index,
-                seeds_total,
-                completed_fold_seeds,
-                total_fold_seeds,
-            )?;
-            completed_fold_seeds += 1;
-            emitter.emit(
-                GruTrainProgress {
-                    phase: GruTrainPhase::Training,
-                    fold_index,
-                    folds_total,
-                    seed_index,
-                    seeds_total,
-                    seed,
-                    epoch: summary.epochs_run,
-                    epochs_total: config.gru.epochs,
-                    completed_fold_seeds,
-                    total_fold_seeds,
-                    fraction: completed_fold_seeds as f64 / denom,
-                },
-                true,
-            );
-            let bytes = model.to_bytes()?;
-            fold_models.push(GruModelEntry {
-                fold_index,
-                seed,
-                pred_start,
-                pred_end,
-                best_epoch: summary.best_epoch,
-                safetensors_bytes: bytes,
-            });
-            seeds.push(summary);
-            models.push(model);
-        }
-        emitter.emit(
-            GruTrainProgress {
-                phase: GruTrainPhase::Predicting,
-                fold_index,
-                folds_total,
-                seed_index: seeds_total,
-                seeds_total,
-                seed: config.gru.seeds.last().copied().unwrap_or(0),
-                epoch: 0,
-                epochs_total: config.gru.epochs,
-                completed_fold_seeds,
-                total_fold_seeds,
-                fraction: completed_fold_seeds as f64 / denom,
-            },
-            true,
-        );
-        let mut pred_samples = 0;
         let pred_grid = if let Some(oos) = oos_window.as_mut() {
-            oos.advance_to(pred_req_end, 1, stop)?;
+            oos.advance_to(pred_req_end, feature_threads, stop)?;
             &*oos
         } else {
             &train_window
         };
+        let mut pred_batches = Vec::with_capacity(fold.pred.len());
         for day in fold.pred.clone() {
             check_stop(stop)?;
-            let target = (day - history) * n;
-            pred_samples += predict_section(
-                &models,
-                &pred_grid.sequence_window(feature_start + day),
-                &mut oos_signals[target..target + n],
-            )?;
+            pred_batches.push(pred_grid.extract_predict_day_tfb(feature_start + day));
         }
-        oos_predicted_cells += pred_samples;
-        folds.push(GruFoldSummary {
-            pool: pool.as_ref().map(|p| {
-                p.summary(
-                    feature_start,
-                    fold.train.clone(),
-                    fold.valid.clone(),
-                    &usable,
-                )
-            }),
-            fold_index,
-            train_start: dates[fold.train.start],
-            train_end: dates[fold.train.end - 1],
-            valid_start: fold.valid.as_ref().map(|valid| dates[valid.start]),
-            valid_end: fold.valid.as_ref().map(|valid| dates[valid.end - 1]),
-            pred_start,
-            pred_end,
-            train_samples,
-            valid_samples,
-            pred_samples,
-            seeds,
+        let pool_summary = pool.as_ref().map(|p| {
+            p.summary(
+                feature_start,
+                fold.train.clone(),
+                fold.valid.clone(),
+                &usable,
+            )
         });
         if let Some(next_fold) = schedule.get(fold_index + 1) {
             let next_train_keep =
@@ -549,7 +906,203 @@ fn train_checked(
                 train_window.release_before(next_train_keep.min(next_pred_keep));
             }
         }
+        Ok(FoldWork {
+            fold_index,
+            train_start: dates[fold.train.start],
+            train_end: dates[fold.train.end - 1],
+            valid_start: fold.valid.as_ref().map(|valid| dates[valid.start]),
+            valid_end: fold.valid.as_ref().map(|valid| dates[valid.end - 1]),
+            pred_start: dates[fold.pred.start],
+            pred_end: dates[fold.pred.end - 1],
+            pred_day_start: fold.pred.start - history,
+            train_samples,
+            valid_samples,
+            pool_summary,
+            cache,
+            pred_batches,
+        })
+    };
+
+    if fold_concurrency <= 1 && seed_concurrency <= 1 {
+        for fold_index in 0..folds_total {
+            check_stop(stop)?;
+            let work = build_next_fold(fold_index)?;
+            let out = execute_fold_work(
+                work,
+                config,
+                feature_count,
+                n,
+                &device,
+                folds_total,
+                total_fold_seeds,
+                1,
+                &completed,
+                stop,
+                &abort,
+                None,
+                Some(&mut *emitter),
+            )?;
+            commit_output(out);
+        }
+    } else {
+        let worker_count = fold_concurrency.max(1);
+        let mut first_err: Option<GruError> = None;
+        let mut pending = BTreeMap::<usize, FoldOutput>::new();
+        let mut next_commit = 0usize;
+        let mut record_err = |err: GruError| {
+            abort.store(true, Ordering::Release);
+            if first_err.is_none()
+                || (matches!(err, GruError::Cancelled) && stop.load(Ordering::Acquire))
+            {
+                first_err = Some(err);
+            }
+        };
+
+        let (work_tx, work_rx) = mpsc::channel::<FoldWork>();
+        let (msg_tx, msg_rx) = mpsc::channel::<FoldMsg>();
+        let work_rx = Mutex::new(work_rx);
+        std::thread::scope(|scope| {
+            let work_rx = &work_rx;
+
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let msg_tx = msg_tx.clone();
+                let device = &device;
+                let completed = &completed;
+                let abort = &abort;
+                handles.push(scope.spawn(move || {
+                    loop {
+                        let work = {
+                            let rx = work_rx.lock().unwrap_or_else(|e| e.into_inner());
+                            rx.recv()
+                        };
+                        let Ok(work) = work else {
+                            break;
+                        };
+                        let res = execute_fold_work(
+                            work,
+                            config,
+                            feature_count,
+                            n,
+                            device,
+                            folds_total,
+                            total_fold_seeds,
+                            seed_concurrency,
+                            completed,
+                            stop,
+                            abort,
+                            Some(&msg_tx),
+                            None,
+                        );
+                        if res.is_err() {
+                            abort.store(true, Ordering::Release);
+                        }
+                        if msg_tx.send(FoldMsg::Done(res)).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            drop(msg_tx);
+
+            let mut in_flight = 0usize;
+            for fold_index in 0..folds_total {
+                while let Ok(msg) = msg_rx.try_recv() {
+                    match msg {
+                        FoldMsg::Progress(p, force) => emitter.emit(p, force),
+                        FoldMsg::Done(res) => {
+                            in_flight = in_flight.saturating_sub(1);
+                            match res {
+                                Ok(out) => {
+                                    pending.insert(out.fold_index, out);
+                                }
+                                Err(err) => record_err(err),
+                            }
+                        }
+                    }
+                }
+                while let Some(out) = pending.remove(&next_commit) {
+                    commit_output(out);
+                    next_commit += 1;
+                }
+                if abort.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                    break;
+                }
+                while in_flight >= worker_count {
+                    let Ok(msg) = msg_rx.recv() else {
+                        break;
+                    };
+                    match msg {
+                        FoldMsg::Progress(p, force) => emitter.emit(p, force),
+                        FoldMsg::Done(res) => {
+                            in_flight = in_flight.saturating_sub(1);
+                            match res {
+                                Ok(out) => {
+                                    pending.insert(out.fold_index, out);
+                                }
+                                Err(err) => record_err(err),
+                            }
+                            while let Some(out) = pending.remove(&next_commit) {
+                                commit_output(out);
+                                next_commit += 1;
+                            }
+                        }
+                    }
+                    if abort.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                if abort.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match build_next_fold(fold_index) {
+                    Ok(work) => {
+                        if work_tx.send(work).is_err() {
+                            break;
+                        }
+                        in_flight += 1;
+                    }
+                    Err(err) => {
+                        record_err(err);
+                        break;
+                    }
+                }
+            }
+            drop(work_tx);
+            while in_flight > 0 {
+                let Ok(msg) = msg_rx.recv() else {
+                    break;
+                };
+                match msg {
+                    FoldMsg::Progress(p, force) => emitter.emit(p, force),
+                    FoldMsg::Done(res) => {
+                        in_flight = in_flight.saturating_sub(1);
+                        match res {
+                            Ok(out) => {
+                                pending.insert(out.fold_index, out);
+                            }
+                            Err(err) => record_err(err),
+                        }
+                    }
+                }
+            }
+            for handle in handles {
+                handle.join().expect("GRU fold worker");
+            }
+        });
+
+        while let Some(out) = pending.remove(&next_commit) {
+            commit_output(out);
+            next_commit += 1;
+        }
+        if stop.load(Ordering::Acquire) {
+            return Err(GruError::Cancelled);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
     }
+
     emitter.emit(
         GruTrainProgress {
             phase: GruTrainPhase::Evaluating,
@@ -581,74 +1134,106 @@ fn train_checked(
     })
 }
 
-struct LabeledGrid<'a> {
-    grid: &'a RollingFeatureWindow<'a>,
-    labels: &'a [f32],
-    feature_start: usize,
-    securities: usize,
-}
-
-impl LabeledGrid<'_> {
-    fn label_row(&self, day: usize) -> &[f32] {
-        &self.labels[day * self.securities..(day + 1) * self.securities]
-    }
-
-    fn usable_days(&self, range: Range<usize>, loss: GruLoss) -> (Vec<usize>, usize) {
-        let min_samples = if loss == GruLoss::IcLoss { 10 } else { 1 };
-        let mut samples = 0;
-        let days = range
-            .filter(|&day| {
-                let labels = self.label_row(day);
-                let count = self
-                    .grid
-                    .sequence_members(self.feature_start + day)
-                    .filter(|&col| labels[col].is_finite())
-                    .count();
-                if count < min_samples {
-                    return false;
-                }
-                samples += count;
-                true
-            })
-            .collect();
-        (days, samples)
-    }
-
-    fn tensors(
-        &self,
-        day: usize,
-        model: &GruModel,
-        device: &Device,
-    ) -> Result<(Tensor, Tensor), GruError> {
-        let labels = self.label_row(day);
-        let batch = self
-            .grid
-            .window_filter(self.feature_start + day, |col| labels[col].is_finite());
-        let targets: Vec<_> = batch.securities.iter().map(|&col| labels[col]).collect();
-        let rows = targets.len();
-        Ok((
-            model.input(&batch)?,
-            Tensor::from_vec(targets, rows, device)?,
-        ))
-    }
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_seed_for_test(
+    model: &GruModel,
+    cache: &FoldTensorCache,
+    config: &GruHyperParams,
+    seed: u64,
+    device: &Device,
+    micro_batch_days: usize,
+    val_batch_days: usize,
+    use_detached_val: bool,
+    stop: &AtomicBool,
+    abort: &AtomicBool,
+    fold_index: usize,
+    folds_total: usize,
+    completed: &AtomicUsize,
+) -> Result<GruSeedSummary, GruError> {
+    let mut noop = |_p: GruTrainProgress, _force: bool| {};
+    fit_seed_with_micro_batch(
+        model,
+        cache,
+        config,
+        seed,
+        device,
+        micro_batch_days,
+        val_batch_days,
+        use_detached_val,
+        stop,
+        abort,
+        &mut noop,
+        fold_index,
+        folds_total,
+        0,
+        1,
+        completed,
+        folds_total,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn fit_seed(
     model: &GruModel,
-    data: &LabeledGrid<'_>,
-    train_days: &[usize],
-    valid_days: &[usize],
+    cache: &FoldTensorCache,
     config: &GruHyperParams,
     seed: u64,
     device: &Device,
     stop: &AtomicBool,
-    emitter: &mut ProgressEmitter<'_>,
+    abort: &AtomicBool,
+    emit: &mut dyn FnMut(GruTrainProgress, bool),
     fold_index: usize,
     folds_total: usize,
     seed_index: usize,
     seeds_total: usize,
-    completed_fold_seeds: usize,
+    completed: &AtomicUsize,
+    total_fold_seeds: usize,
+) -> Result<GruSeedSummary, GruError> {
+    let micro_batch_days = if matches!(device, Device::Cpu) {
+        CPU_TRAIN_MICRO_BATCH_DAYS
+    } else {
+        config.days_per_batch.max(1)
+    };
+    fit_seed_with_micro_batch(
+        model,
+        cache,
+        config,
+        seed,
+        device,
+        micro_batch_days,
+        VAL_BATCH_DAYS,
+        true,
+        stop,
+        abort,
+        emit,
+        fold_index,
+        folds_total,
+        seed_index,
+        seeds_total,
+        completed,
+        total_fold_seeds,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_seed_with_micro_batch(
+    model: &GruModel,
+    cache: &FoldTensorCache,
+    config: &GruHyperParams,
+    seed: u64,
+    device: &Device,
+    micro_batch_days: usize,
+    val_batch_days: usize,
+    use_detached_val: bool,
+    stop: &AtomicBool,
+    abort: &AtomicBool,
+    emit: &mut dyn FnMut(GruTrainProgress, bool),
+    fold_index: usize,
+    folds_total: usize,
+    seed_index: usize,
+    seeds_total: usize,
+    completed: &AtomicUsize,
     total_fold_seeds: usize,
 ) -> Result<GruSeedSummary, GruError> {
     let vars = model.variables();
@@ -661,7 +1246,7 @@ fn fit_seed(
         },
     )?;
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let mut days = train_days.to_vec();
+    let mut days: Vec<usize> = (0..cache.train_days.len()).collect();
     let mut summary = GruSeedSummary {
         seed,
         epochs_run: 0,
@@ -672,29 +1257,73 @@ fn fit_seed(
     let total_batches = days.len().div_ceil(config.days_per_batch.max(1)).max(1);
     let epochs_denom = config.epochs.max(1) as f64;
     let fs_denom = total_fold_seeds.max(1) as f64;
+    let micro_cap = micro_batch_days.max(1);
+    let val_cap = val_batch_days.max(1);
     for epoch in 1..=config.epochs {
         days.shuffle(&mut rng);
-        for (batch_idx, days) in days.chunks(config.days_per_batch).enumerate() {
-            check_stop(stop)?;
-            let losses = days
+        for (batch_idx, day_indices) in days.chunks(config.days_per_batch).enumerate() {
+            check_stop_pair(stop, abort)?;
+            let batch_days: Vec<_> = day_indices
                 .iter()
-                .map(|&day| {
-                    let (input, target) = data.tensors(day, model, device)?;
-                    section_loss(
-                        &model.forward(&input, Some(&mut rng))?,
-                        &target,
-                        config.loss,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let loss = Tensor::stack(&losses, 0)?.mean_all()?;
-            scalar_loss(&loss)?;
-            let mut gradients = loss.backward()?;
+                .map(|&idx| &cache.train_days[idx])
+                .collect();
+            let mut gradients = if batch_days.len() <= micro_cap {
+                let (x_tfb, counts) =
+                    pack_cached_days_tfb(&batch_days, cache.steps, cache.features, device)?;
+                let preds = model.forward_tfb(&x_tfb, Some(&mut rng))?;
+                let mut losses = Vec::with_capacity(batch_days.len());
+                let mut offset = 0usize;
+                for (day_sec, &len) in batch_days.iter().zip(&counts) {
+                    let pred_d = preds.narrow(0, offset, len)?;
+                    let target_d = Tensor::from_slice(&day_sec.targets, len, device)?;
+                    losses.push(section_loss(&pred_d, &target_d, config.loss)?);
+                    offset += len;
+                }
+                let loss = Tensor::stack(&losses, 0)?.mean_all()?;
+                scalar_loss(&loss)?;
+                loss.backward()?
+            } else {
+                let inv_d = 1.0 / batch_days.len() as f64;
+                let mut acc_grads: Option<candle_core::backprop::GradStore> = None;
+                for chunk in batch_days.chunks(micro_cap) {
+                    check_stop_pair(stop, abort)?;
+                    let (x_tfb, counts) =
+                        pack_cached_days_tfb(chunk, cache.steps, cache.features, device)?;
+                    let preds = model.forward_tfb(&x_tfb, Some(&mut rng))?;
+                    let mut losses = Vec::with_capacity(chunk.len());
+                    let mut offset = 0usize;
+                    for (day_sec, &len) in chunk.iter().zip(&counts) {
+                        let pred_d = preds.narrow(0, offset, len)?;
+                        let target_d = Tensor::from_slice(&day_sec.targets, len, device)?;
+                        losses.push(section_loss(&pred_d, &target_d, config.loss)?);
+                        offset += len;
+                    }
+                    let chunk_loss = (Tensor::stack(&losses, 0)?.sum_all()? * inv_d)?;
+                    scalar_loss(&chunk_loss)?;
+                    let mut chunk_grads = chunk_loss.backward()?;
+                    if let Some(acc) = acc_grads.as_mut() {
+                        for var in &vars {
+                            if let Some(g) = chunk_grads.remove(var) {
+                                let merged = if let Some(prev) = acc.remove(var) {
+                                    (prev + g)?
+                                } else {
+                                    g
+                                };
+                                acc.insert(var, merged);
+                            }
+                        }
+                    } else {
+                        acc_grads = Some(chunk_grads);
+                    }
+                }
+                acc_grads.ok_or_else(|| GruError::Data("empty GRU batch".into()))?
+            };
             clip_gradients(&vars, &mut gradients, config.grad_clip)?;
             optimizer.step(&gradients)?;
             let sub =
                 ((epoch - 1) as f64 + (batch_idx + 1) as f64 / total_batches as f64) / epochs_denom;
-            emitter.emit(
+            let done = completed.load(Ordering::Relaxed);
+            emit(
                 GruTrainProgress {
                     phase: GruTrainPhase::Training,
                     fold_index,
@@ -704,16 +1333,17 @@ fn fit_seed(
                     seed,
                     epoch,
                     epochs_total: config.epochs,
-                    completed_fold_seeds,
+                    completed_fold_seeds: done,
                     total_fold_seeds,
-                    fraction: (completed_fold_seeds as f64 + sub) / fs_denom,
+                    fraction: (done as f64 + sub) / fs_denom,
                 },
                 false,
             );
         }
         summary.epochs_run = epoch;
         let epoch_sub = epoch as f64 / epochs_denom;
-        emitter.emit(
+        let done = completed.load(Ordering::Relaxed);
+        emit(
             GruTrainProgress {
                 phase: GruTrainPhase::Training,
                 fold_index,
@@ -723,23 +1353,38 @@ fn fit_seed(
                 seed,
                 epoch,
                 epochs_total: config.epochs,
-                completed_fold_seeds,
+                completed_fold_seeds: done,
                 total_fold_seeds,
-                fraction: (completed_fold_seeds as f64 + epoch_sub) / fs_denom,
+                fraction: (done as f64 + epoch_sub) / fs_denom,
             },
             false,
         );
-        if valid_days.is_empty() {
+        if cache.valid_days.is_empty() {
             continue;
         }
+        let val_view = use_detached_val
+            .then(|| model.inference_view())
+            .transpose()?;
         let mut validation_loss = 0.0;
-        for &day in valid_days {
-            check_stop(stop)?;
-            let (input, target) = data.tensors(day, model, device)?;
-            let loss = section_loss(&model.forward(&input, None)?, &target, config.loss)?;
-            validation_loss += scalar_loss(&loss)?;
+        for chunk in cache.valid_days.chunks(val_cap) {
+            check_stop_pair(stop, abort)?;
+            let refs: Vec<_> = chunk.iter().collect();
+            let (x_tfb, counts) = pack_cached_days_tfb(&refs, cache.steps, cache.features, device)?;
+            let preds = if let Some(view) = &val_view {
+                view.forward_tfb(&x_tfb)?
+            } else {
+                model.forward_tfb(&x_tfb, None)?
+            };
+            let mut offset = 0usize;
+            for (day_sec, &len) in refs.iter().zip(&counts) {
+                let pred_d = preds.narrow(0, offset, len)?;
+                let target_d = Tensor::from_slice(&day_sec.targets, len, device)?;
+                let loss = section_loss(&pred_d, &target_d, config.loss)?;
+                validation_loss += scalar_loss(&loss)?;
+                offset += len;
+            }
         }
-        validation_loss /= valid_days.len() as f64;
+        validation_loss /= cache.valid_days.len() as f64;
         if summary
             .best_valid_loss
             .is_none_or(|best| validation_loss < best)
@@ -904,6 +1549,26 @@ pub fn train_crypto_gru(
     build_fingerprint: bool,
     stop: &AtomicBool,
 ) -> Result<TsGruTrainOutput, GruError> {
+    train_crypto_gru_with_options(
+        view,
+        extras,
+        config,
+        eval_config,
+        build_fingerprint,
+        GruRuntimeOptions::default(),
+        stop,
+    )
+}
+
+pub fn train_crypto_gru_with_options(
+    view: &qsuite_data_engine::CryptoDataView,
+    extras: &[CheckedFactor],
+    config: &GruTrainConfig,
+    eval_config: &qsuite_eval::TimeSeriesEvalConfig,
+    build_fingerprint: bool,
+    options: GruRuntimeOptions,
+    stop: &AtomicBool,
+) -> Result<TsGruTrainOutput, GruError> {
     config.validate(extras.len())?;
     eval_config
         .validate()
@@ -983,8 +1648,34 @@ pub fn train_crypto_gru(
         out
     };
 
-    for (fold_index, fold) in scheduled.into_iter().enumerate() {
-        check_stop(stop)?;
+    struct CryptoFoldOutput {
+        fold_index: usize,
+        pred_range: Range<usize>,
+        pred_values: Vec<f64>,
+        pred_samples: usize,
+        summary: TsGruFoldSummary,
+        models: Vec<TsGruModelEntry>,
+    }
+
+    let is_cpu = matches!(device, Device::Cpu);
+    let physical_cores = qsuite_combine::detect_physical_cores();
+    let effective_threads = options.compute_threads.unwrap_or(physical_cores).max(1);
+    let est_fold_bytes = estimate_gru_fold_bytes(config, cols, grid.feature_count());
+    let (fold_concurrency, _) = plan_gru_parallelism(
+        is_cpu,
+        effective_threads,
+        physical_cores,
+        scheduled.len(),
+        config.gru.seeds.len(),
+        est_fold_bytes,
+        options.train_memory_budget_bytes,
+    );
+
+    let run_crypto_fold = |fold_index: usize,
+                           fold: &qsuite_combine::Fold,
+                           abort: &AtomicBool|
+     -> Result<CryptoFoldOutput, GruError> {
+        check_stop_pair(stop, abort)?;
         let train_chunks = chunk_ranges(fold.train.clone());
         let valid_chunks = fold.valid.clone().map(chunk_ranges).unwrap_or_default();
         if train_chunks.is_empty() {
@@ -994,11 +1685,12 @@ pub fn train_crypto_gru(
         }
         let mut models = Vec::with_capacity(config.gru.seeds.len());
         let mut seeds = Vec::with_capacity(config.gru.seeds.len());
+        let mut local_fold_models = Vec::with_capacity(config.gru.seeds.len());
         let pred_start_ms = view.panel.bar_times[fold.pred.start].as_millis();
         let pred_end_ms = view.panel.bar_times[fold.pred.end - 1].as_millis();
 
         for &seed in &config.gru.seeds {
-            check_stop(stop)?;
+            check_stop_pair(stop, abort)?;
             let model = GruModel::new(grid.feature_count(), &config.gru, seed, &device)?;
             let vars = model.variables();
             let mut optimizer = AdamW::new(
@@ -1024,7 +1716,7 @@ pub fn train_crypto_gru(
             for epoch in 1..=config.gru.epochs {
                 order.shuffle(&mut rng);
                 for &(col, ref range) in &order {
-                    check_stop(stop)?;
+                    check_stop_pair(stop, abort)?;
                     let input = grid.trajectory_tensor(col, range.clone(), &device)?;
                     let logits = model.forward_trajectory(&input, Some(&mut rng))?;
                     let loss = if config.gru.loss == GruLoss::NetSharpe {
@@ -1088,13 +1780,14 @@ pub fn train_crypto_gru(
                 if valid_chunks.is_empty() {
                     continue;
                 }
+                let val_view = model.inference_view()?;
                 let mut val_sum = 0.0;
                 let mut val_cnt = 0_usize;
                 for col in 0..cols {
                     for range in &valid_chunks {
-                        check_stop(stop)?;
+                        check_stop_pair(stop, abort)?;
                         let input = grid.trajectory_tensor(col, range.clone(), &device)?;
-                        let logits = model.forward_trajectory(&input, None)?;
+                        let logits = val_view.forward_trajectory(&input)?;
                         let loss = if config.gru.loss == GruLoss::NetSharpe {
                             let pos = crate::model::activate_positions(
                                 &logits,
@@ -1168,7 +1861,7 @@ pub fn train_crypto_gru(
             if let Some(w) = best_weights {
                 model.restore(&w)?;
             }
-            fold_models.push(TsGruModelEntry {
+            local_fold_models.push(TsGruModelEntry {
                 fold_index,
                 seed,
                 pred_start_ms,
@@ -1181,12 +1874,18 @@ pub fn train_crypto_gru(
         }
 
         // OOS inference: for NetSharpe average bounded seed positions directly without cross-sectional z-score.
+        let views: Vec<GruInferenceView> = models
+            .iter()
+            .map(GruModel::inference_view)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut pred_values = vec![f64::NAN; fold.pred.len() * cols];
         let mut pred_samples = 0_usize;
         for col in 0..cols {
+            check_stop_pair(stop, abort)?;
             let input = grid.trajectory_tensor(col, fold.pred.clone(), &device)?;
             let mut acc = vec![0.0_f64; fold.pred.len()];
-            for model in &models {
-                let logits = model.forward_trajectory(&input, None)?;
+            for model_view in &views {
+                let logits = model_view.forward_trajectory(&input)?;
                 let out_t = if config.gru.loss == GruLoss::NetSharpe {
                     crate::model::activate_positions(&logits, eval_config.position_mode)?
                 } else {
@@ -1202,31 +1901,88 @@ pub fn train_crypto_gru(
                 let t = fold.pred.start + offset;
                 let k = t * cols + col;
                 if !view.halted[k] {
-                    oos_raw[k] = a * inv;
+                    pred_values[offset * cols + col] = a * inv;
                     pred_samples += 1;
                 }
             }
         }
-        oos_predicted_cells += pred_samples;
-        folds.push(TsGruFoldSummary {
+        Ok(CryptoFoldOutput {
             fold_index,
-            train_start_ms: view.panel.bar_times[fold.train.start].as_millis(),
-            train_end_ms: view.panel.bar_times[fold.train.end - 1].as_millis(),
-            valid_start_ms: fold
-                .valid
-                .as_ref()
-                .map(|r| view.panel.bar_times[r.start].as_millis()),
-            valid_end_ms: fold
-                .valid
-                .as_ref()
-                .map(|r| view.panel.bar_times[r.end - 1].as_millis()),
-            pred_start_ms,
-            pred_end_ms,
-            train_samples: fold.train.len() * cols,
-            valid_samples: fold.valid.as_ref().map_or(0, |r| r.len() * cols),
+            pred_range: fold.pred.clone(),
+            pred_values,
             pred_samples,
-            seeds,
+            summary: TsGruFoldSummary {
+                fold_index,
+                train_start_ms: view.panel.bar_times[fold.train.start].as_millis(),
+                train_end_ms: view.panel.bar_times[fold.train.end - 1].as_millis(),
+                valid_start_ms: fold
+                    .valid
+                    .as_ref()
+                    .map(|r| view.panel.bar_times[r.start].as_millis()),
+                valid_end_ms: fold
+                    .valid
+                    .as_ref()
+                    .map(|r| view.panel.bar_times[r.end - 1].as_millis()),
+                pred_start_ms,
+                pred_end_ms,
+                train_samples: fold.train.len() * cols,
+                valid_samples: fold.valid.as_ref().map_or(0, |r| r.len() * cols),
+                pred_samples,
+                seeds,
+            },
+            models: local_fold_models,
+        })
+    };
+
+    let abort = AtomicBool::new(false);
+    let mut ordered_outputs = BTreeMap::<usize, CryptoFoldOutput>::new();
+    if fold_concurrency <= 1 {
+        for (fold_index, fold) in scheduled.iter().enumerate() {
+            let out = run_crypto_fold(fold_index, fold, &abort)?;
+            ordered_outputs.insert(out.fold_index, out);
+        }
+    } else {
+        let next_fold = AtomicUsize::new(0);
+        let parts: Vec<Result<Vec<CryptoFoldOutput>, GruError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..fold_concurrency)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_fold.fetch_add(1, Ordering::Relaxed);
+                            let Some(fold) = scheduled.get(idx) else {
+                                break;
+                            };
+                            match run_crypto_fold(idx, fold, &abort) {
+                                Ok(out) => local.push(out),
+                                Err(err) => {
+                                    abort.store(true, Ordering::Release);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("crypto GRU fold worker"))
+                .collect()
         });
+        for part in parts {
+            for out in part? {
+                ordered_outputs.insert(out.fold_index, out);
+            }
+        }
+    }
+
+    for (_, out) in ordered_outputs {
+        let start = out.pred_range.start * cols;
+        oos_raw[start..start + out.pred_values.len()].copy_from_slice(&out.pred_values);
+        oos_predicted_cells += out.pred_samples;
+        folds.push(out.summary);
+        fold_models.extend(out.models);
     }
 
     let hash_bytes = serde_json::to_vec(&(
@@ -1299,30 +2055,71 @@ pub fn train_crypto_gru(
     })
 }
 
-fn predict_section(
-    models: &[GruModel],
-    batch: &SequenceBatch,
-    scores: &mut [f64],
+#[allow(clippy::too_many_arguments)]
+fn predict_tfb_chunks(
+    views: &[GruInferenceView],
+    days: &[PredictDaySection],
+    steps: usize,
+    features: usize,
+    securities: usize,
+    device: &Device,
+    batch_days: usize,
+    stop: &AtomicBool,
+    abort: &AtomicBool,
+    out_rows: &mut [f64],
 ) -> Result<usize, GruError> {
-    for &col in &batch.securities {
-        scores[col] = 0.0;
-    }
-    for model in models {
-        let mut section: Vec<_> = batch
-            .securities
+    let mut total_samples = 0usize;
+    let inv_models = 1.0 / views.len().max(1) as f64;
+    let cap = batch_days.max(1);
+    for (chunk_idx, chunk) in days.chunks(cap).enumerate() {
+        check_stop_pair(stop, abort)?;
+        let non_empty: Vec<(usize, &PredictDaySection)> = chunk
             .iter()
-            .copied()
-            .zip(model.predict(batch)?.into_iter().map(f64::from))
+            .enumerate()
+            .filter(|(_, d)| !d.securities.is_empty())
             .collect();
-        if section.iter().any(|&(_, value)| !value.is_finite()) {
-            return Err(GruError::Data("non-finite GRU prediction".into()));
+        if non_empty.is_empty() {
+            continue;
         }
-        standardize(&mut section);
-        for (col, score) in section {
-            scores[col] += score / models.len() as f64;
+        let refs: Vec<_> = non_empty.iter().map(|(_, d)| *d).collect();
+        let (x_tfb, counts) = pack_predict_days_tfb(&refs, steps, features, device)?;
+        let base_day = chunk_idx * cap;
+        for (local_idx, day_sec) in &non_empty {
+            let row = &mut out_rows
+                [(base_day + local_idx) * securities..(base_day + local_idx + 1) * securities];
+            for &col in &day_sec.securities {
+                row[col] = 0.0;
+            }
+            total_samples += day_sec.securities.len();
+        }
+        for view in views {
+            let all_preds = view.predict_tfb(&x_tfb)?;
+            let mut offset = 0usize;
+            for ((local_idx, day_sec), &len) in non_empty.iter().zip(&counts) {
+                let mut section: Vec<(usize, f64)> = day_sec
+                    .securities
+                    .iter()
+                    .copied()
+                    .zip(
+                        all_preds[offset..offset + len]
+                            .iter()
+                            .map(|&v| f64::from(v)),
+                    )
+                    .collect();
+                if section.iter().any(|&(_, value)| !value.is_finite()) {
+                    return Err(GruError::Data("non-finite GRU prediction".into()));
+                }
+                standardize(&mut section);
+                let row = &mut out_rows
+                    [(base_day + local_idx) * securities..(base_day + local_idx + 1) * securities];
+                for (col, score) in section {
+                    row[col] += score * inv_models;
+                }
+                offset += len;
+            }
         }
     }
-    Ok(batch.securities.len())
+    Ok(total_samples)
 }
 
 pub fn predict_gru_signals(
@@ -1557,7 +2354,7 @@ pub fn predict_gru_signals_on_view_with_threads(
         check_stop(stop)?;
         let max_day = day_entries.iter().map(|&(_, d)| d).max().unwrap_or(0);
         window.advance_to(max_day + 1, threads, stop)?;
-        let models = folds[*fold_idx]
+        let views = folds[*fold_idx]
             .1
             .iter()
             .map(|model| {
@@ -1566,18 +2363,23 @@ pub fn predict_gru_signals_on_view_with_threads(
                     &config.gru,
                     &model.safetensors_bytes,
                     &device,
-                )
+                )?
+                .inference_view()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if matches!(device, Device::Cpu) && threads > 1 && day_entries.len() > 1 {
-            let next = std::sync::atomic::AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        if matches!(device, Device::Cpu) && threads > 1 && day_entries.len() > PREDICT_BATCH_DAYS {
+            let chunks: Vec<&[(usize, usize)]> = day_entries.chunks(PREDICT_BATCH_DAYS).collect();
+            let next = AtomicUsize::new(0);
             let next_ref = &next;
-            let entries_ref = day_entries.as_slice();
-            let models_ref = &models;
+            let chunks_ref = chunks.as_slice();
+            let views_ref = &views;
             let window_ref = &window;
-            let workers = threads.min(day_entries.len());
-            type DayPreds = Vec<(usize, Vec<f64>)>;
-            let results: Vec<Result<DayPreds, GruError>> = std::thread::scope(|scope| {
+            let abort_ref = &abort;
+            let device_ref = &device;
+            let workers = threads.min(chunks.len());
+            type ChunkPreds = Vec<(usize, Vec<f64>)>;
+            let results: Vec<Result<ChunkPreds, GruError>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers)
                     .map(|_| {
                         scope.spawn(move || {
@@ -1585,16 +2387,29 @@ pub fn predict_gru_signals_on_view_with_threads(
                             loop {
                                 check_stop(stop)?;
                                 let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                                let Some(&(offset, day)) = entries_ref.get(idx) else {
+                                let Some(&chunk_entries) = chunks_ref.get(idx) else {
                                     break;
                                 };
-                                let mut row = vec![f64::NAN; n];
-                                predict_section(
-                                    models_ref,
-                                    &window_ref.sequence_window(day),
-                                    &mut row,
+                                let day_sections: Vec<_> = chunk_entries
+                                    .iter()
+                                    .map(|&(_, day)| window_ref.extract_predict_day_tfb(day))
+                                    .collect();
+                                let mut buf = vec![f64::NAN; chunk_entries.len() * n];
+                                predict_tfb_chunks(
+                                    views_ref,
+                                    &day_sections,
+                                    config.seq_len,
+                                    feature_count,
+                                    n,
+                                    device_ref,
+                                    PREDICT_BATCH_DAYS,
+                                    stop,
+                                    abort_ref,
+                                    &mut buf,
                                 )?;
-                                out.push((offset, row));
+                                for (i, &(offset, _)) in chunk_entries.iter().enumerate() {
+                                    out.push((offset, buf[i * n..(i + 1) * n].to_vec()));
+                                }
                             }
                             Ok(out)
                         })
@@ -1611,13 +2426,25 @@ pub fn predict_gru_signals_on_view_with_threads(
                 }
             }
         } else {
-            for &(offset, day) in day_entries {
-                check_stop(stop)?;
-                predict_section(
-                    &models,
-                    &window.sequence_window(day),
-                    &mut signals[offset * n..(offset + 1) * n],
-                )?;
+            let day_sections: Vec<_> = day_entries
+                .iter()
+                .map(|&(_, day)| window.extract_predict_day_tfb(day))
+                .collect();
+            let mut buf = vec![f64::NAN; day_entries.len() * n];
+            predict_tfb_chunks(
+                &views,
+                &day_sections,
+                config.seq_len,
+                feature_count,
+                n,
+                &device,
+                PREDICT_BATCH_DAYS,
+                stop,
+                &abort,
+                &mut buf,
+            )?;
+            for (i, &(offset, _)) in day_entries.iter().enumerate() {
+                signals[offset * n..(offset + 1) * n].copy_from_slice(&buf[i * n..(i + 1) * n]);
             }
         }
         if let Some(cb) = &mut on_progress {

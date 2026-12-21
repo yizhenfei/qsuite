@@ -2,8 +2,9 @@ use super::*;
 use qsuite_combine::{predict_on_view_with_runtime, signal_matrix};
 use qsuite_eval::{DedupRankPanel, coarse_screen};
 use qsuite_gru::{
-    DevicePreference, GruError, GruTrainPhase, decode_gru_models_blob, encode_gru_models_blob,
-    gru_inference_warmup, predict_gru_signals_cancellable, run_gru_train_cancellable_with_progress,
+    DevicePreference, GruError, GruRuntimeOptions, GruTrainPhase, decode_gru_models_blob,
+    encode_gru_models_blob, gru_inference_warmup, is_cpu_device, predict_gru_signals_cancellable,
+    run_gru_train_with_options,
 };
 
 fn emit_progress(
@@ -111,7 +112,7 @@ fn dedup_panel_and_fp(
             values.truncate(ctx.obs_dates().len() * ctx.0.securities().len());
             (ctx, values)
         }
-        WireBacktestFactorSource::Lgbm {
+        WireBacktestFactorSource::Combine {
             preprocess,
             sampling,
             signal_ema_halflife,
@@ -190,6 +191,19 @@ fn dedup_panel_and_fp(
 }
 
 impl KernelSession<'_> {
+    pub(super) fn gru_runtime_options(&self, threads: usize) -> GruRuntimeOptions {
+        match self.gru_memory_limit_bytes {
+            Some(limit) => GruRuntimeOptions {
+                compute_threads: Some(threads.max(1)),
+                train_memory_budget_bytes: limit,
+            },
+            None => GruRuntimeOptions {
+                compute_threads: Some(threads.max(1)),
+                ..GruRuntimeOptions::default()
+            },
+        }
+    }
+
     pub(super) fn run_gru_train(
         &mut self,
         mut req: RunGruTrainRequest,
@@ -197,7 +211,15 @@ impl KernelSession<'_> {
         mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<RunGruTrainResponse, ProtoError> {
         req.gru_config.gru.device = req.device_preference;
-        let _lease = self.lease_external(1, stop)?;
+        let is_cpu = is_cpu_device(req.device_preference)?;
+        let desired = if is_cpu {
+            self.pool.num_threads().max(1)
+        } else {
+            1
+        };
+        let lease = self.lease_external(desired, stop)?;
+        let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
+        let options = self.gru_runtime_options(leased_threads);
         let mut forward = |p: qsuite_gru::GruTrainProgress| match p.phase {
             GruTrainPhase::Preparing => {
                 emit_progress(
@@ -253,12 +275,13 @@ impl KernelSession<'_> {
                 );
             }
         };
-        let out = run_gru_train_cancellable_with_progress(
+        let out = run_gru_train_with_options(
             self.data,
             &parse_inputs(&req.extra_factors)?,
             &req.eval,
             &req.gru_config,
             None,
+            options,
             stop,
             Some(&mut forward),
         )?;

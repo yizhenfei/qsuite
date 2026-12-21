@@ -13,6 +13,7 @@ cuda = ["candle-core/cuda", "candle-nn/cuda"]
 [dependencies]
 candle-core.workspace = true
 candle-nn.workspace = true
+pulp.workspace = true
 qsuite-combine.workspace = true
 qsuite-core.workspace = true
 qsuite-eval.workspace = true

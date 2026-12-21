@@ -118,12 +118,28 @@ impl KernelSession<'_> {
             },
         )
         .map_err(|e| ProtoError::Storage(e.to_string()))?;
-        let out = qsuite_gru::train_crypto_gru(
+        let is_cpu = qsuite_gru::is_cpu_device(req.gru_config.gru.device).map_err(|e| match e {
+            qsuite_gru::GruError::Cancelled => ProtoError::Cancelled,
+            qsuite_gru::GruError::DeviceUnavailable(..) => {
+                ProtoError::CapabilityUnavailable(e.to_string())
+            }
+            other => ProtoError::Config(other.to_string()),
+        })?;
+        let desired = if is_cpu {
+            self.pool.num_threads().max(1)
+        } else {
+            1
+        };
+        let lease = self.lease_external(desired, stop)?;
+        let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
+        let options = self.gru_runtime_options(leased_threads);
+        let out = qsuite_gru::train_crypto_gru_with_options(
             &view,
             &extras,
             &req.gru_config,
             &req.eval_config,
             req.build_fingerprint,
+            options,
             stop,
         )
         .map_err(|e| match e {

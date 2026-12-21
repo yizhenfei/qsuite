@@ -365,11 +365,11 @@ impl KernelSession<'_> {
             blobs,
         })
     }
-    pub(super) fn eval_lgbm(
+    pub(super) fn eval_combine(
         &mut self,
-        req: EvalLgbmRequest,
+        req: EvalCombineRequest,
         stop: &AtomicBool,
-    ) -> Result<EvalLgbmOutput, ProtoError> {
+    ) -> Result<EvalCombineOutput, ProtoError> {
         let model_bytes = req.model_blob.bytes(&req.blobs)?;
         verify_blob_sha256(model_bytes, &req.model_sha256)?;
         let fold_models = qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
@@ -456,7 +456,7 @@ impl KernelSession<'_> {
         let values = signal_matrix(&ctx, signals);
         let report = ctx.evaluate_signal_matrix(&values, &req.factor_expr_hash, warmup, &eval)?;
         check_stop(stop)?;
-        Ok(EvalLgbmOutput {
+        Ok(EvalCombineOutput {
             panel_scope: ctx.panel_cache_scope(&eval),
             report,
         })

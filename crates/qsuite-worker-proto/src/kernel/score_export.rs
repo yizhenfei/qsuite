@@ -288,7 +288,8 @@ impl KernelSession<'_> {
                     Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
                 })?
             }
-            WireBacktestFactorSource::Lgbm {
+            WireBacktestFactorSource::Combine {
+                model_kind,
                 preprocess,
                 sampling,
                 signal_ema_halflife,
@@ -309,10 +310,11 @@ impl KernelSession<'_> {
                     .iter()
                     .map(check_factor)
                     .collect::<Result<Vec<_>, _>>()?;
-                let key = BacktestSignalKey::for_lgbm(
+                let key = BacktestSignalKey::for_combine(
                     manifest_id,
                     start,
                     end,
+                    model_kind,
                     preprocess,
                     sampling.as_ref(),
                     signal_ema_halflife,

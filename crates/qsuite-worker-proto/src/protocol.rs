@@ -164,7 +164,7 @@ impl ComputeDemandSpec {
                 ComputeKind::PrepareCombine
                     | ComputeKind::RunCombine
                     | ComputeKind::FinalizeCombine
-                    | ComputeKind::EvalLgbm
+                    | ComputeKind::EvalCombine
             ),
             required_gru_backend: None,
             required_target_abi: None,
@@ -289,7 +289,7 @@ pub enum ComputeKind {
     PrepareCombine,
     RunCombine,
     FinalizeCombine,
-    EvalLgbm,
+    EvalCombine,
     RunBacktest,
     ExportFactorScores,
     PrepareCuration,
@@ -360,15 +360,13 @@ impl WorkerCapabilities {
             compute_kinds.push(ExportFactorScores);
             compute_kinds.push(RunCryptoBacktest);
         }
-        if lightgbm_available {
-            compute_kinds.extend([
-                PrepareCombine,
-                RunCombine,
-                FinalizeCombine,
-                EvalLgbm,
-                RunCryptoCombine,
-            ]);
-        }
+        compute_kinds.extend([
+            PrepareCombine,
+            RunCombine,
+            FinalizeCombine,
+            EvalCombine,
+            RunCryptoCombine,
+        ]);
         Self {
             gru_backend: GruBackendCapability::Cpu,
             compute_kinds,
@@ -445,7 +443,7 @@ impl ComputeRequest {
             Self::PrepareCombine(_) => ComputeKind::PrepareCombine,
             Self::RunCombine(_) | Self::RunCombineShard(_) => ComputeKind::RunCombine,
             Self::FinalizeCombine(_) => ComputeKind::FinalizeCombine,
-            Self::EvalLgbm(_) => ComputeKind::EvalLgbm,
+            Self::EvalCombine(_) => ComputeKind::EvalCombine,
             Self::EvalSingleFactor(_) => ComputeKind::EvalSingleFactor,
             Self::RunBacktest(_) => ComputeKind::RunBacktest,
             Self::ExportFactorScores(_) => ComputeKind::ExportFactorScores,
@@ -468,33 +466,40 @@ impl ComputeRequest {
         }
     }
     pub fn requires_lightgbm(&self) -> bool {
+        use qsuite_factor_types::combine::CombineModelKind;
+        let source_needs_lgbm = |s: &WireBacktestFactorSource| {
+            matches!(
+                s,
+                WireBacktestFactorSource::Combine {
+                    model_kind: CombineModelKind::Lgbm,
+                    ..
+                }
+            )
+        };
         match self {
-            Self::PrepareCombine(_)
-            | Self::RunCombine(_)
-            | Self::RunCombineShard(_)
-            | Self::FinalizeCombine(_)
-            | Self::EvalLgbm(_)
-            | Self::RunCryptoCombine(_) => true,
+            Self::PrepareCombine(r) | Self::RunCombine(r) => !r.combine_config.is_linear(),
+            Self::RunCombineShard(r) => !r.combine_config.is_linear(),
+            Self::FinalizeCombine(r) => !r.combine_config.is_linear(),
+            Self::RunCryptoCombine(r) => !r.combine_config.is_linear(),
+            Self::EvalCombine(r) => r.model_kind == CombineModelKind::Lgbm,
             Self::EvalGru(r) => match &r.task {
-                GruEvalTask::Screen { history, .. } => history.iter().any(|(_, item)| {
-                    matches!(item, GruReference::Source(s) if matches!(**s, WireBacktestFactorSource::Lgbm { .. }))
-                }),
-                GruEvalTask::Exact { history, .. } => history
-                    .iter()
-                    .any(|(_, s)| matches!(s, WireBacktestFactorSource::Lgbm { .. })),
+                GruEvalTask::Screen { history, .. } => history.iter().any(
+                    |(_, item)| matches!(item, GruReference::Source(s) if source_needs_lgbm(s)),
+                ),
+                GruEvalTask::Exact { history, .. } => {
+                    history.iter().any(|(_, s)| source_needs_lgbm(s))
+                }
                 GruEvalTask::CorrMatrix { queries, targets } => queries
                     .iter()
                     .chain(targets.iter())
-                    .any(|(_, s)| matches!(s, WireBacktestFactorSource::Lgbm { .. })),
+                    .any(|(_, s)| source_needs_lgbm(s)),
                 _ => false,
             },
             Self::RunBacktest(b) => b
                 .mounted_factors
                 .iter()
-                .any(|f| matches!(f.source, WireBacktestFactorSource::Lgbm { .. })),
-            Self::ExportFactorScores(r) => {
-                matches!(r.source, WireBacktestFactorSource::Lgbm { .. })
-            }
+                .any(|f| source_needs_lgbm(&f.source)),
+            Self::ExportFactorScores(r) => source_needs_lgbm(&r.source),
             _ => false,
         }
     }
@@ -554,7 +559,7 @@ impl ComputeRequest {
                     .saturating_mul(seeds)
             }
             Self::RunGruTrain(b) => gru_training_units(&b.eval, &b.gru_config),
-            Self::EvalLgbm(b) => b.fold_count.unwrap_or(1).max(1),
+            Self::EvalCombine(b) => b.fold_count.unwrap_or(1).max(1),
             Self::EvalGru(b) => match &b.task {
                 GruEvalTask::Prepare => 1,
                 GruEvalTask::Evaluate(_) => 1,
@@ -591,7 +596,7 @@ impl ComputeResponse {
         match self {
             // Successful indivisible evaluations process all inputs. The report
             // omits the folds and Screened only returns matching history IDs.
-            Self::LgbmEvaluated(_) | Self::EvalGru(_) => input_units as u64,
+            Self::CombineEvaluated(_) | Self::EvalGru(_) => input_units as u64,
             Self::RunGruTrain(b) => b
                 .folds
                 .iter()
@@ -786,13 +791,15 @@ pub struct RunCombineOutput {
     pub blobs: Vec<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvalLgbmRequest {
+pub struct EvalCombineRequest {
     #[serde(with = "qsuite_eval::display_serde")]
     pub segment_start: TradeDate,
     #[serde(default, with = "qsuite_eval::optional_display")]
     pub segment_end: Option<TradeDate>,
     pub eval_template: EvalConfig,
     pub factor_expr_hash: String,
+    #[serde(default)]
+    pub model_kind: qsuite_factor_types::combine::CombineModelKind,
     pub preprocess: qsuite_combine::FeaturePreprocess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<qsuite_combine::Sampling>,
@@ -806,7 +813,7 @@ pub struct EvalLgbmRequest {
     pub blobs: Vec<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvalLgbmOutput {
+pub struct EvalCombineOutput {
     pub panel_scope: String,
     pub report: FactorEvalReport,
 }
@@ -912,7 +919,7 @@ pub enum ComputeRequest {
     RunCombine(RunCombineRequest),
     RunCombineShard(RunCombineShardRequest),
     FinalizeCombine(FinalizeCombineRequest),
-    EvalLgbm(EvalLgbmRequest),
+    EvalCombine(EvalCombineRequest),
     RunBacktest(Box<RunBacktestRequest>),
     ExportFactorScores(Box<ExportFactorScoresRequest>),
     PrepareCuration(PrepareCurationRequest),
@@ -940,7 +947,7 @@ pub enum ComputeResponse {
     CombinePrepared(PrepareCombineOutput),
     CombineShardCompleted(Box<RunCombineShardOutput>),
     CombineCompleted(Box<RunCombineOutput>),
-    LgbmEvaluated(Box<EvalLgbmOutput>),
+    CombineEvaluated(Box<EvalCombineOutput>),
     BacktestCompleted(Box<RunBacktestOutput>),
     FactorScoresExported(Box<ExportFactorScoresOutput>),
     CurationPrepared(PrepareCurationOutput),
@@ -1170,7 +1177,7 @@ impl MasterToWorker {
                 ..
             } => Some(&mut batch.blobs),
             Self::Request {
-                payload: ComputeRequest::EvalLgbm(req),
+                payload: ComputeRequest::EvalCombine(req),
                 ..
             } => Some(&mut req.blobs),
             Self::Request {
@@ -1429,7 +1436,9 @@ pub enum WireBacktestFactorSource {
         model_sha256: String,
         model_blob: BlobRef,
     },
-    Lgbm {
+    Combine {
+        #[serde(default)]
+        model_kind: qsuite_factor_types::combine::CombineModelKind,
         preprocess: FeaturePreprocess,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sampling: Option<qsuite_combine::Sampling>,
@@ -1581,7 +1590,8 @@ fn signal_affinity_scope(
             );
             feed(&mut h, &study_min_list_days.to_le_bytes());
         }
-        WireBacktestFactorSource::Lgbm {
+        WireBacktestFactorSource::Combine {
+            model_kind,
             preprocess,
             sampling,
             signal_ema_halflife,
@@ -1592,7 +1602,8 @@ fn signal_affinity_scope(
             model_sha256,
             ..
         } => {
-            feed(&mut h, b"lgbm");
+            feed(&mut h, b"combine");
+            feed(&mut h, model_kind.to_string().as_bytes());
             feed(
                 &mut h,
                 serde_json::to_string(preprocess)
@@ -1776,7 +1787,7 @@ impl RunBacktestRequest {
             .find(|f| {
                 matches!(
                     f.source,
-                    WireBacktestFactorSource::Lgbm { .. } | WireBacktestFactorSource::Gru { .. }
+                    WireBacktestFactorSource::Combine { .. } | WireBacktestFactorSource::Gru { .. }
                 )
             })
             .or_else(|| self.mounted_factors.first());
@@ -1807,7 +1818,8 @@ impl RunBacktestRequest {
                 );
                 h.update(self.study_min_list_days.to_le_bytes());
             }
-            WireBacktestFactorSource::Lgbm {
+            WireBacktestFactorSource::Combine {
+                model_kind,
                 preprocess,
                 sampling,
                 signal_ema_halflife,
@@ -1818,7 +1830,8 @@ impl RunBacktestRequest {
                 model_sha256,
                 model_blob: _,
             } => {
-                feed(&mut h, b"lgbm");
+                feed(&mut h, b"combine");
+                feed(&mut h, model_kind.to_string().as_bytes());
                 if let Some(s) = sampling {
                     feed(
                         &mut h,
@@ -2028,7 +2041,8 @@ fn gru_device_and_lightgbm_requirements() {
             }),
             history: vec![(
                 1,
-                WireBacktestFactorSource::Lgbm {
+                WireBacktestFactorSource::Combine {
+                    model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
                     preprocess: FeaturePreprocess::CsZscore,
                     sampling: None,
                     signal_ema_halflife: None,
@@ -2190,7 +2204,8 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
     let mut with_lgbm = with_expr_a.clone();
     with_lgbm.mounted_factors.push(WireBacktestFactor {
         slots: vec!["combo".into()],
-        source: WireBacktestFactorSource::Lgbm {
+        source: WireBacktestFactorSource::Combine {
+            model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
             preprocess: FeaturePreprocess::CsRank,
             sampling: None,
             signal_ema_halflife: None,
@@ -2214,12 +2229,13 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
     let lgbm_sha = sha256_hex(lgbm_bytes);
     let gru_sha = sha256_hex(gru_bytes);
 
-    // 1. EvalLgbmRequest carries only BlobRef + digest in JSON header, never raw bytes.
-    let mut eval_req = EvalLgbmRequest {
+    // 1. EvalCombineRequest carries only BlobRef + digest in JSON header, never raw bytes.
+    let mut eval_req = EvalCombineRequest {
         segment_start: "2024-01-02".parse().unwrap(),
         segment_end: Some("2024-06-28".parse().unwrap()),
         eval_template: EvalConfig::new("2024-01-02".parse().unwrap()),
         factor_expr_hash: "deadbeef".into(),
+        model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
         preprocess: FeaturePreprocess::CsRank,
         sampling: None,
         signal_ema_halflife: None,
@@ -2240,16 +2256,16 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
         req_id: 7,
         manifest_id: None,
         estimated_core_secs: None,
-        payload: ComputeRequest::EvalLgbm(eval_req),
+        payload: ComputeRequest::EvalCombine(eval_req),
     }
     .encode()
     .unwrap();
     let MasterToWorker::Request {
-        payload: ComputeRequest::EvalLgbm(decoded),
+        payload: ComputeRequest::EvalCombine(decoded),
         ..
     } = MasterToWorker::decode(&frame).unwrap()
     else {
-        panic!("expected EvalLgbm");
+        panic!("expected EvalCombine");
     };
     assert_eq!(decoded.model_sha256, lgbm_sha);
     assert_eq!(
@@ -2302,7 +2318,8 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
             mounted_factors: vec![
                 WireBacktestFactor {
                     slots: vec!["a".into()],
-                    source: WireBacktestFactorSource::Lgbm {
+                    source: WireBacktestFactorSource::Combine {
+                        model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
                         preprocess: FeaturePreprocess::CsRank,
                         sampling: None,
                         signal_ema_halflife: None,

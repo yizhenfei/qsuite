@@ -80,12 +80,23 @@ pub struct CheckedFactor {
     pub skeleton_hash: String,
     pub has_outer_ind_neut: bool,
     pub has_standard_windows: bool,
+    pub has_start_dependent_ops: bool,
     pub(crate) fields: crate::FieldSet,
     pub spec: FactorSpec,
     pub step_types: Vec<(String, ExprType)>,
     pub output_type: ExprType,
     pub warmup_days: usize,
     pub expr_hash: String,
+}
+
+impl CheckedFactor {
+    /// Returns `true` when evaluating the factor on a wider date window `[a, b]` covering
+    /// `[start, end]` produces bit-exact identical values on `[start, end]`.
+    /// Operators whose initialization row depends on `eval_start_idx` (currently `TsSma`)
+    /// are excluded.
+    pub const fn is_start_date_invariant(&self) -> bool {
+        !self.has_start_dependent_ops
+    }
 }
 
 impl BuiltinField {
@@ -1064,6 +1075,10 @@ pub fn check_factor_for_market(
     } else {
         Program::compile_for_market(spec, &spec.effective_params, market)?
     };
+    let has_start_dependent_ops = program
+        .nodes
+        .iter()
+        .any(|node| matches!(node.instruction, Instruction::Call(Op::TsSma, _)));
     let node = &program.nodes[program.output];
     Ok(CheckedFactor {
         asset_scope,
@@ -1074,6 +1089,7 @@ pub fn check_factor_for_market(
         skeleton_hash: hex(arena.nodes[core].skeleton),
         has_outer_ind_neut,
         has_standard_windows,
+        has_start_dependent_ops,
         fields: crate::engine::program_fields_for_market(&program, market),
         spec: spec.clone(),
         step_types: program.steps,

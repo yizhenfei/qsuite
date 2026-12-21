@@ -68,7 +68,7 @@ impl OrderedStreamInput {
                 ComputeRequest::RunBacktest(b) => b.blobs.len(),
                 ComputeRequest::ExportFactorScores(b) => b.blobs.len(),
                 ComputeRequest::EvalGru(b) => b.blobs.len(),
-                ComputeRequest::EvalLgbm(b) => b.blobs.len(),
+                ComputeRequest::EvalCombine(b) => b.blobs.len(),
                 ComputeRequest::FinalizeCombine(b) => b.blobs.len(),
                 ComputeRequest::CurateScreen(b) => b.blobs.len(),
                 _ => 0,
@@ -232,8 +232,16 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
-            RunGruTrain(_) => {
-                max_parallelism = 1;
+            RunGruTrain(r) => {
+                if matches!(
+                    r.device_preference,
+                    qsuite_factor_types::gru::DevicePreference::Cuda
+                        | qsuite_factor_types::gru::DevicePreference::Metal
+                ) {
+                    max_parallelism = 1;
+                } else {
+                    max_parallelism = work_units.max(1);
+                }
                 Vec::new()
             }
             EvalGru(b) => {
@@ -252,7 +260,9 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
-            EvalLgbm(_) | EvalCryptoFactor(_) | RunCryptoCombine(_) | RunCryptoGru(_) => Vec::new(),
+            EvalCombine(_) | EvalCryptoFactor(_) | RunCryptoCombine(_) | RunCryptoGru(_) => {
+                Vec::new()
+            }
             FinalizeRound(_) => {
                 return Err(ProtoError::Invalid("control message in compute queue"));
             }
@@ -263,7 +273,7 @@ impl Input {
                 ExportFactorScores(b) => b.blobs.len(),
                 RunCryptoBacktest(b) => b.blobs.len(),
                 EvalGru(b) => b.blobs.len(),
-                EvalLgbm(b) => b.blobs.len(),
+                EvalCombine(b) => b.blobs.len(),
                 FinalizeCombine(b) => b.blobs.len(),
                 CurateScreen(b) => b.blobs.len(),
                 _ => 0,
@@ -587,7 +597,7 @@ fn validate_pair(
         | (PrepareCuration(_), CurationPrepared(_))
         | (RunBacktest(_), BacktestCompleted(_))
         | (EvalSingleFactor(_), SingleFactorEvaluated(_))
-        | (EvalLgbm(_), LgbmEvaluated(_)) => true,
+        | (EvalCombine(_), CombineEvaluated(_)) => true,
         (CompileStrategy(req), StrategyCompiled(out)) => {
             out.request_id == req.request_id
                 && out.target_abi == req.target_abi

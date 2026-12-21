@@ -634,7 +634,7 @@ fn backfill_missing_segment_evals(tx: &Transaction<'_>) -> Result<()> {
              FROM studies s
              JOIN study_segments seg ON seg.study_id = s.id AND seg.seq <= s.current_segment_seq
              JOIN study_factors sf ON sf.study_id = s.id AND sf.status = 'accepted'
-             JOIN factors f ON f.id = sf.factor_id AND f.kind = 'lgbm'
+             JOIN factors f ON f.id = sf.factor_id AND f.kind IN ('lgbm', 'linear')
              WHERE s.status = 'active'
                AND seg.seq > coalesce(
                    (SELECT min(sse0.segment_seq) FROM study_segment_evals sse0
@@ -670,7 +670,7 @@ fn backfill_missing_segment_evals(tx: &Transaction<'_>) -> Result<()> {
                 "SELECT f.id
                  FROM study_factors sf
                  JOIN factors f ON f.id = sf.factor_id
-                 WHERE sf.study_id = ?1 AND sf.status = 'accepted' AND f.kind = 'lgbm'
+                 WHERE sf.study_id = ?1 AND sf.status = 'accepted' AND f.kind IN ('lgbm', 'linear')
                    AND NOT EXISTS (
                        SELECT 1 FROM study_segment_evals sse
                        WHERE sse.study_id = ?1 AND sse.factor_id = f.id AND sse.segment_seq = ?2

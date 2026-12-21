@@ -51,7 +51,7 @@ impl SeededHome {
              ) VALUES (
                30,11,'fp','2024-01-02','2024-01-01','2024-01-02','all','none',2,3,0.5,'{created}','{fp_sha}'
              );
-             INSERT INTO factor_lgbm_specs (
+             INSERT INTO factor_combine_specs (
                factor_id,train_universe,train_benchmark,train_min_list_days,
                train_start_date,train_end_date,combine_config_json,input_factors_json,
                folds_json,feature_importance_json,oos_predicted_cells,model_blob_sha256

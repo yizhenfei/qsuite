@@ -58,6 +58,14 @@ pub enum Factor {
         ic_horizon: Option<usize>,
         #[arg(long)]
         no_quantiles: bool,
+        #[arg(long, value_parser = ["long_short", "long_only"])]
+        position_mode: Option<String>,
+        #[arg(long)]
+        fee_bps: Option<serde_json::Number>,
+        #[arg(long)]
+        norm_window: Option<usize>,
+        #[arg(long)]
+        z_max: Option<serde_json::Number>,
         #[arg(long)]
         wait: bool,
         #[arg(long, requires = "wait")]
@@ -71,7 +79,7 @@ pub enum Factor {
     EvalBackfill {
         #[arg(long)]
         segment: i32,
-        #[arg(long, value_parser = ["expr", "lgbm", "gru"])]
+        #[arg(long, value_parser = ["expr", "lgbm", "linear", "gru"])]
         kind: Option<String>,
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
         after: i64,
@@ -94,7 +102,7 @@ pub enum Factor {
         order: Option<String>,
         #[arg(long)]
         segment: Option<i32>,
-        #[arg(long, value_parser = ["expr", "lgbm", "gru"])]
+        #[arg(long, value_parser = ["expr", "lgbm", "linear", "gru"])]
         kind: Option<String>,
         #[arg(long)]
         status: Option<String>,
@@ -230,6 +238,10 @@ impl Factor {
                 booksize,
                 ic_horizon,
                 no_quantiles,
+                position_mode,
+                fee_bps,
+                norm_window,
+                z_max,
                 wait,
                 daily_csv,
                 ic_csv,
@@ -251,8 +263,14 @@ impl Factor {
                     "neutralize": neutralize,
                     "decay": decay,
                     "truncation": truncation,
-                    "min_list_days":min_list_days, "booksize":booksize,"ic_horizon":ic_horizon,
-                    "quantiles":no_quantiles.then_some(false)
+                    "min_list_days": min_list_days,
+                    "booksize": booksize,
+                    "ic_horizon": ic_horizon,
+                    "quantiles": no_quantiles.then_some(false),
+                    "position_mode": position_mode,
+                    "fee_bps": fee_bps,
+                    "norm_window_bars": norm_window,
+                    "z_max": z_max,
                 }));
                 let body = compact(json!({
                     "factor": target,
@@ -286,7 +304,16 @@ impl Factor {
                         matches!(k.as_str(), "portfolio" | "ic" | "rank_ic" | "constraints")
                     });
                     Ok(json!({"factor":target,"status":v["status"],"summary":metrics}))
-                } else if !v["ts_report"].is_null() {
+                } else if let Some(ts_report) = v["ts_report"].as_object() {
+                    if ic_csv.is_some() {
+                        return Err(CliError::invalid_argument(
+                            "time-series crypto factor evaluation has no cross-sectional ic_series; remove --ic-csv",
+                        )
+                        .into());
+                    }
+                    if let Some(path) = daily_csv {
+                        ts_daily_csv(path, ts_report)?;
+                    }
                     if let Some(path) = out {
                         fs::write(path, serde_json::to_vec_pretty(&v)?)?
                     }
@@ -474,6 +501,63 @@ fn csv(path: PathBuf, report: &serde_json::Map<String, Value>, key: &str) -> Res
                     .join(",")
             )?;
         }
+    }
+    file.flush()?;
+    Ok(())
+}
+
+/// Converts Unix epoch milliseconds to UTC ISO date `YYYY-MM-DD` (Howard Hinnant civil-from-days).
+fn format_utc_date_from_ms(ms: i64) -> String {
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn ts_daily_csv(path: PathBuf, ts_report: &serde_json::Map<String, Value>) -> Result<()> {
+    use std::io::Write;
+    const HEADER: &str = "day_utc_ms,day_utc,avg_position,net_return,gross_return,fee_drag,funding_drag,turnover,equity,benchmark_equity";
+    const VALUE_COLS: [&str; 8] = [
+        "avg_position",
+        "net_return",
+        "gross_return",
+        "fee_drag",
+        "funding_drag",
+        "turnover",
+        "equity",
+        "benchmark_equity",
+    ];
+    let rows = ts_report
+        .get("daily_curve")
+        .and_then(Value::as_array)
+        .ok_or("missing daily_curve series")?;
+    let mut file = std::io::BufWriter::new(fs::File::create(path)?);
+    writeln!(file, "{HEADER}")?;
+    for row in rows {
+        let obj = row.as_object().ok_or("expected daily_curve records")?;
+        let day_ms = obj
+            .get("day_utc_ms")
+            .and_then(Value::as_i64)
+            .ok_or("missing day_utc_ms in daily_curve row")?;
+        let day_utc = format_utc_date_from_ms(day_ms);
+        let mut fields = Vec::with_capacity(2 + VALUE_COLS.len());
+        fields.push(day_ms.to_string());
+        fields.push(day_utc);
+        for col in VALUE_COLS {
+            let val = match obj.get(col) {
+                None | Some(Value::Null) => String::new(),
+                Some(v) => cell(scalar(v)),
+            };
+            fields.push(val);
+        }
+        writeln!(file, "{}", fields.join(","))?;
     }
     file.flush()?;
     Ok(())
@@ -1297,5 +1381,79 @@ mod tests {
         assert!(validate_corr_factor_ids(&too_many).is_err());
         let max_ok: Vec<i64> = (1..=200).collect();
         assert!(validate_corr_factor_ids(&max_ok).is_ok());
+    }
+
+    #[test]
+    fn crypto_factor_eval_cli_flags_and_ts_daily_csv() {
+        let cli = Cli::try_parse_from([
+            "qsuite",
+            "factor",
+            "eval",
+            "f1",
+            "--position-mode",
+            "long_only",
+            "--fee-bps",
+            "7.5",
+            "--norm-window",
+            "360",
+            "--z-max",
+            "2.5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Factor(Factor::Eval {
+                position_mode,
+                fee_bps,
+                norm_window,
+                z_max,
+                ..
+            }) => {
+                assert_eq!(position_mode.as_deref(), Some("long_only"));
+                assert_eq!(fee_bps.as_ref().and_then(|n| n.as_f64()), Some(7.5));
+                assert_eq!(norm_window, Some(360));
+                assert_eq!(z_max.as_ref().and_then(|n| n.as_f64()), Some(2.5));
+            }
+            _ => panic!("expected factor eval command"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "qsuite",
+                "factor",
+                "eval",
+                "f1",
+                "--position-mode",
+                "invalid",
+            ])
+            .is_err()
+        );
+        assert_eq!(format_utc_date_from_ms(0), "1970-01-01");
+        assert_eq!(format_utc_date_from_ms(1_709_164_800_000), "2024-02-29");
+        assert_eq!(format_utc_date_from_ms(1_735_689_600_000), "2025-01-01");
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("daily.csv");
+        let missing = serde_json::Map::new();
+        assert!(ts_daily_csv(out.clone(), &missing).is_err());
+
+        let report = json!({
+            "daily_curve": [
+                {
+                    "day_utc_ms": 1_735_689_600_000_i64,
+                    "avg_position": 0.5,
+                    "net_return": 0.01,
+                    "gross_return": 0.012,
+                    "fee_drag": 0.001,
+                    "funding_drag": 0.001,
+                    "turnover": 0.2,
+                    "equity": 1.01,
+                    "benchmark_equity": 1.005
+                }
+            ]
+        });
+        ts_daily_csv(out.clone(), report.as_object().unwrap()).unwrap();
+        assert_eq!(
+            fs::read_to_string(out).unwrap(),
+            "day_utc_ms,day_utc,avg_position,net_return,gross_return,fee_drag,funding_drag,turnover,equity,benchmark_equity\n1735689600000,2025-01-01,0.5,0.01,0.012,0.001,0.001,0.2,1.01,1.005\n"
+        );
     }
 }

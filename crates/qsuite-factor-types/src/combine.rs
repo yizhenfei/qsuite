@@ -247,6 +247,280 @@ macro_rules! modes {
 modes!(WindowMode { Rolling => "rolling", Expanding => "expanding" });
 modes!(LabelMode { ExcessReturn => "excess_return", CsRank => "cs_rank", VolScaledReturn => "vol_scaled_return" });
 modes!(FeaturePreprocess { None => "none", CsZscore => "cs_zscore", CsRank => "cs_rank", TsZscore => "ts_zscore" });
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CombineModelKind {
+    #[default]
+    Lgbm,
+    Linear,
+}
+impl fmt::Display for CombineModelKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Lgbm => "lgbm",
+            Self::Linear => "linear",
+        })
+    }
+}
+impl FromStr for CombineModelKind {
+    type Err = CombineTypeError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "lgbm" => Ok(Self::Lgbm),
+            "linear" => Ok(Self::Linear),
+            _ => Err(CombineTypeError::InvalidConfig(format!(
+                "invalid CombineModelKind {value:?}"
+            ))),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinearLoss {
+    #[default]
+    Squared,
+    Huber,
+}
+impl fmt::Display for LinearLoss {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Squared => "squared",
+            Self::Huber => "huber",
+        })
+    }
+}
+impl FromStr for LinearLoss {
+    type Err = CombineTypeError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "squared" => Ok(Self::Squared),
+            "huber" => Ok(Self::Huber),
+            _ => Err(CombineTypeError::InvalidConfig(format!(
+                "invalid LinearLoss {value:?}"
+            ))),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinearValidMetric {
+    #[default]
+    RankIc,
+    Loss,
+}
+impl fmt::Display for LinearValidMetric {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::RankIc => "rank_ic",
+            Self::Loss => "loss",
+        })
+    }
+}
+impl FromStr for LinearValidMetric {
+    type Err = CombineTypeError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "rank_ic" => Ok(Self::RankIc),
+            "loss" => Ok(Self::Loss),
+            _ => Err(CombineTypeError::InvalidConfig(format!(
+                "invalid LinearValidMetric {value:?}"
+            ))),
+        }
+    }
+}
+
+pub const DEFAULT_HUBER_DELTA: f64 = 1.35;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_linear_alpha() -> f64 {
+    1.0
+}
+
+fn default_linear_max_iter() -> usize {
+    1000
+}
+
+fn default_linear_tol() -> f64 {
+    1e-7
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinearTrainParams {
+    pub loss: LinearLoss,
+    #[serde(default = "default_linear_alpha")]
+    pub alpha: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_grid: Option<Vec<f64>>,
+    pub valid_metric: LinearValidMetric,
+    pub l1_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huber_delta: Option<f64>,
+    #[serde(default = "default_true")]
+    pub standardize_features: bool,
+    #[serde(default = "default_true")]
+    pub fit_intercept: bool,
+    pub non_negative: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_decay_halflife: Option<f64>,
+    pub min_valid_feature_ratio: f64,
+    #[serde(default = "default_linear_max_iter")]
+    pub max_iter: usize,
+    #[serde(default = "default_linear_tol")]
+    pub tol: f64,
+}
+
+impl Default for LinearTrainParams {
+    fn default() -> Self {
+        Self {
+            loss: LinearLoss::Squared,
+            alpha: default_linear_alpha(),
+            alpha_grid: None,
+            valid_metric: LinearValidMetric::RankIc,
+            l1_ratio: 0.0,
+            huber_delta: None,
+            standardize_features: true,
+            fit_intercept: true,
+            non_negative: false,
+            time_decay_halflife: None,
+            min_valid_feature_ratio: 0.0,
+            max_iter: default_linear_max_iter(),
+            tol: default_linear_tol(),
+        }
+    }
+}
+
+impl LinearTrainParams {
+    pub fn resolved_huber_delta(&self) -> f64 {
+        self.huber_delta.unwrap_or(DEFAULT_HUBER_DELTA)
+    }
+
+    pub fn resolved_alpha_grid(&self) -> Vec<f64> {
+        let mut grid = self.alpha_grid.clone().unwrap_or_else(|| vec![self.alpha]);
+        grid.sort_by(|a, b| b.total_cmp(a));
+        grid
+    }
+
+    #[allow(clippy::float_cmp, clippy::float_cmp_const)]
+    pub fn validate(&self, valid_window: usize) -> Result<(), CombineTypeError> {
+        if !(self.alpha.is_finite() && self.alpha > 0.0) {
+            return Err(CombineTypeError::InvalidConfig(
+                "linear.alpha must be finite and positive".into(),
+            ));
+        }
+        if !(self.l1_ratio.is_finite() && (0.0..=1.0).contains(&self.l1_ratio)) {
+            return Err(CombineTypeError::InvalidConfig(
+                "linear.l1_ratio must be finite and in [0, 1]".into(),
+            ));
+        }
+        if let Some(delta) = self.huber_delta {
+            if self.loss != LinearLoss::Huber {
+                return Err(CombineTypeError::InvalidConfig(
+                    "linear.huber_delta is only valid with linear.loss=huber".into(),
+                ));
+            }
+            if !(delta.is_finite() && delta > 0.0) {
+                return Err(CombineTypeError::InvalidConfig(
+                    "linear.huber_delta must be finite and positive".into(),
+                ));
+            }
+        }
+        if let Some(grid) = &self.alpha_grid {
+            if valid_window == 0 {
+                return Err(CombineTypeError::InvalidConfig(
+                    "linear.alpha_grid requires valid_window > 0".into(),
+                ));
+            }
+            if grid.is_empty() || grid.len() > 32 {
+                return Err(CombineTypeError::InvalidConfig(
+                    "linear.alpha_grid must contain between 1 and 32 values".into(),
+                ));
+            }
+            for (i, &val) in grid.iter().enumerate() {
+                if !(val.is_finite() && val > 0.0) {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.alpha_grid values must be finite and positive".into(),
+                    ));
+                }
+                if grid[..i].contains(&val) {
+                    return Err(CombineTypeError::InvalidConfig(format!(
+                        "duplicate linear.alpha_grid value {val}"
+                    )));
+                }
+            }
+        }
+        if let Some(halflife) = self.time_decay_halflife
+            && !(halflife.is_finite() && halflife > 0.0)
+        {
+            return Err(CombineTypeError::InvalidConfig(
+                "linear.time_decay_halflife must be finite and positive".into(),
+            ));
+        }
+        if !(self.min_valid_feature_ratio.is_finite()
+            && (0.0..=1.0).contains(&self.min_valid_feature_ratio))
+        {
+            return Err(CombineTypeError::InvalidConfig(
+                "linear.min_valid_feature_ratio must be finite and in [0, 1]".into(),
+            ));
+        }
+        if !(1..=100_000).contains(&self.max_iter) {
+            return Err(CombineTypeError::InvalidConfig(
+                "linear.max_iter must be in 1..=100000".into(),
+            ));
+        }
+        if !(self.tol.is_finite() && self.tol > 0.0 && self.tol < 1.0) {
+            return Err(CombineTypeError::InvalidConfig(
+                "linear.tol must be finite and in (0, 1)".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+mod f64_bits {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(v.to_bits())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        Ok(f64::from_bits(u64::deserialize(d)?))
+    }
+}
+
+mod f64_vec_bits {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[f64], s: S) -> Result<S::Ok, S::Error> {
+        let bits: Vec<u64> = v.iter().map(|x| x.to_bits()).collect();
+        bits.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
+        let bits = Vec::<u64>::deserialize(d)?;
+        Ok(bits.into_iter().map(f64::from_bits).collect())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinearFoldModel {
+    #[serde(with = "f64_bits")]
+    pub intercept: f64,
+    #[serde(with = "f64_vec_bits")]
+    pub weights: Vec<f64>,
+    #[serde(with = "f64_vec_bits")]
+    pub feature_means: Vec<f64>,
+    #[serde(with = "f64_vec_bits")]
+    pub feature_scales: Vec<f64>,
+    #[serde(with = "f64_bits")]
+    pub selected_alpha: f64,
+    #[serde(default, with = "f64_bits")]
+    pub min_valid_feature_ratio: f64,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -346,6 +620,8 @@ pub struct CombineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vol_halflife_bars: Option<usize>,
     pub lgbm: TrainParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<LinearTrainParams>,
 }
 
 impl Default for CombineConfig {
@@ -369,12 +645,28 @@ impl Default for CombineConfig {
             ts_norm_window: None,
             vol_halflife_bars: None,
             lgbm: TrainParams::default(),
+            linear: None,
         }
     }
 }
 
 impl CombineConfig {
+    pub fn model_kind(&self) -> CombineModelKind {
+        if self.linear.is_some() {
+            CombineModelKind::Linear
+        } else {
+            CombineModelKind::Lgbm
+        }
+    }
+
+    pub fn is_linear(&self) -> bool {
+        self.linear.is_some()
+    }
+
     pub fn resolved_seeds(&self) -> Result<Vec<i32>, CombineTypeError> {
+        if self.is_linear() {
+            return Ok(vec![0]);
+        }
         let Some(seeds) = &self.ensemble_seeds else {
             return Ok(vec![self.lgbm.seed]);
         };
@@ -463,18 +755,27 @@ impl CombineConfig {
                 "non-default rank_within_filtered or predict_scope requires sample_filter".into(),
             ));
         }
-        self.resolved_seeds()?;
-        if self.lgbm.objective.is_ranking() && self.sample_weight_mode != SampleWeightMode::Uniform
-        {
-            return Err(CombineTypeError::InvalidConfig(
-                "ranking objectives only support uniform sample_weight_mode".into(),
-            ));
-        }
         if let Some(halflife) = self.signal_ema_halflife
             && !(halflife.is_finite() && halflife > 0.0)
         {
             return Err(CombineTypeError::InvalidConfig(
                 "signal_ema_halflife must be finite and positive".into(),
+            ));
+        }
+        if let Some(linear) = &self.linear {
+            if self.ensemble_seeds.is_some() {
+                return Err(CombineTypeError::InvalidConfig(
+                    "ensemble_seeds is not supported for linear combine models".into(),
+                ));
+            }
+            linear.validate(self.valid_window)?;
+            return Ok(());
+        }
+        self.resolved_seeds()?;
+        if self.lgbm.objective.is_ranking() && self.sample_weight_mode != SampleWeightMode::Uniform
+        {
+            return Err(CombineTypeError::InvalidConfig(
+                "ranking objectives only support uniform sample_weight_mode".into(),
             ));
         }
         self.lgbm.validate()?;
@@ -523,6 +824,10 @@ pub struct FoldSummary {
     pub neutralize_fallbacks: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_best_iterations: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_alpha: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_features: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,7 +837,7 @@ pub struct FoldMemberModel {
     pub model_str: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoldModelSnapshot {
     pub fold_index: usize,
     #[serde(with = "display_serde")]
@@ -543,6 +848,8 @@ pub struct FoldModelSnapshot {
     pub model_str: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<FoldMemberModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<LinearFoldModel>,
 }
 
 impl FoldModelSnapshot {
@@ -576,18 +883,73 @@ struct ModelBundle<T> {
 
 const MODEL_BUNDLE_VERSION_V1: u32 = 1;
 const MODEL_BUNDLE_VERSION_V2: u32 = 2;
+const MODEL_BUNDLE_VERSION_V3: u32 = 3;
 
 fn bundle_error(error: impl fmt::Display) -> CombineTypeError {
     CombineTypeError::InvalidConfig(format!("invalid fold model bundle: {error}"))
+}
+
+#[allow(clippy::float_cmp, clippy::float_cmp_const)]
+pub fn validate_linear_fold_model(model: &LinearFoldModel) -> Result<usize, CombineTypeError> {
+    let f = model.weights.len();
+    if f < 2 || model.feature_means.len() != f || model.feature_scales.len() != f {
+        return Err(bundle_error(
+            "linear fold model requires matching feature arrays of length >= 2",
+        ));
+    }
+    if !model.intercept.is_finite()
+        || !model.selected_alpha.is_finite()
+        || model.selected_alpha <= 0.0
+        || !model.min_valid_feature_ratio.is_finite()
+        || !(0.0..=1.0).contains(&model.min_valid_feature_ratio)
+    {
+        return Err(bundle_error("invalid linear fold model scalar metadata"));
+    }
+    for j in 0..f {
+        let w = model.weights[j];
+        let m = model.feature_means[j];
+        let s = model.feature_scales[j];
+        if !w.is_finite() || !m.is_finite() || !s.is_finite() || s < 0.0 {
+            return Err(bundle_error(
+                "non-finite or negative linear model parameter",
+            ));
+        }
+        if s == 0.0 && w != 0.0 {
+            return Err(bundle_error(
+                "inactive linear feature (scale=0) must have zero weight",
+            ));
+        }
+    }
+    Ok(f)
 }
 
 pub fn validate_fold_models(folds: &[FoldModelSnapshot]) -> Result<u32, CombineTypeError> {
     let Some(first) = folds.first() else {
         return Err(bundle_error("empty folds"));
     };
+    if let Some(first_linear) = &first.linear {
+        let expected_features = validate_linear_fold_model(first_linear)?;
+        for fold in folds {
+            if !fold.members.is_empty() || !fold.model_str.is_empty() {
+                return Err(bundle_error(
+                    "linear fold snapshot must not carry LightGBM model data",
+                ));
+            }
+            let Some(linear) = &fold.linear else {
+                return Err(bundle_error("missing linear payload in fold snapshot"));
+            };
+            let f = validate_linear_fold_model(linear)?;
+            if f != expected_features {
+                return Err(bundle_error(
+                    "linear feature dimension mismatch across folds",
+                ));
+            }
+        }
+        return Ok(MODEL_BUNDLE_VERSION_V3);
+    }
     if first.members.is_empty() {
         for fold in folds {
-            if !fold.members.is_empty() || fold.model_str.is_empty() {
+            if fold.linear.is_some() || !fold.members.is_empty() || fold.model_str.is_empty() {
                 return Err(bundle_error(
                     "inconsistent or empty single-model fold snapshot",
                 ));
@@ -602,7 +964,7 @@ pub fn validate_fold_models(folds: &[FoldModelSnapshot]) -> Result<u32, CombineT
         }
     }
     for fold in folds {
-        if fold.members.len() != expected_seeds.len() {
+        if fold.linear.is_some() || fold.members.len() != expected_seeds.len() {
             return Err(bundle_error("ensemble member count mismatch across folds"));
         }
         for (member, &expected_seed) in fold.members.iter().zip(&expected_seeds) {
@@ -647,6 +1009,10 @@ pub struct FeatureImportanceRow {
     pub gain_share: f64,
     pub split: f64,
     pub split_share: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_coef: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coef_std: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -679,15 +1045,21 @@ pub struct TsFoldSummary {
     pub iterations_run: usize,
     pub best_iteration: usize,
     pub best_valid_loss: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_alpha: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_features: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TsFoldModelSnapshot {
     pub fold_index: usize,
     pub pred_start_ms: i64,
     pub pred_end_ms: i64,
     pub best_iteration: usize,
     pub model_str: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<LinearFoldModel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -751,6 +1123,7 @@ mod bundle_tests {
             best_iteration: 7,
             model_str: "tree\nmodel=测试\n".into(),
             members: Vec::new(),
+            linear: None,
         }];
         let bytes = encode_fold_models_blob(&folds).unwrap();
         assert_eq!(bytes, encode_fold_models_blob(&folds).unwrap());
@@ -760,6 +1133,7 @@ mod bundle_tests {
             serde_json::json!({"version": 2, "folds": folds}),
             serde_json::json!({"version": 1, "folds": []}),
             serde_json::json!({"version": 3, "folds": folds}),
+            serde_json::json!({"version": 4, "folds": folds}),
         ] {
             let bytes = zstd::stream::encode_all(json.to_string().as_bytes(), 3).unwrap();
             assert!(decode_fold_models_blob(&bytes).is_err());
@@ -785,6 +1159,7 @@ mod bundle_tests {
                         model_str: "m2".into(),
                     },
                 ],
+                linear: None,
             },
             FoldModelSnapshot {
                 fold_index: 1,
@@ -804,6 +1179,7 @@ mod bundle_tests {
                         model_str: "m4".into(),
                     },
                 ],
+                linear: None,
             },
         ];
         let v2 = encode_fold_models_blob(&ensemble).unwrap();
@@ -832,6 +1208,7 @@ mod bundle_tests {
             "ensemble_seeds",
             "signal_ema_halflife",
             "lambdarank_truncation_level",
+            "linear",
         ] {
             assert!(
                 !json.contains(absent),
@@ -897,5 +1274,100 @@ mod bundle_tests {
                 .to_param_string()
                 .contains("lambdarank_truncation_level=50")
         );
+    }
+
+    #[test]
+    fn linear_bundle_v3_and_param_validation() {
+        let lin_fold = |idx: usize, w0: f64| FoldModelSnapshot {
+            fold_index: idx,
+            pred_start: "2025-01-02".parse().unwrap(),
+            pred_end: "2025-01-03".parse().unwrap(),
+            best_iteration: 1,
+            model_str: String::new(),
+            members: Vec::new(),
+            linear: Some(LinearFoldModel {
+                intercept: 0.01,
+                weights: vec![w0, 0.0],
+                feature_means: vec![0.0, 1.0],
+                feature_scales: vec![1.0, 0.0],
+                selected_alpha: 10.0,
+                min_valid_feature_ratio: 0.5,
+            }),
+        };
+        let v3_folds = [lin_fold(0, 0.25), lin_fold(1, -0.15)];
+        let encoded = encode_fold_models_blob(&v3_folds).unwrap();
+        assert_eq!(encoded, encode_fold_models_blob(&v3_folds).unwrap());
+        assert_eq!(decode_fold_models_blob(&encoded).unwrap(), v3_folds);
+
+        // Reject mixed linear + lgbm
+        let mut mixed = v3_folds.clone();
+        mixed[1].linear = None;
+        mixed[1].model_str = "tree".into();
+        assert!(encode_fold_models_blob(&mixed).is_err());
+
+        // Reject non-zero weight on inactive (scale=0) feature
+        let mut bad_inactive = v3_folds.clone();
+        bad_inactive[0].linear.as_mut().unwrap().weights[1] = 0.1;
+        assert!(encode_fold_models_blob(&bad_inactive).is_err());
+
+        // Reject dimension mismatch across folds
+        let mut bad_dim = v3_folds;
+        let l = bad_dim[1].linear.as_mut().unwrap();
+        l.weights.push(0.0);
+        l.feature_means.push(0.0);
+        l.feature_scales.push(1.0);
+        assert!(encode_fold_models_blob(&bad_dim).is_err());
+
+        // Parameter validation
+        let mut cfg = CombineConfig {
+            linear: Some(LinearTrainParams::default()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.model_kind(), CombineModelKind::Linear);
+        assert!(cfg.validate().is_ok());
+
+        // Reject ensemble_seeds with linear
+        cfg.ensemble_seeds = Some(vec![42]);
+        assert!(cfg.validate().is_err());
+        cfg.ensemble_seeds = None;
+
+        // Ignore invalid lgbm params when linear is selected
+        cfg.lgbm.num_leaves = 0;
+        assert!(cfg.validate().is_ok());
+
+        // Reject huber_delta on squared loss
+        cfg.linear.as_mut().unwrap().huber_delta = Some(1.35);
+        assert!(cfg.validate().is_err());
+        cfg.linear.as_mut().unwrap().loss = LinearLoss::Huber;
+        assert!(cfg.validate().is_ok());
+
+        // Reject alpha_grid without valid_window
+        cfg.valid_window = 0;
+        cfg.linear.as_mut().unwrap().alpha_grid = Some(vec![0.1, 1.0, 10.0]);
+        assert!(cfg.validate().is_err());
+        cfg.valid_window = 20;
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            cfg.linear.as_ref().unwrap().resolved_alpha_grid(),
+            vec![10.0, 1.0, 0.1]
+        );
+
+        // Reject duplicate alpha_grid values
+        cfg.linear.as_mut().unwrap().alpha_grid = Some(vec![1.0, 1.0]);
+        assert!(cfg.validate().is_err());
+
+        // Reject invalid l1_ratio / alpha / min_valid_feature_ratio / time_decay_halflife / max_iter / tol
+        for mutate in [
+            |p: &mut LinearTrainParams| p.alpha = 0.0,
+            |p: &mut LinearTrainParams| p.l1_ratio = 1.2,
+            |p: &mut LinearTrainParams| p.time_decay_halflife = Some(-1.0),
+            |p: &mut LinearTrainParams| p.min_valid_feature_ratio = -0.1,
+            |p: &mut LinearTrainParams| p.max_iter = 0,
+            |p: &mut LinearTrainParams| p.tol = 1.0,
+        ] {
+            let mut bad = LinearTrainParams::default();
+            mutate(&mut bad);
+            assert!(bad.validate(20).is_err());
+        }
     }
 }

@@ -140,12 +140,13 @@ pub(super) enum CostBucket {
     GruExact,
     LgbmFold,
     CombineFoldSeed,
+    CombineLinearFold,
 }
 
 impl From<ComputeKind> for CostBucket {
     fn from(kind: ComputeKind) -> Self {
         match kind {
-            ComputeKind::EvalLgbm => Self::LgbmFold,
+            ComputeKind::EvalCombine => Self::LgbmFold,
             ComputeKind::RunCombine => Self::CombineFoldSeed,
             _ => Self::Kind(kind),
         }
@@ -160,6 +161,15 @@ impl From<&ComputeRequest> for CostBucket {
                 GruEvalTask::Screen { .. } => Self::GruScreen,
                 GruEvalTask::Exact { .. } | GruEvalTask::CorrMatrix { .. } => Self::GruExact,
             },
+            ComputeRequest::RunCombine(r) if r.combine_config.is_linear() => {
+                Self::CombineLinearFold
+            }
+            ComputeRequest::RunCombineShard(r) if r.combine_config.is_linear() => {
+                Self::CombineLinearFold
+            }
+            ComputeRequest::RunCryptoCombine(r) if r.combine_config.is_linear() => {
+                Self::CombineLinearFold
+            }
             _ => request.kind().into(),
         }
     }
@@ -173,8 +183,9 @@ impl CostBucket {
             Self::GruEvaluate => "EvalGru.Evaluate".into(),
             Self::GruScreen => "EvalGru.Screen".into(),
             Self::GruExact => "EvalGru.Exact".into(),
-            Self::LgbmFold => "EvalLgbm.Fold".into(),
+            Self::LgbmFold => "EvalCombine.Fold".into(),
             Self::CombineFoldSeed => "RunCombine.FoldSeed".into(),
+            Self::CombineLinearFold => "RunCombineLinear.Fold".into(),
         }
     }
     fn cold(self) -> (&'static str, f64) {
@@ -182,8 +193,9 @@ impl CostBucket {
             Self::Kind(kind) => cold(kind),
             Self::GruPrepare | Self::GruEvaluate => cold(ComputeKind::EvalGru),
             Self::GruScreen | Self::GruExact => cold(ComputeKind::ExactDedup),
-            Self::LgbmFold => ("fold", cold(ComputeKind::EvalLgbm).1),
+            Self::LgbmFold => ("fold", cold(ComputeKind::EvalCombine).1),
             Self::CombineFoldSeed => ("fold_seed", 15.),
+            Self::CombineLinearFold => ("fold", 1.),
         }
     }
 }
@@ -197,7 +209,7 @@ fn cold(kind: ComputeKind) -> (&'static str, f64) {
         EvalGru => ("segment", 5.),
         PrepareCombine | FinalizeCombine => ("request", 1.),
         RunCombine | RunCryptoCombine => ("fold_seed", 15.),
-        EvalSingleFactor | EvalLgbm | EvalCryptoFactor => ("segment", 3.),
+        EvalSingleFactor | EvalCombine | EvalCryptoFactor => ("segment", 3.),
         ExactDedup | CurateScreen => ("comparison", 0.001),
         EvalCandidates | EvalSeeds => ("factor", 0.5),
         EvalGpBatch => ("factor", 0.15),
@@ -912,7 +924,7 @@ impl ComputeScheduler {
                             | ComputeKind::RunCombine
                             | ComputeKind::RunBacktest
                             | ComputeKind::EvalSingleFactor
-                            | ComputeKind::EvalLgbm
+                            | ComputeKind::EvalCombine
                             | ComputeKind::EvalGru
                     ) {
                         f.max_parallelism = f.max_parallelism.saturating_sub(parallelism_delta);
@@ -945,7 +957,7 @@ impl ComputeScheduler {
                             | ComputeKind::RunCombine
                             | ComputeKind::RunBacktest
                             | ComputeKind::EvalSingleFactor
-                            | ComputeKind::EvalLgbm
+                            | ComputeKind::EvalCombine
                             | ComputeKind::EvalGru
                     ) {
                         f.max_parallelism = f.max_parallelism.saturating_sub(1);
@@ -1403,7 +1415,26 @@ impl ComputeScheduler {
         let max_par = item_spec
             .as_ref()
             .map_or(b.input.max_parallelism, |s| s.max_parallelism);
-        let threads = if b.input.is_ordered() {
+        let gru_uses_gpu = {
+            use qsuite_factor_types::gru::{DevicePreference, GruBackendCapability};
+            let pref = if b.input.is_ordered() {
+                (item_kind == ComputeKind::RunGruTrain)
+                    .then(|| item_spec.as_ref().and_then(|s| s.device_preference))
+                    .flatten()
+            } else if let ComputeRequest::RunGruTrain(r) = &b.input.payload {
+                Some(r.device_preference)
+            } else {
+                None
+            };
+            pref.is_some_and(|p| {
+                matches!(p, DevicePreference::Cuda | DevicePreference::Metal)
+                    || (p == DevicePreference::Auto
+                        && n.hello.capabilities.gru_backend != GruBackendCapability::Cpu)
+            })
+        };
+        let threads = if item_kind == ComputeKind::RunGruTrain && gru_uses_gpu {
+            1
+        } else if b.input.is_ordered() {
             max_par.min(n.effective_threads()).max(1)
         } else {
             max_par
@@ -1419,27 +1450,26 @@ impl ComputeScheduler {
                 item_kind,
                 ComputeKind::RunBacktest
                     | ComputeKind::ExportFactorScores
-                    | ComputeKind::RunGruTrain
                     | ComputeKind::EvalSingleFactor
                     | ComputeKind::CompileStrategy
                     | ComputeKind::PrepareCombine
                     | ComputeKind::FinalizeCombine
-            )
+            ) || (item_kind == ComputeKind::RunGruTrain && gru_uses_gpu)
         } else {
             matches!(
                 b.input.payload,
                 ComputeRequest::RunBacktest(_)
                     | ComputeRequest::ExportFactorScores(_)
-                    | ComputeRequest::RunGruTrain(_)
                     | ComputeRequest::EvalSingleFactor(_)
                     | ComputeRequest::CompileStrategy(_)
                     | ComputeRequest::PrepareCombine(_)
                     | ComputeRequest::FinalizeCombine(_)
-            ) || matches!(
-                &b.input.payload,
-                ComputeRequest::EvalGru(r)
-                    if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_))
-            )
+            ) || (matches!(b.input.payload, ComputeRequest::RunGruTrain(_)) && gru_uses_gpu)
+                || matches!(
+                    &b.input.payload,
+                    ComputeRequest::EvalGru(r)
+                        if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_))
+                )
         };
         let load = Load {
             estimate: chunk.estimate,

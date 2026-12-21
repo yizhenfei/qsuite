@@ -873,6 +873,7 @@ impl<'a> MineOrchestrator<'a> {
                             curation: &curation,
                             scratch: None,
                             combine_memory_limit_bytes: None,
+                            gru_memory_limit_bytes: None,
                         };
                         &mut local
                     }

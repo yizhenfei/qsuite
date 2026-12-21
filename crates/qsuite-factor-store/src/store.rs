@@ -214,6 +214,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
     Migration {
         disable_foreign_keys: true,
         namespace: NAMESPACE,
+        version: 25,
+        name: "linear_combine",
+        sql: include_str!("schema_v25.sql"),
+    },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
         version: 26,
         name: "gp_mining",
         sql: include_str!("schema_v26.sql"),
@@ -629,7 +636,7 @@ fn production_phase_for_factor(
 ) -> Result<PhaseKind> {
     match kind {
         FactorKind::Expr => Ok(PhaseKind::FactorScreening),
-        FactorKind::Lgbm => Ok(PhaseKind::FactorCombine),
+        FactorKind::Lgbm | FactorKind::Linear => Ok(PhaseKind::FactorCombine),
         FactorKind::Gru => {
             let is_combine: bool = db
                 .query_row(
