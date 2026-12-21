@@ -5,6 +5,7 @@ pub mod eval;
 pub mod mining;
 
 pub mod gate;
+pub mod gp;
 pub mod gru;
 pub mod display_serde {
     use serde::{Deserialize, Deserializer, Serializer};

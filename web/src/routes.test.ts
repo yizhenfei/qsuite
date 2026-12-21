@@ -70,6 +70,20 @@ test('parseRoute and routePath preserve factor-library mining query params', () 
   const full = routePath(route);
   const [pathname, search = ''] = full.split('?');
   assert.deepEqual(parseRoute(pathname, search), route);
+
+  const gpRoute = {
+    view: 'factor-library' as const,
+    tab: 'mining' as const,
+    miningKind: 'gp' as const,
+    jobTab: 'running' as const,
+    rangeId: 9,
+    jobId: undefined,
+    runId: undefined,
+    gpId: 303,
+  };
+  const gpFull = routePath(gpRoute);
+  const [gpPath, gpSearch = ''] = gpFull.split('?');
+  assert.deepEqual(parseRoute(gpPath, gpSearch), gpRoute);
 });
 
 test('defaultRouteForView resolves nested detail views cleanly', () => {

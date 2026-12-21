@@ -184,6 +184,7 @@ struct CurationExecutor;
 struct SeedExecutor;
 struct CombineExecutor;
 struct GruExecutor;
+struct GpExecutor;
 struct FactorSetExecutor;
 struct FactorEvalExecutor;
 struct BacktestExecutor;
@@ -194,6 +195,7 @@ fn initial_stage(kind: TaskKind) -> (&'static str, &'static str) {
         TaskKind::Mining => ("生成候选", "轮"),
         TaskKind::FactorSet => ("准备指纹", "因子"),
         TaskKind::Gru => ("训练与评测", "试验"),
+        TaskKind::Gp => ("初始化种群", "代"),
         TaskKind::Seed => ("扫描候选", "因子"),
         TaskKind::Curation => ("准备范围", "因子"),
         TaskKind::Combine => ("样本准备", "折"),
@@ -226,6 +228,7 @@ fn validate_task_checkpoint(
         TaskKind::Seed => SeedExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::Combine => CombineExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::Gru => GruExecutor.validate_checkpoint(db, manager, task_id, cp),
+        TaskKind::Gp => GpExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::FactorSet => FactorSetExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::FactorEval => FactorEvalExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::Backtest => BacktestExecutor.validate_checkpoint(db, manager, task_id, cp),
@@ -240,6 +243,7 @@ fn capabilities_for(kind: TaskKind) -> TaskCapabilities {
         TaskKind::Seed => SeedExecutor.capabilities(),
         TaskKind::Combine => CombineExecutor.capabilities(),
         TaskKind::Gru => GruExecutor.capabilities(),
+        TaskKind::Gp => GpExecutor.capabilities(),
         TaskKind::FactorSet => FactorSetExecutor.capabilities(),
         TaskKind::FactorEval => FactorEvalExecutor.capabilities(),
         TaskKind::Backtest => BacktestExecutor.capabilities(),
@@ -254,6 +258,7 @@ async fn run_executor(ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> T
         TaskKind::Seed => SeedExecutor.run(ctx, checkpoint).await,
         TaskKind::Combine => CombineExecutor.run(ctx, checkpoint).await,
         TaskKind::Gru => GruExecutor.run(ctx, checkpoint).await,
+        TaskKind::Gp => GpExecutor.run(ctx, checkpoint).await,
         TaskKind::FactorSet => FactorSetExecutor.run(ctx, checkpoint).await,
         TaskKind::FactorEval => FactorEvalExecutor.run(ctx, checkpoint).await,
         TaskKind::Backtest => BacktestExecutor.run(ctx, checkpoint).await,
@@ -479,6 +484,43 @@ impl TaskExecutor for CombineExecutor {
         }
         .await;
         outcome_from(&ctx, res)
+    }
+}
+
+impl TaskExecutor for GpExecutor {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Gp
+    }
+    fn capabilities(&self) -> TaskCapabilities {
+        TaskCapabilities {
+            supports_pause: true,
+            supports_resume: true,
+            supports_retry: true,
+        }
+    }
+    fn validate_checkpoint(
+        &self,
+        _db: &rusqlite::Connection,
+        _manager: &TaskManager,
+        _task_id: i64,
+        _cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+        let mut shutdown = ctx.shutdown.clone();
+        match ctx
+            .manager
+            .run_gp(ctx.task.task_id, &ctx, checkpoint, &mut shutdown)
+            .await
+        {
+            Ok(qsuite_research::gp::GpRunOutcome::Completed) => TaskOutcome::Completed,
+            Ok(
+                qsuite_research::gp::GpRunOutcome::Paused
+                | qsuite_research::gp::GpRunOutcome::Cancelled,
+            ) => TaskOutcome::Interrupted,
+            Err(e) => TaskOutcome::Failed(e.to_string()),
+        }
     }
 }
 
@@ -1242,7 +1284,9 @@ impl TaskManager {
                 Cancelling => Cancelled,
                 Pausing => Paused,
                 Running => match outcome {
-                    TaskOutcome::Interrupted if task.kind == TaskKind::Curation => {
+                    TaskOutcome::Interrupted
+                        if matches!(task.kind, TaskKind::Curation | TaskKind::Gp) =>
+                    {
                         tx.execute(
                             "UPDATE tasks SET status='queued', stage='服务重启待自动续跑',
                              state_version=state_version+1, wait_reason=NULL, wait_started_at=NULL,
@@ -1373,6 +1417,11 @@ pub(crate) fn initial_checkpoint_cursor_in(
         TaskKind::FactorSet => tx.query_row(FACTOR_SET_INPUTS, [task_id], |r| r.get(0)),
         TaskKind::Gru => tx.query_row(
             "SELECT json_object('segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
+            [task_id],
+            |r| r.get(0),
+        ),
+        TaskKind::Gp => tx.query_row(
+            "SELECT json_object('config_hash',config_hash,'generations_total',generations_total,'population_size',population_size) FROM gp_mining_runs WHERE task_id=?",
             [task_id],
             |r| r.get(0),
         ),
@@ -1651,6 +1700,7 @@ impl TaskManager {
                 let range_id: Option<i64> = match old.kind {
                     TaskKind::Mining => tx.query_row("SELECT mining_range_id FROM jobs WHERE task_id=?", [id], |r| r.get(0)).optional()?,
                     TaskKind::Gru => tx.query_row("SELECT mining_range_id FROM gru_mining_runs WHERE task_id=?", [id], |r| r.get(0)).optional()?.flatten(),
+                    TaskKind::Gp => tx.query_row("SELECT mining_range_id FROM gp_mining_runs WHERE task_id=?", [id], |r| r.get(0)).optional()?,
                     TaskKind::FactorEval => tx.query_row("SELECT mining_range_id FROM factor_eval_tasks WHERE task_id=?", [id], |r| r.get(0)).optional()?.flatten(),
                     _ => None,
                 };
@@ -1659,7 +1709,7 @@ impl TaskManager {
                     if range.status != qsuite_factor_store::MiningRangeStatus::Active {
                         return Err(conflict(id));
                     }
-                } else if matches!(old.kind, TaskKind::Mining | TaskKind::Gru | TaskKind::FactorEval) {
+                } else if matches!(old.kind, TaskKind::Mining | TaskKind::Gru | TaskKind::Gp | TaskKind::FactorEval) {
                     return Err(conflict(id));
                 }
             }
@@ -1668,6 +1718,11 @@ impl TaskManager {
                     tx.execute("UPDATE tasks SET progress_unit='试验', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
                     Some("INSERT INTO gru_mining_runs(task_id,mining_range_id,study_id,segment_seq,config_hash,config_toml,trials_total,total_accepted)
                           SELECT ?1,mining_range_id,study_id,segment_seq,config_hash,config_toml,trials_total,0 FROM gru_mining_runs WHERE task_id=?3")
+                }
+                TaskKind::Gp=>{
+                    tx.execute("UPDATE tasks SET stage='gp_seeding', progress_unit='generations', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
+                    Some("INSERT INTO gp_mining_runs(task_id,mining_range_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,generations_completed,population_size,created_at,updated_at)
+                          SELECT ?1,mining_range_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,0,population_size,?2,?2 FROM gp_mining_runs WHERE task_id=?3")
                 }
                 TaskKind::FactorSet=>{
                     if tx.execute("INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)

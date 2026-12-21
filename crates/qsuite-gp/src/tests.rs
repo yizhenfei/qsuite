@@ -1,0 +1,443 @@
+#[allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
+mod inner {
+    use crate::{
+        EvalScoreInput, GpCheckpointState, GpEngine, GpError, GpExpr, GpGrammar, SeedInput,
+        check_evo_val_gate, compute_evo_fitness, crossover, merge_ancestors, simplify,
+    };
+    use qsuite_core::MarketDomain;
+    use qsuite_factor::{FactorSpec, Op, check_factor_for_market};
+    use qsuite_factor_types::gp::{
+        GpFastMetrics, GpFieldGroup, GpFitnessConfig, GpMineConfig, GpSeedMode, GpSeedSource,
+        GpSplitConfig,
+    };
+    use std::collections::BTreeSet;
+
+    fn sample_seeds() -> Vec<SeedInput> {
+        vec![
+            SeedInput {
+                factor_id: 10,
+                expr_toml: r#"
+[params]
+w = 20
+
+[steps]
+vr = "volume / ts_mean(volume, w)"
+output = "cs_rank(ts_corr(close, vr, w))"
+"#
+                .into(),
+            },
+            SeedInput {
+                factor_id: 22,
+                expr_toml: r#"
+[steps]
+ratio = "close / vwap"
+output = "cs_rank(ts_decay_linear(ratio, 10))"
+"#
+                .into(),
+            },
+            SeedInput {
+                factor_id: 35,
+                expr_toml: r#"
+[steps]
+amp = "high / low"
+output = "cs_zscore(ts_mean(amp, 5))"
+"#
+                .into(),
+            },
+        ]
+    }
+
+    fn mock_scores(pop_len: usize, generation: usize) -> Vec<EvalScoreInput> {
+        (0..pop_len)
+            .map(|i| {
+                let base_ir = 0.6 + ((i * 37 + generation * 13) % 200) as f64 / 100.0;
+                EvalScoreInput {
+                    index: i,
+                    metrics: Some(GpFastMetrics {
+                        coverage_ratio: 0.92,
+                        max_tie_ratio: 0.05,
+                        ic_periods: 300,
+                        rank_ic_mean: 0.025 + (i % 5) as f64 * 0.002,
+                        rank_ic_std: 0.08,
+                        rank_ic_ann_ir: base_ir,
+                        pos_subperiod_ratio: 0.72,
+                        rank_autocorr_1d: 0.80,
+                        viable: true,
+                    }),
+                    max_range_corr: (i % 10) as f64 * 0.07,
+                }
+            })
+            .collect()
+    }
+
+    fn assert_individual_valid(
+        ind: &crate::Individual,
+        cfg: &GpMineConfig,
+        allowed_windows: &BTreeSet<i64>,
+    ) {
+        assert!(!ind.expr.contains_op(Op::ToRawNumber));
+        assert!(!GpGrammar::is_banned_bare_root(&ind.expr));
+        assert!(ind.ast_depth <= cfg.space.max_ast_depth);
+        assert!(ind.ast_nodes <= cfg.space.max_ast_nodes);
+
+        let mut windows = Vec::new();
+        ind.expr.collect_windows(&mut windows).unwrap();
+        for w in windows {
+            assert!(
+                allowed_windows.contains(&w),
+                "unexpected window {w} in {}",
+                ind.expr_toml
+            );
+        }
+
+        let spec = FactorSpec::parse_toml(&ind.expr_toml).unwrap();
+        let checked = check_factor_for_market(&spec, MarketDomain::CnA).unwrap();
+        assert_eq!(checked.canonical_hash, ind.canonical_hash);
+        assert_eq!(checked.rank_equiv_hash, ind.rank_equiv_hash);
+        assert_eq!(checked.skeleton_hash, ind.skeleton_hash);
+    }
+
+    #[test]
+    fn stress_test_10000_asts_across_all_seed_modes() {
+        let seeds = sample_seeds();
+        let mut total_checked = 0usize;
+
+        for mode in [GpSeedMode::Random, GpSeedMode::Hybrid, GpSeedMode::SeedOnly] {
+            let mut cfg = GpMineConfig::default();
+            cfg.seed.mode = mode;
+            cfg.seed.source = if mode == GpSeedMode::Random {
+                GpSeedSource::RangeAccepted
+            } else {
+                GpSeedSource::Explicit
+            };
+            cfg.seed.seed_factor_ids = seeds.iter().map(|s| s.factor_id).collect();
+            cfg.space.field_groups = vec![GpFieldGroup::PriceVolume, GpFieldGroup::DailyBasic];
+            cfg.evolution.population_size = 200;
+            cfg.evolution.generations = 18; // 18 * 200 = 3600 per mode => 10,800 total
+            cfg.evolution.rng_seed = 777 + mode as u64;
+            let allowed_windows: BTreeSet<i64> = cfg.space.window_grid.iter().copied().collect();
+
+            let (mut engine, mut batch) =
+                GpEngine::new(MarketDomain::CnA, cfg.clone(), &seeds, Vec::new()).unwrap();
+            for generation in 0..cfg.evolution.generations {
+                for ind in &batch {
+                    assert_individual_valid(ind, &cfg, &allowed_windows);
+                    total_checked += 1;
+                }
+                let scores = mock_scores(batch.len(), generation);
+                let out = engine.apply_generation_scores(&scores, 10).unwrap();
+                if let Some(next) = out.next_population {
+                    batch = next;
+                } else {
+                    assert!(out.finished);
+                    break;
+                }
+            }
+        }
+        assert!(
+            total_checked >= 10_000,
+            "expected >= 10,000 valid ASTs checked, got {total_checked}"
+        );
+    }
+
+    #[test]
+    fn deterministic_reproducibility() {
+        let seeds = sample_seeds();
+        let run = || {
+            let mut cfg = GpMineConfig::default();
+            cfg.evolution.population_size = 40;
+            cfg.evolution.generations = 5;
+            cfg.evolution.rng_seed = 12345;
+            let (mut engine, mut batch) =
+                GpEngine::new(MarketDomain::CnA, cfg.clone(), &seeds, Vec::new()).unwrap();
+            let mut summaries = Vec::new();
+            let mut batches = vec![
+                batch
+                    .iter()
+                    .map(|i| i.expr_toml.clone())
+                    .collect::<Vec<_>>(),
+            ];
+            for generation in 0..cfg.evolution.generations {
+                let scores = mock_scores(batch.len(), generation);
+                let out = engine.apply_generation_scores(&scores, 1).unwrap();
+                summaries.push(out.summary);
+                if let Some(next) = out.next_population {
+                    batches.push(next.iter().map(|i| i.expr_toml.clone()).collect());
+                    batch = next;
+                }
+            }
+            let hof: Vec<String> = engine
+                .hall_of_fame()
+                .entries
+                .iter()
+                .map(|e| e.individual.canonical_hash.clone())
+                .collect();
+            (summaries, batches, hof)
+        };
+
+        let a = run();
+        let b = run();
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.2, b.2);
+    }
+
+    #[test]
+    fn checkpoint_round_trip_is_bit_exact() {
+        let seeds = sample_seeds();
+        let mut cfg = GpMineConfig::default();
+        cfg.evolution.population_size = 36;
+        cfg.evolution.generations = 6;
+        cfg.evolution.rng_seed = 999;
+
+        // Continuous run
+        let (mut eng_full, mut batch_full) =
+            GpEngine::new(MarketDomain::CnA, cfg.clone(), &seeds, Vec::new()).unwrap();
+        let mut full_summaries = Vec::new();
+        for generation in 0..6 {
+            let out = eng_full
+                .apply_generation_scores(&mock_scores(batch_full.len(), generation), 1)
+                .unwrap();
+            full_summaries.push(out.summary);
+            if let Some(next) = out.next_population {
+                batch_full = next;
+            }
+        }
+
+        // Split run with JSON checkpoint after generation 2 (3 completed generations)
+        let (mut eng_a, mut batch_a) =
+            GpEngine::new(MarketDomain::CnA, cfg.clone(), &seeds, Vec::new()).unwrap();
+        let mut split_summaries = Vec::new();
+        for generation in 0..3 {
+            let out = eng_a
+                .apply_generation_scores(&mock_scores(batch_a.len(), generation), 1)
+                .unwrap();
+            split_summaries.push(out.summary);
+            if let Some(next) = out.next_population {
+                batch_a = next;
+            }
+        }
+        let ckpt_json = serde_json::to_string(&eng_a.snapshot_checkpoint()).unwrap();
+        let restored_state: GpCheckpointState = serde_json::from_str(&ckpt_json).unwrap();
+        let mut eng_b =
+            GpEngine::from_checkpoint(MarketDomain::CnA, cfg.clone(), restored_state).unwrap();
+        let mut batch_b = eng_b.pending_population().to_vec();
+        for generation in 3..6 {
+            let out = eng_b
+                .apply_generation_scores(&mock_scores(batch_b.len(), generation), 1)
+                .unwrap();
+            split_summaries.push(out.summary);
+            if let Some(next) = out.next_population {
+                batch_b = next;
+            }
+        }
+
+        assert_eq!(full_summaries, split_summaries);
+        assert_eq!(
+            eng_full
+                .hall_of_fame()
+                .entries
+                .iter()
+                .map(|e| &e.individual.canonical_hash)
+                .collect::<Vec<_>>(),
+            eng_b
+                .hall_of_fame()
+                .entries
+                .iter()
+                .map(|e| &e.individual.canonical_hash)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(eng_full.total_evaluated(), eng_b.total_evaluated());
+        assert_eq!(eng_full.total_dedup_skipped(), eng_b.total_dedup_skipped());
+    }
+
+    #[test]
+    fn seed_only_without_valid_seeds_errors() {
+        let mut cfg = GpMineConfig::default();
+        cfg.seed.mode = GpSeedMode::SeedOnly;
+        let err = GpEngine::new(MarketDomain::CnA, cfg, &[], Vec::new()).unwrap_err();
+        assert!(matches!(err, GpError::NoValidSeeds));
+    }
+
+    #[test]
+    fn hybrid_without_valid_seeds_falls_back_to_random() {
+        let mut cfg = GpMineConfig::default();
+        cfg.seed.mode = GpSeedMode::Hybrid;
+        cfg.evolution.population_size = 20;
+        let (engine, batch) = GpEngine::new(MarketDomain::CnA, cfg, &[], Vec::new()).unwrap();
+        assert!(!batch.is_empty());
+        assert!(!engine.warnings.is_empty());
+    }
+
+    #[test]
+    fn ancestor_merge_dedups_and_caps_at_four() {
+        let merged = merge_ancestors(&[5, 2, 9], &[2, 1, 8, 12]);
+        assert_eq!(merged, vec![1, 2, 5, 8]);
+    }
+
+    #[test]
+    fn deep_seed_extracts_building_blocks_without_failing() {
+        let cfg = GpMineConfig::default();
+        let grammar = GpGrammar::new(MarketDomain::CnA, &cfg.space).unwrap();
+        let deep_seed = vec![SeedInput {
+            factor_id: 99,
+            expr_toml: r#"
+[steps]
+spread = "(close - vwap) / close"
+output = "-cs_rank(ts_decay_linear(spread, 10))"
+"#
+            .into(),
+        }];
+        let parsed = crate::parse_seeds(&grammar, &deep_seed, GpSeedMode::Hybrid).unwrap();
+        assert!(parsed.full_trees.is_empty());
+        assert!(!parsed.bank.is_empty());
+        assert!(!parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn seed_crossover_preserves_ancestors() {
+        let mut cfg = GpMineConfig::default();
+        cfg.space.field_groups = vec![GpFieldGroup::PriceVolume];
+        cfg.space.max_ast_nodes = 24;
+        let grammar = GpGrammar::new(MarketDomain::CnA, &cfg.space).unwrap();
+        let seeds = sample_seeds();
+        let parsed = crate::parse_seeds(&grammar, &seeds, GpSeedMode::Hybrid).unwrap();
+        assert!(
+            parsed.full_trees.len() >= 2,
+            "got {} full trees, warnings={:?}",
+            parsed.full_trees.len(),
+            parsed.warnings
+        );
+        let a = crate::Individual::build(
+            &grammar,
+            parsed.full_trees[0].0.clone(),
+            vec![parsed.full_trees[0].1],
+            0,
+            false,
+        )
+        .unwrap();
+        let b = crate::Individual::build(
+            &grammar,
+            parsed.full_trees[1].0.clone(),
+            vec![parsed.full_trees[1].1],
+            0,
+            false,
+        )
+        .unwrap();
+        let mut rng = <rand_chacha::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(1);
+        let child = (0..20)
+            .find_map(|_| crossover(&grammar, &a, &b, 1, &mut rng))
+            .expect("expected at least one valid crossover");
+        assert_eq!(
+            child.ancestors,
+            vec![parsed.full_trees[0].1, parsed.full_trees[1].1]
+        );
+    }
+
+    #[test]
+    fn simplify_rewrites_and_rejects_degenerate_and_microcap_traps() {
+        let bare_cap = GpExpr::call(
+            Op::Neg,
+            vec![GpExpr::call(Op::CsRank, vec![GpExpr::Field("cap".into())])],
+        );
+        assert!(simplify(bare_cap).is_none());
+
+        let bare_amt = GpExpr::call(Op::CsRank, vec![GpExpr::Field("amount".into())]);
+        assert!(simplify(bare_amt).is_none());
+
+        let dbl_neg = GpExpr::call(
+            Op::Neg,
+            vec![GpExpr::call(Op::Neg, vec![GpExpr::Field("close".into())])],
+        );
+        assert_eq!(simplify(dbl_neg), Some(GpExpr::Field("close".into())));
+
+        let sub_self = GpExpr::call(
+            Op::Sub,
+            vec![GpExpr::Field("close".into()), GpExpr::Field("close".into())],
+        );
+        assert!(simplify(sub_self).is_none());
+
+        let div_self = GpExpr::call(
+            Op::SafeDiv,
+            vec![GpExpr::Field("close".into()), GpExpr::Field("close".into())],
+        );
+        assert!(simplify(div_self).is_none());
+
+        let dbl_rank = GpExpr::call(
+            Op::CsRank,
+            vec![GpExpr::call(
+                Op::CsRank,
+                vec![GpExpr::Field("turnover_rate".into())],
+            )],
+        );
+        assert_eq!(
+            simplify(dbl_rank),
+            Some(GpExpr::call(
+                Op::CsRank,
+                vec![GpExpr::Field("turnover_rate".into())]
+            ))
+        );
+    }
+
+    #[test]
+    fn fitness_and_evo_val_gate_enforce_thresholds() {
+        let cfg = GpFitnessConfig::default();
+        let good = GpFastMetrics {
+            coverage_ratio: 0.90,
+            max_tie_ratio: 0.05,
+            ic_periods: 200,
+            rank_ic_mean: 0.03,
+            rank_ic_std: 0.08,
+            rank_ic_ann_ir: 2.0,
+            pos_subperiod_ratio: 0.70,
+            rank_autocorr_1d: 0.85,
+            viable: true,
+        };
+        let f_clean = compute_evo_fitness(&good, 10, 0.20, &cfg).unwrap();
+        let f_corr = compute_evo_fitness(&good, 10, 0.90, &cfg).unwrap();
+        let f_big = compute_evo_fitness(&good, 20, 0.20, &cfg).unwrap();
+        assert!((f_clean - 2.0).abs() < 1e-9);
+        assert!(f_corr < f_clean);
+        assert!((f_clean - f_big - 0.30).abs() < 1e-9);
+
+        let mut low_cov = good.clone();
+        low_cov.coverage_ratio = 0.50;
+        assert!(compute_evo_fitness(&low_cov, 10, 0.20, &cfg).is_none());
+
+        let split = GpSplitConfig::default();
+        let val_ok = GpFastMetrics {
+            rank_ic_mean: 0.02,
+            rank_ic_ann_ir: 1.0,
+            ..good.clone()
+        };
+        assert!(check_evo_val_gate(&good, &val_ok, &split).is_ok());
+
+        let val_flip = GpFastMetrics {
+            rank_ic_mean: -0.02,
+            rank_ic_ann_ir: -1.0,
+            ..good.clone()
+        };
+        assert!(check_evo_val_gate(&good, &val_flip, &split).is_err());
+
+        let val_decay = GpFastMetrics {
+            rank_ic_mean: 0.005,
+            rank_ic_ann_ir: 0.4,
+            ..good
+        };
+        assert!(check_evo_val_gate(&good, &val_decay, &split).is_err());
+    }
+
+    #[test]
+    fn skeleton_quota_is_enforced_per_generation() {
+        let mut cfg = GpMineConfig::default();
+        cfg.evolution.population_size = 30;
+        cfg.evolution.max_per_skeleton = 2;
+        let (_engine, batch) =
+            GpEngine::new(MarketDomain::CnA, cfg, &sample_seeds(), Vec::new()).unwrap();
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for ind in &batch {
+            *counts.entry(ind.skeleton_hash.clone()).or_default() += 1;
+        }
+        assert!(counts.values().all(|&c| c <= 2));
+    }
+}

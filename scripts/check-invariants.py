@@ -37,6 +37,7 @@ QWORKER_FORBIDDEN_DEPS: dict[str, str] = {
     "qsuite-jobs": "keep control-plane and compilation services out of qworker",
     "qsuite-research": "keep control-plane and compilation services out of qworker",
     "qsuite-mining": "keep control-plane and compilation services out of qworker",
+    "qsuite-gp": "keep STGP evolution orchestration out of stateless qworker",
     "qsuite-pricing": "keep control-plane and compilation services out of qworker",
     "qsuite-strategy-compiler": "keep control-plane and compilation services out of qworker",
 }
@@ -57,6 +58,7 @@ QSUITE_CLI_FORBIDDEN_DEPS: dict[str, str] = {
     "qsuite-gru": "bins/qsuite must remain a thin remote client",
     "qsuite-combine": "bins/qsuite must remain a thin remote client",
     "qsuite-mining": "bins/qsuite must remain a thin remote client",
+    "qsuite-gp": "bins/qsuite must remain a thin remote client",
     "qsuite-research": "bins/qsuite must remain a thin remote client",
     "qsuite-jobs": "bins/qsuite must remain a thin remote client",
     "qsuite-strategy-compiler": "bins/qsuite must remain a thin remote client",

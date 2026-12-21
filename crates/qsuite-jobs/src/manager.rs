@@ -41,11 +41,13 @@ mod combine_runs;
 mod factor_corr;
 mod factor_evals;
 mod factor_score_exports;
+mod gp;
 mod gru;
 pub use combine_runs::CombineRunListFilter;
 pub use factor_corr::*;
 pub use factor_evals::*;
 pub use factor_score_exports::*;
+pub use gp::{GpMiningRunDetailResponse, StartGpRun, gp_status_filter_valid};
 pub use gru::{GruLiveProgress, StartGruRun};
 mod background;
 mod backtests;
@@ -109,6 +111,7 @@ impl TaskActor {
                         | TaskKind::FactorEval
                         | TaskKind::Combine
                         | TaskKind::Gru
+                        | TaskKind::Gp
                         | TaskKind::Backtest
                         | TaskKind::Curation
                 ) && submitted_by == Some(principal_id.as_str())
@@ -146,6 +149,7 @@ struct Inner {
     market_data: DataStore,
     calendar: Mutex<CalendarCache>,
     gru_live_progress: Mutex<HashMap<i64, GruLiveProgress>>,
+    gp_live_progress: Mutex<HashMap<i64, qsuite_factor_types::gp::GpLiveProgress>>,
     started: Instant,
 }
 
@@ -516,6 +520,7 @@ impl JobManager {
                 market_data,
                 calendar: Mutex::new(CalendarCache::default()),
                 gru_live_progress: Mutex::default(),
+                gp_live_progress: Mutex::default(),
                 started: Instant::now(),
             }),
         };

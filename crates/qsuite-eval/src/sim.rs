@@ -385,10 +385,11 @@ pub(crate) struct PreparedIc {
 
 impl PreparedIc {
     pub(crate) fn summary(&self, horizon: usize) -> crate::IcSummary {
-        crate::metrics::ic_summary(
-            self.rows.iter().flatten().map(|r| r.rank_ic).collect(),
-            horizon,
-        )
+        crate::metrics::ic_summary(self.daily_rank_ics(), horizon)
+    }
+
+    pub(crate) fn daily_rank_ics(&self) -> Vec<f64> {
+        self.rows.iter().flatten().map(|r| r.rank_ic).collect()
     }
 }
 

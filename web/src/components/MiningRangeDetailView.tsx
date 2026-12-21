@@ -17,10 +17,11 @@ import {
 import { barIntervalLabel, cryptoInstrumentLabel } from './crypto';
 import FactorDrawer, { FactorKindPill, factorName, metric, percent } from './FactorDrawer';
 import MiningRangeModal from './MiningRangeModal';
+import NewGpRunModal from './NewGpRunModal';
 import NewGruRunModal from './NewGruRunModal';
 import NewJobModal from './NewJobModal';
 import { execPriceLabel, neutralizeLabel, useStudyLabels } from './studyLabels';
-import { DEFAULT_USD_TO_CNY, Dialog, Empty, ErrorText, Pagination, errorMessage, money, useQuery } from './ui';
+import { DEFAULT_USD_TO_CNY, Dialog, Empty, ErrorText, Pagination, decimalText, errorMessage, money, useQuery } from './ui';
 import type { Notify } from './ui';
 
 const navItems: [MiningRangeSubview, string][] = [
@@ -37,12 +38,14 @@ function RangeOverview({
   onToggleArchive,
   onNewJob,
   onNewGru,
+  onNewGp,
 }: {
   detail: MiningRangeDetail;
   onEdit: () => void;
   onToggleArchive: () => void;
   onNewJob: () => void;
   onNewGru: () => void;
+  onNewGp: () => void;
 }) {
   const r = detail.range;
   const labels = useStudyLabels();
@@ -74,6 +77,9 @@ function RangeOverview({
           </button>
           {r.status === 'active' && (
             <>
+              {!isCrypto && (
+                <button type="button" className="button" onClick={onNewGp}>发起 GP 挖掘</button>
+              )}
               <button type="button" className="button" onClick={onNewGru}>发起 GRU 挖掘</button>
               <button type="button" className="button primary" onClick={onNewJob}>发起 LLM 挖掘</button>
             </>
@@ -99,6 +105,7 @@ function RangeOverview({
           <dt className="muted">累计挖掘任务</dt>
           <dd className="mono">
             LLM {detail.job_count} · GRU {detail.gru_run_count}
+            {(!isCrypto || (detail.gp_run_count ?? 0) > 0) && ` · GP ${detail.gp_run_count ?? 0}`}
             {detail.active_task_count > 0 && <span className="green">（{detail.active_task_count} 进行中）</span>}
           </dd>
         </dl>
@@ -201,7 +208,7 @@ function RangeFactors({
           </select>
           <select value={originFilter} onChange={(e) => { setOriginFilter(e.target.value as MiningRangeFactorOrigin | ''); setOffset(0); }}>
             <option value="">全部来源</option>
-            {(['llm', 'gru', 'manual'] as const).map((o) => (
+            {(['llm', 'gru', 'gp', 'manual'] as const).map((o) => (
               <option key={o} value={o}>{miningRangeFactorOriginLabels[o]}</option>
             ))}
           </select>
@@ -315,18 +322,24 @@ function RangeModelStats({ detail }: { detail: MiningRangeDetail }) {
                   {row.pass_rate != null ? `${(row.pass_rate * 100).toFixed(1)}%` : '—'}
                 </td>
                 <td className="numeric mono strong">
-                  {row.cost_per_factor != null ? money(row.cost_per_factor, row.currency, 4) : '—'}
+                  {row.cost_per_factor != null
+                    ? (row.currency === 'CORE_H' ? `${decimalText(row.cost_per_factor, 2)} 核时` : money(row.cost_per_factor, row.currency, 4))
+                    : '—'}
                 </td>
                 <td className="numeric mono">
-                  {row.fitness_cost != null ? money(row.fitness_cost, row.currency, 4) : '—'}
+                  {row.fitness_cost != null
+                    ? (row.currency === 'CORE_H' ? `${decimalText(row.fitness_cost, 2)} 核时` : money(row.fitness_cost, row.currency, 4))
+                    : '—'}
                 </td>
-                <td className="numeric mono">{money(row.total_cost, row.currency, 4)}</td>
+                <td className="numeric mono">
+                  {row.currency === 'CORE_H' ? `${decimalText(row.total_cost, 2)} 核时` : money(row.total_cost, row.currency, 4)}
+                </td>
               </tr>
             ))}
             {!rows.length && (
               <tr>
                 <td colSpan={9}>
-                  <Empty>{query.loading ? '正在统计模型效率…' : '暂无可对比的 LLM 挖掘记录'}</Empty>
+                  <Empty>{query.loading ? '正在统计模型效率…' : '暂无可对比的挖掘记录'}</Empty>
                 </td>
               </tr>
             )}
@@ -349,7 +362,7 @@ export default function MiningRangeDetailView({
   route: MiningRangeRoute;
   onLoaded: (name: string, market?: MarketDomain) => void;
   onSubviewChange: (subview: MiningRangeSubview, options?: { replace?: boolean }) => void;
-  onOpenMiningJobs: (kind: 'llm' | 'gru') => void;
+  onOpenMiningJobs: (kind: 'llm' | 'gru' | 'gp') => void;
   status?: ServiceStatus;
   pending: number;
   openMaintenance: () => void;
@@ -363,6 +376,7 @@ export default function MiningRangeDetailView({
   const [toggleError, setToggleError] = useState<string>();
   const [creatingJob, setCreatingJob] = useState(false);
   const [creatingGru, setCreatingGru] = useState(false);
+  const [creatingGp, setCreatingGp] = useState(false);
 
   const read = useCallback((signal: AbortSignal) => api.miningRange(route.rangeId, signal), [route.rangeId]);
   const query = useQuery(read, { refresh: revision });
@@ -430,6 +444,7 @@ export default function MiningRangeDetailView({
             onToggleArchive={() => { setToggleError(undefined); setConfirmToggle(true); }}
             onNewJob={() => setCreatingJob(true)}
             onNewGru={() => setCreatingGru(true)}
+            onNewGp={() => setCreatingGp(true)}
           />
         )}
         {route.subview === 'factors' && (
@@ -480,6 +495,20 @@ export default function MiningRangeDetailView({
         />
       )}
 
+      {creatingGp && (
+        <NewGpRunModal
+          range={r}
+          onClose={() => setCreatingGp(false)}
+          onCreated={(run) => {
+            setCreatingGp(false);
+            setRevision((v) => v + 1);
+            refreshStatus();
+            notify(`已提交 GP 演化任务 #${run.task_id}`, 'green');
+            onOpenMiningJobs('gp');
+          }}
+        />
+      )}
+
       {confirmToggle && (
         <Dialog
           title={nextStatus === 'archived' ? '确认归档此靶场？' : '确认重新启用此靶场？'}
@@ -492,7 +521,7 @@ export default function MiningRangeDetailView({
                 <p>归档「{r.name}」后将转为只读，不再允许提交新的挖掘任务或单因子评测。</p>
                 {detail.active_task_count > 0 && (
                   <div className="study-warning amber">
-                    归档将自动取消 {detail.active_task_count} 个运行中或排队中的任务（LLM 挖掘 / GRU 挖掘 / 靶场评测）。
+                    归档将自动取消 {detail.active_task_count} 个运行中或排队中的任务（LLM 挖掘 / GRU 挖掘 / GP 演化 / 靶场评测）。
                   </div>
                 )}
               </>

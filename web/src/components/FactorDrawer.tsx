@@ -23,7 +23,7 @@ export const factorStatuses = {
   rejected: { label: '已拒绝', tone: 'red' },
 } satisfies Record<FactorStatus, { label: string; tone: string }>;
 
-export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘', gru: 'GRU 挖掘' };
+export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘', gru: 'GRU 挖掘', gp: 'GP 演化' };
 
 const curationScopes: Record<CurationAssetScope, string> = {
   universal: '通用量价',

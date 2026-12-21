@@ -311,6 +311,87 @@ impl EvalBatch {
         self.context()
             .evaluate_signal_inner(spec, values, &self.config, self.forward())
     }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::float_arithmetic,
+        clippy::float_cmp
+    )]
+    pub fn evaluate_gp_fast(
+        &self,
+        spec: &FactorSpec,
+        subperiod_count: usize,
+        min_coverage_ratio: f64,
+        max_tie_ratio: f64,
+        min_ic_periods: usize,
+        min_rank_autocorr: f64,
+    ) -> Result<(qsuite_factor_types::gp::GpFastMetrics, Vec<f64>, usize), EvalError> {
+        let ctx = self.context();
+        ctx.check_config(&self.config)?;
+        let (_effective, checked) = crate::prepare_factor(spec, &self.config)?;
+        let (values, _timing) = ctx.evaluate_batch_signal(&checked, Some(self))?;
+        let sample = ctx.build_sample_from_factor_signal(&values, checked.warmup_days)?;
+        let (prepared, _sim_timing) =
+            crate::sim::prepare_ic(&sample, &self.config, ctx.mode(), self.forward());
+        let daily_ics = prepared.daily_rank_ics();
+        let rank_ic = crate::metrics::ic_summary(daily_ics.clone(), self.config.ic_horizon);
+        drop(sample);
+        let health =
+            ctx.inspect_signal_health(&values, checked.warmup_days, &self.config, Some(&rank_ic))?;
+        let finite_ics: Vec<f64> = daily_ics.into_iter().filter(|v| v.is_finite()).collect();
+        let ic_mean = rank_ic.mean.unwrap_or(f64::NAN);
+        let ic_std = rank_ic.std.unwrap_or(f64::NAN);
+        let ic_ann_ir = rank_ic.annualized_ir.unwrap_or(f64::NAN);
+        let pos_subperiod_ratio = if finite_ics.is_empty() || !ic_mean.is_finite() || ic_mean == 0.0
+        {
+            0.0
+        } else {
+            let chunks = subperiod_count.clamp(1, finite_ics.len());
+            let sign = if ic_mean > 0.0 { 1.0 } else { -1.0 };
+            let mut matched = 0usize;
+            let mut total = 0usize;
+            for k in 0..chunks {
+                let start = k * finite_ics.len() / chunks;
+                let end = (k + 1) * finite_ics.len() / chunks;
+                if start >= end {
+                    continue;
+                }
+                let mean = finite_ics[start..end].iter().sum::<f64>() / (end - start) as f64;
+                total += 1;
+                if mean * sign > 0.0 {
+                    matched += 1;
+                }
+            }
+            if total == 0 {
+                0.0
+            } else {
+                matched as f64 / total as f64
+            }
+        };
+        let rank_autocorr_1d = health.rank_autocorr_1d.unwrap_or(f64::NAN);
+        let viable = health.coverage_ratio.is_finite()
+            && health.coverage_ratio >= min_coverage_ratio
+            && health.max_tie_ratio.is_finite()
+            && health.max_tie_ratio <= max_tie_ratio
+            && rank_ic.periods >= min_ic_periods
+            && rank_autocorr_1d.is_finite()
+            && rank_autocorr_1d >= min_rank_autocorr
+            && ic_std.is_finite()
+            && ic_std > 1e-12
+            && ic_ann_ir.is_finite();
+        let metrics = qsuite_factor_types::gp::GpFastMetrics {
+            coverage_ratio: health.coverage_ratio,
+            max_tie_ratio: health.max_tie_ratio,
+            ic_periods: rank_ic.periods,
+            rank_ic_mean: ic_mean,
+            rank_ic_std: ic_std,
+            rank_ic_ann_ir: ic_ann_ir,
+            pos_subperiod_ratio,
+            rank_autocorr_1d,
+            viable,
+        };
+        Ok((metrics, values, checked.warmup_days))
+    }
 }
 
 #[cfg(test)]
@@ -662,5 +743,29 @@ mod tests {
             }
         });
         assert_eq!(pool.reserved_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn evaluate_gp_fast_matches_ic_summary_and_flags_viability() {
+        let (view, config) = fixture();
+        let spec = FactorSpec::parse_toml("[steps]\noutput='cs_rank(close)'").unwrap();
+        let pool = ComputePool::new(2);
+        let batch = EvalBatch::new(&pool, view.clone(), config.clone(), 2);
+        let (fast, values, warmup) = batch.evaluate_gp_fast(&spec, 2, 0.0, 1.0, 1, -1.0).unwrap();
+        assert!(!values.is_empty());
+        assert_eq!(warmup, 0);
+        let full = EvalContext(&view).evaluate(&spec, &config).unwrap();
+        assert_eq!(fast.ic_periods, full.rank_ic.periods);
+        if let Some(mean) = full.rank_ic.mean {
+            assert!((fast.rank_ic_mean - mean).abs() < 1e-12);
+        }
+        if let Some(ir) = full.rank_ic.annualized_ir {
+            assert!((fast.rank_ic_ann_ir - ir).abs() < 1e-12);
+        }
+        // Impossible min_ic_periods forces viable=false without error.
+        let (strict, _, _) = batch
+            .evaluate_gp_fast(&spec, 2, 0.0, 1.0, usize::MAX, -1.0)
+            .unwrap();
+        assert!(!strict.viable);
     }
 }
