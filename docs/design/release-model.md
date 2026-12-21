@@ -41,7 +41,7 @@ flowchart LR
     PR --> CI_STATIC["static-guards (无编译 / 秒级)"]
     PR --> CI_WEB["web (typecheck + build)"]
     PR --> CI_REC["reconcile (jq + crypto)"]
-    PR --> CI_RUST["rust-test (cache + clippy + nextest + doc)"]
+    PR --> CI_RUST["rust-test 汇总 Gate (并行 rust-lint + 3 个 nextest 分片)"]
     PR --> CI_RISK["risk-gates (按 diff 自动加码)"]
     CI_STATIC --> MERGE["统一 Create a merge commit"]
     CI_WEB --> MERGE
@@ -132,7 +132,9 @@ flowchart LR
 | `static` | `static-guards` | Rust `rustfmt`、`shellcheck`、`python3`、`ruff`（**无 `rust-cache`**） | `cargo fmt --check`、`scripts/check-shell.py`、`test_shell_guards.py`、`test_deploy_guards.py`、`scripts/check-invariants.py`、`test_invariants.py`、`ruff check scripts/ tools/` | 新增独立模式，剥离原 `guards` 中的编译任务，目标 ~30s 完成 |
 | `web` | `web` | Node 22 + npm cache | `npm --prefix web run typecheck` + `npm --prefix web run build`（Phase 3 补齐 Rust↔TS 契约校验与 `vitest` 纯逻辑单测） | 保留现有基线，预留契约与单测接入位 |
 | `reconcile` | `reconcile` | Python 3.12 + pip cache | `tools/jq_reconcile` 全量 `unittest` + **`tools/crypto_reconcile/test_crypto_reconcile.py`** | **补洞**：纳入 `crypto_reconcile` 离线回归；统一 Python 依赖清单安装；清理 `tools/crypto_reconcile/README.md` 过时 macOS 路径 |
-| `rust` | `rust-test` | Rust `clippy`、`nextest`、`Swatinem/rust-cache@v2`、`lib_lightgbm.so` | `cargo clippy --all-targets -- -D warnings`、`cargo check --locked -p qsuite-worker-proto --lib`、`cargo check --locked -p qsuited --bins`、`check_strategies`（`examples/etf-momentum`、`reconcile/strategies`）、`cargo test --locked --workspace --doc`、`cargo build --bin qworker`、`cargo nextest run --profile ci --no-fail-fast` | 将 `check_strategies` 与 workspace doctests 从原 `guards` 迁入，复用构建缓存 |
+| `rust-lint` | `rust-lint` | Rust `clippy`、`mold`、`Swatinem/rust-cache@v2`（独立 `prefix-key`） | `cargo clippy --all-targets -- -D warnings`、`cargo check --locked -p qsuite-worker-proto --lib`、`cargo check --locked -p qsuited --bins`、`check_strategies`、`cargo test --locked --workspace --doc` | 从原 `rust-test` 拆出并行执行；CI 启用 `mold` + `line-tables-only` |
+| `rust-nextest` | `rust-test-{control,bins,crates}` | Rust `nextest`、`mold`、`Swatinem/rust-cache@v2`（按分片独立 `prefix-key`）、`lib_lightgbm.so` | 通过 `scripts/rust-test-shards.py` 动态解析补集分片，按分片执行 `cargo build --bin qworker`（仅 `control`/`bins`）与 `cargo nextest run --profile ci --no-fail-fast -p ...` | 并行编译并分片执行单测/集成测试，分别上传 `nextest-junit-<shard>`；新增 crate 自动归入 `crates` 分片 |
+| `rust` | `rust-test`（汇总 Gate） | 无额外依赖 | 本地执行 `rust-lint` + `rust-nextest all`；CI 侧为秒级汇总 Job，校验 `rust-lint` 与全部 `rust-nextest` 分片通过（或 `docs-only` 跳过） | 保持 GitHub Branch Protection Required Check 名称 `rust-test` 不变 |
 | `fast` | —（本地快捷模式） | 同上组合 | `static` + `web` + `reconcile` | 面向本地开发快速全检 |
 | `all` | —（本地全量模式） | 同上组合 | `fast` + `rust` | 面向本地提交 PR 前完整自检 |
 
@@ -162,6 +164,22 @@ flowchart LR
 1. **`Dockerfile` 隔离守卫**：静态校验 `worker-runtime` 阶段及其上游 `runtime-base` 不安装或拷贝 `rustc`/`cargo`/`node`/`python3`/`@openai/codex`/`/app/web/dist`；
 2. **SQLite `write_tx` 事务边界守卫**：禁止在 `write_tx` 闭包内直接调用 `put_blob`、压缩或网络 I/O（白名单制管控合法例外）；
 3. **前后端契约守卫（Phase 3）**：对 `bins/qsuited` 核心响应 DTO 与 `web/src/api/types.ts` 建立字段同步校验（如通过 Golden JSON 快照或轻量导出脚本对比）。
+
+### 4.6 防 AI Reward Hacking 门禁契约
+
+围绕“明确作弊硬阻断、敏感变更由基线裁判透明曝光”原则，在 `static-guards` 与 `risk-gates` 中建立三层结构性反制：
+
+1. **静态硬守卫（`scripts/check-invariants.py`，15 项全量执行）**：
+   - `IGNORED_TEST_ALLOWLIST`：按 `<rel_path>::<fn_name>` 锁死全仓既有 `#[ignore]`（13 处），阻断静默新增并报告过期白名单；
+   - `check_lint_suppressions`：全仓零容忍封禁 `allow(warnings)`、`allow(clippy::all)`、`allow(unused_must_use)`；对生产代码 `allow(dead_code|unused*)` 建立 3 处存量棘轮（只许减、不许静默增）；
+   - `check_empty_test_bodies`：拦截空函数体及恒真假测试（Rust `assert!(true)` / `assert_eq!(1, 1)`，Python `pass` / `...` / `assert True`）。
+2. **PR 反作弊透明审计探针（`scripts/check-pr-risk.py`，命中不硬卡但置顶曝光）**：
+   - `gate-tampering`：监测 `.github/workflows/**`、`scripts/qa-check.sh`、`scripts/check-*.py`、`.githooks/**`、`ruff.toml`、`.config/nextest.toml`、`web/tsconfig.json`、`Cargo.toml`（`[workspace.lints]` 段），额外列出 `check-invariants.py` 新增的白名单条目及非测试代码中新增的无 `reason` `#[allow(clippy::...)]`；
+   - `test-mutation-audit`：仅审计**既有测试文件**（跳过 `--- /dev/null` 新建文件），曝光删除/注释的测试函数、净断言数下降、数值容差（`atol`/`rtol`/`tol`/`EPS`/`epsilon`）变更与新增 skip/ignore 标记；
+   - `oracle-co-modification`：同一 PR 同时修改 Rust 核心量化引擎（`crates/qsuite-{factor,eval,backtest,combine}/`）与独立参考对账实现（`tools/{jq,crypto}_reconcile/`）时强制告警。
+3. **基线裁判隔离与 Sticky 审计评论（`.github/workflows/ci.yml`）**：
+   - `risk-gates` 从 `origin/${GITHUB_BASE_REF}` 提取基线版 `scripts/check-pr-risk.py` 运行分类、审计与强制校验，防止 PR 篡改自身裁判；
+   - 命中任一审计项或破坏性 DDL 时，通过固定标记 `<!-- qsuite-anti-hack-audit -->` 在 PR 下创建或原地更新唯一一条置顶审计评论；修复清零后自动更新为 `clean` 态（平时零噪音）。
 
 ---
 

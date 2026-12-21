@@ -139,6 +139,62 @@ class DeployGuardsTest(unittest.TestCase):
             self.assertIn(merge_sha, fp_lines)
             self.assertNotIn(mid_sha, fp_lines)
 
+    def test_first_parent_check_avoids_pipefail_sigpipe(self) -> None:
+        deploy_script = (SCRIPTS / "deploy-prod.sh").read_text(encoding="utf-8")
+        self.assertNotIn("rev-list --first-parent origin/main | grep", deploy_script)
+        self.assertIn('grep -Fxq "${TARGET_SHA}" <<< "${first_parent_list}"', deploy_script)
+
+        env = _clean_git_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, env=env)
+            stream_lines = []
+            for idx in range(1, 251):
+                stream_lines.append("commit refs/heads/main")
+                stream_lines.append(f"mark :{idx}")
+                stream_lines.append(f"committer Test <t@example.com> {1700000000 + idx} +0000")
+                msg = f"commit {idx}\n"
+                stream_lines.append(f"data {len(msg)}")
+                stream_lines.append(msg.rstrip("\n"))
+                if idx > 1:
+                    stream_lines.append(f"from :{idx - 1}")
+                stream_lines.append("")
+            subprocess.run(
+                ["git", "-C", str(repo), "fast-import", "--quiet"],
+                input="\n".join(stream_lines) + "\n",
+                text=True,
+                check=True,
+                env=env,
+            )
+            tip_sha = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "main"], text=True, env=env
+            ).strip()
+            second_sha = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "main~1"], text=True, env=env
+            ).strip()
+            check_cmd = (
+                'set -euo pipefail; '
+                'first_parent_list="$(git -C "$1" rev-list --first-parent main)"; '
+                'grep -Fxq "$2" <<< "${first_parent_list}"'
+            )
+            for sha in (tip_sha, second_sha):
+                proc = subprocess.run(
+                    ["bash", "-c", check_cmd, "bash", str(repo), sha],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=env,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            missing = subprocess.run(
+                ["bash", "-c", check_cmd, "bash", str(repo), "0" * 40],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+
     def test_helper_classify_diff(self) -> None:
         proc = self.run_helper(
             "classify-diff",

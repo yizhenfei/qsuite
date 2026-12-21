@@ -10,6 +10,7 @@ Stale exceptions are also reported as errors to prevent gradual guardrail rot.
 
 from __future__ import annotations
 
+import ast
 import re
 import subprocess
 import sys
@@ -938,6 +939,194 @@ def check_web_api_contract() -> list[str]:
     return errors
 
 
+IGNORED_TEST_ALLOWLIST: dict[str, str] = {
+    "bins/qdata/tests/cli_integration.rs::live_calendar_sync_and_verify": "Live external network sync probe",
+    "bins/qdata/tests/e2e_v1_regression.rs::live_v1_sample_sync_and_verify": "Live HTTP and BaoStock regression probe",
+    "crates/qsuite-backtest-store/src/tests.rs::factor_writer_subprocess": "Helper entrypoint spawned by parent multiprocess test",
+    "crates/qsuite-factor/src/ts_ops.rs::bench_rolling_panel_5568x1460": "Manual microbenchmark (5568x1460 panel)",
+    "crates/qsuite-ingest/tests/index_constituent_ingest.rs::live_csi300_constituent_fetch_build_and_verify": "Live CSIndex/Sina/BaoStock network probe",
+    "crates/qsuite-ingest/tests/index_daily_bar_ingest.rs::live_csi300_daily_bar_fetch_build_and_verify": "Live CSIndex/Sohu/Tencent network probe",
+    "crates/qsuite-ingest/tests/industry_ingest.rs::live_sw": "Live Shenwan network probe",
+    "crates/qsuite-ingest/tests/industry_ingest.rs::live_sina": "Live Sina network probe",
+    "crates/qsuite-ingest/tests/industry_ingest.rs::live_f10": "Live Eastmoney F10 network probe",
+    "crates/qsuite-ingest/tests/market_ingest.rs::live_market_2024": "Live BaoStock/Sohu/Sina network probe",
+    "crates/qsuite-ingest/tests/security_reconcile.rs::live_security_sample_reconcile_and_publish": "Live security reconciliation probe",
+    "crates/qsuite-ingest/tests/security_reconcile.rs::live_security_profiles_and_delisted_etfs_sample": "Live security profiles network probe",
+    "crates/qsuite-mining/tests/live_probe.rs::deepseek_live_completion_probe": "Live DeepSeek API probe (requires API key)",
+}
+
+
+def check_ignored_tests() -> list[str]:
+    ignore_re = re.compile(r"#\[\s*(?:cfg_attr\s*\([^]]*?\b)?ignore\b[^\]]*\]")
+    fn_re = re.compile(
+        r"(?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)"
+    )
+    found: set[str] = set()
+    for base_name in ("crates", "bins"):
+        base = ROOT / base_name
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            cleaned = _strip_rust_comments_and_strings(path.read_text(encoding="utf-8"))
+            for match in ignore_re.finditer(cleaned):
+                fn_match = fn_re.match(cleaned, match.end())
+                if fn_match:
+                    found.add(f"{rel}::{fn_match.group(1)}")
+                else:
+                    lineno = cleaned.count("\n", 0, match.start()) + 1
+                    found.add(f"{rel}:line{lineno}")
+    return check_exceptions("ignored tests", found, IGNORED_TEST_ALLOWLIST)
+
+
+FORBIDDEN_BLANKET_ALLOWS: frozenset[str] = frozenset(
+    {"warnings", "clippy::all", "unused_must_use"}
+)
+FORBIDDEN_BLANKET_ALLOW_EXCEPTIONS: dict[str, str] = {}
+PROD_UNUSED_ALLOW_RATCHET: dict[str, str] = {
+    "crates/qsuite-data-engine/src/crypto.rs:unused_imports": "Legacy conditional crypto import; remove when refactored",
+    "crates/qsuite-store/src/store.rs:dead_code": "Legacy store helper; remove when cleaned up",
+    "crates/qsuite-worker-proto/src/kernel.rs:unused_mut": "Feature-gated backtest mutability (cfg_attr not(feature = backtest))",
+}
+
+
+def _iter_allow_lints(source: str) -> list[tuple[int, str]]:
+    allow_re = re.compile(r"#!?\s*\[\s*(?:cfg_attr\s*\([^]]*?,\s*)?allow\s*\(([^)]*)\)")
+    items: list[tuple[int, str]] = []
+    for match in allow_re.finditer(source):
+        lineno = source.count("\n", 0, match.start()) + 1
+        for part in match.group(1).split(","):
+            token = part.strip()
+            if not token or token.startswith("reason"):
+                continue
+            normalized = re.sub(r"\s+", "", token).replace("-", "_")
+            items.append((lineno, normalized))
+    return items
+
+
+def check_lint_suppressions() -> list[str]:
+    blanket_found: set[str] = set()
+    prod_unused_found: set[str] = set()
+    for base_name in ("crates", "bins"):
+        base = ROOT / base_name
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            cleaned = _strip_rust_comments_and_strings(path.read_text(encoding="utf-8"))
+            for _lineno, lint in _iter_allow_lints(cleaned):
+                if lint in FORBIDDEN_BLANKET_ALLOWS:
+                    blanket_found.add(f"{rel}:{lint}")
+            is_test_file = (
+                "tests" in path.parts
+                or path.stem == "tests"
+                or path.stem.endswith("_tests")
+            )
+            if not is_test_file:
+                prod_src = _strip_cfg_test_modules(cleaned)
+                for _lineno, lint in _iter_allow_lints(prod_src):
+                    if lint == "dead_code" or re.fullmatch(r"unused(?:_\w+)?", lint):
+                        prod_unused_found.add(f"{rel}:{lint}")
+    return check_exceptions(
+        "blanket allow suppression", blanket_found, FORBIDDEN_BLANKET_ALLOW_EXCEPTIONS
+    ) + check_exceptions(
+        "prod unused/dead_code allow ratchet",
+        prod_unused_found,
+        PROD_UNUSED_ALLOW_RATCHET,
+    )
+
+
+def _is_trivial_rust_test_body(body: str) -> bool:
+    stripped = re.sub(r"[\s;]+", "", body)
+    if not stripped:
+        return True
+    return bool(
+        re.fullmatch(
+            r"return|assert!\(true\)|assert_eq!\(1,1\)|assert_eq!\(true,true\)",
+            stripped,
+        )
+    )
+
+
+def _is_trivial_py_stmt(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Pass):
+        return True
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+        if stmt.value.value is Ellipsis:
+            return True
+    if isinstance(stmt, ast.Return) and stmt.value is None:
+        return True
+    if isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.Constant):
+        if stmt.test.value is True:
+            return True
+    return False
+
+
+def check_empty_test_bodies() -> list[str]:
+    errors: list[str] = []
+    test_attr_re = re.compile(r"#\[\s*(?:tokio::)?test\b(?:\s*\([^)]*\))?\s*\]")
+    fn_sig_re = re.compile(
+        r"(?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)"
+    )
+
+    for base_name in ("crates", "bins"):
+        base = ROOT / base_name
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            cleaned = _strip_rust_comments_and_strings(path.read_text(encoding="utf-8"))
+            for match in test_attr_re.finditer(cleaned):
+                fn_match = fn_sig_re.match(cleaned, match.end())
+                if not fn_match:
+                    continue
+                fn_name = fn_match.group(1)
+                brace_idx = cleaned.find("{", fn_match.end())
+                semi_idx = cleaned.find(";", fn_match.end())
+                if brace_idx == -1 or (semi_idx != -1 and semi_idx < brace_idx):
+                    continue
+                end = _balanced_end(cleaned, brace_idx)
+                if end is None:
+                    continue
+                inner = cleaned[brace_idx + 1 : end - 1]
+                if _is_trivial_rust_test_body(inner):
+                    lineno = cleaned.count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"[empty test body] {rel}:{lineno}: Rust test '{fn_name}' is empty or trivially true"
+                    )
+
+    py_files: list[Path] = []
+    for folder in ("scripts", "tools"):
+        base = ROOT / folder
+        if base.is_dir():
+            py_files.extend(sorted(base.rglob("test_*.py")))
+    for path in py_files:
+        rel = path.relative_to(ROOT).as_posix()
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        except SyntaxError as exc:
+            errors.append(f"[empty test body] {rel}:{exc.lineno}: syntax error: {exc.msg}")
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not node.name.startswith("test_"):
+                continue
+            body = list(node.body)
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                body = body[1:]
+            if not body or all(_is_trivial_py_stmt(stmt) for stmt in body):
+                errors.append(
+                    f"[empty test body] {rel}:{node.lineno}: Python test '{node.name}' is empty or trivially true"
+                )
+    return errors
+
+
 def main() -> int:
     checks = [
         (
@@ -965,6 +1154,9 @@ def main() -> int:
         ("Dockerfile worker-runtime isolation", check_dockerfile_worker_isolation),
         ("SQLite write_tx I/O boundary", check_write_tx_io_boundary),
         ("web API TypeScript contract", check_web_api_contract),
+        ("ignored test allowlist", check_ignored_tests),
+        ("lint suppression ratchet", check_lint_suppressions),
+        ("empty or trivial test bodies", check_empty_test_bodies),
     ]
 
     all_errors: list[str] = []
