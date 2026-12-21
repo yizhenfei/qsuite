@@ -41,7 +41,7 @@ flowchart LR
     PR --> CI_STATIC["static-guards (无编译 / 秒级)"]
     PR --> CI_WEB["web (typecheck + build)"]
     PR --> CI_REC["reconcile (jq + crypto)"]
-    PR --> CI_RUST["rust-test (cache + clippy + nextest + doc)"]
+    PR --> CI_RUST["rust-test 汇总 Gate (并行 rust-lint + 3 个 nextest 分片)"]
     PR --> CI_RISK["risk-gates (按 diff 自动加码)"]
     CI_STATIC --> MERGE["统一 Create a merge commit"]
     CI_WEB --> MERGE
@@ -132,7 +132,9 @@ flowchart LR
 | `static` | `static-guards` | Rust `rustfmt`、`shellcheck`、`python3`、`ruff`（**无 `rust-cache`**） | `cargo fmt --check`、`scripts/check-shell.py`、`test_shell_guards.py`、`test_deploy_guards.py`、`scripts/check-invariants.py`、`test_invariants.py`、`ruff check scripts/ tools/` | 新增独立模式，剥离原 `guards` 中的编译任务，目标 ~30s 完成 |
 | `web` | `web` | Node 22 + npm cache | `npm --prefix web run typecheck` + `npm --prefix web run build`（Phase 3 补齐 Rust↔TS 契约校验与 `vitest` 纯逻辑单测） | 保留现有基线，预留契约与单测接入位 |
 | `reconcile` | `reconcile` | Python 3.12 + pip cache | `tools/jq_reconcile` 全量 `unittest` + **`tools/crypto_reconcile/test_crypto_reconcile.py`** | **补洞**：纳入 `crypto_reconcile` 离线回归；统一 Python 依赖清单安装；清理 `tools/crypto_reconcile/README.md` 过时 macOS 路径 |
-| `rust` | `rust-test` | Rust `clippy`、`nextest`、`Swatinem/rust-cache@v2`、`lib_lightgbm.so` | `cargo clippy --all-targets -- -D warnings`、`cargo check --locked -p qsuite-worker-proto --lib`、`cargo check --locked -p qsuited --bins`、`check_strategies`（`examples/etf-momentum`、`reconcile/strategies`）、`cargo test --locked --workspace --doc`、`cargo build --bin qworker`、`cargo nextest run --profile ci --no-fail-fast` | 将 `check_strategies` 与 workspace doctests 从原 `guards` 迁入，复用构建缓存 |
+| `rust-lint` | `rust-lint` | Rust `clippy`、`mold`、`Swatinem/rust-cache@v2`（独立 `prefix-key`） | `cargo clippy --all-targets -- -D warnings`、`cargo check --locked -p qsuite-worker-proto --lib`、`cargo check --locked -p qsuited --bins`、`check_strategies`、`cargo test --locked --workspace --doc` | 从原 `rust-test` 拆出并行执行；CI 启用 `mold` + `line-tables-only` |
+| `rust-nextest` | `rust-test-{control,bins,crates}` | Rust `nextest`、`mold`、`Swatinem/rust-cache@v2`（按分片独立 `prefix-key`）、`lib_lightgbm.so` | 通过 `scripts/rust-test-shards.py` 动态解析补集分片，按分片执行 `cargo build --bin qworker`（仅 `control`/`bins`）与 `cargo nextest run --profile ci --no-fail-fast -p ...` | 并行编译并分片执行单测/集成测试，分别上传 `nextest-junit-<shard>`；新增 crate 自动归入 `crates` 分片 |
+| `rust` | `rust-test`（汇总 Gate） | 无额外依赖 | 本地执行 `rust-lint` + `rust-nextest all`；CI 侧为秒级汇总 Job，校验 `rust-lint` 与全部 `rust-nextest` 分片通过（或 `docs-only` 跳过） | 保持 GitHub Branch Protection Required Check 名称 `rust-test` 不变 |
 | `fast` | —（本地快捷模式） | 同上组合 | `static` + `web` + `reconcile` | 面向本地开发快速全检 |
 | `all` | —（本地全量模式） | 同上组合 | `fast` + `rust` | 面向本地提交 PR 前完整自检 |
 
