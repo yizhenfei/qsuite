@@ -480,6 +480,96 @@ git() {
         self.assertIn("Install destination overlaps", result.stderr)
         self.assertEqual(residual, [])
 
+    def test_append_remote_ledger_survives_ssh_remote_shell_parsing(self) -> None:
+        source = (SCRIPTS / "deploy-prod.sh").read_text(encoding="utf-8")
+        marker_start = "append_remote_ledger() {"
+        marker_end = "\n}\n\nregistry_repair_and_push_script()"
+        self.assertIn(marker_start, source)
+        self.assertIn(marker_end, source)
+        func_source = source[
+            source.index(marker_start) : source.index(marker_end) + len("\n}")
+        ]
+
+        expected_proc = self.run_helper(
+            "format-ledger-entry",
+            "--action",
+            "deploy",
+            "--deployed-at",
+            "2026-12-21T09:28:17Z",
+            "--target-sha",
+            "73f41280b13c40cf3b663ef4490fe60ac2bc601157a5beeec7abcc76603142bf",
+            "--short-sha",
+            "73f41280b13c",
+            "--build-id",
+            "73f41280b13c-linux-x86_64",
+            "--prev-sha",
+            "867d869f7d0d82581fd4e88b53a592b15e87827026b5cba33adfc3976062b816",
+            "--full-image",
+            "0",
+            "--has-migration",
+            "1",
+            "--pre-migration-backup",
+            "/data/qsuite/backups/pre release $1 'quoted'.db",
+            "--ci-verified",
+            "1",
+            "--protocol-version",
+            "25",
+            "--result",
+            "succeeded",
+        )
+        self.assertEqual(expected_proc.returncode, 0, expected_proc.stderr)
+        expected_doc = json.loads(expected_proc.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            compose_dir = Path(tmp) / "compose"
+            harness = (
+                "set -euo pipefail\n"
+                f"HELPER={str(HELPER)!r}\n"
+                f"DEPLOY_COMPOSE_DIR={str(compose_dir)!r}\n"
+                "DEPLOY_SSH_TARGET=fake-host\n"
+                "SSH_OPTS=(-o BatchMode=yes)\n"
+                "PROTOCOL_VERSION=25\n"
+                "ssh() {\n"
+                "  while [[ $# -gt 0 ]]; do\n"
+                "    case \"$1\" in\n"
+                "      -o) shift 2 ;;\n"
+                "      fake-host) shift; break ;;\n"
+                "      *) shift ;;\n"
+                "    esac\n"
+                "  done\n"
+                "  local remote_cmd=\"$*\"\n"
+                "  /bin/sh -c \"$remote_cmd\"\n"
+                "}\n"
+                + func_source
+                + "\n"
+                "append_remote_ledger deploy "
+                "73f41280b13c40cf3b663ef4490fe60ac2bc601157a5beeec7abcc76603142bf "
+                "73f41280b13c "
+                "73f41280b13c-linux-x86_64 "
+                "867d869f7d0d82581fd4e88b53a592b15e87827026b5cba33adfc3976062b816 "
+                "0 1 \"/data/qsuite/backups/pre release \\$1 'quoted'.db\" 1 succeeded\n"
+            )
+            result = self.run_bash(harness)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            ledger_path = compose_dir / "release-history.jsonl"
+            self.assertTrue(ledger_path.is_file())
+            lines = ledger_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            actual_doc = json.loads(lines[0])
+            self.assertEqual(actual_doc["target_sha"], expected_doc["target_sha"])
+            self.assertEqual(actual_doc["short_sha"], expected_doc["short_sha"])
+            self.assertEqual(actual_doc["build_id"], expected_doc["build_id"])
+            self.assertEqual(actual_doc["prev_sha"], expected_doc["prev_sha"])
+            self.assertEqual(
+                actual_doc["pre_migration_backup"],
+                expected_doc["pre_migration_backup"],
+            )
+            self.assertEqual(actual_doc["protocol_version"], 25)
+            self.assertTrue(actual_doc["ci_verified"])
+            self.assertTrue(actual_doc["has_migration"])
+            self.assertEqual(actual_doc["result"], "succeeded")
+
 
 if __name__ == "__main__":
     unittest.main()
