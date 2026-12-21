@@ -4,15 +4,19 @@
 
 ## 运行环境
 
-复用本机 TI600 上预同步的量化 Python 环境：
+复用本机预同步的量化 Python 环境（也可直接通过统一门禁入口 `scripts/qa-check.sh reconcile` 运行离线对账测试）：
 
 ```bash
-# 离线自检（覆盖 R1.1–R1.5 / R2.1–R2.3 / R3.1–R3.5 全部核心门禁）
-uv run --no-sync --offline --no-cache --project /Volumes/TI600/environments/quant \
+# 推荐：通过统一门禁入口运行（同时覆盖 jq_reconcile 与 crypto_reconcile）
+scripts/qa-check.sh reconcile
+
+# 或直接运行离线单测（unittest / pytest 双兼容）
+/data/environments/qsuite-reconcile/.venv/bin/python -m unittest discover -s tools/crypto_reconcile -p "test_*.py" -v
+uv run --no-sync --offline --no-cache --project /data/environments/quant \
   pytest tools/crypto_reconcile/
 
-# 静态检查
-uv run --no-sync --offline --no-cache --project /Volumes/TI600/environments/quant \
+# 静态检查（规则定义于仓库根目录 ruff.toml）
+uv run --no-sync --offline --no-cache --project /data/environments/quant \
   ruff check --no-cache tools/crypto_reconcile/
 ```
 
@@ -27,17 +31,17 @@ uv run --no-sync --offline --no-cache --project /Volumes/TI600/environments/quan
 ## 在线实盘对账命令示例
 
 ```bash
-# R1 币安 REST + OKX 跨通道核验（需宿主机 Mihomo TUN 分流）
-uv run --no-sync --offline --no-cache --project /Volumes/TI600/environments/quant \
+# R1 币安 REST + OKX 跨通道核验（实盘模式需安装 requests 与代理分流）
+uv run --no-sync --offline --no-cache --project /data/environments/quant \
   python tools/crypto_reconcile/r1_data_reconcile.py --market-dir /path/to/market --live
 
 # R2 与 Rust qsuite-eval 导出 JSON 对拍
-uv run --no-sync --offline --no-cache --project /Volumes/TI600/environments/quant \
+uv run --no-sync --offline --no-cache --project /data/environments/quant \
   python tools/crypto_reconcile/r2_factor_eval_reconcile.py --rust-report eval_report.json
 
 # R3 独立 exact-Decimal 账本验收（可选 --engine nautilus，需单独安装 NautilusTrader）
-uv run --no-sync --offline --no-cache --project /Volumes/TI600/environments/quant \
+uv run --no-sync --offline --no-cache --project /data/environments/quant \
   python tools/crypto_reconcile/r3_backtest_reconcile.py --engine decimal --rust-run run_export.json
 ```
 
-> 说明：当前 `/Volumes/TI600/environments/quant` 离线环境未预装 `nautilus_trader`，因此 `r3_backtest_reconcile.py` 默认使用独立编写的 exact-`Decimal` 参考账本引擎完成 `R3.1–R3.5` 全量验收；若后续安装 `nautilus_trader`，可直接通过 `--engine nautilus` 切换对比。
+> 说明：当前 `/data/environments/quant` 离线环境未预装 `nautilus_trader`，因此 `r3_backtest_reconcile.py` 默认使用独立编写的 exact-`Decimal` 参考账本引擎完成 `R3.1–R3.5` 全量验收；若后续安装 `nautilus_trader`，可直接通过 `--engine nautilus` 切换对比。

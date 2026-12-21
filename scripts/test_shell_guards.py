@@ -71,6 +71,27 @@ class ShellGuardsTest(unittest.TestCase):
         self.assertIn("deploy-prod.sh:3:", result.stdout)
         self.assertIn("SC2154", result.stdout)
 
+    def test_githooks_directory_is_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / ".githooks").mkdir()
+            (root / ".githooks" / "pre-commit").write_text(
+                '#!/usr/bin/env bash\necho "$missing_hook_var"\n'
+            )
+            result = subprocess.run(
+                [sys.executable, str(CHECK)],
+                cwd=root,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=20,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(".githooks/pre-commit:2:", result.stdout)
+            self.assertIn("SC2154", result.stdout)
+
     def test_tool_missing_or_failed_blocks(self):
         for fake, message in [
             (False, "ShellCheck is required"),
