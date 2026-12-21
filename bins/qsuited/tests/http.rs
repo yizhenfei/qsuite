@@ -5567,3 +5567,82 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
     assert_eq!(stats_rows[0]["total_accepted"], 0);
     assert_eq!(stats_rows[0]["currency"], "CNY");
 }
+
+#[tokio::test]
+async fn studies_list_sort_and_trimmed_description() {
+    let (_dir, manager, router) = fixture(None);
+    let make = |name: &str, desc: &str| {
+        json!({
+            "name": name,
+            "description": desc,
+            "universe": "000300.SH",
+            "benchmark": "000300.SH",
+            "min_list_days": 60,
+            "neutralize": "sector",
+            "exec_price": "open",
+            "segments": [{"name": "S1", "start_date": "2024-01-02", "end_date": "2024-12-31"}],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1},
+                {"phase_kind": "strategy_backtest", "segment_seq": 1}
+            ]
+        })
+    };
+    let s1 = api(
+        &router,
+        Method::POST,
+        "/api/studies",
+        Some(make("s_one", "  first study  ")),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(s1["description"], "first study");
+    let s1_id = s1["id"].as_i64().unwrap();
+    let s2 = api(
+        &router,
+        Method::POST,
+        "/api/studies",
+        Some(make("s_two", "")),
+        StatusCode::CREATED,
+    )
+    .await;
+    let s2_id = s2["id"].as_i64().unwrap();
+
+    manager
+        .db_pool()
+        .write_tx(|tx| -> Result<(), qsuite_jobs::JobsError> {
+            tx.execute(
+                "UPDATE studies SET updated_at='2026-12-01T00:00:00Z' WHERE id=?1",
+                [s2_id],
+            )?;
+            tx.execute(
+                "UPDATE studies SET updated_at='2026-12-02T00:00:00Z' WHERE id=?1",
+                [s1_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let default_page = get(&router, "/api/studies?market=cn_a").await;
+    assert_eq!(default_page["items"][0]["study"]["id"], s1_id);
+    assert_eq!(
+        default_page["items"][0]["study"]["description"],
+        "first study"
+    );
+    assert_eq!(default_page["items"][1]["study"]["id"], s2_id);
+
+    let by_id_asc = get(&router, "/api/studies?market=cn_a&sort=id&order=asc").await;
+    assert_eq!(by_id_asc["items"][0]["study"]["id"], s1_id);
+    let by_id_desc = get(&router, "/api/studies?market=cn_a&sort=id&order=desc").await;
+    assert_eq!(by_id_desc["items"][0]["study"]["id"], s2_id);
+    let by_factors = get(&router, "/api/studies?market=cn_a&sort=factors&order=desc").await;
+    assert_eq!(by_factors["total"], 2);
+
+    api(
+        &router,
+        Method::GET,
+        "/api/studies?sort=bogus",
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+}

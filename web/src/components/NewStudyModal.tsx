@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import { api } from '../api/client';
 import type { MarketDomain, StudySegmentInput, StudyTemplate } from '../api/types';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
-import { UniverseSelect } from './UniverseSelect';
+import { UniverseSelect, universeCoverageText } from './UniverseSelect';
 import { phases } from './study';
 import { cryptoInstrumentOptions, cryptoIntervalOptions } from './crypto';
 import { execPriceLabel, isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions } from './studyLabels';
@@ -57,6 +57,9 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
   const marketBenchmarks = benchmarks.data ?? [];
   const benchmarkOptions = marketBenchmarks.length > 0 ? marketBenchmarks : fallbackBenchmarks;
   const hasBenchmark = benchmarkOptions.some((item) => item.id === benchmark);
+  const selectedUniverseHint = !isCrypto
+    ? universeCoverageText(universes.data?.find((item) => item.id === universe))
+    : undefined;
 
   function choose(item: StudyTemplate) {
     setTemplate(item);
@@ -82,6 +85,7 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
     if (!template) return;
     const form = new FormData(event.currentTarget);
     const name = String(form.get('name')).trim();
+    const description = String(form.get('description') ?? '').trim();
     if (!name) return setError('请填写课题名称');
     for (const [i, segment] of segments.entries()) {
       if (segment.end_date && segment.start_date > segment.end_date) return setError(`「${segment.name}」结束日期早于起始日期`);
@@ -95,6 +99,7 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
         bar_interval: barInterval,
         fee_bps: Number(feeBps),
         name,
+        ...(description ? { description } : {}),
         universe,
         benchmark: 'BTCUSDT.BINANCE',
         neutralize: 'none',
@@ -104,7 +109,9 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
         phases: template.phases,
       } : {
         market: 'cn_a',
-        name, universe, benchmark: benchmark.trim(), neutralize, exec_price: String(form.get('price')),
+        name,
+        ...(description ? { description } : {}),
+        universe, benchmark: benchmark.trim(), neutralize, exec_price: String(form.get('price')),
         min_list_days: Number(form.get('days')), segments, phases: template.phases,
       });
       onCreated(study.id);
@@ -118,67 +125,76 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
   return <Dialog title={isCrypto ? '新建加密货币课题' : '新建研究课题'} wide onClose={onClose} busy={busy}>
     <form className="dialog-form" onSubmit={submit}>
       <div className="dialog-body form-stack">
-        <label>课题名称 *<input required name="name" /></label>
+        <label htmlFor="new-study-name">课题名称 *<input id="new-study-name" name="name" autoFocus autoComplete="off" required placeholder="例如：中证500 反转与流动性因子增强" /></label>
+        <label htmlFor="new-study-description">课题说明（可选）<input id="new-study-description" name="description" autoComplete="off" placeholder="简述研究假设、因子方向或对比基线" /></label>
         {isCrypto ? (
           <div className="field-grid two">
-            <label>交易标的<select value={universe} onChange={(e) => setUniverse(e.target.value)}>
+            <label htmlFor="new-study-universe">交易标的<select id="new-study-universe" name="universe" value={universe} onChange={(e) => setUniverse(e.target.value)}>
               {cryptoInstrumentOptions.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
             </select></label>
-            <label>K 线周期<select value={barInterval} onChange={(e) => setBarInterval(e.target.value)}>
+            <label htmlFor="new-study-interval">K 线周期<select id="new-study-interval" name="bar_interval" value={barInterval} onChange={(e) => setBarInterval(e.target.value)}>
               {cryptoIntervalOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
             </select></label>
-            <label>成交价口径<select name="price">
+            <label htmlFor="new-study-price">成交价口径<select id="new-study-price" name="price">
               {(['open', 'vwap'] as const).map((v) => <option key={v} value={v}>{execPriceLabel(v)}</option>)}
             </select></label>
-            <label>单边手续费率 (bps)<input className="mono" required type="number" step="0.5" min={0} max={500}
+            <label htmlFor="new-study-fee">单边手续费率 (bps)<input id="new-study-fee" name="fee_bps" className="mono" required type="number" step="0.5" min={0} max={500}
               value={feeBps} onChange={(e) => setFeeBps(e.target.value)} /></label>
           </div>
         ) : (
-          <div className="field-grid three">
-            <label>股票池<UniverseSelect options={universes.data} value={universe} onChange={value => {
-              setUniverse(value);
-              if (value.endsWith('.SH') || value.endsWith('.SZ')) setBenchmark(value);
-              if (value === 'all-etf' && isStockOnlyNeutralize(neutralize)) setNeutralize('none');
-            }} /></label>
-            <label>基准指数<select value={benchmark} disabled={!benchmarks.data && !benchmarks.error}
-              onChange={(e) => setBenchmark(e.target.value)}>
-              {!hasBenchmark && <option value={benchmark}>{benchmark}</option>}
-              {benchmarkOptions.map((item) => (
-                <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>
-              ))}
-            </select></label>
-            <label>中性化方式<select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
-              {neutralizeOptions.map((v) => (
-                <option key={v} value={v} disabled={universe === 'all-etf' && isStockOnlyNeutralize(v)}>
-                  {neutralizeLabel(v)}
-                </option>
-              ))}
-            </select></label>
-            <label>成交价口径<select name="price">
-              {(['open', 'vwap'] as const).map((v) => <option key={v} value={v}>{execPriceLabel(v)}</option>)}
-            </select></label>
-            <label>最少上市天数<input name="days" required type="number" min={0} defaultValue={60} /></label>
+          <div className="study-contract-grid">
+            <div className="field-grid two">
+              <label htmlFor="new-study-universe">股票池<UniverseSelect id="new-study-universe" name="universe" hideHint options={universes.data} value={universe} onChange={value => {
+                setUniverse(value);
+                if (value.endsWith('.SH') || value.endsWith('.SZ')) setBenchmark(value);
+                if (value === 'all-etf' && isStockOnlyNeutralize(neutralize)) setNeutralize('none');
+              }} /></label>
+              <label htmlFor="new-study-benchmark">基准指数<select id="new-study-benchmark" name="benchmark" value={benchmark} disabled={!benchmarks.data && !benchmarks.error}
+                onChange={(e) => setBenchmark(e.target.value)}>
+                {!hasBenchmark && <option value={benchmark}>{benchmark}</option>}
+                {benchmarkOptions.map((item) => (
+                  <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>
+                ))}
+              </select></label>
+            </div>
+            {selectedUniverseHint && <span className="muted study-field-hint">{selectedUniverseHint}</span>}
+            <div className="field-grid three">
+              <label htmlFor="new-study-neutralize">中性化方式<select id="new-study-neutralize" name="neutralize" value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
+                {neutralizeOptions.map((v) => (
+                  <option key={v} value={v} disabled={universe === 'all-etf' && isStockOnlyNeutralize(v)}>
+                    {neutralizeLabel(v)}
+                  </option>
+                ))}
+              </select></label>
+              <label htmlFor="new-study-price">成交价口径<select id="new-study-price" name="price">
+                {(['open', 'vwap'] as const).map((v) => <option key={v} value={v}>{execPriceLabel(v)}</option>)}
+              </select></label>
+              <label htmlFor="new-study-days">最少上市天数<input id="new-study-days" name="days" className="mono" required type="number" min={0} defaultValue={60} /></label>
+            </div>
           </div>
         )}
         {!isCrypto && <ErrorText message={universes.error} retry={universes.retry} />}
         {!isCrypto && <ErrorText message={benchmarks.error} retry={benchmarks.retry} />}
         <ErrorText message={templates.error} retry={templates.retry} />
-        <div className="field-grid two" role="group" aria-label="工作流模板">
-          {templates.data?.map((t) => <button type="button" className="button study-template" key={t.id}
-            aria-pressed={template?.id === t.id} onClick={() => choose(t)}>{t.name}</button>)}
-        </div>
-        <span className="muted">{templates.loading ? '正在加载模板…' : template?.description}</span>
-        {template && segments.map((s, i) => <div className="surface segment-fields" key={`${template.id}-${i}`}>
-          <div className="segment-info">
-            <strong>{s.name}</strong>
-            <span className="muted">{boundLabels(template, i + 1)}</span>
+        <div className="study-template-section">
+          <span className="muted" id="study-template-heading">工作流模板</span>
+          <div className="field-grid two" role="group" aria-labelledby="study-template-heading">
+            {templates.data?.map((t) => <button type="button" className="button study-template" key={t.id}
+              aria-pressed={template?.id === t.id} onClick={() => choose(t)}>{t.name}</button>)}
           </div>
-          <label>起始日期<input className="mono" required type="date" value={s.start_date}
-            onChange={(e) => edit(i, { start_date: e.target.value })} /></label>
-          <label>结束日期{i === segments.length - 1 && '（可选）'}
-            <input className="mono" type="date" required={i < segments.length - 1} value={s.end_date ?? ''}
-              onChange={(e) => edit(i, { end_date: e.target.value || null })} /></label>
-        </div>)}
+          <span className="muted">{templates.loading ? '正在加载模板…' : template?.description}</span>
+          {template && segments.map((s, i) => <div className="surface segment-fields" key={`${template.id}-${i}`}>
+            <div className="segment-info">
+              <strong>{s.name}</strong>
+              <span className="muted">{boundLabels(template, i + 1)}</span>
+            </div>
+            <label htmlFor={`seg-start-${i}`}>起始日期<input id={`seg-start-${i}`} name={`seg_start_${i}`} className="mono" required type="date" value={s.start_date}
+              onChange={(e) => edit(i, { start_date: e.target.value })} /></label>
+            <label htmlFor={`seg-end-${i}`}>结束日期{i === segments.length - 1 && '（可选）'}
+              <input id={`seg-end-${i}`} name={`seg_end_${i}`} className="mono" type="date" required={i < segments.length - 1} value={s.end_date ?? ''}
+                onChange={(e) => edit(i, { end_date: e.target.value || null })} /></label>
+          </div>)}
+        </div>
       </div>
       <footer className="dialog-footer study-footer">
         <ErrorText message={error} />

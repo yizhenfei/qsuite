@@ -7229,3 +7229,136 @@ fn v25_to_v26_upgrade_preserves_jobs_accepted_attempt_fitness_view() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+#[test]
+fn list_studies_sorting_and_trim_description() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let segments = test_segments();
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+        binding(PhaseKind::StrategyBacktest, 1),
+        binding(PhaseKind::HoldoutAudit, 2),
+    ];
+
+    let mut a_in = study_input("sort_alpha", &segments, &phases);
+    a_in.description = "  trimmed desc  ";
+    let a = s.create_study(a_in).unwrap();
+    assert_eq!(a.description, "trimmed desc");
+
+    let b = s
+        .create_study(study_input("sort_beta", &segments, &phases))
+        .unwrap();
+    let c = s
+        .create_study(study_input("sort_gamma", &segments, &phases))
+        .unwrap();
+
+    // Update timestamps directly so updated_at order differs deterministically from id order.
+    s.write_tx(|tx| {
+        tx.execute(
+            "UPDATE studies SET updated_at='2026-12-01T00:00:00Z' WHERE id=?1",
+            [b.id],
+        )?;
+        tx.execute(
+            "UPDATE studies SET updated_at='2026-12-02T00:00:00Z' WHERE id=?1",
+            [c.id],
+        )?;
+        tx.execute(
+            "UPDATE studies SET updated_at='2026-12-03T00:00:00Z' WHERE id=?1",
+            [a.id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Default sort is updated_at DESC, id DESC.
+    let ids = |q: ListStudiesQuery| -> Vec<i64> {
+        s.list_studies(&ListStudiesQuery {
+            query: Some("sort_".into()),
+            ..q
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.study.id)
+        .collect()
+    };
+    assert_eq!(ids(Default::default()), vec![a.id, c.id, b.id]);
+    assert_eq!(
+        ids(ListStudiesQuery {
+            order: Some(FactorSortOrder::Asc),
+            ..Default::default()
+        }),
+        vec![b.id, c.id, a.id]
+    );
+    assert_eq!(
+        ids(ListStudiesQuery {
+            sort: Some(StudySortField::Id),
+            order: Some(FactorSortOrder::Asc),
+            ..Default::default()
+        }),
+        vec![a.id, b.id, c.id]
+    );
+    assert_eq!(
+        ids(ListStudiesQuery {
+            sort: Some(StudySortField::Id),
+            order: Some(FactorSortOrder::Desc),
+            ..Default::default()
+        }),
+        vec![c.id, b.id, a.id]
+    );
+
+    // Seed factors so a: (0 accepted, 1 evaluated), b: (0 accepted, 2 evaluated), c: (1 accepted, 1 evaluated).
+    let f1 = s
+        .create_factor_in_study(a.id, expr_input("[steps]\noutput='open'"))
+        .unwrap();
+    let f2 = s
+        .create_factor_in_study(b.id, expr_input("[steps]\noutput='high'"))
+        .unwrap();
+    let f3 = s
+        .create_factor_in_study(b.id, expr_input("[steps]\noutput='low'"))
+        .unwrap();
+    let f4 = s
+        .create_factor_in_study(c.id, expr_input("[steps]\noutput='close'"))
+        .unwrap();
+    s.write_tx(|tx| {
+        tx.execute(
+            "UPDATE study_factors SET status='evaluated' WHERE factor_id IN (?1, ?2, ?3)",
+            rusqlite::params![f1.id, f2.id, f3.id],
+        )?;
+        tx.execute(
+            "UPDATE study_factors SET status='accepted' WHERE factor_id=?1",
+            [f4.id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(
+        ids(ListStudiesQuery {
+            sort: Some(StudySortField::Factors),
+            order: Some(FactorSortOrder::Desc),
+            ..Default::default()
+        }),
+        vec![c.id, b.id, a.id]
+    );
+    assert_eq!(
+        ids(ListStudiesQuery {
+            sort: Some(StudySortField::Factors),
+            order: Some(FactorSortOrder::Asc),
+            ..Default::default()
+        }),
+        vec![a.id, b.id, c.id]
+    );
+    assert_eq!(
+        ids(ListStudiesQuery {
+            sort: Some(StudySortField::Factors),
+            order: Some(FactorSortOrder::Desc),
+            limit: 1,
+            offset: 1,
+            ..Default::default()
+        }),
+        vec![b.id]
+    );
+}
