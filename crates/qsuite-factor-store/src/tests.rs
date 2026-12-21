@@ -2718,7 +2718,14 @@ fn study_invariants_and_lifecycle() {
             Err(FactorStoreError::InvalidInput(_))
         ));
     }
-    for mode in ["sector", "industry", "subindustry"] {
+    for mode in [
+        "sector",
+        "industry",
+        "subindustry",
+        "market_size",
+        "sector_size",
+        "industry_size",
+    ] {
         assert!(matches!(
             s.create_study(CreateStudyInput {
                 universe: "all-etf",
@@ -6131,7 +6138,7 @@ fn v22_to_v23_upgrades_cna_and_crypto_studies_dual_track_gru_and_factor_eval_tas
     )
     .unwrap();
     migrate_factor_schema(&mut db).unwrap();
-    assert_eq!(factor_version(&db), 23);
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert_fk(&db);
     let r1: (String, String, f64, String, String, String) = db
         .query_row(
@@ -6470,4 +6477,119 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
         },
     );
     assert!(allowed.is_ok());
+}
+
+#[test]
+fn v24_migration_accepts_size_neutralize_modes_and_rejects_subindustry() {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+    qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+    qsuite_storage::sqlite::migrate_with(&mut conn, "factor", &FACTOR_MIGRATIONS[..23], |tx, m| {
+        if m.version == 18 {
+            crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+        } else if m.version == 20 {
+            crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+        } else if m.version == 21 {
+            crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?;
+        } else if m.version == 23 {
+            crate::store::migrate_v23::apply(tx)?;
+        }
+        Ok::<_, FactorStoreError>(())
+    })
+    .unwrap();
+    conn.execute(
+        "INSERT INTO mining_ranges(market,bar_interval,fee_bps,name,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
+         VALUES('cn_a','1d',0.0,'existing','all-stock','000300.SH',60,'sector','open','2018-01-02','2022-12-30','active','t','t')",
+        [],
+    )
+    .unwrap();
+    let seq_before: i64 = conn
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='mining_ranges'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    migrate_factor_schema(&mut conn).unwrap();
+    let seq_after: i64 = conn
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='mining_ranges'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seq_after, seq_before);
+    assert_fk(&conn);
+
+    let f = Fixture::empty();
+    let s = &f.store;
+    for mode in ["market_size", "sector_size", "industry_size"] {
+        let range = s
+            .create_mining_range(CreateMiningRangeInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: &format!("r_{mode}"),
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 60,
+                neutralize: mode,
+                exec_price: "open",
+                start_date: "2018-01-02",
+                end_date: "2022-12-30",
+            })
+            .unwrap();
+        assert_eq!(range.neutralize, mode);
+        assert!(matches!(
+            s.create_mining_range(CreateMiningRangeInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: &format!("etf_{mode}"),
+                description: "",
+                universe: "all-etf",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: mode,
+                exec_price: "open",
+                start_date: "2018-01-02",
+                end_date: "2022-12-30",
+            }),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
+
+    // Dirty 'subindustry' row blocks v24 upgrade cleanly.
+    let mut dirty = rusqlite::Connection::open_in_memory().unwrap();
+    dirty.pragma_update(None, "foreign_keys", true).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut dirty).unwrap();
+    qsuite_storage::sqlite::migrate(&mut dirty, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+    qsuite_storage::sqlite::migrate_with(
+        &mut dirty,
+        "factor",
+        &FACTOR_MIGRATIONS[..23],
+        |tx, m| {
+            if m.version == 18 {
+                crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+            } else if m.version == 20 {
+                crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+            } else if m.version == 21 {
+                crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?;
+            } else if m.version == 23 {
+                crate::store::migrate_v23::apply(tx)?;
+            }
+            Ok::<_, FactorStoreError>(())
+        },
+    )
+    .unwrap();
+    dirty
+        .execute(
+            "INSERT INTO mining_ranges(market,bar_interval,fee_bps,name,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
+             VALUES('cn_a','1d',0.0,'dirty','all-stock','000300.SH',60,'subindustry','open','2018-01-02','2022-12-30','active','t','t')",
+            [],
+        )
+        .unwrap();
+    assert!(migrate_factor_schema(&mut dirty).is_err());
 }

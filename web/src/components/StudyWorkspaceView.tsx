@@ -48,7 +48,7 @@ function Overview({ detail, canSync, syncBusy, hasActiveSync, onSync, onVoid }: 
     ['单边手续费率', `${study.fee_bps ?? 5} bps`],
     ['成交价口径', labels.exec_price(study.exec_price)],
   ] : [['股票池', labels.universe(study.universe)], ['基准指数', labels.benchmark(study.benchmark)],
-    ['行业中性化', labels.neutralize(study.neutralize)], ['成交价口径', labels.exec_price(study.exec_price)]];
+    ['中性化方式', labels.neutralize(study.neutralize)], ['成交价口径', labels.exec_price(study.exec_price)]];
   return <section className="view" aria-label="概览">
     {canSync && (
       <div className="toolbar">

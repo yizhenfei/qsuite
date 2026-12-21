@@ -4,11 +4,10 @@ import { api } from '../api/client';
 import type { MarketDomain, MiningRangeDetail, MiningRangeRecord } from '../api/types';
 import { marketLabels } from './crypto';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
-import { execPriceLabel, neutralizeLabel } from './studyLabels';
+import { execPriceLabel, isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions } from './studyLabels';
 
 const cryptoBarIntervals = ['15m', '1h', '4h', '1d'];
 const cnAIntervals = ['1d'];
-const neutralizeOptions = ['sector', 'industry', 'market', 'none'];
 const execPriceOptions = ['open', 'vwap'];
 
 export default function MiningRangeModal({
@@ -164,12 +163,20 @@ export default function MiningRangeModal({
                   <>
                     <label>股票池 *
                       {universeOptions.length ? (
-                        <select value={universe} onChange={(e) => setUniverse(e.target.value)}>
+                        <select value={universe} onChange={(e) => {
+                          const next = e.target.value;
+                          setUniverse(next);
+                          if (next === 'all-etf' && isStockOnlyNeutralize(neutralize)) setNeutralize('market');
+                        }}>
                           {!universeOptions.some((u) => u.id === universe) && <option value={universe}>{universe}</option>}
                           {universeOptions.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.id})</option>)}
                         </select>
                       ) : (
-                        <input className="mono" value={universe} required onChange={(e) => setUniverse(e.target.value)} />
+                        <input className="mono" value={universe} required onChange={(e) => {
+                          const next = e.target.value;
+                          setUniverse(next);
+                          if (next === 'all-etf' && isStockOnlyNeutralize(neutralize)) setNeutralize('market');
+                        }} />
                       )}
                     </label>
                     <label>基准指数 *
@@ -207,10 +214,10 @@ export default function MiningRangeModal({
 
               {!isCrypto && (
                 <div className="field-grid two">
-                  <label>行业中性化
+                  <label>中性化方式
                     <select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
                       {neutralizeOptions.map((n) => (
-                        <option key={n} value={n} disabled={universe === 'all-etf' && n !== 'none' && n !== 'market'}>
+                        <option key={n} value={n} disabled={universe === 'all-etf' && isStockOnlyNeutralize(n)}>
                           {neutralizeLabel(n)}
                         </option>
                       ))}

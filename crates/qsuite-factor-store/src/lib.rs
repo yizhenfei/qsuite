@@ -1,4 +1,4 @@
-pub const CURRENT_DB_VERSION: i32 = 23;
+pub const CURRENT_DB_VERSION: i32 = 24;
 
 mod error;
 #[macro_use]
