@@ -2306,3 +2306,177 @@ async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
     drop(worker);
     cluster.finish().await;
 }
+
+#[tokio::test]
+async fn sharded_combine_across_two_workers_matches_single_worker_bit_for_bit() {
+    use qsuite_factor_store::*;
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let w1 = cluster.remote("shard-a", 4).await;
+    let m = &cluster.manager;
+    let store = m.factor_store();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+
+    let make_study = |name: &str| {
+        let study = store
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name,
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "market",
+                exec_price: "open",
+                set_default: false,
+                segments: &[StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-12".into(),
+                    end_date: Some("2024-01-24".into()),
+                }],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorCombine,
+                        segment_seq: 1,
+                    },
+                ],
+            })
+            .unwrap();
+        for expr in ["close", "ts_ret(close, 2)"] {
+            store
+                .create_factor_in_study(
+                    study.id,
+                    CreateFactorInput {
+                        name: None,
+                        description: None,
+                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                        parents: &[],
+                        source: FactorSource::Manual,
+                        source_model: None,
+                    },
+                )
+                .unwrap();
+        }
+        db.execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+        study
+    };
+
+    let mut input = CreateStudyCombineRunInput::default();
+    input.combine_config.train_window = 4;
+    input.combine_config.valid_window = 0;
+    input.combine_config.label_horizon = 1;
+    input.combine_config.retrain_every = 1;
+    input.combine_config.ensemble_seeds = Some(vec![42, 1024]);
+    input.combine_config.signal_ema_halflife = Some(2.0);
+    input.combine_config.lgbm.num_boost_round = 4;
+    input.combine_config.lgbm.min_data_in_leaf = 2;
+    input.combine_config.lgbm.num_threads = 1;
+
+    let metrics = |run_id: i64| -> (usize, usize, String, Vec<Option<u64>>) {
+        let detail = store.get_study_combine_run(run_id).unwrap();
+        assert_eq!(
+            detail.run.status,
+            StudyCombineRunStatus::Completed,
+            "{}",
+            detail.log_text
+        );
+        let fid = detail.run.result_factor_id.expect("result factor id");
+        let (combo_hash, row) = db
+            .query_row(
+                "SELECT f.expr_hash, e.ic_mean, e.rank_ic_mean, e.rank_ic_ir, e.excess_pnl, e.total_excess_return, e.ann_excess_return, e.ann_raw_return
+                 FROM factors f JOIN factor_evals e ON e.factor_id = f.id WHERE f.id=? LIMIT 1",
+                [fid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        vec![
+                            r.get::<_, Option<f64>>(1)?.map(f64::to_bits),
+                            r.get::<_, Option<f64>>(2)?.map(f64::to_bits),
+                            r.get::<_, Option<f64>>(3)?.map(f64::to_bits),
+                            Some(r.get::<_, f64>(4)?.to_bits()),
+                            Some(r.get::<_, f64>(5)?.to_bits()),
+                            Some(r.get::<_, f64>(6)?.to_bits()),
+                            Some(r.get::<_, f64>(7)?.to_bits()),
+                        ],
+                    ))
+                },
+            )
+            .unwrap();
+        (
+            detail.run.done_folds,
+            detail.run.total_folds,
+            combo_hash,
+            row,
+        )
+    };
+
+    // Single-worker baseline (sharded across 1 worker).
+    let s1 = make_study("single-worker-sharded");
+    let r1 = m
+        .start_study_combine(s1.name.clone(), input.clone(), false)
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(60),
+        wait(|| {
+            !matches!(
+                store.get_study_combine_run(r1.id).unwrap().run.status,
+                StudyCombineRunStatus::Queued | StudyCombineRunStatus::Running
+            )
+        }),
+    )
+    .await
+    .unwrap();
+    let d1 = store.get_study_combine_run(r1.id).unwrap();
+    assert!(
+        d1.log_text.contains("折分片并发派发"),
+        "expected sharded dispatch log, got: {}",
+        d1.log_text
+    );
+    let baseline = metrics(r1.id);
+    assert_eq!(baseline.0, baseline.1);
+    assert!(baseline.1 >= 8);
+
+    // Two-worker sharded execution.
+    let w2 = cluster.remote("shard-b", 4).await;
+    wait(|| m.cluster_status().workers.len() == 2).await;
+    let s2 = make_study("two-worker-sharded");
+    let r2 = m
+        .start_study_combine(s2.name.clone(), input, false)
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(60),
+        wait(|| {
+            !matches!(
+                store.get_study_combine_run(r2.id).unwrap().run.status,
+                StudyCombineRunStatus::Queued | StudyCombineRunStatus::Running
+            )
+        }),
+    )
+    .await
+    .unwrap();
+    let two_worker = metrics(r2.id);
+    assert_eq!(two_worker, baseline);
+    wait(|| {
+        let workers = m.cluster_status().workers;
+        workers.len() == 2
+            && workers
+                .iter()
+                .all(|w| w.telemetry.memory_reserved_mb == 0 && w.telemetry.combine_slots_used == 0)
+    })
+    .await;
+    drop(w1);
+    drop(w2);
+    cluster.finish().await;
+}

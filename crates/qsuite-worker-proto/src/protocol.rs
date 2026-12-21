@@ -159,7 +159,13 @@ impl ComputeDemandSpec {
     pub fn for_kind(kind: ComputeKind) -> Self {
         Self {
             kind,
-            requires_lightgbm: matches!(kind, ComputeKind::RunCombine | ComputeKind::EvalLgbm),
+            requires_lightgbm: matches!(
+                kind,
+                ComputeKind::PrepareCombine
+                    | ComputeKind::RunCombine
+                    | ComputeKind::FinalizeCombine
+                    | ComputeKind::EvalLgbm
+            ),
             required_gru_backend: None,
             required_target_abi: None,
             min_memory_mb: 0,
@@ -280,7 +286,9 @@ pub struct ChunkExecStats {
 pub enum ComputeKind {
     RunGruTrain,
     EvalGru,
+    PrepareCombine,
     RunCombine,
+    FinalizeCombine,
     EvalLgbm,
     RunBacktest,
     ExportFactorScores,
@@ -351,7 +359,13 @@ impl WorkerCapabilities {
             compute_kinds.push(RunCryptoBacktest);
         }
         if lightgbm_available {
-            compute_kinds.extend([RunCombine, EvalLgbm, RunCryptoCombine]);
+            compute_kinds.extend([
+                PrepareCombine,
+                RunCombine,
+                FinalizeCombine,
+                EvalLgbm,
+                RunCryptoCombine,
+            ]);
         }
         Self {
             gru_backend: GruBackendCapability::Cpu,
@@ -426,7 +440,9 @@ impl ComputeRequest {
         match self {
             Self::RunGruTrain(_) => ComputeKind::RunGruTrain,
             Self::EvalGru(_) => ComputeKind::EvalGru,
-            Self::RunCombine(_) => ComputeKind::RunCombine,
+            Self::PrepareCombine(_) => ComputeKind::PrepareCombine,
+            Self::RunCombine(_) | Self::RunCombineShard(_) => ComputeKind::RunCombine,
+            Self::FinalizeCombine(_) => ComputeKind::FinalizeCombine,
             Self::EvalLgbm(_) => ComputeKind::EvalLgbm,
             Self::EvalSingleFactor(_) => ComputeKind::EvalSingleFactor,
             Self::RunBacktest(_) => ComputeKind::RunBacktest,
@@ -450,7 +466,12 @@ impl ComputeRequest {
     }
     pub fn requires_lightgbm(&self) -> bool {
         match self {
-            Self::RunCombine(_) | Self::EvalLgbm(_) | Self::RunCryptoCombine(_) => true,
+            Self::PrepareCombine(_)
+            | Self::RunCombine(_)
+            | Self::RunCombineShard(_)
+            | Self::FinalizeCombine(_)
+            | Self::EvalLgbm(_)
+            | Self::RunCryptoCombine(_) => true,
             Self::EvalGru(r) => match &r.task {
                 GruEvalTask::Screen { history, .. } => history.iter().any(|(_, item)| {
                     matches!(item, GruReference::Source(s) if matches!(**s, WireBacktestFactorSource::Lgbm { .. }))
@@ -496,6 +517,18 @@ impl ComputeRequest {
                 };
                 n.saturating_mul(b.representative_count.max(b.added_reps.len()))
                     .saturating_add(intra_pairs)
+            }
+            Self::PrepareCombine(_) | Self::FinalizeCombine(_) => 1,
+            Self::RunCombineShard(b) => {
+                let seeds = b
+                    .combine_config
+                    .ensemble_seeds
+                    .as_ref()
+                    .map_or(1, |s| s.len().max(1));
+                b.fold_end
+                    .saturating_sub(b.fold_start)
+                    .max(1)
+                    .saturating_mul(seeds)
             }
             Self::RunCombine(b) => {
                 let step = b.combine_config.retrain_every.max(1);
@@ -561,7 +594,19 @@ impl ComputeResponse {
                 .map(|f| f.seeds.len().max(1))
                 .sum::<usize>()
                 .max(1) as u64,
-            Self::CombineCompleted(b) => b.fold_summaries.len().max(1) as u64,
+            Self::CombineCompleted(b) => b
+                .report
+                .folds
+                .iter()
+                .map(|f| f.member_best_iterations.len().max(1))
+                .sum::<usize>()
+                .max(1) as u64,
+            Self::CombineShardCompleted(b) => b
+                .folds
+                .iter()
+                .map(|f| f.member_best_iterations.len().max(1))
+                .sum::<usize>()
+                .max(1) as u64,
             Self::CryptoCombineCompleted(b) => b.folds.len().max(1) as u64,
             Self::CryptoGruCompleted(b) => b.folds.len().max(1) as u64,
             Self::BacktestCompleted(b) => b.run.equity_curve.len() as u64,
@@ -649,6 +694,81 @@ pub struct RunCombineRequest {
     pub eval_template: EvalConfig,
     pub combine_config: qsuite_combine::CombineConfig,
     pub inputs: Vec<WireCombineInputFactor>,
+}
+pub type PrepareCombineRequest = RunCombineRequest;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepareCombineOutput {
+    pub panel_scope: String,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub resolved_start: TradeDate,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub resolved_end: TradeDate,
+    pub obs_days: usize,
+    pub total_folds: usize,
+    pub securities_count: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCombineShardRequest {
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub segment_start: TradeDate,
+    #[serde(default, with = "qsuite_eval::optional_display")]
+    pub segment_end: Option<TradeDate>,
+    pub eval_template: EvalConfig,
+    pub combine_config: qsuite_combine::CombineConfig,
+    pub inputs: Vec<WireCombineInputFactor>,
+    pub fold_start: usize,
+    pub fold_end: usize,
+    pub total_folds: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCombineShardOutput {
+    pub panel_scope: String,
+    pub fold_start: usize,
+    pub fold_end: usize,
+    pub oos_row_start: usize,
+    pub oos_row_end: usize,
+    pub securities_count: usize,
+    pub factors: Vec<qsuite_factor_types::combine::CombineFactorMeta>,
+    pub folds: Vec<qsuite_factor_types::combine::FoldSummary>,
+    pub fold_summaries: Vec<qsuite_factor_types::combine::LgbmFoldMeta>,
+    pub per_fold_gain: Vec<Vec<f64>>,
+    pub per_fold_split: Vec<Vec<f64>>,
+    pub model_sha256: String,
+    pub model_blob: BlobRef,
+    pub signal_sha256: String,
+    pub signal_blob: BlobRef,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireCombineShardPart {
+    pub fold_start: usize,
+    pub fold_end: usize,
+    pub oos_row_start: usize,
+    pub oos_row_end: usize,
+    pub securities_count: usize,
+    pub folds: Vec<qsuite_factor_types::combine::FoldSummary>,
+    pub fold_summaries: Vec<qsuite_factor_types::combine::LgbmFoldMeta>,
+    pub per_fold_gain: Vec<Vec<f64>>,
+    pub per_fold_split: Vec<Vec<f64>>,
+    pub model_sha256: String,
+    pub model_blob: BlobRef,
+    pub signal_sha256: String,
+    pub signal_blob: BlobRef,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinalizeCombineRequest {
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub segment_start: TradeDate,
+    #[serde(default, with = "qsuite_eval::optional_display")]
+    pub segment_end: Option<TradeDate>,
+    pub eval_template: EvalConfig,
+    pub combine_config: qsuite_combine::CombineConfig,
+    pub inputs: Vec<WireCombineInputFactor>,
+    pub factors: Vec<qsuite_factor_types::combine::CombineFactorMeta>,
+    pub shards: Vec<WireCombineShardPart>,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunCombineOutput {
@@ -783,7 +903,10 @@ pub enum EvalGruResponse {
 pub enum ComputeRequest {
     RunGruTrain(RunGruTrainRequest),
     EvalGru(EvalGruRequest),
+    PrepareCombine(PrepareCombineRequest),
     RunCombine(RunCombineRequest),
+    RunCombineShard(RunCombineShardRequest),
+    FinalizeCombine(FinalizeCombineRequest),
     EvalLgbm(EvalLgbmRequest),
     RunBacktest(Box<RunBacktestRequest>),
     ExportFactorScores(Box<ExportFactorScoresRequest>),
@@ -808,6 +931,8 @@ pub enum ComputeRequest {
 pub enum ComputeResponse {
     RunGruTrain(Box<RunGruTrainResponse>),
     EvalGru(Box<EvalGruResponse>),
+    CombinePrepared(PrepareCombineOutput),
+    CombineShardCompleted(Box<RunCombineShardOutput>),
     CombineCompleted(Box<RunCombineOutput>),
     LgbmEvaluated(Box<EvalLgbmOutput>),
     BacktestCompleted(Box<RunBacktestOutput>),
@@ -1008,6 +1133,10 @@ impl MasterToWorker {
                 payload: ComputeRequest::EvalLgbm(req),
                 ..
             } => Some(&mut req.blobs),
+            Self::Request {
+                payload: ComputeRequest::FinalizeCombine(req),
+                ..
+            } => Some(&mut req.blobs),
             _ => None,
         }
     }
@@ -1033,6 +1162,7 @@ impl WorkerToMaster {
         {
             match response {
                 ComputeResponse::RunGruTrain(o) => Some(&mut o.blobs),
+                ComputeResponse::CombineShardCompleted(o) => Some(&mut o.blobs),
                 ComputeResponse::CombineCompleted(o) => Some(&mut o.blobs),
                 ComputeResponse::BacktestCompleted(out) => Some(&mut out.archive),
                 ComputeResponse::FactorScoresExported(out) => Some(&mut out.payload),

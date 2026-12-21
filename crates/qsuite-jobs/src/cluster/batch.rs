@@ -25,6 +25,7 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
         + match out {
             SeedsEvaluated(v) => v.blobs.len(),
             RunGruTrain(v) => v.blobs.len(),
+            CombineShardCompleted(v) => v.blobs.len(),
             CombineCompleted(v) => v.blobs.len(),
             CurationInspected(v) => v.blobs.len(),
             FingerprintsComputed(v) | FingerprintsRefreshed(v) => v.blobs.len(),
@@ -67,6 +68,7 @@ impl OrderedStreamInput {
                 ComputeRequest::ExportFactorScores(b) => b.blobs.len(),
                 ComputeRequest::EvalGru(b) => b.blobs.len(),
                 ComputeRequest::EvalLgbm(b) => b.blobs.len(),
+                ComputeRequest::FinalizeCombine(b) => b.blobs.len(),
                 ComputeRequest::CurateScreen(b) => b.blobs.len(),
                 _ => 0,
             })
@@ -137,6 +139,11 @@ impl Input {
         self.ordered
             .as_ref()
             .and_then(|o| o.lock().unwrap().specs.get(idx).cloned())
+    }
+    pub fn ordered_request(&self, idx: usize) -> Option<ComputeRequest> {
+        self.ordered
+            .as_ref()
+            .and_then(|o| o.lock().unwrap().request_for(idx).cloned())
     }
     pub fn new(payload: ComputeRequest, manifest_id: Option<String>) -> Result<Self, ProtoError> {
         let input = Self::with_max_chunk_items(payload, manifest_id, None)?;
@@ -215,14 +222,12 @@ impl Input {
                 exact = Some(plan);
                 Vec::new()
             }
-            RunCombine(b) => {
-                let end = b
-                    .segment_end
-                    .map_or_else(|| Utc::now().date_naive(), |d| d.as_naive_date());
-                let days =
-                    ((end - b.segment_start.as_naive_date()).num_days().max(0) * 5 / 7) as usize;
-                let step = b.combine_config.retrain_every.max(1);
-                work_units = days.div_ceil(step).max(1);
+            RunCombine(_) | RunCombineShard(_) => {
+                // Preserve estimated_units() (folds * seeds) for P2 fold_seed accounting.
+                Vec::new()
+            }
+            PrepareCombine(_) | FinalizeCombine(_) => {
+                max_parallelism = 1;
                 Vec::new()
             }
             RunGruTrain(_) => {
@@ -257,6 +262,7 @@ impl Input {
                 RunCryptoBacktest(b) => b.blobs.len(),
                 EvalGru(b) => b.blobs.len(),
                 EvalLgbm(b) => b.blobs.len(),
+                FinalizeCombine(b) => b.blobs.len(),
                 CurateScreen(b) => b.blobs.len(),
                 _ => 0,
             };
@@ -528,7 +534,19 @@ fn validate_pair(
                     EvalGruResponse::CorrPairs(_)
                 )
         ),
-        (RunCombine(_), CombineCompleted(o)) => {
+        (PrepareCombine(_), CombinePrepared(_)) => true,
+        (RunCombineShard(req), CombineShardCompleted(o)) => {
+            let model = o.model_blob.bytes(&o.blobs)?;
+            verify_blob_sha256(model, &o.model_sha256)?;
+            let signal = o.signal_blob.bytes(&o.blobs)?;
+            verify_blob_sha256(signal, &o.signal_sha256)?;
+            !model.is_empty()
+                && o.fold_start == req.fold_start
+                && o.fold_end == req.fold_end
+                && o.folds.len() == o.fold_end.saturating_sub(o.fold_start)
+                && o.fold_summaries.len() == o.folds.len()
+        }
+        (RunCombine(_) | FinalizeCombine(_), CombineCompleted(o)) => {
             let model = o.model_blob.bytes(&o.blobs)?;
             verify_blob_sha256(model, &o.model_sha256)?;
             !model.is_empty()

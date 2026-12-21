@@ -872,6 +872,7 @@ impl<'a> MineOrchestrator<'a> {
                             stash: &stash,
                             curation: &curation,
                             scratch: None,
+                            combine_memory_limit_bytes: None,
                         };
                         &mut local
                     }

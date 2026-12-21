@@ -420,6 +420,9 @@ impl IncrementalMemoryGuard {
     pub(crate) fn scratch_admission(&self) -> Arc<ScratchDiskGuard> {
         self.scratch.clone()
     }
+    pub(crate) fn safe_limit_bytes(&self) -> u64 {
+        self.safe_static
+    }
     pub(crate) fn memory_pressure(&self) -> bool {
         let (rss, safe) = self.limits();
         let state = self.lock_state();

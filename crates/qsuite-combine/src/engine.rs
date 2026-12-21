@@ -1,8 +1,9 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
 mod window;
-use std::rc::Rc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
@@ -89,8 +90,188 @@ pub fn schedule_strict(oos: Range<usize>, config: &CombineConfig) -> impl Iterat
 }
 
 const IN_MEMORY_GRID_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+const ADAPTIVE_MIN_MEMORY_BYTES: usize = 512 * 1024 * 1024;
+const ADAPTIVE_MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const ADAPTIVE_TIGHT_FLOOR_BYTES: usize = 64 * 1024 * 1024;
+const ADAPTIVE_TIGHT_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-fn check_stop(stopped: &impl Fn() -> bool) -> Result<(), CombineError> {
+#[derive(Debug, Clone, Copy)]
+pub struct CombineRuntimeOptions {
+    pub max_in_memory_bytes: usize,
+    pub train_memory_budget_bytes: usize,
+}
+
+impl Default for CombineRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            max_in_memory_bytes: IN_MEMORY_GRID_LIMIT_BYTES,
+            train_memory_budget_bytes: IN_MEMORY_GRID_LIMIT_BYTES,
+        }
+    }
+}
+
+pub fn detect_physical_cores() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+            let mut cores = std::collections::HashSet::<(String, String)>::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                let Some(suffix) = s.strip_prefix("cpu") else {
+                    continue;
+                };
+                if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let topo = entry.path().join("topology");
+                if let (Ok(pkg), Ok(core)) = (
+                    std::fs::read_to_string(topo.join("physical_package_id")),
+                    std::fs::read_to_string(topo.join("core_id")),
+                ) {
+                    cores.insert((pkg.trim().to_owned(), core.trim().to_owned()));
+                }
+            }
+            if !cores.is_empty() {
+                return cores.len();
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.physicalcpu"])
+            .output()
+            && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
+            && n > 0
+        {
+            return n;
+        }
+    }
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+}
+
+pub fn adaptive_combine_memory_limit_bytes(worker_memory_limit_bytes: u64) -> usize {
+    if worker_memory_limit_bytes == 0 {
+        return ADAPTIVE_MIN_MEMORY_BYTES;
+    }
+    let limit = if worker_memory_limit_bytes < ADAPTIVE_TIGHT_THRESHOLD_BYTES {
+        (worker_memory_limit_bytes / 4).max(ADAPTIVE_TIGHT_FLOOR_BYTES as u64)
+    } else {
+        (worker_memory_limit_bytes / 8).clamp(
+            ADAPTIVE_MIN_MEMORY_BYTES as u64,
+            ADAPTIVE_MAX_MEMORY_BYTES as u64,
+        )
+    };
+    limit.min(usize::MAX as u64) as usize
+}
+
+/// Pure planner choosing `(fold_concurrency, seed_concurrency, booster_threads)` for a host.
+fn plan_fold_parallelism(
+    total_folds: usize,
+    seeds: usize,
+    threads: usize,
+    physical_cores: usize,
+    explicit_lgbm_threads: i32,
+    per_fold_resident_bytes: usize,
+    train_mem_budget: usize,
+) -> (usize, usize, usize) {
+    let threads = threads.max(1);
+    let total_folds = total_folds.max(1);
+    let seeds = seeds.max(1);
+    let max_single_booster = if explicit_lgbm_threads > 0 {
+        (explicit_lgbm_threads as usize).min(threads).max(1)
+    } else {
+        physical_cores.min(threads).max(1)
+    };
+    let max_by_mem = (train_mem_budget / per_fold_resident_bytes.max(1)).clamp(1, threads);
+    if explicit_lgbm_threads > 0 {
+        let booster_threads = max_single_booster;
+        let total_slots = (threads / booster_threads).max(1);
+        let fold_concurrency = total_folds.min(max_by_mem).min(total_slots).max(1);
+        let seed_concurrency = seeds.min(total_slots / fold_concurrency).max(1);
+        (fold_concurrency, seed_concurrency, booster_threads)
+    } else {
+        let fold_concurrency = total_folds.min(max_by_mem).min(threads).max(1);
+        let fold_threads = (threads / fold_concurrency).max(1);
+        let seed_concurrency = if seeds > 1 && fold_threads >= 2 {
+            seeds.min(fold_threads)
+        } else {
+            1
+        };
+        let booster_threads = (fold_threads / seed_concurrency)
+            .min(max_single_booster)
+            .max(1);
+        (fold_concurrency, seed_concurrency, booster_threads)
+    }
+}
+
+pub fn encode_signals_blob(values: &[f64]) -> Result<Vec<u8>, CombineError> {
+    let raw = bytemuck::cast_slice(values);
+    zstd::stream::encode_all(raw, 3)
+        .map_err(|err| CombineError::Data(format!("cannot compress shard signals: {err}")))
+}
+
+pub fn decode_signals_blob(bytes: &[u8], expected_len: usize) -> Result<Vec<f64>, CombineError> {
+    let expected_bytes = expected_len
+        .checked_mul(size_of::<f64>())
+        .ok_or_else(|| CombineError::Data("shard signal byte length overflow".into()))?;
+    let raw = zstd::stream::decode_all(bytes)
+        .map_err(|err| CombineError::Data(format!("cannot decompress shard signals: {err}")))?;
+    if raw.len() != expected_bytes {
+        return Err(CombineError::Data(format!(
+            "shard signal byte length mismatch: expected {expected_bytes}, got {}",
+            raw.len()
+        )));
+    }
+    let mut out = vec![0.0_f64; expected_len];
+    bytemuck::cast_slice_mut(&mut out).copy_from_slice(&raw);
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct CombinePrepareInfo {
+    pub panel_scope: String,
+    pub resolved_start: TradeDate,
+    pub resolved_end: TradeDate,
+    pub obs_days: usize,
+    pub total_folds: usize,
+    pub securities_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CombineShardResult {
+    pub panel_scope: String,
+    pub fold_start: usize,
+    pub fold_end: usize,
+    pub oos_row_start: usize,
+    pub oos_row_end: usize,
+    pub securities_count: usize,
+    pub factors: Vec<CombineFactorMeta>,
+    pub folds: Vec<FoldSummary>,
+    pub fold_models: Vec<FoldModelSnapshot>,
+    pub per_fold_gain: Vec<Vec<f64>>,
+    pub per_fold_split: Vec<Vec<f64>>,
+    pub oos_raw_signals: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CombineShardFinalInput {
+    pub fold_start: usize,
+    pub fold_end: usize,
+    pub oos_row_start: usize,
+    pub oos_row_end: usize,
+    pub securities_count: usize,
+    pub folds: Vec<FoldSummary>,
+    pub fold_models: Vec<FoldModelSnapshot>,
+    pub per_fold_gain: Vec<Vec<f64>>,
+    pub per_fold_split: Vec<Vec<f64>>,
+    pub oos_raw_signals: Vec<f64>,
+}
+
+fn check_stop(stopped: &(impl Fn() -> bool + ?Sized)) -> Result<(), CombineError> {
     if stopped() {
         Err(CombineError::Cancelled)
     } else {
@@ -721,7 +902,7 @@ pub fn run_combine_with_runtime(
         stopped,
         on_fold,
         None,
-        IN_MEMORY_GRID_LIMIT_BYTES,
+        CombineRuntimeOptions::default(),
         None,
     )
     .map(|(_, report, _)| report)
@@ -791,6 +972,33 @@ pub fn run_combine_with_lease_and_scratch<L>(
     on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
     scratch: Option<&dyn ScratchAdmission>,
 ) -> Result<(String, CombineReport), CombineError> {
+    run_combine_with_options(
+        store,
+        inputs,
+        eval_config,
+        combine_config,
+        library_path,
+        acquire,
+        stopped,
+        on_progress,
+        scratch,
+        CombineRuntimeOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_combine_with_options<L>(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    acquire: impl FnOnce() -> Result<(Option<usize>, L), CombineError>,
+    stopped: impl Fn() -> bool + Sync,
+    on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+    scratch: Option<&dyn ScratchAdmission>,
+    options: CombineRuntimeOptions,
+) -> Result<(String, CombineReport), CombineError> {
     run_inner(
         store,
         inputs,
@@ -801,25 +1009,83 @@ pub fn run_combine_with_lease_and_scratch<L>(
         stopped,
         None,
         on_progress,
-        IN_MEMORY_GRID_LIMIT_BYTES,
+        options,
         scratch,
     )
     .map(|(scope, report, _)| (scope, report))
 }
+
+pub fn prepare_combine_schedule(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+) -> Result<CombinePrepareInfo, CombineError> {
+    combine_config.validate()?;
+    if combine_config.preprocess == FeaturePreprocess::TsZscore
+        || combine_config.label_mode == LabelMode::VolScaledReturn
+    {
+        return Err(CombineError::InvalidConfig(
+            "ts_zscore and vol_scaled_return require crypto time-series combine (run_time_series_combine)".into(),
+        ));
+    }
+    if inputs.len() < 2 {
+        return Err(CombineError::InvalidConfig(
+            "at least two input factors are required".into(),
+        ));
+    }
+    let checked = inputs
+        .iter()
+        .map(|input| check_factor(&input.spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    let max_factor_warmup = checked
+        .iter()
+        .map(|factor| factor.warmup_days)
+        .max()
+        .unwrap_or(0);
+    let history_days = combine_config.required_history_days();
+    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
+        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
+    })?;
+    let request = eval_config.data_request(total_warmup, FieldSet::new())?;
+    let ctx = EvalContext(store.prepare(&request)?);
+    let panel = ctx.panel();
+    if panel.eval_start_idx < total_warmup {
+        return Err(CombineError::InsufficientHistory {
+            required: total_warmup,
+            available: panel.eval_start_idx,
+        });
+    }
+    let securities_count = panel.securities.len();
+    if securities_count == 0 {
+        return Err(CombineError::Data("market panel has no securities".into()));
+    }
+    let obs_days = ctx.obs_dates().len();
+    let total_folds = schedule(history_days..history_days + obs_days, combine_config).count();
+    Ok(CombinePrepareInfo {
+        panel_scope: ctx.panel_cache_scope(eval_config),
+        resolved_start: eval_config.start,
+        resolved_end: eval_config.end.unwrap_or_else(|| panel.latest_trade_date()),
+        obs_days,
+        total_folds,
+        securities_count,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_inner<L>(
+pub fn run_combine_shard_with_options<L>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
+    fold_range: Range<usize>,
     acquire: impl FnOnce() -> Result<(Option<usize>, L), CombineError>,
     stopped: impl Fn() -> bool + Sync,
-    mut on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
-    mut on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
-    max_in_memory_bytes: usize,
+    on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
     scratch: Option<&dyn ScratchAdmission>,
-) -> Result<(String, CombineReport, Vec<f64>), CombineError> {
+    options: CombineRuntimeOptions,
+) -> Result<CombineShardResult, CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
     combine_config.validate()?;
@@ -860,14 +1126,539 @@ fn run_inner<L>(
     let ctx = EvalContext(store.prepare(&request)?);
     check_stop()?;
     let (compute_threads, _lease) = acquire()?;
-    let mut params = combine_config.lgbm.clone();
+    let out = run_folds_inner(
+        &ctx,
+        inputs,
+        checked,
+        eval_config,
+        combine_config,
+        library_path,
+        compute_threads,
+        fold_range,
+        false,
+        stopped,
+        None,
+        on_progress,
+        options,
+        scratch,
+    )?;
+    Ok(CombineShardResult {
+        panel_scope: out.panel_scope,
+        fold_start: out.fold_range.start,
+        fold_end: out.fold_range.end,
+        oos_row_start: out.oos_row_start,
+        oos_row_end: out.oos_row_end,
+        securities_count: out.securities_count,
+        factors: out.factors,
+        folds: out.folds,
+        fold_models: out.fold_models,
+        per_fold_gain: out.per_fold_gain,
+        per_fold_split: out.per_fold_split,
+        oos_raw_signals: out.oos_signals,
+    })
+}
+
+pub fn finalize_combine_shards(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    factors: Vec<CombineFactorMeta>,
+    mut shards: Vec<CombineShardFinalInput>,
+    stopped: impl Fn() -> bool + Sync,
+) -> Result<(String, CombineReport), CombineError> {
+    let check_stop = || check_stop(&stopped);
+    check_stop()?;
+    combine_config.validate()?;
+    if inputs.len() < 2 || factors.len() != inputs.len() {
+        return Err(CombineError::InvalidConfig(
+            "invalid combination factors metadata".into(),
+        ));
+    }
+    if shards.is_empty() {
+        return Err(CombineError::Data("no combination shards provided".into()));
+    }
+    shards.sort_by_key(|s| s.fold_start);
+    let checked = inputs
+        .iter()
+        .map(|input| check_factor(&input.spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    let max_factor_warmup = checked
+        .iter()
+        .map(|factor| factor.warmup_days)
+        .max()
+        .unwrap_or(0);
+    let history_days = combine_config.required_history_days();
+    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
+        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
+    })?;
+    let request = eval_config.data_request(total_warmup, FieldSet::new())?;
+    let ctx = EvalContext(store.prepare(&request)?);
+    let n = ctx.panel().securities.len();
+    let obs_days = ctx.obs_dates().len();
+    let expected_total_folds =
+        schedule(history_days..history_days + obs_days, combine_config).count();
+    let seeds_len = combine_config.resolved_seeds()?.len();
+    let inv_seeds = 1.0 / seeds_len as f64;
+    let mut expected_fold = 0usize;
+    let mut expected_oos_row = 0usize;
+    let mut folds = Vec::with_capacity(expected_total_folds);
+    let mut fold_models = Vec::with_capacity(expected_total_folds);
+    let mut oos_signal = vec![f64::NAN; obs_days * n];
+    let mut feature_importance: Vec<FeatureImportanceRow> = factors
+        .iter()
+        .map(|m| FeatureImportanceRow {
+            factor_id: m.id,
+            name: m.name.clone(),
+            expr_hash: m.expr_hash.clone(),
+            gain: 0.0,
+            gain_share: 0.0,
+            split: 0.0,
+            split_share: 0.0,
+            active_folds: 0,
+            total_folds: 0,
+        })
+        .collect();
+    let mut ema = combine_config
+        .signal_ema_halflife
+        .map(|h| SignalEma::new(n, h));
+    for shard in shards {
+        check_stop()?;
+        if shard.fold_start != expected_fold
+            || shard.fold_end <= shard.fold_start
+            || shard.securities_count != n
+            || shard.oos_row_start != expected_oos_row
+            || shard.oos_row_end <= shard.oos_row_start
+            || shard.oos_row_end > obs_days
+            || shard.folds.len() != shard.fold_end - shard.fold_start
+            || shard.fold_models.len() != shard.folds.len()
+            || shard.per_fold_gain.len() != shard.folds.len()
+            || shard.per_fold_split.len() != shard.folds.len()
+            || shard.oos_raw_signals.len() != (shard.oos_row_end - shard.oos_row_start) * n
+        {
+            return Err(CombineError::Data("inconsistent combination shard".into()));
+        }
+        for (gain, split) in shard.per_fold_gain.iter().zip(&shard.per_fold_split) {
+            if gain.len() != feature_importance.len() || split.len() != feature_importance.len() {
+                return Err(CombineError::Data(
+                    "shard feature importance width mismatch".into(),
+                ));
+            }
+            for ((row, &g), &s) in feature_importance.iter_mut().zip(gain).zip(split) {
+                row.active_folds += usize::from(g > 0.0);
+                row.gain += g * inv_seeds;
+                row.split += s * inv_seeds;
+            }
+        }
+        let dst_start = shard.oos_row_start * n;
+        let dst_end = shard.oos_row_end * n;
+        oos_signal[dst_start..dst_end].copy_from_slice(&shard.oos_raw_signals);
+        if let Some(ema_state) = ema.as_mut() {
+            for day in shard.oos_row_start..shard.oos_row_end {
+                let row_slice = &mut oos_signal[day * n..(day + 1) * n];
+                ema_state.step_day(row_slice);
+            }
+        }
+        folds.extend(shard.folds);
+        fold_models.extend(shard.fold_models);
+        expected_fold = shard.fold_end;
+        expected_oos_row = shard.oos_row_end;
+    }
+    if expected_fold != expected_total_folds || expected_oos_row != obs_days {
+        return Err(CombineError::Data(
+            "combination shards do not cover full OOS range".into(),
+        ));
+    }
+    normalize_importance(&mut feature_importance, folds.len());
+    let combo_hash = combo_hash(&factors, combine_config, eval_config, &ctx)?;
+    check_stop()?;
+    let eval =
+        ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, max_factor_warmup, eval_config)?;
+    let oos_predicted_cells = oos_signal
+        .iter()
+        .filter(|signal| signal.is_finite())
+        .count();
+    Ok((
+        ctx.panel_cache_scope(eval_config),
+        CombineReport {
+            combo_hash,
+            factors,
+            combine_config: combine_config.clone(),
+            eval,
+            folds,
+            fold_models,
+            feature_importance,
+            oos_predicted_cells,
+        },
+    ))
+}
+
+struct PredDay {
+    row: usize,
+    offset: usize,
+    active: Vec<(usize, usize)>,
+}
+
+struct PredBlock {
+    matrix: Vec<f32>,
+    sample_count: usize,
+    days: Vec<PredDay>,
+}
+
+struct FoldDatasetBundle {
+    x: Vec<f32>,
+    y: Vec<f32>,
+    w: Option<Vec<f32>>,
+    g: Option<Vec<i32>>,
+}
+
+struct FoldJob {
+    fold_index: usize,
+    train_data: FoldDatasetBundle,
+    valid_data: Option<FoldDatasetBundle>,
+    pred_blocks: Vec<PredBlock>,
+    train_samples: usize,
+    valid_samples: usize,
+    train_start: TradeDate,
+    train_end: TradeDate,
+    valid_start: Option<TradeDate>,
+    valid_end: Option<TradeDate>,
+    pred_start: TradeDate,
+    pred_end: TradeDate,
+    pool_summary: Option<crate::PoolSummary>,
+    neutralize_fallbacks: usize,
+}
+
+struct FoldOutput {
+    fold_index: usize,
+    fold_summary: FoldSummary,
+    snapshot: FoldModelSnapshot,
+    fold_gain: Vec<f64>,
+    fold_split: Vec<f64>,
+    daily_fused: Vec<(usize, Vec<f64>)>,
+}
+
+struct FoldExecShared<'a> {
+    library: &'a LgbmLibrary,
+    params: &'a qsuite_lgbm::TrainParams,
+    seeds: &'a [i32],
+    is_ensemble: bool,
+    use_unit_rank: bool,
+    feature_count: usize,
+    securities: usize,
+    seed_concurrency: usize,
+    booster_threads: usize,
+}
+
+fn execute_fold_job(
+    job: FoldJob,
+    shared: &FoldExecShared<'_>,
+    stopped: &(impl Fn() -> bool + Sync),
+) -> Result<FoldOutput, CombineError> {
+    check_stop(stopped)?;
+    let train_data = job.train_data;
+    let train_ds = Dataset::build_with_library(
+        shared.library,
+        &train_data.x,
+        &train_data.y,
+        train_data.w.as_deref(),
+        train_data.g.as_deref(),
+        shared.feature_count,
+        shared.params,
+        None,
+    )?;
+    drop(train_data);
+    check_stop(stopped)?;
+    let valid_ds = if let Some(valid_data) = job.valid_data {
+        let ds = Dataset::build_with_library(
+            shared.library,
+            &valid_data.x,
+            &valid_data.y,
+            valid_data.w.as_deref(),
+            valid_data.g.as_deref(),
+            shared.feature_count,
+            shared.params,
+            Some(&train_ds),
+        )?;
+        drop(valid_data);
+        Some(ds)
+    } else {
+        None
+    };
+    let seed_results = if shared.seed_concurrency <= 1 || shared.seeds.len() <= 1 {
+        let mut out = Vec::with_capacity(shared.seeds.len());
+        for &seed in shared.seeds {
+            check_stop(stopped)?;
+            out.push(train_one_seed(
+                Arc::clone(&train_ds),
+                valid_ds.clone(),
+                shared.params,
+                seed,
+                shared.booster_threads,
+                stopped,
+            )?);
+        }
+        out
+    } else {
+        let seed_abort = AtomicBool::new(false);
+        let seed_stopped = || seed_abort.load(Ordering::Acquire) || stopped();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = shared
+                .seeds
+                .iter()
+                .map(|&seed| {
+                    let tr = Arc::clone(&train_ds);
+                    let va = valid_ds.clone();
+                    let params = shared.params;
+                    let booster_threads = shared.booster_threads;
+                    let abort = &seed_abort;
+                    let check = &seed_stopped;
+                    scope.spawn(move || {
+                        let res = train_one_seed(tr, va, params, seed, booster_threads, check);
+                        if res.is_err() {
+                            abort.store(true, Ordering::Release);
+                        }
+                        res
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("combine seed worker"))
+                .collect::<Result<Vec<_>, _>>()
+        })?
+    };
+    drop(train_ds);
+    drop(valid_ds);
+
+    let mut fold_gain = vec![0.0_f64; shared.feature_count];
+    let mut fold_split = vec![0.0_f64; shared.feature_count];
+    let mut member_models = Vec::with_capacity(seed_results.len());
+    let mut member_best_iterations = Vec::with_capacity(seed_results.len());
+    let mut first_iterations_run = 0usize;
+    let mut first_best_valid_loss = None;
+    for (member_idx, sr) in seed_results.into_iter().enumerate() {
+        for ((fg, g), (fs, s)) in fold_gain
+            .iter_mut()
+            .zip(sr.gain)
+            .zip(fold_split.iter_mut().zip(sr.split))
+        {
+            *fg += g;
+            *fs += s;
+        }
+        if member_idx == 0 {
+            first_iterations_run = sr.iterations_run;
+            first_best_valid_loss = sr.best_valid_loss;
+        }
+        member_best_iterations.push(sr.best_iteration);
+        member_models.push(FoldMemberModel {
+            seed: sr.seed,
+            best_iteration: sr.best_iteration,
+            model_str: sr.model_str,
+        });
+    }
+
+    let archived: Vec<(usize, Booster)> = member_models
+        .iter()
+        .map(|m| {
+            let (b, _) = Booster::load_from_string(shared.library, &m.model_str)?;
+            Ok::<_, CombineError>((m.best_iteration, b))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let n = shared.securities;
+    let mut member_rows: Vec<Vec<f64>> = (0..archived.len()).map(|_| vec![f64::NAN; n]).collect();
+    let mut active_cols = Vec::with_capacity(n);
+    let mut rank_sorter = RankSorter::default();
+    let mut rank_order = Vec::new();
+    let mut daily_fused = Vec::new();
+    let predict_threads = Some(shared.booster_threads.max(1));
+
+    for block in &job.pred_blocks {
+        let mut all_preds = Vec::with_capacity(archived.len());
+        for &(iter, ref booster) in &archived {
+            all_preds.push(booster.predict_row_major_f32_with_threads(
+                &block.matrix,
+                block.sample_count,
+                shared.feature_count,
+                iter,
+                predict_threads,
+            )?);
+            check_stop(stopped)?;
+        }
+        for day in &block.days {
+            for mr in &mut member_rows {
+                mr.fill(f64::NAN);
+            }
+            active_cols.clear();
+            for &(local, col) in &day.active {
+                active_cols.push(col);
+                for (m_idx, preds) in all_preds.iter().enumerate() {
+                    member_rows[m_idx][col] = preds[day.offset + local];
+                }
+            }
+            let mut fused_row = vec![f64::NAN; n];
+            fuse_day_members(
+                &member_rows,
+                &active_cols,
+                n,
+                shared.use_unit_rank,
+                &mut rank_sorter,
+                &mut rank_order,
+                &mut fused_row,
+            );
+            daily_fused.push((day.row, fused_row));
+        }
+    }
+    drop(archived);
+
+    let first_best_iter = member_best_iterations[0];
+    let snapshot = if shared.is_ensemble {
+        FoldModelSnapshot {
+            fold_index: job.fold_index,
+            pred_start: job.pred_start,
+            pred_end: job.pred_end,
+            best_iteration: first_best_iter,
+            model_str: String::new(),
+            members: member_models,
+        }
+    } else {
+        let only = member_models.pop().expect("single seed member");
+        FoldModelSnapshot {
+            fold_index: job.fold_index,
+            pred_start: job.pred_start,
+            pred_end: job.pred_end,
+            best_iteration: only.best_iteration,
+            model_str: only.model_str,
+            members: Vec::new(),
+        }
+    };
+    let fold_summary = FoldSummary {
+        fold_index: job.fold_index,
+        train_start: job.train_start,
+        train_end: job.train_end,
+        valid_start: job.valid_start,
+        valid_end: job.valid_end,
+        pred_start: job.pred_start,
+        pred_end: job.pred_end,
+        train_samples: job.train_samples,
+        valid_samples: job.valid_samples,
+        pred_samples: 0,
+        pool: job.pool_summary,
+        iterations_run: first_iterations_run,
+        best_iteration: first_best_iter,
+        best_valid_loss: first_best_valid_loss,
+        neutralize_fallbacks: job.neutralize_fallbacks,
+        member_best_iterations: if shared.is_ensemble {
+            member_best_iterations
+        } else {
+            Vec::new()
+        },
+    };
+    Ok(FoldOutput {
+        fold_index: job.fold_index,
+        fold_summary,
+        snapshot,
+        fold_gain,
+        fold_split,
+        daily_fused,
+    })
+}
+
+struct SeedTrainResult {
+    seed: i32,
+    iterations_run: usize,
+    best_iteration: usize,
+    best_valid_loss: Option<f64>,
+    gain: Vec<f64>,
+    split: Vec<f64>,
+    model_str: String,
+}
+
+fn train_one_seed(
+    train_ds: Arc<Dataset>,
+    valid_ds: Option<Arc<Dataset>>,
+    base_params: &qsuite_lgbm::TrainParams,
+    seed: i32,
+    booster_threads: usize,
+    stopped: &(impl Fn() -> bool + Sync),
+) -> Result<SeedTrainResult, CombineError> {
+    let mut member_params = base_params.clone();
+    member_params.seed = seed;
+    member_params.num_threads = i32::try_from(booster_threads.max(1))
+        .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
+    let (booster, summary) =
+        Booster::train_on_datasets(train_ds, valid_ds, &member_params, stopped).map_err(
+            |error| match error {
+                qsuite_lgbm::LgbmError::Cancelled => CombineError::Cancelled,
+                other => CombineError::Lgbm(other),
+            },
+        )?;
+    let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
+    let split = booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
+    let model_str = booster.save_model_to_string(summary.best_iteration)?;
+    drop(booster);
+    Ok(SeedTrainResult {
+        seed,
+        iterations_run: summary.iterations_run,
+        best_iteration: summary.best_iteration,
+        best_valid_loss: summary.best_valid_loss,
+        gain,
+        split,
+        model_str,
+    })
+}
+
+struct FoldRunOutput {
+    panel_scope: String,
+    fold_range: Range<usize>,
+    oos_row_start: usize,
+    oos_row_end: usize,
+    securities_count: usize,
+    factors: Vec<CombineFactorMeta>,
+    feature_importance: Vec<FeatureImportanceRow>,
+    folds: Vec<FoldSummary>,
+    fold_models: Vec<FoldModelSnapshot>,
+    per_fold_gain: Vec<Vec<f64>>,
+    per_fold_split: Vec<Vec<f64>>,
+    oos_signals: Vec<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_folds_inner(
+    ctx: &EvalContext<'_>,
+    inputs: &[CombineInputFactor],
+    checked: Vec<CheckedFactor>,
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    requested_fold_range: Range<usize>,
+    apply_ema: bool,
+    stopped: impl Fn() -> bool + Sync,
+    mut on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
+    mut on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+    options: CombineRuntimeOptions,
+    scratch: Option<&dyn ScratchAdmission>,
+) -> Result<FoldRunOutput, CombineError> {
+    let check_stop = || check_stop(&stopped);
+    check_stop()?;
+    let max_factor_warmup = checked
+        .iter()
+        .map(|factor| factor.warmup_days)
+        .max()
+        .unwrap_or(0);
+    let history_days = combine_config.required_history_days();
+    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
+        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
+    })?;
+    let explicit_lgbm_threads = combine_config.lgbm.num_threads;
     let threads = compute_threads
         .unwrap_or_else(qsuite_eval::default_compute_threads)
         .max(1);
-    if params.num_threads == 0 || params.num_threads as usize > threads {
-        params.num_threads = i32::try_from(threads)
-            .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
-    }
+    let physical_cores = detect_physical_cores();
+    let mut params = combine_config.lgbm.clone();
+
     let panel = ctx.panel();
     if panel.eval_start_idx < total_warmup {
         return Err(CombineError::InsufficientHistory {
@@ -884,23 +1675,37 @@ fn run_inner<L>(
 
     let oos_start = history_days;
     let oos_end = oos_start + ctx.obs_dates().len();
-    let scheduled: Vec<_> = schedule(oos_start..oos_end, combine_config).collect();
-    let total_folds = scheduled.len();
+    let all_scheduled: Vec<_> = schedule(oos_start..oos_end, combine_config).collect();
+    let total_folds_all = all_scheduled.len();
+    if requested_fold_range.is_empty() || requested_fold_range.end > total_folds_all {
+        return Err(CombineError::InvalidConfig(format!(
+            "invalid fold range {}..{} for {total_folds_all} folds",
+            requested_fold_range.start, requested_fold_range.end
+        )));
+    }
+    let scheduled = &all_scheduled[requested_fold_range.clone()];
+    let shard_folds = scheduled.len();
+    let shard_start = scheduled.iter().map(|f| f.train.start).min().unwrap_or(0);
+    let first_pred_start = scheduled[0].pred.start;
+    let shard_oos_row_start = first_pred_start - oos_start;
+    let shard_oos_row_end = scheduled.last().unwrap().pred.end - oos_start;
     check_stop()?;
+
     if let Some(callback) = &mut on_progress {
         callback(CombineProgressEvent {
             done_folds: 0,
-            total_folds,
+            total_folds: shard_folds,
             line: format!(
-                "行情面板就绪（{n} 只证券 × {} 评估日，共 {total_folds} 折），正在使用 {threads} 线程并行计算 {} 项入模特征...\n",
+                "行情面板就绪（{n} 只证券 × {} 评估日，共 {shard_folds} 折），正在使用 {threads} 线程并行计算 {} 项入模特征...\n",
                 ctx.obs_dates().len(),
                 inputs.len()
             ),
         });
         check_stop()?;
     }
+
     let pool = ctx.sample_pool(combine_config.sampling(), true)?;
-    let mut features = Features::new(
+    let mut features = window::Features::new_for_range(
         panel,
         ctx.mask(),
         feature_start_idx,
@@ -908,7 +1713,11 @@ fn run_inner<L>(
         combine_config.preprocess,
         threads,
         pool.as_ref(),
+        shard_start,
+        Some(first_pred_start),
+        &stopped,
     )?;
+
     let mut factors = Vec::with_capacity(inputs.len());
     let mut feature_importance = Vec::with_capacity(inputs.len());
     for (input, checked) in inputs.iter().zip(checked) {
@@ -955,23 +1764,25 @@ fn run_inner<L>(
         Vec::new()
     };
     check_stop()?;
+
     let mut window = TrainingWindow::new_with_admission(
         &features.layout,
         &labels,
         weights.as_deref(),
-        &scheduled,
+        scheduled,
         inputs.len(),
-        max_in_memory_bytes,
+        options.max_in_memory_bytes,
         scratch,
     )?;
     drop(labels);
     drop(weights);
+
     if window.on_disk()
         && let Some(callback) = &mut on_progress
     {
         callback(CombineProgressEvent {
             done_folds: 0,
-            total_folds,
+            total_folds: shard_folds,
             line: format!(
                 "正在填充训练临时文件，窗口上限 planned_bytes={}\n",
                 window.bytes()
@@ -979,10 +1790,31 @@ fn run_inner<L>(
         });
         check_stop()?;
     }
-    while features.next < oos_start {
-        features.advance(oos_start, Some(&mut window), &stopped)?;
+    while features.next < first_pred_start {
+        features.advance_window_only(first_pred_start, Some(&mut window), &stopped)?;
     }
     check_stop()?;
+
+    let seeds = combine_config.resolved_seeds()?;
+    let is_ranking = combine_config.lgbm.objective.is_ranking();
+    let is_ensemble = seeds.len() > 1;
+    let use_unit_rank = is_ensemble || combine_config.signal_ema_halflife.is_some();
+    let per_fold_resident_bytes = window.bytes().max(1);
+    let (fold_concurrency, seed_concurrency, booster_threads) = plan_fold_parallelism(
+        shard_folds,
+        seeds.len(),
+        threads,
+        physical_cores,
+        explicit_lgbm_threads,
+        per_fold_resident_bytes.max(1),
+        options.train_memory_budget_bytes.max(1),
+    );
+    // Keep Dataset construction and concurrent Booster threads on the same OpenMP
+    // thread count so LightGBM's process-wide OMP_SET_NUM_THREADS does not jitter
+    // L2 eval reduction order mid-run.
+    params.num_threads = i32::try_from(booster_threads.max(1))
+        .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
+
     if let Some(callback) = &mut on_progress {
         let storage = if window.on_disk() {
             "临时文件"
@@ -991,285 +1823,92 @@ fn run_inner<L>(
         };
         callback(CombineProgressEvent {
             done_folds: 0,
-            total_folds,
+            total_folds: shard_folds,
             line: format!(
-                "首折特征与远期标签就绪，开始 LightGBM 滚动训练（共 {total_folds} 折，{storage}窗口上限 {} MiB，{} 项特征需要独立的样本外计算）...\n",
+                "首折特征与远期标签就绪，开始 LightGBM 滚动训练（共 {shard_folds} 折，{storage}窗口上限 {} MiB，{} 项特征需要独立的样本外计算，并发 {fold_concurrency} 折 × {seed_concurrency} 种子 × {booster_threads} 线程）...\n",
                 window.bytes().div_ceil(1024 * 1024),
                 features.extra_columns()
             ),
         });
         check_stop()?;
     }
-    let oos_offset = oos_start * n;
-    let mut oos_signal = vec![f64::NAN; ctx.obs_dates().len() * n];
-    let mut folds = Vec::new();
-    let mut fold_models = Vec::new();
-    let library = LgbmLibrary::load(library_path)?;
-    let seeds = combine_config.resolved_seeds()?;
-    let is_ranking = combine_config.lgbm.objective.is_ranking();
-    let is_ensemble = seeds.len() > 1;
-    let use_unit_rank = is_ensemble || combine_config.signal_ema_halflife.is_some();
-    let mut ema = combine_config
-        .signal_ema_halflife
-        .map(|h| SignalEma::new(n, h));
-    let mut rank_sorter = RankSorter::default();
-    let mut rank_order = Vec::new();
 
-    for (fold_index, fold) in scheduled.into_iter().enumerate() {
-        check_stop()?;
-        let feature_count = inputs.len();
-        let (train_x, train_y, train_w, train_g) = window.dataset_bundle(
-            fold.train.clone(),
-            fold_index,
-            "training",
-            is_ranking,
-            &stopped,
-        )?;
-        let train_samples = train_y.len();
-        let train_ds = Dataset::build_with_library(
-            &library,
-            &train_x,
-            &train_y,
-            train_w.as_deref(),
-            train_g.as_deref(),
-            feature_count,
-            &params,
-            None,
-        )?;
-        drop(train_x);
-        drop(train_y);
-        drop(train_w);
-        drop(train_g);
-        check_stop()?;
-        let (valid_ds, valid_samples) = if let Some(valid_rows) = fold.valid.as_ref() {
-            let (vx, vy, vw, vg) = window.dataset_bundle(
-                valid_rows.clone(),
-                fold_index,
-                "validation",
-                is_ranking,
-                &stopped,
-            )?;
-            let vcount = vy.len();
-            let ds = Dataset::build_with_library(
-                &library,
-                &vx,
-                &vy,
-                vw.as_deref(),
-                vg.as_deref(),
-                feature_count,
-                &params,
-                Some(&train_ds),
-            )?;
-            drop(vx);
-            drop(vy);
-            drop(vw);
-            drop(vg);
-            (Some(ds), vcount)
-        } else {
-            (None, 0)
-        };
-        let mut fold_gain = vec![0.0_f64; feature_count];
-        let mut fold_split = vec![0.0_f64; feature_count];
-        let mut member_models = Vec::with_capacity(seeds.len());
-        let mut member_best_iterations = Vec::with_capacity(seeds.len());
-        let mut first_iterations_run = 0usize;
-        let mut first_best_valid_loss = None;
-        for (member_idx, &seed) in seeds.iter().enumerate() {
-            check_stop()?;
-            let mut member_params = params.clone();
-            member_params.seed = seed;
-            let (booster, summary) = Booster::train_on_datasets(
-                Rc::clone(&train_ds),
-                valid_ds.clone(),
-                &member_params,
-                &stopped,
-            )
-            .map_err(|error| match error {
-                qsuite_lgbm::LgbmError::Cancelled => CombineError::Cancelled,
-                other => CombineError::Lgbm(other),
-            })?;
-            let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
-            let split =
-                booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
-            for ((fg, g), (fs, s)) in fold_gain
-                .iter_mut()
-                .zip(gain)
-                .zip(fold_split.iter_mut().zip(split))
-            {
-                *fg += g;
-                *fs += s;
+    let oos_row_count = shard_oos_row_end - shard_oos_row_start;
+    let oos_row_offset = oos_start + shard_oos_row_start;
+    let mut oos_signals = vec![f64::NAN; oos_row_count * n];
+    let mut folds = Vec::with_capacity(shard_folds);
+    let mut fold_models = Vec::with_capacity(shard_folds);
+    let mut per_fold_gain = Vec::with_capacity(shard_folds);
+    let mut per_fold_split = Vec::with_capacity(shard_folds);
+    let library = LgbmLibrary::load(library_path)?;
+    let inv_seeds = 1.0 / seeds.len() as f64;
+    let mut ema = if apply_ema {
+        combine_config
+            .signal_ema_halflife
+            .map(|h| SignalEma::new(n, h))
+    } else {
+        None
+    };
+
+    let shared = FoldExecShared {
+        library: &library,
+        params: &params,
+        seeds: &seeds,
+        is_ensemble,
+        use_unit_rank,
+        feature_count: inputs.len(),
+        securities: n,
+        seed_concurrency,
+        booster_threads,
+    };
+
+    let mut commit_fold = |mut out: FoldOutput| -> Result<(), CombineError> {
+        let mut pred_samples_len = 0usize;
+        for (r, mut fused_row) in out.daily_fused {
+            if let Some(ema_state) = ema.as_mut() {
+                ema_state.step_day(&mut fused_row);
             }
-            let model_str = booster.save_model_to_string(summary.best_iteration)?;
-            drop(booster);
-            if member_idx == 0 {
-                first_iterations_run = summary.iterations_run;
-                first_best_valid_loss = summary.best_valid_loss;
+            let day_offset = (r - oos_row_offset) * n;
+            for col in 0..n {
+                let val = fused_row[col];
+                if val.is_finite() {
+                    oos_signals[day_offset + col] = val;
+                    pred_samples_len += 1;
+                }
             }
-            member_best_iterations.push(summary.best_iteration);
-            member_models.push(FoldMemberModel {
-                seed,
-                best_iteration: summary.best_iteration,
-                model_str,
-            });
         }
-        drop(train_ds);
-        drop(valid_ds);
-        let inv_seeds = 1.0 / seeds.len() as f64;
+        out.fold_summary.pred_samples = pred_samples_len;
         for ((row, &gain), &split) in feature_importance
             .iter_mut()
-            .zip(&fold_gain)
-            .zip(&fold_split)
+            .zip(&out.fold_gain)
+            .zip(&out.fold_split)
         {
             row.active_folds += usize::from(gain > 0.0);
             row.gain += gain * inv_seeds;
             row.split += split * inv_seeds;
         }
-        let archived: Vec<(usize, Booster)> = member_models
-            .iter()
-            .map(|m| {
-                let (b, _) = Booster::load_from_string(&library, &m.model_str)?;
-                Ok::<_, CombineError>((m.best_iteration, b))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut pred_samples_len = 0;
-        let mut member_rows: Vec<Vec<f64>> =
-            (0..archived.len()).map(|_| vec![f64::NAN; n]).collect();
-        let mut active_cols = Vec::with_capacity(n);
-        let mut fused_row = vec![f64::NAN; n];
-        while features.next < fold.pred.end {
-            let block = features.advance(fold.pred.end, Some(&mut window), &stopped)?;
-            let samples = block.samples.clone();
-            let matrix = block.matrix(samples.clone());
-            let mut all_preds = Vec::with_capacity(archived.len());
-            for &(iter, ref booster) in &archived {
-                all_preds.push(booster.predict_row_major_f32_with_threads(
-                    &matrix,
-                    samples.len(),
-                    feature_count,
-                    iter,
-                    Some(threads),
-                )?);
-                check_stop()?;
-            }
-            let mut offset = 0usize;
-            for r in block.rows.clone() {
-                let day_samples = features.layout.samples(r..r + 1);
-                let len = day_samples.len();
-                for mr in &mut member_rows {
-                    mr.fill(f64::NAN);
-                }
-                active_cols.clear();
-                for (local, &cell) in features.layout.sample_cells[day_samples].iter().enumerate() {
-                    let col = cell % n;
-                    if pool
-                        .as_ref()
-                        .is_none_or(|p| p.predicts(cell + feature_start_idx * n))
-                    {
-                        active_cols.push(col);
-                        for (m_idx, preds) in all_preds.iter().enumerate() {
-                            member_rows[m_idx][col] = preds[offset + local];
-                        }
-                    }
-                }
-                offset += len;
-                fuse_day_members(
-                    &member_rows,
-                    &active_cols,
-                    n,
-                    use_unit_rank,
-                    &mut rank_sorter,
-                    &mut rank_order,
-                    &mut fused_row,
-                );
-                if let Some(ema_state) = ema.as_mut() {
-                    ema_state.step_day(&mut fused_row);
-                }
-                let day_offset = r * n - oos_offset;
-                for col in 0..n {
-                    let val = fused_row[col];
-                    if val.is_finite() {
-                        oos_signal[day_offset + col] = val;
-                        pred_samples_len += 1;
-                    }
-                }
-            }
-        }
-        drop(archived);
-        let pred_start = dates[fold.pred.start];
-        let pred_end = dates[fold.pred.end - 1];
-        let first_best_iter = member_best_iterations[0];
-        let snapshot = if is_ensemble {
-            FoldModelSnapshot {
-                fold_index,
-                pred_start,
-                pred_end,
-                best_iteration: first_best_iter,
-                model_str: String::new(),
-                members: member_models,
-            }
-        } else {
-            let only = member_models.pop().expect("single seed member");
-            FoldModelSnapshot {
-                fold_index,
-                pred_start,
-                pred_end,
-                best_iteration: only.best_iteration,
-                model_str: only.model_str,
-                members: Vec::new(),
-            }
-        };
-        fold_models.push(snapshot);
-        let neutralize_fallbacks: usize = fold
-            .train
-            .clone()
-            .chain(fold.valid.clone().into_iter().flatten())
-            .map(|r| fallbacks_per_row[r])
-            .sum();
-        let fold_summary = FoldSummary {
-            fold_index,
-            train_start: dates[fold.train.start],
-            train_end: dates[fold.train.end - 1],
-            valid_start: fold.valid.as_ref().map(|rows| dates[rows.start]),
-            valid_end: fold.valid.as_ref().map(|rows| dates[rows.end - 1]),
-            pred_start,
-            pred_end,
-            train_samples,
-            valid_samples,
-            pred_samples: pred_samples_len,
-            pool: pool.as_ref().map(|p| {
-                p.summary(
-                    feature_start_idx,
-                    fold.train.clone(),
-                    fold.valid.clone(),
-                    &usable,
-                )
-            }),
-            iterations_run: first_iterations_run,
-            best_iteration: first_best_iter,
-            best_valid_loss: first_best_valid_loss,
-            neutralize_fallbacks,
-            member_best_iterations: if is_ensemble {
-                member_best_iterations
-            } else {
-                Vec::new()
-            },
-        };
+        per_fold_gain.push(out.fold_gain);
+        per_fold_split.push(out.fold_split);
+        let done_local = folds.len() + 1;
         if let Some(callback) = on_fold.as_mut() {
             callback(CombineFoldProgress {
-                done_folds: fold_index + 1,
-                total_folds,
-                fold: fold_summary.clone(),
+                done_folds: done_local,
+                total_folds: shard_folds,
+                fold: out.fold_summary.clone(),
             });
         }
         if let Some(callback) = &mut on_progress {
-            let done_folds = fold_index + 1;
             callback(CombineProgressEvent {
-                done_folds,
-                total_folds,
+                done_folds: done_local,
+                total_folds: shard_folds,
                 line: format!(
-                    "Fold {done_folds}/{total_folds}  {pred_start}..{pred_end}  best_iteration={}  train_samples={train_samples} valid_samples={valid_samples} {}\n",
-                    first_best_iter,
-                    fold_summary
+                    "Fold {done_local}/{shard_folds}  {}..{}  best_iteration={}  train_samples={} valid_samples={} {}\n",
+                    out.fold_summary.pred_start,
+                    out.fold_summary.pred_end,
+                    out.fold_summary.best_iteration,
+                    out.fold_summary.train_samples,
+                    out.fold_summary.valid_samples,
+                    out.fold_summary
                         .pool
                         .as_ref()
                         .map(|p| p.log())
@@ -1277,32 +1916,443 @@ fn run_inner<L>(
                 ),
             });
         }
+        fold_models.push(out.snapshot);
+        folds.push(out.fold_summary);
+        check_stop()
+    };
+
+    let build_fold_job = |fold_index: usize,
+                          fold: &Fold,
+                          features: &mut window::Features<'_>,
+                          window: &mut TrainingWindow,
+                          stop_fn: &(dyn Fn() -> bool + Sync)|
+     -> Result<FoldJob, CombineError> {
+        let (train_x, train_y, train_w, train_g) = window.dataset_bundle(
+            fold.train.clone(),
+            fold_index,
+            "training",
+            is_ranking,
+            stop_fn,
+        )?;
+        let train_samples = train_y.len();
+        let train_data = FoldDatasetBundle {
+            x: train_x,
+            y: train_y,
+            w: train_w,
+            g: train_g,
+        };
         check_stop()?;
-        folds.push(fold_summary);
+        let (valid_data, valid_samples) = if let Some(valid_rows) = fold.valid.as_ref() {
+            let (vx, vy, vw, vg) = window.dataset_bundle(
+                valid_rows.clone(),
+                fold_index,
+                "validation",
+                is_ranking,
+                stop_fn,
+            )?;
+            let vcount = vy.len();
+            (
+                Some(FoldDatasetBundle {
+                    x: vx,
+                    y: vy,
+                    w: vw,
+                    g: vg,
+                }),
+                vcount,
+            )
+        } else {
+            (None, 0)
+        };
+        let mut pred_blocks = Vec::new();
+        while features.next < fold.pred.end {
+            let block = features.advance(fold.pred.end, Some(window), stop_fn)?;
+            let samples = block.samples.clone();
+            let matrix = block.matrix(samples.clone());
+            let mut days = Vec::with_capacity(block.rows.len());
+            let mut offset = 0usize;
+            for r in block.rows.clone() {
+                let day_samples = features.layout.samples(r..r + 1);
+                let len = day_samples.len();
+                let mut active = Vec::with_capacity(len);
+                for (local, &cell) in features.layout.sample_cells[day_samples].iter().enumerate() {
+                    if pool
+                        .as_ref()
+                        .is_none_or(|p| p.predicts(cell + feature_start_idx * n))
+                    {
+                        active.push((local, cell % n));
+                    }
+                }
+                days.push(PredDay {
+                    row: r,
+                    offset,
+                    active,
+                });
+                offset += len;
+            }
+            pred_blocks.push(PredBlock {
+                matrix,
+                sample_count: samples.len(),
+                days,
+            });
+        }
+        let neutralize_fallbacks: usize = fold
+            .train
+            .clone()
+            .chain(fold.valid.clone().into_iter().flatten())
+            .map(|r| fallbacks_per_row[r])
+            .sum();
+        let pool_summary = pool.as_ref().map(|p| {
+            p.summary(
+                feature_start_idx,
+                fold.train.clone(),
+                fold.valid.clone(),
+                &usable,
+            )
+        });
+        Ok(FoldJob {
+            fold_index,
+            train_data,
+            valid_data,
+            pred_blocks,
+            train_samples,
+            valid_samples,
+            train_start: dates[fold.train.start],
+            train_end: dates[fold.train.end - 1],
+            valid_start: fold.valid.as_ref().map(|rows| dates[rows.start]),
+            valid_end: fold.valid.as_ref().map(|rows| dates[rows.end - 1]),
+            pred_start: dates[fold.pred.start],
+            pred_end: dates[fold.pred.end - 1],
+            pool_summary,
+            neutralize_fallbacks,
+        })
+    };
+
+    if fold_concurrency <= 1 {
+        for (local_idx, fold) in scheduled.iter().enumerate() {
+            check_stop()?;
+            let fold_index = requested_fold_range.start + local_idx;
+            let job = build_fold_job(fold_index, fold, &mut features, &mut window, &stopped)?;
+            let out = execute_fold_job(job, &shared, &stopped)?;
+            commit_fold(out)?;
+        }
+    } else {
+        let abort = AtomicBool::new(false);
+        let worker_stopped = || abort.load(Ordering::Acquire) || stopped();
+        let queue = Mutex::new((VecDeque::<FoldJob>::new(), false));
+        let cond = Condvar::new();
+        let (res_tx, res_rx) = mpsc::channel::<Result<FoldOutput, CombineError>>();
+        let mut first_error: Option<CombineError> = None;
+
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(fold_concurrency);
+            for _ in 0..fold_concurrency {
+                let q = &queue;
+                let cv = &cond;
+                let tx = res_tx.clone();
+                let shared_ref = &shared;
+                let stop_ref = &worker_stopped;
+                let abort_ref = &abort;
+                workers.push(scope.spawn(move || {
+                    loop {
+                        let job = {
+                            let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if stop_ref() {
+                                    return;
+                                }
+                                if let Some(job) = guard.0.pop_front() {
+                                    break job;
+                                }
+                                if guard.1 {
+                                    return;
+                                }
+                                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let res = execute_fold_job(job, shared_ref, stop_ref);
+                        if res.is_err() {
+                            abort_ref.store(true, Ordering::Release);
+                            cv.notify_all();
+                            let _ = tx.send(res);
+                            return;
+                        }
+                        if tx.send(res).is_err() {
+                            abort_ref.store(true, Ordering::Release);
+                            cv.notify_all();
+                            return;
+                        }
+                    }
+                }));
+            }
+            drop(res_tx);
+
+            let mut completed = BTreeMap::<usize, FoldOutput>::new();
+            let mut next_emit = requested_fold_range.start;
+            let mut in_flight = 0usize;
+
+            let drain_ready = |completed: &mut BTreeMap<usize, FoldOutput>,
+                               next_emit: &mut usize,
+                               commit: &mut dyn FnMut(FoldOutput) -> Result<(), CombineError>|
+             -> Result<(), CombineError> {
+                while let Some(out) = completed.remove(next_emit) {
+                    *next_emit += 1;
+                    commit(out)?;
+                }
+                Ok(())
+            };
+
+            for (local_idx, fold) in scheduled.iter().enumerate() {
+                if worker_stopped() {
+                    if first_error.is_none() {
+                        first_error = Some(CombineError::Cancelled);
+                    }
+                    break;
+                }
+                while in_flight >= fold_concurrency {
+                    match res_rx.recv() {
+                        Ok(Ok(out)) => {
+                            in_flight -= 1;
+                            completed.insert(out.fold_index, out);
+                            if let Err(e) =
+                                drain_ready(&mut completed, &mut next_emit, &mut commit_fold)
+                            {
+                                first_error.get_or_insert(e);
+                                abort.store(true, Ordering::Release);
+                                cond.notify_all();
+                                break;
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            in_flight -= 1;
+                            first_error.get_or_insert(e);
+                            abort.store(true, Ordering::Release);
+                            cond.notify_all();
+                            break;
+                        }
+                        Err(_) => {
+                            first_error.get_or_insert(CombineError::Cancelled);
+                            abort.store(true, Ordering::Release);
+                            cond.notify_all();
+                            break;
+                        }
+                    }
+                }
+                if first_error.is_some() {
+                    break;
+                }
+                while let Ok(msg) = res_rx.try_recv() {
+                    in_flight -= 1;
+                    match msg {
+                        Ok(out) => {
+                            completed.insert(out.fold_index, out);
+                            if let Err(e) =
+                                drain_ready(&mut completed, &mut next_emit, &mut commit_fold)
+                            {
+                                first_error.get_or_insert(e);
+                                abort.store(true, Ordering::Release);
+                                cond.notify_all();
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            first_error.get_or_insert(e);
+                            abort.store(true, Ordering::Release);
+                            cond.notify_all();
+                            break;
+                        }
+                    }
+                }
+                if first_error.is_some() {
+                    break;
+                }
+                let fold_index = requested_fold_range.start + local_idx;
+                let job = match build_fold_job(
+                    fold_index,
+                    fold,
+                    &mut features,
+                    &mut window,
+                    &worker_stopped,
+                ) {
+                    Ok(job) => job,
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                        abort.store(true, Ordering::Release);
+                        cond.notify_all();
+                        break;
+                    }
+                };
+                {
+                    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.0.push_back(job);
+                }
+                in_flight += 1;
+                cond.notify_one();
+            }
+
+            {
+                let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                guard.1 = true;
+            }
+            cond.notify_all();
+
+            while in_flight > 0 && first_error.is_none() {
+                match res_rx.recv() {
+                    Ok(Ok(out)) => {
+                        in_flight -= 1;
+                        completed.insert(out.fold_index, out);
+                        if let Err(e) =
+                            drain_ready(&mut completed, &mut next_emit, &mut commit_fold)
+                        {
+                            first_error.get_or_insert(e);
+                            abort.store(true, Ordering::Release);
+                            cond.notify_all();
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        in_flight -= 1;
+                        first_error.get_or_insert(e);
+                        abort.store(true, Ordering::Release);
+                        cond.notify_all();
+                    }
+                    Err(_) => {
+                        first_error.get_or_insert(CombineError::Cancelled);
+                        abort.store(true, Ordering::Release);
+                        cond.notify_all();
+                        break;
+                    }
+                }
+            }
+
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        if let Some(err) = first_error {
+            return Err(err);
+        }
     }
+
     drop(window);
     drop(features);
-    normalize_importance(&mut feature_importance, folds.len());
-    let combo_hash = combo_hash(&factors, combine_config, eval_config, &ctx)?;
+
+    Ok(FoldRunOutput {
+        panel_scope: ctx.panel_cache_scope(eval_config),
+        fold_range: requested_fold_range,
+        oos_row_start: shard_oos_row_start,
+        oos_row_end: shard_oos_row_end,
+        securities_count: n,
+        factors,
+        feature_importance,
+        folds,
+        fold_models,
+        per_fold_gain,
+        per_fold_split,
+        oos_signals,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inner<L>(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    acquire: impl FnOnce() -> Result<(Option<usize>, L), CombineError>,
+    stopped: impl Fn() -> bool + Sync,
+    on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
+    on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+    options: CombineRuntimeOptions,
+    scratch: Option<&dyn ScratchAdmission>,
+) -> Result<(String, CombineReport, Vec<f64>), CombineError> {
+    let check_stop = || check_stop(&stopped);
     check_stop()?;
-    let eval =
-        ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, max_factor_warmup, eval_config)?;
+    combine_config.validate()?;
+    if combine_config.preprocess == FeaturePreprocess::TsZscore
+        || combine_config.label_mode == LabelMode::VolScaledReturn
+    {
+        return Err(CombineError::InvalidConfig(
+            "ts_zscore and vol_scaled_return require crypto time-series combine (run_time_series_combine)".into(),
+        ));
+    }
+    if inputs.len() < 2 {
+        return Err(CombineError::InvalidConfig(
+            "at least two input factors are required".into(),
+        ));
+    }
+    let checked = inputs
+        .iter()
+        .map(|input| check_factor(&input.spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    let max_factor_warmup = checked
+        .iter()
+        .map(|factor| factor.warmup_days)
+        .max()
+        .unwrap_or(0);
+    let history_days = combine_config.required_history_days();
+    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
+        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
+    })?;
+    let mut request = eval_config.data_request(
+        total_warmup,
+        combine_fields_for_config(&checked, combine_config),
+    )?;
+    request
+        .sim_context
+        .as_mut()
+        .expect("evaluation request")
+        .history_days = Some(history_days);
+    let ctx = EvalContext(store.prepare(&request)?);
+    check_stop()?;
+    let (compute_threads, _lease) = acquire()?;
+    let total_folds = schedule(
+        history_days..history_days + ctx.obs_dates().len(),
+        combine_config,
+    )
+    .count();
+    let mut out = run_folds_inner(
+        &ctx,
+        inputs,
+        checked,
+        eval_config,
+        combine_config,
+        library_path,
+        compute_threads,
+        0..total_folds,
+        true,
+        stopped,
+        on_fold,
+        on_progress,
+        options,
+        scratch,
+    )?;
+    normalize_importance(&mut out.feature_importance, out.folds.len());
+    let combo_hash = combo_hash(&out.factors, combine_config, eval_config, &ctx)?;
+    let eval = ctx.evaluate_signal_matrix(
+        &out.oos_signals,
+        &combo_hash,
+        max_factor_warmup,
+        eval_config,
+    )?;
+    let oos_predicted_cells = out
+        .oos_signals
+        .iter()
+        .filter(|signal| signal.is_finite())
+        .count();
     Ok((
-        ctx.panel_cache_scope(eval_config),
+        out.panel_scope,
         CombineReport {
             combo_hash,
-            factors,
+            factors: out.factors,
             combine_config: combine_config.clone(),
             eval,
-            folds,
-            fold_models,
-            feature_importance,
-            oos_predicted_cells: oos_signal
-                .iter()
-                .filter(|signal| signal.is_finite())
-                .count(),
+            folds: out.folds,
+            fold_models: out.fold_models,
+            feature_importance: out.feature_importance,
+            oos_predicted_cells,
         },
-        oos_signal,
+        out.oos_signals,
     ))
 }
 
@@ -1811,6 +2861,26 @@ pub fn run_time_series_combine(
     library_path: Option<&Path>,
     stop: &AtomicBool,
 ) -> Result<TsCombineReport, CombineError> {
+    run_time_series_combine_with_threads(
+        view,
+        factors,
+        combine_config,
+        eval_config,
+        library_path,
+        stop,
+        qsuite_eval::default_compute_threads().max(1),
+    )
+}
+
+fn run_time_series_combine_with_threads(
+    view: &qsuite_data_engine::CryptoDataView,
+    factors: &[CombineInputFactor],
+    combine_config: &CombineConfig,
+    eval_config: &qsuite_eval::TimeSeriesEvalConfig,
+    library_path: Option<&Path>,
+    stop: &AtomicBool,
+    threads: usize,
+) -> Result<TsCombineReport, CombineError> {
     combine_config.validate()?;
     eval_config
         .validate()
@@ -1937,11 +3007,27 @@ pub fn run_time_series_combine(
     };
 
     let library = LgbmLibrary::load(library_path)?;
+    let threads = threads.max(1);
+    let phys_cores = detect_physical_cores();
+    let per_fold_bytes = (combine_config
+        .train_window
+        .saturating_add(combine_config.valid_window))
+    .saturating_mul(cols)
+    .saturating_mul(num_features)
+    .saturating_mul(size_of::<f32>())
+    .max(1);
+    let (fold_concurrency, _seed_concurrency, booster_threads) = plan_fold_parallelism(
+        scheduled.len(),
+        1,
+        threads,
+        phys_cores,
+        combine_config.lgbm.num_threads,
+        per_fold_bytes,
+        IN_MEMORY_GRID_LIMIT_BYTES,
+    );
     let mut params = combine_config.lgbm.clone();
-    if params.num_threads == 0 {
-        params.num_threads = i32::try_from(qsuite_eval::default_compute_threads().max(1))
-            .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
-    }
+    params.num_threads = i32::try_from(booster_threads)
+        .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
     let stopped = || stop.load(Ordering::Relaxed);
     let mut oos_raw = vec![f64::NAN; rows * cols];
     let mut folds = Vec::with_capacity(scheduled.len());
@@ -1962,8 +3048,22 @@ pub fn run_time_series_combine(
         .collect();
     let mut oos_predicted_cells = 0_usize;
 
-    for (fold_index, fold) in scheduled.into_iter().enumerate() {
-        check_stop()?;
+    struct TsFoldOutput {
+        summary_row: TsFoldSummary,
+        model: TsFoldModelSnapshot,
+        gain: Vec<f64>,
+        split: Vec<f64>,
+        pred_cells: Vec<usize>,
+        preds: Vec<f64>,
+    }
+
+    let run_one_ts_fold = |fold_index: usize,
+                           fold: &Fold,
+                           stop_fn: &(dyn Fn() -> bool + Sync)|
+     -> Result<TsFoldOutput, CombineError> {
+        if stop_fn() {
+            return Err(CombineError::Cancelled);
+        }
         let (train_x, train_y, _) = build_slice(fold.train.clone(), true);
         if train_y.is_empty() {
             return Err(CombineError::Data(format!(
@@ -1988,7 +3088,7 @@ pub fn run_time_series_combine(
             },
             num_features,
             &params,
-            stopped,
+            stop_fn,
         )
         .map_err(|error| match error {
             CombineError::Lgbm(qsuite_lgbm::LgbmError::Cancelled) => CombineError::Cancelled,
@@ -1996,29 +3096,23 @@ pub fn run_time_series_combine(
         })?;
         let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
         let split = booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
-        for ((row, g), s) in feature_importance.iter_mut().zip(gain).zip(split) {
-            row.active_folds += usize::from(g > 0.0);
-            row.gain += g;
-            row.split += s;
-        }
         let model_str = booster.save_model_to_string(summary.best_iteration)?;
         let (pred_x, _, pred_cells) = build_slice(fold.pred.clone(), false);
         let pred_samples = pred_cells.len();
-        if !pred_cells.is_empty() {
-            let preds = booster.predict_row_major_f32(
+        let preds = if !pred_cells.is_empty() {
+            booster.predict_row_major_f32_with_threads(
                 &pred_x,
                 pred_samples,
                 num_features,
                 summary.best_iteration,
-            )?;
-            for (k, p) in pred_cells.into_iter().zip(preds) {
-                oos_raw[k] = p;
-            }
-            oos_predicted_cells += pred_samples;
-        }
+                Some(booster_threads),
+            )?
+        } else {
+            Vec::new()
+        };
         let pred_start_ms = view.panel.bar_times[fold.pred.start].as_millis();
         let pred_end_ms = view.panel.bar_times[fold.pred.end - 1].as_millis();
-        folds.push(TsFoldSummary {
+        let summary_row = TsFoldSummary {
             fold_index,
             train_start_ms: view.panel.bar_times[fold.train.start].as_millis(),
             train_end_ms: view.panel.bar_times[fold.train.end - 1].as_millis(),
@@ -2038,14 +3132,107 @@ pub fn run_time_series_combine(
             iterations_run: summary.iterations_run,
             best_iteration: summary.best_iteration,
             best_valid_loss: summary.best_valid_loss,
-        });
-        fold_models.push(TsFoldModelSnapshot {
+        };
+        let model = TsFoldModelSnapshot {
             fold_index,
             pred_start_ms,
             pred_end_ms,
             best_iteration: summary.best_iteration,
             model_str,
-        });
+        };
+        Ok(TsFoldOutput {
+            summary_row,
+            model,
+            gain,
+            split,
+            pred_cells,
+            preds,
+        })
+    };
+
+    let mut ts_results = if fold_concurrency <= 1 || scheduled.len() <= 1 {
+        let mut out = Vec::with_capacity(scheduled.len());
+        for (fold_index, fold) in scheduled.iter().enumerate() {
+            out.push(run_one_ts_fold(fold_index, fold, &stopped)?);
+        }
+        out
+    } else {
+        let abort = AtomicBool::new(false);
+        let worker_stop = || abort.load(Ordering::Acquire) || stopped();
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let mut slots: Vec<Option<_>> = (0..scheduled.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..fold_concurrency)
+                .map(|_| {
+                    let abort_ref = &abort;
+                    let stop_ref = &worker_stop;
+                    let idx_ref = &next_idx;
+                    let sched = &scheduled;
+                    let run_ref = &run_one_ts_fold;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            if stop_ref() {
+                                return Ok::<_, CombineError>(local);
+                            }
+                            let i = idx_ref.fetch_add(1, Ordering::Relaxed);
+                            if i >= sched.len() {
+                                return Ok(local);
+                            }
+                            match run_ref(i, &sched[i], stop_ref) {
+                                Ok(res) => local.push((i, res)),
+                                Err(e) => {
+                                    abort_ref.store(true, Ordering::Release);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let mut first_err = None;
+            for w in workers {
+                match w.join().expect("ts combine worker") {
+                    Ok(items) => {
+                        for (i, res) in items {
+                            slots[i] = Some(res);
+                        }
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            slots
+                .into_iter()
+                .map(|item| item.ok_or(CombineError::Cancelled))
+                .collect::<Result<Vec<_>, _>>()
+        })?
+    };
+
+    for TsFoldOutput {
+        summary_row,
+        model,
+        gain,
+        split,
+        pred_cells,
+        preds,
+    } in ts_results.drain(..)
+    {
+        for ((row, g), s) in feature_importance.iter_mut().zip(gain).zip(split) {
+            row.active_folds += usize::from(g > 0.0);
+            row.gain += g;
+            row.split += s;
+        }
+        oos_predicted_cells += pred_cells.len();
+        for (k, p) in pred_cells.into_iter().zip(preds) {
+            oos_raw[k] = p;
+        }
+        folds.push(summary_row);
+        fold_models.push(model);
     }
 
     let gain_sum: f64 = feature_importance.iter().map(|r| r.gain).sum();
@@ -2164,7 +3351,10 @@ mod tests {
                     || false,
                     None,
                     Some(&mut |event| progress.push(event)),
-                    limit,
+                    CombineRuntimeOptions {
+                        max_in_memory_bytes: limit,
+                        train_memory_budget_bytes: IN_MEMORY_GRID_LIMIT_BYTES,
+                    },
                     None,
                 )
                 .unwrap();
@@ -2788,4 +3978,540 @@ fn fuse_day_members_drops_incomplete_members_and_preserves_single_seed_raw() {
     assert_eq!(out[0], 0.5);
     assert!(out[1].is_nan());
     assert_eq!(out[2], 0.5);
+}
+
+#[test]
+fn adaptive_memory_limit_and_parallel_planner_respect_bounds() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    assert_eq!(adaptive_combine_memory_limit_bytes(0), 512 * MIB as usize);
+    assert_eq!(
+        adaptive_combine_memory_limit_bytes(448 * MIB),
+        112 * MIB as usize
+    );
+    assert_eq!(
+        adaptive_combine_memory_limit_bytes(128 * MIB),
+        64 * MIB as usize
+    );
+    assert_eq!(
+        adaptive_combine_memory_limit_bytes(16 * GIB),
+        2 * GIB as usize
+    );
+    assert_eq!(
+        adaptive_combine_memory_limit_bytes(58 * GIB),
+        4 * GIB as usize
+    );
+
+    // 19 factors x 3 seeds x 61 folds on 16 vCPU (8 phys), 64 GiB node
+    assert_eq!(
+        plan_fold_parallelism(61, 3, 16, 8, 0, 124 * MIB as usize, 4 * GIB as usize),
+        (16, 1, 1)
+    );
+    // 578 factors (2.3 GiB window) caps to 1 fold with 8 physical threads
+    assert_eq!(
+        plan_fold_parallelism(49, 1, 16, 8, 0, 2300 * MIB as usize, 4 * GIB as usize),
+        (1, 1, 8)
+    );
+    // Single fold with 3 seeds on 16 vCPU uses seed parallelism
+    assert_eq!(
+        plan_fold_parallelism(1, 3, 16, 8, 0, 100 * MIB as usize, 4 * GIB as usize),
+        (1, 3, 5)
+    );
+    // Explicit num_threads=4 on 16 vCPU runs 4 concurrent folds x 4 threads
+    assert_eq!(
+        plan_fold_parallelism(20, 1, 16, 8, 4, 100 * MIB as usize, 4 * GIB as usize),
+        (4, 1, 4)
+    );
+}
+
+#[test]
+fn sharded_combine_with_recursive_sma_ensemble_and_ema_matches_unsharded_bit_for_bit() {
+    let (_dir, store, dates) = common::fixture(false);
+    let (eval, mut config) = common::configs(&dates);
+    config.ensemble_seeds = Some(vec![42, 1024]);
+    config.signal_ema_halflife = Some(2.5);
+    config.lgbm.num_threads = 1;
+    let mut inputs = common::inputs().to_vec();
+    inputs.insert(
+        1,
+        CombineInputFactor {
+            id: Some(3),
+            name: "sma_rec".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 5, 2)'").unwrap(),
+        },
+    );
+
+    let mut engine = DataEngine::new(store.clone());
+    let (_, expected) = run_combine_with_options(
+        &mut engine,
+        &inputs,
+        &eval,
+        &config,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    let info = prepare_combine_schedule(&mut engine, &inputs, &eval, &config).unwrap();
+    assert!(info.total_folds >= 4);
+    let mid = info.total_folds / 2;
+    let mut parts = Vec::new();
+    let mut factors_meta = Vec::new();
+    for range in [0..mid, mid..info.total_folds] {
+        let shard = run_combine_shard_with_options(
+            &mut engine,
+            &inputs,
+            &eval,
+            &config,
+            None,
+            range,
+            || Ok((Some(1), ())),
+            || false,
+            None,
+            None,
+            CombineRuntimeOptions::default(),
+        )
+        .unwrap();
+        if factors_meta.is_empty() {
+            factors_meta = shard.factors.clone();
+        }
+        let encoded = encode_signals_blob(&shard.oos_raw_signals).unwrap();
+        let decoded = decode_signals_blob(&encoded, shard.oos_raw_signals.len()).unwrap();
+        parts.push(CombineShardFinalInput {
+            fold_start: shard.fold_start,
+            fold_end: shard.fold_end,
+            oos_row_start: shard.oos_row_start,
+            oos_row_end: shard.oos_row_end,
+            securities_count: shard.securities_count,
+            folds: shard.folds,
+            fold_models: shard.fold_models,
+            per_fold_gain: shard.per_fold_gain,
+            per_fold_split: shard.per_fold_split,
+            oos_raw_signals: decoded,
+        });
+    }
+    let (_, actual) = finalize_combine_shards(
+        &mut engine,
+        &inputs,
+        &eval,
+        &config,
+        factors_meta,
+        parts,
+        || false,
+    )
+    .unwrap();
+
+    assert_eq!(actual.combo_hash, expected.combo_hash);
+    assert_eq!(actual.oos_predicted_cells, expected.oos_predicted_cells);
+    assert_eq!(actual.folds, expected.folds);
+    assert_eq!(actual.fold_models, expected.fold_models);
+    assert_eq!(actual.feature_importance, expected.feature_importance);
+    assert_eq!(
+        serde_json::to_vec(&actual.eval).unwrap(),
+        serde_json::to_vec(&expected.eval).unwrap()
+    );
+}
+
+#[test]
+fn parallel_folds_match_single_thread_models_and_metrics() {
+    let (_dir, store, dates) = common::fixture(false);
+    let (eval, mut config) = common::configs(&dates);
+    config.ensemble_seeds = Some(vec![42, 1024]);
+    config.signal_ema_halflife = Some(2.0);
+    config.lgbm.num_threads = 1;
+    let inputs = common::inputs().to_vec();
+
+    let run = |threads| {
+        let mut engine = DataEngine::new(store.clone());
+        let (_, report) = run_combine_with_options(
+            &mut engine,
+            &inputs,
+            &eval,
+            &config,
+            None,
+            || Ok((Some(threads), ())),
+            || false,
+            None,
+            None,
+            CombineRuntimeOptions::default(),
+        )
+        .unwrap();
+        report
+    };
+    let serial = run(1);
+    let parallel = run(4);
+    assert_eq!(parallel.combo_hash, serial.combo_hash);
+    assert_eq!(parallel.fold_models, serial.fold_models);
+    assert_eq!(parallel.folds, serial.folds);
+    assert_eq!(parallel.feature_importance, serial.feature_importance);
+    assert_eq!(
+        serde_json::to_vec(&parallel.eval).unwrap(),
+        serde_json::to_vec(&serial.eval).unwrap()
+    );
+}
+
+#[test]
+fn time_series_combine_parallel_folds_match_serial_bit_for_bit() {
+    use qsuite_core::{
+        BarInterval, BarTime, CryptoExchange, CryptoInstrumentId, CryptoProductKind,
+    };
+    use qsuite_data_engine::CryptoDataView;
+    use qsuite_eval::TimeSeriesEvalConfig;
+    use qsuite_factor::{BuiltinField, ColumnBuffer, LoadedColumns, MISSING_GROUP, MarketPanel};
+
+    let rows = 48_usize;
+    let instruments = vec![
+        CryptoInstrumentId::new(
+            "BTCUSDT",
+            CryptoProductKind::UsdtPerp,
+            CryptoExchange::Binance,
+        )
+        .unwrap(),
+        CryptoInstrumentId::new(
+            "ETHUSDT",
+            CryptoProductKind::UsdtPerp,
+            CryptoExchange::Binance,
+        )
+        .unwrap(),
+    ];
+    let cols = instruments.len();
+    let cells = rows * cols;
+    let start_ms = 1_704_067_200_000_i64;
+    let step_ms = BarInterval::H1.millis();
+    let bar_times: Vec<_> = (0..rows)
+        .map(|t| BarTime::from_millis(start_ms + t as i64 * step_ms))
+        .collect();
+    let mut open = vec![0.0_f64; cells];
+    let mut high = vec![0.0_f64; cells];
+    let mut low = vec![0.0_f64; cells];
+    let mut close = vec![0.0_f64; cells];
+    let mut volume = vec![0.0_f64; cells];
+    for t in 0..rows {
+        for c in 0..cols {
+            let k = t * cols + c;
+            let wave = ((t * (c + 3)) as f64 * 0.41).sin() * 2.5
+                + ((t * (c + 5)) as f64 * 0.17).cos() * 1.2;
+            let base = 100.0 + c as f64 * 25.0 + t as f64 * (0.4 + 0.1 * c as f64) + wave;
+            let cls = base + ((t + c * 2) as f64 * 0.63).sin() * 0.8;
+            open[k] = base;
+            close[k] = cls;
+            high[k] = base.max(cls) + 0.6;
+            low[k] = base.min(cls) - 0.6;
+            volume[k] = 500.0 + ((t * 7 + c * 11) % 23) as f64 * 10.0;
+        }
+    }
+    let mut loaded = LoadedColumns::default();
+    loaded.numeric.insert(
+        BuiltinField::AdjOpen,
+        ColumnBuffer::contiguous(open.clone(), cols),
+    );
+    loaded
+        .numeric
+        .insert(BuiltinField::AdjHigh, ColumnBuffer::contiguous(high, cols));
+    loaded
+        .numeric
+        .insert(BuiltinField::AdjLow, ColumnBuffer::contiguous(low, cols));
+    loaded.numeric.insert(
+        BuiltinField::AdjClose,
+        ColumnBuffer::contiguous(close.clone(), cols),
+    );
+    loaded.numeric.insert(
+        BuiltinField::AdjVolume,
+        ColumnBuffer::contiguous(volume, cols),
+    );
+    let eval_start_idx = 20_usize;
+    let panel = MarketPanel {
+        market: qsuite_core::MarketDomain::Crypto,
+        interval: BarInterval::H1,
+        bar_times: bar_times.clone(),
+        asset_ids: instruments.iter().map(ToString::to_string).collect(),
+        calendar_offset: 0,
+        loaded,
+        eval_start_idx,
+        latest_bar_time: *bar_times.last().unwrap(),
+        securities: Vec::new(),
+        adj_factor: ColumnBuffer::contiguous(vec![1.0; cells], cols),
+        trade_status: ColumnBuffer::contiguous(
+            vec![Some(qsuite_core::TradeStatus::Trading); cells],
+            cols,
+        ),
+        risk_status: ColumnBuffer::contiguous(vec![None; cells], cols),
+        sector_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; cells], cols),
+        industry_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; cells], cols),
+        subindustry_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; cells], cols),
+    };
+    let mask = qsuite_factor::UniverseMask::new(rows, cols, vec![true; cells]).unwrap();
+    let view = CryptoDataView {
+        panel,
+        mask,
+        instrument_ids: instruments,
+        interval: BarInterval::H1,
+        eval_start_idx,
+        data_cutoff_time_ms: bar_times.last().unwrap().as_millis(),
+        exec_open: open,
+        exec_vwap: close.clone(),
+        halted: vec![false; cells],
+        mark_close: close,
+        funding_by_asset: vec![Vec::new(); cols],
+    };
+
+    let factors = vec![
+        CombineInputFactor {
+            id: Some(1),
+            name: "price".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap(),
+        },
+        CombineInputFactor {
+            id: Some(2),
+            name: "ret2".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'ts_ret(close, 2)'").unwrap(),
+        },
+    ];
+    let mut eval_config =
+        TimeSeriesEvalConfig::new(BarInterval::H1, bar_times[eval_start_idx].as_millis());
+    eval_config.end_time_ms = Some(bar_times.last().unwrap().as_millis());
+    let combine_config = CombineConfig {
+        preprocess: FeaturePreprocess::TsZscore,
+        label_mode: LabelMode::VolScaledReturn,
+        train_window: 12,
+        valid_window: 4,
+        retrain_every: 3,
+        label_horizon: 1,
+        ts_norm_window: Some(6),
+        vol_halflife_bars: Some(6),
+        lgbm: qsuite_factor_types::combine::TrainParams {
+            num_boost_round: 8,
+            early_stopping_rounds: 3,
+            num_leaves: 4,
+            min_data_in_leaf: 2,
+            num_threads: 1,
+            ..Default::default()
+        },
+        ..CombineConfig::default()
+    };
+
+    let stop = AtomicBool::new(false);
+    let serial = run_time_series_combine_with_threads(
+        &view,
+        &factors,
+        &combine_config,
+        &eval_config,
+        None,
+        &stop,
+        1,
+    )
+    .unwrap();
+    let parallel = run_time_series_combine_with_threads(
+        &view,
+        &factors,
+        &combine_config,
+        &eval_config,
+        None,
+        &stop,
+        4,
+    )
+    .unwrap();
+    let public =
+        run_time_series_combine(&view, &factors, &combine_config, &eval_config, None, &stop)
+            .unwrap();
+
+    assert!(serial.folds.len() >= 4);
+    for actual in [&parallel, &public] {
+        assert_eq!(actual.folds, serial.folds);
+        assert_eq!(actual.fold_models, serial.fold_models);
+        assert_eq!(actual.feature_importance, serial.feature_importance);
+        assert_eq!(
+            serde_json::to_vec(&actual.eval).unwrap(),
+            serde_json::to_vec(&serial.eval).unwrap()
+        );
+    }
+
+    let cancelled = run_time_series_combine_with_threads(
+        &view,
+        &factors,
+        &combine_config,
+        &eval_config,
+        None,
+        &AtomicBool::new(true),
+        4,
+    );
+    assert!(matches!(cancelled, Err(CombineError::Cancelled)));
+}
+
+#[test]
+fn intra_fold_parallel_seeds_match_serial_bit_for_bit() {
+    let (_dir, store, dates) = common::fixture(false);
+    let (eval, mut config) = common::configs(&dates);
+    config.retrain_every = 60;
+    config.ensemble_seeds = Some(vec![7, 42, 1024]);
+    config.signal_ema_halflife = Some(2.0);
+    config.lgbm.num_threads = 1;
+    let inputs = common::inputs().to_vec();
+
+    let run = |threads| {
+        let mut engine = DataEngine::new(store.clone());
+        let (_, report) = run_combine_with_options(
+            &mut engine,
+            &inputs,
+            &eval,
+            &config,
+            None,
+            || Ok((Some(threads), ())),
+            || false,
+            None,
+            None,
+            CombineRuntimeOptions::default(),
+        )
+        .unwrap();
+        report
+    };
+    let serial = run(1);
+    let parallel = run(4);
+    assert_eq!(serial.folds.len(), 1);
+    assert_eq!(parallel.combo_hash, serial.combo_hash);
+    assert_eq!(parallel.folds, serial.folds);
+    assert_eq!(parallel.fold_models, serial.fold_models);
+    assert_eq!(parallel.feature_importance, serial.feature_importance);
+    assert_eq!(
+        serde_json::to_vec(&parallel.eval).unwrap(),
+        serde_json::to_vec(&serial.eval).unwrap()
+    );
+}
+
+#[test]
+fn shard_codec_validation_and_parallel_fold_cancellation() {
+    assert!(matches!(
+        decode_signals_blob(&[], usize::MAX),
+        Err(CombineError::Data(msg)) if msg.contains("overflow")
+    ));
+    assert!(matches!(
+        decode_signals_blob(b"not-zstd", 2),
+        Err(CombineError::Data(msg)) if msg.contains("decompress")
+    ));
+    let encoded = encode_signals_blob(&[1.0, 2.0]).unwrap();
+    assert!(matches!(
+        decode_signals_blob(&encoded, 3),
+        Err(CombineError::Data(msg)) if msg.contains("mismatch")
+    ));
+
+    let (_dir, store, dates) = common::fixture(false);
+    let (eval, mut config) = common::configs(&dates);
+    config.lgbm.num_threads = 1;
+    let inputs = common::inputs().to_vec();
+    let mut engine = DataEngine::new(store.clone());
+
+    let err = finalize_combine_shards(
+        &mut engine,
+        &inputs,
+        &eval,
+        &config,
+        Vec::new(),
+        Vec::new(),
+        || false,
+    );
+    assert!(matches!(err, Err(CombineError::InvalidConfig(_))));
+
+    let shard = run_combine_shard_with_options(
+        &mut engine,
+        &inputs,
+        &eval,
+        &config,
+        None,
+        0..1,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    let factors_meta = shard.factors.clone();
+
+    let err = finalize_combine_shards(
+        &mut engine,
+        &inputs,
+        &eval,
+        &config,
+        factors_meta.clone(),
+        Vec::new(),
+        || false,
+    );
+    assert!(matches!(err, Err(CombineError::Data(_))));
+
+    let make_part = |s: &CombineShardResult| CombineShardFinalInput {
+        fold_start: s.fold_start,
+        fold_end: s.fold_end,
+        oos_row_start: s.oos_row_start,
+        oos_row_end: s.oos_row_end,
+        securities_count: s.securities_count,
+        folds: s.folds.clone(),
+        fold_models: s.fold_models.clone(),
+        per_fold_gain: s.per_fold_gain.clone(),
+        per_fold_split: s.per_fold_split.clone(),
+        oos_raw_signals: s.oos_raw_signals.clone(),
+    };
+
+    let mut bad_start = make_part(&shard);
+    bad_start.fold_start = 1;
+    assert!(matches!(
+        finalize_combine_shards(
+            &mut engine,
+            &inputs,
+            &eval,
+            &config,
+            factors_meta.clone(),
+            vec![bad_start],
+            || false,
+        ),
+        Err(CombineError::Data(msg)) if msg.contains("inconsistent")
+    ));
+
+    let mut bad_width = make_part(&shard);
+    bad_width.per_fold_gain[0].pop();
+    assert!(matches!(
+        finalize_combine_shards(
+            &mut engine,
+            &inputs,
+            &eval,
+            &config,
+            factors_meta.clone(),
+            vec![bad_width],
+            || false,
+        ),
+        Err(CombineError::Data(msg)) if msg.contains("width mismatch")
+    ));
+
+    assert!(matches!(
+        finalize_combine_shards(
+            &mut engine,
+            &inputs,
+            &eval,
+            &config,
+            factors_meta,
+            vec![make_part(&shard)],
+            || false,
+        ),
+        Err(CombineError::Data(msg)) if msg.contains("full OOS range")
+    ));
+
+    let cancelled = AtomicBool::new(false);
+    let mut on_progress = |_ev: CombineProgressEvent| {
+        cancelled.store(true, Ordering::Release);
+    };
+    let res = run_combine_with_options(
+        &mut engine,
+        &inputs,
+        &eval,
+        &config,
+        None,
+        || Ok((Some(4), ())),
+        || cancelled.load(Ordering::Acquire),
+        Some(&mut on_progress),
+        None,
+        CombineRuntimeOptions::default(),
+    );
+    assert!(matches!(res, Err(CombineError::Cancelled)));
 }

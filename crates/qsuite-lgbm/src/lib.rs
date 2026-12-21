@@ -5,7 +5,6 @@ use std::fmt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -106,6 +105,13 @@ pub struct Dataset {
     api: Arc<ffi::RawApi>,
 }
 
+// SAFETY: All mutating LightGBM dataset calls (`dataset_set_field`) require `&mut self`
+// and finish before wrapping a `Dataset` in `Arc`. Once shared across threads, LightGBM
+// only performs read-only access to the immutable `Dataset` handle during concurrent
+// `Booster` creation and training (each `Booster` owns its own training state buffers).
+unsafe impl Send for Dataset {}
+unsafe impl Sync for Dataset {}
+
 impl Dataset {
     pub fn from_row_major_f32(
         data: &[f32],
@@ -201,7 +207,7 @@ impl Dataset {
         ncol: usize,
         params: &TrainParams,
         reference: Option<&Self>,
-    ) -> Result<Rc<Self>, LgbmError> {
+    ) -> Result<Arc<Self>, LgbmError> {
         let mut dataset = Self::labeled(library, x, y, ncol, params, reference)?;
         if let Some(weights) = weights {
             dataset.set_weight_f32(weights)?;
@@ -209,7 +215,7 @@ impl Dataset {
         if let Some(groups) = groups {
             dataset.set_group_i32(groups)?;
         }
-        Ok(Rc::new(dataset))
+        Ok(Arc::new(dataset))
     }
 
     pub fn set_weight_f32(&mut self, weights: &[f32]) -> Result<(), LgbmError> {
@@ -290,8 +296,8 @@ impl Drop for Dataset {
 pub struct Booster {
     handle: NonNull<c_void>,
     api: Arc<ffi::RawApi>,
-    _train_ds: Option<Rc<Dataset>>,
-    valid_ds: Option<Rc<Dataset>>,
+    _train_ds: Option<Arc<Dataset>>,
+    valid_ds: Option<Arc<Dataset>>,
 }
 
 impl Booster {
@@ -386,8 +392,8 @@ impl Booster {
     }
 
     pub fn train_on_datasets(
-        train_ds: Rc<Dataset>,
-        valid_ds: Option<Rc<Dataset>>,
+        train_ds: Arc<Dataset>,
+        valid_ds: Option<Arc<Dataset>>,
         params: &TrainParams,
         stopped: impl Fn() -> bool,
     ) -> Result<(Self, TrainSummary), LgbmError> {
@@ -761,5 +767,130 @@ mod tests {
         {
             LgbmLibrary::load(Some(dir)).unwrap();
         }
+    }
+
+    #[test]
+    fn deterministic_training_is_bit_exact_across_threads_and_shared_arc_dataset() {
+        let library = LgbmLibrary::load_default().unwrap();
+        let nrow = 600usize;
+        let ncol = 8usize;
+        let mut x = Vec::with_capacity(nrow * ncol);
+        let mut y = Vec::with_capacity(nrow);
+        for r in 0..nrow {
+            let mut acc = 0.0_f32;
+            for c in 0..ncol {
+                let v = (((r * 37 + c * 17) % 97) as f32 - 48.0) / 17.0;
+                x.push(v);
+                acc += v * (c as f32 + 1.0) * 0.05;
+            }
+            y.push(acc + ((r % 11) as f32 - 5.0) * 0.02);
+        }
+        let train_rows = 450usize;
+        let valid_rows = nrow - train_rows;
+        let (train_x, valid_x) = x.split_at(train_rows * ncol);
+        let (train_y, valid_y) = y.split_at(train_rows);
+
+        let base_params = TrainParams {
+            num_boost_round: 20,
+            early_stopping_rounds: 0,
+            learning_rate: 0.05,
+            num_leaves: 7,
+            max_depth: 4,
+            min_data_in_leaf: 5,
+            feature_fraction: 0.8,
+            bagging_fraction: 0.8,
+            bagging_freq: 1,
+            seed: 42,
+            num_threads: 1,
+            ..TrainParams::default()
+        };
+
+        let train_ds = Dataset::build_with_library(
+            &library,
+            train_x,
+            train_y,
+            None,
+            None,
+            ncol,
+            &base_params,
+            None,
+        )
+        .unwrap();
+        let valid_ds = Dataset::build_with_library(
+            &library,
+            valid_x,
+            valid_y,
+            None,
+            None,
+            ncol,
+            &base_params,
+            Some(&train_ds),
+        )
+        .unwrap();
+
+        let ref_pred = |seed: i32, threads: i32| -> Vec<u64> {
+            let mut p = base_params.clone();
+            p.seed = seed;
+            p.num_threads = threads;
+            let (b, s) = Booster::train_on_datasets(
+                Arc::clone(&train_ds),
+                Some(Arc::clone(&valid_ds)),
+                &p,
+                || false,
+            )
+            .unwrap();
+            b.predict_row_major_f32_with_threads(
+                valid_x,
+                valid_rows,
+                ncol,
+                s.best_iteration,
+                Some(1),
+            )
+            .unwrap()
+            .into_iter()
+            .map(f64::to_bits)
+            .collect()
+        };
+
+        let baseline = ref_pred(42, 1);
+        for thr in [2, 4] {
+            assert_eq!(
+                ref_pred(42, thr),
+                baseline,
+                "num_threads={thr} diverged from single-threaded baseline"
+            );
+        }
+
+        let seeds = [42_i32, 1024, 2025];
+        let serial: Vec<Vec<u64>> = seeds.iter().map(|&s| ref_pred(s, 1)).collect();
+        let parallel: Vec<Vec<u64>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = seeds
+                .iter()
+                .map(|&seed| {
+                    let tr = Arc::clone(&train_ds);
+                    let va = Arc::clone(&valid_ds);
+                    let mut p = base_params.clone();
+                    p.seed = seed;
+                    p.num_threads = 2;
+                    scope.spawn(move || {
+                        let (b, s) =
+                            Booster::train_on_datasets(tr, Some(va), &p, || false).unwrap();
+                        b.predict_row_major_f32_with_threads(
+                            valid_x,
+                            valid_rows,
+                            ncol,
+                            s.best_iteration,
+                            Some(1),
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .map(f64::to_bits)
+                        .collect::<Vec<u64>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(parallel, serial);
     }
 }

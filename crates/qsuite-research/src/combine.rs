@@ -6,13 +6,107 @@ use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport, Neutrali
 use qsuite_factor_store::*;
 use qsuite_storage::blobs::{put_blob, read_blob};
 use qsuite_worker_proto::{
-    ComputeRequest, ComputeResponse, EvalLgbmRequest, KernelBackend, KernelProgress, ProtoError,
-    RunCombineRequest, WireCombineInputFactor,
+    BlobRef, ComputeDemandSpec, ComputeKind, ComputeRequest, ComputeResponse, EvalLgbmRequest,
+    FinalizeCombineRequest, KernelBackend, KernelProgress, MAX_MESSAGE_BYTES, OrderedItemSpec,
+    OrderedRequestSource, PrepareCombineRequest, ProtoError, RequestStream, RunCombineRequest,
+    RunCombineShardRequest, StreamDecision, WireCombineInputFactor, WireCombineShardPart,
 };
 use std::{
+    ops::Range,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+const MIN_SHARD_FOLDS: usize = 8;
+const FINALIZE_BLOB_BUDGET: usize = MAX_MESSAGE_BYTES - 4 * 1024 * 1024;
+
+pub fn plan_combine_shards(
+    total_folds: usize,
+    seeds: usize,
+    num_factors: usize,
+) -> Vec<Range<usize>> {
+    if total_folds < MIN_SHARD_FOLDS {
+        return std::iter::once(0..total_folds).collect();
+    }
+    let factor_weight = num_factors.max(1).div_ceil(20);
+    let effective_work = total_folds
+        .saturating_mul(seeds.max(1))
+        .saturating_mul(factor_weight);
+    let shard_count = (effective_work / 32)
+        .clamp(2, 12)
+        .min(total_folds / 4)
+        .max(1);
+    if shard_count <= 1 {
+        return std::iter::once(0..total_folds).collect();
+    }
+    let base = total_folds / shard_count;
+    let rem = total_folds % shard_count;
+    let mut ranges = Vec::with_capacity(shard_count);
+    let mut start = 0usize;
+    for i in 0..shard_count {
+        let len = base + usize::from(i < rem);
+        let end = start + len;
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+struct CombineSupplyClear<'a>(&'a mut dyn KernelBackend, ComputeDemandSpec);
+
+impl Drop for CombineSupplyClear<'_> {
+    fn drop(&mut self) {
+        self.0.report_supply_spec("combine", self.1.clone(), 0, 0);
+    }
+}
+
+struct CombineShardSource {
+    segment_start: qsuite_core::TradeDate,
+    segment_end: Option<qsuite_core::TradeDate>,
+    eval_template: EvalConfig,
+    combine_config: qsuite_combine::CombineConfig,
+    inputs: Vec<WireCombineInputFactor>,
+    ranges: Vec<Range<usize>>,
+    total_folds: usize,
+    seeds: usize,
+}
+
+impl OrderedRequestSource for CombineShardSource {
+    fn len(&self) -> usize {
+        self.ranges.len()
+    }
+    fn kind(&self) -> ComputeKind {
+        ComputeKind::RunCombine
+    }
+    fn item_spec(&self, index: usize) -> OrderedItemSpec {
+        let units = self.ranges[index]
+            .len()
+            .max(1)
+            .saturating_mul(self.seeds.max(1));
+        OrderedItemSpec {
+            kind: ComputeKind::RunCombine,
+            work_units: units,
+            max_parallelism: units,
+            requires_lightgbm: true,
+            device_preference: None,
+            required_gru_backend: None,
+            required_target_abi: None,
+        }
+    }
+    fn build_request(&mut self, index: usize) -> std::result::Result<ComputeRequest, ProtoError> {
+        let range = self.ranges[index].clone();
+        Ok(ComputeRequest::RunCombineShard(RunCombineShardRequest {
+            segment_start: self.segment_start,
+            segment_end: self.segment_end,
+            eval_template: self.eval_template.clone(),
+            combine_config: self.combine_config.clone(),
+            inputs: self.inputs.clone(),
+            fold_start: range.start,
+            fold_end: range.end,
+            total_folds: self.total_folds,
+        }))
+    }
+}
 
 fn eval_error(error: EvalError) -> FactorStoreError {
     match error {
@@ -121,40 +215,268 @@ pub(super) fn execute_study_combine_run_with_backend(
         })
         .collect();
     let expected_sampling = run.combine_config.sampling();
-    let req = ComputeRequest::RunCombine(RunCombineRequest {
+    let single_req = RunCombineRequest {
         segment_start: eval_template.start,
         segment_end: eval_template.end,
-        eval_template,
-        combine_config: run.combine_config,
+        eval_template: eval_template.clone(),
+        combine_config: run.combine_config.clone(),
         inputs,
-    });
-    let mut failure = None;
-    let mut progress = |p: KernelProgress| {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        match store.record_study_combine_run_progress(run_id, p.done, p.total, &p.line) {
-            Ok(true) => {}
-            Ok(false) => stop.store(true, Ordering::Release),
-            Err(e) => {
-                failure = Some(e);
-                stop.store(true, Ordering::Release);
-            }
-        }
     };
-    let demand_spec = qsuite_worker_proto::ComputeDemandSpec::from_request(&req, 64);
-    let demand_units = req.estimated_units().max(1);
-    backend.report_supply_spec("combine", demand_spec.clone(), demand_units, 1);
-    let result = backend.execute_request_with_progress(req, stop, Some(&mut progress));
-    backend.report_supply_spec("combine", demand_spec, 0, 0);
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    if stop.load(Ordering::Acquire) || matches!(result, Err(ProtoError::Cancelled)) {
-        return Ok(store.get_study_combine_run(run_id)?.run);
-    }
-    let ComputeResponse::CombineCompleted(output) = result.map_err(combine_error)? else {
-        return Err(invalid("expected CombineCompleted"));
+    let seeds_count = run
+        .combine_config
+        .resolved_seeds()
+        .map_err(invalid)?
+        .len()
+        .max(1);
+    let estimated_folds = single_req
+        .segment_end
+        .map(|end| {
+            let days = ((end.as_naive_date() - single_req.segment_start.as_naive_date())
+                .num_days()
+                .max(0)
+                * 5
+                / 7) as usize;
+            days.div_ceil(single_req.combine_config.retrain_every.max(1))
+                .max(1)
+        })
+        .unwrap_or(MIN_SHARD_FOLDS);
+    let mut failure = None;
+    let output = if estimated_folds >= MIN_SHARD_FOLDS {
+        let prep_req = ComputeRequest::PrepareCombine(PrepareCombineRequest {
+            segment_start: single_req.segment_start,
+            segment_end: single_req.segment_end,
+            eval_template: single_req.eval_template.clone(),
+            combine_config: single_req.combine_config.clone(),
+            inputs: single_req.inputs.clone(),
+        });
+        let prep_result = backend.execute_request_with_progress(prep_req, stop, None);
+        if stop.load(Ordering::Acquire) || matches!(prep_result, Err(ProtoError::Cancelled)) {
+            return Ok(store.get_study_combine_run(run_id)?.run);
+        }
+        let ComputeResponse::CombinePrepared(prepared) = prep_result.map_err(combine_error)? else {
+            return Err(invalid("expected CombinePrepared"));
+        };
+        let shard_ranges =
+            plan_combine_shards(prepared.total_folds, seeds_count, single_req.inputs.len());
+        if shard_ranges.len() <= 1 {
+            let req = ComputeRequest::RunCombine(single_req);
+            let demand_spec = ComputeDemandSpec::from_request(&req, 64);
+            let demand_units = req.estimated_units().max(1);
+            backend.report_supply_spec("combine", demand_spec.clone(), demand_units, 1);
+            let mut progress = |p: KernelProgress| {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                match store.record_study_combine_run_progress(run_id, p.done, p.total, &p.line) {
+                    Ok(true) => {}
+                    Ok(false) => stop.store(true, Ordering::Release),
+                    Err(e) => {
+                        failure = Some(e);
+                        stop.store(true, Ordering::Release);
+                    }
+                }
+            };
+            let result = backend.execute_request_with_progress(req, stop, Some(&mut progress));
+            backend.report_supply_spec("combine", demand_spec, 0, 0);
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            if stop.load(Ordering::Acquire) || matches!(result, Err(ProtoError::Cancelled)) {
+                return Ok(store.get_study_combine_run(run_id)?.run);
+            }
+            let ComputeResponse::CombineCompleted(output) = result.map_err(combine_error)? else {
+                return Err(invalid("expected CombineCompleted"));
+            };
+            *output
+        } else {
+            let total_folds = prepared.total_folds;
+            let total_units = total_folds.max(1).saturating_mul(seeds_count);
+            let demand_spec = ComputeDemandSpec::for_kind(ComputeKind::RunCombine);
+            let init_line = format!(
+                "已按 {} 个折分片并发派发（共 {total_folds} 折，{} 种子）...\n",
+                shard_ranges.len(),
+                seeds_count
+            );
+            match store.record_study_combine_run_progress(run_id, 0, total_folds, &init_line) {
+                Ok(true) => {}
+                Ok(false) => {
+                    stop.store(true, Ordering::Release);
+                    return Ok(store.get_study_combine_run(run_id)?.run);
+                }
+                Err(e) => return Err(e),
+            }
+            let mut source = CombineShardSource {
+                segment_start: single_req.segment_start,
+                segment_end: single_req.segment_end,
+                eval_template: single_req.eval_template.clone(),
+                combine_config: single_req.combine_config.clone(),
+                inputs: single_req.inputs.clone(),
+                ranges: shard_ranges.clone(),
+                total_folds,
+                seeds: seeds_count,
+            };
+            let mut per_shard_done = vec![0usize; shard_ranges.len()];
+            let mut last_global_done = 0usize;
+            let mut on_shard_progress = |shard_idx: usize, p: KernelProgress| {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if shard_idx < per_shard_done.len() {
+                    per_shard_done[shard_idx] = per_shard_done[shard_idx].max(p.done);
+                }
+                let global_done = per_shard_done.iter().sum::<usize>().min(total_folds);
+                last_global_done = last_global_done.max(global_done);
+                let line = if p.line.is_empty() {
+                    String::new()
+                } else {
+                    format!("[分片 {}/{}] {}", shard_idx + 1, shard_ranges.len(), p.line)
+                };
+                match store.record_study_combine_run_progress(
+                    run_id,
+                    last_global_done,
+                    total_folds,
+                    &line,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => stop.store(true, Ordering::Release),
+                    Err(e) => {
+                        failure = Some(e);
+                        stop.store(true, Ordering::Release);
+                    }
+                }
+            };
+            let mut finalize_factors = None;
+            let mut finalize_parts = Vec::with_capacity(shard_ranges.len());
+            let mut finalize_blobs = Vec::new();
+            let mut on_chunk = |_b: &mut dyn KernelBackend,
+                                range: Range<usize>,
+                                res: std::result::Result<ComputeResponse, ProtoError>|
+             -> std::result::Result<StreamDecision, ProtoError> {
+                let out = res?;
+                let ComputeResponse::CombineShardCompleted(shard) = out else {
+                    return Err(ProtoError::Invalid("expected CombineShardCompleted"));
+                };
+                let expected = &shard_ranges[range.start];
+                if shard.fold_start != expected.start || shard.fold_end != expected.end {
+                    return Err(ProtoError::Invalid("combine shard range mismatch"));
+                }
+                let model_bytes = shard.model_blob.bytes(&shard.blobs)?;
+                qsuite_worker_proto::verify_blob_sha256(model_bytes, &shard.model_sha256)?;
+                let signal_bytes = shard.signal_blob.bytes(&shard.blobs)?;
+                qsuite_worker_proto::verify_blob_sha256(signal_bytes, &shard.signal_sha256)?;
+                let next_total = finalize_blobs
+                    .len()
+                    .checked_add(model_bytes.len())
+                    .and_then(|n| n.checked_add(signal_bytes.len()))
+                    .ok_or(ProtoError::TooLarge)?;
+                if next_total > FINALIZE_BLOB_BUDGET {
+                    return Err(ProtoError::TooLarge);
+                }
+                let model_offset =
+                    u32::try_from(finalize_blobs.len()).map_err(|_| ProtoError::TooLarge)?;
+                let model_len =
+                    u32::try_from(model_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+                finalize_blobs.extend_from_slice(model_bytes);
+                let signal_offset =
+                    u32::try_from(finalize_blobs.len()).map_err(|_| ProtoError::TooLarge)?;
+                let signal_len =
+                    u32::try_from(signal_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+                finalize_blobs.extend_from_slice(signal_bytes);
+                if finalize_factors.is_none() {
+                    finalize_factors = Some(shard.factors);
+                }
+                finalize_parts.push(WireCombineShardPart {
+                    fold_start: shard.fold_start,
+                    fold_end: shard.fold_end,
+                    oos_row_start: shard.oos_row_start,
+                    oos_row_end: shard.oos_row_end,
+                    securities_count: shard.securities_count,
+                    folds: shard.folds,
+                    fold_summaries: shard.fold_summaries,
+                    per_fold_gain: shard.per_fold_gain,
+                    per_fold_split: shard.per_fold_split,
+                    model_sha256: shard.model_sha256,
+                    model_blob: BlobRef {
+                        offset: model_offset,
+                        len: model_len,
+                    },
+                    signal_sha256: shard.signal_sha256,
+                    signal_blob: BlobRef {
+                        offset: signal_offset,
+                        len: signal_len,
+                    },
+                });
+                Ok(StreamDecision::Continue)
+            };
+            backend.report_supply_spec("combine", demand_spec.clone(), total_units, total_units);
+            let stream_result = {
+                let _clear = CombineSupplyClear(backend, demand_spec.clone());
+                _clear.0.execute_request_stream(
+                    RequestStream::Ordered {
+                        source: &mut source,
+                        on_progress: Some(&mut on_shard_progress),
+                    },
+                    stop,
+                    &mut on_chunk,
+                )
+            };
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            if stop.load(Ordering::Acquire) || matches!(stream_result, Err(ProtoError::Cancelled)) {
+                return Ok(store.get_study_combine_run(run_id)?.run);
+            }
+            stream_result.map_err(combine_error)?;
+            let fin_req = ComputeRequest::FinalizeCombine(FinalizeCombineRequest {
+                segment_start: single_req.segment_start,
+                segment_end: single_req.segment_end,
+                eval_template: single_req.eval_template,
+                combine_config: single_req.combine_config,
+                inputs: single_req.inputs,
+                factors: finalize_factors
+                    .ok_or_else(|| invalid("missing finalized combine factors"))?,
+                shards: finalize_parts,
+                blobs: finalize_blobs,
+            });
+            let fin_res = backend.execute_request_with_progress(fin_req, stop, None);
+            if stop.load(Ordering::Acquire) || matches!(fin_res, Err(ProtoError::Cancelled)) {
+                return Ok(store.get_study_combine_run(run_id)?.run);
+            }
+            let ComputeResponse::CombineCompleted(output) = fin_res.map_err(combine_error)? else {
+                return Err(invalid("expected CombineCompleted"));
+            };
+            *output
+        }
+    } else {
+        let req = ComputeRequest::RunCombine(single_req);
+        let demand_spec = ComputeDemandSpec::from_request(&req, 64);
+        let demand_units = req.estimated_units().max(1);
+        backend.report_supply_spec("combine", demand_spec.clone(), demand_units, 1);
+        let mut progress = |p: KernelProgress| {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            match store.record_study_combine_run_progress(run_id, p.done, p.total, &p.line) {
+                Ok(true) => {}
+                Ok(false) => stop.store(true, Ordering::Release),
+                Err(e) => {
+                    failure = Some(e);
+                    stop.store(true, Ordering::Release);
+                }
+            }
+        };
+        let result = backend.execute_request_with_progress(req, stop, Some(&mut progress));
+        backend.report_supply_spec("combine", demand_spec, 0, 0);
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        if stop.load(Ordering::Acquire) || matches!(result, Err(ProtoError::Cancelled)) {
+            return Ok(store.get_study_combine_run(run_id)?.run);
+        }
+        let ComputeResponse::CombineCompleted(output) = result.map_err(combine_error)? else {
+            return Err(invalid("expected CombineCompleted"));
+        };
+        *output
     };
     let report = output.report;
     let model_bytes = output

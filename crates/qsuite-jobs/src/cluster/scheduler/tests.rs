@@ -3713,3 +3713,128 @@ async fn out_of_order_completion_flushes_cost_before_head_and_preserves_stream_o
         2
     );
 }
+
+#[test]
+fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost() {
+    let (_dir, c) = cluster();
+    let (mut n1, _rx1) = node(2, 8);
+    n1.hello.memory_limit_mb = 8192;
+    n1.hello.combine_slots = 1;
+    n1.hello.capabilities.lightgbm_available = true;
+    n1.hello
+        .capabilities
+        .compute_kinds
+        .push(ComputeKind::RunCombine);
+    n1.telemetry.report_seq = 1;
+    n1.telemetry.memory_safe_limit_mb = 8192;
+    let (mut n2, _rx2) = node(3, 8);
+    n2.hello.memory_limit_mb = 8192;
+    n2.hello.combine_slots = 1;
+    n2.hello.capabilities.lightgbm_available = true;
+    n2.hello
+        .capabilities
+        .compute_kinds
+        .push(ComputeKind::RunCombine);
+    n2.telemetry.report_seq = 1;
+    n2.telemetry.memory_safe_limit_mb = 8192;
+    c.nodes.lock().unwrap().insert(2, n1);
+    c.nodes.lock().unwrap().insert(3, n2);
+
+    let cfg = qsuite_factor_types::combine::CombineConfig {
+        train_window: 10,
+        valid_window: 0,
+        retrain_every: 2,
+        label_horizon: 1,
+        ensemble_seeds: Some(vec![42, 1024]),
+        ..Default::default()
+    };
+    let specs: Vec<OrderedItemSpec> = (0..3)
+        .map(|_| OrderedItemSpec {
+            kind: ComputeKind::RunCombine,
+            work_units: 8,
+            max_parallelism: 8,
+            requires_lightgbm: true,
+            device_preference: None,
+            required_gru_backend: None,
+            required_target_abi: None,
+        })
+        .collect();
+    let input = Arc::new(Input::ordered(ComputeKind::RunCombine, specs, None));
+    if let Some(ordered) = &input.ordered {
+        let mut g = ordered.lock().unwrap();
+        for idx in 0..3 {
+            let req = ComputeRequest::RunCombineShard(RunCombineShardRequest {
+                segment_start: "2024-01-02".parse().unwrap(),
+                segment_end: Some("2024-03-01".parse().unwrap()),
+                eval_template: qsuite_eval::EvalConfig::new("2024-01-02".parse().unwrap()),
+                combine_config: cfg.clone(),
+                inputs: vec![
+                    WireCombineInputFactor {
+                        id: Some(1),
+                        name: "f1".into(),
+                        expr_toml: "[steps]\noutput = 'close'".into(),
+                    },
+                    WireCombineInputFactor {
+                        id: Some(2),
+                        name: "f2".into(),
+                        expr_toml: "[steps]\noutput = 'open'".into(),
+                    },
+                ],
+                fold_start: idx * 4,
+                fold_end: (idx + 1) * 4,
+                total_folds: 12,
+            });
+            g.ready.insert(idx, (req, 1024));
+        }
+        g.enqueued = 3;
+        g.closed = true;
+    }
+
+    let b = ComputeBatch {
+        streaming: true,
+        backpressure_paused: false,
+        buffered_result_bytes: 0,
+        buffered_result_count: 0,
+        delivered: 0,
+        screen_group: None,
+        task_id: WorkloadId::CombineRun(99),
+        run_epoch: 1,
+        batch_id: 99,
+        input,
+        submitted_at: Instant::now(),
+        cursor: 0,
+        retries: Vec::new(),
+        active: HashMap::new(),
+        scope: String::new(),
+        affinity: None,
+        pinned_worker: None,
+        bytes: 3072,
+        blocked_reason: None,
+        wait_started_at: None,
+        hard_error: None,
+        explicit_demand: None,
+    };
+    c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
+
+    let (demand, _, _) = c.scaling_snapshot();
+    let unassigned_slice = demand
+        .work
+        .iter()
+        .find(|w| w.kind == ComputeKind::RunCombine)
+        .expect("combine slice");
+    assert_eq!(unassigned_slice.parallelism, 24);
+
+    let (a1, _) = c.allocate(99, None).unwrap().expect("first shard");
+    let (a2, _) = c.allocate(99, None).unwrap().expect("second shard");
+    assert_ne!(a1.worker, a2.worker);
+    assert_eq!(a1.load.threads, 8);
+    assert_eq!(a2.load.threads, 8);
+    assert!(!a1.load.serial);
+    // Third shard must block because both 1-slot nodes are occupied.
+    assert!(c.allocate(99, None).unwrap().is_none());
+
+    // Cost bucket aligns to RunCombine.FoldSeed with fold_seed unit.
+    let bucket = CostBucket::from(ComputeKind::RunCombine);
+    assert_eq!(bucket.key(), "RunCombine.FoldSeed");
+    assert_eq!(bucket.cold().0, "fold_seed");
+}
