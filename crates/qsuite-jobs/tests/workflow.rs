@@ -1557,7 +1557,10 @@ async fn manual_retry_interrupts_a_long_backoff_and_resets_failures() {
         manager.retry_job(id),
         Err(qsuite_jobs::JobsError::Conflict(_))
     ));
-    wait_for(&manager, id, |job| job.consecutive_failures == 1).await;
+    wait_for(&manager, id, |job| {
+        job.consecutive_failures == 1 && job.wait_reason.as_deref() == Some("backoff")
+    })
+    .await;
     let reset = manager.retry_job(id).unwrap();
     assert_eq!(reset.consecutive_failures, 0);
     assert!(reset.error_message.is_none());
@@ -1569,6 +1572,42 @@ async fn manual_retry_interrupts_a_long_backoff_and_resets_failures() {
     assert_eq!(manager.task(retried.id).unwrap().source_task_id, Some(id));
     let log = manager.read_logs(id, 0, 64_000).await.unwrap().content;
     assert!(log.contains("Manual retry requested; resuming immediately"));
+    stop_scheduler(stop, worker).await;
+}
+
+#[tokio::test]
+async fn concurrent_manual_retries_wake_both_backoff_jobs() {
+    let (_dir, mut config) = fixture(|w| {
+        w.start(w.ctx.job.id);
+        if w.ctx.job.current_run_id.is_none() {
+            return 3;
+        }
+        assert_eq!(w.ctx.job.current_run_id, Some(w.ctx.job.id));
+        w.round(1, 1, 300000);
+        0
+    });
+    config.retry_backoff_secs = vec![600];
+    let manager = JobManager::new(config).unwrap();
+    let (stop, worker) = scheduler(&manager);
+    let id1 = submit(&manager, 3600, Some(1)).id;
+    let id2 = submit(&manager, 3600, Some(1)).id;
+    for id in [id1, id2] {
+        wait_for(&manager, id, |job| {
+            job.consecutive_failures == 1 && job.wait_reason.as_deref() == Some("backoff")
+        })
+        .await;
+    }
+    let reset1 = manager.retry_job(id1).unwrap();
+    let reset2 = manager.retry_job(id2).unwrap();
+    assert_eq!(reset1.consecutive_failures, 0);
+    assert_eq!(reset2.consecutive_failures, 0);
+    for id in [id1, id2] {
+        let job = terminal(&manager, id).await;
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(job.consecutive_failures, 0);
+        let log = manager.read_logs(id, 0, 64_000).await.unwrap().content;
+        assert!(log.contains("Manual retry requested; resuming immediately"));
+    }
     stop_scheduler(stop, worker).await;
 }
 

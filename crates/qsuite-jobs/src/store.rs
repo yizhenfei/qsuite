@@ -2252,8 +2252,9 @@ impl Store {
         })
     }
 
-    pub(crate) fn record_failure(&self, id: i64, message: &str) -> Result<u64> {
+    pub(crate) fn record_failure(&self, id: i64, run_epoch: i64, message: &str) -> Result<u64> {
         let message = message.to_owned();
+        let backoff = qsuite_storage::tasks::WaitReason::Backoff.as_str();
         self.pool.write_tx(move |tx| {
             let stamp = now();
             let count: u64 = tx.query_row(
@@ -2263,8 +2264,20 @@ impl Store {
                 |row| row.get(0),
             )?;
             tx.execute(
-                "UPDATE tasks SET error_message = ?2, updated_at = ?3 WHERE task_id = ?1",
-                params![id, message, stamp],
+                "UPDATE tasks
+                 SET error_message = ?2,
+                     wait_reason = CASE
+                         WHEN run_epoch = ?4 AND status = 'running' THEN ?5
+                         ELSE wait_reason
+                     END,
+                     wait_started_at = CASE
+                         WHEN run_epoch = ?4 AND status = 'running' THEN
+                             CASE WHEN wait_reason IS ?5 THEN wait_started_at ELSE ?3 END
+                         ELSE wait_started_at
+                     END,
+                     updated_at = ?3
+                 WHERE task_id = ?1",
+                params![id, message, stamp, run_epoch, backoff],
             )?;
             Ok(count)
         })
