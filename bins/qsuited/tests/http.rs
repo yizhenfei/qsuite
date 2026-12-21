@@ -861,12 +861,21 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
             .len(),
         2
     );
+    const COMBINE_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
     let (tx, rx) = watch::channel(false);
-    let task = tokio::spawn(async move { manager.run_scheduler(rx).await });
+    let scheduler_manager = manager.clone();
+    let task = tokio::spawn(async move { scheduler_manager.run_scheduler(rx).await });
+    timeout(Duration::from_secs(10), async {
+        while !manager.is_scheduler_running() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scheduler did not start in time");
     let wait_running = |id| {
         let store = &store;
         async move {
-            timeout(Duration::from_secs(5), async {
+            timeout(COMBINE_HTTP_TIMEOUT, async {
                 while store
                     .get_study_combine_run(id)
                     .unwrap()
@@ -882,7 +891,12 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
                 );
             })
             .await
-            .unwrap()
+            .unwrap_or_else(|_| {
+                panic!(
+                    "combine run {id} did not record retryable failure in time: {:?}",
+                    store.get_study_combine_run(id)
+                )
+            })
         }
     };
     let run = api(
@@ -902,7 +916,7 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
         StatusCode::OK,
     )
     .await;
-    timeout(Duration::from_secs(5), async {
+    timeout(COMBINE_HTTP_TIMEOUT, async {
         loop {
             let cancelled = get(&router, &format!("{url}?status=cancelled")).await;
             if cancelled.as_array().unwrap().len() == 3 {
@@ -931,7 +945,7 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
         StatusCode::OK,
     )
     .await;
-    timeout(Duration::from_secs(5), async {
+    timeout(COMBINE_HTTP_TIMEOUT, async {
         loop {
             if get(&router, &format!("{other_url}/combine-runs/{}", run["id"])).await["status"]
                 == "cancelled"

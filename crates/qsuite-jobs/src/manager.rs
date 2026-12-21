@@ -545,6 +545,11 @@ impl JobManager {
         self.inner.seed_shutdown.send_replace(true);
     }
 
+    /// Returns `true` once `run_scheduler()` has acquired the scheduler lock and marked the daemon live.
+    pub fn is_scheduler_running(&self) -> bool {
+        self.inner.daemon.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(Self) -> Result<T> + Send + 'static,
