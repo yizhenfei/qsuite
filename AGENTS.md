@@ -36,11 +36,11 @@
 - **先设计对齐、再动手实现**：澄清需求后，在编写正式实现代码前，必须先将方案呈现给用户审阅并获得明确确认，禁止未经对齐直接开写代码：
   - 涉及 **UI / 前端界面** 的需求，先给出可预览的界面原型供用户确认；
   - 涉及 **后台 / 引擎 / CLI** 的需求，先产出设计文档（及必要的用户手册）供用户审阅确认。
-- 向远端推送须经授权，推送仅触发 CI 流水线。
 - **发布模型（Always-Shippable `main`）**：见 [docs/design/release-model.md](docs/design/release-model.md)。所有变更（含修复与特性）均在独立特性分支 / `git worktree` 中开发，通过 GitHub PR（统一 `Create a merge commit` + Required Checks + Up-to-date）合入 `main`，本地不直接 `git push origin main`。
+- **确认提交后自主闭环 PR 合入**：用户确认提交或合入当前需求后，Agent 无需再就推送分支、创建 PR、修复 CI 或执行合入逐项请示，直接推送特性分支并创建 GitHub PR，持续跟进 Required Checks、Up-to-date 基线同步、冲突及审计反馈；若出现 CI 失败、静态守卫/测试报错、合并冲突或版本号碰撞等合入问题，主动修正并重新推送直至全绿，随后按统一策略（`gh pr merge --merge`）完成合入。推送与合入仅触发 CI 流水线，不自动执行生产部署；仅当涉及需求/口径变更、破坏性方案取舍或外部权限阻塞时才暂停找用户确认。
 - 首次检出仓库后执行 `./scripts/install-hooks.sh` 启用 `.githooks/`（`pre-commit` 秒级防呆与增量校验，`pre-push` 拦截直推 `main` 并运行 `./scripts/qa-check.sh static`）。
 - 在独立 `git worktree` 中如需基于真实行情或数据库进行开发调试，通过 `scripts/init-dev-home.sh` 初始化本地隔离沙盒（`./.dev-home/` 与 `./qsuited.toml`；新行情接入加 `--writable-market` 或 `--empty-market`），禁止直接读写本机生产配置（如 `~/.config/qsuite/prod.toml`）与生产库。
-- 当用户在独立 `git worktree` 会话中要求合并回 `main` 分支时，主动执行合并回 `main`（含冲突处理与全量校验），校验通过后的收尾按 worktree 归属区分处理：
+- PR 合入 `main` 后的本地同步与收尾按 worktree 归属区分处理（统一先将本地 `main` 快进同步至最新 `origin/main`）：
   - **会话托管 worktree**（位于 `~/.gemini/antigravity/worktrees/` 下，与当前对话环境绑定）：**保留 worktree 目录**不自动删除，将当前 worktree 快进/重置至最新 `main`（若期间另建了已合并的临时特性分支则顺手清理该分支名），以便在同一会话中无缝继续后续开发；仅在用户明确要求销毁当前工作区，或后续通过归档会话 GC 回收时再移除。
   - **独立临时 worktree**（手动或脚本创建的非会话绑定目录）：合并校验通过且确认工作区干净后，立即自动清理该分支及对应 `git worktree`，无需再次向用户确认。
 
