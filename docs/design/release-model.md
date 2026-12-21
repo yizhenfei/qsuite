@@ -184,7 +184,8 @@ flowchart LR
    - `risk-gates` 从 `origin/${GITHUB_BASE_REF}` 提取基线版 `scripts/check-pr-risk.py` 运行分类、审计与强制校验，防止 PR 篡改自身裁判；
    - 命中任一审计项或破坏性 DDL 时，通过固定标记 `<!-- qsuite-anti-hack-audit -->` 在 PR 下创建或原地更新唯一一条置顶审计评论；修复清零后自动更新为 `clean` 态（平时零噪音）。
 4. **核心不变量属性测试（`proptest`，仅 `dev-dependencies`）**：
-   - 在 `qsuite-core`（定点小数、舍入与 `TradeDate`）、`qsuite-pricing`（计费非负/单调/可加性与跨日节假日费率窗口）和 `qsuite-backtest`（随机成交与冻结序列下的资金/持仓/费用双边守恒）引入 `proptest` 测试套件（`failure_persistence: None`），随 PR CI 常驻运行，防针对固定样例的硬编码拟合。
+   - 在 `qsuite-core`（定点小数、舍入与 `TradeDate`）、`qsuite-pricing`（计费非负/单调/可加性、跨日节假日费率窗口与 `diff_schedules` 等长/不等长覆盖规则对比）、`qsuite-backtest`（随机成交与冻结序列下的资金/持仓/费用双边守恒，以及 `corporate_action.rs` 除权除息/配股/股改与红利税全路径守恒）与 `qsuite-factor`（`RankSorter` 基数排序、`stats` 中位数/Z-Score/经验分位，以及面板 `cs_rank`/`ts_mean` 与全 `NaN` 安全）引入 `proptest` 测试套件（`failure_persistence: None`），随 PR CI 常驻运行，防针对固定样例的硬编码拟合。
+   - 配套 `nightly.yml` 的 `mutation-test` 试点已扩展至上述 5 个核心文件（新增 `crates/qsuite-backtest/src/corporate_action.rs`）。
 
 ---
 
