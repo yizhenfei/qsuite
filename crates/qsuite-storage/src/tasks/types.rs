@@ -1,6 +1,6 @@
 use rusqlite::{
     ToSql,
-    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
+    types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -18,18 +18,19 @@ pub enum TaskKind {
     SegmentEval,
 }
 impl ToSql for TaskKind {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(match self {
-            Self::Mining => ToSqlOutput::from("mining"),
-            Self::Curation => ToSqlOutput::from("curation"),
-            Self::Seed => ToSqlOutput::from("seed"),
-            Self::Combine => ToSqlOutput::from("combine"),
-            Self::FactorSet => ToSqlOutput::from("factor_set"),
-            Self::Gru => ToSqlOutput::from("gru"),
-            Self::Backtest => ToSqlOutput::from("backtest"),
-            Self::FactorEval => ToSqlOutput::from("factor_eval"),
-            Self::SegmentEval => ToSqlOutput::from("segment_eval"),
-        })
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        match self {
+            Self::Mining => "mining",
+            Self::Curation => "curation",
+            Self::Seed => "seed",
+            Self::Combine => "combine",
+            Self::FactorSet => "factor_set",
+            Self::Gru => "gru",
+            Self::Backtest => "backtest",
+            Self::FactorEval => "factor_eval",
+            Self::SegmentEval => "segment_eval",
+        }
+        .to_sql(a)
     }
 }
 impl FromSql for TaskKind {
@@ -63,17 +64,18 @@ pub enum TaskStatus {
     Failed,
 }
 impl ToSql for TaskStatus {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(match self {
-            Self::Queued => ToSqlOutput::from("queued"),
-            Self::Running => ToSqlOutput::from("running"),
-            Self::Pausing => ToSqlOutput::from("pausing"),
-            Self::Paused => ToSqlOutput::from("paused"),
-            Self::Cancelling => ToSqlOutput::from("cancelling"),
-            Self::Cancelled => ToSqlOutput::from("cancelled"),
-            Self::Completed => ToSqlOutput::from("completed"),
-            Self::Failed => ToSqlOutput::from("failed"),
-        })
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Pausing => "pausing",
+            Self::Paused => "paused",
+            Self::Cancelling => "cancelling",
+            Self::Cancelled => "cancelled",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+        .to_sql(a)
     }
 }
 impl FromSql for TaskStatus {
@@ -136,8 +138,8 @@ impl std::str::FromStr for WaitReason {
     }
 }
 impl ToSql for WaitReason {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::from(self.as_str()))
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        self.as_str().to_sql(a)
     }
 }
 impl FromSql for WaitReason {
@@ -152,12 +154,13 @@ pub enum TaskPriority {
     High,
 }
 impl ToSql for TaskPriority {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(match self {
-            Self::Low => ToSqlOutput::from(1),
-            Self::Normal => ToSqlOutput::from(2),
-            Self::High => ToSqlOutput::from(4),
-        })
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        match self {
+            Self::Low => 1,
+            Self::Normal => 2,
+            Self::High => 4,
+        }
+        .to_sql(a)
     }
 }
 impl FromSql for TaskPriority {

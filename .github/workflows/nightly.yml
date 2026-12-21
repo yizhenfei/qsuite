@@ -64,10 +64,13 @@ jobs:
       - name: Run cargo audit and duplicate-crate report
         run: |
           set -euo pipefail
+          set +e
+          cargo audit 2>&1 | tee /tmp/cargo-audit.log
+          set -e
           {
             echo "## Dependency Audit"
             echo '```text'
-            cargo audit || true
+            cat /tmp/cargo-audit.log
             echo '```'
             echo "## Duplicate Crates (depth 1)"
             echo '```text'

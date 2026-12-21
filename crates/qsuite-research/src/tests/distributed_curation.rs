@@ -96,9 +96,8 @@ fn snapshot(store: &FactorStore) -> Snapshot {
             .unwrap();
         let columns = stmt
             .column_names()
-            .iter()
             .enumerate()
-            .filter_map(|(i, &name)| (!matches!(name, "created_at" | "curated_at")).then_some(i))
+            .filter_map(|(i, name)| (!matches!(name, "created_at" | "curated_at")).then_some(i))
             .collect::<Vec<_>>();
         let mut rows = stmt.query([]).unwrap();
         while let Some(row) = rows.next().unwrap() {
