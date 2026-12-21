@@ -1,6 +1,7 @@
 import { parse } from 'smol-toml';
 import type { TomlTable } from 'smol-toml';
 import { UniverseSelect } from './UniverseSelect';
+import { isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions } from './studyLabels';
 import { useState } from 'react';
 import { applyEdits, serializeConfig } from './miningSettings';
 import type { Edits, MiningConfig } from './miningSettings';
@@ -425,7 +426,7 @@ export function MiningConfigBody({
           </section>
 
           {range ? <section className="surface job-section">
-            继承靶场口径：{range.name} ({range.start_date} ~ {range.end_date}) · {range.universe} · {range.bar_interval} · {range.neutralize} · {range.exec_price}
+            继承靶场口径：{range.name} ({range.start_date} ~ {range.end_date}) · {range.universe} · {range.bar_interval} · {neutralizeLabel(range.neutralize)} · {range.exec_price}
           </section> : <section className="surface job-section">
             <div className="section-heading">
               <h3>评测范围</h3>
@@ -439,10 +440,11 @@ export function MiningConfigBody({
                 <select value={form.neutralize} disabled={locked}
                   onChange={(event) => patchForm?.('neutralize', event.target.value)}>
                   {!locked && !form.neutralize && <option value="">未指定</option>}
-                  <option value="sector" disabled={form.universe === 'all-etf'}>一级行业</option>
-                  <option value="industry" disabled={form.universe === 'all-etf'}>细分行业</option>
-                  <option value="market">全市场</option>
-                  <option value="none">不中性化</option>
+                  {neutralizeOptions.map((n) => (
+                    <option key={n} value={n} disabled={form.universe === 'all-etf' && isStockOnlyNeutralize(n)}>
+                      {neutralizeLabel(n)}
+                    </option>
+                  ))}
                 </select>
               </label>
               <label>成交价格

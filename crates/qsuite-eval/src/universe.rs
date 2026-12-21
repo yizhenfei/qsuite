@@ -18,6 +18,8 @@ pub(crate) struct Observation<'a> {
     pub signal: &'a [f64],
     // Group identifiers refer to sector/industry names interned across the snapshot.
     pub groups: &'a [u16],
+    // Point-in-Time circulating market cap row when neutralize mode uses size.
+    pub circ_cap: Option<&'a [f64]>,
 }
 pub(crate) struct Sample<'a> {
     pub observations: Vec<Observation<'a>>,
@@ -53,11 +55,13 @@ fn investable(
     signal: f64,
     mode: NeutralizeMode,
     group: u16,
+    circ_cap: Option<f64>,
 ) -> bool {
     member
         && risk == Some(RiskStatus::Normal)
         && signal.is_finite()
         && (!mode.grouped() || group != MISSING_GROUP)
+        && (!mode.uses_size() || circ_cap.is_some_and(|c| c.is_finite() && c > 0.0))
 }
 
 pub struct EvalContext<'a>(pub &'a DataView);
@@ -175,10 +179,14 @@ impl<'a> EvalContext<'a> {
             trade_status: ColumnBuffer::contiguous(vec![Some(TradeStatus::Trading); cells], n),
         };
         let mode = c.validate_mode().unwrap();
-        let groups = match mode {
-            NeutralizeMode::Sector => vec![0, 0, 1, MISSING_GROUP, MISSING_GROUP],
-            NeutralizeMode::Industry => vec![0, 1, 1, MISSING_GROUP, MISSING_GROUP],
-            NeutralizeMode::Market | NeutralizeMode::None => vec![MISSING_GROUP; n],
+        let groups = match mode.group_level() {
+            qsuite_factor_types::eval::NeutralizeGroupLevel::Sector => {
+                vec![0, 0, 1, MISSING_GROUP, MISSING_GROUP]
+            }
+            qsuite_factor_types::eval::NeutralizeGroupLevel::Industry => {
+                vec![0, 1, 1, MISSING_GROUP, MISSING_GROUP]
+            }
+            qsuite_factor_types::eval::NeutralizeGroupLevel::None => vec![MISSING_GROUP; n],
         };
         let eval_dates = dates[start..stop].to_vec();
         let obs_dates = dates[eval_start_idx..stop - 2].to_vec();
@@ -307,14 +315,32 @@ impl<'a> EvalContext<'a> {
         let groups = &self.obs_groups[o];
         let risk = self.panel.risk_status.row(row);
         let mode = self.mode();
+        let circ_cap = if mode.uses_size() {
+            self.panel
+                .loaded
+                .numeric
+                .get(&qsuite_factor::BuiltinField::CircCap)
+                .map(|col| col.row(row))
+        } else {
+            None
+        };
         members.clear();
-        members
-            .extend((0..n).filter(|&i| investable(mask[i], risk[i], signal[i], mode, groups[i])));
+        members.extend((0..n).filter(|&i| {
+            investable(
+                mask[i],
+                risk[i],
+                signal[i],
+                mode,
+                groups[i],
+                circ_cap.map(|r| r[i]),
+            )
+        }));
         Observation {
             date: self.obs_dates[o],
             members,
             signal,
             groups,
+            circ_cap,
         }
     }
 
@@ -367,7 +393,8 @@ mod tests {
                 Some(risk),
                 1.0,
                 NeutralizeMode::Market,
-                MISSING_GROUP
+                MISSING_GROUP,
+                None,
             ));
         }
         let mut config = EvalConfig::new("2024-01-03".parse().unwrap());
@@ -377,6 +404,9 @@ mod tests {
             NeutralizeMode::Industry,
             NeutralizeMode::Market,
             NeutralizeMode::None,
+            NeutralizeMode::MarketSize,
+            NeutralizeMode::SectorSize,
+            NeutralizeMode::IndustrySize,
         ] {
             config.neutralize = Some(mode);
             assert_eq!(
@@ -384,12 +414,31 @@ mod tests {
                     config.validate_mode(),
                     Err(crate::EvalTypeError::InvalidConfig(_))
                 ),
-                mode.grouped()
+                mode.requires_stock_universe()
             );
             assert_eq!(
-                investable(true, Some(RiskStatus::Normal), 1.0, mode, MISSING_GROUP),
+                investable(
+                    true,
+                    Some(RiskStatus::Normal),
+                    1.0,
+                    mode,
+                    MISSING_GROUP,
+                    Some(1e9)
+                ),
                 !mode.grouped()
             );
+            if mode.uses_size() {
+                for bad in [None, Some(0.0), Some(-1.0), Some(f64::NAN)] {
+                    assert!(!investable(
+                        true,
+                        Some(RiskStatus::Normal),
+                        1.0,
+                        mode,
+                        0,
+                        bad
+                    ));
+                }
+            }
         }
     }
 }

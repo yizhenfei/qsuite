@@ -749,11 +749,7 @@ impl GruMineEvalConfig {
             ),
             ((1..=60).contains(&self.ic_horizon), "eval.ic_horizon"),
             (
-                !matches!(universe, UniverseSpec::AllEtf)
-                    || !matches!(
-                        neutralize,
-                        NeutralizeMode::Sector | NeutralizeMode::Industry
-                    ),
+                !matches!(universe, UniverseSpec::AllEtf) || !neutralize.requires_stock_universe(),
                 "eval.neutralize for all-etf",
             ),
         ])?;

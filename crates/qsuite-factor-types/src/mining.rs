@@ -116,10 +116,9 @@ impl MineEvalConfig {
             return Err(LlmError::Config("eval.end_date precedes start_date".into()));
         }
         if eval.universe == UniverseSpec::AllEtf
-            && matches!(
-                eval.neutralize,
-                Some(NeutralizeMode::Sector | NeutralizeMode::Industry)
-            )
+            && eval
+                .neutralize
+                .is_some_and(NeutralizeMode::requires_stock_universe)
         {
             return Err(LlmError::Config("eval.neutralize for all-etf".into()));
         }

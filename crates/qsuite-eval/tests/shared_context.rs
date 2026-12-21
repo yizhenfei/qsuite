@@ -534,3 +534,133 @@ fn index_ranges_require_active_constituents_and_a_valid_benchmark() {
         );
     }
 }
+
+#[test]
+fn size_neutralization_end_to_end_uses_circ_cap_and_keeps_raw_corr_size() {
+    use qsuite_eval::{FingerprintConfig, NeutralizeMode};
+
+    let (_fixture, store) = empty_store();
+    let dates =
+        [19, 20, 21, 24, 25, 26, 27, 28, 31].map(|day| TradeDate::from_ymd(1990, 12, day).unwrap());
+    let index_id: SecurityId = "000300.SH".parse().unwrap();
+    let mut securities = vec![SecurityInfo::index(index_id, "Index", dates[0], None).unwrap()];
+    let mut industries = vec![];
+    let mut share_caps = vec![];
+    let mut bars = vec![];
+    let stock_count = 35u32;
+    let zero_cap_id: SecurityId = "600000.SH".parse().unwrap();
+    for i in 0..stock_count {
+        let id: SecurityId = format!("6000{i:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
+        industries.push(SecurityIndustry {
+            security_id: id,
+            sector: (i % 3).to_string(),
+            industry: (i % 5).to_string(),
+            subindustry: (i % 5).to_string(),
+            in_date: dates[0],
+            out_date: None,
+        });
+        share_caps.push(ShareCapital {
+            security_id: id,
+            change_date: dates[0],
+            total_shares: 100_000_000 + i64::from(i) * 20_000_000,
+            circulating_shares: if i == 0 {
+                0
+            } else {
+                50_000_000 + i64::from(i) * 15_000_000
+            },
+        });
+        for (t, &trade_date) in dates.iter().enumerate() {
+            let price = 10 + (i % 7) + (t as u32 * (i + 3) % 9);
+            bars.push(DailyBar {
+                security_id: id,
+                trade_date,
+                open: price.into(),
+                high: price.into(),
+                low: price.into(),
+                close: price.into(),
+                pre_close: price.into(),
+                volume: 100,
+                amount: (100 * price).into(),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates.to_vec()).unwrap())
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    store.publish_security_info(&securities).unwrap();
+    store.publish_security_industry(&industries).unwrap();
+    store.publish_share_capital(&share_caps).unwrap();
+    let index_bars = dates
+        .into_iter()
+        .map(|date| {
+            let p = Decimal::from(100);
+            IndexDailyBar::new(index_id, date, p, p, p, p, p, 100, p).unwrap()
+        })
+        .collect::<Vec<_>>();
+    store.publish_index_tables(&index_bars, &[]).unwrap();
+    store
+        .publish_market_tables(&[], &[(1990, bars)].into(), true)
+        .unwrap();
+
+    let spec =
+        FactorSpec::parse_toml("[steps]\noutput = 'log1p(to_raw_number(circ_cap))'").unwrap();
+    let checked = check_factor(&spec).unwrap();
+    let fp_cfg = FingerprintConfig::default();
+
+    for mode in [
+        NeutralizeMode::MarketSize,
+        NeutralizeMode::SectorSize,
+        NeutralizeMode::IndustrySize,
+    ] {
+        let mut cfg = EvalConfig::new(dates[3]);
+        cfg.end = Some(dates[8]);
+        cfg.universe = "all-stock".parse().unwrap();
+        cfg.min_list_days = 0;
+        cfg.neutralize = Some(mode);
+        cfg.decay = 3;
+        cfg.truncation = 0.08;
+
+        let report =
+            evaluate_factor_report(&mut DataEngine::new(store.clone()), &spec, &cfg).unwrap();
+        let research = report.research.as_ref().expect("research metrics");
+        assert!(
+            research.corr_size.is_some_and(|c| c > 0.95),
+            "mode={mode} expected raw corr_size > 0.95, got {:?}",
+            research.corr_size
+        );
+        assert!(report.portfolio.avg_pool_count > 0.0);
+
+        let mut engine = DataEngine::new(store.clone());
+        let ctx =
+            EvalContext::prepare(&mut engine, &cfg, checked.warmup_days, FieldSet::new()).unwrap();
+        let zero_col = ctx
+            .securities()
+            .iter()
+            .position(|s| s.security_id == zero_cap_id)
+            .unwrap() as u32;
+        let panel = ctx.extract_neutralized_panel(&spec, &cfg).unwrap();
+        assert!(!panel.dates.is_empty());
+        for day in 0..panel.day_count() {
+            let (cols, values) = panel.row(day);
+            assert!(
+                !cols.contains(&zero_col),
+                "mode={mode} zero circ_cap stock should be excluded"
+            );
+            assert_eq!(cols.len(), (stock_count - 1) as usize);
+            assert!(
+                values.iter().all(|v| v.abs() <= 1e-10),
+                "mode={mode} log1p(circ_cap) residual should be ~0, max={}",
+                values.iter().map(|v| v.abs()).fold(0.0_f64, f64::max)
+            );
+        }
+        let fp = ctx.extract_fingerprint(&spec, &cfg, &fp_cfg).unwrap();
+        assert_eq!(fp.neutralize, mode);
+    }
+}

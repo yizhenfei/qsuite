@@ -1,6 +1,7 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 use crate::{
     EvalConfig, NeutralizeMode, SimTimingSummary,
+    neutralize::CrossSectionNeutralizer,
     timing::dur_us,
     universe::{Observation, Restrictions, Sample},
 };
@@ -68,7 +69,12 @@ impl GroupMeans {
             .and_then(|&(mean, free)| (free > 0).then_some(mean))
     }
 
-    fn demean(&mut self, obs: &Observation<'_>, values: &mut [f64], capped: Option<&[bool]>) {
+    pub(crate) fn demean(
+        &mut self,
+        obs: &Observation<'_>,
+        values: &mut [f64],
+        capped: Option<&[bool]>,
+    ) {
         self.compute(obs, values, capped);
         for &i in &obs.members {
             if capped.is_none_or(|caps| !caps[i]) {
@@ -91,7 +97,7 @@ fn normalize(w: &mut [f64]) {
 fn truncate(
     w: &mut [f64],
     obs: &Observation<'_>,
-    means: &mut GroupMeans,
+    neutralizer: &mut CrossSectionNeutralizer,
     mode: NeutralizeMode,
     tau: f64,
 ) {
@@ -121,7 +127,7 @@ fn truncate(
             break;
         }
         if mode != NeutralizeMode::None {
-            means.demean(obs, w, Some(&capped));
+            neutralizer.project_weights(obs, mode, w, Some(&capped));
         }
         let free_norm = obs
             .members
@@ -302,16 +308,10 @@ fn simulate(sample: &Sample<'_>, c: &EvalConfig, mode: NeutralizeMode) -> Simula
 pub(crate) fn prepare_alpha(
     obs: &Observation<'_>,
     mode: NeutralizeMode,
-    means: &mut GroupMeans,
+    neutralizer: &mut CrossSectionNeutralizer,
     alpha: &mut [f64],
 ) {
-    alpha.fill(0.0);
-    for &i in &obs.members {
-        alpha[i] = obs.signal[i];
-    }
-    if mode != NeutralizeMode::None {
-        means.demean(obs, alpha, None);
-    }
+    neutralizer.neutralize_signal(obs, mode, alpha);
 }
 
 struct IcEvaluator<'a> {
@@ -402,7 +402,7 @@ pub(crate) fn prepare_ic(
     let started = Instant::now();
     let mut evaluator = IcEvaluator::new(c.ic_horizon, forward);
     let n = sample.prices[0].len();
-    let mut means = GroupMeans::default();
+    let mut neutralizer = CrossSectionNeutralizer::default();
     let mut alpha = vec![0.; n];
     let mut returns = vec![0.; n];
     let mut rows = Vec::new();
@@ -419,7 +419,7 @@ pub(crate) fn prepare_ic(
         if t + c.ic_horizon >= sample.prices.len() {
             break;
         }
-        prepare_alpha(obs, mode, &mut means, &mut alpha);
+        prepare_alpha(obs, mode, &mut neutralizer, &mut alpha);
         rows.push(evaluator.rank_period(sample, t, &alpha, &mut returns, quintiles.as_mut()));
         if let (Some(saved), Some(q)) = (&mut buckets, &mut quintiles) {
             q.assign_buckets(obs, &alpha);
@@ -467,7 +467,7 @@ pub(crate) fn simulate_with_timing(
     };
     let mut history = VecDeque::new();
     let mut cum = 0.0;
-    let mut means = GroupMeans::default();
+    let mut neutralizer = CrossSectionNeutralizer::default();
     let mut alpha = vec![0.0; n];
     let mut weights = vec![0.0; n];
     let mut returns = vec![0.0; n];
@@ -475,10 +475,10 @@ pub(crate) fn simulate_with_timing(
     let mut last_group = vec![MISSING_GROUP; n];
     for (o, obs) in sample.observations.iter().enumerate() {
         let stage = Instant::now();
-        prepare_alpha(obs, mode, &mut means, &mut alpha);
+        prepare_alpha(obs, mode, &mut neutralizer, &mut alpha);
         weights.copy_from_slice(&alpha);
         normalize(&mut weights);
-        truncate(&mut weights, obs, &mut means, mode, c.truncation);
+        truncate(&mut weights, obs, &mut neutralizer, mode, c.truncation);
         if c.decay > 1 {
             history.push_front(weights);
             weights = if history.len() > c.decay {
@@ -495,7 +495,7 @@ pub(crate) fn simulate_with_timing(
                 }
             }
             if mode != NeutralizeMode::None {
-                means.demean(obs, &mut weights, None);
+                neutralizer.project_weights(obs, mode, &mut weights, None);
             }
             normalize(&mut weights);
         }
@@ -558,12 +558,12 @@ pub(crate) fn simulate_with_timing(
         }
         let pool_mean =
             obs.members.iter().map(|&i| returns[i]).sum::<f64>() / obs.members.len().max(1) as f64;
-        means.compute(obs, &returns, None);
+        neutralizer.means.compute(obs, &returns, None);
         for i in 0..n {
             if obs.groups[i] != MISSING_GROUP {
                 last_group[i] = obs.groups[i];
             }
-            excess[i] = returns[i] - means.get(last_group[i]).unwrap_or(pool_mean);
+            excess[i] = returns[i] - neutralizer.means.get(last_group[i]).unwrap_or(pool_mean);
         }
         let positive = weights.iter().map(|x| x.max(0.0)).sum::<f64>();
         let cap = if c.truncation > 0.0 {

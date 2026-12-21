@@ -35,7 +35,10 @@ export const sections: { name: string; title: string; fields: Field[] }[] = [
     { key: 'end_date', label: '结束日期（留空至最新）', kind: 'date', optional: true },
     { key: 'universe', label: '股票池', kind: 'select' },
     { key: 'neutralize', label: '中性化方式', kind: 'select', options: {
-      sector: '一级行业', industry: '细分行业', market: '全市场', none: '不中性化',
+      sector: '一级行业', sector_size: '一级行业+市值',
+      industry: '细分行业', industry_size: '细分行业+市值',
+      market: '全市场', market_size: '全市场+市值',
+      none: '不中性化',
     } },
     { key: 'exec_price', label: '成交价格', kind: 'select', options: { open: '次日开盘价', vwap: '日内均价（VWAP）' } },
     integer('min_list_days', '最小上市天数'),

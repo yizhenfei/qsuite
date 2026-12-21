@@ -1,9 +1,10 @@
 use super::{
     BlockKey, ContextLoadTiming, DataEngineError, DataView, ExecPriceMode, FieldBlock, Layout,
-    NeutralizeMode, RawSimCol, RawSimKey, Restrictions, SimContextRequest, dur_us, quotes,
+    RawSimCol, RawSimKey, Restrictions, SimContextRequest, dur_us, quotes,
 };
 use qsuite_core::{SecurityId, TradeStatus};
 use qsuite_factor::{BoolVal, BuiltinField::*, MISSING_GROUP};
+use qsuite_factor_types::eval::NeutralizeGroupLevel;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 #[allow(clippy::too_many_arguments)]
@@ -31,10 +32,10 @@ pub(super) fn build_sim(
     let stage = Instant::now();
     let obs_dates = dates[panel.eval_start_idx..dates.len() - 2].to_vec();
     let obs_groups = (panel.eval_start_idx..dates.len() - 2)
-        .map(|row| match mode {
-            NeutralizeMode::Sector => panel.sector_group.row(row).to_vec(),
-            NeutralizeMode::Industry => panel.industry_group.row(row).to_vec(),
-            _ => vec![MISSING_GROUP; n],
+        .map(|row| match mode.group_level() {
+            NeutralizeGroupLevel::Sector => panel.sector_group.row(row).to_vec(),
+            NeutralizeGroupLevel::Industry => panel.industry_group.row(row).to_vec(),
+            NeutralizeGroupLevel::None => vec![MISSING_GROUP; n],
         })
         .collect();
     let read_industry_us = if mode.grouped() {

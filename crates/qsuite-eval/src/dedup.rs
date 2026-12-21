@@ -6,8 +6,8 @@ pub use rank_panel::DedupRankPanel;
 use crate::{
     EvalConfig, EvalContext, EvalError, NeutralizeMode,
     metrics::{RankCorrelation, RankWorkspace},
+    neutralize::CrossSectionNeutralizer,
     prepare_factor,
-    sim::GroupMeans,
 };
 use qsuite_core::TradeDate;
 use qsuite_data_engine::DataView;
@@ -836,20 +836,10 @@ pub(crate) fn exact_rank_corr_strict(
 fn neutralized_values(
     obs: &crate::universe::Observation<'_>,
     mode: NeutralizeMode,
-    means: &mut GroupMeans,
+    neutralizer: &mut CrossSectionNeutralizer,
     values: &mut Vec<f64>,
 ) {
-    values.clear();
-    if mode == NeutralizeMode::None {
-        values.extend(obs.members.iter().map(|&i| obs.signal[i]));
-    } else {
-        means.compute(obs, obs.signal, None);
-        values.extend(
-            obs.members
-                .iter()
-                .map(|&i| obs.signal[i] - means.get(obs.groups[i]).unwrap()),
-        );
-    }
+    neutralizer.neutralize_values_vec(obs, mode, values);
 }
 
 struct FingerprintRows {
@@ -961,7 +951,7 @@ impl EvalContext<'_> {
         sample: crate::universe::Sample<'_>,
     ) -> NeutralizedPanel {
         let security_count = self.security_count();
-        let mut means = GroupMeans::default();
+        let mut neutralizer = CrossSectionNeutralizer::default();
         let mut values = Vec::new();
         let days = sample.observations.len() - sample.first;
         let mut panel = NeutralizedPanel::empty(Vec::with_capacity(days), security_count, 0.0);
@@ -974,7 +964,7 @@ impl EvalContext<'_> {
             panel.dates.push(obs.date);
             let mask_count = self.observation_mask_count(sample.first + offset).max(1);
             coverage += obs.members.len() as f64 / mask_count as f64;
-            neutralized_values(obs, self.mode(), &mut means, &mut values);
+            neutralized_values(obs, self.mode(), &mut neutralizer, &mut values);
             panel.push_row(obs.members.iter().copied().zip(values.iter().copied()));
         }
         panel.coverage_ratio = (coverage / days.max(1) as f64).clamp(0.0, 1.0);
@@ -990,7 +980,7 @@ impl EvalContext<'_> {
     ) -> Option<DedupRankPanel> {
         let width = self.security_count();
         let mode = self.mode();
-        let mut means = GroupMeans::default();
+        let mut neutralizer = CrossSectionNeutralizer::default();
         let mut members = Vec::with_capacity(width);
         let mut values = Vec::with_capacity(width);
         let mut workspace = RankWorkspace::default();
@@ -1008,7 +998,7 @@ impl EvalContext<'_> {
                 Some(&mut f.data[start..start + width])
             });
             if builder.is_some() || out.is_some() {
-                neutralized_values(&obs, mode, &mut means, &mut values);
+                neutralized_values(&obs, mode, &mut neutralizer, &mut values);
                 let order = workspace.sort(&values);
                 if let Some(builder) = &mut builder {
                     if values.iter().any(|v| v.is_nan()) {

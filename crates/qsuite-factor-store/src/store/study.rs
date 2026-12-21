@@ -172,7 +172,7 @@ fn validate_contract(input: &CreateStudyInput<'_>) -> Result<()> {
             let Ok(mode) = input.neutralize.parse::<NeutralizeMode>() else {
                 return Err(InvalidInput("invalid neutralize".into()));
             };
-            if matches!(universe, UniverseSpec::AllEtf) && mode.grouped() {
+            if matches!(universe, UniverseSpec::AllEtf) && mode.requires_stock_universe() {
                 return Err(InvalidInput("invalid neutralize for all-etf".into()));
             }
             if !matches!(input.exec_price, "open" | "vwap")

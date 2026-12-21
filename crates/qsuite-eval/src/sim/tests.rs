@@ -22,6 +22,7 @@ fn sample<'a>(signals: &'a [Vec<f64>], prices: Vec<Vec<f64>>, groups: &'a [u16])
                 members: (0..n).collect(),
                 signal: s,
                 groups,
+                circ_cap: None,
             })
             .collect(),
         first: 0,
@@ -148,7 +149,7 @@ fn iterative_cap_redistributes_and_decay_reduces_turnover() {
     truncate(
         &mut weights,
         obs,
-        &mut GroupMeans::default(),
+        &mut CrossSectionNeutralizer::default(),
         NeutralizeMode::None,
         0.4,
     );
@@ -252,6 +253,7 @@ fn quintiles_match_sorted_buckets_and_restricted_positions_bitwise() {
             members: (0..width).filter(|i| (i * 7 + t) % width < count).collect(),
             signal: &signal,
             groups: &groups,
+            circ_cap: None,
         };
         state.assign_buckets(&obs, &signal);
         state.update(&mut series, &obs, &limits, &excess, book);
@@ -301,6 +303,7 @@ fn group_means_preserve_member_order_caps_and_empty_groups() {
         members: (0..signal.len()).collect(),
         signal: &signal,
         groups: &groups,
+        circ_cap: None,
     };
     let mut means = GroupMeans::default();
     for capped in [None, Some(caps.as_slice())] {
@@ -464,6 +467,7 @@ fn prepared_ic_preserves_full_simulation_and_coverage_bitwise() {
                 date: dates[t],
                 signal: row,
                 groups: &groups,
+                circ_cap: None,
                 members: (0..N)
                     .filter(|&i| match t {
                         4 => i < 3,

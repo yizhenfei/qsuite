@@ -94,6 +94,15 @@ endpoint = "https://example.invalid/v1"
     assert_eq!(eval.exec_price, ExecPriceMode::Vwap);
     assert_eq!(overridden.budget.max_rounds, 1);
     assert_ne!(cfg.config_hash(), overridden.config_hash());
+
+    let sized = MineConfig::parse_toml(&format!(
+        "{CONFIG}neutralize = 'sector_size'\n[budget]\nmax_rounds = 1",
+    ))
+    .unwrap();
+    assert_eq!(
+        sized.eval.to_eval_config().unwrap().neutralize,
+        Some(NeutralizeMode::SectorSize)
+    );
 }
 
 #[test]
@@ -116,6 +125,9 @@ fn config_rejects_malformed_and_out_of_range_settings() {
         "end_date = '2017-01-01'",
         "end_date = '2018-02-30'",
         "universe = 'all-etf'",
+        "universe = 'all-etf'\nneutralize = 'market_size'",
+        "universe = 'all-etf'\nneutralize = 'sector_size'",
+        "universe = 'all-etf'\nneutralize = 'industry_size'",
         "min_list_days = -1",
         "truncation = 0.6",
         "decay = 61",
