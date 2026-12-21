@@ -79,7 +79,7 @@ pub enum Factor {
     EvalBackfill {
         #[arg(long)]
         segment: i32,
-        #[arg(long, value_parser = ["expr", "lgbm", "gru"])]
+        #[arg(long, value_parser = ["expr", "lgbm", "linear", "gru"])]
         kind: Option<String>,
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
         after: i64,
@@ -102,7 +102,7 @@ pub enum Factor {
         order: Option<String>,
         #[arg(long)]
         segment: Option<i32>,
-        #[arg(long, value_parser = ["expr", "lgbm", "gru"])]
+        #[arg(long, value_parser = ["expr", "lgbm", "linear", "gru"])]
         kind: Option<String>,
         #[arg(long)]
         status: Option<String>,

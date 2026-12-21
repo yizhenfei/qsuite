@@ -91,10 +91,11 @@ impl BacktestSignalKey {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub fn for_lgbm(
+    pub fn for_combine(
         manifest_id: String,
         start_date: TradeDate,
         end_date: TradeDate,
+        model_kind: qsuite_factor_types::combine::CombineModelKind,
         preprocess: FeaturePreprocess,
         sampling: Option<&qsuite_combine::Sampling>,
         signal_ema_halflife: Option<f64>,
@@ -106,7 +107,8 @@ impl BacktestSignalKey {
         model_sha256: &str,
     ) -> Self {
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"lgbm:v4");
+        feed_bytes(&mut h, b"combine:v5");
+        feed_bytes(&mut h, model_kind.to_string().as_bytes());
         feed_json(&mut h, &preprocess);
         if let Some(s) = sampling {
             feed_json(&mut h, s);

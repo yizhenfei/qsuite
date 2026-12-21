@@ -1029,9 +1029,9 @@ impl JobManager {
                             model_blob,
                         }
                     }
-                    FactorKind::Lgbm => {
+                    FactorKind::Lgbm | FactorKind::Linear => {
                         let spec = detail.lgbm_spec.ok_or_else(|| {
-                            JobsError::Invalid("missing LightGBM specification".into())
+                            JobsError::Invalid("missing combine specification".into())
                         })?;
                         let blob = qsuite_storage::blobs::read_blob(
                             &self.layout().blobs_dir(),
@@ -1047,7 +1047,8 @@ impl JobManager {
                             &blob,
                         )
                         .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                        WireBacktestFactorSource::Lgbm {
+                        WireBacktestFactorSource::Combine {
+                            model_kind: spec.combine_config.model_kind(),
                             preprocess: spec.combine_config.preprocess,
                             sampling: spec.combine_config.sampling(),
                             signal_ema_halflife: spec.combine_config.signal_ema_halflife,

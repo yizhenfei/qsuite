@@ -139,12 +139,13 @@ pub(super) enum CostBucket {
     GruExact,
     LgbmFold,
     CombineFoldSeed,
+    CombineLinearFold,
 }
 
 impl From<ComputeKind> for CostBucket {
     fn from(kind: ComputeKind) -> Self {
         match kind {
-            ComputeKind::EvalLgbm => Self::LgbmFold,
+            ComputeKind::EvalCombine => Self::LgbmFold,
             ComputeKind::RunCombine => Self::CombineFoldSeed,
             _ => Self::Kind(kind),
         }
@@ -159,6 +160,15 @@ impl From<&ComputeRequest> for CostBucket {
                 GruEvalTask::Screen { .. } => Self::GruScreen,
                 GruEvalTask::Exact { .. } | GruEvalTask::CorrMatrix { .. } => Self::GruExact,
             },
+            ComputeRequest::RunCombine(r) if r.combine_config.is_linear() => {
+                Self::CombineLinearFold
+            }
+            ComputeRequest::RunCombineShard(r) if r.combine_config.is_linear() => {
+                Self::CombineLinearFold
+            }
+            ComputeRequest::RunCryptoCombine(r) if r.combine_config.is_linear() => {
+                Self::CombineLinearFold
+            }
             _ => request.kind().into(),
         }
     }
@@ -172,8 +182,9 @@ impl CostBucket {
             Self::GruEvaluate => "EvalGru.Evaluate".into(),
             Self::GruScreen => "EvalGru.Screen".into(),
             Self::GruExact => "EvalGru.Exact".into(),
-            Self::LgbmFold => "EvalLgbm.Fold".into(),
+            Self::LgbmFold => "EvalCombine.Fold".into(),
             Self::CombineFoldSeed => "RunCombine.FoldSeed".into(),
+            Self::CombineLinearFold => "RunCombineLinear.Fold".into(),
         }
     }
     fn cold(self) -> (&'static str, f64) {
@@ -181,8 +192,9 @@ impl CostBucket {
             Self::Kind(kind) => cold(kind),
             Self::GruPrepare | Self::GruEvaluate => cold(ComputeKind::EvalGru),
             Self::GruScreen | Self::GruExact => cold(ComputeKind::ExactDedup),
-            Self::LgbmFold => ("fold", cold(ComputeKind::EvalLgbm).1),
+            Self::LgbmFold => ("fold", cold(ComputeKind::EvalCombine).1),
             Self::CombineFoldSeed => ("fold_seed", 15.),
+            Self::CombineLinearFold => ("fold", 1.),
         }
     }
 }
@@ -196,7 +208,7 @@ fn cold(kind: ComputeKind) -> (&'static str, f64) {
         EvalGru => ("segment", 5.),
         PrepareCombine | FinalizeCombine => ("request", 1.),
         RunCombine | RunCryptoCombine => ("fold_seed", 15.),
-        EvalSingleFactor | EvalLgbm | EvalCryptoFactor => ("segment", 3.),
+        EvalSingleFactor | EvalCombine | EvalCryptoFactor => ("segment", 3.),
         ExactDedup | CurateScreen => ("comparison", 0.001),
         EvalCandidates | EvalSeeds => ("factor", 0.5),
         ComputeFingerprints | RefreshFingerprints | CurateInspect => ("factor", 0.2),
@@ -910,7 +922,7 @@ impl ComputeScheduler {
                             | ComputeKind::RunCombine
                             | ComputeKind::RunBacktest
                             | ComputeKind::EvalSingleFactor
-                            | ComputeKind::EvalLgbm
+                            | ComputeKind::EvalCombine
                             | ComputeKind::EvalGru
                     ) {
                         f.max_parallelism = f.max_parallelism.saturating_sub(parallelism_delta);
@@ -943,7 +955,7 @@ impl ComputeScheduler {
                             | ComputeKind::RunCombine
                             | ComputeKind::RunBacktest
                             | ComputeKind::EvalSingleFactor
-                            | ComputeKind::EvalLgbm
+                            | ComputeKind::EvalCombine
                             | ComputeKind::EvalGru
                     ) {
                         f.max_parallelism = f.max_parallelism.saturating_sub(1);

@@ -111,15 +111,16 @@ function ImportanceTable({ study, notify, spec, modelId, modelSelector, metrics,
       <input type="search" aria-label="搜索入模特征" placeholder="搜索 ID 或公式因子名称" value={search}
         onChange={(e) => { setSearch(e.target.value); setPage(0); }} />
       <select aria-label="特征排序" value={sort} onChange={(e) => { setSort(e.target.value); setPage(0); }}>
-        <option value="gain_share">按 Gain 贡献占比降序</option><option value="split_share">按 Split 分裂次数占比降序</option>
+        <option value="gain_share">{spec.combine_config.linear ? '按平均 |权重| 占比降序' : '按 Gain 贡献占比降序'}</option>
+        {!spec.combine_config.linear && <option value="split_share">按 Split 分裂次数占比降序</option>}
         <option value="stability">按跨折有效率降序</option><option value="ir">按单因子 IR 降序</option>
         <option value="turnover">按双边换手降序</option>
       </select>
     </div>
     <div className="surface table-scroll">
       <table className="data-table factor-table compact">
-        <thead><tr>{canCombine && <th />}<th>ID</th><th>入模公式因子</th><th>跨折平均 Gain 占比</th>
-          <th className="numeric">Split 占比</th><th className="numeric">跨折有效折数</th><th className="numeric">单因子 IR</th>
+        <thead><tr>{canCombine && <th />}<th>ID</th><th>入模公式因子</th><th>{spec.combine_config.linear ? '平均 |权重| 占比' : '跨折平均 Gain 占比'}</th>
+          <th className="numeric">{spec.combine_config.linear ? '平均权重 ± 标准差' : 'Split 占比'}</th><th className="numeric">跨折有效折数</th><th className="numeric">单因子 IR</th>
           <th className="numeric">双边换手</th></tr></thead>
         <tbody>{visible.slice(page * 20, page * 20 + 20).map((r) => {
           const id = r.id;
@@ -129,9 +130,11 @@ function ImportanceTable({ study, notify, spec, modelId, modelSelector, metrics,
             <td className="numeric mono muted">{id != null ? `#${id}` : '—'}</td>
             <td className="factor-name">{id == null ? r.name :
               <button className="text-button mono" onClick={() => inspect(id)}>{r.name}</button>}</td>
-            <td><div className="combine-gain mono"><span className={`factor-bar ${r.gain_share < 0.005 ? 'amber' : 'blue'}`}>
+            <td><div className="combine-gain mono"><span className={`factor-bar ${r.gain_share < 0.005 ? 'amber' : spec.combine_config.linear ? 'green' : 'blue'}`}>
               <span style={{ width: `${Math.min(100, (r.gain_share / maxGain) * 100)}%` }} /></span>{percent(r.gain_share)}</div></td>
-            <td className="numeric mono">{percent(r.split_share)}</td>
+            {spec.combine_config.linear
+              ? <td className="numeric mono">{r.mean_coef != null ? `${r.mean_coef >= 0 ? '+' : ''}${metric(r.mean_coef, 4)} ± ${metric(r.coef_std, 4)}` : '—'}</td>
+              : <td className="numeric mono">{percent(r.split_share)}</td>}
             <td className="numeric mono">{stability(r) == null ? '—' : `${r.active_folds} / ${r.total_folds} 折`}</td>
             <td className="numeric mono">{metric(r.ir)}</td>
             <td className="numeric mono">{percent(r.turnover)}</td>
@@ -146,7 +149,13 @@ function ImportanceTable({ study, notify, spec, modelId, modelSelector, metrics,
 
 export default function CombineImportanceView({ study, targetModelId, notify, onMutated, ...props }:
   CombineViewProps & { targetModelId?: number }) {
-  const models = useQuery(useCallback((signal: AbortSignal) => loadFactors(study.id, 'lgbm', signal), [study.id]));
+  const models = useQuery(useCallback(async (signal: AbortSignal) => {
+    const [lgbm, linear] = await Promise.all([
+      loadFactors(study.id, 'lgbm', signal),
+      loadFactors(study.id, 'linear', signal),
+    ]);
+    return [...lgbm, ...linear].sort((a, b) => (b.eval?.ir ?? -Infinity) - (a.eval?.ir ?? -Infinity));
+  }, [study.id]));
   const formulas = useQuery(useCallback(async (signal: AbortSignal) =>
     new Map((await loadFactors(study.id, 'expr', signal)).map((r) => [
       r.factor.id, { ir: r.eval?.ir, turnover: r.eval?.two_sided_turnover },
