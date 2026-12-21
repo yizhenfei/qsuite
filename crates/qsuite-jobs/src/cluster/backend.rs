@@ -540,6 +540,7 @@ impl Dispatch {
         error: ProtoError,
         stats: ChunkExecStats,
         release_lease: bool,
+        timed_out: bool,
     ) -> Result<(), ProtoError> {
         let mut s = self.cluster.scheduler.lock().unwrap();
         if !s.settle(&a, stats, false, release_lease) {
@@ -583,7 +584,7 @@ impl Dispatch {
             let bumped = a.memory.saturating_mul(5).div_ceil(4);
             c.min_memory_mb = c.min_memory_mb.max(bumped);
         }
-        if c.memory_retry || matches!(error, ProtoError::TooLarge) {
+        if c.memory_retry || timed_out || matches!(error, ProtoError::TooLarge) {
             let mid = batch.input.split_point(&c.range);
             let try_larger = c.memory_retry && c.failures == 1 && mid.is_some() && {
                 let local = self.cluster.local_enabled();
@@ -659,6 +660,7 @@ impl Dispatch {
                     ProtoError::Storage("worker chunk timeout".into()),
                     Default::default(),
                     false,
+                    true,
                 );
             }
             Ok(Err(_)) => {
@@ -667,6 +669,7 @@ impl Dispatch {
                     ProtoError::Storage("worker disconnected".into()),
                     Default::default(),
                     true,
+                    false,
                 );
             }
             Ok(Ok(reply)) => reply,
@@ -674,7 +677,7 @@ impl Dispatch {
         accounting.add(stats);
         let response = match response {
             Ok(o) => o,
-            Err(e) => return self.retry(a, wire_error(e), stats, true),
+            Err(e) => return self.retry(a, wire_error(e), stats, true, false),
         };
         self.context()?;
         input.validate(a.chunk.range.clone(), &response)?;
@@ -867,6 +870,7 @@ impl Dispatch {
                     &mut accounting,
                 )?;
             }
+            accounting.flush();
             while let Some((end, worker, bytes, response)) = output.remove(&delivered) {
                 if end <= delivered || end > input.len() {
                     return Err(ProtoError::Invalid("invalid chunk range"));
@@ -1060,6 +1064,7 @@ impl Dispatch {
                     item_errors.insert(idx, err);
                 }
             }
+            accounting.flush();
             while progress_tasks.try_join_next().is_some() {}
 
             loop {
