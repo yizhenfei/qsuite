@@ -62,6 +62,34 @@ fn curve(db: &Connection, id: i64) -> Result<Vec<qsuite_factor_types::backtest::
         .query_map([id], equity_from_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
+fn json_num_expr(path: &str) -> String {
+    format!(
+        "CASE WHEN typeof(json_extract(r.metrics_json, '{path}')) IN ('integer', 'real') \
+         THEN json_extract(r.metrics_json, '{path}') ELSE NULL END"
+    )
+}
+
+fn order_by_sql(sort: BacktestRunSort, order: SortOrder) -> String {
+    let dir = match order {
+        SortOrder::Asc => "ASC",
+        SortOrder::Desc => "DESC",
+    };
+    let expr = match sort {
+        BacktestRunSort::Id => return format!("r.id {dir}"),
+        BacktestRunSort::CreatedAt => return format!("r.created_at {dir}, r.id DESC"),
+        BacktestRunSort::AnnualizedReturn => json_num_expr("$.annualized_return"),
+        BacktestRunSort::AnnualizedExcessReturn => json_num_expr("$.annualized_excess_return"),
+        BacktestRunSort::SharpeRatio => json_num_expr("$.sharpe_ratio"),
+        BacktestRunSort::SortinoRatio => json_num_expr("$.sortino_ratio"),
+        BacktestRunSort::MaxDrawdown => json_num_expr("$.max_drawdown"),
+        BacktestRunSort::CalmarRatio => json_num_expr("$.calmar_ratio"),
+        BacktestRunSort::AnnualizedTurnover => json_num_expr("$.annualized_turnover"),
+        BacktestRunSort::TotalFills => json_num_expr("$.total_fills"),
+        BacktestRunSort::TotalFundingPnl => "CAST(r.total_funding_pnl AS REAL)".to_owned(),
+    };
+    format!("CASE WHEN ({expr}) IS NULL THEN 1 ELSE 0 END ASC, ({expr}) {dir}, r.id DESC")
+}
+
 impl BacktestStore {
     pub fn list_runs_page_in_study(
         &self,
@@ -72,35 +100,94 @@ impl BacktestStore {
         limit: usize,
         offset: usize,
     ) -> Result<BacktestRunPage> {
+        self.list_runs_page_in_study_with_options(
+            study,
+            max,
+            &BacktestRunListQuery {
+                segment,
+                strategy_id: None,
+                query,
+                sort: BacktestRunSort::Id,
+                order: SortOrder::Desc,
+                limit,
+                offset,
+            },
+        )
+    }
+
+    pub fn list_runs_page_in_study_with_options(
+        &self,
+        study: i64,
+        max: i32,
+        opts: &BacktestRunListQuery<'_>,
+    ) -> Result<BacktestRunPage> {
         let conn = self.pool.read();
         let tx = conn.unchecked_transaction()?;
         let filter = "FROM backtest_runs r
              WHERE r.study_id=?1
              AND r.segment_seq<=?2
              AND (?3 IS NULL OR r.segment_seq=?3)
-             AND (instr(lower(r.name), lower(?4))>0 OR instr(lower(r.strategy_name), lower(?4))>0)";
-        let search = query.unwrap_or_default().trim();
+             AND (?4 IS NULL OR r.strategy_id=?4)
+             AND (?5='' OR instr(lower(coalesce(r.name, '')), lower(?5))>0
+                 OR instr(lower(r.strategy_name), lower(?5))>0
+                 OR instr(lower(r.factor_bindings_json), lower(?5))>0
+                 OR instr(lower(r.params_json), lower(?5))>0
+                 OR instr(CAST(r.id AS TEXT), ?5)>0)";
+        let search = opts.query.unwrap_or_default().trim();
         let total = tx.query_row(
             &format!("SELECT count(*) {filter}"),
-            params![study, max, segment, search],
+            params![study, max, opts.segment, opts.strategy_id, search],
             |r| r.get(0),
         )?;
+        let order_sql = order_by_sql(opts.sort, opts.order);
         let rows = tx
             .prepare(&format!(
-                "SELECT r.*, {RUN_TASK_SUBQUERY} {filter} ORDER BY r.id DESC LIMIT ?5 OFFSET ?6"
+                "SELECT r.*, {RUN_TASK_SUBQUERY} {filter} ORDER BY {order_sql} LIMIT ?6 OFFSET ?7"
             ))?
-            .query_map(params![study, max, segment, search, limit, offset], |r| {
-                Ok((
-                    BacktestRunSummary::from_row(r)?,
-                    r.get::<_, Option<i64>>("resolved_task_id")?,
-                ))
-            })?
+            .query_map(
+                params![
+                    study,
+                    max,
+                    opts.segment,
+                    opts.strategy_id,
+                    search,
+                    opts.limit,
+                    opts.offset
+                ],
+                |r| {
+                    Ok((
+                        BacktestRunSummary::from_row(r)?,
+                        r.get::<_, Option<i64>>("resolved_task_id")?,
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let items = rows
             .into_iter()
             .map(|(summary, resolved)| decode_summary_pair(summary, resolved))
             .collect::<Result<Vec<_>>>()?;
-        Ok(BacktestRunPage { items, total })
+        let strategies = tx
+            .prepare(
+                "SELECT DISTINCT r.strategy_id, r.strategy_name
+                 FROM backtest_runs r
+                 WHERE r.study_id=?1
+                   AND r.segment_seq<=?2
+                   AND (?3 IS NULL OR r.segment_seq=?3)
+                   AND r.strategy_id IS NOT NULL
+                 ORDER BY r.strategy_name ASC, r.strategy_id ASC",
+            )?
+            .query_map(params![study, max, opts.segment], |r| {
+                Ok(BacktestRunStrategyOption {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(BacktestRunPage {
+            items,
+            total,
+            strategies,
+        })
     }
 
     pub fn get_run_summary_in_study(

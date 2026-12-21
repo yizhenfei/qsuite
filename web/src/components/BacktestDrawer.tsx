@@ -1,48 +1,53 @@
 import { useCallback, useState } from 'react';
 import { api } from '../api/client';
-import type { BacktestMetrics, BacktestRunDetail } from '../api/types';
+import type { BacktestMetrics, BacktestRunDetail, BacktestRunSummary } from '../api/types';
 import { Dialog, Empty, ErrorText, Pagination, useQuery } from './ui';
 import { usePageSearch } from './usePageSearch';
-import { display, formatNum, formatPct, metrics, strategyLabel, totalFeesValue } from './backtest';
+import { backtestMetricTone, formatInt, formatMoney, formatNum, formatPct, strategyLabel, totalFeesValue } from './backtest';
 import { barIntervalLabel, liquidityRoleLabel } from './crypto';
 import BacktestChart from './BacktestChart';
 
-function namedMetric(label: string) {
-  return metrics.find(m => m.label === label)!;
-}
+type KpiCard = {
+  label: string;
+  value: string;
+  sub?: string;
+  tone?: string;
+  span?: boolean;
+};
 
 function Performance({ detail }: { detail: BacktestRunDetail }) {
   const r = detail.summary;
   const m = r.metrics;
-  const metric = (label: string) => display(m, namedMetric(label));
-  const cards: [string, ...string[]][] = r.market === 'crypto' ? [
-    ['总收益 / 年化收益', metric('总收益'), metric('年化收益')],
-    ['夏普 / 索提诺', metric('夏普比率'), formatNum(m.sortino_ratio)],
-    ['卡玛 / 最大回撤', metric('卡玛比率'), metric('最大回撤')],
-    ['计价币种 / 周期', r.quote_currency ?? 'USDT', barIntervalLabel(r.bar_interval)],
-    ['最大杠杆 / 强平次数', `${r.max_leverage ?? '1'}x`, String(r.liquidation_count ?? 0)],
-    ['累计资金费 (USDT)', r.total_funding_pnl ?? '0'],
-    ['手续费 / 滑点 (USDT)', m.total_commission, m.total_slippage_cost],
-    ['成交笔数 / 拒单笔数', String(m.total_fills), String(m.reject_stats.total_rejected)],
-    ['胜率 / 盈亏比', formatPct(m.trade_win_rate), formatNum(m.profit_loss_ratio)],
+  const ddDates = m.max_drawdown_peak_date && m.max_drawdown_trough_date
+    ? `${m.max_drawdown_peak_date.slice(2)} → ${m.max_drawdown_trough_date.slice(2)} · ${m.max_drawdown_recovery_date ? `修复 ${m.max_drawdown_recovery_date.slice(2)}` : '未修复'}`
+    : '—';
+
+  const cards: KpiCard[] = r.market === 'crypto' ? [
+    { label: '年化收益', value: formatPct(m.annualized_return), sub: `累计 ${formatPct(m.total_return)}`, tone: backtestMetricTone('ret', m.annualized_return) },
+    { label: '夏普比率', value: formatNum(m.sharpe_ratio), sub: `索提诺 ${formatNum(m.sortino_ratio)} · 卡玛 ${formatNum(m.calmar_ratio)}`, tone: backtestMetricTone('sharpe', m.sharpe_ratio) },
+    { label: '胜率 / 盈亏比', value: `${formatPct(m.trade_win_rate)} / ${formatNum(m.profit_loss_ratio)}`, sub: `${r.quote_currency ?? 'USDT'} · ${barIntervalLabel(r.bar_interval)}` },
+    { label: '最大回撤', value: formatPct(m.max_drawdown), sub: ddDates, tone: backtestMetricTone('dd', m.max_drawdown) },
+    { label: '累计资金费 (USDT)', value: formatMoney(r.total_funding_pnl ?? '0'), sub: `杠杆 ${r.max_leverage ?? '1'}x · 强平 ${r.liquidation_count ?? 0} 次`, tone: backtestMetricTone('ret', Number(r.total_funding_pnl ?? 0)) },
+    { label: '手续费 / 滑点 (USDT)', value: formatMoney(m.total_commission), sub: `滑点 ${formatMoney(m.total_slippage_cost)} · 成交 ${formatInt(m.total_fills)} 笔` },
   ] : [
-    ['总收益 / 年化收益', metric('总收益'), metric('年化收益')],
-    ['基准总收益 / 年化', formatPct(m.benchmark_total_return), formatPct(m.benchmark_annualized_return)],
-    ['累计超额 / 年化超额', formatPct(m.excess_return), metric('年化超额')],
-    ['夏普 / 信息比率', metric('夏普比率'), metric('信息比率')],
-    ['索提诺 / 卡玛', formatNum(m.sortino_ratio), metric('卡玛比率')],
-    ['日胜率 / 盈亏比', metric('日胜率'), formatNum(m.profit_loss_ratio)],
-    ['年化双边换手 / 成交笔数', metric('年化双边换手'), String(m.total_fills)],
-    ['总交易税费 / 拒单笔数', totalFeesValue(m).toFixed(2), String(m.reject_stats.total_rejected)],
-    ['最大回撤', metric('最大回撤')],
-    ['回撤峰值日', m.max_drawdown_peak_date ?? '—'],
-    ['回撤谷值日', m.max_drawdown_trough_date ?? '—'],
-    ['回撤修复日', m.max_drawdown_recovery_date ?? '未修复'],
+    { label: '年化收益', value: formatPct(m.annualized_return), sub: `累计 ${formatPct(m.total_return)}`, tone: backtestMetricTone('ret', m.annualized_return) },
+    { label: '年化超额', value: formatPct(m.annualized_excess_return), sub: `基准 ${formatPct(m.benchmark_annualized_return)}`, tone: backtestMetricTone('ret', m.annualized_excess_return) },
+    { label: '夏普比率', value: formatNum(m.sharpe_ratio), sub: `索提诺 ${formatNum(m.sortino_ratio)} · 信息 ${formatNum(m.information_ratio)}`, tone: backtestMetricTone('sharpe', m.sharpe_ratio) },
+    { label: '最大回撤', value: formatPct(m.max_drawdown), sub: ddDates, tone: backtestMetricTone('dd', m.max_drawdown) },
+    { label: '年化换手', value: m.annualized_turnover == null ? '—' : `${(m.annualized_turnover * 100).toFixed(0)}%`, sub: `成交 ${formatInt(m.total_fills)} 笔 · 日胜率 ${formatPct(m.daily_win_rate)}` },
+    { label: '总交易税费', value: formatMoney(totalFeesValue(m)), sub: `拒单 ${formatInt(m.reject_stats.total_rejected)} 笔 · 卡玛 ${formatNum(m.calmar_ratio)}` },
   ];
+
   return <>
-    <div className="factor-grid">{cards.map(([label, ...values]) =>
-      <dl key={label} className="surface factor-card"><dt className="muted">{label}</dt>
-        <dd className="mono">{values.join(' / ')}</dd></dl>)}</div>
+    <div className="backtest-kpi-grid">
+      {cards.map((c) => (
+        <dl key={c.label} className={`surface factor-card${c.span ? ' kpi-span-2' : ''}`}>
+          <dt className="muted">{c.label}</dt>
+          <dd className={`mono kpi-value ${c.tone ?? ''}`}>{c.value}</dd>
+          {c.sub && <div className="muted metric-sub truncate" title={c.sub}>{c.sub}</div>}
+        </dl>
+      ))}
+    </div>
     <BacktestChart items={[detail]} />
   </>;
 }
@@ -54,13 +59,13 @@ function Years({ yearly }: Pick<BacktestMetrics, 'yearly'>) {
         <th key={label} className="numeric">{label}</th>)}</tr></thead>
       <tbody>{yearly.map(y => <tr key={y.year} className="mono">
         <td className="numeric">{y.year}</td>
-        <td className="numeric">{y.trading_days}</td>
-        <td className="numeric">{formatPct(y.total_return)}</td>
-        <td className="numeric">{formatPct(y.benchmark_total_return)}</td>
-        <td className="numeric">{formatPct(y.excess_return)}</td>
-        <td className="numeric">{formatPct(y.max_drawdown)}</td>
-        <td className="numeric">{formatNum(y.sharpe_ratio)}</td>
-        <td className="numeric">{y.total_fills}</td>
+        <td className="numeric muted">{y.trading_days}</td>
+        <td className={`numeric ${backtestMetricTone('ret', y.total_return)}`}>{formatPct(y.total_return)}</td>
+        <td className="numeric muted">{formatPct(y.benchmark_total_return)}</td>
+        <td className={`numeric ${backtestMetricTone('ret', y.excess_return)}`}>{formatPct(y.excess_return)}</td>
+        <td className={`numeric ${backtestMetricTone('dd', y.max_drawdown)}`}>{formatPct(y.max_drawdown)}</td>
+        <td className={`numeric ${backtestMetricTone('sharpe', y.sharpe_ratio)}`}>{formatNum(y.sharpe_ratio)}</td>
+        <td className="numeric muted">{formatInt(y.total_fills)}</td>
       </tr>)}</tbody>
     </table>
     {!yearly.length && <Empty>暂无年度数据</Empty>}
@@ -121,7 +126,23 @@ function Trades({ studyId, run, isCrypto }: { studyId: number; run: number; isCr
   </>;
 }
 
-export default function BacktestDrawer({ studyId, run, close }: { studyId: number; run: number; close: () => void }) {
+export default function BacktestDrawer({
+  studyId,
+  run,
+  close,
+  canSubmit = false,
+  onClone,
+  selected = false,
+  onToggleCompare,
+}: {
+  studyId: number;
+  run: number;
+  close: () => void;
+  canSubmit?: boolean;
+  onClone?: (summary: BacktestRunSummary) => void;
+  selected?: boolean;
+  onToggleCompare?: (id: number) => void;
+}) {
   const [tab, setTab] = useState(0);
   const { data: detail, error, retry } = useQuery(useCallback((signal: AbortSignal) =>
     api.studyBacktest(studyId, run, signal), [studyId, run]));
@@ -129,10 +150,24 @@ export default function BacktestDrawer({ studyId, run, close }: { studyId: numbe
   return <Dialog drawer title={'回测 #' + run + '　' + (r?.name || (r ? strategyLabel(r, detail?.build_seq) : ''))} onClose={close}>
     <ErrorText message={error} retry={retry} />
     {detail && r && <>
-      <div className="drawer-toolbar"><div className="drawer-tabs work-tabs">
-        {['绩效与净值', '年度表现', '成交明细 (' + detail.trade_count + ')', '策略源码与配置'].map((label, i) =>
-          <button type="button" key={label} aria-pressed={tab === i} onClick={() => setTab(i)}>{label}</button>)}
-      </div></div>
+      <div className="drawer-toolbar">
+        <div className="drawer-tabs work-tabs">
+          {['绩效与净值', '年度表现', '成交明细 (' + formatInt(detail.trade_count) + ')', '策略源码与配置'].map((label, i) =>
+            <button type="button" key={label} aria-pressed={tab === i} onClick={() => setTab(i)}>{label}</button>)}
+        </div>
+        {(canSubmit && onClone) || onToggleCompare ? (
+          <div className="drawer-head-actions">
+            {canSubmit && onClone && (
+              <button type="button" className="button" onClick={() => onClone(r)}>复用配置重跑</button>
+            )}
+            {onToggleCompare && (
+              <button type="button" className="button" onClick={() => onToggleCompare(r.id)}>
+                {selected ? '移出对比' : '加入对比'}
+              </button>
+            )}
+          </div>
+        ) : null}
+      </div>
       <div className="drawer-body factor-drawer">
         {tab === 0 && <Performance detail={detail} />}
         {tab === 1 && <Years yearly={r.metrics.yearly} />}

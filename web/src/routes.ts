@@ -20,6 +20,7 @@ const studySubviews = [
   'combine-jobs',
   'combine-models',
   'combine-importance',
+  'backtest-jobs',
   'backtest-runs',
   'backtest-compare',
   'audit',

@@ -48,6 +48,20 @@ test('parseRoute handles study subviews, legacy aliases, and invalid IDs', () =>
     jobTab: 'running',
     factorTab: 'all',
   });
+  assert.deepEqual(parseRoute('/studies/15/backtest-jobs'), {
+    view: 'study',
+    studyId: 15,
+    subview: 'backtest-jobs',
+    jobTab: 'running',
+    factorTab: 'all',
+  });
+  assert.deepEqual(parseRoute('/studies/15/backtest-runs'), {
+    view: 'study',
+    studyId: 15,
+    subview: 'backtest-runs',
+    jobTab: 'running',
+    factorTab: 'all',
+  });
   assert.deepEqual(parseRoute('/studies/0'), { view: 'studies', status: 'active' });
   assert.deepEqual(parseRoute('/studies/-3'), { view: 'studies', status: 'active' });
   assert.deepEqual(parseRoute('/strategies/abc'), { view: 'strategies', status: 'all' });

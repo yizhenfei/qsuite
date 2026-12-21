@@ -47,8 +47,9 @@ const curationVerdicts: Record<CurationVerdict, { label: string; tone: string }>
 export const factorName = (name: string | null) => name || '(未命名)';
 export const metric = (value: number | null | undefined, digits = 2) => value == null ? '—' : value.toFixed(digits);
 export const percent = (value: number | null | undefined) => value == null ? '—' : `${metric(value * 100)}%`;
-export const irTone = (value: number | null | undefined) => value == null ? 'muted' : value >= 1.5 ? 'green' : '';
-export const returnTone = (value: number | null | undefined) => value == null ? 'muted' : value > 0 ? 'green' : '';
+export const irTone = (value: number | null | undefined) => value == null ? 'muted' : value >= 1.5 ? 'blue' : '';
+export const returnTone = (value: number | null | undefined) => value == null ? 'muted' : value > 0 ? 'red' : value < 0 ? 'green' : '';
+export const drawdownTone = (value: number | null | undefined) => value == null ? 'muted' : 'green';
 
 const countLabel = new Intl.NumberFormat('zh-CN');
 const dateRange = (start: string | null, end: string | null) => start && end ? `${start} – ${end}` : '—';
@@ -299,8 +300,8 @@ function Quantiles({ data }: { data: QuantileSummary | null }) {
           {data.buckets.map((bucket) => <li key={bucket.label}>
             <span className="mono">{bucket.label}</span>
             <FactorBar share={max ? Math.abs(bucket.ann_excess_return ?? 0) / max : 0}
-              tone={bucket.ann_excess_return < 0 ? 'red' : 'green'} />
-            <span className={`mono numeric ${bucket.ann_excess_return < 0 ? 'red' : returnTone(bucket.ann_excess_return)}`}>
+              tone={bucket.ann_excess_return < 0 ? 'green' : 'red'} />
+            <span className={`mono numeric ${returnTone(bucket.ann_excess_return)}`}>
               {percent(bucket.ann_excess_return)}
             </span>
             <span className={`mono numeric ${irTone(bucket.ir)}`}>IR {metric(bucket.ir)}</span>
@@ -412,7 +413,7 @@ function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
         ['Fitness', <span className="mono">{metric(selected.fitness)}</span>],
         ['RankIC / IR', <span className="mono">{metric(selected.rank_ic_mean, 4)} / {metric(selected.rank_ic_ir)}</span>],
         ['年化超额收益', <span className={`mono ${returnTone(selected.ann_excess_return)}`}>{percent(selected.ann_excess_return)}</span>],
-        ['最大回撤', <span className="mono red">{percent(selected.max_drawdown)}</span>],
+        ['最大回撤', <span className={`mono ${drawdownTone(selected.max_drawdown)}`}>{percent(selected.max_drawdown)}</span>],
         ['Calmar', <span className="mono">{metric(selected.calmar)}</span>],
         ['双边换手', <span className="mono">{percent(selected.two_sided_turnover)}</span>],
         ['单调性 / 胜率', <span className="mono">{metric(selected.monotonicity_corr)} / {percent(selected.win_days_ratio)}</span>],
@@ -435,7 +436,7 @@ function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
               <td className="numeric mono">{row.year}</td><td className="numeric mono">{row.trading_days}</td>
               <td className={`numeric mono ${returnTone(row.ann_excess_return)}`}>{percent(row.ann_excess_return)}</td>
               <td className={`numeric mono ${irTone(row.ir)}`}>{metric(row.ir)}</td>
-              <td className="numeric mono">{metric(row.fitness)}</td><td className="numeric mono red">{percent(row.max_drawdown)}</td>
+              <td className="numeric mono">{metric(row.fitness)}</td><td className={`numeric mono ${drawdownTone(row.max_drawdown)}`}>{percent(row.max_drawdown)}</td>
               <td className="numeric mono">{percent(row.two_sided_turnover)}</td>
             </tr>)}</tbody>
           </table>

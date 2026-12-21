@@ -35,7 +35,7 @@ function Comparison({ study, items }: { study: StudyRecord; items: BacktestCompa
             const hasDiff = new Set(finite).size > 1;
             const best = hasDiff ? Math.max(...finite) : NaN;
             return <tr key={m.label}><th>{m.label}</th>{runs.map((r, i) =>
-              <td key={r.id} className={hasDiff && scores[i] === best ? 'mono green' : 'mono'}>{display(r.metrics, m)}</td>)}</tr>;
+              <td key={r.id} className={hasDiff && scores[i] === best ? 'mono blue' : 'mono'}>{display(r.metrics, m)}</td>)}</tr>;
           })}
         </tbody>
       </table>

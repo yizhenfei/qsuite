@@ -48,7 +48,7 @@ function layout(items: BacktestCompareItem[], benchmark: boolean, excess: boolea
     let peak = 1;
     const nav = curve.map(p => ({ x: indices.get(p.date)!, y: p.nav / baseNav }));
     add(name, color, nav);
-    add(multi ? name + ' 回撤' : '回撤', multi ? color : 'var(--red)', curve.map((p, j) => {
+    add(multi ? name + ' 回撤' : '回撤', multi ? color : 'var(--green)', curve.map((p, j) => {
       peak = Math.max(peak, nav[j].y);
       const dd = Number.isFinite(p.drawdown) ? -Math.abs(p.drawdown) : nav[j].y / peak - 1;
       return { x: nav[j].x, y: dd };
@@ -56,7 +56,7 @@ function layout(items: BacktestCompareItem[], benchmark: boolean, excess: boolea
     const base = curve.flatMap((p, j) => p.benchmark > 0 ? [{ x: nav[j].x, y: p.benchmark }] : []);
     if (!base.length) return;
     if (benchmark && !i) add('基准', 'var(--muted)', base, false, true);
-    if (excess && !multi) add('超额', 'var(--green)', curve.flatMap((p, j) => p.benchmark > 0 ?
+    if (excess && !multi) add('超额', 'var(--red)', curve.flatMap((p, j) => p.benchmark > 0 ?
       [{ x: nav[j].x, y: nav[j].y / p.benchmark }] : []));
   });
   if (min === max) { min -= 0.01; max += 0.01; }
@@ -103,7 +103,10 @@ export default function BacktestChart({ items }: { items: BacktestCompareItem[] 
       </g>)}
       <path d="M60 218H784 M60 286H784" stroke="var(--border)" />
       <text y="222">0%</text><text y="290">{(depth * 100).toFixed(1)}%</text>
-      <text x="60" y="310">{dates[0]}</text><text x="784" textAnchor="end" y="310">{dates.at(-1)}</text>
+      {(dates.length >= 4
+        ? [0, Math.floor(dates.length / 3), Math.floor((dates.length * 2) / 3), dates.length - 1]
+        : [0, dates.length - 1]
+      ).map((i, idx, arr) => <text key={i} x={x(i)} y="310" textAnchor={idx === 0 ? 'start' : idx === arr.length - 1 ? 'end' : 'middle'}>{dates[i]}</text>)}
       {lines.map(s => <g key={s.name}>
         {s.underwater && items.length === 1 && <path fill={s.color} opacity=".16"
           d={s.path + ' L' + x(s.points.at(-1)!.x) + ',218 L' + x(s.points[0].x) + ',218Z'} />}

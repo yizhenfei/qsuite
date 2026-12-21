@@ -199,10 +199,83 @@ pub struct BacktestCompareItem {
     pub equity_curve: Vec<DailyEquityRow>,
     pub build_seq: Option<i64>,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacktestRunStrategyOption {
+    pub id: i64,
+    pub name: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacktestRunSort {
+    #[default]
+    Id,
+    CreatedAt,
+    AnnualizedReturn,
+    AnnualizedExcessReturn,
+    SharpeRatio,
+    SortinoRatio,
+    MaxDrawdown,
+    CalmarRatio,
+    AnnualizedTurnover,
+    TotalFills,
+    TotalFundingPnl,
+}
+impl std::str::FromStr for BacktestRunSort {
+    type Err = crate::BacktestStoreError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "id" => Ok(Self::Id),
+            "created_at" => Ok(Self::CreatedAt),
+            "annualized_return" => Ok(Self::AnnualizedReturn),
+            "annualized_excess_return" => Ok(Self::AnnualizedExcessReturn),
+            "sharpe_ratio" => Ok(Self::SharpeRatio),
+            "sortino_ratio" => Ok(Self::SortinoRatio),
+            "max_drawdown" => Ok(Self::MaxDrawdown),
+            "calmar_ratio" => Ok(Self::CalmarRatio),
+            "annualized_turnover" => Ok(Self::AnnualizedTurnover),
+            "total_fills" => Ok(Self::TotalFills),
+            "total_funding_pnl" => Ok(Self::TotalFundingPnl),
+            other => Err(crate::BacktestStoreError::InvalidInput(format!(
+                "unknown backtest run sort: {other}"
+            ))),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    Asc,
+    #[default]
+    Desc,
+}
+impl std::str::FromStr for SortOrder {
+    type Err = crate::BacktestStoreError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "asc" => Ok(Self::Asc),
+            "desc" => Ok(Self::Desc),
+            other => Err(crate::BacktestStoreError::InvalidInput(format!(
+                "unknown sort order: {other}"
+            ))),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub struct BacktestRunListQuery<'a> {
+    pub segment: Option<i32>,
+    pub strategy_id: Option<i64>,
+    pub query: Option<&'a str>,
+    pub sort: BacktestRunSort,
+    pub order: SortOrder,
+    pub limit: usize,
+    pub offset: usize,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRunPage {
     pub items: Vec<BacktestRunSummary>,
     pub total: usize,
+    #[serde(default)]
+    pub strategies: Vec<BacktestRunStrategyOption>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestTradePage {
@@ -269,6 +342,8 @@ pub struct BacktestTaskRecord {
     #[serde(default)]
     pub stage: Option<String>,
     #[serde(default)]
+    pub wait_reason: Option<String>,
+    #[serde(default)]
     pub progress_done: Option<i64>,
     #[serde(default)]
     pub progress_total: Option<i64>,
@@ -278,6 +353,39 @@ pub struct BacktestTaskRecord {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub updated_at: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacktestTaskTab {
+    Running,
+    Queued,
+    Ended,
+}
+impl std::str::FromStr for BacktestTaskTab {
+    type Err = crate::BacktestStoreError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "running" => Ok(Self::Running),
+            "queued" => Ok(Self::Queued),
+            "ended" => Ok(Self::Ended),
+            other => Err(crate::BacktestStoreError::InvalidInput(format!(
+                "unknown backtest task tab: {other}"
+            ))),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BacktestTaskStatusCounts {
+    pub total: usize,
+    pub running: usize,
+    pub queued: usize,
+    pub ended: usize,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestTaskPage {
+    pub items: Vec<BacktestTaskRecord>,
+    pub total: usize,
+    pub counts: BacktestTaskStatusCounts,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacktestTaskSummary {

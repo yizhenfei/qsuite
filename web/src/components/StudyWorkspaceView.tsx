@@ -17,6 +17,7 @@ import type { StudyCombineRunRecord } from '../api/types';
 import { useStudyLabels } from './studyLabels';
 import FactorsView from './FactorsView';
 import StudySeedsView, { isActiveSyncRun } from './StudySeedsView';
+import StudyBacktestJobsView from './StudyBacktestJobsView';
 import StudyBacktestsView from './StudyBacktestsView';
 import StudyBacktestCompareView from './StudyBacktestCompareView';
 
@@ -327,7 +328,8 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
       <ErrorText message={query.error} retry={query.retry} />
       {view === 'overview' ? <Overview detail={detail} canSync={canSync} syncBusy={syncBusy}
         hasActiveSync={Boolean(activeSyncRun)} onSync={() => void startSync(true)} onVoid={() => setAction('voided')} />
-        : view === 'backtest-runs' ? <StudyBacktestsView key={current.seq} study={study} openLibrary={openLibrary} onCompare={onCompare} />
+        : view === 'backtest-jobs' ? <StudyBacktestJobsView key={current.seq} study={study} openLibrary={openLibrary} notify={notify} />
+        : view === 'backtest-runs' ? <StudyBacktestsView key={current.seq} study={study} openLibrary={openLibrary} onCompare={onCompare} onSubmittedTask={() => onSubviewChange('backtest-jobs')} notify={notify} />
         : view === 'backtest-compare' ? <StudyBacktestCompareView study={study} compareIds={route.compareIds} />
         : view === 'screening-seeds' ? <StudySeedsView
           study={study} runs={seedRuns} loading={seedQuery.loading} error={seedQuery.error} onRetryQuery={seedQuery.retry}

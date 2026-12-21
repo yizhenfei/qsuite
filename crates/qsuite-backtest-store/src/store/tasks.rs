@@ -19,6 +19,7 @@ const SELECT: &str = "SELECT
     END AS status,
     tk.error_message,
     tk.stage AS task_stage,
+    CASE WHEN tk.status IN ('queued', 'running', 'pausing', 'paused', 'cancelling') THEN tk.wait_reason ELSE NULL END AS task_wait_reason,
     tk.progress_done AS task_progress_done,
     tk.progress_total AS task_progress_total,
     tk.created_at, tk.started_at, tk.finished_at, tk.updated_at,
@@ -50,6 +51,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<BacktestTaskRecord> {
         run_id: r.get("run_id")?,
         error_message: r.get("error_message")?,
         stage: r.get("task_stage")?,
+        wait_reason: r.get("task_wait_reason")?,
         progress_done: r.get("task_progress_done")?,
         progress_total: r.get("task_progress_total")?,
         timing: optional_json_column(r, "run_timing_json")?,
@@ -325,6 +327,94 @@ impl BacktestStore {
             ))?
             .query_map(params![study, max, segment, limit], row)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_backtest_tasks_page_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        segment: Option<i32>,
+        tab: Option<BacktestTaskTab>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<BacktestTaskPage> {
+        let search = query.unwrap_or_default().trim();
+        let status_expr = "CASE tk.status
+                WHEN 'pausing' THEN 'running'
+                WHEN 'paused' THEN 'running'
+                WHEN 'cancelling' THEN 'running'
+                ELSE tk.status
+            END";
+        let base_where = "FROM backtest_tasks t
+             INNER JOIN tasks tk ON tk.task_id = t.task_id
+             JOIN strategies s ON s.id = t.strategy_id
+             WHERE t.study_id = ?1
+               AND tk.kind = 'backtest'
+               AND tk.study_id = t.study_id
+               AND t.segment_seq <= ?2
+               AND (?3 IS NULL OR t.segment_seq = ?3)
+               AND (?4 = ''
+                    OR instr(lower(coalesce(t.name, '')), lower(?4)) > 0
+                    OR instr(lower(s.name), lower(?4)) > 0
+                    OR instr(lower(t.request_json), lower(?4)) > 0
+                    OR instr(CAST(t.task_id AS TEXT), ?4) > 0)";
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
+        let counts = tx.query_row(
+            &format!(
+                "SELECT
+                    count(*),
+                    coalesce(sum(CASE WHEN ({status_expr}) = 'running' THEN 1 ELSE 0 END), 0),
+                    coalesce(sum(CASE WHEN ({status_expr}) = 'queued' THEN 1 ELSE 0 END), 0),
+                    coalesce(sum(CASE WHEN ({status_expr}) IN ('completed', 'failed', 'cancelled') THEN 1 ELSE 0 END), 0)
+                 {base_where}"
+            ),
+            params![study, max, segment, search],
+            |r| {
+                Ok(BacktestTaskStatusCounts {
+                    total: r.get(0)?,
+                    running: r.get(1)?,
+                    queued: r.get(2)?,
+                    ended: r.get(3)?,
+                })
+            },
+        )?;
+        let (total, tab_clause) = match tab {
+            None => (counts.total, ""),
+            Some(BacktestTaskTab::Running) => (counts.running, "AND ({status_expr}) = 'running'"),
+            Some(BacktestTaskTab::Queued) => (counts.queued, "AND ({status_expr}) = 'queued'"),
+            Some(BacktestTaskTab::Ended) => (
+                counts.ended,
+                "AND ({status_expr}) IN ('completed', 'failed', 'cancelled')",
+            ),
+        };
+        let tab_sql = tab_clause.replace("{status_expr}", status_expr);
+        let items = tx
+            .prepare(&format!(
+                "{SELECT}
+                 WHERE t.study_id = ?1
+                   AND tk.kind = 'backtest'
+                   AND tk.study_id = t.study_id
+                   AND t.segment_seq <= ?2
+                   AND (?3 IS NULL OR t.segment_seq = ?3)
+                   AND (?4 = ''
+                        OR instr(lower(coalesce(t.name, '')), lower(?4)) > 0
+                        OR instr(lower(s.name), lower(?4)) > 0
+                        OR instr(lower(t.request_json), lower(?4)) > 0
+                        OR instr(CAST(t.task_id AS TEXT), ?4) > 0)
+                   {tab_sql}
+                 ORDER BY t.task_id DESC
+                 LIMIT ?5 OFFSET ?6"
+            ))?
+            .query_map(params![study, max, segment, search, limit, offset], row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(BacktestTaskPage {
+            items,
+            total,
+            counts,
+        })
     }
 
     pub fn list_backtest_task_summaries_in_study(

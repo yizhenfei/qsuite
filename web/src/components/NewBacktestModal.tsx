@@ -1,11 +1,17 @@
 import { useCallback, useState } from 'react';
 import { api } from '../api/client';
-import type { BacktestFactorBinding, FactorKind, MarketDomain, StrategyBuildSummary, StudyRecord } from '../api/types';
+import type { BacktestFactorBinding, BacktestRunSummary, FactorKind, MarketDomain, StrategyBuildSummary, StudyRecord } from '../api/types';
 import { dateLabel, Dialog, Empty, ErrorText, errorMessage, Pagination, useQuery } from './ui';
 import { FactorKindPill } from './FactorDrawer';
 import { usePageSearch } from './usePageSearch';
 
-type Props = { study: StudyRecord; onClose: () => void; onSubmitted: () => void; openLibrary: () => void };
+type Props = {
+  study: StudyRecord;
+  initialRun?: BacktestRunSummary;
+  onClose: () => void;
+  onSubmitted: () => void;
+  openLibrary: () => void;
+};
 
 function Picker({ studyId, market, choose, openLibrary }: {
   studyId?: number; market?: MarketDomain; choose: (id: number, name: string | null, kind?: FactorKind) => void; openLibrary: () => void;
@@ -50,14 +56,20 @@ function Picker({ studyId, market, choose, openLibrary }: {
 }
 
 export default function NewBacktestModal(props: Props) {
-  const [id, setId] = useState(0);
-  const [picking, setPicking] = useState(true);
-  const [buildId, setBuildId] = useState(0);
+  const initial = props.initialRun;
+  const [id, setId] = useState(initial?.strategy_id ?? 0);
+  const [picking, setPicking] = useState(!initial?.strategy_id);
+  const [buildId, setBuildId] = useState(initial?.strategy_build_id ?? 0);
   const [busy, setBusy] = useState(false);
   const { data, error, retry } = useQuery(useCallback((signal: AbortSignal) => api.strategy(id, signal), [id]), { enabled: !!id });
   const build = data?.builds.find(b => b.id === buildId) ?? data?.latest_build;
-  return <Dialog wide title="发起回测" busy={busy} onClose={props.onClose}>
+  return <Dialog wide title={initial ? '复用配置发起回测' : '发起回测'} busy={busy} onClose={props.onClose}>
     <div className="dialog-body form-stack">
+      {initial && (
+        <div className="muted">
+          已从 <span className="mono">#{initial.id}</span> {initial.name || initial.strategy_name} 预填策略构建、因子槽位、参数与交易成本
+        </div>
+      )}
       <div className="toolbar">
         <strong>{data?.strategy.name ?? '选择策略'}</strong>
         {!!id && <button className="text-button" disabled={busy} onClick={() => setPicking(!picking)}>{picking ? '收起' : '更换策略'}</button>}
@@ -70,7 +82,14 @@ export default function NewBacktestModal(props: Props) {
             {b.id === data.latest_build?.id ? '最新构建' : '构建'} v{b.build_seq} · {dateLabel(b.created_at)}
           </option>)}
         </select>
-        <RunForm key={build.id} {...props} build={build} busy={busy} setBusy={setBusy} />
+        <RunForm
+          key={`${build.id}-${initial?.id ?? 0}`}
+          {...props}
+          build={build}
+          initialRun={initial && build.strategy_id === initial.strategy_id ? initial : undefined}
+          busy={busy}
+          setBusy={setBusy}
+        />
       </>}
     </div>
   </Dialog>;
@@ -93,18 +112,62 @@ const cryptoCosts = [
   ['slippage_bps', '滑点（基点）', '0'],
 ] as const;
 
-function RunForm({ study, openLibrary, build, onSubmitted, busy, setBusy }: Props & {
+function initialSlots(build: StrategyBuildSummary, initial?: BacktestRunSummary) {
+  const bySlot = new Map((initial?.factor_bindings ?? []).map(b => [b.slot, b]));
+  const base = build.factor_slots.map(s => {
+    const binding = bySlot.get(s.slot);
+    if (binding) bySlot.delete(s.slot);
+    return { ...s, binding };
+  });
+  const extras = Array.from(bySlot.values()).map(binding => ({
+    slot: binding.slot,
+    required: true,
+    description: '',
+    binding,
+  }));
+  return [...base, ...extras];
+}
+
+function initialParams(build: StrategyBuildSummary, initial?: BacktestRunSummary) {
+  const overrides = new Map(Object.entries(initial?.params ?? {}));
+  const base = build.param_specs.map(p => {
+    const val = overrides.get(p.key);
+    if (val !== undefined) overrides.delete(p.key);
+    return val !== undefined ? { ...p, default_value: val } : p;
+  });
+  const extras = Array.from(overrides.entries()).map(([key, default_value]) => ({
+    key,
+    default_value,
+    description: '',
+  }));
+  return [...base, ...extras];
+}
+
+function configDefault(key: string, fallback: string, initial?: BacktestRunSummary): string {
+  const val = initial?.config?.[key];
+  if (val === undefined || val === null || val === '') return fallback;
+  return String(val);
+}
+
+function RunForm({ study, openLibrary, build, initialRun, onSubmitted, busy, setBusy }: Props & {
   build: StrategyBuildSummary; busy: boolean; setBusy: (busy: boolean) => void;
 }) {
   const isCrypto = study.market === 'crypto';
   const segment = study.segments.find(s => s.seq === study.current_segment_seq)!;
-  const [slots, setSlots] = useState<(typeof build.factor_slots[number] & { binding?: BacktestFactorBinding })[]>(build.factor_slots);
+  const [slots, setSlots] = useState<(typeof build.factor_slots[number] & { binding?: BacktestFactorBinding })[]>(() => initialSlots(build, initialRun));
   const [picker, setPicker] = useState<number>();
-  const [params, setParams] = useState(build.param_specs);
+  const [params, setParams] = useState(() => initialParams(build, initialRun));
   const [error, setError] = useState('');
-  const [start, setStart] = useState('');
-  const [end, setEnd] = useState('');
-  const [intrabar1m, setIntrabar1m] = useState(false);
+  const [start, setStart] = useState(() => {
+    if (!initialRun?.start_date || initialRun.segment_seq !== segment.seq) return '';
+    return initialRun.start_date > segment.start_date ? initialRun.start_date : '';
+  });
+  const [end, setEnd] = useState(() => {
+    if (!initialRun?.end_date || initialRun.segment_seq !== segment.seq || !segment.end_date) return '';
+    return initialRun.end_date < segment.end_date ? initialRun.end_date : '';
+  });
+  const [intrabar1m, setIntrabar1m] = useState(() => Boolean(initialRun?.config?.intrabar_1m));
+  const defaultName = initialRun ? `${initialRun.name || initialRun.strategy_name}_copy` : '';
 
   return <form className="form-stack" onSubmit={async e => {
     e.preventDefault();
@@ -131,7 +194,7 @@ function RunForm({ study, openLibrary, build, onSubmitted, busy, setBusy }: Prop
       onSubmitted();
     } catch (cause) { setError(errorMessage(cause)); setBusy(false); }
   }}>
-    <label>回测名称<input name="name" placeholder="选填" /></label>
+    <label>回测名称<input name="name" defaultValue={defaultName} placeholder="选填" /></label>
     <div className="label-row"><strong>挂载因子</strong>
       <button type="button" className="text-button" onClick={() => setSlots([...slots, { slot: '', required: true, description: '' }])}>添加槽位</button>
     </div>
@@ -154,7 +217,7 @@ function RunForm({ study, openLibrary, build, onSubmitted, busy, setBusy }: Prop
       </div>;
     })}
     <div className="label-row"><strong>策略参数</strong>
-      <button className="text-button" type="button" onClick={() => setParams([...params,
+      <button type="button" className="text-button" onClick={() => setParams([...params,
         { key: '', default_value: '', description: '' }])}>+ 添加自定义参数</button>
     </div>
     {params.map((p, i) => {
@@ -169,7 +232,7 @@ function RunForm({ study, openLibrary, build, onSubmitted, busy, setBusy }: Prop
     })}
     <details><summary>{isCrypto ? '保证金、费率与撮合设置' : '交易制度与成本设置'}</summary>
       <div className="field-grid three">
-          {(isCrypto ? cryptoCosts : costs).map(([key, label, value]) => <label key={key}>{label}<input required name={key} defaultValue={value}
+          {(isCrypto ? cryptoCosts : costs).map(([key, label, value]) => <label key={key}>{label}<input required name={key} defaultValue={configDefault(key, value, initialRun)}
             onInvalid={e => e.currentTarget.closest('details')?.setAttribute('open', '')} /></label>)}
         {isCrypto && <label><input type="checkbox" checked={intrabar1m} onChange={e => setIntrabar1m(e.target.checked)} /> 启用 1 分钟线盘中回放</label>}
         <label>开始日期<input type="date" min={segment.start_date} max={end || segment.end_date || undefined}
