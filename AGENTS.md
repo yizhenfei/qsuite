@@ -29,6 +29,10 @@
   - **事务库零路径与大对象 CAS 分离**：SQLite 仅承载可变结构化真源与小体积配置，严禁在表中持久化宿主机路径列或在库旁散落隐藏状态文件；跨平台不可变大体积二进制资产（如多折/多种子模型权重）统一走内容寻址（CAS `sha256`）独立存储与增量去重热备，防止塞入单库引发多副本 `VACUUM INTO` 热备的 `N` 倍磁盘与 I/O 膨胀。
   - **逻辑版本锚点与平台编译缓存解耦**：业务构建版本仅锚定跨平台无关的源码与契约哈希，绝不绑定特定 OS、CPU 架构或工具链产出的二进制哈希；可由库内源码快速离线重建的平台/ABI 耦合产物归入按 ABI 隔离的缓存目录并在未命中时自动透明补编，确保跨平台恢复与框架升级零人工重编、不污染版本号。
   - **常驻文件 GC 闭环、原地升级与大库在线巡检**：常驻服务自身日志默认仅走 `stderr`（仅显式配置日志目录时落盘），凡落盘非数据库文件均须具备滚动、压缩或引用计数/超期 GC 闭环，严禁预建无读写的空壳目录；存储布局演进须在服务启动阶段按“前置校验写新盘 → 单事务提交 → 提交后清旧目录”自动原地完成；针对数十 GB 级活跃 WAL 库的校验巡检必须直接走 WAL 只读事务，禁止整库拷贝静态文件快照。
+- **多市场（`cn_a` / `crypto`）控制面分流与边界防呆原则**：
+  - **先分流市场再解析市场专属类型**：共用控制面入口须在调用 A 股专用解析/模板函数（如 `segment_template` 解析 `UniverseSpec`/`SecurityId`）之前先按 `market` 分流，禁止让加密标的落入 A 股解析路径。
+  - **跨市场参数零静默忽略且校验先于锁冲突**：请求体含跨市场覆盖项时，须先于 `mining-range` / `holdout_audit` 等业务锁（`Conflict`）执行跨市场互斥校验并返回 `Invalid`（明确列出不支持的字段名）；CLI 经 `compact(json!(...))` 发送可选浮点参数时优先使用 `Option<serde_json::Number>`，防止 `NaN`/`inf` 序列化为 `null` 后被静默丢弃。
+  - **日内加密区间纯日期 `end_date` 采用闭区间语义**：解析 `YYYY-MM-DD` 纯日期起止边界时，`start` 取当日 `00:00:00.000Z`，`end` 取当日 `23:59:59.999Z`（次日 `00:00:00Z - 1ms`），RFC3339 精确时间戳保持原值，并显式校验 `start_time_ms <= end_time_ms`。
 
 ## 开发流程
 
@@ -36,13 +40,13 @@
 - **先设计对齐、再动手实现**：澄清需求后，在编写正式实现代码前，必须先将方案呈现给用户审阅并获得明确确认，禁止未经对齐直接开写代码：
   - 涉及 **UI / 前端界面** 的需求，先给出可预览的界面原型供用户确认；
   - 涉及 **后台 / 引擎 / CLI** 的需求，先产出设计文档（及必要的用户手册）供用户审阅确认。
-- **发布模型（Always-Shippable `main`）**：见 [docs/design/release-model.md](docs/design/release-model.md)。所有变更（含修复与特性）均在独立特性分支 / `git worktree` 中开发，通过 GitHub PR（统一 `Create a merge commit` + Required Checks + Up-to-date）合入 `main`，本地不直接 `git push origin main`。
+- **发布模型（Always-Shippable `main`）**：见 [docs/design/release-model.md](docs/design/release-model.md)。所有变更（含修复与特性）均在独立特性分支 / `git worktree`（新建前先 `git fetch origin` 并基于 `origin/main` 切出）中开发，通过 GitHub PR（统一 `Create a merge commit` + Required Checks + Up-to-date）合入 `main`，本地不直接 `git push origin main`。
 - **确认提交后自主闭环 PR 合入**：用户确认提交或合入当前需求后，Agent 无需再就推送分支、创建 PR、修复 CI 或执行合入逐项请示，直接推送特性分支并创建 GitHub PR，持续跟进 Required Checks、Up-to-date 基线同步、冲突及审计反馈；若出现 CI 失败、静态守卫/测试报错、合并冲突或版本号碰撞等合入问题，主动修正并重新推送直至全绿，随后按统一策略（`gh pr merge --merge`）完成合入。推送与合入仅触发 CI 流水线，不自动执行生产部署；仅当涉及需求/口径变更、破坏性方案取舍或外部权限阻塞时才暂停找用户确认。
 - 首次检出仓库后执行 `./scripts/install-hooks.sh` 启用 `.githooks/`（`pre-commit` 秒级防呆与增量校验，`pre-push` 拦截直推 `main` 并运行 `./scripts/qa-check.sh static`）。
 - 在独立 `git worktree` 中如需基于真实行情或数据库进行开发调试，通过 `scripts/init-dev-home.sh` 初始化本地隔离沙盒（`./.dev-home/` 与 `./qsuited.toml`；新行情接入加 `--writable-market` 或 `--empty-market`），禁止直接读写本机生产配置（如 `~/.config/qsuite/prod.toml`）与生产库。
 - PR 合入 `main` 后的本地同步与收尾按 worktree 归属区分处理（统一先将本地 `main` 快进同步至最新 `origin/main`）：
   - **会话托管 worktree**（位于 `~/.gemini/antigravity/worktrees/` 下，与当前对话环境绑定）：**保留 worktree 目录**不自动删除，将当前 worktree 快进/重置至最新 `main`（若期间另建了已合并的临时特性分支则顺手清理该分支名），以便在同一会话中无缝继续后续开发；仅在用户明确要求销毁当前工作区，或后续通过归档会话 GC 回收时再移除。
-  - **独立临时 worktree**（手动或脚本创建的非会话绑定目录）：合并校验通过且确认工作区干净后，立即自动清理该分支及对应 `git worktree`，无需再次向用户确认。
+  - **独立临时 worktree**（手动或脚本创建的非会话绑定目录）：合并校验通过且确认工作区干净后，立即自动清理该分支及对应 `git worktree`（若使用 `gh pr merge --delete-branch`，需先确认 worktree 目录仍存在再执行 `git worktree remove`，避免重复删除报 exit `128`），无需再次向用户确认。
 
 ## 协作与开发分工
 
