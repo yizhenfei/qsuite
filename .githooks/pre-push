@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(git rev-parse --show-toplevel)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 pushed_any=0
@@ -23,5 +23,10 @@ if (( pushed_any == 0 )); then
 fi
 
 if [[ -x "$ROOT/scripts/qa-check.sh" ]]; then
-    "$ROOT/scripts/qa-check.sh" static
+    (
+        while IFS= read -r git_var; do
+            [[ -n "$git_var" ]] && unset "$git_var"
+        done < <(git rev-parse --local-env-vars)
+        "$ROOT/scripts/qa-check.sh" static
+    )
 fi

@@ -88,7 +88,12 @@ if (( ${#rs_files[@]} > 0 )) && command -v rustfmt >/dev/null 2>&1; then
 fi
 
 if (( check_shell == 1 )) && [[ -x "$ROOT/scripts/qa-check.sh" ]]; then
-    "$ROOT/scripts/qa-check.sh" shell
+    (
+        while IFS= read -r git_var; do
+            [[ -n "$git_var" ]] && unset "$git_var"
+        done < <(git rev-parse --local-env-vars)
+        "$ROOT/scripts/qa-check.sh" shell
+    )
 fi
 
 if (( ${#py_files[@]} > 0 )); then

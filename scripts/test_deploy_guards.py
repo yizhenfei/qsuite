@@ -14,6 +14,10 @@ SCRIPTS = Path(__file__).resolve().parent
 HELPER = SCRIPTS / "deploy_prod_helper.py"
 
 
+def _clean_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 class DeployGuardsTest(unittest.TestCase):
     def run_bash(self, source: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         # Use a file so BASH_SOURCE resolves exactly as it does in the real entry point.
@@ -96,39 +100,41 @@ class DeployGuardsTest(unittest.TestCase):
                 self.assertIn(marker, proc.stderr)
 
     def test_first_parent_check_rejects_merged_branch_intermediate_commit(self) -> None:
+        env = _clean_git_env()
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
-            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, env=env)
 
             (repo / "a.txt").write_text("base\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True, env=env)
 
-            subprocess.run(["git", "-C", str(repo), "checkout", "-qb", "feat"], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-qb", "feat"], check=True, env=env)
             (repo / "b.txt").write_text("mid\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", "b.txt"], check=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "mid"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "b.txt"], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "mid"], check=True, env=env)
             mid_sha = subprocess.check_output(
-                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, env=env
             ).strip()
 
-            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "main"], check=True)
-            subprocess.run(["git", "-C", str(repo), "merge", "-q", "--no-ff", "feat", "-m", "merge feat"], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "main"], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "merge", "-q", "--no-ff", "feat", "-m", "merge feat"], check=True, env=env)
             merge_sha = subprocess.check_output(
-                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, env=env
             ).strip()
 
             # Sanity: intermediate commit IS an ancestor, so merge-base --is-ancestor alone is unsafe.
             is_anc = subprocess.run(
                 ["git", "-C", str(repo), "merge-base", "--is-ancestor", mid_sha, "main"],
                 check=False,
+                env=env,
             )
             self.assertEqual(is_anc.returncode, 0)
 
             fp_lines = subprocess.check_output(
-                ["git", "-C", str(repo), "rev-list", "--first-parent", "main"], text=True
+                ["git", "-C", str(repo), "rev-list", "--first-parent", "main"], text=True, env=env
             ).splitlines()
             self.assertIn(merge_sha, fp_lines)
             self.assertNotIn(mid_sha, fp_lines)
