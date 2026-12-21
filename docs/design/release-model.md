@@ -270,6 +270,10 @@ flowchart LR
    - 失败的发布尝试同样可记录 `result: "failed"`（不覆盖上一条成功基线）。
    - 新增只读子命令 `scripts/deploy-prod.sh --status`：输出生产当前运行 `build_id`/`short_sha`、相对 `origin/main` 落后的 PR 数（`--first-parent` 计数）、最近 5 条台账记录，以及当前版本是否支持免备份快速回滚。
 
+7. **发布成功后同步本机（DevBox）`qsuite` CLI**：
+   - 仅在 `deploy` 路径完成健康冒烟并写入 `release-history.jsonl`（`result: "succeeded"`）**之后**，自动在本机执行 `cargo install --locked --force --path bins/qsuite`（确保 CLI 编译失败不会污染线上成功台账；`--rollback`、`--build-only`、`--status` 与幂等早退路径不触发）。
+   - 支持显式传入 `--skip-local-cli` 跳过；若本机未检测到 `cargo`，仅输出告警并正常退出。
+
 ### 5.3 回滚状态机与安全边界（`--rollback`）
 
 ```mermaid

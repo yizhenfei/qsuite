@@ -570,6 +570,136 @@ git() {
             self.assertTrue(actual_doc["has_migration"])
             self.assertEqual(actual_doc["result"], "succeeded")
 
+    def test_install_local_cli_behavior(self) -> None:
+        script = SCRIPTS / "deploy-prod.sh"
+        help_proc = subprocess.run(
+            ["/bin/bash", str(script), "--help"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertIn("--skip-local-cli", help_proc.stdout)
+
+        source = script.read_text(encoding="utf-8")
+        marker_start = "install_local_cli() {"
+        marker_end = "\n}\n\n# =============================================================================\n# 模式 1: --status（只读）"
+        self.assertIn(marker_start, source)
+        self.assertIn(marker_end, source)
+        func_source = source[
+            source.index(marker_start) : source.index(marker_end) + len("\n}")
+        ]
+
+        # Static wiring assertions: only called after successful deploy ledger append, never in rollback.
+        rollback_block = source.split("# 模式 2: --rollback", 1)[1].split(
+            "# 模式 3: 标准构建 / 生产发布", 1
+        )[0]
+        self.assertNotIn("install_local_cli", rollback_block)
+        succeeded_marker = (
+            'append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" '
+            '"${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" '
+            '"${CI_VERIFIED}" "succeeded"'
+        )
+        self.assertIn(succeeded_marker, source)
+        after_ledger = source.split(succeeded_marker, 1)[1]
+        self.assertIn("\n  install_local_cli\n", after_ledger)
+        call_lines = [
+            line.strip()
+            for line in source.splitlines()
+            if line.strip() == "install_local_cli"
+        ]
+        self.assertEqual(call_lines, ["install_local_cli"])
+
+        base_harness = (
+            "set -euo pipefail\n"
+            'log() { printf "%s\\n" "$*"; }\n'
+            'fail() { printf "ERROR: %s\\n" "$*" >&2; exit 1; }\n'
+            'REPO_ROOT="$FAKE_REPO_ROOT"\n'
+            'BUILD_SHA="abc123456789"\n'
+            + func_source
+            + "\ninstall_local_cli\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_repo = tmp_path / "repo"
+            empty_bin = tmp_path / "empty-bin"
+            empty_bin.mkdir()
+            ok_bin = tmp_path / "ok-bin"
+            ok_bin.mkdir()
+            fail_bin = tmp_path / "fail-bin"
+            fail_bin.mkdir()
+
+            ok_cargo = ok_bin / "cargo"
+            ok_cargo.write_text(
+                '#!/bin/bash\nprintf "cargo_args:%s\\n" "$*"\n', encoding="utf-8"
+            )
+            ok_cargo.chmod(0o755)
+            fake_qsuite = ok_bin / "qsuite"
+            fake_qsuite.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_qsuite.chmod(0o755)
+
+            fail_cargo = fail_bin / "cargo"
+            fail_cargo.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+            fail_cargo.chmod(0o755)
+
+            # 1. SKIP_LOCAL_CLI=1 skips cargo entirely.
+            skipped = self.run_bash(
+                base_harness,
+                {
+                    "SKIP_LOCAL_CLI": "1",
+                    "FAKE_REPO_ROOT": str(fake_repo),
+                    "PATH": str(fail_bin),
+                },
+            )
+            self.assertEqual(skipped.returncode, 0, skipped.stderr)
+            self.assertIn("--skip-local-cli", skipped.stdout)
+            self.assertNotIn("cargo_args:", skipped.stdout)
+
+            # 2. cargo succeeds with expected locked+force+path arguments.
+            installed = self.run_bash(
+                base_harness,
+                {
+                    "SKIP_LOCAL_CLI": "0",
+                    "FAKE_REPO_ROOT": str(fake_repo),
+                    "PATH": str(ok_bin),
+                },
+            )
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertIn(
+                f"cargo_args:install --locked --force --path {fake_repo}/bins/qsuite",
+                installed.stdout,
+            )
+            self.assertIn(f"本机 qsuite CLI 更新完成: {fake_qsuite}", installed.stdout)
+
+            # 3. cargo fails after prod deploy already succeeded.
+            failed = self.run_bash(
+                base_harness,
+                {
+                    "SKIP_LOCAL_CLI": "0",
+                    "FAKE_REPO_ROOT": str(fake_repo),
+                    "PATH": str(fail_bin),
+                },
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("生产部署已成功", failed.stderr)
+            self.assertIn(
+                "cargo install --locked --force --path bins/qsuite", failed.stderr
+            )
+
+            # 4. cargo missing from PATH warns and succeeds.
+            missing = self.run_bash(
+                base_harness,
+                {
+                    "SKIP_LOCAL_CLI": "0",
+                    "FAKE_REPO_ROOT": str(fake_repo),
+                    "PATH": str(empty_bin),
+                },
+            )
+            self.assertEqual(missing.returncode, 0, missing.stderr)
+            self.assertIn("WARN: 未检测到本机 cargo", missing.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
