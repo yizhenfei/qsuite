@@ -1232,6 +1232,49 @@ impl JobManager {
                 ),
             });
         }
+        let at_final_active = detail.study.status == StudyStatus::Active
+            && detail
+                .study
+                .segment(detail.study.current_segment_seq + 1)
+                .is_none();
+        if at_final_active {
+            if active_bt > 0 {
+                detail
+                    .complete_warnings
+                    .push(qsuite_factor_store::AdvanceWarning {
+                        code: "active_backtest_tasks".into(),
+                        message: format!(
+                            "当前课题仍有 {active_bt} 个运行或排队中的样本外回测任务，确认完成课题后将自动取消。"
+                        ),
+                    });
+            }
+            if let (Some(bt_seq), Some(holdout_seq)) = (
+                detail.study.phase_segment_seq(PhaseKind::StrategyBacktest),
+                detail.study.phase_segment_seq(PhaseKind::HoldoutAudit),
+            ) && detail.study.current_segment_seq == holdout_seq
+            {
+                let upstream_runs = qsuite_backtest_store::BacktestStore::count_runs_in_segment_in(
+                    &tx,
+                    detail.study.id,
+                    bt_seq,
+                )?;
+                let holdout_runs = qsuite_backtest_store::BacktestStore::count_runs_in_segment_in(
+                    &tx,
+                    detail.study.id,
+                    holdout_seq,
+                )?;
+                if upstream_runs > 0 && holdout_runs == 0 && active_bt == 0 {
+                    detail
+                        .complete_warnings
+                        .push(qsuite_factor_store::AdvanceWarning {
+                        code: "no_holdout_backtests".into(),
+                        message:
+                            "上游策略回测段已有定版方案，但当前样本外留出段尚未执行任何回测验收。"
+                                .into(),
+                    });
+                }
+            }
+        }
         Ok((detail, active_task_counts))
     }
 

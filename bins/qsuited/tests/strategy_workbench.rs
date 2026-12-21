@@ -644,12 +644,73 @@ async fn strategy_workbench() {
         StatusCode::CONFLICT,
     )
     .await;
-    let third = submit(&router, &tasks, body("holdout")).await;
+
+    // Free-form backtest submission is frozen once advanced into holdout_audit.
+    api(
+        &router,
+        Method::POST,
+        &tasks,
+        Some(body("holdout_free_blocked")),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    // Before any holdout replay runs, study detail warns `no_holdout_backtests`.
+    let pre_holdout_detail = get(&router, &study).await;
+    assert!(
+        pre_holdout_detail["complete_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "no_holdout_backtests"),
+        "expected no_holdout_backtests complete warning: {pre_holdout_detail}"
+    );
+    // Candidate picker lists upstream Segment 1 runs `a` and `b`.
+    let holdout_cands = get(&router, &format!("{study}/holdout-backtest-candidates")).await;
+    assert_eq!(holdout_cands["total"], 2);
+    let holdout_replays = format!("{study}/holdout-backtests");
+    // Unknown extra tuning fields are rejected on zero-tuning replay endpoint.
+    api(
+        &router,
+        Method::POST,
+        &holdout_replays,
+        Some(json!({"source_run_ids": [a], "slippage_bps": "0"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    let replay_resp = api(
+        &router,
+        Method::POST,
+        &holdout_replays,
+        Some(json!({"source_run_ids": [a]})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let third = replay_resp["tasks"][0]["id"].as_i64().unwrap();
+    assert_eq!(replay_resp["tasks"][0]["source_run_id"], a);
     wait_task(&manager, third, true).await;
     let mut worker = remote(&manager, &worker_bin);
     wait_task(&manager, third, false).await;
     worker.kill().await.unwrap();
-    let slow = submit(&router, &tasks, body("slow")).await;
+
+    // Duplicate replay of already-completed `a` is rejected with 409 Conflict.
+    api(
+        &router,
+        Method::POST,
+        &holdout_replays,
+        Some(json!({"source_run_ids": [a]})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+
+    let slow_resp = api(
+        &router,
+        Method::POST,
+        &holdout_replays,
+        Some(json!({"source_run_ids": [b]})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let slow = slow_resp["tasks"][0]["id"].as_i64().unwrap();
     wait_task(&manager, slow, true).await;
     let cancelled = api(
         &router,
@@ -676,6 +737,18 @@ async fn strategy_workbench() {
             .contains("回测任务已取消")
     );
     let c = completed(&get(&router, &tasks).await, third);
+    let paired_list = get(&router, &holdout_replays).await;
+    assert_eq!(paired_list["total"], 1);
+    assert_eq!(paired_list["items"][0]["holdout"]["id"], c);
+    assert_eq!(paired_list["items"][0]["upstream"]["id"], a);
+    let paired_detail = get(&router, &format!("{holdout_replays}/{c}")).await;
+    assert_eq!(paired_detail["holdout"]["summary"]["source_run_id"], a);
+    assert_eq!(
+        paired_detail["holdout"]["summary"]["config"]["slippage_bps"],
+        "15"
+    );
+    assert_eq!(paired_detail["upstream"]["summary"]["id"], a);
+
     assert_eq!(
         get(&router, &format!("{runs}?segment_seq=1")).await["total"],
         2
@@ -695,16 +768,27 @@ async fn strategy_workbench() {
         .await;
         assert_eq!(error["error"]["message"], "segment is not unlocked");
     }
+    // Deleting a completed holdout audit run is forbidden to prevent selective survivor cherry-picking.
     api(
         &router,
         Method::DELETE,
         &format!("{runs}/{c}"),
         None,
-        StatusCode::OK,
+        StatusCode::CONFLICT,
     )
     .await;
 
-    let slow = submit(&router, &tasks, body("slow")).await;
+    // Cancelled replay `b` can be re-submitted cleanly; verify scheduler stop & void cancellation.
+    let slow = api(
+        &router,
+        Method::POST,
+        &holdout_replays,
+        Some(json!({"source_run_ids": [b]})),
+        StatusCode::ACCEPTED,
+    )
+    .await["tasks"][0]["id"]
+        .as_i64()
+        .unwrap();
     wait_task(&manager, slow, true).await;
     stop.send_replace(true);
 
@@ -717,12 +801,32 @@ async fn strategy_workbench() {
     assert_eq!(task(&list, slow)["status"], "running");
     assert!(task(&list, slow)["run_id"].is_null());
 
+    // Cancel `slow` first so we can also verify voiding an active replay on a fresh scheduler.
+    api(
+        &router,
+        Method::POST,
+        &format!("{tasks}/{slow}/cancel"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let scheduler = tokio::spawn({
         let manager = manager.clone();
         async move { manager.run_scheduler(shutdown).await }
     });
-    let slow = submit(&router, &tasks, body("slow")).await;
+    wait_task(&manager, slow, false).await;
+    let slow = api(
+        &router,
+        Method::POST,
+        &holdout_replays,
+        Some(json!({"source_run_ids": [b]})),
+        StatusCode::ACCEPTED,
+    )
+    .await["tasks"][0]["id"]
+        .as_i64()
+        .unwrap();
     wait_task(&manager, slow, true).await;
     api(
         &router,
@@ -995,6 +1099,14 @@ async fn external_factor_workflow() {
         .get_factor_detail_in_study(Some(id), "momentum")
         .unwrap();
     assert_eq!(detail.evals.len(), 1);
+    api(
+        &router,
+        Method::PUT,
+        &format!("/api/factors/{}?study_id={id}", detail.factor.id),
+        Some(json!({"status": "accepted"})),
+        StatusCode::OK,
+    )
+    .await;
 
     api(
         &router,
@@ -1020,15 +1132,17 @@ async fn external_factor_workflow() {
         )
         .await;
     }
-    let holdout_job = api(
+    let batch_eval = api(
         &router,
         Method::POST,
-        &path,
-        Some(json!({"factor": "momentum"})),
+        &format!("/api/studies/{id}/holdout-evals"),
+        Some(json!({})),
         StatusCode::ACCEPTED,
     )
     .await;
-    let holdout_url = format!("{path}/{}", holdout_job["eval_id"].as_str().unwrap());
+    assert_eq!(batch_eval["enqueued_count"], 1, "{batch_eval}");
+    let fe_tid = batch_eval["factor_eval_task_ids"][0].as_i64().unwrap();
+    let holdout_url = format!("{path}/fe_{fe_tid}");
     let holdout_res = timeout(Duration::from_secs(30), async {
         loop {
             let r = get(&router, &holdout_url).await;
@@ -1046,6 +1160,16 @@ async fn external_factor_workflow() {
         r#"{"win":3}"#
     );
     assert_eq!(holdout_res["report"]["config"]["decay"], 1);
+    // Second batch call is idempotent (0 remaining pending signals).
+    let batch_eval_2 = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{id}/holdout-evals"),
+        Some(json!({"signal_role": "factors"})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(batch_eval_2["enqueued_count"], 0);
     let after = manager
         .factor_store()
         .get_factor_detail_in_study(Some(id), "momentum")

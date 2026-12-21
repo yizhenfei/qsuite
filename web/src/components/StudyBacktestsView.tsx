@@ -50,7 +50,8 @@ export default function StudyBacktestsView({ study, onCompare, openLibrary }: {
   study: StudyRecord; onCompare: (ids: number[]) => void; openLibrary: () => void;
 }) {
   const { id, current_segment_seq: current } = study;
-  const canSubmit = study.status === 'active' && current >= (phaseSeq(study, 'strategy_backtest') ?? Infinity);
+  const btSeq = phaseSeq(study, 'strategy_backtest');
+  const canSubmit = study.status === 'active' && btSeq !== undefined && current === btSeq;
   const [segment, setSegment] = useState<number>();
   const [selected, setSelected] = useState<number[]>([]);
   const [creating, setCreating] = useState(false);
@@ -136,7 +137,7 @@ export default function StudyBacktestsView({ study, onCompare, openLibrary }: {
           <td>{segmentName(study, r)}</td>
           {columns.map(m => <td className="numeric mono" key={m.label}>{display(r.metrics, m)}</td>)}
           <td className="muted mono">{dateLabel(r.created_at)}</td>
-          <td>{study.status === 'active' && r.segment_seq === current &&
+          <td>{canSubmit && !r.source_run_id && r.segment_seq === current &&
             <button className="text-button muted" onClick={async e => {
               e.stopPropagation();
               if (!window.confirm('删除回测 #' + r.id + '？')) return;

@@ -698,6 +698,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     9,
                     qsuite_backtest_store::BACKTEST_MIGRATIONS[8].name
                 ),
+                (
+                    "backtest",
+                    10,
+                    qsuite_backtest_store::BACKTEST_MIGRATIONS[9].name
+                ),
                 ("factor", 1, "init_factors"),
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),

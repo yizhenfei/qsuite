@@ -45,6 +45,7 @@ struct ListFactorsParams {
     verdict: Option<String>,
     kind: Option<FactorKind>,
     kinds: Option<String>,
+    signal_role: Option<StudySignalRole>,
     status: Option<FactorStatus>,
     source: Option<FactorSource>,
     universe: Option<String>,
@@ -105,6 +106,7 @@ async fn list_factors(
             .map(str::to_owned),
         kind: params.kind,
         kinds,
+        signal_role: params.signal_role,
         status: params.status,
         source: params.source,
         universe: params

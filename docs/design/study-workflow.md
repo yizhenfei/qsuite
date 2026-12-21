@@ -163,7 +163,7 @@ flowchart TB
   - 确认推进后，若存在在途挖掘任务则先予以终止，随后将 `current_segment_seq` 递增为 $c + 1$，并记录 `study_segments[c + 1].unlocked_at = now()`；
   - 所有绑定在 `< c + 1` 样本段的上游环节即刻进入只读定版态（不可再启动新挖掘任务，也不可再增删改判上游因子的 `status`），新样本段同时对下游环节开放。
 - **末段留出验收与完成/作废闭环**：
-  - 当推进至末段 $\text{Segment } N$（如 `holdout_audit` 样本外留出段）时，上游全部产出均已冻结只读，研究者可通过 CLI（`qfactor eval --study <S> --segment <N>`、`qbacktest run --study <S> ...`）在留出段执行零调优评测与真实账本回测（留出段自动化编排报告与 Web 验收看板留待后续专项建设）；
+  - 当推进至末段 $\text{Segment } N$（如 `holdout_audit` 样本外留出段）时，上游全部产出均已冻结只读，研究者可通过 Web 控制台「样本外验收」或远程 CLI（`qsuite study holdout-eval`、`qsuite backtest replay`）在留出段执行零调优评测与定版回测重放（详见[样本外验收技术设计](study-holdout-audit.md)）；
   - 当游标已处于最后一个样本段 $\text{Segment } N$ 时，研究员可在工作完成后将课题标记为 **`'completed'`（已完成）**；任意进行中的试错课题也可随时手动标记为 **`'voided'`（已作废）**（作废时若有在途挖掘任务将一并终止）。
 
 ### 3.4 课题契约只读锁定规则

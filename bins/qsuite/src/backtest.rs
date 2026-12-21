@@ -155,6 +155,90 @@ pub fn tasks_table(v: &Value) -> String {
     out
 }
 
+pub fn holdout_pairs_table(v: &Value) -> String {
+    use std::fmt::Write;
+    let Some(items) = v.get("items").and_then(Value::as_array) else {
+        return format!("{v:#}\n");
+    };
+    if items.is_empty() {
+        return "No holdout backtest audits found.\n".into();
+    }
+    let scaled_bps = |metrics: &Value, key: &str| -> Option<i128> {
+        let raw = match metrics.get(key)? {
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => s.clone(),
+            _ => return None,
+        };
+        let (units, scale) = decimal_parts(&raw)?;
+        if scale <= 4 {
+            units.checked_mul(10_i128.checked_pow(4 - scale)?)
+        } else {
+            let div = 10_i128.checked_pow(scale - 4)?;
+            let rounded = units.abs().checked_mul(2)?.checked_add(div)? / (div.checked_mul(2)?);
+            Some(if units < 0 { -rounded } else { rounded })
+        }
+    };
+    let fmt_pct = |metrics: &Value, key: &str| -> String {
+        let Some(bps) = scaled_bps(metrics, key) else {
+            return "—".into();
+        };
+        let sign = if bps < 0 { "-" } else { "+" };
+        let abs = bps.abs();
+        format!("{sign}{}.{:02}%", abs / 100, abs % 100)
+    };
+    let fmt_dd = |metrics: &Value| -> String {
+        let Some(bps) = scaled_bps(metrics, "max_drawdown") else {
+            return "—".into();
+        };
+        let abs = bps.abs();
+        format!("{}.{:02}%", abs / 100, abs % 100)
+    };
+    let fmt_num = |metrics: &Value, key: &str| -> String {
+        metrics
+            .get(key)
+            .and_then(Value::as_f64)
+            .map_or_else(|| "—".into(), |x| format!("{x:.2}"))
+    };
+    let mut out = format!(
+        "{:<8} {:<8} {:<18} {:<11} {:<11} {:<10} {:<10} {:<10} {}\n",
+        "HOLDOUT",
+        "SOURCE",
+        "STRATEGY",
+        "VAL_EXCESS",
+        "OOS_EXCESS",
+        "VAL_SHARPE",
+        "OOS_SHARPE",
+        "OOS_MAXDD",
+        "NAME"
+    );
+    for item in items {
+        let h = &item["holdout"];
+        let u = &item["upstream"];
+        let strat = match item["build_seq"].as_i64() {
+            Some(seq) => format!("{} v{seq}", h["strategy_name"].as_str().unwrap_or("—")),
+            None => h["strategy_name"].as_str().unwrap_or("—").to_owned(),
+        };
+        let label = u["name"]
+            .as_str()
+            .or_else(|| h["name"].as_str())
+            .unwrap_or("—");
+        let _ = writeln!(
+            out,
+            "{:<8} {:<8} {:<18} {:<11} {:<11} {:<10} {:<10} {:<10} {}",
+            scalar(&h["id"]),
+            scalar(&u["id"]),
+            strat,
+            fmt_pct(&u["metrics"], "annualized_excess_return"),
+            fmt_pct(&h["metrics"], "annualized_excess_return"),
+            fmt_num(&u["metrics"], "sharpe_ratio"),
+            fmt_num(&h["metrics"], "sharpe_ratio"),
+            fmt_dd(&h["metrics"]),
+            label,
+        );
+    }
+    out
+}
+
 fn normalize_status_filter(raw: Option<&str>) -> Result<Option<String>> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -372,6 +456,26 @@ pub enum Backtest {
         #[arg(long)]
         include_logs: bool,
     },
+    /// Replay frozen upstream backtest runs on the unlocked holdout_audit segment with zero tuning
+    Replay {
+        #[arg(required = true, num_args = 1..=20)]
+        source_run_ids: Vec<i64>,
+        #[arg(long)]
+        wait: bool,
+    },
+    /// List paired upstream vs holdout backtest runs in the current study
+    HoldoutList {
+        #[arg(long)]
+        strategy_id: Option<i64>,
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long)]
+        sort: Option<String>,
+        #[arg(long, value_parser = ["asc", "desc"])]
+        order: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 impl Backtest {
     pub fn run(self, c: &Client, json_output: bool) -> Result<Value> {
@@ -579,6 +683,58 @@ impl Backtest {
                 include_positions,
                 include_logs,
             ),
+            Self::Replay {
+                source_run_ids,
+                wait,
+            } => {
+                let holdout_root = format!("{root}/holdout-backtests");
+                let submitted =
+                    c.post(&holdout_root, json!({ "source_run_ids": source_run_ids }))?;
+                if !wait {
+                    return Ok(submitted);
+                }
+                let task_list = submitted["tasks"]
+                    .as_array()
+                    .ok_or("missing tasks array in replay response")?;
+                let mut holdout_ids = Vec::with_capacity(task_list.len());
+                for item in task_list {
+                    let tid = id(item, "id")?;
+                    let done = c.poll(&format!("{tasks}/{tid}"), item.clone())?;
+                    let rid = done["run_id"]
+                        .as_i64()
+                        .ok_or("missing backtest run_id on completed holdout replay")?;
+                    holdout_ids.push(rid);
+                }
+                let mut items = Vec::with_capacity(holdout_ids.len());
+                for rid in holdout_ids {
+                    let pair = c.get(&format!("{holdout_root}/{rid}"))?;
+                    items.push(json!({
+                        "holdout": pair["holdout"]["summary"],
+                        "upstream": pair["upstream"]["summary"],
+                        "build_seq": pair["holdout"]["build_seq"],
+                    }));
+                }
+                Ok(json!({
+                    "total": items.len(),
+                    "items": items,
+                }))
+            }
+            Self::HoldoutList {
+                strategy_id,
+                q,
+                sort,
+                order,
+                limit,
+            } => c.get(&query(
+                &format!("{root}/holdout-backtests"),
+                json!({
+                    "strategy_id": strategy_id,
+                    "q": q,
+                    "sort": sort,
+                    "order": order,
+                    "limit": limit,
+                }),
+            )),
         }
     }
 }
@@ -645,5 +801,70 @@ mod tests {
             Command::Backtest(Backtest::Tasks { limit, .. }) => assert_eq!(limit, 50),
             _ => panic!("expected Backtest::Tasks"),
         }
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "replay"]).is_err());
+        assert!(
+            Cli::try_parse_from(["qsuite", "backtest", "replay", "186", "191", "--wait"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "qsuite",
+                "backtest",
+                "holdout-list",
+                "--sort",
+                "sharpe_ratio",
+                "--order",
+                "desc"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "qsuite",
+                "study",
+                "holdout-eval",
+                "--role",
+                "models",
+                "--wait"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn holdout_pairs_table_formats_rows_and_empty_state() {
+        assert_eq!(
+            holdout_pairs_table(&json!({"items": []})),
+            "No holdout backtest audits found.\n"
+        );
+        let rendered = holdout_pairs_table(&json!({
+            "items": [{
+                "build_seq": 4,
+                "upstream": {
+                    "id": 186,
+                    "name": "top40_base",
+                    "strategy_name": "csi300_opt",
+                    "metrics": {
+                        "annualized_excess_return": 0.192,
+                        "sharpe_ratio": 1.84,
+                        "max_drawdown": 0.086
+                    }
+                },
+                "holdout": {
+                    "id": 214,
+                    "name": "top40_base [样本外]",
+                    "strategy_name": "csi300_opt",
+                    "metrics": {
+                        "annualized_excess_return": 0.156,
+                        "sharpe_ratio": 1.68,
+                        "max_drawdown": 0.079
+                    }
+                }
+            }]
+        }));
+        assert!(rendered.contains("HOLDOUT"), "{rendered}");
+        assert!(rendered.contains("214"), "{rendered}");
+        assert!(rendered.contains("186"), "{rendered}");
+        assert!(rendered.contains("csi300_opt v4"), "{rendered}");
+        assert!(rendered.contains("+15.60%"), "{rendered}");
     }
 }

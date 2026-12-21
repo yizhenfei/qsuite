@@ -8,6 +8,8 @@ import type {
   StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
   CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
   BacktestRunPage, BacktestRunDetail, BacktestTradePage, BacktestCompareItem,
+  HoldoutBacktestListQuery, HoldoutBacktestCandidatePage, HoldoutBacktestPairPage, HoldoutBacktestPairDetail,
+  HoldoutEvalSubmitResult, StudySignalRole,
   AutoscalerEventPageDto, AutoscalerSnapshot, SystemAlertPageDto, TaskAction, TaskEventPageDto,
   TaskPageDto, TaskViewDto, UpdateAutoscalerSettingsInput, WorkerClusterSummary, WorkerMetricSeriesDto,
   StudyFactorSetRecord, StudyFactorSetPage, FactorSetFilterSpec, FactorSetPreview, StudyFactorSetDetail, CreateStudyFactorSetInput, UpdateStudyFactorSetInput,
@@ -117,6 +119,16 @@ export const api = {
     request<BacktestTradePage>(`${runs(id)}/${run}/trades${queryString(params)}`, { signal }),
   compareStudyBacktests: (id: number, ids: number[], signal?: AbortSignal) =>
     request<BacktestCompareItem[]>(runs(id) + '/compare' + queryString({ ids: ids.join(',') }), { signal }),
+  studyHoldoutBacktestCandidates: (id: number, params: HoldoutBacktestListQuery, signal?: AbortSignal) =>
+    request<HoldoutBacktestCandidatePage>(`/studies/${id}/holdout-backtest-candidates${queryString({ ...params })}`, { signal }),
+  studyHoldoutBacktests: (id: number, params: HoldoutBacktestListQuery, signal?: AbortSignal) =>
+    request<HoldoutBacktestPairPage>(`/studies/${id}/holdout-backtests${queryString({ ...params })}`, { signal }),
+  submitStudyHoldoutBacktests: (id: number, sourceRunIds: number[]) =>
+    write<{ tasks: BacktestTaskRecord[] }>(`/studies/${id}/holdout-backtests`, 'POST', { source_run_ids: sourceRunIds }),
+  studyHoldoutBacktestDetail: (id: number, runId: number, signal?: AbortSignal) =>
+    request<HoldoutBacktestPairDetail>(`/studies/${id}/holdout-backtests/${runId}`, { signal }),
+  submitStudyHoldoutEvals: (id: number, signalRole?: StudySignalRole) =>
+    write<HoldoutEvalSubmitResult>(`/studies/${id}/holdout-evals`, 'POST', signalRole ? { signal_role: signalRole } : {}),
   authMe: (signal?: AbortSignal) => request<AuthState>('/auth/me', { signal, cache: 'no-store' }),
   login: (username: string, password: string) =>
     write<{ authenticated: true; username: string }>('/auth/login', 'POST', { username, password }),
