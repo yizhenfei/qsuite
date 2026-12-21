@@ -655,7 +655,9 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
     let file = home.join("qsuited.toml");
     fs::write(&file, settings).unwrap();
     let cfg = config::load(Some(file.clone())).unwrap().0.auth.unwrap();
-    let manager = JobManager::new(JobsConfig::new(config::resolve(Some(file)).unwrap())).unwrap();
+    let mut jobs_cfg = JobsConfig::new(config::resolve(Some(file)).unwrap());
+    jobs_cfg.worker.local_enabled = false;
+    let manager = JobManager::new(jobs_cfg).unwrap();
     let service = AuthService::from_config(cfg, &manager.layout().home_dir).unwrap();
     let router = build_router_with_auth(manager.clone(), home.join("web"), service);
 

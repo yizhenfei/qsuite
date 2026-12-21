@@ -123,7 +123,7 @@ impl WindowFile for File {
         }
         #[cfg(target_os = "linux")]
         {
-            match rustix::fs::fallocate(self, rustix::fs::FallocateFlags::empty(), 0, bytes) {
+            match rustix::fs::fallocate(&*self, rustix::fs::FallocateFlags::empty(), 0, bytes) {
                 Ok(()) => return Ok(()),
                 Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => {}
                 Err(err) => return Err(io::Error::from_raw_os_error(err.raw_os_error())),
