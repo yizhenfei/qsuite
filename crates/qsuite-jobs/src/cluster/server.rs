@@ -569,6 +569,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             line,
                             fraction,
                         } => {
+                            let mut progress_advanced = false;
                             if let Some(frac) = fraction.filter(|f| f.is_finite())
                                 && !node.telemetry.memory_waiters.contains(&req_id)
                             {
@@ -576,8 +577,16 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                                 node.telemetry
                                     .request_progress
                                     .entry(req_id)
-                                    .and_modify(|p| *p = p.max(clamped))
-                                    .or_insert(clamped);
+                                    .and_modify(|p| {
+                                        if clamped > *p {
+                                            *p = clamped;
+                                            progress_advanced = true;
+                                        }
+                                    })
+                                    .or_insert_with(|| {
+                                        progress_advanced = true;
+                                        clamped
+                                    });
                             }
                             if let Some(tx) = node
                                 .pending
@@ -591,6 +600,9 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                                     line,
                                     fraction,
                                 });
+                            }
+                            if progress_advanced {
+                                cluster.updates.send_replace(());
                             }
                         }
                         WorkerToMaster::Hello(_) => {
@@ -677,8 +689,18 @@ fn validate_hello(
     }
     Ok(h)
 }
-fn accept_report(h: &WorkerHello, current: &mut WorkerTelemetry, next: WorkerTelemetry) {
+fn accept_report(h: &WorkerHello, current: &mut WorkerTelemetry, mut next: WorkerTelemetry) {
     if h.session_id == next.session_id && next.report_seq > current.report_seq {
+        for (&req_id, &prev_frac) in &current.request_progress {
+            if next.request_running_ms.contains_key(&req_id)
+                || next.memory_waiters.contains(&req_id)
+            {
+                next.request_progress
+                    .entry(req_id)
+                    .and_modify(|p| *p = p.max(prev_frac))
+                    .or_insert(prev_frac);
+            }
+        }
         *current = next;
     }
 }
