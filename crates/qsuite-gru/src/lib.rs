@@ -23,5 +23,18 @@ pub fn probe_gru_backend() -> GruBackendCapability {
     GruBackendCapability::Cpu
 }
 
+/// Returns the CPU thread count currently used by `candle-core` (responds to `RAYON_NUM_THREADS`).
+pub fn candle_cpu_threads() -> usize {
+    candle_core::utils::get_num_threads()
+}
+
+/// Returns whether the resolved device for `preference` is CPU.
+pub fn is_cpu_device(preference: DevicePreference) -> Result<bool, GruError> {
+    Ok(matches!(
+        resolve_device(preference)?,
+        candle_core::Device::Cpu
+    ))
+}
+
 #[cfg(test)]
 mod tests;

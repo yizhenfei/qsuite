@@ -75,6 +75,21 @@ pub struct SequenceBatch {
     pub features: usize,
 }
 
+pub(crate) struct CachedDaySection {
+    pub(crate) securities: usize,
+    /// Flat `[securities, steps, features]` row-major buffer (bit-exact with `GruModel::input`).
+    pub(crate) values: Vec<f32>,
+    /// Flat `[securities]` target values.
+    pub(crate) targets: Vec<f32>,
+}
+
+pub(crate) struct FoldTensorCache {
+    pub(crate) steps: usize,
+    pub(crate) features: usize,
+    pub(crate) train_days: Vec<CachedDaySection>,
+    pub(crate) valid_days: Vec<CachedDaySection>,
+}
+
 impl FeatureGrid {
     pub fn build(
         panel: &MarketPanel,
@@ -501,28 +516,111 @@ impl<'a> RollingFeatureWindow<'a> {
         self.window_filter(day, |_| true)
     }
 
+    pub(crate) fn extract_labeled_day_section(
+        &self,
+        day: usize,
+        labels: &[f32],
+        min_samples: usize,
+    ) -> Option<CachedDaySection> {
+        let seq_len = self.config.seq_len;
+        if day >= self.rows || day + 1 < seq_len {
+            return None;
+        }
+        let start = day + 1 - seq_len;
+        if start.max(self.origin) < self.base_row || day >= self.next_row {
+            return None;
+        }
+        let today = self.day_row(day)?;
+        let ratio = self.config.min_valid_steps_ratio;
+        let rows_in_seq: Vec<Option<&DayFeatureRow>> =
+            (start..=day).map(|r| self.day_row(r)).collect();
+        let mut cols = Vec::with_capacity(self.securities);
+        for col in 0..self.securities {
+            if !today.members[col] || !labels[col].is_finite() {
+                continue;
+            }
+            let valid_steps = rows_in_seq
+                .iter()
+                .filter(|r| r.is_some_and(|row| row.valid[col]))
+                .count();
+            if valid_steps as f64 / seq_len as f64 >= ratio {
+                cols.push(col);
+            }
+        }
+        if cols.len() < min_samples {
+            return None;
+        }
+        let mut values = Vec::with_capacity(cols.len() * seq_len * self.features);
+        let mut targets = Vec::with_capacity(cols.len());
+        for col in cols {
+            targets.push(labels[col]);
+            for (offset, row_opt) in rows_in_seq.iter().enumerate() {
+                let row = start + offset;
+                if row < self.origin {
+                    values.resize(values.len() + self.features, 0.0);
+                } else {
+                    let r = row_opt.expect("rolling window row retained");
+                    values.extend_from_slice(
+                        &r.values[col * self.features..(col + 1) * self.features],
+                    );
+                }
+            }
+        }
+        Some(CachedDaySection {
+            securities: targets.len(),
+            values,
+            targets,
+        })
+    }
+
     pub(crate) fn window_filter(
         &self,
         day: usize,
         include: impl Fn(usize) -> bool,
     ) -> SequenceBatch {
+        let seq_len = self.config.seq_len;
         let mut batch = SequenceBatch {
             securities: Vec::new(),
             values: Vec::new(),
-            steps: self.config.seq_len,
+            steps: seq_len,
             features: self.features,
         };
-        if day + 1 < self.config.seq_len {
+        if day >= self.rows || day + 1 < seq_len {
             return batch;
         }
-        let start = day + 1 - self.config.seq_len;
-        for col in self.sequence_members(day).filter(|&col| include(col)) {
+        let start = day + 1 - seq_len;
+        if start.max(self.origin) < self.base_row || day >= self.next_row {
+            return batch;
+        }
+        let Some(today) = self.day_row(day) else {
+            return batch;
+        };
+        let ratio = self.config.min_valid_steps_ratio;
+        let rows_in_seq: Vec<Option<&DayFeatureRow>> =
+            (start..=day).map(|r| self.day_row(r)).collect();
+        let mut cols = Vec::new();
+        for col in 0..self.securities {
+            if !today.members[col] || !include(col) {
+                continue;
+            }
+            let valid_steps = rows_in_seq
+                .iter()
+                .filter(|r| r.is_some_and(|row| row.valid[col]))
+                .count();
+            if valid_steps as f64 / seq_len as f64 >= ratio {
+                cols.push(col);
+            }
+        }
+        batch.securities.reserve(cols.len());
+        batch.values.reserve(cols.len() * seq_len * self.features);
+        for col in cols {
             batch.securities.push(col);
-            for row in start..=day {
+            for (offset, row_opt) in rows_in_seq.iter().enumerate() {
+                let row = start + offset;
                 if row < self.origin {
                     batch.values.resize(batch.values.len() + self.features, 0.0);
                 } else {
-                    let r = self.day_row(row).expect("rolling window row retained");
+                    let r = row_opt.expect("rolling window row retained");
                     batch.values.extend_from_slice(
                         &r.values[col * self.features..(col + 1) * self.features],
                     );

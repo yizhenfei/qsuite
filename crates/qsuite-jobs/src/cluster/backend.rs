@@ -1022,12 +1022,15 @@ impl Dispatch {
                         if let Some(b) = scheduler.batches.get_mut(&ticket.1) {
                             b.bytes = b.bytes.saturating_add(bytes);
                         }
+                        let par_delta = input
+                            .ordered_spec(idx)
+                            .map_or(1, |s| s.max_parallelism.max(1));
                         scheduler.debit_forecast_item(
                             self.workload,
                             self.epoch.unwrap_or(0),
                             kind,
                             work_units,
-                            1,
+                            par_delta,
                         );
                         cluster.updates.send_replace(());
                     }
@@ -1233,12 +1236,15 @@ impl Dispatch {
                             if let Some(b) = scheduler.batches.get_mut(&ticket.1) {
                                 b.bytes = b.bytes.saturating_add(bytes);
                             }
+                            let par_delta = input
+                                .ordered_spec(idx)
+                                .map_or(1, |s| s.max_parallelism.max(1));
                             scheduler.debit_forecast_item(
                                 self.workload,
                                 self.epoch.unwrap_or(0),
                                 kind,
                                 work_units,
-                                1,
+                                par_delta,
                             );
                             cluster.updates.send_replace(());
                         }

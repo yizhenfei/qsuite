@@ -230,8 +230,16 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
-            RunGruTrain(_) => {
-                max_parallelism = 1;
+            RunGruTrain(r) => {
+                if matches!(
+                    r.device_preference,
+                    qsuite_factor_types::gru::DevicePreference::Cuda
+                        | qsuite_factor_types::gru::DevicePreference::Metal
+                ) {
+                    max_parallelism = 1;
+                } else {
+                    max_parallelism = work_units.max(1);
+                }
                 Vec::new()
             }
             EvalGru(b) => {

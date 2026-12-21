@@ -89,7 +89,7 @@ FROM runtime-base AS worker-runtime
 
 COPY --from=rust-builder /out/qworker /usr/local/bin/qworker
 
-ENV RUST_LOG=info
+ENV RUST_LOG=info CANDLE_NUM_THREADS=1 RAYON_NUM_THREADS=1
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["qworker", "--config", "/etc/qsuite/qworker.toml"]
 
@@ -133,6 +133,6 @@ COPY --from=rust-builder \
     /usr/local/bin/
 COPY --from=web-builder /src/web/dist /app/web/dist
 
-ENV RUST_LOG=info
+ENV RUST_LOG=info CANDLE_NUM_THREADS=1 RAYON_NUM_THREADS=1
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["qsuited", "--config", "/data/qsuite/qsuited.toml"]
