@@ -387,6 +387,14 @@ impl Worker {
         .with_explicit_cache_caps(field_cap, panel_cap, Some(screen_cap))
         .with_lgbm_library_path(cfg.lightgbm_library_path.clone())
         .with_plugin_cache_dir(cfg.plugin_cache_dir.clone(), cfg.plugin_cache_limits)?;
+        if hello.capabilities.gru_backend == GruBackendCapability::Cpu {
+            let candle_threads = qsuite_worker_proto::candle_cpu_threads();
+            if candle_threads > 1 {
+                eprintln!(
+                    "qworker WARN: GRU CPU backend detected candle_core thread count={candle_threads}; set CANDLE_NUM_THREADS=1 RAYON_NUM_THREADS=1 to avoid BarrierPool lock contention"
+                );
+            }
+        }
         Ok(Self {
             guard: kernel.memory_guard(hello),
             capabilities: hello.capabilities.clone(),
@@ -681,8 +689,35 @@ async fn session(
                                 .filter(|v| v.is_finite() && *v > 0.0)
                                 .unwrap_or_else(|| (payload.estimated_units().max(1) as f64) * 0.1);
                             let parallelism = match &payload {
-                                ComputeRequest::RunGruTrain(_)
-                                | ComputeRequest::RunBacktest(_)
+                                ComputeRequest::RunGruTrain(r) => {
+                                    use qsuite_factor_types::gru::DevicePreference;
+                                    let gpu = matches!(
+                                        r.device_preference,
+                                        DevicePreference::Cuda | DevicePreference::Metal
+                                    ) || (r.device_preference == DevicePreference::Auto
+                                        && worker.capabilities.gru_backend
+                                            != GruBackendCapability::Cpu);
+                                    if gpu {
+                                        1
+                                    } else {
+                                        worker.kernel.num_threads().max(1)
+                                    }
+                                }
+                                ComputeRequest::RunCryptoGru(r) => {
+                                    use qsuite_factor_types::gru::DevicePreference;
+                                    let gpu = matches!(
+                                        r.gru_config.gru.device,
+                                        DevicePreference::Cuda | DevicePreference::Metal
+                                    ) || (r.gru_config.gru.device == DevicePreference::Auto
+                                        && worker.capabilities.gru_backend
+                                            != GruBackendCapability::Cpu);
+                                    if gpu {
+                                        1
+                                    } else {
+                                        worker.kernel.num_threads().max(1)
+                                    }
+                                }
+                                ComputeRequest::RunBacktest(_)
                                 | ComputeRequest::ExportFactorScores(_)
                                 | ComputeRequest::EvalSingleFactor(_)
                                 | ComputeRequest::PrepareCuration(_)

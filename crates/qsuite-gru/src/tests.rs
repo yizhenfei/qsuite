@@ -1509,3 +1509,292 @@ fn dsl_operators_and_model_preprocess_follow_unified_semantics() {
     qsuite_combine::preprocess_section(&mut model_single, FeaturePreprocess::CsRank, None);
     assert_eq!(model_single[0].1, 0.0);
 }
+
+#[test]
+fn adaptive_gru_memory_budget_and_parallelism_planning() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    assert_eq!(adaptive_gru_memory_limit_bytes(0), GIB as usize);
+    assert_eq!(
+        adaptive_gru_memory_limit_bytes(448 * MIB),
+        128 * MIB as usize
+    );
+    assert_eq!(
+        adaptive_gru_memory_limit_bytes(1024 * MIB),
+        256 * MIB as usize
+    );
+    assert_eq!(adaptive_gru_memory_limit_bytes(2 * GIB), GIB as usize);
+    assert_eq!(
+        adaptive_gru_memory_limit_bytes(58 * GIB),
+        (58 * GIB / 4) as usize
+    );
+    assert_eq!(
+        adaptive_gru_memory_limit_bytes(128 * GIB),
+        16 * GIB as usize
+    );
+
+    // GPU always degrades to (1, 1).
+    assert_eq!(
+        train::plan_gru_parallelism(false, 16, 8, 11, 3, 1024, 16 * GIB as usize),
+        (1, 1)
+    );
+    // Physical core cap prevents SMT oversubscription (16 logical, 8 physical).
+    assert_eq!(
+        train::plan_gru_parallelism(true, 16, 8, 11, 1, 500 * MIB as usize, 16 * GIB as usize),
+        (8, 1)
+    );
+    // Tight memory falls back to intra-fold multi-seed sharing.
+    assert_eq!(
+        train::plan_gru_parallelism(true, 8, 8, 11, 3, 4 * GIB as usize, 4 * GIB as usize),
+        (1, 3)
+    );
+    assert_eq!(
+        train::plan_gru_parallelism(true, 8, 8, 11, 3, 2 * GIB as usize, 4 * GIB as usize),
+        (2, 3)
+    );
+}
+
+#[test]
+fn p0_parallel_fold_and_seed_training_is_bit_exact_with_recursive_extra_and_filter() {
+    let (_dir, store, dates) = sized_market(100, false);
+    let mut eval = eval_config(&dates);
+    eval.start = dates[31];
+    eval.end = Some(dates[42]);
+    let extra = [FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 3, 1)'").unwrap()];
+    let cfg = GruTrainConfig {
+        window_mode: WindowMode::Rolling,
+        train_window: 5,
+        valid_window: 2,
+        retrain_every: 2,
+        embargo_days: None,
+        label_horizon: 1,
+        label_mode: LabelMode::CsRank,
+        preprocess: FeaturePreprocess::CsZscore,
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        seq_len: 3,
+        min_valid_steps_ratio: 0.5,
+        sample_filter: Some(Box::new(qsuite_combine::SampleFilter {
+            min_price: Some(qsuite_combine::Threshold(Decimal::from(1))),
+            ..Default::default()
+        })),
+        rank_within_filtered: Some(true),
+        predict_scope: Default::default(),
+        gru: GruHyperParams {
+            hidden_size: 4,
+            num_layers: 1,
+            layer_norm: true,
+            dropout: 0.1,
+            loss: GruLoss::IcLoss,
+            epochs: 2,
+            early_stopping_patience: 2,
+            days_per_batch: 2,
+            seeds: vec![42, 43],
+            device: DevicePreference::Cpu,
+            ..Default::default()
+        },
+    };
+    let stop = AtomicBool::new(false);
+    let mut engine1 = DataEngine::new(store.clone());
+    let out1 = run_gru_train_with_options(
+        &mut engine1,
+        &extra,
+        &eval,
+        &cfg,
+        None,
+        GruRuntimeOptions {
+            compute_threads: Some(1),
+            train_memory_budget_bytes: 512 * 1024 * 1024,
+        },
+        &stop,
+        None,
+    )
+    .unwrap();
+    let mut engine4 = DataEngine::new(store);
+    let out4 = run_gru_train_with_options(
+        &mut engine4,
+        &extra,
+        &eval,
+        &cfg,
+        None,
+        GruRuntimeOptions {
+            compute_threads: Some(4),
+            train_memory_budget_bytes: 512 * 1024 * 1024,
+        },
+        &stop,
+        None,
+    )
+    .unwrap();
+
+    assert!(out1.folds.len() >= 3);
+    assert_eq!(out1.spec_hash, out4.spec_hash);
+    assert_eq!(out1.oos_predicted_cells, out4.oos_predicted_cells);
+    assert_eq!(out1.folds.len(), out4.folds.len());
+    for (a, b) in out1.folds.iter().zip(&out4.folds) {
+        assert_eq!(a.fold_index, b.fold_index);
+        assert_eq!(a.train_samples, b.train_samples);
+        assert_eq!(a.valid_samples, b.valid_samples);
+        assert_eq!(a.pred_samples, b.pred_samples);
+        assert_eq!(a.seeds, b.seeds);
+    }
+    assert_eq!(out1.fold_models.len(), out4.fold_models.len());
+    for (a, b) in out1.fold_models.iter().zip(&out4.fold_models) {
+        assert_eq!(a.fold_index, b.fold_index);
+        assert_eq!(a.seed, b.seed);
+        assert_eq!(a.best_epoch, b.best_epoch);
+        assert_eq!(a.safetensors_bytes, b.safetensors_bytes);
+    }
+    assert_eq!(
+        out1.oos_signals
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        out4.oos_signals
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        out1.eval.rank_ic.mean.unwrap().to_bits(),
+        out4.eval.rank_ic.mean.unwrap().to_bits()
+    );
+}
+
+#[test]
+fn p0_parallel_crypto_gru_is_bit_exact() {
+    let view = crypto_view_fixture(160);
+    let eval_cfg = qsuite_eval::TimeSeriesEvalConfig {
+        interval: qsuite_core::BarInterval::H1,
+        start_time_ms: view.panel.bar_times[view.eval_start_idx].as_millis(),
+        end_time_ms: Some(view.panel.bar_times.last().unwrap().as_millis()),
+        norm_window_bars: Some(24),
+        fee_bps: 5.0,
+        position_mode: qsuite_eval::TimeSeriesPositionMode::LongShort,
+        exec_price: qsuite_eval::ExecPriceMode::Open,
+        z_max: 2.0,
+        param_overrides: Vec::new(),
+    };
+    let config = GruTrainConfig {
+        train_window: 30,
+        valid_window: 12,
+        label_horizon: 4,
+        retrain_every: 12,
+        seq_len: 8,
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        preprocess: FeaturePreprocess::TsZscore,
+        window_mode: WindowMode::Expanding,
+        gru: GruHyperParams {
+            hidden_size: 4,
+            num_layers: 1,
+            dropout: 0.0,
+            epochs: 2,
+            early_stopping_patience: 2,
+            seeds: vec![42],
+            device: DevicePreference::Cpu,
+            loss: GruLoss::NetSharpe,
+            turnover_penalty: 0.005,
+            trajectory_len: Some(16),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let stop = AtomicBool::new(false);
+    let out1 = train_crypto_gru_with_options(
+        &view,
+        &[],
+        &config,
+        &eval_cfg,
+        true,
+        GruRuntimeOptions {
+            compute_threads: Some(1),
+            train_memory_budget_bytes: 512 * 1024 * 1024,
+        },
+        &stop,
+    )
+    .unwrap();
+    let out4 = train_crypto_gru_with_options(
+        &view,
+        &[],
+        &config,
+        &eval_cfg,
+        true,
+        GruRuntimeOptions {
+            compute_threads: Some(4),
+            train_memory_budget_bytes: 512 * 1024 * 1024,
+        },
+        &stop,
+    )
+    .unwrap();
+    assert!(out1.folds.len() >= 3);
+    assert_eq!(out1.oos_predicted_cells, out4.oos_predicted_cells);
+    assert_eq!(
+        out1.oos_positions
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        out4.oos_positions
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+    for (a, b) in out1.fold_models.iter().zip(&out4.fold_models) {
+        assert_eq!(a.fold_index, b.fold_index);
+        assert_eq!(a.seed, b.seed);
+        assert_eq!(a.safetensors_bytes, b.safetensors_bytes);
+    }
+}
+
+#[test]
+fn p0_parallel_training_stops_cleanly_on_cancel() {
+    let (_dir, store, dates) = sized_market(100, false);
+    let mut eval = eval_config(&dates);
+    eval.start = dates[26];
+    eval.end = Some(dates[40]);
+    let cfg = GruTrainConfig {
+        window_mode: WindowMode::Rolling,
+        train_window: 8,
+        valid_window: 3,
+        retrain_every: 3,
+        embargo_days: None,
+        label_horizon: 2,
+        label_mode: LabelMode::CsRank,
+        preprocess: FeaturePreprocess::CsZscore,
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        seq_len: 3,
+        min_valid_steps_ratio: 0.5,
+        gru: GruHyperParams {
+            hidden_size: 4,
+            num_layers: 1,
+            dropout: 0.1,
+            loss: GruLoss::IcLoss,
+            epochs: 20,
+            early_stopping_patience: 20,
+            days_per_batch: 2,
+            seeds: vec![42, 43],
+            device: DevicePreference::Cpu,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let stop = AtomicBool::new(false);
+    let mut engine = DataEngine::new(store);
+    let mut seen = 0usize;
+    let res = run_gru_train_with_options(
+        &mut engine,
+        &[],
+        &eval,
+        &cfg,
+        None,
+        GruRuntimeOptions {
+            compute_threads: Some(4),
+            train_memory_budget_bytes: 512 * 1024 * 1024,
+        },
+        &stop,
+        Some(&mut |_p| {
+            seen += 1;
+            if seen >= 2 {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }),
+    );
+    assert!(matches!(res, Err(GruError::Cancelled)));
+}

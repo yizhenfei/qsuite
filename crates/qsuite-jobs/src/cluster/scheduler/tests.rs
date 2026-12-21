@@ -1924,7 +1924,7 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
     let expected_units = gru_req.estimated_units();
     let gru_in = Arc::new(Input::new(gru_req, None).unwrap());
     assert_eq!(gru_in.work_units, expected_units);
-    assert_eq!(gru_in.max_parallelism, 1);
+    assert_eq!(gru_in.max_parallelism, expected_units);
     assert!(gru_in.work_units > 1);
     let units = gru_in.work_units;
     let mut gru_b = batch(10, 10, gru_in);
@@ -1953,9 +1953,29 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
     let now = Instant::now();
     let c = s.next(&mut nodes, true, now).unwrap().unwrap();
     let a = s.charge(c, &nodes[&1], 1, 1, now);
-    assert!(a.load.serial);
-    assert_eq!(a.load.threads, 1);
+    assert!(!a.load.serial);
+    assert_eq!(a.load.threads, expected_units.min(16));
     assert!(a.deadline >= now + Duration::from_secs(7200));
+
+    // Explicit GPU preference remains serial / 1 host thread.
+    let gpu_req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+        eval: gru_eval.clone(),
+        gru_config: Default::default(),
+        extra_factors: vec![],
+        device_preference: qsuite_factor_types::gru::DevicePreference::Cuda,
+        fingerprint: None,
+    });
+    let gpu_in = Arc::new(Input::new(gpu_req, None).unwrap());
+    assert_eq!(gpu_in.max_parallelism, 1);
+    let (mut gpu_n, _gpu_rx) = node(2, 16);
+    gpu_n.hello.capabilities.gru_backend = qsuite_worker_proto::GruBackendCapability::Cuda;
+    let mut gpu_nodes = BTreeMap::from([(2, gpu_n)]);
+    let mut gpu_s = ComputeScheduler::default();
+    gpu_s.submit(batch(12, 12, gpu_in), TaskPriority::Normal);
+    let c_gpu = gpu_s.next(&mut gpu_nodes, true, now).unwrap().unwrap();
+    let a_gpu = gpu_s.charge(c_gpu, &gpu_nodes[&2], 3, 3, now);
+    assert!(a_gpu.load.serial);
+    assert_eq!(a_gpu.load.threads, 1);
 
     let comb_req = ComputeRequest::RunCombine(RunCombineRequest {
         segment_start: start,
