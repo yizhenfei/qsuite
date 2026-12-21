@@ -1,8 +1,8 @@
 use chrono::{TimeZone, Utc};
 use proptest::prelude::*;
 use qsuite_pricing::{
-    ModelPriceSchedule, PriceRates, TierRule, TimeWindow, Weekday, checked_calculate_cost,
-    default_deepseek_schedules, select_rates,
+    ModelPriceSchedule, PriceRates, PricingDiffItem, TierRule, TimeWindow, Weekday,
+    checked_calculate_cost, default_deepseek_schedules, diff_schedules, select_rates,
 };
 use rust_decimal::Decimal;
 
@@ -135,5 +135,64 @@ proptest! {
                 );
             }
         }
+    }
+}
+
+fn diff_rule(name: &str, weekday: Weekday, output_per_1m: Decimal) -> TierRule {
+    TierRule {
+        name: name.into(),
+        weekdays: vec![weekday],
+        exclude_cn_holidays: false,
+        windows: vec![TimeWindow {
+            start: "09:00".into(),
+            end: "17:00".into(),
+        }],
+        rates: PriceRates {
+            input_cache_hit_per_1m: Decimal::new(1, 0),
+            input_cache_miss_per_1m: Decimal::new(2, 0),
+            output_per_1m,
+        },
+    }
+}
+
+fn diff_schedule(rules: Vec<TierRule>) -> ModelPriceSchedule {
+    ModelPriceSchedule {
+        model: "diff-test".into(),
+        currency: "CNY".into(),
+        timezone_offset_minutes: 0,
+        default_tier_name: "default".into(),
+        default_tier: PriceRates {
+            input_cache_hit_per_1m: Decimal::new(1, 0),
+            input_cache_miss_per_1m: Decimal::new(2, 0),
+            output_per_1m: Decimal::new(3, 0),
+        },
+        override_rules: rules,
+    }
+}
+
+#[test]
+fn diff_schedules_handles_equal_and_unequal_override_rule_lengths() {
+    let r0 = diff_rule("alpha", Weekday::Mon, Decimal::new(10, 0));
+    let r0_changed = diff_rule("alpha", Weekday::Mon, Decimal::new(25, 0));
+    let r1 = diff_rule("beta", Weekday::Tue, Decimal::new(20, 0));
+
+    let base = diff_schedule(vec![r0.clone(), r1.clone()]);
+    assert!(diff_schedules(std::slice::from_ref(&base), std::slice::from_ref(&base)).is_empty());
+
+    // Equal-length override_rules must diff element-by-element.
+    let eq_changed = diff_schedule(vec![r0_changed, r1.clone()]);
+    let eq_items: Vec<PricingDiffItem> = diff_schedules(&[base], &[eq_changed]);
+    assert_eq!(eq_items.len(), 1);
+    assert_eq!(eq_items[0].change_kind, "changed");
+    assert_eq!(eq_items[0].field, "override_rules[0].rates.output_per_1m");
+
+    // Unequal-length override_rules with identical prefix must emit array-level diff.
+    let short = diff_schedule(vec![r0.clone()]);
+    let long = diff_schedule(vec![r0, r1]);
+    for (old, new) in [(&short, &long), (&long, &short)] {
+        let items = diff_schedules(std::slice::from_ref(old), std::slice::from_ref(new));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].change_kind, "changed");
+        assert_eq!(items[0].field, "override_rules");
     }
 }

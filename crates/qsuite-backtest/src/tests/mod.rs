@@ -2,6 +2,7 @@ mod account;
 mod archive;
 mod factors;
 mod market;
+mod proptest_corporate_action;
 mod safe_haven;
 
 use std::{collections::BTreeMap, fs};

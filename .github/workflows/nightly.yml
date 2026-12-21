@@ -161,11 +161,12 @@ jobs:
           mkdir -p /tmp/mutants-out
           set +e
           cargo mutants \
-            -p qsuite-pricing -p qsuite-core \
+            -p qsuite-pricing -p qsuite-core -p qsuite-backtest \
             --file crates/qsuite-pricing/src/calc.rs \
             --file crates/qsuite-pricing/src/diff.rs \
             --file crates/qsuite-core/src/decimal.rs \
             --file crates/qsuite-core/src/date.rs \
+            --file crates/qsuite-backtest/src/corporate_action.rs \
             --test-tool=nextest \
             --no-shuffle \
             -o /tmp/mutants-out 2>&1 | tee /tmp/mutants-out/run.log
