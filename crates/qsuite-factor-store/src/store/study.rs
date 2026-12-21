@@ -503,17 +503,39 @@ impl FactorStore {
             .collect::<rusqlite::Result<_>>()?;
         let status = q.status.map(|s| s.to_string());
         let pattern = q.query.as_deref().and_then(eval::like_pattern);
-        const FILTER: &str = r"FROM studies WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR universe=?2)
- AND (?3 IS NULL OR name LIKE ?3 ESCAPE '\' OR description LIKE ?3 ESCAPE '\' OR CAST(id AS TEXT) LIKE ?3 ESCAPE '\')
- AND (?4 IS NULL OR market=?4)";
+        let dir = match q.order.unwrap_or(FactorSortOrder::Desc) {
+            FactorSortOrder::Asc => "ASC",
+            FactorSortOrder::Desc => "DESC",
+        };
+        const FILTER: &str = r"WHERE (?1 IS NULL OR s.status=?1) AND (?2 IS NULL OR s.universe=?2)
+ AND (?3 IS NULL OR s.name LIKE ?3 ESCAPE '\' OR s.description LIKE ?3 ESCAPE '\' OR CAST(s.id AS TEXT) LIKE ?3 ESCAPE '\')
+ AND (?4 IS NULL OR s.market=?4)";
         let total = tx.query_row(
-            &format!("SELECT count(*) {FILTER}"),
+            &format!("SELECT count(*) FROM studies s {FILTER}"),
             params![status, q.universe, pattern, market],
             |r| r.get(0),
         )?;
+        let (join_sql, order_sql) = match q.sort.unwrap_or(StudySortField::UpdatedAt) {
+            StudySortField::UpdatedAt => (String::new(), format!("s.updated_at {dir}, s.id {dir}")),
+            StudySortField::Id => (String::new(), format!("s.id {dir}")),
+            StudySortField::Factors => {
+                let eligible_sql = factor_sets::ELIGIBLE.replace("?2", "cs.end_date").replace(
+                    "?3",
+                    "CASE WHEN s.universe='all-etf' THEN 'etf_only' ELSE 'stock_only' END",
+                );
+                (
+                    "LEFT JOIN study_segments cs ON cs.study_id = s.id AND cs.seq = s.current_segment_seq".to_owned(),
+                    format!(
+                        "(SELECT count(*) FROM study_factors sf JOIN factors f ON f.id=sf.factor_id WHERE sf.study_id=s.id AND sf.status='accepted' AND f.kind='expr') {dir}, \
+                         (SELECT count(*) FROM study_factors sf JOIN factors f ON f.id=sf.factor_id LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=s.id AND {eligible_sql}) {dir}, \
+                         s.id {dir}"
+                    ),
+                )
+            }
+        };
         let items = tx
             .prepare(&format!(
-                "SELECT id {FILTER} ORDER BY id DESC LIMIT ?5 OFFSET ?6"
+                "SELECT s.id FROM studies s {join_sql} {FILTER} ORDER BY {order_sql} LIMIT ?5 OFFSET ?6"
             ))?
             .query_map(
                 params![
@@ -976,7 +998,7 @@ impl FactorStore {
                     input.bar_interval,
                     input.fee_bps,
                     input.name.trim(),
-                    input.description,
+                    input.description.trim(),
                     input.universe.trim(),
                     input.benchmark,
                     input.min_list_days,

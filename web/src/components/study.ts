@@ -35,11 +35,17 @@ export function phaseLabels(study: StudyRecord, seq: number) {
   return phases.filter((p) => phaseSeq(study, p.kind) === seq).map((p) => p.label).join(' · ');
 }
 
-export function currentStep(study: StudyRecord) {
+export function currentStepParts(study: StudyRecord): { segment: string; phases?: string; closed?: string } {
   const name = study.segments.find((s) => s.seq === study.current_segment_seq)!.name;
-  if (study.status === 'completed') return '已完成全部阶段';
-  if (study.status === 'voided') return '作废于' + name;
-  return name + ' · ' + phaseLabels(study, study.current_segment_seq);
+  if (study.status === 'completed') return { segment: name, closed: '已完成全部阶段' };
+  if (study.status === 'voided') return { segment: name, closed: '作废于' + name };
+  return { segment: name, phases: phaseLabels(study, study.current_segment_seq) };
+}
+
+export function currentStep(study: StudyRecord) {
+  const parts = currentStepParts(study);
+  if (parts.closed) return parts.closed;
+  return parts.segment + ' · ' + (parts.phases ?? '');
 }
 
 export function resolveSubview(study: StudyRecord, requested?: StudySubview): StudySubview {

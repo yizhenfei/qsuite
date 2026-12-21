@@ -42,6 +42,8 @@ struct ListStudiesParams {
     status: Option<StudyStatus>,
     universe: Option<String>,
     q: Option<String>,
+    sort: Option<StudySortField>,
+    order: Option<FactorSortOrder>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -63,6 +65,8 @@ async fn list_studies(
             .and_then(non_blank)
             .map(str::to_owned),
         query: params.q.as_deref().and_then(non_blank).map(str::to_owned),
+        sort: params.sort,
+        order: params.order,
         limit: page_limit(params.limit)?,
         offset: params.offset.unwrap_or_default(),
     };

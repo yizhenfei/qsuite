@@ -28,6 +28,7 @@ export type FactorSort =
   | 'updated_at';
 export type FactorSortOrder = 'asc' | 'desc';
 export type StudySignalRole = 'models' | 'factors';
+export type StudySortField = 'updated_at' | 'id' | 'factors';
 
 export interface FactorQuery {
   study_id?: number;

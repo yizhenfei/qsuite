@@ -14,7 +14,7 @@ import type {
   TaskPageDto, TaskViewDto, UpdateAutoscalerSettingsInput, WorkerClusterSummary, WorkerMetricSeriesDto,
   StudyFactorSetRecord, StudyFactorSetPage, FactorSetFilterSpec, FactorSetPreview, StudyFactorSetDetail, CreateStudyFactorSetInput, UpdateStudyFactorSetInput,
   CombineRunListFilter, CreateStudyCombineRunInput, StudyCombineRunRecord, StudyCombineRunDetail, SingleFactorBenchmark,
-  StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
+  StudyTemplate, StudyStatus, StudySortField, FactorSortOrder, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
   AuthState, ManagedTaskPage, MiningLlmReconcileAction, TaskStatusFilter,
   CurationOverride, CurationRunMode, CurationTask, CurationStats, EventStatus,
   FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
@@ -155,7 +155,16 @@ export const api = {
     body: { session_id: string; expected_state_version: number; op_id: string },
   ) => write<unknown>(`/workers/${workerId}/${action}`, 'POST', body),
   studyTemplates: (signal: AbortSignal) => request<StudyTemplate[]>('/study-templates', { signal }),
-  studies: (params: { market?: MarketDomain; status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>
+  studies: (params: {
+    market?: MarketDomain;
+    status?: StudyStatus;
+    universe?: string;
+    q?: string;
+    sort?: StudySortField;
+    order?: FactorSortOrder;
+    limit?: number;
+    offset?: number;
+  }, signal: AbortSignal) =>
     request<StudyPage>(`/studies${queryString(params)}`, { signal }),
   createStudy: (input: CreateStudyInput) => write<StudyRecord>('/studies', 'POST', input),
   study: (id: number, signal: AbortSignal) => request<StudyDetail>(`/studies/${id}`, { signal }),
