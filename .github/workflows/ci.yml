@@ -167,20 +167,17 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true'
         run: scripts/qa-check.sh reconcile
 
-  rust-test:
-    name: rust-test
+  rust-lint:
+    name: rust-lint
     needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     env:
-      LIGHTGBM_VERSION: v4.6.0
-      LIGHTGBM_SO_SHA256: 237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
-      QSUITE_NEXTEST_PROFILE: ci
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - name: Skip on docs-only PR
-        if: needs.changes.outputs.docs_only == 'true'
-        run: echo "skipped (docs-only)"
       - name: Checkout repository (SHA-256 compatible)
-        if: needs.changes.outputs.docs_only != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -198,33 +195,99 @@ jobs:
             git checkout --detach "${GITHUB_SHA}"
           fi
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.changes.outputs.docs_only != 'true'
         with:
           components: clippy
-      - uses: taiki-e/install-action@nextest
-        if: needs.changes.outputs.docs_only != 'true'
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.docs_only != 'true'
-      - name: Install LightGBM shared library (matches Dockerfile)
-        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          prefix-key: rust-lint
+      - name: Install mold linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgomp1
+          sudo apt-get install -y --no-install-recommends mold
+      - name: Run Clippy, feature checks, strategy checks, and doctests
+        run: scripts/qa-check.sh rust-lint
+
+  rust-nextest:
+    name: rust-test-${{ matrix.shard }}
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [control, bins, crates]
+    env:
+      LIGHTGBM_VERSION: v4.6.0
+      LIGHTGBM_SO_SHA256: 237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
+      QSUITE_NEXTEST_PROFILE: ci
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+          checkout_sha=$(git rev-parse HEAD)
+          if [ "$checkout_sha" != "${GITHUB_SHA}" ]; then
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+              fetch --no-tags origin "${GITHUB_SHA}"
+            git checkout --detach "${GITHUB_SHA}"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: rust-nextest-${{ matrix.shard }}
+      - name: Install mold linker and LightGBM shared library (matches Dockerfile)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold libgomp1
           curl -fsSL "https://github.com/lightgbm-org/LightGBM/releases/download/${LIGHTGBM_VERSION}/lib_lightgbm.so" \
             -o /tmp/lib_lightgbm.so
           echo "${LIGHTGBM_SO_SHA256}  /tmp/lib_lightgbm.so" | sha256sum -c -
           sudo install -m 0755 /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
           sudo ldconfig
-      - name: Run Clippy, strategy checks, doctests, build qworker, and nextest
-        if: needs.changes.outputs.docs_only != 'true'
-        run: scripts/qa-check.sh rust
+      - name: Run nextest shard (${{ matrix.shard }})
+        run: scripts/qa-check.sh rust-nextest "${{ matrix.shard }}"
       - name: Upload JUnit test report
-        if: always() && needs.changes.outputs.docs_only != 'true'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nextest-junit
+          name: nextest-junit-${{ matrix.shard }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
+
+  rust-test:
+    name: rust-test
+    needs: [changes, rust-lint, rust-nextest]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify parallel Rust checks passed
+        run: |
+          set -euo pipefail
+          if [[ "${{ needs.changes.result }}" != "success" ]]; then
+            echo "changes job did not succeed (result=${{ needs.changes.result }})" >&2
+            exit 1
+          fi
+          if [[ "${{ needs.changes.outputs.docs_only }}" == "true" ]]; then
+            echo "skipped (docs-only)"
+            exit 0
+          fi
+          echo "rust-lint=${{ needs.rust-lint.result }}"
+          echo "rust-nextest=${{ needs.rust-nextest.result }}"
+          if [[ "${{ needs.rust-lint.result }}" != "success" || "${{ needs.rust-nextest.result }}" != "success" ]]; then
+            echo "One or more parallel Rust checks failed." >&2
+            exit 1
+          fi
 
   risk-gates:
     name: risk-gates

@@ -18,7 +18,9 @@ Modes:
   web           Run Web console TypeScript typecheck and production Vite build
   reconcile     Run offline unit tests in tools/jq_reconcile and tools/crypto_reconcile
   fast          Run static + web + reconcile
-  rust          Run clippy + check_strategies + doctests + build qworker + nextest
+  rust-lint     Run clippy + default-feature checks + check_strategies + doctests
+  rust-nextest  Run build qworker (when needed) + nextest for shard [all|control|bins|crates]
+  rust          Run rust-lint + rust-nextest all
   all           Run fast + rust (full pre-merge / CI gate)
 EOF
 }
@@ -87,8 +89,8 @@ run_guards() {
     echo "==> [guards] Checking architectural invariants"
     "$py" scripts/check-invariants.py
     "$py" -m unittest discover -s scripts -p 'test_invariants.py' -v
-    echo "==> [guards] Testing ShellCheck policy, deployment guards, Git hooks, and PR risk gates"
-    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py scripts/test_pr_risk.py -v
+    echo "==> [guards] Testing ShellCheck policy, deployment guards, Git hooks, PR risk gates, and Rust test shards"
+    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py scripts/test_pr_risk.py scripts/test_rust_shards.py -v
     run_ruff
 }
 
@@ -141,7 +143,7 @@ run_reconcile() {
     fi
 }
 
-run_rust() {
+configure_rust_target_dirs() {
     # Ensure sibling qworker binary is placed in the same directory as test binaries
     # even when ~/.cargo/config.toml sets a separate build.build-dir.
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
@@ -152,6 +154,10 @@ run_rust() {
         export CARGO_TARGET_DIR="$ROOT/target"
         export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
     fi
+}
+
+run_rust_lint() {
+    configure_rust_target_dirs
 
     echo "==> [rust] cargo clippy --all-targets -- -D warnings"
     cargo clippy --all-targets -- -D warnings
@@ -165,18 +171,61 @@ run_rust() {
 
     echo "==> [rust] Running workspace doctests"
     cargo test --locked --workspace --doc
+}
 
-    echo "==> [rust] cargo build --bin qworker"
-    cargo build --bin qworker
+run_rust_nextest() {
+    local shard="${1:-all}"
+    case "$shard" in
+        all|control|bins|crates) ;;
+        *)
+            echo "Unknown rust-nextest shard: $shard (expected: all, control, bins, crates)" >&2
+            return 2
+            ;;
+    esac
+
+    configure_rust_target_dirs
+
+    local -a pkg_args=()
+    local build_qworker=true
+    if [[ "$shard" != "all" ]]; then
+        local py shard_output needs_qw pkg
+        local -a pkgs=()
+        py="$(find_guard_python)"
+        shard_output="$("$py" scripts/rust-test-shards.py --shard "$shard")"
+        if [[ -z "$shard_output" ]]; then
+            echo "Shard '$shard' resolved to zero packages" >&2
+            return 1
+        fi
+        mapfile -t pkgs <<< "$shard_output"
+        for pkg in "${pkgs[@]}"; do
+            if [[ -n "$pkg" ]]; then
+                pkg_args+=(-p "$pkg")
+            fi
+        done
+        needs_qw="$("$py" scripts/rust-test-shards.py --needs-qworker "$shard")"
+        if [[ "$needs_qw" != "true" ]]; then
+            build_qworker=false
+        fi
+    fi
+
+    if [[ "$build_qworker" == "true" ]]; then
+        echo "==> [rust-nextest:$shard] cargo build --bin qworker"
+        cargo build --bin qworker
+    fi
 
     local nextest_profile="${QSUITE_NEXTEST_PROFILE:-default}"
     if command -v cargo-nextest >/dev/null 2>&1; then
-        echo "==> [rust] cargo nextest run --profile $nextest_profile"
-        cargo nextest run --profile "$nextest_profile" --no-fail-fast
+        echo "==> [rust-nextest:$shard] cargo nextest run --profile $nextest_profile"
+        cargo nextest run --profile "$nextest_profile" --no-fail-fast ${pkg_args[@]+"${pkg_args[@]}"}
     else
-        echo "==> [rust] cargo test (cargo-nextest not installed)"
-        cargo test --no-fail-fast
+        echo "==> [rust-nextest:$shard] cargo test (cargo-nextest not installed)"
+        cargo test --no-fail-fast ${pkg_args[@]+"${pkg_args[@]}"}
     fi
+}
+
+run_rust() {
+    run_rust_lint
+    run_rust_nextest all
 }
 
 MODE="${1:-all}"
@@ -206,6 +255,12 @@ case "$MODE" in
         run_static
         run_web
         run_reconcile
+        ;;
+    rust-lint)
+        run_rust_lint
+        ;;
+    rust-nextest)
+        run_rust_nextest "${2:-all}"
         ;;
     rust)
         run_rust
