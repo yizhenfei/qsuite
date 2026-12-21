@@ -2113,3 +2113,169 @@ fn p1_fused_gru_matches_candle_nn_reference_and_batched_gradients() {
         }
     }
 }
+
+#[test]
+fn p2_sharded_gru_train_and_finalize_is_bit_exact_with_recursive_extra_and_filter() {
+    let (_dir, store, dates) = sized_market(100, false);
+    let mut eval = eval_config(&dates);
+    eval.start = dates[31];
+    eval.end = Some(dates[42]);
+    let extra = vec![FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 3, 1)'").unwrap()];
+    let cfg = GruTrainConfig {
+        window_mode: WindowMode::Rolling,
+        train_window: 5,
+        valid_window: 2,
+        retrain_every: 2,
+        embargo_days: None,
+        label_horizon: 1,
+        label_mode: LabelMode::CsRank,
+        preprocess: FeaturePreprocess::CsZscore,
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        seq_len: 3,
+        min_valid_steps_ratio: 0.5,
+        sample_filter: Some(Box::new(qsuite_combine::SampleFilter {
+            min_price: Some(qsuite_combine::Threshold(Decimal::from(1))),
+            ..Default::default()
+        })),
+        rank_within_filtered: Some(true),
+        predict_scope: Default::default(),
+        gru: GruHyperParams {
+            hidden_size: 4,
+            num_layers: 1,
+            layer_norm: true,
+            dropout: 0.1,
+            loss: GruLoss::IcLoss,
+            epochs: 2,
+            early_stopping_patience: 2,
+            days_per_batch: 2,
+            seeds: vec![42, 43],
+            device: DevicePreference::Cpu,
+            ..Default::default()
+        },
+    };
+    let stop = AtomicBool::new(false);
+    let opts = GruRuntimeOptions {
+        compute_threads: Some(2),
+        train_memory_budget_bytes: 512 * 1024 * 1024,
+    };
+
+    let mut full_engine = DataEngine::new(store.clone());
+    let full = run_gru_train_with_options(
+        &mut full_engine,
+        &extra,
+        &eval,
+        &cfg,
+        None,
+        opts,
+        &stop,
+        None,
+    )
+    .unwrap();
+
+    let mut prep_engine = DataEngine::new(store.clone());
+    let info = prepare_gru_schedule(&mut prep_engine, &extra, &eval, &cfg, &stop).unwrap();
+    assert_eq!(info.total_folds, full.folds.len());
+    assert!(info.total_folds >= 4);
+    assert_eq!(info.spec_hash, full.spec_hash);
+
+    let mid = info.total_folds / 2;
+    let mut s1_engine = DataEngine::new(store.clone());
+    let s1 = run_gru_shard_with_options(
+        &mut s1_engine,
+        &extra,
+        &eval,
+        &cfg,
+        0..mid,
+        info.total_folds,
+        opts,
+        &stop,
+        None,
+    )
+    .unwrap();
+    let mut s2_engine = DataEngine::new(store.clone());
+    let s2 = run_gru_shard_with_options(
+        &mut s2_engine,
+        &extra,
+        &eval,
+        &cfg,
+        mid..info.total_folds,
+        info.total_folds,
+        opts,
+        &stop,
+        None,
+    )
+    .unwrap();
+
+    // Pass shards in reverse order to verify finalize sorts and stitches deterministically.
+    let mut fin_engine = DataEngine::new(store);
+    let sharded = finalize_gru_shards(
+        &mut fin_engine,
+        &extra,
+        &eval,
+        &cfg,
+        None,
+        vec![
+            GruShardFinalInput {
+                fold_start: s2.fold_start,
+                fold_end: s2.fold_end,
+                oos_row_start: s2.oos_row_start,
+                oos_row_end: s2.oos_row_end,
+                securities_count: s2.securities_count,
+                oos_predicted_cells: s2.oos_predicted_cells,
+                folds: s2.folds,
+                fold_models: s2.fold_models,
+                oos_signals_slice: s2.oos_signals_slice,
+            },
+            GruShardFinalInput {
+                fold_start: s1.fold_start,
+                fold_end: s1.fold_end,
+                oos_row_start: s1.oos_row_start,
+                oos_row_end: s1.oos_row_end,
+                securities_count: s1.securities_count,
+                oos_predicted_cells: s1.oos_predicted_cells,
+                folds: s1.folds,
+                fold_models: s1.fold_models,
+                oos_signals_slice: s1.oos_signals_slice,
+            },
+        ],
+        &stop,
+    )
+    .unwrap();
+
+    assert_eq!(sharded.spec_hash, full.spec_hash);
+    assert_eq!(sharded.oos_predicted_cells, full.oos_predicted_cells);
+    assert_eq!(sharded.folds.len(), full.folds.len());
+    for (a, b) in sharded.folds.iter().zip(&full.folds) {
+        assert_eq!(a.fold_index, b.fold_index);
+        assert_eq!(a.train_samples, b.train_samples);
+        assert_eq!(a.valid_samples, b.valid_samples);
+        assert_eq!(a.pred_samples, b.pred_samples);
+        assert_eq!(a.seeds, b.seeds);
+    }
+    assert_eq!(sharded.fold_models.len(), full.fold_models.len());
+    for (a, b) in sharded.fold_models.iter().zip(&full.fold_models) {
+        assert_eq!(a.fold_index, b.fold_index);
+        assert_eq!(a.seed, b.seed);
+        assert_eq!(a.best_epoch, b.best_epoch);
+        assert_eq!(a.safetensors_bytes, b.safetensors_bytes);
+    }
+    assert_eq!(
+        sharded
+            .oos_signals
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        full.oos_signals
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        sharded.eval.rank_ic.mean.map(f64::to_bits),
+        full.eval.rank_ic.mean.map(f64::to_bits)
+    );
+    assert_eq!(
+        sharded.eval.portfolio.ir.map(f64::to_bits),
+        full.eval.portfolio.ir.map(f64::to_bits)
+    );
+}

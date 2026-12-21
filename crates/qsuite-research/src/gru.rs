@@ -166,6 +166,89 @@ struct Trial {
     duplicate: bool,
 }
 
+const MIN_GRU_SHARD_FOLDS: usize = 8;
+const FINALIZE_BLOB_BUDGET: usize = qsuite_worker_proto::MAX_MESSAGE_BYTES - 4 * 1024 * 1024;
+
+pub fn plan_gru_shards(
+    total_folds: usize,
+    seeds: usize,
+    epochs: usize,
+) -> Vec<std::ops::Range<usize>> {
+    if total_folds < MIN_GRU_SHARD_FOLDS {
+        return std::iter::once(0..total_folds).collect();
+    }
+    let epoch_weight = epochs.max(1).div_ceil(10);
+    let effective_work = total_folds
+        .saturating_mul(seeds.max(1))
+        .saturating_mul(epoch_weight);
+    let shard_count = (effective_work / 16)
+        .clamp(2, 12)
+        .min(total_folds / 4)
+        .max(1);
+    if shard_count <= 1 {
+        return std::iter::once(0..total_folds).collect();
+    }
+    let base = total_folds / shard_count;
+    let rem = total_folds % shard_count;
+    let mut ranges = Vec::with_capacity(shard_count);
+    let mut start = 0usize;
+    for i in 0..shard_count {
+        let len = base + usize::from(i < rem);
+        let end = start + len;
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+struct GruShardSource {
+    eval: EvalConfig,
+    gru_config: GruTrainConfig,
+    extra_factors: Vec<WireCombineInputFactor>,
+    device_preference: DevicePreference,
+    ranges: Vec<std::ops::Range<usize>>,
+    total_folds: usize,
+    seeds: usize,
+}
+
+impl OrderedRequestSource for GruShardSource {
+    fn len(&self) -> usize {
+        self.ranges.len()
+    }
+    fn kind(&self) -> ComputeKind {
+        ComputeKind::RunGruTrain
+    }
+    fn item_spec(&self, index: usize) -> OrderedItemSpec {
+        let work_units = self.ranges[index]
+            .len()
+            .max(1)
+            .saturating_mul(self.seeds.max(1));
+        OrderedItemSpec {
+            kind: ComputeKind::RunGruTrain,
+            work_units,
+            max_parallelism: work_units.max(1),
+            requires_lightgbm: false,
+            device_preference: Some(self.device_preference),
+            required_gru_backend: None,
+            required_target_abi: None,
+        }
+    }
+    fn build_request(&mut self, index: usize) -> std::result::Result<ComputeRequest, ProtoError> {
+        let range = self.ranges[index].clone();
+        Ok(ComputeRequest::RunGruShard(
+            qsuite_worker_proto::RunGruShardRequest {
+                eval: self.eval.clone(),
+                gru_config: self.gru_config.clone(),
+                extra_factors: self.extra_factors.clone(),
+                device_preference: self.device_preference,
+                fold_start: range.start,
+                fold_end: range.end,
+                total_folds: self.total_folds,
+            },
+        ))
+    }
+}
+
 struct GruTrialSource<'a> {
     ctx: &'a Run<'a>,
     trials: &'a [Trial],
@@ -396,11 +479,266 @@ fn run_trials(
     let mut stopped_early = false;
     let stream_started = Instant::now();
 
+    let mut on_progress = on_progress;
     let non_dup_trial_indices: Vec<usize> = non_dup_indices
         .iter()
         .map(|&idx| trials[idx].candidate.trial_index)
         .collect();
-    if !non_dup_indices.is_empty() {
+    let mut handled_sharded = false;
+    if non_dup_indices.len() == 1
+        && !matches!(
+            ctx.cfg.device,
+            DevicePreference::Cuda | DevicePreference::Metal
+        )
+    {
+        let target_idx = non_dup_indices[0];
+        let trial = &trials[target_idx];
+        let seeds = trial.candidate.train_config.gru.seeds.len().max(1);
+        let epochs = trial.candidate.train_config.gru.epochs.max(1);
+        let estimated_folds = gru_training_units(&eval, &trial.candidate.train_config) / seeds;
+        if estimated_folds >= MIN_GRU_SHARD_FOLDS {
+            let prep_req = ComputeRequest::PrepareGru(ctx.request(trial));
+            let prep_res = compute(backend, prep_req, Some(stop));
+            let prep_opt = match prep_res {
+                Ok(ComputeResponse::GruPrepared(prep)) => Some(prep),
+                Ok(_) => {
+                    return Err(proto_error(ProtoError::Invalid("expected GruPrepared")));
+                }
+                Err(error @ FactorStoreError::Interrupted(_)) => return Err(error),
+                Err(error) => {
+                    handled_sharded = true;
+                    while next_commit < target_idx {
+                        let dup_trial = &trials[next_commit];
+                        next_commit += 1;
+                        if dup_trial.duplicate {
+                            ctx.record(dup_trial, stream_started, Outcome::HashDup, json!({}))?;
+                        }
+                    }
+                    next_commit = target_idx + 1;
+                    let message = error.to_string();
+                    ctx.record(
+                        trial,
+                        stream_started,
+                        Outcome::TrainFailed,
+                        json!({"error": message}),
+                    )?;
+                    failures += 1;
+                    last_failure = Some(message);
+                    None
+                }
+            };
+            if let Some(prep) = prep_opt {
+                let shard_ranges = plan_gru_shards(prep.total_folds, seeds, epochs);
+                if shard_ranges.len() > 1 {
+                    handled_sharded = true;
+                    ctx.running()?;
+                    while next_commit < target_idx {
+                        let dup_trial = &trials[next_commit];
+                        next_commit += 1;
+                        if dup_trial.duplicate {
+                            ctx.record(dup_trial, stream_started, Outcome::HashDup, json!({}))?;
+                        }
+                    }
+                    next_commit = target_idx + 1;
+                    let total_units = prep.total_folds.saturating_mul(seeds).max(1);
+                    let shard_count = shard_ranges.len();
+                    backend.report_supply_spec(
+                        "gru_train",
+                        gru_demand_spec.clone(),
+                        total_units,
+                        total_units.max(shard_count),
+                    );
+                    if let Some(cb) = on_progress.as_deref_mut() {
+                        cb(GruProgressEvent {
+                            trial_index: trial.candidate.trial_index,
+                            stage: "gru_preparing".into(),
+                            done: 0,
+                            total: total_units,
+                            detail: format!(
+                                "折分片并发派发: {} 折分为 {} 分片 (种子数 {})",
+                                prep.total_folds, shard_count, seeds
+                            ),
+                            fraction: Some(0.0),
+                        });
+                    }
+                    let mut source = GruShardSource {
+                        eval: eval.clone(),
+                        gru_config: trial.candidate.train_config.clone(),
+                        extra_factors: inputs(&ctx.cfg.extra_factors),
+                        device_preference: ctx.cfg.device,
+                        ranges: shard_ranges.clone(),
+                        total_folds: prep.total_folds,
+                        seeds,
+                    };
+                    let mut per_shard_done = vec![0usize; shard_count];
+                    let mut last_global_done = 0usize;
+                    let mut progress_adapter = on_progress.as_deref_mut().map(|cb| {
+                        |shard_idx: usize, p: KernelProgress| {
+                            if let Some(slot) = per_shard_done.get_mut(shard_idx) {
+                                *slot = (*slot).max(p.done);
+                            }
+                            let global_done = per_shard_done.iter().sum::<usize>().min(total_units);
+                            last_global_done = last_global_done.max(global_done);
+                            let stage = p.stage.unwrap_or_else(|| "gru_training".into());
+                            let detail = if p.line.is_empty() {
+                                String::new()
+                            } else {
+                                format!("[分片 {}/{}] {}", shard_idx + 1, shard_count, p.line)
+                            };
+                            cb(GruProgressEvent {
+                                trial_index: trial.candidate.trial_index,
+                                stage,
+                                done: last_global_done,
+                                total: total_units,
+                                detail,
+                                fraction: Some(
+                                    (last_global_done as f64 / total_units as f64).clamp(0.0, 1.0),
+                                ),
+                            });
+                        }
+                    });
+                    let progress_dyn: Option<&mut OrderedProgressCallback<'_>> =
+                        progress_adapter.as_mut().map(|f| f as _);
+                    let mut finalize_parts = Vec::with_capacity(shard_count);
+                    let mut finalize_blobs = Vec::new();
+                    let mut shard_err: Option<ProtoError> = None;
+                    let stream_res = backend.execute_request_stream(
+                        RequestStream::Ordered {
+                            source: &mut source,
+                            on_progress: progress_dyn,
+                        },
+                        stop,
+                        &mut |_b, range, res| {
+                            let out = match res {
+                                Ok(ComputeResponse::GruShardCompleted(s)) => s,
+                                Ok(_) => {
+                                    shard_err =
+                                        Some(ProtoError::Invalid("expected GruShardCompleted"));
+                                    return Ok(StreamDecision::Stop);
+                                }
+                                Err(ProtoError::Cancelled) => return Err(ProtoError::Cancelled),
+                                Err(err) => {
+                                    shard_err = Some(err);
+                                    return Ok(StreamDecision::Stop);
+                                }
+                            };
+                            let expected = &shard_ranges[range.start];
+                            if out.fold_start != expected.start || out.fold_end != expected.end {
+                                shard_err = Some(ProtoError::Invalid("GRU shard range mismatch"));
+                                return Ok(StreamDecision::Stop);
+                            }
+                            let model_bytes = out.model_blob.bytes(&out.blobs)?;
+                            qsuite_worker_proto::verify_blob_sha256(
+                                model_bytes,
+                                &out.model_sha256,
+                            )?;
+                            let signal_bytes = out.signal_blob.bytes(&out.blobs)?;
+                            qsuite_worker_proto::verify_blob_sha256(
+                                signal_bytes,
+                                &out.signal_sha256,
+                            )?;
+                            let next_total = finalize_blobs
+                                .len()
+                                .checked_add(model_bytes.len())
+                                .and_then(|n| n.checked_add(signal_bytes.len()))
+                                .ok_or(ProtoError::TooLarge)?;
+                            if next_total > FINALIZE_BLOB_BUDGET {
+                                shard_err = Some(ProtoError::TooLarge);
+                                return Ok(StreamDecision::Stop);
+                            }
+                            let model_offset = u32::try_from(finalize_blobs.len())
+                                .map_err(|_| ProtoError::TooLarge)?;
+                            let model_len = u32::try_from(model_bytes.len())
+                                .map_err(|_| ProtoError::TooLarge)?;
+                            finalize_blobs.extend_from_slice(model_bytes);
+                            let signal_offset = u32::try_from(finalize_blobs.len())
+                                .map_err(|_| ProtoError::TooLarge)?;
+                            let signal_len = u32::try_from(signal_bytes.len())
+                                .map_err(|_| ProtoError::TooLarge)?;
+                            finalize_blobs.extend_from_slice(signal_bytes);
+                            finalize_parts.push(qsuite_worker_proto::WireGruShardPart {
+                                fold_start: out.fold_start,
+                                fold_end: out.fold_end,
+                                oos_row_start: out.oos_row_start,
+                                oos_row_end: out.oos_row_end,
+                                securities_count: out.securities_count,
+                                oos_predicted_cells: out.oos_predicted_cells,
+                                folds: out.folds,
+                                model_sha256: out.model_sha256,
+                                model_blob: BlobRef {
+                                    offset: model_offset,
+                                    len: model_len,
+                                },
+                                signal_sha256: out.signal_sha256,
+                                signal_blob: BlobRef {
+                                    offset: signal_offset,
+                                    len: signal_len,
+                                },
+                            });
+                            Ok(StreamDecision::Continue)
+                        },
+                    );
+                    if let Err(err) = stream_res {
+                        if matches!(err, ProtoError::Cancelled) {
+                            return Err(proto_error(err));
+                        }
+                        shard_err.get_or_insert(err);
+                    }
+                    let fin_res = if let Some(err) = shard_err {
+                        Err(proto_error(err))
+                    } else {
+                        if let Some(cb) = on_progress.as_deref_mut() {
+                            cb(GruProgressEvent {
+                                trial_index: trial.candidate.trial_index,
+                                stage: "gru_evaluating".into(),
+                                done: total_units,
+                                total: total_units,
+                                detail: format!("汇总 {} 个分片并评估指标", shard_count),
+                                fraction: Some(1.0),
+                            });
+                        }
+                        let fin_req =
+                            ComputeRequest::FinalizeGru(qsuite_worker_proto::FinalizeGruRequest {
+                                eval: eval.clone(),
+                                gru_config: trial.candidate.train_config.clone(),
+                                extra_factors: inputs(&ctx.cfg.extra_factors),
+                                device_preference: ctx.cfg.device,
+                                fingerprint: Some(ctx.fp.clone()),
+                                shards: finalize_parts,
+                                blobs: finalize_blobs,
+                            });
+                        compute(backend, fin_req, Some(stop))
+                    };
+                    match fin_res {
+                        Err(error @ FactorStoreError::Interrupted(_)) => return Err(error),
+                        Err(error) => {
+                            let message = error.to_string();
+                            ctx.record(
+                                trial,
+                                stream_started,
+                                Outcome::TrainFailed,
+                                json!({"error": message}),
+                            )?;
+                            failures += 1;
+                            last_failure = Some(message);
+                        }
+                        Ok(ComputeResponse::RunGruTrain(output)) => {
+                            if ctx.decide(backend, trial, stream_started, *output)? {
+                                accepted += 1;
+                                if accepted >= target {
+                                    stopped_early = true;
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            return Err(proto_error(ProtoError::Invalid("expected RunGruTrain")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !handled_sharded && !non_dup_indices.is_empty() {
         let mut source = GruTrialSource {
             ctx: &ctx,
             trials: &trials,
