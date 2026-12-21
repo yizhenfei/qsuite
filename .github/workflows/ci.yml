@@ -433,3 +433,201 @@ jobs:
       - name: Enforce high-risk PR gates
         if: steps.classify.outputs.has_risk == 'true'
         run: python3 "${RISK_SCRIPT}" --mode enforce --files-file /tmp/pr-files.txt --diff-file /tmp/pr.diff --summary-file "$GITHUB_STEP_SUMMARY"
+
+  diff-coverage:
+    name: diff-coverage
+    needs: [changes]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      LIGHTGBM_VERSION: v4.6.0
+      LIGHTGBM_SO_SHA256: 237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
+      QSUITE_NEXTEST_PROFILE: ci
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - name: Skip when no Rust PR diff coverage check is needed
+        if: needs.changes.outputs.run_rust != 'true' || github.event_name != 'pull_request'
+        run: |
+          echo "diff-coverage: skipped (run_rust=${{ needs.changes.outputs.run_rust }}, event=${{ github.event_name }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "skipped"
+
+      - name: Checkout repository and trusted base coverage judge (SHA-256 compatible)
+        if: needs.changes.outputs.run_rust == 'true' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+          checkout_sha=$(git rev-parse HEAD)
+          if [ "$checkout_sha" != "${GITHUB_SHA}" ]; then
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+              fetch --no-tags origin "${GITHUB_SHA}"
+            git checkout --detach "${GITHUB_SHA}"
+          fi
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+          mkdir -p /tmp/trusted
+          if git show "origin/${GITHUB_BASE_REF}:scripts/check-diff-coverage.py" > /tmp/trusted/check-diff-coverage.py 2>/dev/null \
+             && python3 /tmp/trusted/check-diff-coverage.py --help 2>/dev/null | grep -q -- '--min-percent'; then
+            echo "COV_SCRIPT=/tmp/trusted/check-diff-coverage.py" >> "$GITHUB_ENV"
+            echo "Using trusted baseline coverage judge from origin/${GITHUB_BASE_REF}"
+          else
+            echo "COV_SCRIPT=scripts/check-diff-coverage.py" >> "$GITHUB_ENV"
+            echo "Baseline lacks scripts/check-diff-coverage.py (bootstrap PR); using PR copy"
+          fi
+
+      - name: Resolve changed Rust production packages and reverse dependencies
+        id: plan
+        if: needs.changes.outputs.run_rust == 'true' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > /tmp/pr-files.txt
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -H "Accept: application/vnd.github.v3.diff" > /tmp/pr.diff || true
+          if [[ ! -s /tmp/pr.diff && -s /tmp/pr-files.txt ]]; then
+            git diff --unified=0 "origin/${GITHUB_BASE_REF}...HEAD" -- '*.rs' > /tmp/pr.diff || true
+          fi
+          plan_json="$(python3 "${COV_SCRIPT}" --mode resolve-packages --files-file /tmp/pr-files.txt)"
+          echo "$plan_json"
+          python3 - "$plan_json" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          print(f"has_prod_rust={'true' if data['has_prod_rust'] else 'false'}")
+          print(f"workspace={'true' if data['workspace'] else 'false'}")
+          print(f"needs_qworker={'true' if data['needs_qworker'] else 'false'}")
+          print(f"packages_json={json.dumps(data['test_packages'])}")
+          PY
+
+      - name: Skip when no Rust production code changed
+        if: needs.changes.outputs.run_rust == 'true' && github.event_name == 'pull_request' && steps.plan.outputs.has_prod_rust == 'false'
+        run: |
+          echo "diff-coverage: skipped (no Rust production code changes)" >> "$GITHUB_STEP_SUMMARY"
+          echo "skipped (no Rust production code changes)"
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.plan.outputs.has_prod_rust == 'true'
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+        if: steps.plan.outputs.has_prod_rust == 'true'
+
+      - uses: taiki-e/install-action@nextest
+        if: steps.plan.outputs.has_prod_rust == 'true'
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.plan.outputs.has_prod_rust == 'true'
+        with:
+          prefix-key: rust-diff-cov
+
+      - name: Install mold linker and LightGBM shared library
+        if: steps.plan.outputs.has_prod_rust == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold libgomp1
+          curl -fsSL "https://github.com/lightgbm-org/LightGBM/releases/download/${LIGHTGBM_VERSION}/lib_lightgbm.so" \
+            -o /tmp/lib_lightgbm.so
+          echo "${LIGHTGBM_SO_SHA256}  /tmp/lib_lightgbm.so" | sha256sum -c -
+          sudo install -m 0755 /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
+          sudo ldconfig
+
+      - name: Measure and evaluate Rust diff line coverage (>= 90%)
+        id: measure
+        if: steps.plan.outputs.has_prod_rust == 'true'
+        env:
+          WORKSPACE_MODE: ${{ steps.plan.outputs.workspace }}
+          NEEDS_QWORKER: ${{ steps.plan.outputs.needs_qworker }}
+          PACKAGES_JSON: ${{ steps.plan.outputs.packages_json }}
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="${PWD}/target"
+          export CARGO_BUILD_BUILD_DIR="${PWD}/target"
+          # shellcheck disable=SC2046
+          eval "$(cargo llvm-cov show-env --sh)"
+          rm -f "${CARGO_LLVM_COV_TARGET_DIR:-$CARGO_TARGET_DIR}"/*.profraw
+
+          if [[ "$NEEDS_QWORKER" == "true" ]]; then
+            cargo build --locked --bin qworker
+          fi
+
+          declare -a pkg_args=()
+          if [[ "$WORKSPACE_MODE" == "true" ]]; then
+            pkg_args=(--workspace)
+          else
+            mapfile -t pkgs < <(python3 -c 'import json, os, sys; [print(p) for p in json.loads(os.environ["PACKAGES_JSON"])]')
+            for pkg in "${pkgs[@]}"; do
+              if [[ -n "$pkg" ]]; then
+                pkg_args+=(-p "$pkg")
+              fi
+            done
+          fi
+
+          cargo nextest run --locked --profile ci --no-fail-fast "${pkg_args[@]}"
+          cargo llvm-cov report --lcov --output-path /tmp/diff-cov.lcov
+
+          set +e
+          python3 "${COV_SCRIPT}" \
+            --mode check \
+            --diff-file /tmp/pr.diff \
+            --lcov-file /tmp/diff-cov.lcov \
+            --min-percent 90.0 \
+            --min-lines 10 \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            --comment-file /tmp/diff-cov-comment.md
+          cov_rc=$?
+          set -e
+          if [[ "$cov_rc" -eq 0 ]]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post or update PR diff coverage comment
+        if: always() && steps.plan.outputs.has_prod_rust == 'true' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COV_PASSED: ${{ steps.measure.outputs.passed }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f /tmp/diff-cov-comment.md ]]; then
+            echo "No diff coverage comment file generated; skipping."
+            exit 0
+          fi
+          comment_id="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.body | contains("<!-- qsuite-diff-coverage -->")) | .id' | head -n 1 || true)"
+          body_json="$(python3 -c 'import json, pathlib, sys; print(json.dumps({"body": pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")}))' /tmp/diff-cov-comment.md)"
+          if [[ "${COV_PASSED}" != "true" ]]; then
+            if [[ -n "${comment_id}" ]]; then
+              printf '%s' "${body_json}" | gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" --input - >/dev/null
+              echo "Updated sticky diff coverage comment #${comment_id}."
+            else
+              printf '%s' "${body_json}" | gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --input - >/dev/null
+              echo "Created sticky diff coverage comment."
+            fi
+          elif [[ -n "${comment_id}" ]]; then
+            printf '%s' "${body_json}" | gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" --input - >/dev/null
+            echo "Updated sticky diff coverage comment #${comment_id} to passing state."
+          else
+            echo "Diff coverage passed and no existing comment; staying silent."
+          fi
+
+      - name: Enforce diff coverage gate result
+        if: steps.plan.outputs.has_prod_rust == 'true'
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.measure.outputs.passed }}" != "true" ]]; then
+            echo "Diff line coverage gate failed (threshold: 90.0% on >= 10 executable lines)." >&2
+            exit 1
+          fi

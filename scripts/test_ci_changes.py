@@ -162,7 +162,7 @@ class ClassifyCiChangesTest(unittest.TestCase):
                 )
 
     def test_unknown_root_and_build_files_force_rust(self) -> None:
-        for path in ("foo.txt", "Dockerfile", "Cargo.toml"):
+        for path in ("foo.txt", "Dockerfile", "Cargo.toml", "scripts/check-diff-coverage.py"):
             with self.subTest(path=path):
                 result = CLASSIFIER.classify_changes([path])
                 self._assert_flags(

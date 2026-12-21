@@ -665,7 +665,7 @@ def _strip_rust_comments_and_strings(source: str) -> str:
         return "".join("\n" if ch == "\n" else " " for ch in text)
 
     return re.sub(
-        r'//[^\n]*|/\*.*?\*/|\br(?P<hashes>#{0,255})".*?"(?P=hashes)|"(?:\\.|[^"\\])*"',
+        r'//[^\n]*|/\*.*?\*/|\b[bc]?r(?P<hashes>#{0,255})".*?"(?P=hashes)|"(?:\\.|[^"\\])*"',
         repl,
         source,
         flags=re.DOTALL,
@@ -1129,6 +1129,127 @@ def check_empty_test_bodies() -> list[str]:
     return errors
 
 
+COVERAGE_EXCLUSION_EXCEPTIONS: dict[str, str] = {}
+
+ASSERTIONLESS_TEST_RATCHET: dict[str, str] = {
+    "bins/qdata/tests/e2e_v1_regression.rs:live_v1_sample_sync_and_verify": "legacy ratchet: delegates assertions to CLI subprocess exit status",
+    "bins/qsuited/tests/storage_cli.rs:storage_migrate_is_rejected_as_unknown_subcommand": "legacy ratchet: delegates assertions to local fails() helper",
+    "crates/qsuite-backtest-store/src/tests.rs:factor_writer_subprocess": "legacy ratchet: ignored child subprocess fixture",
+    "crates/qsuite-backtest/src/metrics.rs:period_costs_and_trades_use_their_own_denominators": "legacy ratchet: delegates assertions to local helper",
+    "crates/qsuite-eval/src/dedup.rs:average_universe_size_counts_empty_mask_dates": "legacy ratchet: delegates assertions to local helper",
+    "crates/qsuite-factor/src/tests.rs:canonical_conditionals": "legacy ratchet: delegates assertions to local helper",
+    "crates/qsuite-factor/src/ts_ops.rs:bench_rolling_panel_5568x1460": "legacy ratchet: ignored micro-benchmark",
+    "crates/qsuite-lgbm/src/lib.rs:explicit_standard_library_directory_loads_when_present": "legacy ratchet: smoke loads optional native LightGBM library",
+    "crates/qsuite-worker-proto/src/memory.rs:load_waiters_wait_for_detached_reservation": "legacy ratchet: delegates assertions to two_waiters_with_detached_reservation",
+    "crates/qsuite-worker-proto/src/memory.rs:private_waiters_wait_for_detached_reservation": "legacy ratchet: delegates assertions to two_waiters_with_detached_reservation",
+    "crates/qsuite-worker-proto/src/memory.rs:waiters_with_entries_still_wait_for_detached_reservation": "legacy ratchet: delegates assertions to two_waiters_with_detached_reservation",
+}
+
+COVERAGE_EXCL_COMMENT_RE = re.compile(
+    r"\b(?:LCOV_EXCL_(?:LINE|START|STOP|BR_LINE|BR_START|BR_STOP)|grcov-excl-\w+)\b"
+)
+COVERAGE_OFF_ATTR_RE = re.compile(r"#!?\s*\[[^\]]*\bcoverage\s*\(\s*off\s*\)")
+
+RUST_ASSERT_MACRO_RE = re.compile(
+    r"\b(?:assert|assert_eq|assert_ne|debug_assert|debug_assert_eq|debug_assert_ne|"
+    r"prop_assert|prop_assert_eq|prop_assert_ne|assert_matches|"
+    r"panic|unreachable|todo|unimplemented)\s*!"
+)
+RUST_ASSERT_HELPER_RE = re.compile(
+    r"\b(?:assert_\w+|verify_\w+|check_\w+|expect_\w+|ensure_\w+|validate_\w+|"
+    r"test_runner|TestRunner|proptest!)\b"
+)
+
+
+def check_coverage_exclusions() -> list[str]:
+    """Zero-allowlist ban on Rust/LCOV/grcov coverage exclusion escape hatches."""
+    found: set[str] = set()
+    locations: dict[str, str] = {}
+    for base_name in ("crates", "bins"):
+        base = ROOT / base_name
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            raw = path.read_text(encoding="utf-8")
+            for match in COVERAGE_EXCL_COMMENT_RE.finditer(raw):
+                token = match.group(0)
+                line_no = raw.count("\n", 0, match.start()) + 1
+                key = f"{rel}:{token}"
+                found.add(key)
+                locations.setdefault(key, f"{rel}:{line_no}")
+            cleaned = _strip_rust_comments_and_strings(raw)
+            for match in COVERAGE_OFF_ATTR_RE.finditer(cleaned):
+                token = "coverage(off)"
+                line_no = cleaned.count("\n", 0, match.start()) + 1
+                key = f"{rel}:{token}"
+                found.add(key)
+                locations.setdefault(key, f"{rel}:{line_no}")
+    errors = check_exceptions(
+        "coverage exclusion escape hatch", found, COVERAGE_EXCLUSION_EXCEPTIONS
+    )
+    return [
+        f"{err} (line {locations[key]})"
+        if (key := err.split(": ", 1)[-1]) in locations
+        else err
+        for err in errors
+    ]
+
+
+def check_assertionless_rust_tests() -> list[str]:
+    """Block newly added Rust tests lacking any assertion macro or assertion helper."""
+    test_attr_re = re.compile(r"#\[\s*(?:tokio::)?test\b(?:\s*\([^)]*\))?\s*\]")
+    fn_sig_re = re.compile(
+        r"((?:\s*#\[[^\]]*\])*)\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)"
+    )
+    found: set[str] = set()
+    locations: dict[str, str] = {}
+
+    for base_name in ("crates", "bins"):
+        base = ROOT / base_name
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            cleaned = _strip_rust_comments_and_strings(path.read_text(encoding="utf-8"))
+            for match in test_attr_re.finditer(cleaned):
+                prefix = cleaned[max(0, match.start() - 250) : match.start()]
+                fn_match = fn_sig_re.match(cleaned, match.end())
+                if not fn_match:
+                    continue
+                between_attrs = fn_match.group(1) or ""
+                fn_name = fn_match.group(2)
+                brace_idx = cleaned.find("{", fn_match.end())
+                semi_idx = cleaned.find(";", fn_match.end())
+                if brace_idx == -1 or (semi_idx != -1 and semi_idx < brace_idx):
+                    continue
+                end = _balanced_end(cleaned, brace_idx)
+                if end is None:
+                    continue
+                if "should_panic" in between_attrs or re.search(
+                    r"#\[\s*should_panic\b[^\]]*\]\s*$", prefix
+                ):
+                    continue
+                inner = cleaned[brace_idx + 1 : end - 1]
+                if not RUST_ASSERT_MACRO_RE.search(
+                    inner
+                ) and not RUST_ASSERT_HELPER_RE.search(inner):
+                    key = f"{rel}:{fn_name}"
+                    line_no = cleaned.count("\n", 0, match.start()) + 1
+                    found.add(key)
+                    locations.setdefault(key, f"{rel}:{line_no}")
+
+    errors = check_exceptions(
+        "assertionless Rust test ratchet", found, ASSERTIONLESS_TEST_RATCHET
+    )
+    return [
+        f"{err} (line {locations[key]})"
+        if (key := err.split(": ", 1)[-1]) in locations
+        else err
+        for err in errors
+    ]
+
+
 def main() -> int:
     checks = [
         (
@@ -1159,6 +1280,8 @@ def main() -> int:
         ("ignored test allowlist", check_ignored_tests),
         ("lint suppression ratchet", check_lint_suppressions),
         ("empty or trivial test bodies", check_empty_test_bodies),
+        ("coverage exclusion escape hatch ban", check_coverage_exclusions),
+        ("assertionless Rust test ratchet", check_assertionless_rust_tests),
     ]
 
     all_errors: list[str] = []
