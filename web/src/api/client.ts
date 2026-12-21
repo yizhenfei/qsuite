@@ -5,8 +5,8 @@ import type {
   CreateGlobalFactorInput, FactorCheckResult, SubmitFactorEvalInput, FactorEvalJobRecord, FactorRecord,
   GruMiningRunRecord, GruMiningRunDetail, StartGruRunRequest,
   StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
-  CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
-  BacktestRunPage, BacktestRunDetail, BacktestTradePage, BacktestCompareItem,
+  CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, BacktestTaskPage, SubmitBacktestTaskInput,
+  BacktestRunPage, BacktestRunSort, BacktestRunDetail, BacktestTradePage, BacktestCompareItem,
   AutoscalerEventPageDto, AutoscalerSnapshot, SystemAlertPageDto, TaskAction, TaskEventPageDto,
   TaskPageDto, TaskViewDto, UpdateAutoscalerSettingsInput, WorkerClusterSummary, WorkerMetricSeriesDto,
   StudyFactorSetRecord, StudyFactorSetPage, FactorSetFilterSpec, FactorSetPreview, StudyFactorSetDetail, CreateStudyFactorSetInput, UpdateStudyFactorSetInput,
@@ -82,7 +82,8 @@ export function write<T>(path: string, method: 'POST' | 'PUT' | 'DELETE', body?:
 const providerPath = (id: string) => `/llm/providers/${encodeURIComponent(id)}`;
 
 type PageQuery = { q?: string; limit?: number; offset?: number };
-type RunQuery = PageQuery & { segment_seq?: number };
+type RunQuery = PageQuery & { segment_seq?: number; strategy_id?: number; sort?: BacktestRunSort; order?: 'asc' | 'desc' };
+type TaskPageQuery = PageQuery & { segment_seq?: number; tab?: 'running' | 'queued' | 'ended' };
 const runs = (id: number) => `/studies/${id}/backtests`;
 const tasks = (id: number) => `/studies/${id}/backtest-tasks`;
 
@@ -100,6 +101,8 @@ export const api = {
     request<StrategyBuildRecord>(`/strategies/${id}/builds/${buildId}`, { signal }),
   studyBacktestTasks: (id: number, params: RunQuery, signal?: AbortSignal) =>
     request<BacktestTaskRecord[]>(tasks(id) + queryString(params), { signal }),
+  studyBacktestTasksPage: (id: number, params: TaskPageQuery, signal?: AbortSignal) =>
+    request<BacktestTaskPage>(tasks(id) + queryString({ ...params, view: 'page' }), { signal }),
   submitStudyBacktestTask: (id: number, input: SubmitBacktestTaskInput) =>
     write<BacktestTaskRecord>(tasks(id), 'POST', input),
   cancelStudyBacktestTask: (id: number, task: number) =>

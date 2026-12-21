@@ -339,7 +339,8 @@ export default function App() {
         {route.view === 'strategy' && <StrategyWorkspaceView key={route.strategyId} id={route.strategyId}
           onLoaded={onStrategyLoaded} onDeleted={openLibrary} />}
         {route.view === 'study' && <StudyWorkspaceView key={route.studyId} route={route}
-          openLibrary={openLibrary} onCompare={(compareIds) => navigate({ ...route, subview: 'backtest-compare', compareIds })}
+          openLibrary={openLibrary}
+          onCompareIdsChange={(compareIds) => navigate({ ...route, subview: 'backtest-runs', compareIds }, { replace: true })}
           onStudyLoaded={onStudyLoaded} onSubviewChange={(subview, options) => navigate({ ...route, subview }, options)}
           onJobTabChange={(jobTab) => navigate({ ...route, jobTab })}
           onFactorTabChange={(factorTab) => navigate({ ...route, factorTab })}

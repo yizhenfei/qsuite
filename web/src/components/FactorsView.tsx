@@ -17,6 +17,7 @@ import FactorDrawer, {
   factorName,
   factorSources,
   factorStatuses,
+  drawdownTone,
   irTone,
   metric,
   percent,
@@ -451,7 +452,7 @@ export default function FactorsView({
                       return (
                         <>
                           <td className={`numeric mono ${irTone(ts?.net_sharpe ?? evaluation?.ir)}`}>{metric(ts?.net_sharpe ?? evaluation?.ir)}</td>
-                          <td className={`numeric mono ${evaluation?.max_drawdown != null ? 'red' : 'muted'}`}>{percent(ts?.max_drawdown ?? evaluation?.max_drawdown)}</td>
+                          <td className={`numeric mono ${drawdownTone(ts?.max_drawdown ?? evaluation?.max_drawdown)}`}>{percent(ts?.max_drawdown ?? evaluation?.max_drawdown)}</td>
                           <td className="numeric mono">{percent(ts?.daily_turnover ?? evaluation?.one_sided_turnover)}</td>
                         </>
                       );
@@ -484,7 +485,7 @@ export default function FactorsView({
                         <td className={`numeric mono ${irTone(ts?.net_sharpe ?? evaluation?.ir)}`}>{metric(ts?.net_sharpe ?? evaluation?.ir)}</td>
                         <td className="numeric mono">{metric(ts?.net_sortino)}</td>
                         <td className="numeric mono">{metric(ts?.profit_factor)}</td>
-                        <td className={`numeric mono ${evaluation?.max_drawdown != null ? 'red' : 'muted'}`}>{percent(ts?.max_drawdown ?? evaluation?.max_drawdown)}</td>
+                        <td className={`numeric mono ${drawdownTone(ts?.max_drawdown ?? evaluation?.max_drawdown)}`}>{percent(ts?.max_drawdown ?? evaluation?.max_drawdown)}</td>
                         <td className="numeric mono">{percent(ts?.daily_turnover ?? evaluation?.one_sided_turnover)}</td>
                         <td className="numeric mono">{metric(ts?.net_bps_per_turnover ?? evaluation?.margin_bps, 1)}</td>
                         <td className="numeric mono">{percent(ts?.positive_subperiod_ratio ?? evaluation?.win_days_ratio)}</td>
@@ -501,7 +502,7 @@ export default function FactorsView({
                       <td className="numeric mono">{metric(evaluation?.fitness)}</td>
                       <td className={`numeric mono ${irTone(evaluation?.rank_ic_ir)}`}>{metric(evaluation?.rank_ic_ir)}</td>
                       <td className={`numeric mono ${returnTone(evaluation?.ann_excess_return)}`}>{percent(evaluation?.ann_excess_return)}</td>
-                      <td className={`numeric mono ${evaluation?.max_drawdown != null ? 'red' : 'muted'}`}>{percent(evaluation?.max_drawdown)}</td>
+                      <td className={`numeric mono ${drawdownTone(evaluation?.max_drawdown)}`}>{percent(evaluation?.max_drawdown)}</td>
                       <td className="numeric mono">{percent(evaluation?.two_sided_turnover)}</td>
                       {factor.source === 'llm' && factor.source_model
                         ? <td className="mono muted nowrap" title={`LLM 挖掘 · ${factor.source_model}`}>{factor.source_model}</td>

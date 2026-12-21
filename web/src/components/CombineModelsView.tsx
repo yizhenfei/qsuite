@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { FactorPage, FactorQuery, FactorSort, FactorStatus } from '../api/types';
-import FactorDrawer, { FactorKindPill, FactorState, factorName, factorStatuses, irTone, metric, percent, returnTone } from './FactorDrawer';
+import FactorDrawer, { FactorKindPill, FactorState, drawdownTone, factorName, factorStatuses, irTone, metric, percent, returnTone } from './FactorDrawer';
 import { Empty, ErrorText, Pagination, dateLabel, useQuery } from './ui';
 import { phaseSeq } from './study';
 import type { CombineViewProps } from './combine';
@@ -182,12 +182,12 @@ export default function CombineModelsView({ study, canCombine, onCreate, onMutat
                       <>
                         <td className={`numeric mono ${irTone(ev?.ir)}`}>
                           {metric(ev?.ir)}
-                          {delta != null && <span className={delta > 0 ? 'green' : 'muted'}> ({delta >= 0 ? '+' : ''}{metric(delta)})</span>}
+                          {delta != null && <span className={delta > 0 ? 'blue' : 'muted'}> ({delta >= 0 ? '+' : ''}{metric(delta)})</span>}
                         </td>
                         <td className="numeric mono">{metric(ev?.fitness)}</td>
                         <td className="numeric mono">{metric(ev?.rank_ic_ir)}</td>
                         <td className={`numeric mono ${returnTone(ev?.ann_excess_return)}`}>{percent(ev?.ann_excess_return)}</td>
-                        <td className="numeric mono red">{percent(ev?.max_drawdown)}</td>
+                        <td className={`numeric mono ${drawdownTone(ev?.max_drawdown)}`}>{percent(ev?.max_drawdown)}</td>
                         <td className="numeric mono">{percent(ev?.two_sided_turnover)}</td>
                         <td className="numeric mono muted">{dateLabel(f.updated_at)}</td>
                       </>

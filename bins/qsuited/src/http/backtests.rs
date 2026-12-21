@@ -4,8 +4,9 @@ use super::{
     get, json, mining::LogQuery, page_limit, post, reject_wait, sanitize_error_opt,
 };
 use qsuite_backtest_store::{
-    BacktestCompareItem, BacktestRunDetail, BacktestRunPage, BacktestStore, BacktestTaskRecord,
-    BacktestTaskRequest, BacktestTaskStatus, BacktestTaskSummaryList, BacktestTradePage,
+    BacktestCompareItem, BacktestRunDetail, BacktestRunListQuery, BacktestRunPage, BacktestRunSort,
+    BacktestStore, BacktestTaskRecord, BacktestTaskRequest, BacktestTaskStatus,
+    BacktestTaskSummaryList, BacktestTaskTab, BacktestTradePage, SortOrder,
 };
 use qsuite_jobs::LogChunk;
 use serde::Deserialize;
@@ -57,6 +58,10 @@ async fn in_study<T: Send + 'static>(
 #[derive(Deserialize)]
 struct ListParams {
     segment_seq: Option<i32>,
+    strategy_id: Option<i64>,
+    sort: Option<String>,
+    order: Option<String>,
+    tab: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     q: Option<String>,
@@ -147,6 +152,31 @@ async fn tasks(
                     sanitize_error_opt(&principal, &mut item.error_message);
                 }
                 Ok(json!(BacktestTaskSummaryList { items }))
+            })
+            .await
+        }
+        Some("page") => {
+            let tab = match query.tab.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => Some(
+                    raw.parse::<BacktestTaskTab>()
+                        .map_err(|e| JobsError::Invalid(e.to_string()))?,
+                ),
+                _ => None,
+            };
+            in_study(manager, target, move |store, study| {
+                let mut page = store.list_backtest_tasks_page_in_study(
+                    study.id,
+                    study.current_segment_seq,
+                    query.segment(&study)?,
+                    tab,
+                    query.q.as_deref(),
+                    limit,
+                    query.offset.unwrap_or_default(),
+                )?;
+                for item in &mut page.items {
+                    sanitize_error_opt(&principal, &mut item.error_message);
+                }
+                Ok(json!(page))
             })
             .await
         }
@@ -317,14 +347,31 @@ async fn runs(
     ApiQuery(query): ApiQuery<ListParams>,
 ) -> Result<Json<BacktestRunPage>, ApiError> {
     let limit = page_limit(query.limit)?;
+    let sort = match query.sort.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .parse::<BacktestRunSort>()
+            .map_err(|e| JobsError::Invalid(e.to_string()))?,
+        _ => BacktestRunSort::Id,
+    };
+    let order = match query.order.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .parse::<SortOrder>()
+            .map_err(|e| JobsError::Invalid(e.to_string()))?,
+        _ => SortOrder::Desc,
+    };
     in_study(manager, target, move |store, study| {
-        Ok(store.list_runs_page_in_study(
+        Ok(store.list_runs_page_in_study_with_options(
             study.id,
             study.current_segment_seq,
-            query.segment(&study)?,
-            query.q.as_deref(),
-            limit,
-            query.offset.unwrap_or_default(),
+            &BacktestRunListQuery {
+                segment: query.segment(&study)?,
+                strategy_id: query.strategy_id,
+                query: query.q.as_deref(),
+                sort,
+                order,
+                limit,
+                offset: query.offset.unwrap_or_default(),
+            },
         )?)
     })
     .await

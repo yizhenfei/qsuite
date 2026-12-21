@@ -806,3 +806,273 @@ fn list_run_summaries_by_ids_preserves_order_and_checks_bounds() {
         Err(BacktestStoreError::NotFound(_))
     ));
 }
+
+#[test]
+fn list_runs_with_options_sorts_filters_and_handles_nulls_last() {
+    let (_tmp, db, build_a) = seeded();
+    let strat_b = db
+        .create_strategy(&CreateStrategyInput {
+            name: "beta_strategy".into(),
+            ..draft()
+        })
+        .unwrap()
+        .strategy
+        .id;
+    let build_b = build(&db, strat_b);
+
+    let save_custom = |b: &StrategyBuildRecord,
+                       name: Option<&str>,
+                       sharpe: Option<f64>,
+                       ann_ret: Option<f64>,
+                       max_dd: f64,
+                       fills: usize,
+                       top_n: &str,
+                       factor_name: &str| {
+        let mut res = result();
+        res.strategy_name = if b.strategy_id == strat_b {
+            "beta_strategy".into()
+        } else {
+            "alpha_strategy".into()
+        };
+        res.metrics.sharpe_ratio = sharpe;
+        res.metrics.annualized_return = ann_ret;
+        res.metrics.max_drawdown = max_dd;
+        res.metrics.total_fills = fills;
+        res.params.insert("top_n".into(), top_n.into());
+        db.save_run_with_lineage(
+            Some(1),
+            Some(1),
+            name,
+            "sha",
+            Some(b.strategy_id),
+            Some(b.id),
+            &[BacktestFactorBinding {
+                slot: "signal".into(),
+                factor_id: 42,
+                factor_name: Some(factor_name.into()),
+                factor_kind: "expr".into(),
+            }],
+            res,
+        )
+        .unwrap()
+        .id
+    };
+
+    let r_low = save_custom(
+        &build_a,
+        Some("alpha_low"),
+        Some(0.4),
+        Some(0.05),
+        -0.25,
+        300,
+        "50",
+        "mom_20d",
+    );
+    let r_null = save_custom(
+        &build_a,
+        Some("alpha_null"),
+        None,
+        None,
+        -0.10,
+        100,
+        "30",
+        "rev_10d",
+    );
+    let r_high = save_custom(
+        &build_b,
+        Some("beta_high"),
+        Some(1.8),
+        Some(0.22),
+        -0.08,
+        500,
+        "20",
+        "lgbm_v3",
+    );
+
+    // Sort by sharpe_ratio DESC -> r_high (1.8), r_low (0.4), r_null (NULL LAST)
+    let page = db
+        .list_runs_page_in_study_with_options(
+            1,
+            1,
+            &BacktestRunListQuery {
+                segment: Some(1),
+                strategy_id: None,
+                query: None,
+                sort: BacktestRunSort::SharpeRatio,
+                order: SortOrder::Desc,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    let ids: Vec<i64> = page.items.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![r_high, r_low, r_null]);
+    assert_eq!(page.strategies.len(), 2);
+    assert_eq!(page.strategies[0].name, "alpha_strategy");
+    assert_eq!(page.strategies[1].name, "beta_strategy");
+
+    // Sort by sharpe_ratio ASC -> r_low (0.4), r_high (1.8), r_null (NULL LAST)
+    let page_asc = db
+        .list_runs_page_in_study_with_options(
+            1,
+            1,
+            &BacktestRunListQuery {
+                segment: Some(1),
+                strategy_id: None,
+                query: None,
+                sort: BacktestRunSort::SharpeRatio,
+                order: SortOrder::Asc,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    let ids_asc: Vec<i64> = page_asc.items.iter().map(|r| r.id).collect();
+    assert_eq!(ids_asc, vec![r_low, r_high, r_null]);
+
+    // Filter by strategy_id
+    let by_strat = db
+        .list_runs_page_in_study_with_options(
+            1,
+            1,
+            &BacktestRunListQuery {
+                segment: Some(1),
+                strategy_id: Some(strat_b),
+                query: None,
+                sort: BacktestRunSort::Id,
+                order: SortOrder::Desc,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(by_strat.total, 1);
+    assert_eq!(by_strat.items[0].id, r_high);
+
+    // Search matches factor_name and params_json
+    let by_factor = db
+        .list_runs_page_in_study_with_options(
+            1,
+            1,
+            &BacktestRunListQuery {
+                segment: Some(1),
+                strategy_id: None,
+                query: Some("lgbm_v3"),
+                sort: BacktestRunSort::Id,
+                order: SortOrder::Desc,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        by_factor.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![r_high]
+    );
+
+    let by_param = db
+        .list_runs_page_in_study_with_options(
+            1,
+            1,
+            &BacktestRunListQuery {
+                segment: Some(1),
+                strategy_id: None,
+                query: Some("rev_10d"),
+                sort: BacktestRunSort::Id,
+                order: SortOrder::Desc,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        by_param.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![r_null]
+    );
+}
+
+#[test]
+fn list_backtest_tasks_page_filters_by_tab_counts_and_wait_reason() {
+    let (tmp, db, b) = seeded();
+    let t_q = db
+        .create_backtest_task(
+            1,
+            1,
+            Some("queued_job"),
+            b.strategy_id,
+            b.id,
+            &BacktestTaskRequest::default(),
+        )
+        .unwrap()
+        .id;
+    let t_r = db
+        .create_backtest_task(
+            1,
+            1,
+            Some("running_job"),
+            b.strategy_id,
+            b.id,
+            &BacktestTaskRequest::default(),
+        )
+        .unwrap()
+        .id;
+    let t_f = db
+        .create_backtest_task(
+            1,
+            1,
+            Some("failed_job"),
+            b.strategy_id,
+            b.id,
+            &BacktestTaskRequest::default(),
+        )
+        .unwrap()
+        .id;
+
+    let conn = Connection::open(tmp.path().join("workbench.db")).unwrap();
+    conn.execute("UPDATE tasks SET status='running' WHERE task_id=?1", [t_r])
+        .unwrap();
+    conn.execute(
+        "UPDATE tasks SET wait_reason='worker' WHERE task_id=?1",
+        [t_r],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status='failed', error_message='boom' WHERE task_id=?1",
+        [t_f],
+    )
+    .unwrap();
+
+    let running = db
+        .list_backtest_tasks_page_in_study(1, 1, None, Some(BacktestTaskTab::Running), None, 20, 0)
+        .unwrap();
+    assert_eq!(running.counts.total, 3);
+    assert_eq!(running.counts.running, 1);
+    assert_eq!(running.counts.queued, 1);
+    assert_eq!(running.counts.ended, 1);
+    assert_eq!(running.items.len(), 1);
+    assert_eq!(running.items[0].id, t_r);
+    assert_eq!(running.items[0].wait_reason.as_deref(), Some("worker"));
+
+    let queued = db
+        .list_backtest_tasks_page_in_study(1, 1, None, Some(BacktestTaskTab::Queued), None, 20, 0)
+        .unwrap();
+    assert_eq!(
+        queued.items.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t_q]
+    );
+
+    let ended = db
+        .list_backtest_tasks_page_in_study(
+            1,
+            1,
+            None,
+            Some(BacktestTaskTab::Ended),
+            Some("failed"),
+            20,
+            0,
+        )
+        .unwrap();
+    assert_eq!(ended.total, 1);
+    assert_eq!(ended.items[0].id, t_f);
+    assert_eq!(ended.items[0].wait_reason, None);
+}

@@ -1607,9 +1607,28 @@ export interface BacktestCompareItem {
   build_seq: number | null;
 }
 
+export type BacktestRunSort =
+  | 'id'
+  | 'created_at'
+  | 'annualized_return'
+  | 'annualized_excess_return'
+  | 'sharpe_ratio'
+  | 'sortino_ratio'
+  | 'max_drawdown'
+  | 'calmar_ratio'
+  | 'annualized_turnover'
+  | 'total_fills'
+  | 'total_funding_pnl';
+
+export interface BacktestRunStrategyOption {
+  id: number;
+  name: string;
+}
+
 export interface BacktestRunPage {
   items: BacktestRunSummary[];
   total: number;
+  strategies?: BacktestRunStrategyOption[];
 }
 
 export interface BacktestTradePage {
@@ -1682,6 +1701,7 @@ export interface BacktestTaskRecord {
   run_id: number | null;
   error_message: string | null;
   stage?: string | null;
+  wait_reason?: string | null;
   progress_done?: number | null;
   progress_total?: number | null;
   timing?: BacktestTiming | null;
@@ -1689,6 +1709,19 @@ export interface BacktestTaskRecord {
   started_at: string | null;
   finished_at: string | null;
   updated_at: string;
+}
+
+export interface BacktestTaskStatusCounts {
+  total: number;
+  running: number;
+  queued: number;
+  ended: number;
+}
+
+export interface BacktestTaskPage {
+  items: BacktestTaskRecord[];
+  total: number;
+  counts: BacktestTaskStatusCounts;
 }
 
 export type StrategyCompileStatus = 'never' | 'building' | 'succeeded' | 'failed';
