@@ -232,7 +232,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
     env:
       LIGHTGBM_VERSION: v4.6.0
       LIGHTGBM_SO_SHA256: 237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
@@ -243,7 +243,7 @@ jobs:
           echo "risk-gates: skipped (docs_only=${{ needs.changes.outputs.docs_only }}, event=${{ github.event_name }})" >> "$GITHUB_STEP_SUMMARY"
           echo "skipped"
 
-      - name: Checkout repository (SHA-256 compatible)
+      - name: Checkout repository and trusted base judge (SHA-256 compatible)
         if: needs.changes.outputs.docs_only != 'true' && github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -261,8 +261,19 @@ jobs:
               fetch --no-tags origin "${GITHUB_SHA}"
             git checkout --detach "${GITHUB_SHA}"
           fi
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+          mkdir -p /tmp/trusted
+          if git show "origin/${GITHUB_BASE_REF}:scripts/check-pr-risk.py" > /tmp/trusted/check-pr-risk.py 2>/dev/null \
+             && python3 /tmp/trusted/check-pr-risk.py --help 2>/dev/null | grep -q -- '--audit-file'; then
+            echo "RISK_SCRIPT=/tmp/trusted/check-pr-risk.py" >> "$GITHUB_ENV"
+            echo "Using trusted baseline judge from origin/${GITHUB_BASE_REF}"
+          else
+            echo "RISK_SCRIPT=scripts/check-pr-risk.py" >> "$GITHUB_ENV"
+            echo "Baseline lacks --audit-file (bootstrap PR); using PR check-pr-risk.py"
+          fi
 
-      - name: Classify PR risk domains
+      - name: Classify PR risk domains and anti-reward-hacking audit
         id: classify
         if: needs.changes.outputs.docs_only != 'true' && github.event_name == 'pull_request'
         env:
@@ -272,17 +283,51 @@ jobs:
           set -euo pipefail
           gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > /tmp/pr-files.txt
           gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -H "Accept: application/vnd.github.v3.diff" > /tmp/pr.diff || true
-          risk_json="$(python3 scripts/check-pr-risk.py --mode classify --files-file /tmp/pr-files.txt --diff-file /tmp/pr.diff --summary-file "$GITHUB_STEP_SUMMARY")"
+          risk_json="$(python3 "${RISK_SCRIPT}" --mode classify --files-file /tmp/pr-files.txt --diff-file /tmp/pr.diff --summary-file "$GITHUB_STEP_SUMMARY" --audit-file /tmp/audit-comment.md)"
           echo "$risk_json"
           python3 - "$risk_json" >> "$GITHUB_OUTPUT" <<'PY'
           import json, sys
-          domains = set(json.loads(sys.argv[1])["domains"])
+          data = json.loads(sys.argv[1])
+          domains = set(data["domains"])
+          anti = data.get("anti_hack") or {}
+          has_audit = bool(anti.get("has_findings") or data.get("destructive_ddl"))
           print(f"has_risk={'true' if domains else 'false'}")
+          print(f"has_audit_findings={'true' if has_audit else 'false'}")
           print(f"schema={'true' if 'schema-migration' in domains else 'false'}")
           print(f"container={'true' if 'container-runtime' in domains else 'false'}")
           print(f"protocol={'true' if 'protocol-contract' in domains else 'false'}")
           print(f"quant={'true' if 'quant-semantics' in domains else 'false'}")
           PY
+
+      - name: Post or update PR anti-hack audit comment
+        if: always() && needs.changes.outputs.docs_only != 'true' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HAS_AUDIT: ${{ steps.classify.outputs.has_audit_findings }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f /tmp/audit-comment.md ]]; then
+            echo "No audit comment file generated; skipping."
+            exit 0
+          fi
+          comment_id="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.body | contains("<!-- qsuite-anti-hack-audit -->")) | .id' | head -n 1 || true)"
+          body_json="$(python3 -c 'import json, pathlib, sys; print(json.dumps({"body": pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")}))' /tmp/audit-comment.md)"
+          if [[ "${HAS_AUDIT}" == "true" ]]; then
+            if [[ -n "${comment_id}" ]]; then
+              printf '%s' "${body_json}" | gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" --input - >/dev/null
+              echo "Updated sticky anti-hack audit comment #${comment_id}."
+            else
+              printf '%s' "${body_json}" | gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --input - >/dev/null
+              echo "Created sticky anti-hack audit comment."
+            fi
+          elif [[ -n "${comment_id}" ]]; then
+            printf '%s' "${body_json}" | gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" --input - >/dev/null
+            echo "Updated sticky anti-hack audit comment #${comment_id} to clean state."
+          else
+            echo "Audit clean and no existing comment; staying silent."
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
         if: steps.classify.outputs.schema == 'true' || steps.classify.outputs.container == 'true' || steps.classify.outputs.protocol == 'true'
@@ -317,4 +362,4 @@ jobs:
 
       - name: Enforce high-risk PR gates
         if: steps.classify.outputs.has_risk == 'true'
-        run: python3 scripts/check-pr-risk.py --mode enforce --files-file /tmp/pr-files.txt --diff-file /tmp/pr.diff --summary-file "$GITHUB_STEP_SUMMARY"
+        run: python3 "${RISK_SCRIPT}" --mode enforce --files-file /tmp/pr-files.txt --diff-file /tmp/pr.diff --summary-file "$GITHUB_STEP_SUMMARY"

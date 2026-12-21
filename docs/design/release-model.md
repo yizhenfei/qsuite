@@ -163,6 +163,22 @@ flowchart LR
 2. **SQLite `write_tx` 事务边界守卫**：禁止在 `write_tx` 闭包内直接调用 `put_blob`、压缩或网络 I/O（白名单制管控合法例外）；
 3. **前后端契约守卫（Phase 3）**：对 `bins/qsuited` 核心响应 DTO 与 `web/src/api/types.ts` 建立字段同步校验（如通过 Golden JSON 快照或轻量导出脚本对比）。
 
+### 4.6 防 AI Reward Hacking 门禁契约
+
+围绕“明确作弊硬阻断、敏感变更由基线裁判透明曝光”原则，在 `static-guards` 与 `risk-gates` 中建立三层结构性反制：
+
+1. **静态硬守卫（`scripts/check-invariants.py`，15 项全量执行）**：
+   - `IGNORED_TEST_ALLOWLIST`：按 `<rel_path>::<fn_name>` 锁死全仓既有 `#[ignore]`（13 处），阻断静默新增并报告过期白名单；
+   - `check_lint_suppressions`：全仓零容忍封禁 `allow(warnings)`、`allow(clippy::all)`、`allow(unused_must_use)`；对生产代码 `allow(dead_code|unused*)` 建立 3 处存量棘轮（只许减、不许静默增）；
+   - `check_empty_test_bodies`：拦截空函数体及恒真假测试（Rust `assert!(true)` / `assert_eq!(1, 1)`，Python `pass` / `...` / `assert True`）。
+2. **PR 反作弊透明审计探针（`scripts/check-pr-risk.py`，命中不硬卡但置顶曝光）**：
+   - `gate-tampering`：监测 `.github/workflows/**`、`scripts/qa-check.sh`、`scripts/check-*.py`、`.githooks/**`、`ruff.toml`、`.config/nextest.toml`、`web/tsconfig.json`、`Cargo.toml`（`[workspace.lints]` 段），额外列出 `check-invariants.py` 新增的白名单条目及非测试代码中新增的无 `reason` `#[allow(clippy::...)]`；
+   - `test-mutation-audit`：仅审计**既有测试文件**（跳过 `--- /dev/null` 新建文件），曝光删除/注释的测试函数、净断言数下降、数值容差（`atol`/`rtol`/`tol`/`EPS`/`epsilon`）变更与新增 skip/ignore 标记；
+   - `oracle-co-modification`：同一 PR 同时修改 Rust 核心量化引擎（`crates/qsuite-{factor,eval,backtest,combine}/`）与独立参考对账实现（`tools/{jq,crypto}_reconcile/`）时强制告警。
+3. **基线裁判隔离与 Sticky 审计评论（`.github/workflows/ci.yml`）**：
+   - `risk-gates` 从 `origin/${GITHUB_BASE_REF}` 提取基线版 `scripts/check-pr-risk.py` 运行分类、审计与强制校验，防止 PR 篡改自身裁判；
+   - 命中任一审计项或破坏性 DDL 时，通过固定标记 `<!-- qsuite-anti-hack-audit -->` 在 PR 下创建或原地更新唯一一条置顶审计评论；修复清零后自动更新为 `clean` 态（平时零噪音）。
+
 ---
 
 ## 5. 后段发布：`main -> prod` 机械护航模型
