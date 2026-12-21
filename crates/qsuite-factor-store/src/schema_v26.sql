@@ -7,6 +7,7 @@ DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_insert;
 DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_update;
 DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_delete;
 DROP TRIGGER IF EXISTS trg_factors_accepted_expr_update;
+DROP VIEW IF EXISTS accepted_attempt_fitness;
 
 -- 2. Rebuild factors to widen source CHECK to include 'gp' (exact match with schema_v22 + v23 + v25).
 CREATE TEMP TABLE saved_factor_seq AS

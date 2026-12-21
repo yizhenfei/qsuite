@@ -257,6 +257,25 @@ fn reject_partial_shared_upgrade(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn restore_jobs_v19_views_if_present_in(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let jobs_v19_applied: bool = tx
+        .prepare("SELECT 1 FROM schema_migrations WHERE namespace = 'jobs' AND version >= 19")?
+        .exists([])?;
+    if jobs_v19_applied {
+        tx.execute_batch(
+            "DROP VIEW IF EXISTS accepted_attempt_fitness;
+             CREATE VIEW accepted_attempt_fitness AS
+             SELECT a.run_id, a.round_no, r.mining_range_id, e.fitness
+             FROM mining_attempts a
+             JOIN mining_runs r ON r.id = a.run_id
+             JOIN mining_range_factors rf ON rf.range_id = r.mining_range_id AND rf.factor_id = a.factor_id
+             JOIN factor_evals e ON e.id = rf.eval_id
+             WHERE a.outcome = 'accepted';",
+        )?;
+    }
+    Ok(())
+}
+
 pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
     reject_partial_shared_upgrade(conn)?;
     migrate_factor_pre_convergence_with_paths(conn, None, None)?;
@@ -283,6 +302,10 @@ pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             if migration.version == 24 {
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 26 {
+                restore_jobs_v19_views_if_present_in(tx)?;
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             Ok(())
@@ -354,6 +377,10 @@ pub fn migrate_factor_namespace_with_paths(
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             if migration.version == 24 {
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 26 {
+                restore_jobs_v19_views_if_present_in(tx)?;
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             Ok(())
