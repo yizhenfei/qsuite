@@ -33,6 +33,7 @@ WORKDIR /src
 ARG TARGETARCH
 COPY Cargo.toml Cargo.lock qsuited.toml.example qworker.toml.example ./
 COPY data/ ./data/
+COPY deploy/run-remote-worker.sh ./deploy/run-remote-worker.sh
 COPY crates/ ./crates/
 COPY bins/ ./bins/
 ARG QSUITE_BUILD_ID=""
