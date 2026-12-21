@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 在本地构建 linux/amd64 主镜像与 worker 双镜像，通过 SSH 增量传输到主节点并推入私网 registry，随后滚动重启、健康检查与双仓库 GC。
+# 在本地构建 linux/amd64 主镜像与 worker 双镜像，通过 SSH 增量传输到主节点并推入私网 registry，随后滚动重启、版本冒烟核验、追加台账与双仓库 GC。
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+HELPER="${SCRIPT_DIR}/deploy_prod_helper.py"
 
 DEPLOY_SSH_TARGET="${DEPLOY_SSH_TARGET:-aliyun}"
 DEPLOY_COMPOSE_DIR="${DEPLOY_COMPOSE_DIR:-/data/qsuite}"
@@ -12,28 +13,45 @@ MASTER_REPO="qsuite"
 WORKER_REPO="qsuite-worker"
 MASTER_BASE_IMAGE_TAG="qsuite-runtime-base:latest"
 WORKER_BASE_IMAGE_TAG="qsuite-worker-base:latest"
+
 ALLOW_DIRTY=0
 BUILD_ONLY=0
 FULL_IMAGE=0
 NO_CACHE=0
+COMMIT_ARG=""
+SKIP_CI_CHECK=0
+FORCE_REDEPLOY=0
+HEALTH_TIMEOUT_OVERRIDE=""
+MODE_STATUS=0
+MODE_ROLLBACK=0
+AFTER_DB_RESTORE=0
 
 usage() {
   cat <<'EOF'
 用法: scripts/deploy-prod.sh [选项]
 
 选项:
-  --host <ssh_host>       SSH 目标（默认: aliyun，可用环境变量 DEPLOY_SSH_TARGET 覆盖）
-  --compose-dir <dir>     生产机 compose 目录（默认: /data/qsuite，可用 DEPLOY_COMPOSE_DIR 覆盖）
-  --full-image            构建并传输完整 master-runtime 与 worker-runtime 镜像
-  --allow-dirty           允许存在未提交变更时构建并推送（tag 会附加 -dirty）
-  --build-only            仅在本地构建 linux/amd64 产物，不传输不重启
-  --no-cache              禁用 Docker 层缓存全量重建
-  -h, --help              显示此帮助信息
+  --host <ssh_host>         SSH 目标（默认: aliyun，可用环境变量 DEPLOY_SSH_TARGET 覆盖）
+  --compose-dir <dir>       生产机 compose 目录（默认: /data/qsuite，可用 DEPLOY_COMPOSE_DIR 覆盖）
+  --commit <sha>            发布 origin/main 主线 (--first-parent) 上的指定提交（默认: origin/main 最新）
+  --full-image              构建并传输完整 master-runtime 与 worker-runtime 镜像
+  --allow-dirty             仅允许与 --build-only 联用：允许未提交修改做本地构建（tag 附加 -dirty）
+  --build-only              仅在本地构建 linux/amd64 产物，不校验 CI、不传输、不重启
+  --no-cache                禁用 Docker 层缓存全量重建
+  --skip-ci-check           应急跳过 GitHub Actions CI 绿灯校验（台账记录 ci_verified=false）
+  --force-redeploy          目标版本与线上基线相同时仍强制重新部署
+  --health-timeout <secs>   覆盖发布后 /api/health 最长等待秒数（无迁移默认 120，含迁移默认 1800）
+  --status                  只读查看生产运行版本、落后 PR 数、最近 5 条台账与回滚可用性
+  --rollback                回滚至 release-history.jsonl 记录的上一版本（含迁移时拒绝裸回退）
+  --after-db-restore        仅与 --rollback 联用：确认已完成停服整库备份回档后允许切回旧镜像
+  -h, --help                显示此帮助信息
 
 示例:
   ./scripts/deploy-prod.sh
-  ./scripts/deploy-prod.sh --build-only
-  ./scripts/deploy-prod.sh --full-image
+  ./scripts/deploy-prod.sh --status
+  ./scripts/deploy-prod.sh --build-only --allow-dirty
+  ./scripts/deploy-prod.sh --health-timeout 3600
+  ./scripts/deploy-prod.sh --rollback
 EOF
 }
 
@@ -58,6 +76,11 @@ while [[ $# -gt 0 ]]; do
       DEPLOY_COMPOSE_DIR="$2"
       shift 2
       ;;
+    --commit)
+      [[ $# -ge 2 ]] || fail "--commit 需要参数"
+      COMMIT_ARG="$2"
+      shift 2
+      ;;
     --full-image)
       FULL_IMAGE=1
       shift
@@ -74,6 +97,31 @@ while [[ $# -gt 0 ]]; do
       NO_CACHE=1
       shift
       ;;
+    --skip-ci-check)
+      SKIP_CI_CHECK=1
+      shift
+      ;;
+    --force-redeploy)
+      FORCE_REDEPLOY=1
+      shift
+      ;;
+    --health-timeout)
+      [[ $# -ge 2 ]] || fail "--health-timeout 需要参数"
+      HEALTH_TIMEOUT_OVERRIDE="$2"
+      shift 2
+      ;;
+    --status)
+      MODE_STATUS=1
+      shift
+      ;;
+    --rollback)
+      MODE_ROLLBACK=1
+      shift
+      ;;
+    --after-db-restore)
+      AFTER_DB_RESTORE=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -84,30 +132,22 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-cd "${REPO_ROOT}"
-
-# 1. 检查 Docker 与 Buildx 环境
-command -v docker >/dev/null 2>&1 || fail "未找到 docker 命令"
-docker info >/dev/null 2>&1 || fail "Docker daemon 未就绪"
-
-# 2. 检查 Git 状态并计算 BUILD_SHA
-DIRTY_SUFFIX=""
-worktree_status=$(git status --porcelain) || fail "无法读取 Git 工作区状态"
-if [[ -n "$worktree_status" ]]; then
-  if [[ "${ALLOW_DIRTY}" -ne 1 ]]; then
-    fail "当前工作区有未提交修改。请先提交，或传入 --allow-dirty 强制构建"
-  fi
-  DIRTY_SUFFIX="-dirty"
+# 参数互斥与边界校验
+if [[ "${ALLOW_DIRTY}" -eq 1 && "${BUILD_ONLY}" -ne 1 ]]; then
+  fail "--allow-dirty 仅允许与 --build-only 联用，严禁向生产发布 -dirty 镜像"
+fi
+if [[ "${AFTER_DB_RESTORE}" -eq 1 && "${MODE_ROLLBACK}" -ne 1 ]]; then
+  fail "--after-db-restore 仅允许与 --rollback 联用"
+fi
+if (( MODE_STATUS + MODE_ROLLBACK + BUILD_ONLY > 1 )); then
+  fail "--status、--rollback 与 --build-only 不能同时指定"
+fi
+if [[ -n "${HEALTH_TIMEOUT_OVERRIDE}" ]]; then
+  python3 "${HELPER}" resolve-health-timeout --has-migration 0 --override "${HEALTH_TIMEOUT_OVERRIDE}" >/dev/null \
+    || fail "--health-timeout 必须为正整数: ${HEALTH_TIMEOUT_OVERRIDE}"
 fi
 
-BUILD_SHA="$(git rev-parse --short=12 HEAD)${DIRTY_SUFFIX}"
-BUILD_ID="${BUILD_SHA}-linux-x86_64"
-
-TMP_DIR="$(mktemp -d /tmp/qsuite-deploy.XXXXXX)"
-cleanup() {
-  rm -rf "${TMP_DIR}"
-}
-trap cleanup EXIT
+cd "${REPO_ROOT}"
 
 SSH_OPTS=(
   -o StrictHostKeyChecking=accept-new
@@ -118,93 +158,44 @@ SSH_OPTS=(
   -o Compression=no
 )
 
-# 3. 本地构建 linux/amd64 产物
-COMMON_BUILD_ARGS=(
-  buildx build
-  --platform linux/amd64
-  --provenance=false
-  --sbom=false
-  --build-arg "QSUITE_BUILD_ID=${BUILD_ID}"
-)
-if [[ "${NO_CACHE}" -eq 1 ]]; then
-  COMMON_BUILD_ARGS+=(--no-cache)
-fi
-
-LOCAL_MASTER_IMAGE="qsuite-local:${BUILD_SHA}"
-LOCAL_WORKER_IMAGE="qsuite-worker-local:${BUILD_SHA}"
-
-build_worker_full() {
-  log "开始构建完整 worker 镜像 (target=worker-runtime, QSUITE_BUILD_ID=${BUILD_ID})"
-  docker "${COMMON_BUILD_ARGS[@]}" --target worker-runtime --load -t "${LOCAL_WORKER_IMAGE}" .
+TMP_DIR="$(mktemp -d /tmp/qsuite-deploy.XXXXXX)"
+cleanup() {
+  rm -rf "${TMP_DIR}"
 }
+trap cleanup EXIT
 
-if [[ "${FULL_IMAGE}" -eq 1 ]]; then
-  log "开始构建完整主镜像与 worker 镜像 (--full-image, platform=linux/amd64, QSUITE_BUILD_ID=${BUILD_ID})"
-  docker "${COMMON_BUILD_ARGS[@]}" --target master-runtime --load -t "${LOCAL_MASTER_IMAGE}" .
-  build_worker_full
+PROTOCOL_VERSION="$(python3 "${HELPER}" extract-protocol-version "${REPO_ROOT}/crates/qsuite-worker-proto/src/lib.rs")"
 
-  if [[ "${BUILD_ONLY}" -eq 1 ]]; then
-    log "已完成本地完整双镜像构建 (--build-only): ${LOCAL_MASTER_IMAGE}, ${LOCAL_WORKER_IMAGE}"
-    exit 0
-  fi
-else
-  PAYLOAD_TAR_GZ="${TMP_DIR}/qsuite-payload-${BUILD_SHA}.tar.gz"
-  log "开始增量构建生产二进制与前端资源 (platform=linux/amd64, QSUITE_BUILD_ID=${BUILD_ID})"
-  docker "${COMMON_BUILD_ARGS[@]}" \
-    --target artifacts \
-    --output "type=tar,dest=${TMP_DIR}/payload.tar" \
-    .
-  gzip -3 -c "${TMP_DIR}/payload.tar" > "${PAYLOAD_TAR_GZ}"
-  rm -f "${TMP_DIR}/payload.tar"
-  PAYLOAD_SIZE="$(du -h "${PAYLOAD_TAR_GZ}" | awk '{print $1}')"
-  log "本地产物打包完成: ${PAYLOAD_SIZE}"
-
-  if [[ "${BUILD_ONLY}" -eq 1 ]]; then
-    log "已完成本地产物构建 (--build-only)，大小: ${PAYLOAD_SIZE}"
-    exit 0
-  fi
-fi
-
-# 4. 同步编排文件并确保远端私有 registry 运行
-log "同步 deploy/docker-compose.master.yml 到 ${DEPLOY_SSH_TARGET}:${DEPLOY_COMPOSE_DIR}/docker-compose.yml"
-scp "${SSH_OPTS[@]}" deploy/docker-compose.master.yml \
-  "${DEPLOY_SSH_TARGET}:${DEPLOY_COMPOSE_DIR}/docker-compose.yml"
-
-if ! ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "docker image inspect registry:2 >/dev/null 2>&1"; then
-  log "远端缺少 registry:2 镜像，正在从本机冷启动传输..."
-  docker pull --platform linux/amd64 registry:2
-  docker save registry:2 | gzip -3 | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "gunzip | docker load"
-fi
-
-log "确保远端私有 registry 容器已启动并清理悬空层索引..."
-ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" <<'REMOTE_REGISTRY_PREP'
+append_remote_ledger() {
+  local action="$1"
+  local target_sha="$2"
+  local short_sha="$3"
+  local build_id="$4"
+  local prev_sha="$5"
+  local full_image="$6"
+  local has_migration="$7"
+  local backup_path="$8"
+  local ci_verified="$9"
+  local result="${10}"
+  local entry
+  entry="$(python3 "${HELPER}" format-ledger-entry \
+    --action "${action}" \
+    --target-sha "${target_sha}" \
+    --short-sha "${short_sha}" \
+    --build-id "${build_id}" \
+    --prev-sha "${prev_sha}" \
+    --full-image "${full_image}" \
+    --has-migration "${has_migration}" \
+    --pre-migration-backup "${backup_path}" \
+    --ci-verified "${ci_verified}" \
+    --protocol-version "${PROTOCOL_VERSION}" \
+    --result "${result}")"
+  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" "${entry}" <<'REMOTE_LEDGER'
 set -euo pipefail
-cd "$1"
-docker compose up -d registry
-removed="$(docker exec qsuite-registry sh -c '
-root=/var/lib/registry/docker/registry/v2
-count=0
-for link_dir in "$root"/repositories/*/_layers/sha256/*; do
-  [ -d "$link_dir" ] || continue
-  d="${link_dir##*/}"
-  pre="$(printf "%.2s" "$d")"
-  if [ ! -f "$root/blobs/sha256/$pre/$d/data" ]; then
-    rm -rf "$link_dir"
-    count=$((count + 1))
-  fi
-done
-echo "$count"
-')"
-if [ "${removed}" -gt 0 ]; then
-  docker restart qsuite-registry >/dev/null
-fi
-for _ in $(seq 1 30); do
-  if curl --noproxy '*' -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1; then
-    break
-  fi
-  sleep 1
-done
-REMOTE_REGISTRY_PREP
+mkdir -p "$1"
+printf '%s\n' "$2" >> "$1/release-history.jsonl"
+REMOTE_LEDGER
+}
 
 registry_repair_and_push_script() {
   cat <<'REMOTE_PUSH'
@@ -304,6 +295,432 @@ PY
 }
 REMOTE_PUSH
 }
+
+health_check_script() {
+  cat <<'REMOTE_HEALTH'
+wait_for_health_and_verify() {
+  local expected_build_id="$1"
+  local expected_image="$2"
+  local timeout_secs="$3"
+  local elapsed=0
+  local healthy=0
+  local inspect_out running restart_count status_str payload rc
+
+  for elapsed in $(seq 1 "${timeout_secs}"); do
+    if ! inspect_out="$(docker inspect --format '{{.State.Running}} {{.RestartCount}} {{.State.Status}}' qsuited 2>/dev/null)"; then
+      echo "qsuited 容器不存在或无法读取状态，立即中止等待" >&2
+      docker logs --tail 80 qsuited >&2 || true
+      return 1
+    fi
+    read -r running restart_count status_str <<< "${inspect_out}"
+    if [[ "${running}" != "true" || "${restart_count}" -gt 0 ]]; then
+      echo "qsuited 发生异常退出或重启 (running=${running}, status=${status_str}, restart_count=${restart_count})，立即中止等待" >&2
+      docker logs --tail 80 qsuited >&2 || true
+      return 1
+    fi
+
+    if payload="$(curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:7878/api/health 2>/dev/null)"; then
+      set +e
+      python3 - "${expected_build_id}" "${payload}" <<'PY'
+import json, sys
+expected, raw = sys.argv[1], sys.argv[2]
+try:
+    doc = json.loads(raw)
+except json.JSONDecodeError as exc:
+    print(f"invalid /api/health JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(doc, dict) or doc.get("status") != "ok":
+    print(f"/api/health status is not ok: {doc!r}", file=sys.stderr)
+    sys.exit(1)
+actual = doc.get("build_id")
+if actual != expected:
+    print(f"/api/health build_id mismatch: expected={expected!r}, actual={actual!r}", file=sys.stderr)
+    sys.exit(2)
+print(f"health verified: build_id={actual} protocol_version={doc.get('protocol_version')}")
+PY
+      rc=$?
+      set -e
+      if [[ "${rc}" -eq 0 ]]; then
+        healthy=1
+        break
+      elif [[ "${rc}" -eq 2 ]]; then
+        echo "qsuited /api/health 返回版本不匹配，立即中止等待" >&2
+        docker logs --tail 80 qsuited >&2 || true
+        return 1
+      fi
+    fi
+
+    if (( elapsed % 30 == 0 )); then
+      printf '[wait %ss/%ss] qsuited 仍在启动/迁移中，最近日志:\n' "${elapsed}" "${timeout_secs}"
+      docker logs --tail 5 qsuited 2>&1 || true
+    fi
+    sleep 1
+  done
+
+  if [[ "${healthy}" -ne 1 ]]; then
+    echo "qsuited 在 ${timeout_secs}s 内未通过 /api/health 版本校验 (expected build_id=${expected_build_id})" >&2
+    docker logs --tail 80 qsuited >&2 || true
+    return 1
+  fi
+
+  local actual_image final_running final_restarts
+  actual_image="$(docker inspect --format '{{.Image}}' qsuited)"
+  final_running="$(docker inspect --format '{{.State.Running}}' qsuited)"
+  final_restarts="$(docker inspect --format '{{.RestartCount}}' qsuited)"
+  if [[ "${actual_image}" != "${expected_image}" || "${final_running}" != "true" || "${final_restarts}" -ne 0 ]]; then
+    echo "qsuited 验收后状态异常 (image_match=$([[ "${actual_image}" == "${expected_image}" ]] && echo yes || echo no), running=${final_running}, restart_count=${final_restarts})" >&2
+    docker logs --tail 80 qsuited >&2 || true
+    return 1
+  fi
+  return 0
+}
+REMOTE_HEALTH
+}
+
+read_remote_baseline() {
+  local ledger_out="${TMP_DIR}/release-history.jsonl"
+  local last_out="${TMP_DIR}/last-deployed-sha.txt"
+  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" <<'REMOTE_READ' > "${TMP_DIR}/baseline.txt"
+set -euo pipefail
+COMPOSE_DIR="$1"
+echo "__LEDGER_START__"
+if [[ -f "${COMPOSE_DIR}/release-history.jsonl" ]]; then
+  cat "${COMPOSE_DIR}/release-history.jsonl"
+fi
+echo "__LEDGER_END__"
+echo "__LAST_SHA_START__"
+if [[ -f "${COMPOSE_DIR}/.last_deployed_sha" ]]; then
+  cat "${COMPOSE_DIR}/.last_deployed_sha"
+fi
+echo "__LAST_SHA_END__"
+echo "__HEALTH_START__"
+curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:7878/api/health 2>/dev/null || true
+echo ""
+echo "__HEALTH_END__"
+REMOTE_READ
+  python3 - "${TMP_DIR}/baseline.txt" "${ledger_out}" "${last_out}" "${TMP_DIR}/health.json" <<'PY'
+import sys
+from pathlib import Path
+raw = Path(sys.argv[1]).read_text(encoding="utf-8")
+def extract(start, end):
+    if start not in raw or end not in raw:
+        return ""
+    return raw.split(start, 1)[1].split(end, 1)[0].strip()
+Path(sys.argv[2]).write_text(extract("__LEDGER_START__", "__LEDGER_END__") + "\n", encoding="utf-8")
+Path(sys.argv[3]).write_text(extract("__LAST_SHA_START__", "__LAST_SHA_END__"), encoding="utf-8")
+Path(sys.argv[4]).write_text(extract("__HEALTH_START__", "__HEALTH_END__"), encoding="utf-8")
+PY
+}
+
+resolve_live_sha_from_baseline() {
+  local ledger_file="${TMP_DIR}/release-history.jsonl"
+  local last_file="${TMP_DIR}/last-deployed-sha.txt"
+  python3 - "${ledger_file}" "${last_file}" <<'PY'
+import json, sys
+from pathlib import Path
+ledger_path, last_path = Path(sys.argv[1]), Path(sys.argv[2])
+live = ""
+if ledger_path.is_file():
+    for line in reversed(ledger_path.read_text(encoding="utf-8").splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            doc = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(doc, dict) and doc.get("result") == "succeeded" and doc.get("target_sha"):
+            live = str(doc["target_sha"]).strip()
+            break
+if not live and last_path.is_file():
+    live = last_path.read_text(encoding="utf-8").strip()
+print(live)
+PY
+}
+
+# =============================================================================
+# 模式 1: --status（只读）
+# =============================================================================
+if [[ "${MODE_STATUS}" -eq 1 ]]; then
+  git fetch origin main >/dev/null 2>&1 || log "WARN: 无法刷新 origin/main，使用本地缓存引用"
+  read_remote_baseline
+  raw_live="$(resolve_live_sha_from_baseline)"
+  behind_count=""
+  if [[ -n "${raw_live}" ]] && live_full="$(git rev-parse --verify "${raw_live}^{commit}" 2>/dev/null)"; then
+    behind_count="$(git rev-list --first-parent --count "${live_full}..origin/main" 2>/dev/null || true)"
+  fi
+  python3 "${HELPER}" format-status \
+    --ledger-file "${TMP_DIR}/release-history.jsonl" \
+    --last-sha "$(cat "${TMP_DIR}/last-deployed-sha.txt")" \
+    --health "$(cat "${TMP_DIR}/health.json")" \
+    --behind-count "${behind_count}"
+  exit 0
+fi
+
+# =============================================================================
+# 模式 2: --rollback
+# =============================================================================
+if [[ "${MODE_ROLLBACK}" -eq 1 ]]; then
+  read_remote_baseline
+  set +e
+  rb_json="$(python3 "${HELPER}" select-rollback --after-db-restore "${AFTER_DB_RESTORE}" < "${TMP_DIR}/release-history.jsonl")"
+  rb_rc=$?
+  set -e
+  if [[ "${rb_rc}" -ne 0 ]]; then
+    exit "${rb_rc}"
+  fi
+  read -r CURRENT_SHA PREV_SHA PREV_SHORT PREV_BUILD_ID PREV_HAS_MIG PREV_BACKUP < <(
+    python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+print(
+    d["current_sha"] or "",
+    d["prev_sha"],
+    d["prev_short"],
+    d["prev_build_id"],
+    1 if d["has_migration"] else 0,
+    d["pre_migration_backup"] or "",
+)
+' "${rb_json}"
+  )
+  ROLLBACK_TIMEOUT="$(python3 "${HELPER}" resolve-health-timeout --has-migration 0 --override "${HEALTH_TIMEOUT_OVERRIDE}")"
+  log "开始回滚生产版本: ${CURRENT_SHA:0:12} -> ${PREV_SHORT} (build_id=${PREV_BUILD_ID}, timeout=${ROLLBACK_TIMEOUT}s)"
+
+  if {
+    registry_repair_and_push_script
+    health_check_script
+    cat <<'REMOTE_ROLLBACK'
+set -euo pipefail
+COMPOSE_DIR="$1"
+PREV_SHORT="$2"
+PREV_BUILD_ID="$3"
+MASTER_REPO="$4"
+WORKER_REPO="$5"
+TIMEOUT_SECS="$6"
+cd "${COMPOSE_DIR}"
+
+verify_repo_tags "${MASTER_REPO}" "${PREV_SHORT}"
+verify_repo_tags "${WORKER_REPO}" "${PREV_SHORT}"
+
+docker tag "127.0.0.1:5000/${MASTER_REPO}:${PREV_SHORT}" "127.0.0.1:5000/${MASTER_REPO}:latest"
+docker tag "127.0.0.1:5000/${WORKER_REPO}:${PREV_SHORT}" "127.0.0.1:5000/${WORKER_REPO}:latest"
+registry_repair_and_push "${MASTER_REPO}" "latest"
+registry_repair_and_push "${WORKER_REPO}" "latest"
+
+override=$(mktemp)
+trap 'rm -f "$override"' EXIT
+printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/%s:%s\n' "${MASTER_REPO}" "${PREV_SHORT}" > "${override}"
+docker compose -f docker-compose.yml -f "${override}" pull qsuited
+docker compose -f docker-compose.yml -f "${override}" up -d qsuited
+expected_image="$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/${MASTER_REPO}:${PREV_SHORT}")"
+wait_for_health_and_verify "${PREV_BUILD_ID}" "${expected_image}" "${TIMEOUT_SECS}"
+
+printf '%s\n' "${PREV_SHORT}" > .last_deployed_sha.tmp
+mv .last_deployed_sha.tmp .last_deployed_sha
+REMOTE_ROLLBACK
+  } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
+    "${DEPLOY_COMPOSE_DIR}" "${PREV_SHORT}" "${PREV_BUILD_ID}" \
+    "${MASTER_REPO}" "${WORKER_REPO}" "${ROLLBACK_TIMEOUT}"
+  then
+    append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "succeeded"
+    log "回滚成功！当前运行版本: ${PREV_SHORT}"
+    exit 0
+  else
+    append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "failed" || true
+    fail "回滚失败，请检查上述容器日志"
+  fi
+fi
+
+# =============================================================================
+# 模式 3: 标准构建 / 生产发布
+# =============================================================================
+# 1. 检查 Docker 与 Buildx 环境
+command -v docker >/dev/null 2>&1 || fail "未找到 docker 命令"
+docker info >/dev/null 2>&1 || fail "Docker daemon 未就绪"
+
+# 2. 检查 Git 状态并计算 BUILD_SHA
+DIRTY_SUFFIX=""
+worktree_status=$(git status --porcelain) || fail "无法读取 Git 工作区状态"
+if [[ -n "$worktree_status" ]]; then
+  if [[ "${ALLOW_DIRTY}" -ne 1 ]]; then
+    fail "当前工作区有未提交修改。请先提交，或仅在 --build-only 时传入 --allow-dirty"
+  fi
+  DIRTY_SUFFIX="-dirty"
+fi
+
+BUILD_SHA="$(git rev-parse --short=12 HEAD)${DIRTY_SUFFIX}"
+BUILD_ID="${BUILD_SHA}-linux-x86_64"
+TARGET_SHA="$(git rev-parse HEAD)"
+
+CI_VERIFIED=0
+HAS_MIGRATION=0
+NOTIFY_PROTOCOL_CLI=0
+LIVE_SHA=""
+LIVE_SHORT=""
+BACKUP_PATH=""
+
+if [[ "${BUILD_ONLY}" -ne 1 ]]; then
+  # 2.1 主线 --first-parent 校验与本地 HEAD 一致性
+  log "刷新 origin/main 并校验目标提交位于 --first-parent 主线链..."
+  git fetch origin main
+  if [[ -n "${COMMIT_ARG}" ]]; then
+    TARGET_SHA="$(git rev-parse --verify "${COMMIT_ARG}^{commit}")" || fail "无法解析 --commit ${COMMIT_ARG}"
+  else
+    TARGET_SHA="$(git rev-parse --verify origin/main)" || fail "无法解析 origin/main"
+  fi
+  if ! git rev-list --first-parent origin/main | grep -Fxq "${TARGET_SHA}"; then
+    fail "目标提交 ${TARGET_SHA} 不在 origin/main 的 --first-parent 主线链上（禁止发布分支中间提交或未合并提交）"
+  fi
+  LOCAL_HEAD="$(git rev-parse HEAD)"
+  if [[ "${LOCAL_HEAD}" != "${TARGET_SHA}" ]]; then
+    fail "当前本地 HEAD (${LOCAL_HEAD:0:12}) 与目标提交 (${TARGET_SHA:0:12}) 不一致。请先切换到目标提交再发布。"
+  fi
+  BUILD_SHA="$(git rev-parse --short=12 "${TARGET_SHA}")"
+  BUILD_ID="${BUILD_SHA}-linux-x86_64"
+
+  # 2.2 CI 绿灯校验
+  if [[ "${SKIP_CI_CHECK}" -eq 1 ]]; then
+    log "WARN: 已传入 --skip-ci-check，跳过 GitHub Actions CI 校验（台账将标记 ci_verified=false）"
+    CI_VERIFIED=0
+  else
+    command -v gh >/dev/null 2>&1 || fail "未找到 gh 命令（用于校验 CI 绿灯；应急可使用 --skip-ci-check）"
+    log "校验 ${BUILD_SHA} 的 GitHub Actions push CI 状态..."
+    ci_json="$(gh run list --commit "${TARGET_SHA}" --workflow ci.yml --json databaseId,status,conclusion,event,headSha)" \
+      || fail "无法通过 gh 查询 CI 运行状态"
+    printf '%s' "${ci_json}" | python3 "${HELPER}" verify-ci --commit "${TARGET_SHA}" || exit 1
+    CI_VERIFIED=1
+  fi
+
+  # 2.3 读取线上基线并按累计 diff 自适应护航
+  read_remote_baseline
+  raw_live="$(resolve_live_sha_from_baseline)"
+  if [[ -n "${raw_live}" ]]; then
+    if LIVE_SHA="$(git rev-parse --verify "${raw_live}^{commit}" 2>/dev/null)"; then
+      LIVE_SHORT="$(git rev-parse --short=12 "${LIVE_SHA}")"
+    else
+      log "WARN: 线上基线 ${raw_live} 在本地仓库中不可解析，跳过累计 diff 自动判定"
+    fi
+  fi
+
+  if [[ -n "${LIVE_SHA}" && "${LIVE_SHA}" == "${TARGET_SHA}" && "${FORCE_REDEPLOY}" -ne 1 ]]; then
+    log "线上版本已是 ${BUILD_SHA}，无需重复部署（如需强制重建请加 --force-redeploy）"
+    exit 0
+  fi
+
+  if [[ -n "${LIVE_SHA}" ]]; then
+    log "本次发布变更摘要 (${LIVE_SHORT}..${BUILD_SHA}, --first-parent):"
+    git log --first-parent --oneline "${LIVE_SHA}..${TARGET_SHA}" || true
+    diff_json="$(git diff --name-only "${LIVE_SHA}..${TARGET_SHA}" | python3 "${HELPER}" classify-diff)"
+    read -r DIFF_FULL_IMAGE DIFF_MIGRATION DIFF_PROTO < <(
+      python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+print(1 if d["full_image"] else 0, 1 if d["has_migration"] else 0, 1 if d["notify_protocol_cli"] else 0)
+' "${diff_json}"
+    )
+    if [[ "${DIFF_FULL_IMAGE}" -eq 1 && "${FULL_IMAGE}" -ne 1 ]]; then
+      FULL_IMAGE=1
+      log "检测到 Dockerfile/.dockerignore/deploy/ 变更，自动开启 --full-image"
+    fi
+    if [[ "${DIFF_MIGRATION}" -eq 1 ]]; then
+      HAS_MIGRATION=1
+      log "检测到 SQLite Schema/迁移路径变更，将在切换容器前自动执行在线热备"
+    fi
+    if [[ "${DIFF_PROTO}" -eq 1 ]]; then
+      NOTIFY_PROTOCOL_CLI=1
+    fi
+  fi
+fi
+
+HEALTH_TIMEOUT="$(python3 "${HELPER}" resolve-health-timeout --has-migration "${HAS_MIGRATION}" --override "${HEALTH_TIMEOUT_OVERRIDE}")"
+
+# 3. 本地构建 linux/amd64 产物
+COMMON_BUILD_ARGS=(
+  buildx build
+  --platform linux/amd64
+  --provenance=false
+  --sbom=false
+  --build-arg "QSUITE_BUILD_ID=${BUILD_ID}"
+)
+if [[ "${NO_CACHE}" -eq 1 ]]; then
+  COMMON_BUILD_ARGS+=(--no-cache)
+fi
+
+LOCAL_MASTER_IMAGE="qsuite-local:${BUILD_SHA}"
+LOCAL_WORKER_IMAGE="qsuite-worker-local:${BUILD_SHA}"
+
+build_worker_full() {
+  log "开始构建完整 worker 镜像 (target=worker-runtime, QSUITE_BUILD_ID=${BUILD_ID})"
+  docker "${COMMON_BUILD_ARGS[@]}" --target worker-runtime --load -t "${LOCAL_WORKER_IMAGE}" .
+}
+
+if [[ "${FULL_IMAGE}" -eq 1 ]]; then
+  log "开始构建完整主镜像与 worker 镜像 (--full-image, platform=linux/amd64, QSUITE_BUILD_ID=${BUILD_ID})"
+  docker "${COMMON_BUILD_ARGS[@]}" --target master-runtime --load -t "${LOCAL_MASTER_IMAGE}" .
+  build_worker_full
+
+  if [[ "${BUILD_ONLY}" -eq 1 ]]; then
+    log "已完成本地完整双镜像构建 (--build-only): ${LOCAL_MASTER_IMAGE}, ${LOCAL_WORKER_IMAGE}"
+    exit 0
+  fi
+else
+  PAYLOAD_TAR_GZ="${TMP_DIR}/qsuite-payload-${BUILD_SHA}.tar.gz"
+  log "开始增量构建生产二进制与前端资源 (platform=linux/amd64, QSUITE_BUILD_ID=${BUILD_ID})"
+  docker "${COMMON_BUILD_ARGS[@]}" \
+    --target artifacts \
+    --output "type=tar,dest=${TMP_DIR}/payload.tar" \
+    .
+  gzip -3 -c "${TMP_DIR}/payload.tar" > "${PAYLOAD_TAR_GZ}"
+  rm -f "${TMP_DIR}/payload.tar"
+  PAYLOAD_SIZE="$(du -h "${PAYLOAD_TAR_GZ}" | awk '{print $1}')"
+  log "本地产物打包完成: ${PAYLOAD_SIZE}"
+
+  if [[ "${BUILD_ONLY}" -eq 1 ]]; then
+    log "已完成本地产物构建 (--build-only)，大小: ${PAYLOAD_SIZE}"
+    exit 0
+  fi
+fi
+
+# 4. 同步编排文件并确保远端私有 registry 运行
+log "同步 deploy/docker-compose.master.yml 到 ${DEPLOY_SSH_TARGET}:${DEPLOY_COMPOSE_DIR}/docker-compose.yml"
+scp "${SSH_OPTS[@]}" deploy/docker-compose.master.yml \
+  "${DEPLOY_SSH_TARGET}:${DEPLOY_COMPOSE_DIR}/docker-compose.yml"
+
+if ! ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "docker image inspect registry:2 >/dev/null 2>&1"; then
+  log "远端缺少 registry:2 镜像，正在从本机冷启动传输..."
+  docker pull --platform linux/amd64 registry:2
+  docker save registry:2 | gzip -3 | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "gunzip | docker load"
+fi
+
+log "确保远端私有 registry 容器已启动并清理悬空层索引..."
+ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" <<'REMOTE_REGISTRY_PREP'
+set -euo pipefail
+cd "$1"
+docker compose up -d registry
+removed="$(docker exec qsuite-registry sh -c '
+root=/var/lib/registry/docker/registry/v2
+count=0
+for link_dir in "$root"/repositories/*/_layers/sha256/*; do
+  [ -d "$link_dir" ] || continue
+  d="${link_dir##*/}"
+  pre="$(printf "%.2s" "$d")"
+  if [ ! -f "$root/blobs/sha256/$pre/$d/data" ]; then
+    rm -rf "$link_dir"
+    count=$((count + 1))
+  fi
+done
+echo "$count"
+')"
+if [ "${removed}" -gt 0 ]; then
+  docker restart qsuite-registry >/dev/null
+fi
+for _ in $(seq 1 30); do
+  if curl --noproxy '*' -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+REMOTE_REGISTRY_PREP
 
 # 5. 传输产物并在远端装配双镜像 + 先推不可变版本标签并校验
 if [[ "${FULL_IMAGE}" -eq 1 ]]; then
@@ -440,16 +857,43 @@ REMOTE_PACK
     "${NEED_WORKER_FULL}" "${LOCAL_WORKER_IMAGE}"
 fi
 
-# 6. 双不可变版本标签校验通过后再切换 latest、重启主节点与执行双仓库 GC
-log "在 ${DEPLOY_SSH_TARGET} 上切换 latest 标签、平滑重启 qsuited 并验证健康状态..."
-{
+# 6. 迁移前安全点（若含 Schema 变更且线上 qsuited 正在运行）
+if [[ "${HAS_MIGRATION}" -eq 1 ]]; then
+  BACKUP_DEST="${DEPLOY_COMPOSE_DIR}/backups/pre-release-${LIVE_SHORT:-init}-to-${BUILD_SHA}.db"
+  log "执行迁移前在线热备: ${BACKUP_DEST}"
+  if ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" "${BACKUP_DEST}" <<'REMOTE_BACKUP'
+set -euo pipefail
+COMPOSE_DIR="$1"
+BACKUP_DEST="$2"
+running="$(docker inspect --format '{{.State.Running}}' qsuited 2>/dev/null || echo false)"
+if [[ "${running}" != "true" ]]; then
+  echo "qsuited 未在运行，跳过迁移前在线热备"
+  exit 0
+fi
+mkdir -p "${COMPOSE_DIR}/backups"
+docker exec qsuited qsuited storage backup --config /data/qsuite/qsuited.toml --dest "${BACKUP_DEST}"
+REMOTE_BACKUP
+  then
+    BACKUP_PATH="${BACKUP_DEST}"
+  else
+    append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "" "${CI_VERIFIED}" "failed" || true
+    fail "迁移前在线热备失败，已中止发布（容器未切换，线上零影响）"
+  fi
+fi
+
+# 7. 双不可变版本标签校验通过后再切换 latest、重启主节点、真冒烟验收与双仓库 GC
+log "在 ${DEPLOY_SSH_TARGET} 上切换 latest 标签、平滑重启 qsuited 并验证版本与健康状态 (timeout=${HEALTH_TIMEOUT}s)..."
+if {
   registry_repair_and_push_script
+  health_check_script
   cat <<'REMOTE_RESTART'
 set -euo pipefail
 COMPOSE_DIR="$1"
 CURRENT_SHA="$2"
-MASTER_REPO="$3"
-WORKER_REPO="$4"
+BUILD_ID="$3"
+MASTER_REPO="$4"
+WORKER_REPO="$5"
+TIMEOUT_SECS="$6"
 cd "${COMPOSE_DIR}"
 
 prev_keep=""
@@ -468,27 +912,8 @@ printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/%s:%s\n' "$MASTER_REPO"
 docker compose -f docker-compose.yml -f "$override" pull qsuited
 docker compose -f docker-compose.yml -f "$override" up -d qsuited
 expected_image=$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/${MASTER_REPO}:${CURRENT_SHA}")
-actual_image=$(docker inspect --format '{{.Image}}' qsuited)
-running=$(docker inspect --format '{{.State.Running}}' qsuited)
-[[ "$actual_image" == "$expected_image" && "$running" == true ]] || exit 1
+wait_for_health_and_verify "${BUILD_ID}" "${expected_image}" "${TIMEOUT_SECS}"
 
-healthy=0
-for _ in $(seq 1 120); do
-  if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:7878/api/health >/dev/null 2>&1; then
-    healthy=1
-    break
-  fi
-  sleep 1
-done
-if [ "${healthy}" -ne 1 ]; then
-  echo "qsuited failed health check on 127.0.0.1:7878/api/health" >&2
-  docker logs --tail 50 qsuited >&2 || true
-  exit 1
-fi
-
-actual_image=$(docker inspect --format '{{.Image}}' qsuited)
-running=$(docker inspect --format '{{.State.Running}}' qsuited)
-[[ "$actual_image" == "$expected_image" && "$running" == true ]] || exit 1
 printf '%s\n' "${CURRENT_SHA}" > .last_deployed_sha.tmp
 mv .last_deployed_sha.tmp .last_deployed_sha
 
@@ -607,6 +1032,15 @@ verify_repo_tags "${MASTER_REPO}" "${CURRENT_SHA}" "latest"
 verify_repo_tags "${WORKER_REPO}" "${CURRENT_SHA}" "latest"
 REMOTE_RESTART
 } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
-  "${DEPLOY_COMPOSE_DIR}" "${BUILD_SHA}" "${MASTER_REPO}" "${WORKER_REPO}"
-
-log "部署完成！当前运行版本: ${BUILD_SHA} (repos: ${MASTER_REPO}, ${WORKER_REPO})"
+  "${DEPLOY_COMPOSE_DIR}" "${BUILD_SHA}" "${BUILD_ID}" \
+  "${MASTER_REPO}" "${WORKER_REPO}" "${HEALTH_TIMEOUT}"
+then
+  append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "succeeded"
+  log "部署完成！当前运行版本: ${BUILD_SHA} (build_id=${BUILD_ID}, repos: ${MASTER_REPO}, ${WORKER_REPO})"
+  if [[ "${NOTIFY_PROTOCOL_CLI}" -eq 1 ]]; then
+    log "提示: 本次发布涉及协议/HTTP 接口/CLI 变更，请核对 qworker 426 热重连状态，并按需升级研究机 qsuite CLI。"
+  fi
+else
+  append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "failed" || true
+  fail "部署或发布后健康冒烟失败，请检查上述日志与 release-history.jsonl"
+fi

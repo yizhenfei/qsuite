@@ -292,3 +292,101 @@ struct Safe<T> {
                 "EnumAlias.Archive.0",
             },
         )
+
+    def test_dockerfile_worker_isolation_guard(self):
+        self.write(
+            "Dockerfile",
+            "FROM debian:bookworm-slim AS runtime-base\n"
+            "RUN apt-get install -y libgomp1\n"
+            "FROM runtime-base AS worker-runtime\n"
+            "COPY --from=rust-builder /out/qworker /usr/local/bin/qworker\n",
+        )
+        self.assertEqual(guards["check_dockerfile_worker_isolation"](), [])
+
+        self.write(
+            "Dockerfile",
+            "FROM debian:bookworm-slim AS runtime-base\n"
+            "RUN apt-get install -y python3\n"
+            "FROM runtime-base AS worker-runtime\n"
+            "COPY /out/qsuited /usr/local/bin/qsuited\n",
+        )
+        errs = guards["check_dockerfile_worker_isolation"]()
+        self.assertTrue(any("python3" in e or "Python interpreter" in e for e in errs))
+        self.assertTrue(any("qsuited" in e for e in errs))
+
+        scope = guards["check_dockerfile_worker_isolation"].__globals__
+        with patch.dict(
+            scope,
+            DOCKERFILE_WORKER_ISOLATION_EXCEPTIONS={"worker-runtime:nonexistent": "stale"},
+        ):
+            stale = guards["check_dockerfile_worker_isolation"]()
+            self.assertTrue(any("stale exception" in e for e in stale))
+
+    def test_write_tx_io_boundary_guard(self):
+        self.write(
+            "crates/qsuite-jobs/src/clean.rs",
+            "fn ok(pool: &Pool) { pool.write_tx(|tx| { tx.execute(\"SELECT 1\", []) }); }\n"
+            "#[cfg(test)]\n"
+            "mod tests { fn t(pool: &Pool) { pool.write_tx(|_| { put_blob(p, b); }); } }\n",
+        )
+        self.assertEqual(guards["check_write_tx_io_boundary"](), [])
+
+        self.write(
+            "crates/qsuite-jobs/src/bad.rs",
+            "fn bad(pool: &Pool) {\n"
+            "    pool.write_tx(|tx| {\n"
+            "        let _ = put_blob(dir, bytes);\n"
+            "        let _ = ureq::get(\"https://example.com\");\n"
+            "        Ok(())\n"
+            "    });\n"
+            "}\n",
+        )
+        errs = guards["check_write_tx_io_boundary"]()
+        self.assertTrue(any("put_blob" in e for e in errs))
+        self.assertTrue(any("ureq::" in e for e in errs))
+
+        scope = guards["check_write_tx_io_boundary"].__globals__
+        with patch.dict(
+            scope,
+            WRITE_TX_IO_EXCEPTIONS={"crates/qsuite-jobs/src/gone.rs:put_blob": "stale"},
+        ):
+            stale = guards["check_write_tx_io_boundary"]()
+            self.assertTrue(any("stale exception" in e for e in stale))
+
+    def test_web_api_contract_guard(self):
+        self.write(
+            "crates/qsuite-storage/src/tasks/types.rs",
+            "pub enum TaskKind { Mining, FactorEval }\n"
+            "pub enum TaskStatus { Queued, Running }\n",
+        )
+        self.write(
+            "bins/qsuited/src/http/auth_routes.rs",
+            "pub(super) async fn auth_me() {\n"
+            "    json!({\"enabled\": false, \"authenticated\": true});\n"
+            "    json!({\"enabled\": true, \"authenticated\": false});\n"
+            "}\n",
+        )
+        self.write(
+            "web/src/api/types.ts",
+            "export type AuthState = {\n"
+            "  enabled: boolean;\n"
+            "  authenticated: boolean;\n"
+            "};\n"
+            "export type TaskKind = 'mining' | 'factor_eval';\n"
+            "export type TaskStatus = 'queued' | 'running';\n",
+        )
+        self.assertEqual(guards["check_web_api_contract"](), [])
+
+        self.write(
+            "web/src/api/types.ts",
+            "export interface Dup { a: number; }\n"
+            "export interface Dup { b: string; }\n"
+            "export type AuthState = { enabled: boolean; };\n"
+            "export type TaskKind = 'mining';\n"
+            "export type TaskStatus = 'queued' | 'running' | 'extra';\n",
+        )
+        errs = guards["check_web_api_contract"]()
+        self.assertTrue(any("duplicate exported" in e and "Dup" in e for e in errs))
+        self.assertTrue(any("TaskKind mismatch" in e and "factor_eval" in e for e in errs))
+        self.assertTrue(any("TaskStatus mismatch" in e and "extra" in e for e in errs))
+        self.assertTrue(any("AuthState mismatch" in e and "authenticated" in e for e in errs))

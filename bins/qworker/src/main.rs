@@ -45,11 +45,13 @@ enum Command {
     },
 }
 
+const REFILL_SECS: f64 = 5.0;
+
 struct InflightEstimate {
     active_time: Duration,
     last_update: Option<Instant>,
     initial_est_core_secs: f64,
-    time_remaining_core_secs: f64,
+    consumed_core_secs: f64,
     est_core_secs: f64,
     progress_fraction: Option<f64>,
     parallelism: usize,
@@ -84,16 +86,19 @@ fn update_remaining(
                     est.active_time += interval;
                     let elapsed = interval.as_secs_f64();
                     let threads = share.min(est.parallelism.max(1) as f64);
-                    let floor = est.initial_est_core_secs.min(0.001);
-                    est.time_remaining_core_secs =
-                        (est.time_remaining_core_secs - elapsed * threads).max(floor);
-                    let progress_remaining =
-                        est.progress_fraction
-                            .map_or(est.time_remaining_core_secs, |frac| {
-                                (est.initial_est_core_secs * (1.0 - frac.clamp(0.0, 1.0)))
-                                    .max(floor)
-                            });
-                    est.est_core_secs = est.time_remaining_core_secs.min(progress_remaining);
+                    est.consumed_core_secs += elapsed * threads;
+                    let e0 = est.initial_est_core_secs.max(0.0);
+                    let min_floor = e0.min(0.001);
+                    let overrun_floor = e0.min(est.parallelism.max(1) as f64 * (REFILL_SECS * 0.5));
+                    est.est_core_secs =
+                        match est.progress_fraction.filter(|f| f.is_finite() && *f > 0.0) {
+                            Some(raw_f) => {
+                                let f = raw_f.clamp(0.0, 1.0);
+                                let total_est = e0.max(est.consumed_core_secs / f);
+                                (total_est * (1.0 - f)).max(min_floor)
+                            }
+                            None => (e0 - est.consumed_core_secs).max(overrun_floor),
+                        };
                 }
                 telemetry
                     .request_running_ms
@@ -113,7 +118,7 @@ fn one_waiting_request_does_not_freeze_its_peer() {
                 active_time: Duration::ZERO,
                 last_update: Some(Instant::now() - Duration::from_secs(2)),
                 initial_est_core_secs: 10.,
-                time_remaining_core_secs: 10.,
+                consumed_core_secs: 0.,
                 est_core_secs: 10.,
                 progress_fraction: None,
                 parallelism: 1,
@@ -143,7 +148,7 @@ fn remaining_core_secs_uses_min_of_time_and_progress_and_freezes_on_memory_wait(
             active_time: Duration::ZERO,
             last_update: Some(Instant::now() - Duration::from_secs(1)),
             initial_est_core_secs: 100.,
-            time_remaining_core_secs: 100.,
+            consumed_core_secs: 0.,
             est_core_secs: 100.,
             progress_fraction: Some(0.6),
             parallelism: 1,
@@ -177,6 +182,47 @@ fn remaining_core_secs_uses_min_of_time_and_progress_and_freezes_on_memory_wait(
     update_remaining(&mut estimates, &mut t);
     assert_eq!(t.remaining_core_secs, 0.0);
     assert!(t.request_progress.is_empty());
+}
+
+#[test]
+fn remaining_core_secs_extrapolates_slow_progress_and_holds_overrun_floor() {
+    let mut estimates = HashMap::from([(
+        1,
+        InflightEstimate {
+            active_time: Duration::ZERO,
+            last_update: Some(Instant::now() - Duration::from_secs(10)),
+            initial_est_core_secs: 160.,
+            consumed_core_secs: 0.,
+            est_core_secs: 160.,
+            progress_fraction: Some(0.2),
+            parallelism: 16,
+        },
+    )]);
+    let mut t = WorkerTelemetry {
+        effective_threads: 16,
+        ..Default::default()
+    };
+    update_remaining(&mut estimates, &mut t);
+    // 160 core-secs consumed at 20% implies total ~800 core-secs -> ~640 remaining.
+    assert!(t.remaining_core_secs >= 639.0 && t.remaining_core_secs <= 650.0);
+
+    // Unresolved overrun (no progress or 0.0) retains REFILL/2 * parallelism = 40 core-secs.
+    for frac in [None, Some(0.0)] {
+        let mut unresolved = HashMap::from([(
+            2,
+            InflightEstimate {
+                active_time: Duration::ZERO,
+                last_update: Some(Instant::now() - Duration::from_secs(20)),
+                initial_est_core_secs: 160.,
+                consumed_core_secs: 0.,
+                est_core_secs: 160.,
+                progress_fraction: frac,
+                parallelism: 16,
+            },
+        )]);
+        update_remaining(&mut unresolved, &mut t);
+        assert!((t.remaining_core_secs - 40.0).abs() < 1e-6);
+    }
 }
 struct SessionReports {
     session_id: String,
@@ -649,7 +695,7 @@ async fn session(
                                     active_time: Duration::ZERO,
                                     last_update: None,
                                     initial_est_core_secs: est_core_secs,
-                                    time_remaining_core_secs: est_core_secs,
+                                    consumed_core_secs: 0.0,
                                     est_core_secs,
                                     progress_fraction: None,
                                     parallelism,

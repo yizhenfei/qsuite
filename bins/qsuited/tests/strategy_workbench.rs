@@ -864,6 +864,11 @@ async fn external_factor_workflow() {
     let manager = JobManager::new(cfg).unwrap();
     let router = build_router(manager.clone(), dir.path().join("web"));
     let caps = get(&router, "/api/capabilities").await;
+    assert_eq!(caps["build_id"], qsuite_worker_proto::QSUITE_BUILD_ID);
+    assert_eq!(
+        caps["protocol_version"],
+        qsuite_worker_proto::PROTOCOL_VERSION
+    );
     assert_eq!(caps["auth"]["role"], "admin");
     assert_eq!(caps["data_store"]["available"], true);
     assert!(

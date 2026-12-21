@@ -155,6 +155,7 @@ impl KernelSession<'_> {
         &mut self,
         r: CurateInspectBatch,
         stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<CurateInspectOutput> {
         let CurateInspectBatch {
             mut eval,
@@ -170,49 +171,48 @@ impl KernelSession<'_> {
         let view = anchor_view(self.data, &mut eval, warmup_days, fields)?;
         let meta = meta(&view, &eval, &fp);
         let resolved_eval = eval.clone();
-        let (results, _) =
-            self.pool
-                .evaluate_cancellable(jobs, stop, move |(checked, item), stop| -> Result<_> {
-                    use CurateHealthVerdict::*;
-                    check_stop(stop)?;
-                    let ctx = EvalContext(&view);
-                    let signal = evaluate_on_panel(&checked, ctx.panel_view(), ctx.mask())?.values;
-                    check_stop(stop)?;
-                    let health =
-                        ctx.inspect_signal_health(&signal, checked.warmup_days, &eval, None)?;
-                    let verdict = classify_curate_health(
-                        item.forced,
-                        item.shortcut,
-                        ctx.obs_dates.len(),
-                        &health,
-                    );
+        let (results, _) = eval_pool_with_progress(
+            self.pool,
+            jobs,
+            stop,
+            on_progress,
+            move |(checked, item), stop| -> Result<_> {
+                use CurateHealthVerdict::*;
+                check_stop(stop)?;
+                let ctx = EvalContext(&view);
+                let signal = evaluate_on_panel(&checked, ctx.panel_view(), ctx.mask())?.values;
+                check_stop(stop)?;
+                let health =
+                    ctx.inspect_signal_health(&signal, checked.warmup_days, &eval, None)?;
+                let verdict = classify_curate_health(
+                    item.forced,
+                    item.shortcut,
+                    ctx.obs_dates.len(),
+                    &health,
+                );
 
-                    let fingerprint = if verdict == Keep {
-                        Some(
-                            ctx.dedup_panel_and_fingerprint(
-                                &signal,
-                                checked.warmup_days,
-                                &eval,
-                                &fp,
-                            )?
+                let fingerprint = if verdict == Keep {
+                    Some(
+                        ctx.dedup_panel_and_fingerprint(&signal, checked.warmup_days, &eval, &fp)?
                             .1,
-                        )
-                    } else {
-                        None
-                    };
-                    Ok((
-                        CurateInspectResult {
-                            factor_id: item.factor_id,
-                            verdict,
-                            coverage_ratio: health.coverage_ratio,
-                            max_tie_ratio: health.max_tie_ratio,
-                            rank_autocorr_1d: health.rank_autocorr_1d,
-                            anchor_max_abs_ic: health.max_abs_rank_ic,
-                            fingerprint: None,
-                        },
-                        fingerprint,
-                    ))
-                });
+                    )
+                } else {
+                    None
+                };
+                Ok((
+                    CurateInspectResult {
+                        factor_id: item.factor_id,
+                        verdict,
+                        coverage_ratio: health.coverage_ratio,
+                        max_tie_ratio: health.max_tie_ratio,
+                        rank_autocorr_1d: health.rank_autocorr_1d,
+                        anchor_max_abs_ic: health.max_abs_rank_ic,
+                        fingerprint: None,
+                    },
+                    fingerprint,
+                ))
+            },
+        );
         check_stop(stop)?;
         let mut blobs = Vec::new();
         let mut items = Vec::with_capacity(results.len());
@@ -273,6 +273,7 @@ impl KernelSession<'_> {
         &mut self,
         r: EvalSeedBatch,
         stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<EvalSeedOutput> {
         let EvalSeedBatch {
             eval,
@@ -292,8 +293,12 @@ impl KernelSession<'_> {
         let panel_scope = meta.panel_scope.clone();
         let eval_count = jobs.iter().filter(|(_, item)| item.need_eval).count();
         let (results, _) = if eval_count == 0 {
-            self.pool
-                .evaluate_cancellable(jobs, stop, move |(checked, item), stop| -> Result<_> {
+            eval_pool_with_progress(
+                self.pool,
+                jobs,
+                stop,
+                on_progress,
+                move |(checked, item), stop| -> Result<_> {
                     check_stop(stop)?;
                     let ctx = EvalContext(&view);
                     let fingerprint = item
@@ -301,7 +306,8 @@ impl KernelSession<'_> {
                         .then(|| ctx.extract_fingerprint(&checked.spec, &eval, &fp))
                         .transpose()?;
                     Ok((item.factor_id, None, fingerprint))
-                })
+                },
+            )
         } else {
             #[cfg(test)]
             SEED_BATCHES.set(SEED_BATCHES.get() + 1);
@@ -313,8 +319,12 @@ impl KernelSession<'_> {
                         .map(|(c, _)| c),
                 );
             }
-            self.pool
-                .evaluate_cancellable(jobs, stop, move |(checked, item), stop| -> Result<_> {
+            eval_pool_with_progress(
+                self.pool,
+                jobs,
+                stop,
+                on_progress,
+                move |(checked, item), stop| -> Result<_> {
                     check_stop(stop)?;
                     let ctx = batch.context();
                     let (report, fingerprint) = if item.need_eval {
@@ -343,7 +353,8 @@ impl KernelSession<'_> {
                         )
                     };
                     Ok((item.factor_id, report, fingerprint))
-                })
+                },
+            )
         };
         check_stop(stop)?;
         let mut blobs = Vec::new();
@@ -1041,6 +1052,7 @@ fn fingerprint_only_seeds_skip_forward_batch() {
                         items,
                     },
                     &AtomicBool::new(false),
+                    None,
                 )
                 .unwrap();
             assert_eq!(SEED_BATCHES.get() - before, usize::from(need_eval));

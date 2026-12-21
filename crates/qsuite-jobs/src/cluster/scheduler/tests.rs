@@ -3455,3 +3455,261 @@ fn capability_aware_forecasts_deduct_atomically_reject_stale_seq_and_verify_loca
     c.end_epoch(43, 1);
     assert!(c.scheduler.lock().unwrap().forecasts.is_empty());
 }
+
+#[test]
+fn reserve_window_extrapolates_slow_progress_and_opens_near_completion() {
+    let (_d, c) = cluster();
+    let (n, _rx) = node(1, 16);
+    c.nodes.lock().unwrap().insert(1, n);
+    let input = Arc::new(Input::new(seeds(1000), None).unwrap());
+    c.scheduler
+        .lock()
+        .unwrap()
+        .submit(batch(1, 1, input), TaskPriority::Normal);
+    let (a, _reply) = c.allocate(1, None).unwrap().unwrap();
+    assert_eq!(a.chunk.estimate, 160.);
+
+    // 10s elapsed (160 core-secs consumed) at 15% progress implies ~1067 total -> ~907 remaining.
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        let n = nodes.get_mut(&1).unwrap();
+        n.telemetry.report_seq = 1;
+        n.telemetry.request_running_ms.insert(a.req_id, 10_000);
+        n.telemetry.request_progress.insert(a.req_id, 0.15);
+        let (rem, running, waiting) = a.load.remaining(n, a.req_id);
+        assert!(running && !waiting);
+        assert!((rem - (160. / 0.15) * 0.85).abs() < 1e-6);
+        assert!(
+            n.gap().is_none(),
+            "slow chunk must keep reserve window closed"
+        );
+    }
+    let snap = c.demand_snapshot();
+    assert!(snap.in_flight_remaining > 900.);
+
+    // Near completion (97% done -> ~4.95s < REFILL=5s on 16 threads): reserve opens to prefetch.
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        let n = nodes.get_mut(&1).unwrap();
+        n.telemetry.report_seq = 2;
+        n.telemetry.request_progress.insert(a.req_id, 0.97);
+        assert!(
+            n.gap().is_some(),
+            "near-complete chunk must open prefetch window"
+        );
+    }
+}
+
+#[test]
+fn unresolved_overrun_floor_caps_full_worker_at_two_attempts_and_keeps_serial_open() {
+    let (mut n, _rx) = node(1, 16);
+    let (r1, _rx1) = oneshot::channel();
+    let (r2, _rx2) = oneshot::channel();
+    let (r3, _rx3) = oneshot::channel();
+    let mk = |estimate: f64, threads: usize, serial: bool| Load {
+        estimate,
+        threads,
+        serial,
+        report_seq: 0,
+    };
+    n.telemetry.report_seq = 1;
+    // 1st attempt enters at full WINDOW (10s) -> refilling becomes false.
+    n.pending.insert(
+        10,
+        Pending {
+            workload: WorkloadId::SeedRun(1),
+            load: Some(mk(160., 16, false)),
+            progress_tx: None,
+            reply: r1,
+        },
+    );
+    assert!(n.gap().is_none(), "initial full-window chunk closes gap");
+
+    // 1st attempt overruns unresolved -> drops to 2.5s * 16 = 40 core-secs (< 80 REFILL), allowing 1 prefetch.
+    n.telemetry.request_running_ms.insert(10, 25_000);
+    assert_eq!(n.pending[&10].load.unwrap().remaining(&n, 10).0, 40.);
+    assert!(n.gap().is_some(), "single overdue chunk allows 1 prefetch");
+
+    // 2nd attempt starts at full WINDOW (2.5s + 10s = 12.5s >= WINDOW) -> refilling becomes false.
+    n.pending.insert(
+        11,
+        Pending {
+            workload: WorkloadId::SeedRun(1),
+            load: Some(mk(160., 16, false)),
+            progress_tx: None,
+            reply: r2,
+        },
+    );
+    assert!(n.gap().is_none(), "prefetched chunk closes gap");
+
+    // 2nd attempt also overruns unresolved -> total 40 + 40 = 80 == 16 * REFILL -> stays closed.
+    n.telemetry.request_running_ms.insert(11, 25_000);
+    assert!(
+        n.gap().is_none(),
+        "two overdue full-worker chunks stay closed"
+    );
+
+    // Single-thread serial overrun holds only 2.5 core-secs, keeping remaining cores open.
+    n.pending.clear();
+    n.telemetry.request_running_ms.clear();
+    n.pending.insert(
+        12,
+        Pending {
+            workload: WorkloadId::BacktestTask(1),
+            load: Some(mk(100., 1, true)),
+            progress_tx: None,
+            reply: r3,
+        },
+    );
+    n.telemetry.request_running_ms.insert(12, 120_000);
+    assert_eq!(n.pending[&12].load.unwrap().remaining(&n, 12).0, 2.5);
+    assert!(n.gap().is_some());
+}
+
+#[tokio::test]
+async fn timeout_bisects_divisible_chunk_and_retains_cancelled_lease() {
+    let (_d, c) = cluster();
+    let mut w1 = attach(&c, 1);
+    let mut backend = backend(&c);
+    backend.expire_first_attempt();
+    let serve = async {
+        let (stale, items) = request(&mut w1).await;
+        assert_eq!(items, [0, 1, 2, 3]);
+        let mut w2 = attach(&c, 2);
+        let Some((_, WsMessage::Binary(cancel))) =
+            timeout(Duration::from_secs(2), w1.recv()).await.unwrap()
+        else {
+            panic!("expected cancel for timed-out chunk");
+        };
+        assert!(matches!(
+            MasterToWorker::decode(&cancel).unwrap(),
+            MasterToWorker::Cancel { req_id } if req_id == stale
+        ));
+        // Lease stays held on w1 (2 threads reserved) until the late reply or disconnect arrives.
+        assert_eq!(c.demand_snapshot().available_threads, 2);
+        let (sub_a, items_a) = request(&mut w2).await;
+        assert!(items_a.len() < items.len(), "timed-out chunk must bisect");
+        let pending = c
+            .nodes
+            .lock()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .pending
+            .remove(&stale)
+            .unwrap();
+        assert!(
+            pending
+                .reply
+                .send((Ok(ComputeResponse::RoundFinalized), Default::default()))
+                .is_err()
+        );
+        assert_eq!(c.demand_snapshot().available_threads, 4);
+        reply(&c, 2, sub_a, &items_a, None);
+        let mut seen = items_a;
+        while seen.len() < items.len() {
+            let (next_req, next_items) = request(&mut w2).await;
+            reply(&c, 2, next_req, &next_items, None);
+            seen.extend(next_items);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, items);
+    };
+    let (result, ()) = tokio::join!(backend.compute(seeds(4), None), serve);
+    assert!(matches!(result, Ok(ComputeResponse::SeedsEvaluated(_))));
+}
+
+#[tokio::test]
+async fn out_of_order_completion_flushes_cost_before_head_and_preserves_stream_order() {
+    let (_d, c) = cluster();
+    let mut one = attach(&c, 1);
+    let mut two = attach(&c, 2);
+    let cancel_source = CancelSource::default();
+    c.pool
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO tasks(task_id, kind, title, priority, status, run_epoch, created_at, enqueued_at, updated_at)
+                 VALUES(1, 'seed', 'seed-ooo', 2, 'running', 1, '2026-01-01', '2026-01-01', '2026-01-01')",
+                [],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let mut backend = ClusterComputeBackend::new(
+        c.clone(),
+        WorkloadId::SeedRun(1),
+        cancel_source.subscribe(),
+        Arc::default(),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run = tokio::task::spawn_blocking({
+        let stop = cancel_source.flag_arc();
+        move || {
+            backend.execute_request_stream(
+                RequestStream::Request {
+                    req: seeds(4),
+                    max_chunk_items: Some(2),
+                },
+                &stop,
+                &mut |_, range, out| {
+                    let _ = out?;
+                    tx.send(range).unwrap();
+                    Ok(StreamDecision::Continue)
+                },
+            )
+        }
+    });
+    let (first, a) = request(&mut one).await;
+    let (second, b) = request(&mut two).await;
+    assert_eq!(a, [0, 1]);
+    assert_eq!(b, [2, 3]);
+    // Reply to chunk 1 BEFORE chunk 0 (slow head).
+    reply(&c, 2, second, &b, None);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let mem_count = c
+            .scheduler
+            .lock()
+            .unwrap()
+            .costs
+            .get("EvalSeeds")
+            .map_or(0, |s| s.sample_count);
+        let db_count: i64 = c
+            .pool
+            .read()
+            .query_row(
+                "SELECT coalesce((SELECT sample_count FROM compute_cost_stats WHERE compute_kind='EvalSeeds' AND cost_version=?1), 0)",
+                [VERSION],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if mem_count == 1 && db_count == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cost sample must flush before head chunk returns"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Consumer must NOT receive chunk 1 before chunk 0.
+    assert!(rx.try_recv().is_err());
+    reply(&c, 1, first, &a, None);
+    assert_eq!(
+        timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+        Some(0..2)
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+        Some(2..4)
+    );
+    timeout(Duration::from_secs(3), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        c.scheduler.lock().unwrap().costs["EvalSeeds"].sample_count,
+        2
+    );
+}

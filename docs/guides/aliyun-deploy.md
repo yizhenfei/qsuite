@@ -31,7 +31,20 @@
 
 ## 生产发布与升级检查
 
-1. 在本地提交改动并通过离线校验后，直接执行 `./scripts/deploy-prod.sh`。常用选项包括 `--build-only`（仅构建不传输）、`--full-image`（完整重建 `master-runtime` 与 `worker-runtime` 基础镜像）、`--no-cache`、`--allow-dirty`、`--host <ssh_host>` 与 `--compose-dir <dir>`。
-2. 脚本在 Linux x86_64 目标平台增量构建主镜像与 worker 镜像，通过 SSH 传输并在主节点推入 `127.0.0.1:5000`；先推送并校验不可变版本标签，再切换 `latest`、滚动重启 `qsuited`（Compose 的 `stop_grace_period` 为 `330s`，大于服务默认的 `300s` 优雅退出窗口）、核对健康状态与镜像 ID，并执行 OCI Index 安全的双仓库 GC。
-3. 升级前后核对健康状态、镜像、节点回连、长任务快照与恢复进度，保留在途任务；健康检查失败时脚本会自动打印最近 `50` 行 `qsuited` 日志。Git 推送仅触发 CI，不会自动部署。
-4. 研究机客户端需单独安装或升级（`cargo install --locked --path bins/qsuite`）。
+发布遵循 [Always-Shippable `main` 发布模型](../design/release-model.md)：所有变更先通过 PR 合入 `main`，再由 `scripts/deploy-prod.sh` 执行机械护航发布。
+
+1. **常规发布**：切换到 `origin/main` 目标提交（工作区干净），直接执行 `./scripts/deploy-prod.sh`。脚本会自动完成：
+   - 校验目标提交严格位于 `origin/main` 的 `--first-parent` 主线链上（拒绝分支中间提交），且本地 `HEAD` 与目标提交一致；
+   - 通过 `gh` 校验该精确提交的 GitHub Actions `push` CI 已 `completed + success`（应急可使用 `--skip-ci-check`，台账记录 `ci_verified=false`）；
+   - 读取生产机 `release-history.jsonl`（首次兼容 `.last_deployed_sha`）并按 `LIVE_SHA..TARGET_SHA` 净差异自适应护航：触及 `Dockerfile`/`.dockerignore`/`deploy/` 自动开启 `--full-image`；触及 SQLite Schema/迁移路径则在切换容器前强制执行 `qsuited storage backup --dest <backup_dir>/pre-release-*.db`（备份失败立即中止发布、容器不切换）；触及协议/HTTP/CLI 变更时收尾提醒核对 `qworker` `426` 热重连与研究机 CLI 升级。
+2. **镜像构建与真冒烟**：在 Linux x86_64 增量构建主镜像与 worker 镜像并推入 `127.0.0.1:5000`；校验不可变版本标签后切换 `latest`、平滑重启 `qsuited`（`stop_grace_period: 330s`）。发后轮询 `/api/health` 严格断言 `status == "ok"` 且 `build_id == "${BUILD_ID}"`：
+   - 无迁移默认等待 `120s`，含迁移自动放宽至 `1800s`，并可用 `--health-timeout <secs>` 显式覆盖；
+   - 轮询前同步检查容器状态，一旦退出或发生重启立即快失败并打印最近 `80` 行日志；等待超过 `30s` 后每 `30s` 打印日志进度尾部；
+   - 通过后更新 `.last_deployed_sha`、向 `/data/qsuite/release-history.jsonl` 追加台账记录并执行 OCI Index 安全双仓库 GC。
+3. **常用运维选项**：
+   - `--status`：只读查看生产 `/api/health` 版本、台账基线、落后 `origin/main` 的 PR 数、最近 5 条发布记录及是否支持免备份快速回滚；
+   - `--commit <sha>`：指定发布 `origin/main` 主线链上的某个历史节点；
+   - `--force-redeploy`：版本未变化时强制重新部署；
+   - `--build-only`（唯一允许与 `--allow-dirty` 联用的模式）：仅在本地构建 `linux/amd64` 产物，严禁向生产发布 `-dirty` 镜像；
+   - `--rollback`：回滚至 `release-history.jsonl` 记录的上一版不可变双镜像并验活。若当前版本含 Schema 迁移（`has_migration=true`），脚本硬拒绝裸镜像回退，须优先走 `hotfix` PR 向前修复（roll-forward），或在极端故障下停服按台账 `pre_migration_backup` 恢复 `qsuite.db`（清理旧 `-wal`/`-shm`）后再执行 `--rollback --after-db-restore`。
+4. **研究机客户端**：`qsuite` CLI 需单独安装或升级（`cargo install --locked --path bins/qsuite`），可通过 `/api/capabilities` 核对服务端 `build_id` 与 `protocol_version`。

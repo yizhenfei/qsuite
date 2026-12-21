@@ -359,17 +359,24 @@ impl Load {
             .filter(|id| !t.memory_waiters.contains(id))
             .count();
         let share = (n.effective_threads() as f64 / active.max(1) as f64).min(self.threads as f64);
-        let floor = self.estimate.min(0.001);
-        let time_remaining = (self.estimate - ms as f64 * share / 1000.).max(floor);
-        let progress_remaining = t
+        let e0 = self.estimate.max(0.0);
+        let consumed = ms as f64 * share / 1000.;
+        let min_floor = e0.min(0.001);
+        let overrun_floor = e0.min(self.threads.max(1) as f64 * (REFILL * 0.5));
+        let rem = match t
             .request_progress
             .get(&req)
             .copied()
-            .filter(|f| f.is_finite())
-            .map_or(time_remaining, |f| {
-                (self.estimate * (1.0 - f.clamp(0.0, 1.0))).max(floor)
-            });
-        (time_remaining.min(progress_remaining), true, false)
+            .filter(|f| f.is_finite() && *f > 0.0)
+        {
+            Some(raw_f) => {
+                let f = raw_f.clamp(0.0, 1.0);
+                let total_est = e0.max(consumed / f);
+                (total_est * (1.0 - f)).max(min_floor)
+            }
+            None => (e0 - consumed).max(overrun_floor),
+        };
+        (rem, true, false)
     }
     fn reserve(self, remaining: f64) -> f64 {
         remaining.min(self.threads as f64 * WINDOW)

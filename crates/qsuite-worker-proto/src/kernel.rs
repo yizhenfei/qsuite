@@ -1087,6 +1087,37 @@ struct QualityEvaluation {
     panel_and_fp: Option<(DedupRankPanel, FactorFingerprint)>,
 }
 
+pub(super) fn eval_pool_with_progress<T: Send + 'static, U: Send + 'static>(
+    pool: &ComputePool,
+    jobs: Vec<T>,
+    stop: &AtomicBool,
+    mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    evaluate: impl Fn(T, &AtomicBool) -> U + Send + Sync + 'static,
+) -> (Vec<U>, qsuite_eval::BatchPoolStats) {
+    let has_progress = on_progress.is_some();
+    let mut adapter = |done: usize, total: usize| {
+        if total > 0
+            && let Some(cb) = on_progress.as_deref_mut()
+        {
+            #[allow(clippy::float_arithmetic, reason = "progress fraction ratio")]
+            let fraction = (done as f64 / total as f64).clamp(0.0, 1.0);
+            cb(KernelProgress {
+                stage: None,
+                done,
+                total,
+                line: String::new(),
+                fraction: Some(fraction),
+            });
+        }
+    };
+    let progress_cb: Option<&mut dyn FnMut(usize, usize)> = if has_progress {
+        Some(&mut adapter)
+    } else {
+        None
+    };
+    pool.evaluate_cancellable_with_progress(jobs, stop, progress_cb, evaluate)
+}
+
 impl KernelSession<'_> {
     pub(super) fn lease_external(
         &self,
@@ -1186,19 +1217,21 @@ impl KernelSession<'_> {
             }
             ComputeRequest::PrepareCuration(req) => CurationPrepared(self.prepare_curation(req)?),
             ComputeRequest::CurateInspect(req) => {
-                CurationInspected(self.curate_inspect(req, stop)?)
+                CurationInspected(self.curate_inspect(req, stop, on_progress)?)
             }
             ComputeRequest::CurateScreen(req) => CurationScreened(self.curate_screen(req, stop)?),
             ComputeRequest::PrepareSeedEval(req) => SeedEvalPrepared(self.prepare_seed_eval(req)?),
-            ComputeRequest::EvalSeeds(req) => SeedsEvaluated(self.eval_seeds(req, stop)?),
+            ComputeRequest::EvalSeeds(req) => {
+                SeedsEvaluated(self.eval_seeds(req, stop, on_progress)?)
+            }
             ComputeRequest::ComputeFingerprints(req) => {
-                FingerprintsComputed(self.fingerprints(req, false, stop)?)
+                FingerprintsComputed(self.fingerprints(req, false, stop, on_progress)?)
             }
             ComputeRequest::RefreshFingerprints(req) => {
-                FingerprintsRefreshed(self.fingerprints(req, true, stop)?)
+                FingerprintsRefreshed(self.fingerprints(req, true, stop, on_progress)?)
             }
             ComputeRequest::EvalCandidates(req) => {
-                CandidatesEvaluated(self.eval_candidates(req, stop)?)
+                CandidatesEvaluated(self.eval_candidates(req, stop, on_progress)?)
             }
             ComputeRequest::ExactDedup(req) => DedupCompleted(self.exact(req, stop)?),
             ComputeRequest::FinalizeRound(req) => {
@@ -1229,6 +1262,7 @@ impl KernelSession<'_> {
         req: ComputeFingerprintsBatch,
         refresh: bool,
         stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<ComputeFingerprintsOutput, ProtoError> {
         let ComputeFingerprintsBatch {
             eval,
@@ -1250,9 +1284,11 @@ impl KernelSession<'_> {
             PreparePhase::Sync,
         )?;
         let meta = meta(&view, &eval, &fp);
-        let (results, _) = self.pool.evaluate_cancellable(
+        let (results, _) = eval_pool_with_progress(
+            self.pool,
             jobs,
             stop,
+            on_progress,
             move |(id, s, raw_toml), stop| -> Result<_, ProtoError> {
                 check_stop(stop)?;
                 let ctx = EvalContext(&view);
@@ -1391,6 +1427,7 @@ impl KernelSession<'_> {
         &mut self,
         req: EvalCandidatesBatch,
         stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<EvalCandidatesOutput, ProtoError> {
         let EvalCandidatesBatch {
             eval,
@@ -1447,9 +1484,11 @@ impl KernelSession<'_> {
         }
         let peak_reserved_bytes = batch.reserved_bytes();
         check_stop(stop)?;
-        let (results, stats) = self.pool.evaluate_cancellable(
+        let (results, stats) = eval_pool_with_progress(
+            self.pool,
             jobs,
             stop,
+            on_progress,
             move |(key_id, candidate_index, mut p), stop| {
                 let start = Instant::now();
                 let mut timing = CandidateTiming {

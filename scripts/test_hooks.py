@@ -13,13 +13,18 @@ ROOT = Path(__file__).resolve().parent.parent
 HOOKS_SRC = ROOT / ".githooks"
 
 
+def _clean_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 class GitHooksTest(unittest.TestCase):
     def _init_repo(self, tmp: Path) -> Path:
         repo = tmp / "repo"
         repo.mkdir()
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        env = _clean_git_env()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, env=env)
         hooks_dir = repo / ".githooks"
         shutil.copytree(HOOKS_SRC, hooks_dir)
         for hook in ("pre-commit", "pre-push"):
@@ -34,7 +39,7 @@ class GitHooksTest(unittest.TestCase):
         stdin_text: str = "",
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        env = os.environ.copy()
+        env = _clean_git_env()
         env.pop("QSUITE_ALLOW_DIRECT_MAIN_PUSH", None)
         if extra_env:
             env.update(extra_env)
@@ -73,7 +78,7 @@ class GitHooksTest(unittest.TestCase):
                 target = repo / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("dummy\n", encoding="utf-8")
-                subprocess.run(["git", "-C", str(repo), "add", "-f", rel], check=True)
+                subprocess.run(["git", "-C", str(repo), "add", "-f", rel], check=True, env=_clean_git_env())
                 result = self._run_hook(repo, "pre-commit")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(marker, result.stderr)
@@ -83,7 +88,7 @@ class GitHooksTest(unittest.TestCase):
             repo = self._init_repo(Path(tmp))
             big = repo / "big.bin"
             big.write_bytes(b"\0" * (5 * 1024 * 1024 + 1))
-            subprocess.run(["git", "-C", str(repo), "add", "big.bin"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "big.bin"], check=True, env=_clean_git_env())
             result = self._run_hook(repo, "pre-commit")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("exceeds 5 MiB limit", result.stderr)
@@ -94,7 +99,7 @@ class GitHooksTest(unittest.TestCase):
             key_header = "-----" + "BEGIN RSA " + "PRIVATE KEY" + "-----"
             key_file = repo / "secret.pem"
             key_file.write_text(key_header + "\nnot-a-real-key\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", "secret.pem"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "secret.pem"], check=True, env=_clean_git_env())
             result = self._run_hook(repo, "pre-commit")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("possible private key", result.stderr)
@@ -104,7 +109,7 @@ class GitHooksTest(unittest.TestCase):
             repo = self._init_repo(Path(tmp))
             note = repo / "README.txt"
             note.write_text("hello world\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", "README.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "README.txt"], check=True, env=_clean_git_env())
             result = self._run_hook(repo, "pre-commit")
             self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -141,6 +146,35 @@ class GitHooksTest(unittest.TestCase):
             self._install_stub_qa(repo, exit_code=1)
             fail = self._run_hook(repo, "pre-push", stdin_text=line)
             self.assertNotEqual(fail.returncode, 0)
+
+    def test_pre_push_scrubs_git_local_env_vars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp))
+            scripts = repo / "scripts"
+            scripts.mkdir(exist_ok=True)
+            log = repo / "env.log"
+            qa = scripts / "qa-check.sh"
+            qa.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf 'GIT_DIR=%s\\nGIT_WORK_TREE=%s\\n' \"${{GIT_DIR:-}}\" \"${{GIT_WORK_TREE:-}}\" > '{log}'\n",
+                encoding="utf-8",
+            )
+            qa.chmod(0o755)
+            line = "refs/heads/feat/test 111111 refs/heads/feat/test 000000\n"
+            res = self._run_hook(
+                repo,
+                "pre-push",
+                stdin_text=line,
+                extra_env={
+                    "GIT_DIR": "/nonexistent/leaked.git",
+                    "GIT_WORK_TREE": "/nonexistent/work",
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8"),
+                "GIT_DIR=\nGIT_WORK_TREE=\n",
+            )
 
 
 if __name__ == "__main__":
