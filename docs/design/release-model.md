@@ -141,10 +141,13 @@ flowchart LR
 > [!NOTE]
 > `scripts/check-invariants.py` 调用 `cargo tree` 解析依赖图，仅读取 `Cargo.toml` / `Cargo.lock` 元数据而不触发源码编译，仍保留在 `static-guards` 中。
 
-**纯文档 PR 加速策略**：
+**按路径分流的 PR CI 加速策略（保守默认全跑）**：
 
-- 通过路径分类判断 PR 的 `git diff origin/main...HEAD`：若变更文件**全部**匹配 `docs/**`、`*.md` 或 `LICENSE`，则 `web`、`reconcile`、`rust-test`、`risk-gates` 直接输出 `skipped (docs-only)` 并以成功态收口（保持 GitHub Required Checks 名义全绿），仅完整执行 `static-guards`。
-- 一旦混入任何代码、配置、脚本、`Cargo.*`、`Dockerfile` 或 `web/` 文件，全部门禁按正常模式完整运行。
+- `changes` Job 从基线分支（`${GITHUB_BASE_REF}`）拉取受信任的 `scripts/classify-ci-changes.py`（防止 PR 篡改自身路由规则，若基线尚无该脚本或文件列表为空则 fail-closed 全跑），按 PR 变更路径输出 `docs_only`、`run_rust`、`run_web`、`run_reconcile`：
+  - **纯文档 PR（`docs_only=true`）**：全部变更匹配 `docs/**`、`*.md`、`LICENSE` 或 `.github/ISSUE_TEMPLATE/**` 时，仅完整运行 `static-guards`，其余 Required Check 直接输出跳过说明并以成功态收口；
+  - **保守 `run_rust` 规则**：除非全部变更路径均落入显式非 Rust 安全白名单（文档、`web/**`（**不含** `web/src/api/types.ts`）、`tools/**`、`.agents/**`、`.githooks/**`、`nightly.yml`、`mutants.toml`、`ruff.toml` 及与 Rust 测试无关的部署/门禁脚本），否则一律运行完整 `rust-lint` 与 3 个 `rust-nextest` 分片。由于 `crates/qsuite-jobs/src/manager/control.rs` 的单测直接读取 `web/src/api/types.ts` 校验契约同步，改动该文件仍会强制触发 `run_rust=true`；
+  - **精准 `run_web` / `run_reconcile` 规则**：`web/**` 或后端 HTTP/协议契约路径（`bins/qsuited/src/http{,.rs,/}`、`crates/qsuite-jobs/src/manager/control.rs`、`crates/qsuite-worker-proto/**`）触发 `run_web=true`；`tools/**`、`reconcile/**` 或核心量化 crate（`qsuite-{core,factor,eval,backtest,combine}`）触发 `run_reconcile=true`；修改 `ci.yml`、`qa-check.sh`、`classify-ci-changes.py` 等 CI 元文件时全部门禁齐跑；
+  - **合入后与审计兜底**：`push` 到 `main` 事件永远全量执行所有检查；所有非纯文档 PR 仍完整执行 `static-guards` 与 `risk-gates`（含防 Reward Hacking 审计评论）；`scripts/classify-ci-changes.py` 纳入 `gate-tampering` 监测。
 
 ### 4.4 高风险 PR 自动加码门禁（`risk-gates`）
 

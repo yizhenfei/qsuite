@@ -39,6 +39,7 @@ GATE_EXACT_FILES: frozenset[str] = frozenset(
         "scripts/check-invariants.py",
         "scripts/check-pr-risk.py",
         "scripts/check-shell.py",
+        "scripts/classify-ci-changes.py",
         "ruff.toml",
         ".config/nextest.toml",
         "web/tsconfig.json",
