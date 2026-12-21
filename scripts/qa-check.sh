@@ -21,6 +21,7 @@ Modes:
   rust-lint     Run clippy + default-feature checks + check_strategies + doctests
   rust-nextest  Run build qworker (when needed) + nextest for shard [all|control|bins|crates]
   rust          Run rust-lint + rust-nextest all
+  mutants [ref] Run cargo-mutants on Rust diff against [ref] (default: origin/main)
   all           Run fast + rust (full pre-merge / CI gate)
 EOF
 }
@@ -228,6 +229,41 @@ run_rust() {
     run_rust_nextest all
 }
 
+run_mutants() (
+    local base_ref="${1:-}"
+    if [[ -z "$base_ref" ]]; then
+        if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            base_ref="origin/main"
+        else
+            base_ref="main"
+        fi
+    fi
+
+    if ! command -v cargo-mutants >/dev/null 2>&1; then
+        echo "cargo-mutants is required. Install it via: cargo install --locked cargo-mutants" >&2
+        return 1
+    fi
+
+    local diff_file test_tool
+    diff_file="$(mktemp)"
+    trap 'rm -f -- "$diff_file"' EXIT
+    git diff "${base_ref}...HEAD" -- '*.rs' > "$diff_file"
+    if [[ ! -s "$diff_file" ]]; then
+        echo "==> [mutants] No Rust diff against ${base_ref}; skipping mutation test."
+        return 0
+    fi
+
+    configure_rust_target_dirs
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        test_tool="nextest"
+    else
+        test_tool="cargo"
+    fi
+
+    echo "==> [mutants] Running cargo-mutants on diff against ${base_ref} (test-tool=${test_tool})"
+    cargo mutants --in-diff "$diff_file" --test-tool="$test_tool" --no-shuffle
+)
+
 MODE="${1:-all}"
 case "$MODE" in
     shell)
@@ -264,6 +300,9 @@ case "$MODE" in
         ;;
     rust)
         run_rust
+        ;;
+    mutants)
+        run_mutants "${2:-}"
         ;;
     all)
         run_static
