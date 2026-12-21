@@ -135,6 +135,7 @@ fn range_factor_origin(source: FactorSource) -> MiningRangeFactorOrigin {
     match source {
         FactorSource::Llm => MiningRangeFactorOrigin::Llm,
         FactorSource::Gru => MiningRangeFactorOrigin::Gru,
+        FactorSource::Gp => MiningRangeFactorOrigin::Gp,
         FactorSource::Manual => MiningRangeFactorOrigin::Manual,
     }
 }

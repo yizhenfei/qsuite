@@ -353,9 +353,18 @@ pub(crate) fn authorize(
                 | ["tasks", _, "events"]
                 | ["mining-ranges"]
                 | ["mining-ranges", _]
-                | ["mining-ranges", _, "factors" | "model-stats" | "gru-runs"]
-                | ["mining-ranges", _, "factor-evals" | "gru-runs", _]
-                | ["gru-runs"]
+                | [
+                    "mining-ranges",
+                    _,
+                    "factors" | "model-stats" | "gru-runs" | "gp-runs"
+                ]
+                | [
+                    "mining-ranges",
+                    _,
+                    "factor-evals" | "gru-runs" | "gp-runs",
+                    _
+                ]
+                | ["gru-runs" | "gp-runs"]
         );
         return if read_allowed {
             Ok(())
@@ -395,6 +404,14 @@ pub(crate) fn authorize(
             | ["tasks", _, "cancel"]
             | ["mining-ranges", _, "factor-evals"]
             | ["mining-ranges", _, "factor-evals", _, "cancel"]
+            | ["mining-ranges", _, "gp-runs"]
+            | [
+                "mining-ranges",
+                _,
+                "gp-runs",
+                _,
+                "pause" | "resume" | "cancel",
+            ]
             | [
                 "studies",
                 _,
@@ -834,6 +851,9 @@ mod tests {
             "/api/mining/universes",
             "/api/mining/benchmarks",
             "/api/strategies",
+            "/api/mining-ranges/1/gp-runs",
+            "/api/mining-ranges/1/gp-runs/42",
+            "/api/gp-runs",
             "/api/tasks",
             "/api/tasks/1",
             "/api/tasks/1/events",
@@ -871,6 +891,10 @@ mod tests {
             (Method::POST, "/studies/t/gru-combines/r/cancel"),
             (Method::POST, "/mining-ranges/1/factor-evals"),
             (Method::POST, "/mining-ranges/1/factor-evals/fe_1/cancel"),
+            (Method::POST, "/mining-ranges/1/gp-runs"),
+            (Method::POST, "/mining-ranges/1/gp-runs/42/pause"),
+            (Method::POST, "/mining-ranges/1/gp-runs/42/resume"),
+            (Method::POST, "/mining-ranges/1/gp-runs/42/cancel"),
             (Method::POST, "/studies/t/combine-runs"),
             (Method::POST, "/studies/t/combine-runs/r/cancel"),
             (Method::POST, "/strategies"),

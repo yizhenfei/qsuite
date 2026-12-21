@@ -1,0 +1,365 @@
+use super::*;
+use crate::cluster::WorkloadId;
+use qsuite_factor_store::{
+    MiningRangeStatus,
+    gp::{CreateGpMiningRunInput, GpMiningRunDetail, GpMiningRunRecord},
+};
+use qsuite_factor_types::gp::{GpLiveProgress, GpMineConfig};
+use qsuite_research::gp::{self, GpRunOutcome};
+use qsuite_storage::tasks::TaskStore;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct GpLiveProgressClear<'a> {
+    manager: &'a TaskManager,
+    task_id: i64,
+}
+
+impl Drop for GpLiveProgressClear<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .inner
+            .gp_live_progress
+            .lock()
+            .unwrap()
+            .remove(&self.task_id);
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartGpRun {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub config: GpMineConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GpMiningRunDetailResponse {
+    #[serde(flatten)]
+    pub detail: GpMiningRunDetail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_progress: Option<GpLiveProgress>,
+}
+
+impl TaskManager {
+    pub fn gp_live_progress(&self, task_id: i64) -> Option<GpLiveProgress> {
+        self.inner
+            .gp_live_progress
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .cloned()
+    }
+
+    pub async fn start_range_gp_run_for_actor(
+        &self,
+        actor: &TaskActor,
+        range_target: String,
+        body: StartGpRun,
+    ) -> Result<GpMiningRunRecord> {
+        let actor = actor.clone();
+        body.config.validate().map_err(JobsError::Invalid)?;
+        let run = self
+            .blocking(move |m| {
+                m.db_pool().write_tx(|tx| {
+                    let range = FactorStore::resolve_mining_range_in(tx, &range_target)?;
+                    if range.status != MiningRangeStatus::Active {
+                        return Err(JobsError::Conflict(format!(
+                            "mining range {:?} is archived and read-only",
+                            range.name
+                        )));
+                    }
+                    if range.market != "cn_a" {
+                        return Err(JobsError::Invalid(
+                            "GP mining currently supports cn_a mining ranges only".into(),
+                        ));
+                    }
+                    let name = body
+                        .name
+                        .as_deref()
+                        .unwrap_or(body.config.name.as_str())
+                        .trim();
+                    Ok(FactorStore::create_gp_mining_run_in(
+                        tx,
+                        CreateGpMiningRunInput {
+                            mining_range_id: range.id,
+                            name,
+                            config: &body.config,
+                            submitted_by: actor.submitted_by(),
+                        },
+                    )?)
+                })
+            })
+            .await?;
+        self.wake_tasks();
+        Ok(run)
+    }
+
+    pub async fn list_gp_runs(
+        &self,
+        range_target: Option<String>,
+        market: Option<qsuite_core::MarketDomain>,
+        status: Option<String>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<GpMiningRunRecord>> {
+        self.blocking(move |m| {
+            let store = m.factor_store();
+            let range_id = match range_target {
+                Some(t) => Some(store.get_mining_range(&t)?.range.id),
+                None => None,
+            };
+            Ok(store.list_gp_mining_runs(range_id, market, status.as_deref(), limit, offset)?)
+        })
+        .await
+    }
+
+    pub async fn get_gp_run_detail(
+        &self,
+        range_target: Option<String>,
+        run_id: i64,
+    ) -> Result<GpMiningRunDetailResponse> {
+        let live_progress = self.gp_live_progress(run_id);
+        let detail = self
+            .blocking(move |m| {
+                let store = m.factor_store();
+                let expected = match range_target {
+                    Some(t) => Some(store.get_mining_range(&t)?.range.id),
+                    None => None,
+                };
+                Ok(store.get_gp_mining_run_detail(run_id, expected)?)
+            })
+            .await?;
+        Ok(GpMiningRunDetailResponse {
+            detail,
+            live_progress,
+        })
+    }
+
+    pub async fn pause_range_gp_run_for_actor(
+        &self,
+        actor: &TaskActor,
+        range_target: String,
+        run_id: i64,
+    ) -> Result<GpMiningRunRecord> {
+        let actor = actor.clone();
+        let rec = self
+            .blocking(move |m| {
+                let (task, version) = m.db_pool().write_tx(|tx| {
+                    let range = FactorStore::resolve_mining_range_in(tx, &range_target)?;
+                    let run = FactorStore::get_gp_mining_run_in(tx, run_id)?;
+                    if run.mining_range_id != range.id {
+                        return Err(JobsError::NotFound("gp_mining_run"));
+                    }
+                    let task =
+                        TaskStore::get_task_in(tx, run_id)?.ok_or(JobsError::NotFound("task"))?;
+                    if !actor.is_admin()
+                        && !actor.can_cancel_task(task.kind, task.submitted_by.as_deref())
+                    {
+                        return Err(JobsError::Forbidden("cannot pause this GP task".into()));
+                    }
+                    Ok((task.clone(), task.state_version))
+                })?;
+                let _ = task;
+                m.task_command_for(
+                    &TaskActor::Admin,
+                    run_id,
+                    "pause",
+                    &serde_json::json!({ "expected_state_version": version }),
+                )?;
+                Ok(m.factor_store().get_gp_mining_run_detail(run_id, None)?.run)
+            })
+            .await?;
+        self.wake_tasks();
+        Ok(rec)
+    }
+
+    pub async fn resume_range_gp_run_for_actor(
+        &self,
+        actor: &TaskActor,
+        range_target: String,
+        run_id: i64,
+    ) -> Result<GpMiningRunRecord> {
+        let actor = actor.clone();
+        let rec = self
+            .blocking(move |m| {
+                let version = m.db_pool().write_tx(|tx| {
+                    let range = FactorStore::resolve_mining_range_in(tx, &range_target)?;
+                    let run = FactorStore::get_gp_mining_run_in(tx, run_id)?;
+                    if run.mining_range_id != range.id {
+                        return Err(JobsError::NotFound("gp_mining_run"));
+                    }
+                    let task =
+                        TaskStore::get_task_in(tx, run_id)?.ok_or(JobsError::NotFound("task"))?;
+                    if !actor.is_admin()
+                        && !actor.can_cancel_task(task.kind, task.submitted_by.as_deref())
+                    {
+                        return Err(JobsError::Forbidden("cannot resume this GP task".into()));
+                    }
+                    Ok(task.state_version)
+                })?;
+                m.task_command_for(
+                    &TaskActor::Admin,
+                    run_id,
+                    "resume",
+                    &serde_json::json!({ "expected_state_version": version }),
+                )?;
+                Ok(m.factor_store().get_gp_mining_run_detail(run_id, None)?.run)
+            })
+            .await?;
+        self.wake_tasks();
+        Ok(rec)
+    }
+
+    pub async fn cancel_range_gp_run_for_actor(
+        &self,
+        actor: &TaskActor,
+        range_target: String,
+        run_id: i64,
+    ) -> Result<GpMiningRunRecord> {
+        let actor = actor.clone();
+        let rec = self
+            .blocking(move |m| {
+                m.cancel_resolved_for_actor(
+                    &actor,
+                    None,
+                    Some(qsuite_storage::tasks::TaskKind::Gp),
+                    |tx| {
+                        let range = FactorStore::resolve_mining_range_in(tx, &range_target)?;
+                        let run = FactorStore::get_gp_mining_run_in(tx, run_id)?;
+                        if run.mining_range_id != range.id {
+                            return Err(JobsError::NotFound("gp_mining_run"));
+                        }
+                        Ok((run_id, None))
+                    },
+                )?;
+                Ok(m.factor_store().get_gp_mining_run_detail(run_id, None)?.run)
+            })
+            .await?;
+        self.wake_tasks();
+        Ok(rec)
+    }
+
+    pub(super) async fn run_gp(
+        &self,
+        id: i64,
+        ctx: &tasks::TaskContext,
+        checkpoint: Option<qsuite_storage::tasks::TaskCheckpoint>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<GpRunOutcome> {
+        let cancel_source = qsuite_worker_proto::CancelSource::new();
+        let stop = cancel_source.flag_arc();
+        let pause = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(AtomicBool::new(false));
+        let rx = cancel_source.subscribe();
+        let _clear = GpLiveProgressClear {
+            manager: self,
+            task_id: id,
+        };
+        let mut control = ctx.control_signal();
+        let ckpt_json = checkpoint.as_ref().map(|c| c.cursor_json.clone());
+        let run_epoch = ctx.task.run_epoch;
+        let db_pool = self.db_pool().clone();
+        let work = self.blocking({
+            let stop = stop.clone();
+            let pause = pause.clone();
+            let drain = drain.clone();
+            let ckpt_json = ckpt_json.clone();
+            move |m| {
+                let mut last_stage: Option<String> = None;
+                let mut on_progress = |ev: GpLiveProgress| {
+                    let stage_str = ev.stage.as_str().to_owned();
+                    let changed = last_stage.as_deref() != Some(stage_str.as_str());
+                    m.inner.gp_live_progress.lock().unwrap().insert(id, ev);
+                    if changed {
+                        let _ = db_pool.write_tx(|tx| {
+                            tx.execute(
+                                "UPDATE tasks SET stage = ?1, updated_at = ?2
+                                 WHERE task_id = ?3 AND run_epoch = ?4 AND status = 'running'",
+                                rusqlite::params![
+                                    stage_str,
+                                    timestamp(Utc::now()),
+                                    id,
+                                    run_epoch
+                                ],
+                            )?;
+                            Ok::<_, rusqlite::Error>(())
+                        });
+                        last_stage = Some(stage_str);
+                    }
+                };
+                let on_checkpoint = |state: &gp::GpCheckpointState| {
+                    let cursor = serde_json::to_string(state)
+                        .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+                    let now_str = timestamp(Utc::now());
+                    db_pool
+                        .write_tx(|tx| {
+                            tx.execute(
+                                "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, cursor_json, updated_at)
+                                 VALUES(?1, 1, ?2, ?3, ?4)
+                                 ON CONFLICT(task_id) DO UPDATE SET
+                                     commit_seq = excluded.commit_seq,
+                                     cursor_json = excluded.cursor_json,
+                                     updated_at = excluded.updated_at",
+                                rusqlite::params![id, state.generation as i64, cursor, now_str],
+                            )?;
+                            Ok::<_, rusqlite::Error>(())
+                        })
+                        .map_err(|e| FactorStoreError::Storage(e.to_string()))
+                };
+                m.with_backend(WorkloadId::GpRun(id), rx, drain, None, |backend| {
+                    Ok(gp::execute_gp_run(
+                        &m.factor_store(),
+                        id,
+                        backend,
+                        &m.layout().blobs_dir(),
+                        ckpt_json.as_deref(),
+                        &stop,
+                        &pause,
+                        on_checkpoint,
+                        Some(&mut on_progress),
+                    )?)
+                })
+            }
+        });
+        tokio::pin!(work);
+        tokio::select! {
+            result = &mut work => result,
+            _ = crate::manager::control_requested(&mut control) => {
+                match *control.borrow() {
+                    tasks::ControlSignal::Pause => pause.store(true, Ordering::Release),
+                    tasks::ControlSignal::Cancel => cancel_source.cancel(),
+                    tasks::ControlSignal::Run => {}
+                }
+                let res = work.await;
+                if pause.load(Ordering::Acquire) {
+                    Ok(GpRunOutcome::Paused)
+                } else {
+                    let _ = res;
+                    Ok(GpRunOutcome::Cancelled)
+                }
+            }
+            _ = crate::manager::shutdown_requested(shutdown) => {
+                pause.store(true, Ordering::Release);
+                drain.store(true, Ordering::Release);
+                self.inner.cluster.changed();
+                let _ = work.await;
+                Ok(GpRunOutcome::Paused)
+            }
+        }
+    }
+}
+
+pub fn gp_status_filter_valid(status: &str) -> bool {
+    matches!(
+        status,
+        "queued"
+            | "running"
+            | "pausing"
+            | "paused"
+            | "cancelling"
+            | "cancelled"
+            | "completed"
+            | "failed"
+    )
+}

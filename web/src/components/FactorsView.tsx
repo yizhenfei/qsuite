@@ -363,6 +363,7 @@ export default function FactorsView({
               <option value="">全部来源</option>
               <option value="llm">LLM 挖掘</option>
               <option value="gru">GRU 挖掘</option>
+              <option value="gp">GP 演化</option>
               <option value="manual">人工研究</option>
             </select>
             <select aria-label="所属靶场" value={filters.mining_range_id ?? ''} onChange={(event) =>
@@ -398,6 +399,7 @@ export default function FactorsView({
               <option value="">全部来源</option>
               <option value="llm">LLM 挖掘</option>
               <option value="gru">GRU 挖掘</option>
+              <option value="gp">GP 演化</option>
               <option value="manual">人工</option>
             </select>
           </>

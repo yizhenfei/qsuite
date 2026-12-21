@@ -6593,3 +6593,284 @@ fn v24_migration_accepts_size_neutralize_modes_and_rejects_subindustry() {
         .unwrap();
     assert!(migrate_factor_schema(&mut dirty).is_err());
 }
+
+#[test]
+fn v26_migration_and_gp_mining_store_roundtrip() {
+    use crate::store::gp::{CreateGpMiningRunInput, InsertGpEliteInput};
+    use qsuite_core::MarketDomain;
+    use qsuite_factor_types::gp::{GpEliteOutcome, GpGenerationSummary, GpMineConfig};
+
+    // 1. Upgrade from v25 with existing factors & mining_range_factors preserves rows & sqlite_sequence.
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+    qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+    qsuite_storage::sqlite::migrate_with(&mut conn, "factor", &FACTOR_MIGRATIONS[..25], |tx, m| {
+        if m.version == 18 {
+            crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+        } else if m.version == 20 {
+            crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+        } else if m.version == 21 {
+            crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?;
+        } else if m.version == 23 {
+            crate::store::migrate_v23::apply(tx)?;
+        }
+        Ok::<_, FactorStoreError>(())
+    })
+    .unwrap();
+    conn.execute(
+        "INSERT INTO mining_ranges(market,bar_interval,fee_bps,name,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
+         VALUES('cn_a','1d',0.0,'r_v24','all-stock','000300.SH',60,'sector','open','2018-01-02','2022-12-30','active','t','t')",
+        [],
+    )
+    .unwrap();
+    let range_id: i64 = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO factors(market,name,expr_hash,expr_toml,source,kind,discovery_end_date,created_at,updated_at)
+         VALUES('cn_a','legacy_f','h_legacy','[steps]\noutput=\"close\"','manual','expr','2022-12-30','t','t')",
+        [],
+    )
+    .unwrap();
+    let legacy_fid: i64 = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO factor_evals(
+            factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,
+            universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,
+            ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,
+            ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,
+            avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,
+            limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at
+         ) VALUES(?1,'ev_legacy','2022-12-30','2018-01-02','2022-12-30',100,
+            'all-stock','000300.SH',60,'sector','open',0.08,0,10000000.0,
+            1,'[]',90,1.0,0.1,0.1,0.1,0.05,5,0.5,50.0,100.0,0,0.0,0,0,'{}','t')",
+        rusqlite::params![legacy_fid],
+    )
+    .unwrap();
+    let legacy_eid: i64 = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO mining_range_factors(range_id,factor_id,eval_id,status,origin,added_at,updated_at)
+         VALUES(?1,?2,?3,'accepted','manual','t','t')",
+        rusqlite::params![range_id, legacy_fid, legacy_eid],
+    )
+    .unwrap();
+    let factor_seq_before: i64 = conn
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='factors'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    migrate_factor_schema(&mut conn).unwrap();
+    assert_fk(&conn);
+    let factor_seq_after: i64 = conn
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='factors'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(factor_seq_after, factor_seq_before);
+    let legacy_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM mining_range_factors WHERE factor_id=?1",
+            [legacy_fid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_count, 1);
+
+    // 2. GP run CRUD, crypto/archived rejection, generation/elite persistence, triggers, archive auto-cancel.
+    let f = Fixture::empty();
+    let s = &f.store;
+    let cn_range = s
+        .create_mining_range(CreateMiningRangeInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "cn_gp",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2018-01-02",
+            end_date: "2022-12-30",
+        })
+        .unwrap();
+    let crypto_range = s
+        .create_mining_range(CreateMiningRangeInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "crypto_gp",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2021-01-01",
+            end_date: "2022-12-30",
+        })
+        .unwrap();
+    let cfg = GpMineConfig::default();
+    assert!(matches!(
+        s.create_gp_mining_run(CreateGpMiningRunInput {
+            mining_range_id: crypto_range.id,
+            name: "bad_crypto",
+            config: &cfg,
+            submitted_by: Some("alice"),
+        }),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    let run = s
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_range_id: cn_range.id,
+            name: "gp_alpha_1",
+            config: &cfg,
+            submitted_by: Some("alice"),
+        })
+        .unwrap();
+    assert_eq!(run.mining_range_id, cn_range.id);
+    assert_eq!(run.generations_completed, 0);
+    assert_eq!(run.total_accepted, 0);
+
+    // Record generation + idempotent elite + GP factor origin trigger.
+    let ro = rusqlite::Connection::open(f.dir.join("factors.db")).unwrap();
+    let gen_before: i64 = ro
+        .query_row(
+            "SELECT accepted_expr_generation FROM mining_ranges WHERE id=?1",
+            [cn_range.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let gp_fid = s
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factors(market,name,expr_hash,expr_toml,source,kind,discovery_end_date,created_at,updated_at)
+                 VALUES('cn_a','gp_f1','h_gp_f1','[steps]\noutput=\"cs_rank(close)\"','gp','expr','2022-12-30','t','t')",
+                [],
+            )?;
+            let fid = tx.last_insert_rowid();
+            let summary = GpGenerationSummary {
+                generation: 0,
+                evaluated_count: 64,
+                dedup_skipped_count: 4,
+                viable_count: 18,
+                best_fitness: Some(1.42),
+                best_train_icir: Some(1.85),
+                median_train_icir: Some(0.45),
+                mean_ast_nodes: 5.2,
+                mean_ast_depth: 2.8,
+                unique_skeletons: 12,
+                hall_of_fame_count: 3,
+                elapsed_ms: 1200,
+            };
+            FactorStore::record_gp_generation_in(tx, run.task_id, &summary, 64, 4, 3, Some(1.85))?;
+            let elite = InsertGpEliteInput {
+                elite_index: 0,
+                generation_found: 0,
+                factor_id: Some(fid),
+                expr_hash: "h_gp_f1",
+                expr_toml: "[steps]\noutput=\"cs_rank(close)\"",
+                parent_factor_ids: &[],
+                ast_nodes: 2,
+                ast_depth: 1,
+                train_icir: Some(1.85),
+                val_icir: Some(1.31),
+                rank_autocorr_1d: Some(0.92),
+                max_range_corr: Some(0.24),
+                outcome: GpEliteOutcome::Accepted,
+                diagnostic_json: "{}",
+                elapsed_ms: 300,
+            };
+            FactorStore::record_gp_elite_in(tx, run.task_id, elite.clone())?;
+            FactorStore::record_gp_elite_in(tx, run.task_id, elite)?;
+            Ok::<_, FactorStoreError>(fid)
+        })
+        .unwrap();
+    let gp_factor = s.get_global_factor(&gp_fid.to_string()).unwrap();
+    assert_eq!(gp_factor.source, FactorSource::Gp);
+    let mut ev = report(&gp_factor, "all-stock");
+    ev.eval_config_hash = "ev_gp1".into();
+    ev.config.start_date = "2018-01-02".parse().unwrap();
+    ev.config.end_date = "2022-12-30".parse().unwrap();
+    ev.config.data_latest_date = "2022-12-30".parse().unwrap();
+    s.write_tx(|tx| {
+        FactorStore::save_factor_eval_in_range_in(
+            tx,
+            cn_range.id,
+            gp_factor.name.as_deref().unwrap(),
+            &ev,
+            true,
+            MiningRangeFactorStatus::Accepted,
+            MiningRangeFactorOrigin::Gp,
+            false,
+        )
+    })
+    .unwrap();
+    let gen_after: i64 = ro
+        .query_row(
+            "SELECT accepted_expr_generation FROM mining_ranges WHERE id=?1",
+            [cn_range.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(gen_after > gen_before);
+
+    let detail = s
+        .get_gp_mining_run_detail(run.task_id, Some(cn_range.id))
+        .unwrap();
+    assert_eq!(detail.run.generations_completed, 1);
+    assert_eq!(detail.run.total_evaluated, 64);
+    assert_eq!(detail.run.total_accepted, 1);
+    assert_eq!(detail.run.best_train_icir, Some(1.85));
+    assert_eq!(detail.run.best_val_icir, Some(1.31));
+    assert_eq!(detail.generations.len(), 1);
+    assert_eq!(detail.elites.len(), 1);
+    assert!(matches!(
+        s.get_gp_mining_run_detail(run.task_id, Some(crypto_range.id)),
+        Err(FactorStoreError::NotFound(_))
+    ));
+    let listed = s
+        .list_gp_mining_runs(
+            Some(cn_range.id),
+            Some(MarketDomain::CnA),
+            Some("queued"),
+            20,
+            0,
+        )
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    let model_stats = s
+        .list_mining_range_model_stats(&cn_range.id.to_string())
+        .unwrap();
+    assert!(model_stats.iter().any(|m| m.currency == "CORE_H"));
+
+    // Archiving range auto-cancels active GP run and rejects new GP runs.
+    s.update_mining_range(
+        "cn_gp",
+        UpdateMiningRangeInput {
+            status: Some(MiningRangeStatus::Archived),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_archive = s
+        .get_gp_mining_run_detail(run.task_id, Some(cn_range.id))
+        .unwrap();
+    assert_eq!(
+        after_archive.run.status,
+        qsuite_storage::tasks::TaskStatus::Cancelled
+    );
+    assert!(matches!(
+        s.create_gp_mining_run(CreateGpMiningRunInput {
+            mining_range_id: cn_range.id,
+            name: "too_late",
+            config: &cfg,
+            submitted_by: Some("alice"),
+        }),
+        Err(FactorStoreError::Conflict(_))
+    ));
+}

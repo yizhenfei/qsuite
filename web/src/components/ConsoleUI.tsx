@@ -36,6 +36,7 @@ export const miningRangeFactorStatusLabels: Record<MiningRangeFactorStatus, stri
 export const miningRangeFactorOriginLabels: Record<MiningRangeFactorOrigin, string> = {
   llm: 'LLM 挖掘',
   gru: 'GRU 挖掘',
+  gp: 'GP 演化',
   manual: '人工研究',
 };
 export const taskScopeLabels: Record<'mining_range' | 'study' | 'global', string> = {
@@ -66,6 +67,8 @@ export const progressUnits: Record<string, string> = {
   factors: '因子',
   folds: '折',
   days: '天',
+  generations: '代',
+  代: '代',
 };
 export const reasons = {
   no_demand: '暂无需求',
@@ -89,6 +92,13 @@ export const gruStages: Record<GruStage, string> = {
   gru_predicting: '样本外推理',
   gru_evaluating: '指标评估',
 };
+export type GpStage = 'gp_seeding' | 'gp_evolving' | 'gp_screening' | 'gp_finalizing';
+export const gpStages: Record<GpStage, string> = {
+  gp_seeding: '准备种群',
+  gp_evolving: 'GP 演化',
+  gp_screening: '验证与门控',
+  gp_finalizing: '入库收尾',
+};
 export const seedPhases: Record<StudySeedRunPhase, string> = {
   queued: statuses.queued,
   curating: '全局治理',
@@ -102,6 +112,7 @@ const words: Record<string, string> = {
   ...taskKinds,
   ...statuses,
   ...gruStages,
+  ...gpStages,
   ...seedPhases,
   ...reasons,
   ...waitReasons,

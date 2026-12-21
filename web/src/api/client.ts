@@ -4,6 +4,7 @@ import type {
   MiningRangePage, MiningRangeDetail, MiningRangeFactorPage, MiningRangeFactorQuery, MiningRangeModelStatsItem,
   CreateGlobalFactorInput, FactorCheckResult, SubmitFactorEvalInput, FactorEvalJobRecord, FactorRecord,
   GruMiningRunRecord, GruMiningRunDetail, StartGruRunRequest,
+  GpMiningRunRecord, GpMiningRunDetailResponse, StartGpRunRequest,
   StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
   CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
   BacktestRunPage, BacktestRunDetail, BacktestTradePage, BacktestCompareItem,
@@ -191,6 +192,25 @@ export const api = {
     request<GruMiningRunDetail>(`/mining-ranges/${encodeURIComponent(String(target))}/gru-runs/${runId}`, { signal }),
   cancelRangeGruRun: (target: number | string, runId: number) =>
     write<GruMiningRunRecord>(`/mining-ranges/${encodeURIComponent(String(target))}/gru-runs/${runId}/cancel`, 'POST'),
+  allGpRuns: (
+    params: { range_id?: number; market?: MarketDomain; status?: string; limit?: number; offset?: number } = {},
+    signal?: AbortSignal,
+  ) => request<GpMiningRunRecord[]>(`/gp-runs${queryString(params)}`, { signal }),
+  rangeGpRuns: (
+    target: number | string,
+    params: { status?: string; limit?: number; offset?: number } = {},
+    signal?: AbortSignal,
+  ) => request<GpMiningRunRecord[]>(`/mining-ranges/${encodeURIComponent(String(target))}/gp-runs${queryString(params)}`, { signal }),
+  startRangeGpRun: (target: number | string, input: StartGpRunRequest) =>
+    write<GpMiningRunRecord>(`/mining-ranges/${encodeURIComponent(String(target))}/gp-runs`, 'POST', input),
+  rangeGpRunDetail: (target: number | string, runId: number, signal?: AbortSignal) =>
+    request<GpMiningRunDetailResponse>(`/mining-ranges/${encodeURIComponent(String(target))}/gp-runs/${runId}`, { signal }),
+  pauseRangeGpRun: (target: number | string, runId: number) =>
+    write<GpMiningRunRecord>(`/mining-ranges/${encodeURIComponent(String(target))}/gp-runs/${runId}/pause`, 'POST'),
+  resumeRangeGpRun: (target: number | string, runId: number) =>
+    write<GpMiningRunRecord>(`/mining-ranges/${encodeURIComponent(String(target))}/gp-runs/${runId}/resume`, 'POST'),
+  cancelRangeGpRun: (target: number | string, runId: number) =>
+    write<GpMiningRunRecord>(`/mining-ranges/${encodeURIComponent(String(target))}/gp-runs/${runId}/cancel`, 'POST'),
   studyFactorSets: (studyId: number, signal?: AbortSignal) =>
     request<StudyFactorSetRecord[]>(`/studies/${studyId}/factor-sets`, { signal }),
   studyFactorSetsPage: (

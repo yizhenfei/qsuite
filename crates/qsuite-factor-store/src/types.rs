@@ -259,7 +259,7 @@ impl Default for StudySeedOptions {
     }
 }
 controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "evaluated", Accepted => "accepted", Rejected => "rejected");
-controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm", Gru => "gru");
+controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm", Gru => "gru", Gp => "gp");
 pub use qsuite_factor_types::eval::ResearchMetrics;
 
 // With serde_json's arbitrary_precision feature, serde's flatten buffer represents
@@ -1387,7 +1387,7 @@ pub struct CreateGruMiningAttemptInput<'a> {
 
 controlled_enum!(MiningRangeStatus, "lowercase", Active => "active", Archived => "archived");
 controlled_enum!(MiningRangeFactorStatus, "lowercase", Accepted => "accepted", Rejected => "rejected");
-controlled_enum!(MiningRangeFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Manual => "manual");
+controlled_enum!(MiningRangeFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Manual => "manual", Gp => "gp");
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MiningRangeRecord {
@@ -1478,6 +1478,8 @@ pub struct MiningRangeListItem {
     pub rejected_factor_count: usize,
     pub job_count: usize,
     pub gru_run_count: usize,
+    #[serde(default)]
+    pub gp_run_count: usize,
     pub active_task_count: usize,
 }
 
@@ -1498,6 +1500,8 @@ pub struct MiningRangeDetail {
     pub rejected_factor_count: usize,
     pub job_count: usize,
     pub gru_run_count: usize,
+    #[serde(default)]
+    pub gp_run_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

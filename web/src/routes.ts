@@ -6,7 +6,7 @@ export type MaintenanceTab = EventStatus | 'all';
 export type TaskTab = 'all' | 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
 export type FactorLibraryTab = 'research' | 'mining' | 'ranges' | 'curation';
-export type MiningKindFilter = 'all' | 'llm' | 'gru';
+export type MiningKindFilter = 'all' | 'llm' | 'gru' | 'gp';
 export type MiningRangeSubview = 'overview' | 'factors' | 'models';
 
 const factorLibraryTabs: readonly FactorLibraryTab[] = ['research', 'mining', 'ranges', 'curation'];
@@ -44,6 +44,7 @@ export type FactorLibraryRoute = {
   rangeId?: number;
   jobId?: number;
   runId?: number;
+  gpId?: number;
   curationTab?: TaskTab;
 };
 
@@ -129,9 +130,10 @@ export function parseRoute(pathname: string, search = ''): AppRoute {
       }
       if (sub === 'mining') {
         const rawTab = params.get('tab');
-        const miningKind: MiningKindFilter = rawTab === 'gru' || rawTab === 'llm' ? rawTab : 'all';
+        const miningKind: MiningKindFilter = rawTab === 'gru' || rawTab === 'llm' || rawTab === 'gp' ? rawTab : 'all';
         const rawStatus = params.get('status');
         const jobTab: JobTab = rawStatus === 'queued' || rawStatus === 'ended' ? rawStatus : 'running';
+        const gpId = parsePositiveId(params.get('gp') ?? undefined);
         return {
           view: 'factor-library',
           tab: 'mining',
@@ -140,6 +142,7 @@ export function parseRoute(pathname: string, search = ''): AppRoute {
           rangeId: parsePositiveId(params.get('range') ?? undefined),
           jobId: parsePositiveId(params.get('job') ?? undefined),
           runId: parsePositiveId(params.get('run') ?? undefined),
+          ...(gpId !== undefined ? { gpId } : {}),
         };
       }
       const tab = factorLibraryTabs.find((t) => t === sub) ?? 'research';
@@ -195,6 +198,7 @@ export function routePath(route: AppRoute): string {
         if (route.rangeId) query.set('range', String(route.rangeId));
         if (route.jobId) query.set('job', String(route.jobId));
         if (route.runId) query.set('run', String(route.runId));
+        if (route.gpId) query.set('gp', String(route.gpId));
       } else if (route.tab === 'research' && route.rangeId) {
         query.set('range', String(route.rangeId));
       }

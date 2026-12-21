@@ -762,6 +762,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     24,
                     qsuite_factor_store::FACTOR_MIGRATIONS[23].name
                 ),
+                (
+                    "factor",
+                    26,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[25].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -3548,6 +3553,9 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
              created_at TEXT NOT NULL,
              updated_at TEXT NOT NULL
          );
+         DROP TABLE IF EXISTS gp_mining_elites;
+         DROP TABLE IF EXISTS gp_generation_stats;
+         DROP TABLE IF EXISTS gp_mining_runs;
          DELETE FROM schema_migrations WHERE namespace='factor' AND version>=23;
          DELETE FROM schema_migrations WHERE namespace='jobs' AND version=19;
          INSERT INTO studies(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,status,current_segment_seq,created_at,updated_at) VALUES

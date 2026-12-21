@@ -8,6 +8,7 @@ members = [
     "crates/qsuite-data-engine",
     "crates/qsuite-factor",
     "crates/qsuite-factor-types",
+    "crates/qsuite-gp",
     "crates/qsuite-eval",
     "crates/qsuite-factor-store",
     "crates/qsuite-research",
@@ -80,6 +81,7 @@ qsuite-ingest = { path = "crates/qsuite-ingest" }
 qsuite-data-engine = { path = "crates/qsuite-data-engine" }
 qsuite-factor = { path = "crates/qsuite-factor" }
 qsuite-factor-types = { path = "crates/qsuite-factor-types" }
+qsuite-gp = { path = "crates/qsuite-gp" }
 qsuite-eval = { path = "crates/qsuite-eval" }
 qsuite-factor-store = { path = "crates/qsuite-factor-store" }
 qsuite-strategy-compiler = { path = "crates/qsuite-strategy-compiler" }
