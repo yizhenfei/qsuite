@@ -140,6 +140,46 @@ impl Store {
         get(&self.pool.read(), id)
     }
 
+    pub(crate) fn insert_curation_task_in(
+        tx: &Transaction<'_>,
+        options: &CurationParams,
+        total: i64,
+        submitted_by: Option<&str>,
+        stamp: &str,
+    ) -> Result<i64> {
+        let title = match options.mode {
+            CurationRunMode::FullRebuild => "因子库全量重刷",
+            CurationRunMode::Incremental => "因子库增量治理",
+        };
+        let summary = json!({"mode":options.mode,"kept_count":0,"dup_count":0,"low_quality_count":0,"detail":{}});
+        let task_id = TaskStore::create_task_with_submitter_in(
+            tx,
+            TaskKind::Curation,
+            title,
+            None,
+            TaskPriority::Normal,
+            None,
+            submitted_by,
+            stamp,
+        )?;
+        tx.execute(
+            "UPDATE tasks SET stage='排队等待执行', progress_total=?1, progress_unit='因子', updated_at=?2
+             WHERE task_id=?3",
+            params![total, stamp, task_id],
+        )?;
+        tx.execute(
+            "INSERT INTO curation_tasks(task_id, params_json, summary_json, active_ms)
+             VALUES(?1, ?2, ?3, 0)",
+            params![
+                task_id,
+                serde_json::to_string(options)?,
+                summary.to_string()
+            ],
+        )?;
+        upsert_checkpoint(tx, task_id, &Checkpoint::default(), stamp)?;
+        Ok(task_id)
+    }
+
     pub(crate) fn queue_curation_with_submitter(
         &self,
         options: CurationParams,
@@ -148,33 +188,9 @@ impl Store {
     ) -> Result<BackgroundTask> {
         self.pool.write_tx(move |tx| {
             require_available(tx, true)?;
-            let title = match options.mode {
-                CurationRunMode::FullRebuild => "因子库全量重刷",
-                CurationRunMode::Incremental => "因子库增量治理",
-            };
-            let summary = json!({"mode":options.mode,"kept_count":0,"dup_count":0,"low_quality_count":0,"detail":{}});
             let stamp = now();
-            let task_id = TaskStore::create_task_with_submitter_in(
-                tx,
-                TaskKind::Curation,
-                title,
-                None,
-                TaskPriority::Normal,
-                None,
-                submitted_by,
-                &stamp,
-            )?;
-            tx.execute(
-                "UPDATE tasks SET stage='排队等待执行', progress_total=?1, progress_unit='因子', updated_at=?2
-                 WHERE task_id=?3",
-                params![total as i64, &stamp, task_id],
-            )?;
-            tx.execute(
-                "INSERT INTO curation_tasks(task_id, params_json, summary_json, active_ms)
-                 VALUES(?1, ?2, ?3, 0)",
-                params![task_id, serde_json::to_string(&options)?, summary.to_string()],
-            )?;
-            upsert_checkpoint(tx, task_id, &Checkpoint::default(), &stamp)?;
+            let task_id =
+                Self::insert_curation_task_in(tx, &options, total as i64, submitted_by, &stamp)?;
             get(tx, task_id)
         })
     }
