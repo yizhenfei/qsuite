@@ -6990,3 +6990,189 @@ fn migration_v25_linear_combine_preserves_data_and_triggers() {
     )
     .unwrap();
 }
+
+#[test]
+fn holdout_signal_role_filter_and_gru_combine_segment_eval_auto_enqueue() {
+    use qsuite_storage::sqlite::{SqliteConfig, SqlitePool};
+    let f = Fixture::new();
+    let pool = SqlitePool::open_with_init(
+        f.dir.join("holdout_role.db"),
+        &SqliteConfig::default(),
+        2,
+        |conn| {
+            qsuite_storage::tasks::migrate_task_schema(conn).unwrap();
+            migrate_factor_schema(conn)
+        },
+    )
+    .unwrap();
+    let s = FactorStore::from_pool(pool.clone());
+    let study = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "role_audit_study",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "筛选段".into(),
+                    start_date: "2020-01-02".into(),
+                    end_date: Some("2022-12-30".into()),
+                },
+                StudySegmentInput {
+                    name: "合成段".into(),
+                    start_date: "2023-01-03".into(),
+                    end_date: Some("2023-12-29".into()),
+                },
+                StudySegmentInput {
+                    name: "样本外留出段".into(),
+                    start_date: "2024-01-02".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                binding(PhaseKind::FactorScreening, 1),
+                binding(PhaseKind::FactorCombine, 2),
+                binding(PhaseKind::HoldoutAudit, 3),
+            ],
+            set_default: true,
+        })
+        .unwrap();
+
+    // Advance to segment 2 (FactorCombine) and seed:
+    // - 201: accepted EXPR single factor
+    // - 202: accepted pure-market GRU single factor (factor_set_id IS NULL)
+    // - 203: accepted LGBM combine model
+    // - 204: accepted study-combine GRU model (factor_set_id IS NOT NULL)
+    // - 205: accepted Linear combine model
+    s.advance_study("role_audit_study").unwrap();
+    pool.write_tx(|tx| -> Result<(), FactorStoreError> {
+        tx.execute(
+            "INSERT INTO study_factor_sets(id, study_id, name, source_kind, factor_count, created_at, updated_at)
+             VALUES(10, ?1, 'fs1', 'manual', 1, 'd', 'd')",
+            [study.id],
+        )?;
+        for (id, name, kind, origin) in [
+            (201_i64, "expr_a", "expr", "manual"),
+            (202_i64, "gru_pure", "gru", "seeded"),
+            (203_i64, "lgbm_comb", "lgbm", "combined"),
+            (204_i64, "gru_comb", "gru", "combined"),
+            (205_i64, "lin_comb", "linear", "combined"),
+        ] {
+            tx.execute(
+                "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, source, created_at, updated_at)
+                 VALUES(?1, 'cn_a', ?2, ?3, '[steps]\noutput = ''close''', ?4, 'manual', 'd', 'd')",
+                rusqlite::params![id, name, kind, format!("hash_{id}")],
+            )?;
+            tx.execute(
+                "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                 VALUES(?1, ?2, 'accepted', ?3, 'd', 'd')",
+                rusqlite::params![study.id, id, origin],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark,
+             train_min_list_days, train_start_date, train_end_date, gru_config_json,
+             extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells,
+             factor_set_id)
+             VALUES(202, 'all', '000300.SH', 180, '2022-01-04', '2022-12-30', '{}', '[]', '', '[]', 0, NULL)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark,
+             train_min_list_days, train_start_date, train_end_date, gru_config_json,
+             extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells,
+             factor_set_id)
+             VALUES(204, 'all', '000300.SH', 180, '2023-01-03', '2023-12-29', '{}', '[]', '', '[]', 0, 10)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Verify signal_role=Models vs Factors pagination & status_counts.
+    let models_page = s
+        .list_factors_page(&ListFactorsQuery {
+            study_id: Some(study.id),
+            signal_role: Some(StudySignalRole::Models),
+            sort: FactorSortField::Id,
+            order: Some(FactorSortOrder::Asc),
+            ..Default::default()
+        })
+        .unwrap();
+    let model_ids: Vec<i64> = models_page.items.iter().map(|i| i.factor.id).collect();
+    assert_eq!(model_ids, vec![203, 204, 205]);
+    assert_eq!(models_page.total, 3);
+    assert_eq!(models_page.status_counts.accepted, 3);
+
+    let factors_page = s
+        .list_factors_page(&ListFactorsQuery {
+            study_id: Some(study.id),
+            signal_role: Some(StudySignalRole::Factors),
+            sort: FactorSortField::Id,
+            order: Some(FactorSortOrder::Asc),
+            ..Default::default()
+        })
+        .unwrap();
+    let factor_ids: Vec<i64> = factors_page.items.iter().map(|i| i.factor.id).collect();
+    assert_eq!(factor_ids, vec![201, 202]);
+    assert_eq!(factors_page.total, 2);
+    assert_eq!(factors_page.status_counts.accepted, 2);
+
+    // Global query without study_id rejects signal_role.
+    assert!(matches!(
+        s.list_global_factors_page(&ListFactorsQuery {
+            signal_role: Some(StudySignalRole::Models),
+            ..Default::default()
+        }),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+
+    // Advancing to HoldoutAudit (segment 3) auto-enqueues LGBM (203), study-combine GRU (204), and Linear (205).
+    s.advance_study("role_audit_study").unwrap();
+    let task_id: i64 = pool
+        .read()
+        .query_row(
+            "SELECT task_id FROM study_segment_eval_tasks WHERE study_id=?1 AND segment_seq=3",
+            [study.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let rec = s.get_segment_eval_task(task_id).unwrap();
+    assert_eq!(rec.factor_ids, vec![203, 204, 205]);
+
+    // Pending single factors returns [201, 202].
+    let pending_single: Vec<i64> = s
+        .pending_accepted_single_factors(study.id, 3)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(pending_single, vec![201, 202]);
+
+    // StudyDetail reports holdout_eval_status & active task warning.
+    let detail = s.get_study_detail("role_audit_study").unwrap();
+    let eval_st = detail.holdout_eval_status.unwrap();
+    assert_eq!(eval_st.accepted_model_count, 3);
+    assert_eq!(eval_st.evaluated_model_count, 0);
+    assert_eq!(eval_st.accepted_factor_count, 2);
+    assert_eq!(eval_st.evaluated_factor_count, 0);
+    assert_eq!(eval_st.active_eval_task_count, 1);
+    assert!(
+        detail
+            .complete_warnings
+            .iter()
+            .any(|w| w.code == "active_holdout_eval_tasks")
+    );
+    assert!(
+        detail
+            .complete_warnings
+            .iter()
+            .any(|w| w.code == "missing_holdout_model_evals")
+    );
+}

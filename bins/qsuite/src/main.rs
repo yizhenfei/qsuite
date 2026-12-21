@@ -134,7 +134,7 @@ fn emit_error(json_mode: bool, err: &CliError) -> ! {
     std::process::exit(err.exit_code);
 }
 
-fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool)> {
+fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool, bool)> {
     let c = Client::new(
         cli.options
             .load(matches!(cli.command, Command::Init { .. }))?,
@@ -167,6 +167,12 @@ fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool)> {
         &cli.command,
         Command::Backtest(backtest::Backtest::Tasks { .. })
     );
+    let holdout_table = matches!(
+        &cli.command,
+        Command::Backtest(
+            backtest::Backtest::HoldoutList { .. } | backtest::Backtest::Replay { wait: true, .. }
+        )
+    );
     let json_flag = cli.json;
     let v = match cli.command {
         Command::Init { no_sdk, force } => project::init(&c, no_sdk, force),
@@ -195,6 +201,7 @@ fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool)> {
         multi_compare_table,
         sweep_cmd,
         tasks_table,
+        holdout_table,
     ))
 }
 
@@ -220,7 +227,7 @@ fn main() {
     };
     let json_mode = cli.json || json_mode;
     match run(cli) {
-        Ok((v, compare_table, multi_compare_table, sweep_cmd, tasks_table)) => {
+        Ok((v, compare_table, multi_compare_table, sweep_cmd, tasks_table, holdout_table)) => {
             if json_mode {
                 println!("{v}")
             } else if compare_table {
@@ -231,6 +238,8 @@ fn main() {
                 print!("{}", backtest::sweep_table(&v))
             } else if tasks_table {
                 print!("{}", backtest::tasks_table(&v))
+            } else if holdout_table {
+                print!("{}", backtest::holdout_pairs_table(&v))
             } else {
                 println!("{v:#}")
             }

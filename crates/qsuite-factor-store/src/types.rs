@@ -537,6 +537,7 @@ pub struct ListFactorsQuery {
     pub verdict: Option<String>,
     pub kind: Option<FactorKind>,
     pub kinds: Vec<FactorKind>,
+    pub signal_role: Option<StudySignalRole>,
     pub status: Option<FactorStatus>,
     pub universe: Option<String>,
     pub source: Option<FactorSource>,
@@ -557,6 +558,7 @@ impl Default for ListFactorsQuery {
             verdict: None,
             kind: None,
             kinds: Vec::new(),
+            signal_role: None,
             status: None,
             universe: None,
             source: None,
@@ -811,6 +813,7 @@ eval_summary! {
 controlled_enum!(StudyStatus, "lowercase", Active => "active", Completed => "completed", Voided => "voided");
 controlled_enum!(PhaseKind, "snake_case", FactorScreening => "factor_screening", FactorCombine => "factor_combine", StrategyBacktest => "strategy_backtest", HoldoutAudit => "holdout_audit");
 controlled_enum!(StudyFactorOrigin, "lowercase", Mined => "mined", Manual => "manual", Combined => "combined", Seeded => "seeded");
+controlled_enum!(StudySignalRole, "lowercase", Models => "models", Factors => "factors");
 
 impl PhaseKind {
     pub const ALL: [Self; 4] = [
@@ -946,6 +949,15 @@ pub struct AdvanceWarning {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct HoldoutEvalStatus {
+    pub accepted_model_count: usize,
+    pub evaluated_model_count: usize,
+    pub accepted_factor_count: usize,
+    pub evaluated_factor_count: usize,
+    pub active_eval_task_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StudyDetail {
     pub pending_sync_count: usize,
@@ -960,6 +972,10 @@ pub struct StudyDetail {
     pub accepted_gru_count: usize,
     pub total_factor_count: usize,
     pub advance_warnings: Vec<AdvanceWarning>,
+    #[serde(default)]
+    pub complete_warnings: Vec<AdvanceWarning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_eval_status: Option<HoldoutEvalStatus>,
     pub is_draft: bool,
 }
 

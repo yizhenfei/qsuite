@@ -72,6 +72,11 @@ fn validate_window(study: &StudyRecord, request: &mut BacktestTaskRequest) -> Re
     if study.current_segment_seq < bt_seq {
         return Err(JobsError::Conflict("策略回测所在样本段尚未解锁".into()));
     }
+    if study.current_segment_seq > bt_seq {
+        return Err(JobsError::Conflict(
+            "策略回测阶段已定版，请通过样本外验收重放已定版回测配置".into(),
+        ));
+    }
     let segment = study
         .current_segment()
         .ok_or_else(|| JobsError::Invalid("missing current segment".into()))?;
@@ -98,6 +103,70 @@ fn validate_window(study: &StudyRecord, request: &mut BacktestTaskRequest) -> Re
         }
     }
     Ok(())
+}
+
+fn reconstruct_replay_request(
+    study: &StudyRecord,
+    source: &qsuite_backtest_store::UpstreamReplaySource,
+) -> BacktestTaskRequest {
+    let mut req = if let Some(saved) = &source.persisted_request {
+        saved.clone()
+    } else {
+        let cfg = &source.run.config;
+        let str_field = |key: &str| -> Option<String> {
+            match cfg.get(key) {
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+                _ => None,
+            }
+        };
+        BacktestTaskRequest {
+            holdings_attribution: cfg
+                .get("holdings_attribution")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(source.run.holdings_attribution.is_some()),
+            initial_cash: Some(source.run.initial_cash.clone()),
+            commission_rate: str_field("commission_rate"),
+            min_commission: str_field("min_commission"),
+            etf_min_commission: str_field("etf_min_commission"),
+            stamp_duty: str_field("stamp_duty"),
+            dividend_tax: str_field("dividend_tax"),
+            transfer_fee_rate: str_field("transfer_fee_rate"),
+            slippage_bps: str_field("slippage_bps"),
+            slippage_ticks: cfg
+                .get("slippage_ticks")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            risk_free_rate: str_field("risk_free_rate"),
+            max_volume_ratio: str_field("max_volume_ratio"),
+            bar_interval: if study.market == "crypto" {
+                Some(source.run.bar_interval.clone())
+            } else {
+                None
+            },
+            max_leverage: if study.market == "crypto" {
+                Some(source.run.max_leverage.clone())
+            } else {
+                None
+            },
+            spot_maker_fee_rate: str_field("spot_maker_fee_rate"),
+            spot_taker_fee_rate: str_field("spot_taker_fee_rate"),
+            perp_maker_fee_rate: str_field("perp_maker_fee_rate"),
+            perp_taker_fee_rate: str_field("perp_taker_fee_rate"),
+            maintenance_margin_rate: str_field("maintenance_margin_rate"),
+            liquidation_fee_rate: str_field("liquidation_fee_rate"),
+            intrabar_1m: cfg.get("intrabar_1m").and_then(serde_json::Value::as_bool),
+            factor_bindings: source.run.factor_bindings.clone(),
+            params: source.run.params.clone(),
+            ..BacktestTaskRequest::default()
+        }
+    };
+    req.start_date = None;
+    req.end_date = None;
+    req.phase = None;
+    req.safe_haven_manifest = None;
+    req.safe_haven_guard = study.universe != "all-etf";
+    req
 }
 
 fn resolve_bindings(
@@ -395,6 +464,94 @@ impl JobManager {
             manager.inner.autoscaler.wake.notify_one();
             manager.wake_tasks();
             Ok(task)
+        })
+        .await
+    }
+
+    pub async fn submit_holdout_backtest_replays_for_actor(
+        &self,
+        actor: &TaskActor,
+        study_target: String,
+        source_run_ids: Vec<i64>,
+    ) -> Result<Vec<BacktestTaskRecord>> {
+        if !(1..=20).contains(&source_run_ids.len()) {
+            return Err(JobsError::Invalid(
+                "单次样本外重放需选择 1 至 20 条定版回测记录".into(),
+            ));
+        }
+        let mut uniq = HashSet::with_capacity(source_run_ids.len());
+        for &id in &source_run_ids {
+            if id <= 0 || !uniq.insert(id) {
+                return Err(JobsError::Invalid(format!(
+                    "source_run_ids 存在非法或重复的回测编号: {id}"
+                )));
+            }
+        }
+        let submitter = actor.submitted_by().map(str::to_owned);
+        self.blocking(move |manager| {
+            let factors = manager.factor_store();
+            let study = factors.resolve_study(Some(&study_target))?;
+            if study.status != StudyStatus::Active {
+                return Err(JobsError::Conflict(
+                    "课题已结束或已作废，不可发起样本外回测重放".into(),
+                ));
+            }
+            let bt_seq = study
+                .phase_segment_seq(PhaseKind::StrategyBacktest)
+                .ok_or_else(|| JobsError::Invalid("该课题未启用策略回测环节".into()))?;
+            let holdout_seq = study
+                .phase_segment_seq(PhaseKind::HoldoutAudit)
+                .ok_or_else(|| JobsError::Invalid("该课题未启用样本外验收环节".into()))?;
+            if study.current_segment_seq != holdout_seq {
+                return Err(JobsError::Conflict("当前课题尚未进入样本外验收阶段".into()));
+            }
+            let store = manager.backtest_store();
+            let mut prepared = Vec::with_capacity(source_run_ids.len());
+            for src_id in source_run_ids {
+                let source = store.load_upstream_replay_source(study.id, bt_seq, src_id)?;
+                let strategy_id = source.run.strategy_id.ok_or_else(|| {
+                    JobsError::Conflict(format!(
+                        "上游回测 #{src_id} 缺少关联策略定义，无法执行样本外重放"
+                    ))
+                })?;
+                let build_id = source.run.strategy_build_id.ok_or_else(|| {
+                    JobsError::Conflict(format!(
+                        "上游回测 #{src_id} 缺少锁定策略构建快照，无法执行样本外重放"
+                    ))
+                })?;
+                let build = store.get_strategy_build(&strategy_id.to_string(), build_id)?;
+                let mut request = reconstruct_replay_request(&study, &source);
+                cost_parameters(&request)?;
+                resolve_bindings(&factors, study.id, &build, &mut request)?;
+                prepared.push((src_id, source.run.name, strategy_id, build.id, request));
+            }
+            let tasks = manager.db_pool().write_tx(|tx| {
+                let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
+                if current.status != StudyStatus::Active
+                    || current.current_segment_seq != holdout_seq
+                {
+                    return Err(JobsError::Conflict("课题阶段或状态已变更".into()));
+                }
+                let mut created = Vec::with_capacity(prepared.len());
+                for (src_id, base_name, strategy_id, build_id, request) in &prepared {
+                    created.push(BacktestStore::create_backtest_task_with_source_in(
+                        tx,
+                        study.id,
+                        holdout_seq,
+                        Some(*src_id),
+                        base_name.as_deref(),
+                        *strategy_id,
+                        *build_id,
+                        request,
+                        submitter.as_deref(),
+                    )?);
+                }
+                Ok::<_, JobsError>(created)
+            })?;
+            manager.inner.bt_changes.send_replace(());
+            manager.inner.autoscaler.wake.notify_one();
+            manager.wake_tasks();
+            Ok(tasks)
         })
         .await
     }

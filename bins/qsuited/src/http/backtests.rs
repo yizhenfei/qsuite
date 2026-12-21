@@ -4,9 +4,12 @@ use super::{
     get, json, mining::LogQuery, page_limit, post, reject_wait, sanitize_error_opt,
 };
 use qsuite_backtest_store::{
-    BacktestCompareItem, BacktestRunDetail, BacktestRunPage, BacktestStore, BacktestTaskRecord,
-    BacktestTaskRequest, BacktestTaskStatus, BacktestTaskSummaryList, BacktestTradePage,
+    BacktestCompareItem, BacktestRunDetail, BacktestRunPage, BacktestRunSort, BacktestSortOrder,
+    BacktestStore, BacktestTaskRecord, BacktestTaskRequest, BacktestTaskStatus,
+    BacktestTaskSummaryList, BacktestTradePage, HoldoutBacktestCandidatePage,
+    HoldoutBacktestPairDetail, HoldoutBacktestPairPage, ListHoldoutBacktestsQuery,
 };
+use qsuite_factor_store::PhaseKind;
 use qsuite_jobs::LogChunk;
 use serde::Deserialize;
 
@@ -39,6 +42,18 @@ pub(super) fn routes() -> Router<JobManager> {
         .route(
             "/studies/{target}/backtests/{run_id}/export/{kind}/{part}",
             get(archive_part),
+        )
+        .route(
+            "/studies/{target}/holdout-backtest-candidates",
+            get(holdout_candidates),
+        )
+        .route(
+            "/studies/{target}/holdout-backtests",
+            get(holdout_pairs).post(submit_holdout_replays),
+        )
+        .route(
+            "/studies/{target}/holdout-backtests/{run_id}",
+            get(holdout_pair_detail),
         )
 }
 
@@ -446,12 +461,117 @@ async fn delete(
                     "课题已结束或已作废，不可删除回测记录".into(),
                 ));
             }
+            if study.phase_segment_seq(PhaseKind::HoldoutAudit) == Some(study.current_segment_seq) {
+                return Err(JobsError::Conflict("样本外验收阶段禁止删除回测记录".into()));
+            }
             BacktestStore::delete_run_in_study_in(tx, study.id, study.current_segment_seq, id)?;
             Ok::<_, JobsError>(())
         })?;
         Ok::<_, JobsError>(Json(json!({"deleted": true, "id": id})))
     })
     .await
+}
+
+#[derive(Deserialize)]
+struct HoldoutListParams {
+    q: Option<String>,
+    strategy_id: Option<i64>,
+    sort: Option<BacktestRunSort>,
+    order: Option<BacktestSortOrder>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+impl HoldoutListParams {
+    fn into_query(
+        self,
+        default_limit: usize,
+    ) -> std::result::Result<ListHoldoutBacktestsQuery, ApiError> {
+        let limit = match self.limit {
+            Some(v) => page_limit(Some(v))?,
+            None => default_limit,
+        };
+        Ok(ListHoldoutBacktestsQuery {
+            query: self.q,
+            strategy_id: self.strategy_id,
+            sort: self.sort.unwrap_or_default(),
+            order: self.order.unwrap_or_default(),
+            limit,
+            offset: self.offset.unwrap_or(0),
+        })
+    }
+}
+
+fn require_holdout_segments(study: &StudyRecord) -> qsuite_jobs::Result<(i32, i32)> {
+    let bt_seq = study
+        .phase_segment_seq(PhaseKind::StrategyBacktest)
+        .ok_or_else(|| JobsError::Invalid("该课题未启用策略回测环节".into()))?;
+    let holdout_seq = study
+        .phase_segment_seq(PhaseKind::HoldoutAudit)
+        .ok_or_else(|| JobsError::Invalid("该课题未启用样本外验收环节".into()))?;
+    if study.current_segment_seq < holdout_seq {
+        return Err(JobsError::Conflict("样本外验收阶段尚未开启".into()));
+    }
+    Ok((bt_seq, holdout_seq))
+}
+
+async fn holdout_candidates(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(params): ApiQuery<HoldoutListParams>,
+) -> Result<Json<HoldoutBacktestCandidatePage>, ApiError> {
+    let q = params.into_query(20)?;
+    in_study(manager, target, move |store, study| {
+        let (bt_seq, holdout_seq) = require_holdout_segments(&study)?;
+        Ok(store.list_holdout_candidates_in_study(study.id, bt_seq, holdout_seq, &q)?)
+    })
+    .await
+}
+
+async fn holdout_pairs(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(params): ApiQuery<HoldoutListParams>,
+) -> Result<Json<HoldoutBacktestPairPage>, ApiError> {
+    let q = params.into_query(50)?;
+    in_study(manager, target, move |store, study| {
+        let (_, holdout_seq) = require_holdout_segments(&study)?;
+        Ok(store.list_holdout_pairs_in_study(study.id, holdout_seq, &q)?)
+    })
+    .await
+}
+
+async fn holdout_pair_detail(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<HoldoutBacktestPairDetail>, ApiError> {
+    in_study(manager, target, move |store, study| {
+        let (_, holdout_seq) = require_holdout_segments(&study)?;
+        Ok(store.get_holdout_pair_detail_in_study(study.id, holdout_seq, id)?)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitHoldoutReplaysBody {
+    source_run_ids: Vec<i64>,
+}
+
+async fn submit_holdout_replays(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<SubmitHoldoutReplaysBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let tasks = manager
+        .submit_holdout_backtest_replays_for_actor(
+            &principal.task_actor(),
+            target,
+            body.source_run_ids,
+        )
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "tasks": tasks }))))
 }
 
 #[derive(Deserialize)]

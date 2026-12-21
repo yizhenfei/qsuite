@@ -855,6 +855,72 @@ impl FactorStore {
             Ok(count)
         })
     }
+
+    pub fn enqueue_study_segment_eval(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+    ) -> Result<Option<i64>> {
+        self.write_tx(|tx| enqueue_segment_eval_in(tx, study_id, segment_seq))
+    }
+
+    pub fn pending_accepted_single_factors(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+    ) -> Result<Vec<FactorRecord>> {
+        let conn = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| FactorStoreError::StudyNotFound(study_id.to_string()))?;
+        let db = conn.unchecked_transaction()?;
+        let study = load_study(&db, Some(study_id))?;
+        eval::check_seq(&study, segment_seq)?;
+        let has_eval_tasks = db
+            .prepare_cached(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='factor_eval_tasks'",
+            )?
+            .exists([])?;
+        let active_guard = if has_eval_tasks {
+            "AND NOT EXISTS (
+                SELECT 1 FROM factor_eval_tasks fe
+                INNER JOIN tasks tk ON tk.task_id = fe.task_id
+                WHERE fe.study_id = ?1 AND fe.segment_seq = ?2 AND fe.factor_id = f.id
+                  AND tk.status IN ('queued','running','pausing','paused','cancelling')
+            )"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT f.id
+             FROM study_factors sf
+             JOIN factors f ON f.id = sf.factor_id
+             WHERE sf.study_id = ?1
+               AND sf.status = 'accepted'
+               AND (
+                   f.kind = 'expr'
+                   OR (
+                       f.kind = 'gru'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM factor_gru_specs g
+                           WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL
+                       )
+                   )
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM study_segment_evals sse
+                   WHERE sse.study_id = ?1 AND sse.factor_id = f.id AND sse.segment_seq = ?2
+               )
+               {active_guard}
+             ORDER BY f.id"
+        );
+        let ids: Vec<i64> = db
+            .prepare(&sql)?
+            .query_map(params![study_id, segment_seq], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        ids.into_iter()
+            .map(|id| record(&db, study_id, id))
+            .collect()
+    }
 }
 
 pub(crate) fn enqueue_segment_eval_in(
@@ -880,7 +946,18 @@ pub(crate) fn enqueue_segment_eval_in(
         .prepare(
             "SELECT f.id FROM study_factors sf
              JOIN factors f ON f.id = sf.factor_id
-             WHERE sf.study_id = ?1 AND sf.status = 'accepted' AND f.kind = 'lgbm'
+             WHERE sf.study_id = ?1
+               AND sf.status = 'accepted'
+               AND (
+                   f.kind IN ('lgbm', 'linear')
+                   OR (
+                       f.kind = 'gru'
+                       AND EXISTS (
+                           SELECT 1 FROM factor_gru_specs g
+                           WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL
+                       )
+                   )
+               )
                AND NOT EXISTS(
                    SELECT 1 FROM study_segment_evals sse
                    WHERE sse.study_id = ?1 AND sse.factor_id = f.id AND sse.segment_seq = ?2

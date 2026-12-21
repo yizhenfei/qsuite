@@ -101,6 +101,13 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
         name: "multi_market_crypto",
         sql: include_str!("schema_v9.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 10,
+        name: "holdout_replay_lineage",
+        sql: include_str!("schema_v10.sql"),
+    },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 
@@ -295,6 +302,7 @@ impl BacktestStore {
                 tx,
                 study_id,
                 segment_seq,
+                None,
                 name,
                 plugin_sha256,
                 strategy_id,
@@ -309,6 +317,7 @@ impl BacktestStore {
         tx: &Connection,
         study_id: Option<i64>,
         segment_seq: Option<i32>,
+        source_run_id: Option<i64>,
         name: Option<&str>,
         plugin_sha256: &str,
         strategy_id: Option<i64>,
@@ -365,14 +374,28 @@ impl BacktestStore {
         } else {
             strategy_id
         };
+        if let (Some(sid), Some(seg), Some(src_id)) = (study_id, segment_seq, source_run_id)
+            && tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM backtest_runs
+                    WHERE study_id=?1 AND segment_seq=?2 AND source_run_id=?3
+                )",
+                params![sid, seg, src_id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(BacktestStoreError::Conflict(format!(
+                "上游回测 #{src_id} 已在当前样本外段完成重放"
+            )));
+        }
         let changed = tx.execute(
             "INSERT INTO backtest_runs (
                 market, bar_interval, quote_currency, max_leverage, total_funding_pnl, liquidation_count,
                 name, strategy_name, strategy_version, strategy_description, plugin_sha256,
                 start_date, end_date, data_latest_date, benchmark, initial_cash, final_equity,
                 config_json, params_json, metrics_json, created_at, study_id, segment_seq,
-                strategy_id, strategy_build_id, factor_bindings_json, timing_json
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
+                strategy_id, strategy_build_id, factor_bindings_json, timing_json, source_run_id
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)
              ON CONFLICT(name) DO NOTHING",
             params![
                 result.market,
@@ -402,6 +425,7 @@ impl BacktestStore {
                 strategy_build_id,
                 serde_json::to_string(factor_bindings)?,
                 timing_json,
+                source_run_id,
             ],
         )?;
         if changed == 0 {

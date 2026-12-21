@@ -7,6 +7,10 @@ pub(super) fn routes() -> Router<JobManager> {
         .route("/studies/{target}", get(get_study).put(update_study))
         .route("/studies/{target}/set-default", post(set_default_study))
         .route("/studies/{target}/advance", post(advance_study))
+        .route(
+            "/studies/{target}/holdout-evals",
+            post(submit_holdout_evals),
+        )
         .route("/studies/{target}/seed", post(seed_study))
         .route("/studies/{target}/seed-runs", get(list_seed_runs))
         .route("/studies/{target}/seed-runs/{run_id}", get(get_seed_run))
@@ -302,6 +306,25 @@ async fn retry_seed_run(
 #[derive(Deserialize)]
 struct BenchmarkQuery {
     segment_seq: Option<i32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct SubmitHoldoutEvalsBody {
+    signal_role: Option<StudySignalRole>,
+}
+
+async fn submit_holdout_evals(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    DefaultJson(body): DefaultJson<SubmitHoldoutEvalsBody>,
+) -> Result<(StatusCode, Json<qsuite_jobs::HoldoutEvalSubmitResult>), ApiError> {
+    let actor = principal.task_actor();
+    let result =
+        blocking(move || manager.submit_holdout_evals_for_actor(&actor, &target, body.signal_role))
+            .await?;
+    Ok((StatusCode::ACCEPTED, Json(result)))
 }
 
 async fn single_factor_benchmark(

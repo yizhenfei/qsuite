@@ -312,7 +312,9 @@ pub(crate) fn authorize(
                         | "combine-runs"
                         | "single-factor-benchmark"
                         | "backtest-tasks"
-                        | "backtests",
+                        | "backtests"
+                        | "holdout-backtest-candidates"
+                        | "holdout-backtests",
                 ]
                 | ["studies", _, "factor-sets", "page"]
                 | ["studies", _, "backtests", "summaries"]
@@ -327,7 +329,8 @@ pub(crate) fn authorize(
                         | "factor-evals"
                         | "factor-corrs"
                         | "backtest-tasks"
-                        | "backtests",
+                        | "backtests"
+                        | "holdout-backtests",
                     _,
                 ]
                 | [
@@ -423,7 +426,9 @@ pub(crate) fn authorize(
                 | "combine-runs"
                 | "gru-runs"
                 | "gru-combines"
-                | "backtest-tasks",
+                | "backtest-tasks"
+                | "holdout-evals"
+                | "holdout-backtests",
             ]
             | ["studies", _, "seed-runs", _, "cancel" | "retry"]
             | ["studies", _, "factor-sets", "preview"]
@@ -943,6 +948,24 @@ mod tests {
             authorize(Research, &Method::POST, "/api/studies/t/advance/"),
             Err("study advance requires admin role (perform in Web console)")
         );
+        for path in ["/studies/t/holdout-evals", "/studies/t/holdout-backtests"] {
+            assert!(authorize(ReadOnly, &Method::POST, path).is_err());
+            assert_eq!(authorize(Research, &Method::POST, path), Ok(()), "{path}");
+            assert_eq!(
+                authorize(Research, &Method::POST, &format!("/api{path}")),
+                Ok(())
+            );
+            assert_eq!(authorize(Admin, &Method::POST, path), Ok(()));
+        }
+        for path in [
+            "/studies/t/holdout-backtest-candidates",
+            "/studies/t/holdout-backtests",
+            "/studies/t/holdout-backtests/7",
+        ] {
+            assert_eq!(authorize(ReadOnly, &Method::GET, path), Ok(()), "{path}");
+            assert_eq!(authorize(Research, &Method::GET, path), Ok(()), "{path}");
+            assert_eq!(authorize(Admin, &Method::GET, path), Ok(()), "{path}");
+        }
         for path in [
             "/api/settings/site",
             "/api/settings/mining",

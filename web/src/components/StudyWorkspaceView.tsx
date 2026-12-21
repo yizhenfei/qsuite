@@ -6,7 +6,7 @@ import { taskKinds } from './taskLabels';
 import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
-import { canSyncStudyFactors, currentStep, phaseLabels, phases, phaseSeq, resolveSubview } from './study';
+import { canSyncStudyFactors, currentStep, phaseLabels, phaseSeq, resolveSubview, studyPhases } from './study';
 import FactorSetsView from './FactorSetsView';
 import CombineJobsView from './CombineJobsView';
 import CombineModelsView from './CombineModelsView';
@@ -19,6 +19,8 @@ import FactorsView from './FactorsView';
 import StudySeedsView, { isActiveSyncRun } from './StudySeedsView';
 import StudyBacktestsView from './StudyBacktestsView';
 import StudyBacktestCompareView from './StudyBacktestCompareView';
+import StudySignalAuditView from './StudySignalAuditView';
+import StudyBacktestAuditView from './StudyBacktestAuditView';
 
 function Lock() {
   return <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
@@ -131,7 +133,10 @@ function AdvanceStudyDialog({ detail, action, current, next, onClose, onSuccess 
           ，全局挖掘任务不受影响。此操作不可撤销。
         </p>
       )}
-      {action === 'completed' && <p>完成后「{current.name}」将定版，课题转为只读。</p>}
+      {action === 'completed' && <>
+        <p>完成后「{current.name}」将定版，课题转为只读。</p>
+        {detail.complete_warnings?.map((w) => <div key={w.code} className="study-warning amber">{w.message}</div>)}
+      </>}
       <ErrorText message={error} />
     </div>
     <footer className="dialog-footer">
@@ -222,9 +227,10 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
     if (view && view !== route.subview) onSubviewChange(view, { replace: true });
   }, [view, route.subview, onSubviewChange]);
   useEffect(() => {
-    const parent = phases.find((p) => p.views.length > 1 && p.views.some(([key]) => key === view));
+    if (!study) return;
+    const parent = studyPhases(study).find((p) => p.views.length > 1 && p.views.some(([key]) => key === view));
     setExpandedPhase(parent?.kind ?? null);
-  }, [view]);
+  }, [study, view]);
   useEffect(() => {
     setAction(undefined);
     setDraft(undefined);
@@ -242,6 +248,8 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   const current = study.segments.find((s) => s.seq === study.current_segment_seq)!;
   const next = study.segments.find((s) => s.seq === current.seq + 1);
   const active = study.status === 'active';
+  const navPhases = studyPhases(study);
+  const hasBacktestPhase = phaseSeq(study, 'strategy_backtest') != null;
   const hasScreeningPhase = phaseSeq(study, 'factor_screening') != null;
   const canSync = canSyncStudyFactors(study);
   const canManageSets = active && phaseSeq(study, 'factor_screening') === current.seq;
@@ -297,13 +305,13 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
       </div>
       <nav className="study-menu" aria-label="研究环节">
         <button aria-current={view === 'overview' ? 'page' : undefined} onClick={() => onSubviewChange('overview')}>概览</button>
-        {phases.map(({ kind, label, views }) => {
+        {navPhases.map(({ kind, label, views }) => {
           const seq = phaseSeq(study, kind);
           if (!seq) return null;
           const locked = seq > current.seq;
           const leaf = views.length === 1;
           const expanded = !locked && !leaf && expandedPhase === kind;
-          const target = views[0][0];
+          const target = kind === 'holdout_audit' && hasBacktestPhase ? 'audit' : views[0][0];
           const segment = study.segments.find((s) => s.seq === seq)!;
           return <div key={kind} className="phase-group">
             <button disabled={locked} title={locked ? `推进至「${segment.name}」后开启` : undefined}
@@ -352,6 +360,12 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
         : view === 'combine-models' ? <CombineModelsView {...combineProps} key={current.seq} targetModelId={openModel}
           onImportance={(id) => { setImportance(id); onSubviewChange('combine-importance'); }} />
         : view === 'combine-importance' ? <CombineImportanceView {...combineProps} targetModelId={importance} />
+        : view === 'audit-signals' ? <StudySignalAuditView study={study} evalStatus={detail.holdout_eval_status}
+          notify={notify} onMutated={query.retry} />
+        : view === 'audit' ? (hasBacktestPhase
+          ? <StudyBacktestAuditView study={study} notify={notify} onMutated={query.retry} />
+          : <StudySignalAuditView study={study} evalStatus={detail.holdout_eval_status}
+              notify={notify} onMutated={query.retry} />)
         : <section className="surface"><Empty>暂未提供 Web 界面，请通过命令行工具执行（后续专项建设）</Empty></section>}
     </div>
     {draft && canCombine && <NewCombineModal study={study} draft={draft} onClose={() => setDraft(undefined)}

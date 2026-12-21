@@ -25,12 +25,13 @@ pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs, preview_job_l
 pub use manager::{
     AutoscalerEventDto, AutoscalerEventPageDto, CombineRunListFilter, FactorCorrNeighbor,
     FactorCorrRecord, FactorCorrResult, FactorEvalJobRecord, FactorEvalOverrides,
-    FactorScoreExportRecord, GpMiningRunDetailResponse, GruLiveProgress, JobManager, LogChunk,
-    ProviderKeyStatus, ScoreExportChunkRead, ServiceStatus, SiteSettings, SiteSettingsValues,
-    StartGpRun, StartGruRun, SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport,
-    SystemAlertDto, SystemAlertPageDto, TaskAction, TaskActor, TaskEventDto, TaskEventPageDto,
-    TaskPageDto, TaskProgressDto, TaskStatusCountsDto, TaskViewDto, UpdateSiteSettingsInput,
-    WorkerMetricDto, WorkerMetricSeriesDto, gp_status_filter_valid, sanitize_public_text,
+    FactorScoreExportRecord, GpMiningRunDetailResponse, GruLiveProgress, HoldoutEvalSubmitResult,
+    JobManager, LogChunk, ProviderKeyStatus, ScoreExportChunkRead, ServiceStatus, SiteSettings,
+    SiteSettingsValues, StartGpRun, StartGruRun, SubmitFactorCorr, SubmitFactorEval,
+    SubmitFactorScoreExport, SystemAlertDto, SystemAlertPageDto, TaskAction, TaskActor,
+    TaskEventDto, TaskEventPageDto, TaskPageDto, TaskProgressDto, TaskStatusCountsDto, TaskViewDto,
+    UpdateSiteSettingsInput, WorkerMetricDto, WorkerMetricSeriesDto, gp_status_filter_valid,
+    sanitize_public_text,
 };
 pub use store::{
     CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,

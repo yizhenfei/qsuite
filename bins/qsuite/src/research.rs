@@ -104,6 +104,8 @@ pub enum Factor {
         segment: Option<i32>,
         #[arg(long, value_parser = ["expr", "lgbm", "linear", "gru"])]
         kind: Option<String>,
+        #[arg(long, value_parser = ["models", "factors"])]
+        signal_role: Option<String>,
         #[arg(long)]
         status: Option<String>,
         #[arg(long)]
@@ -365,6 +367,7 @@ impl Factor {
                 order,
                 segment,
                 kind,
+                signal_role,
                 status,
                 source,
                 q,
@@ -384,6 +387,7 @@ impl Factor {
                         "filter": filter,
                         "order": order,
                         "kind": kind,
+                        "signal_role": signal_role,
                         "status": status,
                         "source": source,
                         "q": q,
@@ -686,11 +690,20 @@ pub enum Study {
         exec_price: Option<String>,
         #[arg(long)]
         min_list_days: Option<i32>,
+        #[arg(long, value_parser = ["active", "completed", "voided"])]
+        status: Option<String>,
     },
     SingleFactorBenchmark {
         target: Option<String>,
         #[arg(long)]
         segment: Option<i32>,
+    },
+    HoldoutEval {
+        target: Option<String>,
+        #[arg(long, value_parser = ["all", "models", "factors"], default_value = "all")]
+        role: String,
+        #[arg(long)]
+        wait: bool,
     },
     Seed {
         target: Option<String>,
@@ -738,6 +751,7 @@ impl Study {
                 neutralize,
                 exec_price,
                 min_list_days,
+                status,
             } => {
                 let body = compact(json!({
                     "name": name,
@@ -747,6 +761,7 @@ impl Study {
                     "neutralize": neutralize,
                     "exec_price": exec_price,
                     "min_list_days": min_list_days,
+                    "status": status,
                 }));
                 if body.as_object().is_none_or(serde_json::Map::is_empty) {
                     return Err(CliError::invalid_argument(
@@ -755,6 +770,34 @@ impl Study {
                     .into());
                 }
                 c.put(&c.cfg.study_path(target.as_deref())?, body)
+            }
+            Self::HoldoutEval { target, role, wait } => {
+                let root = c.cfg.study_path(target.as_deref())?;
+                let body = compact(json!({
+                    "signal_role": (role != "all").then_some(role),
+                }));
+                let submitted = c.post(&format!("{root}/holdout-evals"), body)?;
+                if !wait {
+                    return Ok(submitted);
+                }
+                if let Some(tid) = submitted["segment_eval_task_id"].as_i64() {
+                    let initial = c.get(&format!("tasks/{tid}"))?;
+                    c.poll(&format!("tasks/{tid}"), initial)?;
+                }
+                if let Some(ids) = submitted["factor_eval_task_ids"].as_array() {
+                    for tid in ids.iter().filter_map(Value::as_i64) {
+                        let initial = c.get(&format!("tasks/{tid}"))?;
+                        c.poll(&format!("tasks/{tid}"), initial)?;
+                    }
+                }
+                Ok(json!({
+                    "study_id": submitted["study_id"],
+                    "segment_seq": submitted["segment_seq"],
+                    "enqueued_count": submitted["enqueued_count"],
+                    "segment_eval_task_id": submitted["segment_eval_task_id"],
+                    "factor_eval_task_ids": submitted["factor_eval_task_ids"],
+                    "status": "completed",
+                }))
             }
             Self::SeedRuns(action) => {
                 let root = format!("{}/seed-runs", c.cfg.study_path(None)?);

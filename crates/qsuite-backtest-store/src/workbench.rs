@@ -256,6 +256,8 @@ pub struct BacktestTaskRecord {
     pub id: i64,
     pub study_id: i64,
     pub segment_seq: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run_id: Option<i64>,
     pub name: Option<String>,
     pub strategy_id: i64,
     pub strategy_name: String,
@@ -283,6 +285,8 @@ pub struct BacktestTaskRecord {
 pub struct BacktestTaskSummary {
     pub task_id: i64,
     pub run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run_id: Option<i64>,
     pub name: Option<String>,
     pub strategy_name: String,
     pub build_id: i64,
@@ -314,4 +318,98 @@ impl Default for ListStrategiesQuery {
 pub struct BacktestArchive {
     pub positions: Vec<String>,
     pub logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacktestStrategyOption {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BacktestRunSort {
+    Id,
+    #[default]
+    CreatedAt,
+    AnnualizedReturn,
+    AnnualizedExcessReturn,
+    SharpeRatio,
+    MaxDrawdown,
+    CalmarRatio,
+    AnnualizedTurnover,
+    TotalFills,
+    TotalFundingPnl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BacktestSortOrder {
+    Asc,
+    #[default]
+    Desc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListHoldoutBacktestsQuery {
+    pub query: Option<String>,
+    pub strategy_id: Option<i64>,
+    pub sort: BacktestRunSort,
+    pub order: BacktestSortOrder,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl Default for ListHoldoutBacktestsQuery {
+    fn default() -> Self {
+        Self {
+            query: None,
+            strategy_id: None,
+            sort: BacktestRunSort::CreatedAt,
+            order: BacktestSortOrder::Desc,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoldoutBacktestCandidateItem {
+    pub upstream: BacktestRunSummary,
+    pub build_seq: Option<i64>,
+    pub holdout_run_id: Option<i64>,
+    pub active_task_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoldoutBacktestCandidatePage {
+    pub items: Vec<HoldoutBacktestCandidateItem>,
+    pub total: usize,
+    pub strategies: Vec<BacktestStrategyOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoldoutBacktestPairItem {
+    pub holdout: BacktestRunSummary,
+    pub upstream: BacktestRunSummary,
+    pub build_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoldoutBacktestPairPage {
+    pub items: Vec<HoldoutBacktestPairItem>,
+    pub total: usize,
+    pub strategies: Vec<BacktestStrategyOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoldoutBacktestPairDetail {
+    pub holdout: BacktestRunDetail,
+    pub upstream: BacktestCompareItem,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpstreamReplaySource {
+    pub run: BacktestRunSummary,
+    pub persisted_request: Option<BacktestTaskRequest>,
 }
