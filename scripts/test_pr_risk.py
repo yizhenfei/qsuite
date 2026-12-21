@@ -201,6 +201,65 @@ class PrRiskGateTest(unittest.TestCase):
             self.assertIn("`protocol-contract`", text)
             self.assertIn("qworker", text)
 
+    def test_trusted_copy_outside_repo_resolves_cwd_repo_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            trusted_dir = base / "trusted"
+            trusted_dir.mkdir()
+            trusted_script = trusted_dir / "check-pr-risk.py"
+            trusted_script.write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+
+            fake_repo = base / "repo"
+            fake_repo.mkdir()
+            (fake_repo / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+
+            files_path = base / "files.txt"
+            files_path.write_text("crates/qsuite-jobs/src/store.rs\n", encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(trusted_script),
+                    "--mode",
+                    "classify",
+                    "--files-file",
+                    str(files_path),
+                ],
+                cwd=fake_repo,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertIn("schema-migration", payload["domains"])
+
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import importlib.util, pathlib, sys; "
+                        "p = pathlib.Path(sys.argv[1]); "
+                        "spec = importlib.util.spec_from_file_location('cpr', p); "
+                        "m = importlib.util.module_from_spec(spec); "
+                        "spec.loader.exec_module(m); "
+                        "print(m.resolve_repo_root()); "
+                        "print(m.resolve_repo_root(pathlib.Path(sys.argv[2])))"
+                    ),
+                    str(trusted_script),
+                    str(base),
+                ],
+                cwd=fake_repo,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            lines = probe.stdout.strip().splitlines()
+            self.assertEqual(Path(lines[0]).resolve(), fake_repo.resolve())
+            self.assertEqual(Path(lines[1]).resolve(), base.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
