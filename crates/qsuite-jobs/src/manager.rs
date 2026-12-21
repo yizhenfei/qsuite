@@ -30,7 +30,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{
-    sync::{Notify, watch},
+    sync::{Notify, broadcast, watch},
     task::JoinSet,
     time::{Instant, sleep, sleep_until},
 };
@@ -140,8 +140,7 @@ struct Inner {
     strategy_compiler: qsuite_strategy_compiler::StrategyCompiler,
     combine_changed: Notify,
     seed_shutdown: watch::Sender<bool>,
-    retry_seq: std::sync::atomic::AtomicU64,
-    retry_signal: watch::Sender<(i64, u64)>,
+    retry_signal: broadcast::Sender<i64>,
     sync_lock: Mutex<()>,
     codex_probe_cache: Mutex<HashMap<String, (std::time::Instant, CodexLoginProbe)>>,
     market_data: DataStore,
@@ -512,8 +511,7 @@ impl JobManager {
                 bt_changes: watch::channel(()).0,
                 combine_changed: Notify::new(),
                 seed_shutdown: watch::channel(false).0,
-                retry_seq: std::sync::atomic::AtomicU64::new(0),
-                retry_signal: watch::channel((0, 0)).0,
+                retry_signal: broadcast::channel(256).0,
                 sync_lock: Mutex::new(()),
                 market_data,
                 calendar: Mutex::new(CalendarCache::default()),
@@ -1324,13 +1322,12 @@ impl JobManager {
             return self.store().get_job(new.task_id);
         }
         let job = self.store().request_retry(id)?;
-        let seq = self
-            .inner
-            .retry_seq
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        self.inner.retry_signal.send_replace((id, seq));
+        self.notify_retry(id);
         Ok(job)
+    }
+
+    pub(super) fn notify_retry(&self, task_id: i64) {
+        let _ = self.inner.retry_signal.send(task_id);
     }
 
     pub fn update_job_cost_policy(&self, id: i64, policy: CostPolicy) -> Result<Job> {
@@ -1503,14 +1500,16 @@ impl JobManager {
             let mut retry_rx = self.inner.retry_signal.subscribe();
             let failures = {
                 let message = message.clone();
-                self.blocking(move |manager| manager.store().record_failure(id, &message))
-                    .await?
+                let run_epoch = ctx.task.run_epoch;
+                self.blocking(move |manager| {
+                    manager.store().record_failure(id, run_epoch, &message)
+                })
+                .await?
             };
             let delays = &self.inner.cfg.retry_backoff_secs;
             let delay = delays[failures.saturating_sub(1).min((delays.len() - 1) as u64) as usize];
             log.write(format!("[qsuited] {message}; retrying in {delay}s\n"))
                 .await?;
-            ctx.set_wait_reason(Some(qsuite_storage::tasks::WaitReason::Backoff))?;
             tokio::select! {
                 _ = sleep(Duration::from_secs(delay)) => {}
                 _ = wait_retry(id, &mut retry_rx) => {
@@ -1520,18 +1519,17 @@ impl JobManager {
                 _ = shutdown_requested(&mut shutdown) => {}
                 _ = control_requested(&mut signal) => {}
             }
-            ctx.set_wait_reason(None)?;
+            ctx.set_wait_reason_async(None).await?;
         }
     }
 }
 
-async fn wait_retry(id: i64, rx: &mut watch::Receiver<(i64, u64)>) {
+async fn wait_retry(id: i64, rx: &mut broadcast::Receiver<i64>) {
     loop {
-        if rx.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-        if rx.borrow().0 == id {
-            return;
+        match rx.recv().await {
+            Ok(target_id) if target_id == id => return,
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
         }
     }
 }

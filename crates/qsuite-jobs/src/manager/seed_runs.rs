@@ -182,9 +182,7 @@ impl JobManager {
             })?;
             if outcome.is_none() {
                 let row = store.get_study_seed_run(run_id)?;
-                m.inner
-                    .retry_signal
-                    .send_modify(|p| *p = (run_id, p.1.wrapping_add(1)));
+                m.notify_retry(run_id);
                 return Ok(row);
             }
             let (new, _) = m.retry_for_actor_with_snapshot(
