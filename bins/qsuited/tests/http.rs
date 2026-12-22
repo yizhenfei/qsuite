@@ -5940,6 +5940,15 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
             holdings_attribution: None,
         }
     };
+    fstore
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='running' WHERE task_id IN (?1, ?2) AND status='queued'",
+                rusqlite::params![t0.id, t1.id],
+            )?;
+            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+        })
+        .unwrap();
     bt_store
         .save_and_complete_backtest_task(t0.id, "p0", make_run(0.10, 1.0))
         .unwrap();
