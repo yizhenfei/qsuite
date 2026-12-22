@@ -9,8 +9,8 @@ use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuild
 use qsuite_core::{
     CALENDAR_START_DATE, DailyBasic, EtfNav, Express, FinancialReport, Forecast, FundShare,
     FutureContract, FutureDailyBar, FutureDominant, HolderNumber, HolderTrade, IndexWeight,
-    MarginTrading, MoneyFlow, PledgeStat, Repurchase, SecurityInfo, ShareCapital, ShareFloat,
-    TradeDate, TradingCalendar,
+    IntradayAggDaily, MarginTrading, MinuteBar, MoneyFlow, PledgeStat, Repurchase, SecurityInfo,
+    ShareCapital, ShareFloat, TradeDate, TradingCalendar,
 };
 use qsuite_storage::{StorageError, fs::atomic_write_bytes};
 
@@ -29,12 +29,16 @@ use crate::index::*;
 use crate::index_info::*;
 use crate::industry::*;
 use crate::manifest::{
-    CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, PartitionedTableManifest, TableEntry,
-    hash_and_size_file, immutable_rel_path, manifest_id_of_bytes, normalize_manifest_id,
+    CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, MonthPartition,
+    MonthlyPartitionedTableManifest, PartitionedTableManifest, TableEntry, hash_and_size_file,
+    immutable_rel_path, manifest_id_of_bytes, normalize_manifest_id,
 };
 use crate::market_gc::{
     archive_previous_manifest, optional_metadata, resolve_local_manifest_bytes,
     validate_publish_references,
+};
+use crate::minute_bar::{
+    MINUTE_BAR_TABLE_STEM, read_minute_bar_parquet, visit_minute_bar_batches, visit_minute_bar_days,
 };
 use crate::{
     express::*, forecast::*, holder_number::*, holder_trade::*, index_weight::*,
@@ -616,7 +620,7 @@ impl DataStore {
         Ok(calendar)
     }
 
-    fn read_calendar_from_manifest(
+    pub(crate) fn read_calendar_from_manifest(
         &self,
         manifest: &Manifest,
     ) -> Result<TradingCalendar, StoreError> {
@@ -714,7 +718,7 @@ impl DataStore {
         self.read_security_from_manifest(&manifest)
     }
 
-    fn read_security_from_manifest(
+    pub(crate) fn read_security_from_manifest(
         &self,
         manifest: &Manifest,
     ) -> Result<Vec<SecurityInfo>, StoreError> {
@@ -786,7 +790,10 @@ impl DataStore {
         calendar: &TradingCalendar,
         securities: &[SecurityInfo],
     ) -> Result<(), StoreError> {
-        if !manifest.tables.has_tushare_tables() {
+        if !manifest.tables.has_tushare_tables()
+            && manifest.tables.minute_bar.is_none()
+            && manifest.tables.intraday_agg_daily.is_none()
+        {
             return Ok(());
         }
         let tables = &manifest.tables;
@@ -823,6 +830,24 @@ impl DataStore {
                 options,
             )?;
         }
+        if let Some(table) = &tables.intraday_agg_daily {
+            validate_partitioned_snapshot::<IntradayAggDaily>(
+                &self.root,
+                table,
+                refs,
+                calendar.last(),
+                options,
+            )?;
+        }
+        if let Some(table) = &tables.minute_bar {
+            crate::minute_bar::validate_minute_bar_snapshot(
+                &self.root,
+                table,
+                refs,
+                calendar.last(),
+                options,
+            )?;
+        }
         if let Some(entry) = &tables.financial_report {
             let path = self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
             let rows = read_financial_report_parquet(&path)?;
@@ -852,7 +877,10 @@ impl DataStore {
             )?;
         }
         self.validate_retained_share_capital(&manifest, rows, manifest.latest_trade_date()?)?;
-        if manifest.tables.has_tushare_tables() {
+        if manifest.tables.has_tushare_tables()
+            || manifest.tables.minute_bar.is_some()
+            || manifest.tables.intraday_agg_daily.is_some()
+        {
             self.validate_retained_tushare(
                 &manifest,
                 &self.read_calendar_from_manifest(&manifest)?,
@@ -948,6 +976,159 @@ impl DataStore {
         publish_money_flow,
         visit_money_flow_columns
     );
+    partitioned_table_methods!(
+        intraday_agg_daily,
+        IntradayAggDaily,
+        read_intraday_agg_daily_year,
+        read_intraday_agg_daily_range,
+        stage_intraday_agg_daily,
+        publish_intraday_agg_daily,
+        visit_intraday_agg_daily_columns
+    );
+
+    pub fn read_minute_bar_month(
+        &self,
+        year: i32,
+        month: u8,
+    ) -> Result<Vec<MinuteBar>, StoreError> {
+        let manifest = self.read_manifest()?;
+        let table = manifest
+            .tables
+            .minute_bar
+            .as_ref()
+            .ok_or_else(|| missing_table(MINUTE_BAR_TABLE_STEM))?;
+        table.validate_partitions(MINUTE_BAR_TABLE_STEM)?;
+        let Some(part) = table
+            .partitions
+            .iter()
+            .find(|p| p.year == year && p.month == month)
+        else {
+            return Ok(Vec::new());
+        };
+        let path = self.ensure_and_verify_file(&part.path, part.byte_size, &part.sha256)?;
+        read_minute_bar_parquet(&path)
+    }
+
+    pub fn visit_minute_bar_range(
+        &self,
+        start: TradeDate,
+        end: TradeDate,
+        columns: Option<&[&str]>,
+        mut visitor: impl FnMut(&RecordBatch) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let manifest = self.read_manifest()?;
+        let table = manifest
+            .tables
+            .minute_bar
+            .as_ref()
+            .ok_or_else(|| missing_table(MINUTE_BAR_TABLE_STEM))?;
+        table.validate_partitions(MINUTE_BAR_TABLE_STEM)?;
+        let start_ym = (start.year(), start.month());
+        let end_ym = (end.year(), end.month());
+        for part in table
+            .partitions
+            .iter()
+            .filter(|p| (start_ym..=end_ym).contains(&(p.year, p.month)))
+        {
+            let path = self.ensure_and_verify_file(&part.path, part.byte_size, &part.sha256)?;
+            let count = visit_minute_bar_batches(&path, columns, &mut visitor)?;
+            if count != part.row_count {
+                return Err(StoreError::InvariantViolation(format!(
+                    "minute_bar {} row_count expected {}, found {count}",
+                    part.path, part.row_count
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn visit_minute_bar_days_in_year(
+        &self,
+        year: i32,
+        mut visitor: impl FnMut(
+            qsuite_core::SecurityId,
+            TradeDate,
+            &[MinuteBar],
+        ) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let manifest = self.read_manifest()?;
+        let table = manifest
+            .tables
+            .minute_bar
+            .as_ref()
+            .ok_or_else(|| missing_table(MINUTE_BAR_TABLE_STEM))?;
+        table.validate_partitions(MINUTE_BAR_TABLE_STEM)?;
+        for part in table.partitions.iter().filter(|p| p.year == year) {
+            let path = self.ensure_and_verify_file(&part.path, part.byte_size, &part.sha256)?;
+            let count = visit_minute_bar_days(&path, &mut visitor)?;
+            if count != part.row_count {
+                return Err(StoreError::InvariantViolation(format!(
+                    "minute_bar {} row_count expected {}, found {count}",
+                    part.path, part.row_count
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stage_minute_bar_partition(
+        session: &mut PublishSession<'_>,
+        year: i32,
+        month: u8,
+        writer: impl FnOnce(&Path) -> Result<u64, StoreError>,
+    ) -> Result<MonthPartition, StoreError> {
+        let mut count = 0_u64;
+        let entry = session.stage_file(
+            crate::minute_bar::MINUTE_BAR_DIR,
+            &format!("{year:04}-{month:02}"),
+            0,
+            |path| {
+                count = writer(path)?;
+                Ok(())
+            },
+        )?;
+        Ok(MonthPartition {
+            year,
+            month,
+            path: entry.path,
+            row_count: count,
+            byte_size: entry.byte_size,
+            sha256: entry.sha256,
+        })
+    }
+
+    pub fn publish_minute_bar_partitions(
+        &self,
+        partitions: Vec<MonthPartition>,
+        latest_trade_date: Option<TradeDate>,
+    ) -> Result<Manifest, StoreError> {
+        let session = self.begin_publish()?;
+        let mut manifest = self.read_manifest()?;
+        Self::set_minute_bar_manifest(&mut manifest, partitions, latest_trade_date)?;
+        manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        session.commit(manifest)
+    }
+
+    pub fn set_minute_bar_manifest(
+        manifest: &mut Manifest,
+        partitions: Vec<MonthPartition>,
+        latest_trade_date: Option<TradeDate>,
+    ) -> Result<(), StoreError> {
+        let row_count = partitions
+            .iter()
+            .try_fold(0_u64, |sum, p| sum.checked_add(p.row_count))
+            .ok_or_else(|| {
+                StoreError::InvariantViolation("minute_bar row_count overflow".into())
+            })?;
+        let table = MonthlyPartitionedTableManifest {
+            row_count,
+            partitions,
+            latest_trade_date: latest_trade_date.map(|d| d.to_string()),
+        };
+        table.validate_partitions(MINUTE_BAR_TABLE_STEM)?;
+        manifest.tables.minute_bar = Some(table);
+        Ok(())
+    }
 
     referenced_table_methods!(
         forecast,

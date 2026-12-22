@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -17,10 +18,42 @@ fn invalid(detail: impl Into<String>) -> IngestError {
 pub const BAOSTOCK_HOST: &str = "public-api.baostock.com";
 pub const BAOSTOCK_PORT: u16 = 10030;
 pub const BAOSTOCK_START_DATE: &str = "2006-01-02";
-pub const BAOSTOCK_MIN_INTERVAL_MS: u64 = 25;
+pub const BAOSTOCK_MIN_INTERVAL_MS: u64 = 200;
+pub const BAOSTOCK_MIN_INTERVAL_ENV: &str = "QSUITE_BAOSTOCK_MIN_INTERVAL_MS";
 const END: &str = "<![CDATA[]]>\n";
 const TIMEOUT: Duration = Duration::from_secs(8);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(4);
+
+static GLOBAL_BAOSTOCK_PACER: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+pub fn resolved_baostock_min_interval_ms() -> u64 {
+    std::env::var(BAOSTOCK_MIN_INTERVAL_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(BAOSTOCK_MIN_INTERVAL_MS)
+}
+
+pub fn is_baostock_blacklisted(err: &IngestError) -> bool {
+    let text = err.to_string();
+    text.contains("10001011")
+        || text.contains("黑名单")
+        || text.to_ascii_lowercase().contains("blacklist")
+}
+
+fn pace_global_baostock_request(min_interval: Duration) {
+    if min_interval.is_zero() {
+        return;
+    }
+    let pacer = GLOBAL_BAOSTOCK_PACER.get_or_init(|| Mutex::new(None));
+    let mut last = pacer.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = *last {
+        let wait = min_interval.saturating_sub(prev.elapsed());
+        if !wait.is_zero() {
+            thread::sleep(wait);
+        }
+    }
+    *last = Some(Instant::now());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BaoStockIndexKind {
@@ -131,6 +164,26 @@ pub struct BaoStockDailyBar {
     pub is_st: bool,
 }
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BaoStockMinuteBar {
+    #[serde(with = "display_field")]
+    pub security_id: SecurityId,
+    #[serde(with = "display_field")]
+    pub trade_date: TradeDate,
+    /// Local market wall-clock label as `HHMM` (e.g. `935..=1500`).
+    pub bar_time: i32,
+    #[serde(with = "display_field")]
+    pub open: Decimal,
+    #[serde(with = "display_field")]
+    pub high: Decimal,
+    #[serde(with = "display_field")]
+    pub low: Decimal,
+    #[serde(with = "display_field")]
+    pub close: Decimal,
+    pub volume: i64,
+    #[serde(with = "display_field")]
+    pub amount: Decimal,
+}
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BaoStockDividendRow {
     #[serde(with = "display_field")]
     pub security_id: SecurityId,
@@ -226,6 +279,14 @@ pub trait BaoStockTransport: Send {
     ) -> Result<Vec<BaoStockDailyBar>, IngestError> {
         Err(invalid("unsupported query_daily_k"))
     }
+    fn query_5m_k(
+        &mut self,
+        _code: SecurityId,
+        _start: TradeDate,
+        _end: TradeDate,
+    ) -> Result<Vec<BaoStockMinuteBar>, IngestError> {
+        Err(invalid("unsupported query_5m_k"))
+    }
     fn query_hs300(&mut self, date: TradeDate) -> Result<BaoStockSnapshot, IngestError>;
     fn query_index_stocks(
         &mut self,
@@ -276,7 +337,14 @@ fn parse_header(header: &[u8]) -> Result<(&str, usize), IngestError> {
 
 fn classify_baostock_error(fields: &[&str]) -> IngestError {
     let code = fields[0];
-    let detail = format!("BaoStock {code}: {}", fields.get(1).copied().unwrap_or(""));
+    let msg = fields.get(1).copied().unwrap_or("");
+    let detail = format!("BaoStock {code}: {msg}");
+    if code == "10001011"
+        || msg.contains("黑名单")
+        || msg.to_ascii_lowercase().contains("blacklist")
+    {
+        return invalid(detail);
+    }
     if code.starts_with("10001") || code.starts_with("10002") {
         io::Error::new(io::ErrorKind::ConnectionReset, detail).into()
     } else {
@@ -372,7 +440,7 @@ pub struct TcpBaoStockClient {
     stream: Box<dyn ReadWrite>,
     reconnect: Option<ReconnectFn>,
     connected: bool,
-    last_query: Option<Instant>,
+    use_global_pacer: bool,
 }
 fn exchange(stream: &mut dyn ReadWrite, kind: &str, body: &str) -> Result<Vec<u8>, IngestError> {
     stream.write_all(baostock_request(kind, body).as_bytes())?;
@@ -512,6 +580,7 @@ impl Write for ClosedStream {
 }
 impl TcpBaoStockClient {
     fn login() -> Result<TcpStream, IngestError> {
+        pace_global_baostock_request(Duration::from_millis(resolved_baostock_min_interval_ms()));
         let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, BAOSTOCK_HOST);
         for addr in (BAOSTOCK_HOST, BAOSTOCK_PORT).to_socket_addrs()? {
             match TcpStream::connect_timeout(&addr, LOGIN_TIMEOUT) {
@@ -538,7 +607,7 @@ impl TcpBaoStockClient {
             stream: Box::new(stream),
             reconnect: None,
             connected: true,
-            last_query: None,
+            use_global_pacer: false,
         }
     }
     /// Wraps an authenticated stream with a factory used to reconnect after wire errors.
@@ -551,7 +620,7 @@ impl TcpBaoStockClient {
             stream: Box::new(stream),
             reconnect: Some(Box::new(move || Ok(Box::new(reconnect()?)))),
             connected: true,
-            last_query: None,
+            use_global_pacer: false,
         }
     }
     pub fn connect_default() -> Result<Self, IngestError> {
@@ -559,7 +628,7 @@ impl TcpBaoStockClient {
             stream: Box::new(retry(2, Self::login)?),
             reconnect: Some(Box::new(|| Ok(Box::new(Self::login()?)))),
             connected: true,
-            last_query: None,
+            use_global_pacer: true,
         })
     }
     fn call<T>(
@@ -575,14 +644,12 @@ impl TcpBaoStockClient {
             {
                 self.stream = reconnect()?;
                 self.connected = true;
-                self.last_query = None;
             }
-            if let Some(last) = self.last_query {
-                thread::sleep(
-                    Duration::from_millis(BAOSTOCK_MIN_INTERVAL_MS).saturating_sub(last.elapsed()),
-                );
+            if self.use_global_pacer {
+                pace_global_baostock_request(Duration::from_millis(
+                    resolved_baostock_min_interval_ms(),
+                ));
             }
-            self.last_query = Some(Instant::now());
             let result = exchange(&mut *self.stream, req, body).and_then(|bytes| decode(&bytes));
             if matches!(result, Err(IngestError::Io(_))) && self.reconnect.is_some() {
                 // Close broken sockets immediately so expired sessions or unread bytes never leak across calls.
@@ -625,6 +692,22 @@ impl BaoStockTransport for TcpBaoStockClient {
             ("95", "96", "query_history_k_data_plus", 2000),
             &args,
             |r, _| parse_daily_row(code, r),
+        )
+    }
+    fn query_5m_k(
+        &mut self,
+        code: SecurityId,
+        start: TradeDate,
+        end: TradeDate,
+    ) -> Result<Vec<BaoStockMinuteBar>, IngestError> {
+        let args = format!(
+            "{}\x01date,time,code,open,high,low,close,volume,amount,adjustflag\x01{start}\x01{end}\x015\x013",
+            bs_code(code)
+        );
+        self.pages(
+            ("95", "96", "query_history_k_data_plus", 2000),
+            &args,
+            |r, _| parse_5m_row(code, r),
         )
     }
     fn query_dividend(
@@ -711,6 +794,60 @@ pub(crate) fn bs_code(id: SecurityId) -> String {
         .map(|(a, b)| (a.to_owned(), b.to_lowercase()))
         .unwrap();
     format!("{ex}.{code}")
+}
+fn parse_5m_row(code: SecurityId, r: &[String]) -> Result<Option<BaoStockMinuteBar>, IngestError> {
+    let [
+        date,
+        time,
+        symbol,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        amount,
+        _adj,
+    ] = r
+    else {
+        return Err(invalid(format!("invalid 5m row len {}", r.len())));
+    };
+    if symbol != &bs_code(code) {
+        return Err(invalid(format!("5m security mismatch: {symbol}")));
+    }
+    if time.len() < 12 {
+        return Err(invalid(format!("invalid 5m timestamp: {time}")));
+    }
+    let hh: i32 = time[8..10]
+        .parse()
+        .map_err(|_| invalid(format!("invalid 5m hour: {time}")))?;
+    let mm: i32 = time[10..12]
+        .parse()
+        .map_err(|_| invalid(format!("invalid 5m minute: {time}")))?;
+    let dec = |raw: &str| -> Result<Decimal, IngestError> {
+        if raw.is_empty() {
+            Ok(Decimal::ZERO)
+        } else {
+            Ok(parse_decimal_exact(raw)?)
+        }
+    };
+    let vol = if volume.is_empty() {
+        0_i64
+    } else {
+        volume
+            .parse::<i64>()
+            .map_err(|_| invalid(format!("invalid 5m volume: {volume}")))?
+    };
+    Ok(Some(BaoStockMinuteBar {
+        security_id: code,
+        trade_date: date.parse()?,
+        bar_time: hh * 100 + mm,
+        open: dec(open)?,
+        high: dec(high)?,
+        low: dec(low)?,
+        close: dec(close)?,
+        volume: vol,
+        amount: dec(amount)?,
+    }))
 }
 pub fn decode_baostock_frame(
     bytes: &[u8],
@@ -910,5 +1047,188 @@ mod dirty_rows {
         assert!(
             matches!(parse("1995-02-07,sz.001872,3,4,3,4,3,,,3,1,0"), Err(IngestError::Parse { source, .. }) if source == "baostock_daily")
         );
+    }
+
+    #[test]
+    fn parses_5m_row_and_rejects_bad_inputs() {
+        let id: SecurityId = "600000.SH".parse().unwrap();
+        let row: Vec<String> =
+            "2026-12-18,20261218093500000,sh.600000,10.0,10.2,9.9,10.1,12300,124230.0,3"
+                .split(',')
+                .map(str::to_owned)
+                .collect();
+        let parsed = parse_5m_row(id, &row).unwrap().unwrap();
+        assert_eq!(parsed.bar_time, 935);
+        assert_eq!(parsed.volume, 12_300);
+        assert_eq!(parsed.close, parse_decimal_exact("10.1").unwrap());
+
+        assert!(parse_5m_row(id, &row[..5]).is_err());
+        let mut wrong_code = row.clone();
+        wrong_code[2] = "sz.000001".into();
+        assert!(parse_5m_row(id, &wrong_code).is_err());
+        let mut bad_time = row;
+        bad_time[1] = "bad".into();
+        assert!(parse_5m_row(id, &bad_time).is_err());
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ErrorFrameStream {
+        frame: Vec<u8>,
+        cursor: usize,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl Read for ErrorFrameStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rem = &self.frame[self.cursor..];
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.cursor += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for ErrorFrameStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.cursor = 0;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn zlib_error_frame(kind: &str, code: &str, msg: &str) -> Vec<u8> {
+        use flate2::{Compression, write::ZlibEncoder};
+        let body = format!("{code}\x01{msg}");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(body.as_bytes()).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut frame = format!("00.9.30\x01{kind}\x01{:010}", compressed.len()).into_bytes();
+        frame.extend_from_slice(&compressed);
+        frame.extend_from_slice(END.as_bytes());
+        frame
+    }
+
+    #[test]
+    fn blacklist_error_is_non_retryable_and_never_reconnects() {
+        let err = classify_baostock_error(&["10001011", "用户被列入黑名单"]);
+        assert!(matches!(err, IngestError::Parse { ref source, .. } if source == "baostock"));
+        assert!(is_baostock_blacklisted(&err));
+
+        let msg_only = classify_baostock_error(&["99999999", "IP in BLACKLIST"]);
+        assert!(matches!(msg_only, IngestError::Parse { .. }));
+        assert!(is_baostock_blacklisted(&msg_only));
+
+        let session_err = classify_baostock_error(&["10001001", "用户未登录"]);
+        assert!(matches!(session_err, IngestError::Io(_)));
+        assert!(!is_baostock_blacklisted(&session_err));
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let reconnects = Arc::new(AtomicUsize::new(0));
+        let frame = zlib_error_frame("96", "10001011", "用户被列入黑名单");
+        let stream = ErrorFrameStream {
+            frame: frame.clone(),
+            cursor: 0,
+            requests: Arc::clone(&requests),
+        };
+        let reconnect_counter = Arc::clone(&reconnects);
+        let req_counter = Arc::clone(&requests);
+        let mut client = TcpBaoStockClient::with_reconnector(stream, move || {
+            reconnect_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(ErrorFrameStream {
+                frame: frame.clone(),
+                cursor: 0,
+                requests: Arc::clone(&req_counter),
+            })
+        });
+        let id: SecurityId = "600000.SH".parse().unwrap();
+        let d: TradeDate = "2024-01-02".parse().unwrap();
+        let call_err = client.query_daily_k(id, d, d).unwrap_err();
+        assert!(is_baostock_blacklisted(&call_err));
+        assert!(matches!(call_err, IngestError::Parse { .. }));
+        assert_eq!(reconnects.load(Ordering::SeqCst), 0);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn global_pacer_enforces_spacing_and_default_interval_is_200ms() {
+        assert_eq!(BAOSTOCK_MIN_INTERVAL_MS, 200);
+        if std::env::var_os(BAOSTOCK_MIN_INTERVAL_ENV).is_none() {
+            assert_eq!(resolved_baostock_min_interval_ms(), 200);
+        }
+        pace_global_baostock_request(Duration::ZERO);
+        let interval = Duration::from_millis(20);
+        pace_global_baostock_request(interval);
+        let start = Instant::now();
+        pace_global_baostock_request(interval);
+        assert!(start.elapsed() >= Duration::from_millis(15));
+    }
+
+    #[test]
+    fn minute_bar_serde_default_trait_and_query_5m_wire_path() {
+        struct DefaultOnlyBao;
+        impl BaoStockTransport for DefaultOnlyBao {
+            fn query_hs300(&mut self, date: TradeDate) -> Result<BaoStockSnapshot, IngestError> {
+                Ok(BaoStockSnapshot {
+                    query_date: date,
+                    update_date: None,
+                    codes: BTreeSet::new(),
+                })
+            }
+        }
+        let id: SecurityId = "600000.SH".parse().unwrap();
+        let d: TradeDate = "2026-12-18".parse().unwrap();
+        assert!(DefaultOnlyBao.query_5m_k(id, d, d).is_err());
+
+        // Empty volume/amount fields parse cleanly to 0 / ZERO.
+        let empty_row: Vec<String> =
+            "2026-12-18,20261218093500000,sh.600000,10.0,10.0,10.0,10.0,,,3"
+                .split(',')
+                .map(str::to_owned)
+                .collect();
+        let empty_bar = parse_5m_row(id, &empty_row).unwrap().unwrap();
+        assert_eq!(empty_bar.volume, 0);
+        assert_eq!(empty_bar.amount, Decimal::ZERO);
+
+        // Serde round-trip of BaoStockMinuteBar.
+        let json = serde_json::to_vec(&empty_bar).unwrap();
+        let decoded: BaoStockMinuteBar = serde_json::from_slice(&json).unwrap();
+        assert_eq!(decoded, empty_bar);
+
+        // Valid zlib-compressed "96" response for query_5m_k.
+        use flate2::{Compression, write::ZlibEncoder};
+        let records = serde_json::json!({
+            "record": [["2026-12-18", "20261218093500000", "sh.600000", "10.0", "10.2", "9.9", "10.1", "12300", "124230.0", "3"]]
+        })
+        .to_string();
+        let body = format!(
+            "0\x01success\x0196\x01100\x011\x012000\x01{records}\x01date,time,code,open,high,low,close,volume,amount,adjustflag"
+        );
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(body.as_bytes()).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut frame = format!("00.9.30\x0196\x01{:010}", compressed.len()).into_bytes();
+        frame.extend_from_slice(&compressed);
+        frame.extend_from_slice(END.as_bytes());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut client = TcpBaoStockClient::from_authenticated_stream(ErrorFrameStream {
+            frame,
+            cursor: 0,
+            requests: Arc::clone(&requests),
+        });
+        let bars = client.query_5m_k(id, d, d).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].bar_time, 935);
+        assert_eq!(bars[0].volume, 12_300);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 }

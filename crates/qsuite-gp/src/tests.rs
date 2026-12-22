@@ -295,6 +295,20 @@ output = "-cs_rank(ts_decay_linear(spread, 10))"
     }
 
     #[test]
+    fn intraday_field_group_produces_panel_number_fields() {
+        let mut cfg = GpMineConfig::default();
+        cfg.space.field_groups = vec![GpFieldGroup::Intraday];
+        let grammar = GpGrammar::new(MarketDomain::CnA, &cfg.space).unwrap();
+        assert_eq!(grammar.all_fields.len(), 16);
+        assert!(
+            grammar
+                .all_fields
+                .iter()
+                .all(|f| f.as_str().starts_with("id_"))
+        );
+    }
+
+    #[test]
     fn seed_crossover_preserves_ancestors() {
         let mut cfg = GpMineConfig::default();
         cfg.space.field_groups = vec![GpFieldGroup::PriceVolume];

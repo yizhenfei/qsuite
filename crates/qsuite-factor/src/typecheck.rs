@@ -153,9 +153,11 @@ impl BuiltinField {
             | FinGrossMargin | EvtForecastPchg | EvtExpressRoe | EvtFloatRatio30d
             | EvtFloatRatio90d | EvtHolderNetRatio60d | EvtPledgeRatio | EvtHolderNum
             | EvtHolderNumChg | TakerBuyRatio | TradeCount | PerpBasis | FundingRate
-            | TopLsPosRatio | TopLsAccRatio | GlobalLsAccRatio | TakerLsVolRatio => {
-                ValueType::Number
-            }
+            | TopLsPosRatio | TopLsAccRatio | GlobalLsAccRatio | TakerLsVolRatio
+            | IdRetFirst30m | IdRetLast30m | IdVolShareFirst30m | IdVolShareLast30m | IdVol
+            | IdSkew | IdKurt | IdDownVolShare | IdCorrCloseVol | IdCorrRetVol
+            | IdCorrRetVolLag1 | IdSmartVwapRatio | IdSmartQVwapRatio | IdUpVolShare | IdAmihud
+            | IdPathEfficiency => ValueType::Number,
             AdjVolume | ShortVolume | ShortSellVolume | ShortRepayVolume | MfNetVol
             | MfMainNetVol | EtfShare | TakerBuyVol | NetTakerVol | SpotVolume | OpenInterest => {
                 ValueType::AdjVolume
@@ -627,6 +629,7 @@ enum Group {
     CapValuation,
     Fundamental,
     FlowMargin,
+    Intraday,
     Event,
     Etf,
     CryptoOrderflow,
@@ -643,6 +646,7 @@ impl Group {
             Self::CapValuation => "cap_valuation",
             Self::Fundamental => "fundamental",
             Self::FlowMargin => "flow_margin",
+            Self::Intraday => "intraday",
             Self::Event => "event",
             Self::Etf => "etf",
             Self::CryptoOrderflow => "crypto_orderflow",
@@ -669,6 +673,7 @@ impl Group {
             _ => match field.dataset() {
                 Some(Dataset::FinancialReport) => Self::Fundamental,
                 Some(Dataset::MarginTrading | Dataset::MoneyFlow) => Self::FlowMargin,
+                Some(Dataset::IntradayAgg) => Self::Intraday,
                 Some(
                     Dataset::Forecast
                     | Dataset::Express

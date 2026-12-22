@@ -840,9 +840,49 @@ fn baostock_app_error_is_non_retryable_parse_error() {
 }
 
 #[test]
+fn scheduler_cancels_immediately_on_baostock_blacklist() {
+    let cfg = BatchConfig {
+        workers: 1,
+        source_limits: BTreeMap::from([(BAOSTOCK_HOST.into(), 1)]),
+        source_intervals: BTreeMap::new(),
+        max_retries: 2,
+    };
+    let tasks = vec![
+        BatchTask {
+            source: BAOSTOCK_HOST.into(),
+            key: "s0".into(),
+            payload: (),
+        },
+        BatchTask {
+            source: BAOSTOCK_HOST.into(),
+            key: "s1".into(),
+            payload: (),
+        },
+    ];
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let out = run_batch(&cfg, tasks, Arc::clone(&cancel), |_| {
+        attempts.fetch_add(1, Ordering::SeqCst);
+        Err(IngestError::Parse {
+            source: "baostock".into(),
+            detail: "BaoStock 10001011: 用户被列入黑名单".into(),
+        })
+    });
+    assert!(out.cancelled);
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(out.failed.len(), 1);
+    assert!(out.failed[0].detail.contains("10001011"));
+}
+
+#[test]
 fn baostock_concurrency_and_scheduler_waits_for_saturated_source() {
-    assert_eq!(BAOSTOCK_MAX_CONCURRENCY, 5);
-    assert_eq!(BatchConfig::default().source_limits[BAOSTOCK_HOST], 5);
+    assert_eq!(BAOSTOCK_MAX_CONCURRENCY, 2);
+    assert_eq!(BatchConfig::default().source_limits[BAOSTOCK_HOST], 2);
+    assert_eq!(
+        BatchConfig::default().source_intervals[BAOSTOCK_HOST],
+        Duration::from_millis(resolved_baostock_min_interval_ms())
+    );
 
     let mut cfg = BatchConfig {
         workers: 4,

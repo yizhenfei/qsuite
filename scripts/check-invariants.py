@@ -90,6 +90,22 @@ JQ_UNSUPPORTED_FIELDS: dict[str, str] = {
     "top_ls_acc_ratio": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
     "global_ls_acc_ratio": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
     "taker_ls_vol_ratio": "Crypto-market exclusive builtin field with no JoinQuant A-share equivalent; reconciled via tools/crypto_reconcile/.",
+    "id_ret_first30m": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_ret_last30m": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_vol_share_first30m": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_vol_share_last30m": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_vol": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_skew": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_kurt": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_down_vol_share": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_corr_close_vol": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_corr_ret_vol": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_corr_ret_vol_lag1": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_smart_vwap_ratio": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_smart_q_vwap_ratio": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_up_vol_share": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_amihud": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
+    "id_path_efficiency": "Intraday-aggregated daily feature derived from local canonical minute_bar; not part of JoinQuant daily reconciliation.",
 }
 JQ_UNSUPPORTED_OPS: dict[str, str] = {}
 
@@ -126,6 +142,10 @@ FLOAT_ALLOWLIST_IN_FIXED_POINT_DIRS: dict[str, str] = {
     ),
     "crates/qsuite-backtest-store/src/store/runs.rs": (
         "Post-trade phase-group summary statistics (mean/stddev/spread of CAGR/Sharpe/MaxDD/Calmar); "
+        "does not touch quote storage, order matching, or cash ledger"
+    ),
+    "crates/qsuite-ingest/src/intraday/aggregate.rs": (
+        "Dimensionless intraday statistical aggregates only; "
         "does not touch quote storage, order matching, or cash ledger"
     ),
 }

@@ -62,7 +62,7 @@ impl Drop for SourcePermit<'_> {
         self.0.wake.notify_all()
     }
 }
-pub const BAOSTOCK_MAX_CONCURRENCY: usize = 5;
+pub const BAOSTOCK_MAX_CONCURRENCY: usize = 2;
 #[derive(Debug, Clone)]
 pub struct BatchConfig {
     pub workers: usize,
@@ -92,7 +92,10 @@ impl Default for BatchConfig {
                 (crate::SOHU_HOST, crate::SOHU_MIN_INTERVAL_MS),
                 (crate::SINA_VIP_HOST, crate::SINA_MIN_INTERVAL_MS),
                 (crate::SINA_KLC_HOST, crate::SINA_KLC_MIN_INTERVAL_MS),
-                (crate::BAOSTOCK_HOST, 0),
+                (
+                    crate::BAOSTOCK_HOST,
+                    crate::resolved_baostock_min_interval_ms(),
+                ),
             ]
             .into_iter()
             .map(|(host, ms)| (host.into(), Duration::from_millis(ms)))
@@ -343,6 +346,11 @@ pub(super) fn run_batch_cached_with_progress<T: Send>(
                         match result {
                             Ok(r) => {
                                 final_result = Some(Ok(r));
+                                break;
+                            }
+                            Err(e) if crate::is_baostock_blacklisted(&e) => {
+                                cancel.store(true, Ordering::Release);
+                                final_result = Some(Err(e.to_string()));
                                 break;
                             }
                             Err(_) if n < config.max_retries => continue,

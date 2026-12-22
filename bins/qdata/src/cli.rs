@@ -24,6 +24,8 @@ pub enum Dataset {
     Events,
     FundShare,
     Futures,
+    MinuteBar,
+    IntradayAgg,
 }
 
 impl Dataset {
@@ -45,6 +47,8 @@ impl Dataset {
             Self::Events => "events",
             Self::FundShare => "fund-share",
             Self::Futures => "futures",
+            Self::MinuteBar => "minute-bar",
+            Self::IntradayAgg => "intraday-agg",
         }
     }
 }

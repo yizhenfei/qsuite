@@ -405,6 +405,20 @@ macro_rules! dataset_column {
         qsuite_core::from_scaled_i64($array.value($index), qsuite_core::RATIO_SCALE)
             .map_err(crate::StoreError::from)
     };
+    (field opt_float, $name:expr) => {
+        arrow_schema::Field::new($name, arrow_schema::DataType::Float64, true)
+    };
+    (column opt_float, $batch:expr, $name:expr) => {
+        crate::security_info::column::<arrow_array::Float64Array>($batch, $name)
+    };
+    (write opt_float, $values:expr) => {
+        Ok::<arrow_array::ArrayRef, crate::StoreError>(std::sync::Arc::new(
+            arrow_array::Float64Array::from_iter($values),
+        ))
+    };
+    (value opt_float, $array:expr, $index:expr) => {
+        Ok::<_, crate::StoreError>(crate::security_info::optional($array, $index))
+    };
 }
 
 pub(crate) use {dataset_codec, dataset_column};

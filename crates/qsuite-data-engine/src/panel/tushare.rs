@@ -1,7 +1,9 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp_const)]
 
 use super::{BoolVal, Buffers, MarketPanel, TradingDayRows};
-use arrow_array::{Array, Date32Array, Decimal64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, Date32Array, Decimal64Array, Float64Array, Int64Array, RecordBatch, StringArray,
+};
 use qsuite_core::{
     Decimal, FinancialReport, SecurityId, SecurityInfo, SecurityType, TradeDate, TradeStatus,
 };
@@ -69,6 +71,7 @@ pub(crate) fn load_tushare_columns(
             (2005, 1, 1),
         ),
         (Dataset::FundShare, FUND_SHARE_TABLE_STEM, (2010, 1, 4)),
+        (Dataset::IntradayAgg, "intraday_agg_daily", (2010, 1, 4)),
     ] {
         let mut fields: Vec<_> = columns
             .numeric
@@ -97,7 +100,8 @@ pub(crate) fn load_tushare_columns(
             Dataset::DailyBasic
             | Dataset::MarginTrading
             | Dataset::MoneyFlow
-            | Dataset::FundShare => {
+            | Dataset::FundShare
+            | Dataset::IntradayAgg => {
                 load_daily(store, panel, &mut fields, dataset, name, start..=end)?;
             }
             Dataset::FinancialReport => {
@@ -218,6 +222,9 @@ fn load_daily(
         Dataset::MarginTrading => store.visit_margin_trading_columns(start, end, &requested, visit),
         Dataset::MoneyFlow => store.visit_money_flow_columns(start, end, &requested, visit),
         Dataset::FundShare => store.visit_fund_share_columns(start, end, &requested, visit),
+        Dataset::IntradayAgg => {
+            store.visit_intraday_agg_daily_columns(start, end, &requested, visit)
+        }
         _ => unreachable!(),
     };
     if let Some(error) = batch_error {
@@ -244,6 +251,7 @@ fn column<'a, T: Array + 'static>(
 
 enum BatchValue<'a> {
     Decimal(&'a Decimal64Array, f64),
+    Float64(&'a Float64Array),
     FreeCap(&'a Int64Array),
     AdjustedVolume(&'a Int64Array),
     MainAmount([&'a Decimal64Array; 4], f64),
@@ -286,6 +294,9 @@ impl<'a> BatchValue<'a> {
                 Self::MainAmount(arrays, 10_f64.powi(i32::from(scale)))
             }
             MfMainNetVol => Self::MainVolume(main_columns(batch, MAIN_VOLUMES)?),
+            _ if field.dataset() == Some(Dataset::IntradayAgg) => {
+                Self::Float64(column::<Float64Array>(batch, name)?)
+            }
             _ => {
                 let array = column::<Decimal64Array>(batch, name)?;
                 Self::Decimal(array, 10_f64.powi(i32::from(array.scale())))
@@ -296,6 +307,7 @@ impl<'a> BatchValue<'a> {
     fn value(&self, row: usize, panel: &MarketPanel, cell: usize) -> f64 {
         match self {
             Self::Decimal(array, scale) if array.is_valid(row) => array.value(row) as f64 / scale,
+            Self::Float64(array) if array.is_valid(row) => array.value(row),
             Self::FreeCap(array) if array.is_valid(row) => array.value(row) as f64,
             Self::AdjustedVolume(array) if array.is_valid(row) => {
                 array.value(row) as f64 / panel.adj_factor[cell]

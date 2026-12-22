@@ -81,6 +81,10 @@ pub struct ManifestTables {
     pub future_daily_bar: Option<PartitionedTableManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub future_dominant: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minute_bar: Option<MonthlyPartitionedTableManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intraday_agg_daily: Option<PartitionedTableManifest>,
 }
 
 /// Integrity metadata for a single-file Parquet table.
@@ -154,6 +158,66 @@ pub struct YearPartition {
     pub row_count: u64,
     pub byte_size: u64,
     pub sha256: String,
+}
+
+/// Metadata for a single calendar-month partition of `minute_bar`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonthPartition {
+    pub year: i32,
+    pub month: u8,
+    pub path: String,
+    pub row_count: u64,
+    pub byte_size: u64,
+    pub sha256: String,
+}
+
+/// Integrity metadata for month-partitioned Parquet tables (such as `minute_bar`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonthlyPartitionedTableManifest {
+    pub row_count: u64,
+    pub partitions: Vec<MonthPartition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_trade_date: Option<String>,
+}
+
+impl MonthlyPartitionedTableManifest {
+    pub fn validate_partitions(&self, table: &str) -> Result<(), StoreError> {
+        if self.partitions.iter().any(|p| !(1..=12).contains(&p.month))
+            || !self
+                .partitions
+                .iter()
+                .map(|part| (part.year, part.month))
+                .is_sorted_by(|a, b| a < b)
+            || self
+                .partitions
+                .iter()
+                .try_fold(0_u64, |sum, part| sum.checked_add(part.row_count))
+                != Some(self.row_count)
+        {
+            return Err(StoreError::InvariantViolation(format!(
+                "invalid {table} monthly partition metadata"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate_latest(
+        &self,
+        table: &str,
+        actual: Option<TradeDate>,
+    ) -> Result<(), StoreError> {
+        let expected = self
+            .latest_trade_date
+            .as_deref()
+            .map(str::parse)
+            .transpose()?;
+        if actual != expected {
+            return Err(StoreError::InvariantViolation(format!(
+                "{table} latest_trade_date {actual:?} differs from manifest {expected:?}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Manifest {
@@ -251,12 +315,21 @@ impl Manifest {
                 .future_daily_bar
                 .as_ref()
                 .map(|table| &table.partitions),
+            self.tables
+                .intraday_agg_daily
+                .as_ref()
+                .map(|table| &table.partitions),
         ]
         .into_iter()
         .flatten()
         .flatten()
         {
             files.push((part.path.as_str(), part.byte_size, part.sha256.as_str()));
+        }
+        if let Some(table) = &self.tables.minute_bar {
+            for part in &table.partitions {
+                files.push((part.path.as_str(), part.byte_size, part.sha256.as_str()));
+            }
         }
         files
     }
@@ -279,6 +352,8 @@ impl ManifestTables {
             || self.etf_nav.is_some()
             || self.corporate_action.is_some()
             || self.daily_bar.is_some()
+            || self.minute_bar.is_some()
+            || self.intraday_agg_daily.is_some()
             || self.has_non_index_tushare_tables()
     }
 

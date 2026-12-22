@@ -2378,7 +2378,8 @@ export type GpFieldGroup =
   | 'money_flow'
   | 'margin_trading'
   | 'financial_report'
-  | 'events';
+  | 'events'
+  | 'intraday';
 export type GpEliteOutcome =
   | 'val_failed'
   | 'hash_dup'

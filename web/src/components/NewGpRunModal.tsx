@@ -22,6 +22,7 @@ const fieldGroupOptions: [GpFieldGroup, string][] = [
   ['margin_trading', '两融数据'],
   ['financial_report', '财报基本面'],
   ['events', '事件特征'],
+  ['intraday', '日内量价'],
 ];
 
 const seedModeOptions: [GpSeedMode, string, string][] = [

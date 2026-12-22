@@ -42,9 +42,9 @@ pub struct CrowdedFactorEntry {
 fn dataset_family(expr_toml: &str) -> usize {
     use Dataset::*;
     let Ok(spec) = FactorSpec::parse_toml(expr_toml) else {
-        return 5;
+        return 6;
     };
-    let mut family = 5;
+    let mut family = 6;
     let mut pending: Vec<_> = spec.steps.iter().map(|step| &step.expr).collect();
     while let Some(expr) = pending.pop() {
         match &expr.kind {
@@ -55,11 +55,12 @@ fn dataset_family(expr_toml: &str) -> usize {
                             Forecast | Express | ShareFloat | HolderTrade | Repurchase | PledgeStat
                             | HolderNumber,
                         ) => return 0,
-                        Some(MarginTrading) => 1,
-                        Some(FinancialReport) => 2,
-                        Some(MoneyFlow) => 3,
-                        Some(DailyBasic | FundShare) => 4,
-                        None => 5,
+                        Some(IntradayAgg) => 1,
+                        Some(MarginTrading) => 2,
+                        Some(FinancialReport) => 3,
+                        Some(MoneyFlow) => 4,
+                        Some(DailyBasic | FundShare) => 5,
+                        None => 6,
                     },
                 );
             }
@@ -429,7 +430,7 @@ impl FactorStore {
                 reason: row.get(3)?,
             })
         })?;
-        let mut buckets: [VecDeque<_>; 6] = std::array::from_fn(|_| VecDeque::new());
+        let mut buckets: [VecDeque<_>; 7] = std::array::from_fn(|_| VecDeque::new());
         for entry in entries {
             let entry = entry?;
             buckets[dataset_family(&entry.expr_toml)].push_back(entry);

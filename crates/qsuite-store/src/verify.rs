@@ -2,7 +2,7 @@ use crate::*;
 use crate::{
     dataset_codec::{PartitionedDataset, SecurityReferences, validate_partitioned_refs},
     phase2::Phase2Table,
-    store::read_dataset_partition,
+    store::{read_dataset_partition, verify_file_integrity},
 };
 use parquet::{
     arrow::{ArrowSchemaConverter, arrow_reader::ParquetRecordBatchReaderBuilder},
@@ -50,7 +50,7 @@ fn serialize_date<S: serde::Serializer>(
     serializer.collect_str(date)
 }
 
-fn check_physical_layout(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn check_physical_layout(path: &Path) -> Result<(), StoreError> {
     let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path)?)?;
     let expected = ArrowSchemaConverter::new().convert(reader.schema())?;
     if expected.columns() != reader.parquet_schema().columns() {
@@ -178,6 +178,70 @@ impl DataStore {
         self.inspect_snapshot_with_options(manifest, VerifyOptions::default())
     }
 
+    pub fn verify_minute_bar(&self, options: VerifyOptions) -> Result<VerifyReport, StoreError> {
+        let manifest = self.read_manifest()?;
+        let table = manifest.tables.minute_bar.as_ref().ok_or_else(|| {
+            StoreError::InvariantViolation("minute_bar missing from manifest".into())
+        })?;
+        for part in &table.partitions {
+            verify_file_integrity(self.root(), &part.path, part.byte_size, &part.sha256)?;
+        }
+        let latest = manifest.latest_trade_date()?;
+        let cal = self.read_calendar_from_manifest(&manifest)?;
+        let secs = SecurityReferences::new(&self.read_security_from_manifest(&manifest)?);
+        let mut report = VerifyReport {
+            latest_trade_date: latest,
+            tables: vec![TableSummary {
+                name: MINUTE_BAR_TABLE_STEM.into(),
+                row_count: table.row_count,
+                byte_size: table.partitions.iter().map(|p| p.byte_size).sum(),
+                partitions: table.partitions.len(),
+            }],
+            issues: Vec::new(),
+        };
+        report.check(
+            MINUTE_BAR_TABLE_STEM,
+            "partitions",
+            crate::minute_bar::validate_minute_bar_snapshot(
+                self.root(),
+                table,
+                Some((&cal, &secs)),
+                latest,
+                options,
+            ),
+        );
+        report.into_checked()
+    }
+
+    pub fn verify_intraday_agg_daily(
+        &self,
+        options: VerifyOptions,
+    ) -> Result<VerifyReport, StoreError> {
+        let manifest = self.read_manifest()?;
+        let table = manifest.tables.intraday_agg_daily.as_ref().ok_or_else(|| {
+            StoreError::InvariantViolation("intraday_agg_daily missing from manifest".into())
+        })?;
+        for part in &table.partitions {
+            verify_file_integrity(self.root(), &part.path, part.byte_size, &part.sha256)?;
+        }
+        let latest = manifest.latest_trade_date()?;
+        let cal = self.read_calendar_from_manifest(&manifest)?;
+        let secs = SecurityReferences::new(&self.read_security_from_manifest(&manifest)?);
+        let mut report = VerifyReport {
+            latest_trade_date: latest,
+            tables: Vec::new(),
+            issues: Vec::new(),
+        };
+        verify_partitioned_dataset::<IntradayAggDaily>(
+            self.root(),
+            table,
+            Some((&cal, &secs)),
+            options,
+            &mut report,
+        );
+        report.into_checked()
+    }
+
     pub(crate) fn inspect_snapshot_with_options(
         &self,
         manifest: &Manifest,
@@ -261,11 +325,13 @@ impl DataStore {
                 );
             }
         }
-        let tushare_securities = securities
+        let intraday_securities = securities
             .as_deref()
-            .filter(|_| t.has_tushare_tables())
+            .filter(|_| {
+                t.has_tushare_tables() || t.minute_bar.is_some() || t.intraday_agg_daily.is_some()
+            })
             .map(SecurityReferences::new);
-        let daily_refs = cal.as_ref().zip(tushare_securities.as_ref());
+        let daily_refs = cal.as_ref().zip(intraday_securities.as_ref());
         if let Some(table) = &t.daily_basic {
             verify_partitioned_dataset::<DailyBasic>(root, table, daily_refs, options, &mut report);
         }
@@ -281,6 +347,35 @@ impl DataStore {
         if let Some(table) = &t.money_flow {
             verify_partitioned_dataset::<MoneyFlow>(root, table, daily_refs, options, &mut report);
         }
+        if let Some(table) = &t.intraday_agg_daily {
+            verify_partitioned_dataset::<IntradayAggDaily>(
+                root,
+                table,
+                daily_refs,
+                options,
+                &mut report,
+            );
+        }
+        if let Some(table) = &t.minute_bar {
+            report.tables.push(TableSummary {
+                name: MINUTE_BAR_TABLE_STEM.into(),
+                row_count: table.row_count,
+                byte_size: table.partitions.iter().map(|p| p.byte_size).sum(),
+                partitions: table.partitions.len(),
+            });
+            report.check(
+                MINUTE_BAR_TABLE_STEM,
+                "partitions",
+                crate::minute_bar::validate_minute_bar_snapshot(
+                    root,
+                    table,
+                    daily_refs,
+                    report.latest_trade_date,
+                    options,
+                ),
+            );
+        }
+        let tushare_securities = intraday_securities.as_ref();
         if let Some(entry) = &t.financial_report {
             let financial = report.read(
                 root,
@@ -290,7 +385,7 @@ impl DataStore {
                 read_financial_report_parquet,
                 Vec::len,
             );
-            if let (Some(rows), Some(refs)) = (&financial, &tushare_securities) {
+            if let (Some(rows), Some(refs)) = (&financial, tushare_securities) {
                 report.check(
                     FINANCIAL_REPORT_TABLE_STEM,
                     "references",

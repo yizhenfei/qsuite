@@ -95,6 +95,7 @@ pub enum Dataset {
     PledgeStat,
     HolderNumber,
     FundShare,
+    IntradayAgg,
 }
 
 macro_rules! define_builtins {
@@ -236,6 +237,23 @@ define_builtins!(
     (TopLsAccRatio, "top_ls_acc_ratio"),
     (GlobalLsAccRatio, "global_ls_acc_ratio"),
     (TakerLsVolRatio, "taker_ls_vol_ratio"),
+    // Append intraday-aggregated daily fields after TakerLsVolRatio to preserve every existing BuiltinField code & expr_hash.
+    (IdRetFirst30m, "id_ret_first30m", IntradayAgg),
+    (IdRetLast30m, "id_ret_last30m", IntradayAgg),
+    (IdVolShareFirst30m, "id_vol_share_first30m", IntradayAgg),
+    (IdVolShareLast30m, "id_vol_share_last30m", IntradayAgg),
+    (IdVol, "id_vol", IntradayAgg),
+    (IdSkew, "id_skew", IntradayAgg),
+    (IdKurt, "id_kurt", IntradayAgg),
+    (IdDownVolShare, "id_down_vol_share", IntradayAgg),
+    (IdCorrCloseVol, "id_corr_close_vol", IntradayAgg),
+    (IdCorrRetVol, "id_corr_ret_vol", IntradayAgg),
+    (IdCorrRetVolLag1, "id_corr_ret_vol_lag1", IntradayAgg),
+    (IdSmartVwapRatio, "id_smart_vwap_ratio", IntradayAgg),
+    (IdSmartQVwapRatio, "id_smart_q_vwap_ratio", IntradayAgg),
+    (IdUpVolShare, "id_up_vol_share", IntradayAgg),
+    (IdAmihud, "id_amihud", IntradayAgg),
+    (IdPathEfficiency, "id_path_efficiency", IntradayAgg),
 );
 
 macro_rules! define_ops {
@@ -428,9 +446,11 @@ mod metadata_tests {
     fn builtins_have_unique_parseable_metadata() {
         assert_eq!(
             BuiltinField::ALL.len(),
-            BuiltinField::TakerLsVolRatio.code() as usize + 1
+            BuiltinField::IdPathEfficiency.code() as usize + 1
         );
         assert_eq!(BuiltinField::EtfShare.code(), 78);
+        assert_eq!(BuiltinField::TakerLsVolRatio.code(), 95);
+        assert_eq!(BuiltinField::IdRetFirst30m.code(), 96);
         assert!(
             BuiltinField::AdjClose
                 .supported_markets()
