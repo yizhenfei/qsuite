@@ -860,12 +860,12 @@ fn ranking_objectives_train_and_reload_bit_exact() {
 }
 
 #[test]
-fn combine_context_features_are_causal_shard_equivalent_and_eval_parity() {
+fn combine_extra_ts_zscore_features_are_causal_shard_equivalent_and_eval_parity() {
     use qsuite_combine::{
         CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput,
-        combine_fields_with_context, combine_inference_warmup,
-        finalize_combine_shards_with_context, predict_on_view_with_context_runtime,
-        run_combine_shard_with_context_options, run_combine_with_context_options, signal_matrix,
+        combine_fields_with_extra, combine_inference_warmup, finalize_combine_shards_with_extra,
+        predict_on_view_with_runtime, run_combine_shard_with_extra_options,
+        run_combine_with_extra_options, signal_matrix,
     };
     use qsuite_data_engine::DataEngine;
     use qsuite_factor::{FactorSpec, check_factor};
@@ -878,30 +878,31 @@ fn combine_context_features_are_causal_shard_equivalent_and_eval_parity() {
     cfg.retrain_every = 4;
     cfg.label_horizon = 1;
     cfg.embargo_days = Some(2);
+    cfg.extra_factor_ids = Some(vec![101]);
+    cfg.ts_zscore_factor_ids = Some(vec![101]);
     cfg.ts_norm_window = Some(12);
     cfg.lgbm.num_boost_round = 4;
     cfg.lgbm.early_stopping_rounds = 2;
 
     let factors = inputs();
-    let context_inputs = vec![CombineInputFactor {
+    let extra_inputs = vec![CombineInputFactor {
         id: Some(101),
-        name: "mkt_vol_ctx".into(),
+        name: "mkt_vol_extra".into(),
         spec: FactorSpec::parse_toml("[steps]\noutput = 'ts_std(close, 3)'").unwrap(),
     }];
-    let checked_inputs: Vec<_> = factors
+    let checked_all: Vec<_> = factors
         .iter()
-        .map(|f| check_factor(&f.spec).unwrap())
-        .collect();
-    let checked_ctx: Vec<_> = context_inputs
-        .iter()
+        .chain(&extra_inputs)
         .map(|f| check_factor(&f.spec).unwrap())
         .collect();
 
-    // 1. Single-machine run with context features.
-    let (_scope, full) = run_combine_with_context_options(
+    // 1. Single-machine run with extra per-column ts_zscore features.
+    let (_scope, full) = run_combine_with_extra_options(
         &mut DataEngine::new(store.clone()),
         &factors,
-        &context_inputs,
+        &extra_inputs,
+        &[],
+        0,
         &eval,
         &cfg,
         None,
@@ -912,21 +913,23 @@ fn combine_context_features_are_causal_shard_equivalent_and_eval_parity() {
         CombineRuntimeOptions::default(),
     )
     .unwrap();
-    assert_eq!(full.context_factors.len(), 1);
+    assert_eq!(full.extra_factors.len(), 1);
     assert_eq!(full.feature_importance.len(), 3);
     assert_eq!(
         full.feature_importance
             .iter()
-            .filter(|r| r.is_context)
+            .filter(|r| r.is_extra)
             .count(),
         1
     );
 
     // 2. Anti-leakage: fixture(true) mutates bars starting at row 77; earlier fold & daily metrics stay bit-exact.
-    let (_fscope, changed) = run_combine_with_context_options(
+    let (_fscope, changed) = run_combine_with_extra_options(
         &mut DataEngine::new(future_store),
         &factors,
-        &context_inputs,
+        &extra_inputs,
+        &[],
+        0,
         &eval,
         &cfg,
         None,
@@ -957,12 +960,14 @@ fn combine_context_features_are_causal_shard_equivalent_and_eval_parity() {
     let mid = total_folds / 2;
     let mut shard_inputs = Vec::new();
     let mut factors_meta = Vec::new();
-    let mut ctx_meta = Vec::new();
+    let mut extra_meta = Vec::new();
     for range in [0..mid, mid..total_folds] {
-        let s = run_combine_shard_with_context_options(
+        let s = run_combine_shard_with_extra_options(
             &mut DataEngine::new(store.clone()),
             &factors,
-            &context_inputs,
+            &extra_inputs,
+            &[],
+            0,
             &eval,
             &cfg,
             None,
@@ -976,7 +981,7 @@ fn combine_context_features_are_causal_shard_equivalent_and_eval_parity() {
         .unwrap();
         if factors_meta.is_empty() {
             factors_meta = s.factors;
-            ctx_meta = s.context_factors;
+            extra_meta = s.extra_factors;
         }
         shard_inputs.push(CombineShardFinalInput {
             fold_start: s.fold_start,
@@ -991,14 +996,15 @@ fn combine_context_features_are_causal_shard_equivalent_and_eval_parity() {
             oos_raw_signals: s.oos_raw_signals,
         });
     }
-    let (_sscope, finalized) = finalize_combine_shards_with_context(
+    let (_sscope, finalized) = finalize_combine_shards_with_extra(
         &mut DataEngine::new(store.clone()),
         &factors,
-        &context_inputs,
+        &extra_inputs,
+        &[],
         &eval,
         &cfg,
         factors_meta,
-        ctx_meta,
+        extra_meta,
         shard_inputs,
         || false,
     )
@@ -1009,16 +1015,18 @@ fn combine_context_features_are_causal_shard_equivalent_and_eval_parity() {
         serde_json::to_vec(&finalized.eval.daily).unwrap()
     );
 
-    // 4. Archived inference parity via predict_on_view_with_context_runtime.
-    let warmup = combine_inference_warmup(&checked_inputs, &checked_ctx, cfg.ts_norm_window);
-    let fields = combine_fields_with_context(&checked_inputs, &checked_ctx, &cfg);
+    // 4. Archived inference parity via predict_on_view_with_runtime.
+    let ts_cols = vec![2usize];
+    let warmup = combine_inference_warmup(&checked_all, &ts_cols, cfg.ts_norm_window);
+    let fields = combine_fields_with_extra(&checked_all, &[], &cfg);
     let mut engine = DataEngine::new(store);
     let ctx = EvalContext::prepare(&mut engine, &eval, warmup, fields).unwrap();
-    let replayed_rows = predict_on_view_with_context_runtime(
+    let mut proj = cfg.projection();
+    proj.ts_zscore_col_indices = ts_cols;
+    let replayed_rows = predict_on_view_with_runtime(
         ctx.0,
-        cfg.projection(),
-        &checked_inputs,
-        &checked_ctx,
+        proj,
+        &checked_all,
         &full.fold_models,
         None,
         Some(2),
@@ -1036,9 +1044,9 @@ fn combine_context_features_are_causal_shard_equivalent_and_eval_parity() {
 }
 
 #[test]
-fn monotone_constraints_enforce_non_decreasing_predictions_with_context_auto_zero() {
+fn monotone_constraints_enforce_non_decreasing_predictions_with_extra_auto_zero() {
     use qsuite_combine::{
-        CombineInputFactor, CombineRuntimeOptions, run_combine_with_context_options,
+        CombineInputFactor, CombineRuntimeOptions, run_combine_with_extra_options,
     };
     use qsuite_core::{
         Board, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus, SecurityInfo,
@@ -1157,16 +1165,20 @@ fn monotone_constraints_enforce_non_decreasing_predictions_with_context_auto_zer
             spec: FactorSpec::parse_toml("[steps]\noutput = 'volume'").unwrap(),
         },
     ];
-    let ctx_inputs = vec![CombineInputFactor {
+    let extra_inputs = vec![CombineInputFactor {
         id: Some(3),
-        name: "ctx_std".into(),
+        name: "extra_std".into(),
         spec: FactorSpec::parse_toml("[steps]\noutput = 'ts_std(close, 3)'").unwrap(),
     }];
+    cfg.extra_factor_ids = Some(vec![3]);
+    cfg.ts_zscore_factor_ids = Some(vec![3]);
 
-    let (_scope, report) = run_combine_with_context_options(
+    let (_scope, report) = run_combine_with_extra_options(
         &mut DataEngine::new(store),
         &feat_inputs,
-        &ctx_inputs,
+        &extra_inputs,
+        &[],
+        0,
         &eval,
         &cfg,
         None,
@@ -1197,4 +1209,330 @@ fn monotone_constraints_enforce_non_decreasing_predictions_with_context_auto_zer
             w[1]
         );
     }
+}
+
+#[test]
+fn v2_rolling_slices_lookup_linear_split_monotone_and_predict_parity() {
+    use qsuite_combine::{
+        CombineInputFactor, CombineRuntimeOptions, CombineSlice, Projection,
+        predict_on_view_with_progress, run_combine_with_extra_options,
+    };
+    use qsuite_core::{
+        Board, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus, SecurityInfo,
+        TradeDate, TradeStatus, TradingCalendar,
+    };
+    use qsuite_data_engine::DataEngine;
+    use qsuite_eval::{EvalConfig, NeutralizeMode, UniverseSpec};
+    use qsuite_factor::{FactorSpec, check_factor};
+    use qsuite_factor_types::combine::{CombineConfig, LinearTrainParams};
+    use qsuite_store::DataStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let first = TradeDate::from_ymd(2020, 1, 2).unwrap().days_since_epoch();
+    let days = 120i32;
+    let width = 12u32;
+    let dates: Vec<_> = (0..days)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
+        .collect();
+    let index = "000300.SH".parse().unwrap();
+    let mut securities = vec![SecurityInfo::index(index, "Benchmark", dates[0], None).unwrap()];
+    let index_bars: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(row, &date)| {
+            let p = Decimal::from(1000 + row as i32);
+            IndexDailyBar::new(index, date, p, p, p, p, p, 100, p).unwrap()
+        })
+        .collect();
+    let mut bars = BTreeMap::<_, Vec<_>>::new();
+    let mut members = Vec::new();
+    for col in 0..width {
+        let id = format!("6000{col:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
+        members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        for (row, &date) in dates.iter().enumerate() {
+            let base = 100.0 + col as f64 * 10.0;
+            let close_px = (base + row as f64 * (0.05 + col as f64 * 0.03)).max(1.0);
+            let open_px = (base + row as f64 * 0.05).max(1.0);
+            let open: Decimal = format!("{open_px:.4}").parse().unwrap();
+            let close: Decimal = format!("{close_px:.4}").parse().unwrap();
+            // Constant across cross-section on each day, varying by row for TsZscore broadcast fast-path.
+            let amt = Decimal::from(1_000_000 + (row as i64 % 7) * 100_000 + row as i64 * 10_000);
+            bars.entry(date.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: date,
+                open,
+                high: open.max(close),
+                low: open.min(close),
+                close,
+                pre_close: open,
+                volume: 1000 + (col as i64) * 50 + (row as i64 % 5) * 10,
+                amount: amt,
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    store
+        .publish_trading_calendar(
+            &TradingCalendar::new(
+                std::iter::once(qsuite_core::CALENDAR_START_DATE)
+                    .chain(dates.iter().copied())
+                    .collect(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    store.publish_security_info(&securities).unwrap();
+    store.publish_index_tables(&index_bars, &members).unwrap();
+    store.publish_market_tables(&[], &bars, true).unwrap();
+
+    let all_inputs = vec![
+        CombineInputFactor {
+            id: Some(1),
+            name: "f1".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'open'").unwrap(),
+        },
+        CombineInputFactor {
+            id: Some(2),
+            name: "f2".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'volume'").unwrap(),
+        },
+        CombineInputFactor {
+            id: Some(3),
+            name: "f3".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap(),
+        },
+    ];
+    let extra_inputs = vec![CombineInputFactor {
+        id: Some(4),
+        name: "const_amt".into(),
+        spec: FactorSpec::parse_toml("[steps]\noutput = 'amount'").unwrap(),
+    }];
+    let slices = vec![
+        CombineSlice {
+            slice_seq: 0,
+            effective_date: dates[0],
+            factor_ids: vec![1, 2],
+        },
+        CombineSlice {
+            slice_seq: 1,
+            effective_date: dates[67],
+            factor_ids: vec![2, 3],
+        },
+    ];
+    let eval = EvalConfig {
+        start: dates[70],
+        end: Some(dates[109]),
+        universe: UniverseSpec::AllStock,
+        benchmark: Some(index),
+        neutralize: Some(NeutralizeMode::None),
+        custom_head: Some(qsuite_factor_types::eval::HeadEvalSpec {
+            horizon: 5,
+            head_quantile: 0.25,
+        }),
+        periods_per_year: Some(242.0),
+        ..EvalConfig::new(dates[70])
+    };
+
+    // 1. Positional monotone_constraints rejected on rolling slices.
+    let mut bad_cfg = CombineConfig {
+        train_window: 30,
+        valid_window: 10,
+        retrain_every: 10,
+        label_horizon: 1,
+        embargo_days: Some(2),
+        preprocess: FeaturePreprocess::None,
+        ..Default::default()
+    };
+    bad_cfg.lgbm.monotone_constraints = Some(vec![1, 0, 0]);
+    let err = run_combine_with_extra_options(
+        &mut DataEngine::new(store.clone()),
+        &all_inputs,
+        &[],
+        &slices,
+        0,
+        &eval,
+        &bad_cfg,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, CombineError::InvalidConfig(_)));
+
+    // 2. valid_window > 0 looks up slice at valid.start (fold 0: pred=70, valid.start=70-2-10=58 < 68 -> slice 0;
+    //    fold 1: pred=80, valid.start=80-2-10=68 >= 68 -> slice 1). Also accepts future-slice ID #999 in monotone_by_factor.
+    let mut cfg_v = CombineConfig {
+        train_window: 30,
+        valid_window: 10,
+        retrain_every: 10,
+        label_horizon: 1,
+        embargo_days: Some(2),
+        ts_norm_window: Some(12),
+        preprocess: FeaturePreprocess::None,
+        label_mode: LabelMode::ExcessReturn,
+        extra_factor_ids: Some(vec![4]),
+        ts_zscore_factor_ids: Some(vec![4]),
+        monotone_by_factor: Some(BTreeMap::from([(1, 1), (3, 1), (999, -1)])),
+        ..Default::default()
+    };
+    cfg_v.lgbm.num_boost_round = 10;
+    cfg_v.lgbm.early_stopping_rounds = 5;
+    cfg_v.lgbm.num_leaves = 7;
+    cfg_v.lgbm.min_data_in_leaf = 5;
+    cfg_v.lgbm.feature_fraction = 1.0;
+
+    let (_scope, rep_v) = run_combine_with_extra_options(
+        &mut DataEngine::new(store.clone()),
+        &all_inputs,
+        &extra_inputs,
+        &slices,
+        10,
+        &eval,
+        &cfg_v,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_v.folds[0].slice_seq, Some(0));
+    assert_eq!(rep_v.folds[1].slice_seq, Some(1));
+    assert_eq!(rep_v.fold_models[0].fold_index, 10);
+    assert_eq!(
+        rep_v.fold_models[0].active_input_indices,
+        Some(vec![0, 1, 3])
+    );
+    assert_eq!(
+        rep_v.fold_models[1].active_input_indices,
+        Some(vec![1, 2, 3])
+    );
+
+    // Bit-exact parity between training OOS and predict_on_view_with_progress.
+    let mut unified_checked = Vec::new();
+    for f in all_inputs.iter().chain(extra_inputs.iter()) {
+        unified_checked.push(check_factor(&f.spec).unwrap());
+    }
+    let ts_cols = vec![3usize];
+    let warmup =
+        qsuite_combine::combine_inference_warmup(&unified_checked, &ts_cols, cfg_v.ts_norm_window);
+    let fields = qsuite_combine::combine_fields_with_extra(&unified_checked, &[], &cfg_v);
+    let mut eng = DataEngine::new(store.clone());
+    let eval_ctx = EvalContext::prepare(&mut eng, &eval, warmup, fields).unwrap();
+    let pred_signals = predict_on_view_with_progress(
+        eval_ctx.0,
+        Projection {
+            preprocess: FeaturePreprocess::None,
+            sampling: None,
+            signal_ema_halflife: None,
+            winsor_clip_sigma: None,
+            ts_norm_window: Some(12),
+            ts_zscore_col_indices: ts_cols,
+        },
+        &unified_checked,
+        &rep_v.fold_models,
+        None,
+        Some(1),
+        || false,
+        None,
+    )
+    .unwrap();
+    let mat = qsuite_combine::signal_matrix(&eval_ctx, pred_signals);
+    let replayed = eval_ctx
+        .evaluate_signal_matrix(&mat, &rep_v.combo_hash, warmup, &eval)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&rep_v.eval.daily).unwrap(),
+        serde_json::to_vec(&replayed.daily).unwrap()
+    );
+
+    // 3. valid_window == 0 looks up slice at pred.start (fold 0: pred=70 >= 68 -> slice 1).
+    let mut cfg_no_val = cfg_v.clone();
+    cfg_no_val.valid_window = 0;
+    cfg_no_val.lgbm.early_stopping_rounds = 0;
+    let (_s, rep_nv) = run_combine_with_extra_options(
+        &mut DataEngine::new(store.clone()),
+        &all_inputs,
+        &extra_inputs,
+        &slices,
+        0,
+        &eval,
+        &cfg_no_val,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_nv.folds[0].slice_seq, Some(1));
+    assert_eq!(
+        rep_nv.fold_models[0].active_input_indices,
+        Some(vec![1, 2, 3])
+    );
+
+    // 4. Zero-param Linear splits across slice effective_date boundaries (effective at dates[85]).
+    let lin_slices = vec![
+        CombineSlice {
+            slice_seq: 0,
+            effective_date: dates[0],
+            factor_ids: vec![1, 2],
+        },
+        CombineSlice {
+            slice_seq: 1,
+            effective_date: dates[85],
+            factor_ids: vec![2, 3],
+        },
+    ];
+    let mut lin_cfg = CombineConfig {
+        train_window: 0,
+        valid_window: 0,
+        retrain_every: 10,
+        label_horizon: 1,
+        preprocess: FeaturePreprocess::None,
+        ..Default::default()
+    };
+    lin_cfg.linear = Some(LinearTrainParams {
+        method: qsuite_factor_types::combine::LinearMethod::EqualRank,
+        ..Default::default()
+    });
+    let (_s, rep_lin) = run_combine_with_extra_options(
+        &mut DataEngine::new(store),
+        &all_inputs,
+        &[],
+        &lin_slices,
+        0,
+        &eval,
+        &lin_cfg,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_lin.folds.len(), 2);
+    assert_eq!(rep_lin.folds[0].slice_seq, Some(0));
+    assert_eq!(rep_lin.folds[1].slice_seq, Some(1));
+    assert_eq!(
+        rep_lin.fold_models[0].active_input_indices,
+        Some(vec![0, 1])
+    );
+    assert_eq!(
+        rep_lin.fold_models[1].active_input_indices,
+        Some(vec![1, 2])
+    );
 }

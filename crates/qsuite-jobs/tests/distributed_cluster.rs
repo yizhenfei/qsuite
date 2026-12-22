@@ -1533,6 +1533,8 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
             min_list_days: 0,
             neutralize: "market",
             exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[
                 StudySegmentInput {
@@ -1793,6 +1795,8 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
             min_list_days: 0,
             neutralize: "market",
             exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[
                 StudySegmentInput {
@@ -2165,6 +2169,8 @@ async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
                 min_list_days: 0,
                 neutralize: "market",
                 exec_price: "open",
+                ignore_discovery_watermark: false,
+                holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
                 set_default: false,
                 segments: &[StudySegmentInput {
                     name: "train".into(),
@@ -2333,6 +2339,8 @@ async fn sharded_combine_across_two_workers_matches_single_worker_bit_for_bit() 
                 min_list_days: 0,
                 neutralize: "market",
                 exec_price: "open",
+                ignore_discovery_watermark: false,
+                holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
                 set_default: false,
                 segments: &[StudySegmentInput {
                     name: "train".into(),
@@ -2513,6 +2521,8 @@ async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
                 min_list_days: 0,
                 neutralize: "market",
                 exec_price: "open",
+                ignore_discovery_watermark: false,
+                holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
                 set_default: false,
                 segments: &[StudySegmentInput {
                     name: "train".into(),
@@ -2720,6 +2730,8 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
             min_list_days: 0,
             neutralize: "market",
             exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[StudySegmentInput {
                 name: "train".into(),

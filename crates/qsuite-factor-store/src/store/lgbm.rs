@@ -57,6 +57,7 @@ impl LegacyStoredModelArtifact {
             model_str: String::from_utf8(bytes).map_err(|_| failure("invalid UTF-8"))?,
             members: Vec::new(),
             linear: None,
+            active_input_indices: None,
         })
     }
 }
@@ -112,6 +113,7 @@ pub fn active_model_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>
     let mut hashes = BTreeSet::new();
     for table in [
         "factor_combine_specs",
+        "factor_combine_segment_models",
         "factor_lgbm_specs",
         "factor_gru_specs",
     ] {
@@ -247,7 +249,7 @@ fn register(
         tx.execute(
             "INSERT INTO factor_combine_specs (
                 factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date,
-                train_end_date, combine_config_json, input_factors_json, context_factors_json,
+                train_end_date, combine_config_json, input_factors_json, extra_factors_json,
                 model_blob_sha256, folds_json, feature_importance_json, oos_predicted_cells,
                 base_factor_id, factor_set_id
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
@@ -260,7 +262,7 @@ fn register(
                 config.end_date.to_string(),
                 serde_json::to_string(&report.combine_config)?,
                 serde_json::to_string(input.input_factors)?,
-                serde_json::to_string(input.context_factors)?,
+                serde_json::to_string(input.extra_factors)?,
                 input.model_blob_sha256,
                 serde_json::to_string(&report.folds)?,
                 serde_json::to_string(&report.feature_importance)?,
@@ -294,8 +296,7 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
     let base_factor_id = row.get("base_factor_id")?;
     let combine_config = serde_json::from_str(&row.get::<_, String>("combine_config_json")?)?;
     let input_factors: Vec<_> = serde_json::from_str(&row.get::<_, String>("input_factors_json")?)?;
-    let context_factors: Vec<_> =
-        serde_json::from_str(&row.get::<_, String>("context_factors_json")?)?;
+    let extra_factors: Vec<_> = serde_json::from_str(&row.get::<_, String>("extra_factors_json")?)?;
     let combine_diff = if let Some(base) = base_factor_id {
         combine_diff(conn, base, &snapshot_names(&input_factors), &combine_config)?
     } else {
@@ -313,7 +314,7 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
         train_end_date: row.get("train_end_date")?,
         combine_config,
         input_factors,
-        context_factors,
+        extra_factors,
         model_blob_sha256: row.get("model_blob_sha256")?,
         folds: serde_json::from_str(&row.get::<_, String>("folds_json")?)?,
         feature_importance: serde_json::from_str(
@@ -397,19 +398,30 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
             .map_or_else(|| "关闭".into(), |h| h.to_string()),
     );
     compare(
-        "context_factor_ids",
-        "市场状态特征",
-        base.context_factor_ids
+        "extra_factor_ids",
+        "常驻扩展特征",
+        base.extra_factor_ids
             .as_ref()
             .map_or_else(|| "关闭".into(), |ids| format!("{ids:?}")),
         current
-            .context_factor_ids
+            .extra_factor_ids
+            .as_ref()
+            .map_or_else(|| "关闭".into(), |ids| format!("{ids:?}")),
+    );
+    compare(
+        "ts_zscore_factor_ids",
+        "时序标准化特征",
+        base.ts_zscore_factor_ids
+            .as_ref()
+            .map_or_else(|| "关闭".into(), |ids| format!("{ids:?}")),
+        current
+            .ts_zscore_factor_ids
             .as_ref()
             .map_or_else(|| "关闭".into(), |ids| format!("{ids:?}")),
     );
     compare(
         "ts_norm_window",
-        "状态时序窗口",
+        "时序标准化窗口",
         base.ts_norm_window
             .map_or_else(|| "默认".into(), |w| w.to_string()),
         current
@@ -560,6 +572,17 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
                 .as_ref()
                 .map_or_else(|| "关闭".into(), |mc| format!("{mc:?}")),
         );
+        compare(
+            "monotone_by_factor",
+            "按因子ID单调约束",
+            base.monotone_by_factor
+                .as_ref()
+                .map_or_else(|| "关闭".into(), |mc| format!("{mc:?}")),
+            current
+                .monotone_by_factor
+                .as_ref()
+                .map_or_else(|| "关闭".into(), |mc| format!("{mc:?}")),
+        );
         change!(lgbm.seed, "随机种子");
     }
     changes
@@ -612,27 +635,29 @@ fn combine_diff(
 
 impl LgbmFactorSpec {
     pub fn warmup_days(&self) -> usize {
-        let input_warmup = self
-            .input_factors
-            .iter()
-            .map(|f| f.warmup_days)
-            .max()
-            .unwrap_or(0);
-        if self.context_factors.is_empty() {
-            return input_warmup;
-        }
-        let ctx_lead = self
+        let ts_set: BTreeSet<i64> = self
             .combine_config
-            .resolved_context_ts_norm_window()
-            .saturating_sub(1);
-        let ctx_warmup = self
-            .context_factors
+            .ts_zscore_factor_ids
             .iter()
-            .map(|f| f.warmup_days)
+            .flatten()
+            .copied()
+            .collect();
+        let ts_lead = self
+            .combine_config
+            .resolved_ts_norm_window()
+            .saturating_sub(1);
+        self.input_factors
+            .iter()
+            .chain(self.extra_factors.iter())
+            .map(|f| {
+                if f.id.is_some_and(|id| ts_set.contains(&id)) {
+                    f.warmup_days.saturating_add(ts_lead)
+                } else {
+                    f.warmup_days
+                }
+            })
             .max()
             .unwrap_or(0)
-            .saturating_add(ctx_lead);
-        input_warmup.max(ctx_warmup)
     }
     pub fn checked_inputs(&self) -> Result<Vec<qsuite_factor::CheckedFactor>> {
         self.input_factors
@@ -644,8 +669,8 @@ impl LgbmFactorSpec {
             })
             .collect()
     }
-    pub fn checked_context_inputs(&self) -> Result<Vec<qsuite_factor::CheckedFactor>> {
-        self.context_factors
+    pub fn checked_extra_inputs(&self) -> Result<Vec<qsuite_factor::CheckedFactor>> {
+        self.extra_factors
             .iter()
             .map(|s| {
                 FactorSpec::parse_toml(&s.expr_toml)
@@ -653,6 +678,163 @@ impl LgbmFactorSpec {
                     .map_err(FactorStoreError::Factor)
             })
             .collect()
+    }
+    pub fn ts_zscore_col_indices(&self) -> Vec<usize> {
+        resolve_ts_zscore_col_indices(
+            &self.input_factors,
+            &self.extra_factors,
+            &self.combine_config,
+        )
+    }
+}
+
+pub fn resolve_ts_zscore_col_indices(
+    input_factors: &[LgbmInputFactorSnapshot],
+    extra_factors: &[LgbmInputFactorSnapshot],
+    combine_config: &CombineConfig,
+) -> Vec<usize> {
+    let Some(ts_ids) = combine_config.ts_zscore_factor_ids.as_deref() else {
+        return Vec::new();
+    };
+    if ts_ids.is_empty() {
+        return Vec::new();
+    }
+    let ts_set: BTreeSet<i64> = ts_ids.iter().copied().collect();
+    let mut seen: BTreeSet<i64> = BTreeSet::new();
+    let mut col = 0usize;
+    let mut indices = Vec::new();
+    for f in input_factors.iter().chain(extra_factors.iter()) {
+        if let Some(id) = f.id {
+            if !seen.insert(id) {
+                continue;
+            }
+            if ts_set.contains(&id) {
+                indices.push(col);
+            }
+        }
+        col += 1;
+    }
+    indices
+}
+
+fn read_segment_combine_model(row: &rusqlite::Row<'_>) -> Result<SegmentCombineModelRecord> {
+    Ok(SegmentCombineModelRecord {
+        factor_id: row.get("factor_id")?,
+        study_id: row.get("study_id")?,
+        segment_seq: row.get("segment_seq")?,
+        input_factors: serde_json::from_str(&row.get::<_, String>("input_factors_json")?)?,
+        extra_factors: serde_json::from_str(&row.get::<_, String>("extra_factors_json")?)?,
+        model_blob_sha256: row.get("model_blob_sha256")?,
+        folds: serde_json::from_str(&row.get::<_, String>("folds_json")?)?,
+        oos_predicted_cells: row.get("oos_predicted_cells")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+impl FactorStore {
+    pub fn save_segment_combine_model(&self, rec: &SegmentCombineModelRecord) -> Result<()> {
+        validate_sha256(&rec.model_blob_sha256)
+            .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+        let inputs_json = serde_json::to_string(&rec.input_factors)?;
+        let extra_json = serde_json::to_string(&rec.extra_factors)?;
+        let folds_json = serde_json::to_string(&rec.folds)?;
+        let created_at = if rec.created_at.is_empty() {
+            now()
+        } else {
+            rec.created_at.clone()
+        };
+        self.write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factor_combine_segment_models (
+                    factor_id, study_id, segment_seq, input_factors_json, extra_factors_json,
+                    model_blob_sha256, folds_json, oos_predicted_cells, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(factor_id, study_id, segment_seq) DO UPDATE SET
+                    input_factors_json = excluded.input_factors_json,
+                    extra_factors_json = excluded.extra_factors_json,
+                    model_blob_sha256 = excluded.model_blob_sha256,
+                    folds_json = excluded.folds_json,
+                    oos_predicted_cells = excluded.oos_predicted_cells",
+                params![
+                    rec.factor_id,
+                    rec.study_id,
+                    rec.segment_seq,
+                    inputs_json,
+                    extra_json,
+                    rec.model_blob_sha256,
+                    folds_json,
+                    rec.oos_predicted_cells,
+                    created_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_segment_combine_model(
+        &self,
+        factor_id: i64,
+        study_id: i64,
+        segment_seq: i32,
+    ) -> Result<Option<SegmentCombineModelRecord>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT * FROM factor_combine_segment_models
+             WHERE factor_id = ?1 AND study_id = ?2 AND segment_seq = ?3",
+        )?;
+        let mut rows = stmt.query(params![factor_id, study_id, segment_seq])?;
+        rows.next()?.map(read_segment_combine_model).transpose()
+    }
+
+    pub fn latest_segment_combine_model_up_to(
+        &self,
+        factor_id: i64,
+        study_id: i64,
+        max_segment_seq: i32,
+    ) -> Result<Option<SegmentCombineModelRecord>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT * FROM factor_combine_segment_models
+             WHERE factor_id = ?1 AND study_id = ?2 AND segment_seq <= ?3
+             ORDER BY segment_seq DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![factor_id, study_id, max_segment_seq])?;
+        rows.next()?.map(read_segment_combine_model).transpose()
+    }
+
+    pub fn factor_combine_train_segment_seq(
+        &self,
+        study_id: i64,
+        factor_id: i64,
+    ) -> Result<Option<i32>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(None);
+        };
+        let from_run: Option<i32> = conn
+            .query_row(
+                "SELECT r.segment_seq FROM study_combine_runs r
+                 JOIN tasks t ON t.task_id = r.task_id
+                 WHERE r.study_id = ?1 AND r.result_factor_id = ?2 AND t.status = 'completed'
+                 ORDER BY r.segment_seq ASC, r.task_id ASC LIMIT 1",
+                params![study_id, factor_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if from_run.is_some() {
+            return Ok(from_run);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT MIN(segment_seq) FROM study_segment_evals
+                 WHERE study_id = ?1 AND factor_id = ?2",
+                params![study_id, factor_id],
+                |r| r.get::<_, Option<i32>>(0),
+            )?
+            .filter(|&seq| seq >= 1))
     }
 }
 
@@ -739,7 +921,7 @@ mod tests {
             train_end_date: "2024-12-31".into(),
             combine_config: CombineConfig::default(),
             input_factors: vec![input_a],
-            context_factors: vec![],
+            extra_factors: vec![],
             model_blob_sha256: "0".repeat(64),
             folds: vec![],
             feature_importance: vec![],
@@ -747,18 +929,22 @@ mod tests {
         };
         assert_eq!(spec.warmup_days(), 5);
         assert_eq!(spec.checked_inputs().unwrap().len(), 1);
-        assert!(spec.checked_context_inputs().unwrap().is_empty());
+        assert!(spec.checked_extra_inputs().unwrap().is_empty());
 
-        spec.context_factors = vec![ctx_a];
+        spec.extra_factors = vec![ctx_a];
+        spec.combine_config.ts_zscore_factor_ids = Some(vec![2]);
         assert_eq!(spec.warmup_days(), 10 + 240 - 1);
         spec.combine_config.ts_norm_window = Some(60);
         assert_eq!(spec.warmup_days(), 10 + 60 - 1);
-        assert_eq!(spec.checked_context_inputs().unwrap().len(), 1);
+        assert_eq!(spec.checked_extra_inputs().unwrap().len(), 1);
+        assert_eq!(spec.ts_zscore_col_indices(), vec![1]);
 
         let base = CombineConfig::default();
         let current = CombineConfig {
-            context_factor_ids: Some(vec![2]),
+            extra_factor_ids: Some(vec![2]),
+            ts_zscore_factor_ids: Some(vec![2]),
             ts_norm_window: Some(60),
+            monotone_by_factor: Some([(1, 1)].into_iter().collect()),
             lgbm: TrainParams {
                 monotone_constraints: Some(vec![1]),
                 ..Default::default()
@@ -772,11 +958,15 @@ mod tests {
                 .find(|c| c.field == path)
                 .unwrap_or_else(|| panic!("missing diff for {path}: {changes:?}"))
         };
-        assert_eq!(find("context_factor_ids").before, "关闭");
-        assert_eq!(find("context_factor_ids").after, "[2]");
+        assert_eq!(find("extra_factor_ids").before, "关闭");
+        assert_eq!(find("extra_factor_ids").after, "[2]");
+        assert_eq!(find("ts_zscore_factor_ids").before, "关闭");
+        assert_eq!(find("ts_zscore_factor_ids").after, "[2]");
         assert_eq!(find("ts_norm_window").before, "默认");
         assert_eq!(find("ts_norm_window").after, "60");
         assert_eq!(find("lgbm.monotone_constraints").before, "关闭");
         assert_eq!(find("lgbm.monotone_constraints").after, "[1]");
+        assert_eq!(find("monotone_by_factor").before, "关闭");
+        assert_eq!(find("monotone_by_factor").after, "{1: 1}");
     }
 }

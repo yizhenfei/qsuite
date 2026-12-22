@@ -4,6 +4,7 @@ use qsuite_core::TradeDate;
 use qsuite_factor::FactorSpec;
 pub use sampling::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::c_int;
 use std::{fmt, str::FromStr};
 
@@ -738,7 +739,7 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-pub const DEFAULT_CONTEXT_TS_NORM_WINDOW: usize = 240;
+pub const DEFAULT_TS_NORM_WINDOW: usize = 240;
 
 pub const COMBINE_CONFIG_FIELDS: &[&str] = &[
     "window_mode",
@@ -756,8 +757,10 @@ pub const COMBINE_CONFIG_FIELDS: &[&str] = &[
     "sample_filter",
     "rank_within_filtered",
     "predict_scope",
-    "context_factor_ids",
+    "extra_factor_ids",
+    "ts_zscore_factor_ids",
     "ts_norm_window",
+    "monotone_by_factor",
     "vol_halflife_bars",
     "lgbm",
     "linear",
@@ -789,9 +792,13 @@ pub struct CombineConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub predict_scope: Option<crate::combine::PredictScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_factor_ids: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_zscore_factor_ids: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_norm_window: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_factor_ids: Option<Vec<i64>>,
+    pub monotone_by_factor: Option<BTreeMap<i64, i8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vol_halflife_bars: Option<usize>,
     pub lgbm: TrainParams,
@@ -817,8 +824,10 @@ impl Default for CombineConfig {
             sample_filter: None,
             rank_within_filtered: None,
             predict_scope: None,
+            extra_factor_ids: None,
+            ts_zscore_factor_ids: None,
             ts_norm_window: None,
-            context_factor_ids: None,
+            monotone_by_factor: None,
             vol_halflife_bars: None,
             lgbm: TrainParams::default(),
             linear: None,
@@ -900,13 +909,18 @@ impl CombineConfig {
             predict_scope: self.predict_scope.unwrap_or_default(),
         })
     }
-    pub fn resolved_context_ts_norm_window(&self) -> usize {
-        self.ts_norm_window
-            .unwrap_or(DEFAULT_CONTEXT_TS_NORM_WINDOW)
+    pub fn resolved_ts_norm_window(&self) -> usize {
+        self.ts_norm_window.unwrap_or(DEFAULT_TS_NORM_WINDOW)
     }
 
-    pub fn has_context_factors(&self) -> bool {
-        self.context_factor_ids
+    pub fn has_extra_factors(&self) -> bool {
+        self.extra_factor_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    }
+
+    pub fn has_ts_zscore_factors(&self) -> bool {
+        self.ts_zscore_factor_ids
             .as_ref()
             .is_some_and(|ids| !ids.is_empty())
     }
@@ -917,9 +931,10 @@ impl CombineConfig {
             sampling: self.sampling(),
             signal_ema_halflife: self.signal_ema_halflife,
             winsor_clip_sigma: self.effective_winsor_clip_sigma(),
+            ts_zscore_col_indices: Vec::new(),
             ts_norm_window: self
-                .has_context_factors()
-                .then(|| self.resolved_context_ts_norm_window()),
+                .has_ts_zscore_factors()
+                .then(|| self.resolved_ts_norm_window()),
         }
     }
     pub fn resolved_embargo(&self) -> usize {
@@ -984,6 +999,50 @@ impl CombineConfig {
                 "signal_ema_halflife must be finite and positive".into(),
             ));
         }
+        if let Some(extra_ids) = &self.extra_factor_ids {
+            if extra_ids.is_empty() || extra_ids.len() > 32 {
+                return Err(CombineTypeError::InvalidConfig(
+                    "extra_factor_ids must contain between 1 and 32 factor IDs".into(),
+                ));
+            }
+            for (i, &id) in extra_ids.iter().enumerate() {
+                if id <= 0 {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "extra_factor_ids must contain only positive integers".into(),
+                    ));
+                }
+                if extra_ids[..i].contains(&id) {
+                    return Err(CombineTypeError::InvalidConfig(format!(
+                        "duplicate extra factor id {id}"
+                    )));
+                }
+            }
+        }
+        if let Some(ts_ids) = &self.ts_zscore_factor_ids {
+            if ts_ids.is_empty() || ts_ids.len() > 256 {
+                return Err(CombineTypeError::InvalidConfig(
+                    "ts_zscore_factor_ids must contain between 1 and 256 factor IDs".into(),
+                ));
+            }
+            for (i, &id) in ts_ids.iter().enumerate() {
+                if id <= 0 {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "ts_zscore_factor_ids must contain only positive integers".into(),
+                    ));
+                }
+                if ts_ids[..i].contains(&id) {
+                    return Err(CombineTypeError::InvalidConfig(format!(
+                        "duplicate ts_zscore factor id {id}"
+                    )));
+                }
+            }
+            let win = self.resolved_ts_norm_window();
+            if !(10..=2500).contains(&win) {
+                return Err(CombineTypeError::InvalidConfig(
+                    "ts_norm_window for ts_zscore_factor_ids must be in 10..=2500".into(),
+                ));
+            }
+        }
         if let Some(linear) = &self.linear {
             if self.ensemble_seeds.is_some() {
                 return Err(CombineTypeError::InvalidConfig(
@@ -1001,42 +1060,36 @@ impl CombineConfig {
                     linear.method
                 )));
             }
-            if self.lgbm.monotone_constraints.is_some() {
+            if self.lgbm.monotone_constraints.is_some() || self.monotone_by_factor.is_some() {
                 return Err(CombineTypeError::InvalidConfig(
-                    "monotone_constraints is not supported for linear combine models".into(),
-                ));
-            }
-            if self.context_factor_ids.is_some() {
-                return Err(CombineTypeError::InvalidConfig(
-                    "context_factor_ids is not supported for linear combine models".into(),
+                    "monotone constraints are not supported for linear combine models".into(),
                 ));
             }
             linear.validate(self.valid_window)?;
             return Ok(());
         }
-        if let Some(context_ids) = &self.context_factor_ids {
-            if context_ids.is_empty() || context_ids.len() > 32 {
+        if let Some(mono) = &self.monotone_by_factor {
+            if self.lgbm.monotone_constraints.is_some() {
                 return Err(CombineTypeError::InvalidConfig(
-                    "context_factor_ids must contain between 1 and 32 factor IDs".into(),
+                    "cannot specify both monotone_by_factor and lgbm.monotone_constraints".into(),
                 ));
             }
-            for (i, &id) in context_ids.iter().enumerate() {
+            if mono.is_empty() {
+                return Err(CombineTypeError::InvalidConfig(
+                    "monotone_by_factor must not be empty".into(),
+                ));
+            }
+            for (&id, &v) in mono {
                 if id <= 0 {
                     return Err(CombineTypeError::InvalidConfig(
-                        "context_factor_ids must contain only positive integers".into(),
+                        "monotone_by_factor keys must be positive factor IDs".into(),
                     ));
                 }
-                if context_ids[..i].contains(&id) {
-                    return Err(CombineTypeError::InvalidConfig(format!(
-                        "duplicate context factor id {id}"
-                    )));
+                if !(-1..=1).contains(&v) {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "monotone_by_factor values must be -1, 0, or 1".into(),
+                    ));
                 }
-            }
-            let win = self.resolved_context_ts_norm_window();
-            if !(10..=2500).contains(&win) {
-                return Err(CombineTypeError::InvalidConfig(
-                    "ts_norm_window for context_factor_ids must be in 10..=2500".into(),
-                ));
             }
         }
         self.resolved_seeds()?;
@@ -1096,6 +1149,8 @@ pub struct FoldSummary {
     pub selected_alpha: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_features: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_seq: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1118,6 +1173,8 @@ pub struct FoldModelSnapshot {
     pub members: Vec<FoldMemberModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear: Option<LinearFoldModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_input_indices: Option<Vec<u16>>,
 }
 
 impl FoldModelSnapshot {
@@ -1191,10 +1248,31 @@ pub fn validate_linear_fold_model(model: &LinearFoldModel) -> Result<usize, Comb
     Ok(f)
 }
 
+fn validate_active_indices(indices: &[u16]) -> Result<(), CombineTypeError> {
+    if indices.len() < 2 {
+        return Err(bundle_error(
+            "active_input_indices must contain at least 2 feature indices",
+        ));
+    }
+    let mut sorted = indices.to_vec();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|w| w[0] == w[1]) {
+        return Err(bundle_error(
+            "active_input_indices must not contain duplicates",
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_fold_models(folds: &[FoldModelSnapshot]) -> Result<u32, CombineTypeError> {
     let Some(first) = folds.first() else {
         return Err(bundle_error("empty folds"));
     };
+    for fold in folds {
+        if let Some(indices) = &fold.active_input_indices {
+            validate_active_indices(indices)?;
+        }
+    }
     if let Some(first_linear) = &first.linear {
         let expected_features = validate_linear_fold_model(first_linear)?;
         for fold in folds {
@@ -1207,7 +1285,13 @@ pub fn validate_fold_models(folds: &[FoldModelSnapshot]) -> Result<u32, CombineT
                 return Err(bundle_error("missing linear payload in fold snapshot"));
             };
             let f = validate_linear_fold_model(linear)?;
-            if f != expected_features {
+            if let Some(indices) = &fold.active_input_indices {
+                if f != indices.len() {
+                    return Err(bundle_error(
+                        "linear feature dimension must match active_input_indices length",
+                    ));
+                }
+            } else if f != expected_features {
                 return Err(bundle_error(
                     "linear feature dimension mismatch across folds",
                 ));
@@ -1281,16 +1365,24 @@ pub struct FeatureImportanceRow {
     pub mean_coef: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coef_std: Option<f64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_context: bool,
+    #[serde(
+        default,
+        alias = "is_context",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_extra: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CombineReport {
     pub combo_hash: String,
     pub factors: Vec<CombineFactorMeta>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub context_factors: Vec<CombineFactorMeta>,
+    #[serde(
+        default,
+        alias = "context_factors",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub extra_factors: Vec<CombineFactorMeta>,
     pub combine_config: CombineConfig,
     pub eval: FactorEvalReport,
     pub folds: Vec<FoldSummary>,
@@ -1396,6 +1488,7 @@ mod bundle_tests {
             model_str: "tree\nmodel=测试\n".into(),
             members: Vec::new(),
             linear: None,
+            active_input_indices: None,
         }];
         let bytes = encode_fold_models_blob(&folds).unwrap();
         assert_eq!(bytes, encode_fold_models_blob(&folds).unwrap());
@@ -1432,6 +1525,7 @@ mod bundle_tests {
                     },
                 ],
                 linear: None,
+                active_input_indices: None,
             },
             FoldModelSnapshot {
                 fold_index: 1,
@@ -1452,6 +1546,7 @@ mod bundle_tests {
                     },
                 ],
                 linear: None,
+                active_input_indices: None,
             },
         ];
         let v2 = encode_fold_models_blob(&ensemble).unwrap();
@@ -1565,6 +1660,7 @@ mod bundle_tests {
                 selected_alpha: 10.0,
                 min_valid_feature_ratio: 0.5,
             }),
+            active_input_indices: None,
         };
         let v3_folds = [lin_fold(0, 0.25), lin_fold(1, -0.15)];
         let encoded = encode_fold_models_blob(&v3_folds).unwrap();
@@ -1722,7 +1818,7 @@ mod bundle_tests {
     }
 
     #[test]
-    fn monotone_constraints_and_context_factor_validation() {
+    fn monotone_constraints_and_extra_ts_zscore_validation() {
         // TrainParams monotone_constraints validation
         let mut p = TrainParams {
             monotone_constraints: Some(vec![]),
@@ -1734,21 +1830,65 @@ mod bundle_tests {
         p.monotone_constraints = Some(vec![-1, 0, 1]);
         assert!(p.validate().is_ok());
 
-        // CombineConfig context_factor_ids helpers & projection
+        // CombineConfig extra_factor_ids / ts_zscore_factor_ids / monotone_by_factor helpers
         let base_cfg = CombineConfig::default();
-        assert!(!base_cfg.has_context_factors());
+        assert!(!base_cfg.has_extra_factors());
+        assert!(!base_cfg.has_ts_zscore_factors());
         assert_eq!(base_cfg.projection().ts_norm_window, None);
 
-        let ctx_cfg = CombineConfig {
-            context_factor_ids: Some(vec![10, 20]),
+        let mixed_cfg = CombineConfig {
+            extra_factor_ids: Some(vec![10, 20]),
+            ts_zscore_factor_ids: Some(vec![10, 20]),
             ts_norm_window: Some(120),
+            monotone_by_factor: Some(BTreeMap::from([(10, 1), (20, -1)])),
             ..Default::default()
         };
-        assert!(ctx_cfg.has_context_factors());
-        assert_eq!(ctx_cfg.projection().ts_norm_window, Some(120));
-        assert!(ctx_cfg.validate().is_ok());
+        assert!(mixed_cfg.has_extra_factors());
+        assert!(mixed_cfg.has_ts_zscore_factors());
+        assert_eq!(mixed_cfg.projection().ts_norm_window, Some(120));
+        assert!(mixed_cfg.validate().is_ok());
 
-        // Invalid context_factor_ids & ts_norm_window
+        // Linear allows extra_factor_ids + ts_zscore_factor_ids, rejects monotone_by_factor
+        let linear_ok = CombineConfig {
+            extra_factor_ids: Some(vec![10]),
+            ts_zscore_factor_ids: Some(vec![10]),
+            linear: Some(LinearTrainParams::default()),
+            ..Default::default()
+        };
+        assert!(linear_ok.validate().is_ok());
+        let linear_bad = CombineConfig {
+            monotone_by_factor: Some(BTreeMap::from([(10, 1)])),
+            linear: Some(LinearTrainParams::default()),
+            ..Default::default()
+        };
+        assert!(linear_bad.validate().is_err());
+
+        // Mutual exclusivity of monotone_by_factor and lgbm.monotone_constraints
+        let both_mono = CombineConfig {
+            monotone_by_factor: Some(BTreeMap::from([(1, 1)])),
+            lgbm: TrainParams {
+                monotone_constraints: Some(vec![1]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(both_mono.validate().is_err());
+
+        // Invalid monotone_by_factor entries
+        for bad_mono in [
+            BTreeMap::new(),
+            BTreeMap::from([(0, 1)]),
+            BTreeMap::from([(-1, 1)]),
+            BTreeMap::from([(1, 2)]),
+        ] {
+            let bad = CombineConfig {
+                monotone_by_factor: Some(bad_mono),
+                ..Default::default()
+            };
+            assert!(bad.validate().is_err());
+        }
+
+        // Invalid extra_factor_ids / ts_zscore_factor_ids / ts_norm_window
         for bad_ids in [
             vec![],
             (1..=33).collect::<Vec<_>>(),
@@ -1757,18 +1897,49 @@ mod bundle_tests {
             vec![7, 7],
         ] {
             let bad = CombineConfig {
-                context_factor_ids: Some(bad_ids),
+                extra_factor_ids: Some(bad_ids),
+                ..Default::default()
+            };
+            assert!(bad.validate().is_err());
+        }
+        for bad_ids in [vec![], vec![0], vec![-1], vec![5, 5]] {
+            let bad = CombineConfig {
+                ts_zscore_factor_ids: Some(bad_ids),
                 ..Default::default()
             };
             assert!(bad.validate().is_err());
         }
         for bad_win in [9, 2501] {
             let bad = CombineConfig {
-                context_factor_ids: Some(vec![1]),
+                ts_zscore_factor_ids: Some(vec![1]),
                 ts_norm_window: Some(bad_win),
                 ..Default::default()
             };
             assert!(bad.validate().is_err());
         }
+
+        // Variable-width linear folds with active_input_indices pass validation
+        let mk_lin = |idx: usize, active: Vec<u16>| FoldModelSnapshot {
+            fold_index: idx,
+            pred_start: "2025-01-02".parse().unwrap(),
+            pred_end: "2025-01-03".parse().unwrap(),
+            best_iteration: 1,
+            model_str: String::new(),
+            members: Vec::new(),
+            linear: Some(LinearFoldModel {
+                intercept: 0.0,
+                weights: vec![0.1; active.len()],
+                feature_means: vec![0.0; active.len()],
+                feature_scales: vec![1.0; active.len()],
+                selected_alpha: 1.0,
+                min_valid_feature_ratio: 0.0,
+            }),
+            active_input_indices: Some(active),
+        };
+        assert!(validate_fold_models(&[mk_lin(0, vec![0, 1]), mk_lin(1, vec![0, 2, 3])]).is_ok());
+        // Non-ascending distinct indices are allowed for remapped continuation folds.
+        assert!(validate_fold_models(&[mk_lin(0, vec![2, 1])]).is_ok());
+        assert!(validate_fold_models(&[mk_lin(0, vec![1, 1])]).is_err());
+        assert!(validate_fold_models(&[mk_lin(0, vec![0])]).is_err());
     }
 }

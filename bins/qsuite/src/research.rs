@@ -697,6 +697,10 @@ pub enum Study {
         #[arg(long)]
         description: Option<String>,
         #[arg(long)]
+        ignore_discovery_watermark: Option<bool>,
+        #[arg(long)]
+        holdout_policy: Option<enums::HoldoutPolicyArg>,
+        #[arg(long)]
         set_default: bool,
     },
     Update {
@@ -715,6 +719,10 @@ pub enum Study {
         exec_price: Option<enums::ExecPriceArg>,
         #[arg(long)]
         min_list_days: Option<i32>,
+        #[arg(long)]
+        ignore_discovery_watermark: Option<bool>,
+        #[arg(long)]
+        holdout_policy: Option<enums::HoldoutPolicyArg>,
         #[arg(long)]
         status: Option<enums::StudyStatusArg>,
     },
@@ -776,6 +784,8 @@ impl Study {
                 neutralize,
                 exec_price,
                 min_list_days,
+                ignore_discovery_watermark,
+                holdout_policy,
                 status,
             } => {
                 let body = compact(json!({
@@ -786,6 +796,8 @@ impl Study {
                     "neutralize": neutralize.map(|n| n.as_str()),
                     "exec_price": exec_price.map(|e| e.as_str()),
                     "min_list_days": min_list_days,
+                    "ignore_discovery_watermark": ignore_discovery_watermark,
+                    "holdout_policy": holdout_policy.map(|p| p.as_str()),
                     "status": status.map(|s| s.as_str()),
                 }));
                 if body.as_object().is_none_or(serde_json::Map::is_empty) {
@@ -865,6 +877,8 @@ impl Study {
                 exec_price,
                 min_list_days,
                 description,
+                ignore_discovery_watermark,
+                holdout_policy,
                 set_default,
             } => {
                 let templates = c.get("study-templates")?;
@@ -908,6 +922,8 @@ impl Study {
                     "neutralize": neutralize.map(|n| n.as_str()),
                     "exec_price": exec_price.map(|e| e.as_str()),
                     "min_list_days": min_list_days,
+                    "ignore_discovery_watermark": ignore_discovery_watermark,
+                    "holdout_policy": holdout_policy.map(|p| p.as_str()),
                     "segments": segments,
                     "phases": t["phases"]
                 });
@@ -1513,6 +1529,9 @@ const COMBINE_CONFIG_KEYS: &[&str] = &[
     "sample_filter",
     "rank_within_filtered",
     "predict_scope",
+    "extra_factor_ids",
+    "ts_zscore_factor_ids",
+    "monotone_by_factor",
     "ts_norm_window",
     "vol_halflife_bars",
     "lgbm",
@@ -2102,7 +2121,7 @@ mod tests {
             "--factor-set",
             "7",
             "--overrides",
-            r#"{"context_factor_ids":[11,12],"ts_norm_window":120,"lgbm":{"monotone_constraints":[1,-1]}}"#,
+            r#"{"extra_factor_ids":[11,12],"ts_zscore_factor_ids":[11],"ts_norm_window":120,"monotone_by_factor":{"11":1},"lgbm":{"monotone_constraints":[1,-1]}}"#,
         ])
         .unwrap();
         match cli.command {
@@ -2113,8 +2132,10 @@ mod tests {
             }) => {
                 assert_eq!(factor_set, 7);
                 let overrides: Value = serde_json::from_str(&overrides).unwrap();
-                assert_eq!(overrides["context_factor_ids"], json!([11, 12]));
+                assert_eq!(overrides["extra_factor_ids"], json!([11, 12]));
+                assert_eq!(overrides["ts_zscore_factor_ids"], json!([11]));
                 assert_eq!(overrides["ts_norm_window"], json!(120));
+                assert_eq!(overrides["monotone_by_factor"]["11"], json!(1));
                 assert_eq!(overrides["lgbm"]["monotone_constraints"], json!([1, -1]));
             }
             _ => panic!("expected combine run command"),

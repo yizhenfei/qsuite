@@ -105,13 +105,14 @@ impl BacktestSignalKey {
         train_min_list_days: i32,
         checked_inputs: &[CheckedFactor],
         input_exprs: &[String],
-        context_checked: &[CheckedFactor],
-        context_exprs: &[String],
+        extra_checked: &[CheckedFactor],
+        extra_exprs: &[String],
         ts_norm_window: Option<usize>,
+        ts_zscore_col_indices: &[usize],
         model_sha256: &str,
     ) -> Self {
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"combine:v7");
+        feed_bytes(&mut h, b"combine:v8");
         feed_bytes(&mut h, model_kind.to_string().as_bytes());
         feed_json(&mut h, &preprocess);
         if let Some(s) = sampling {
@@ -131,13 +132,20 @@ impl BacktestSignalKey {
             feed_bytes(&mut h, checked.expr_hash.as_bytes());
             feed_bytes(&mut h, expr.as_bytes());
         }
-        if !context_checked.is_empty() || !context_exprs.is_empty() {
-            feed_bytes(&mut h, b"context");
-            h.update((ts_norm_window.unwrap_or(0) as u64).to_le_bytes());
-            h.update((context_checked.len() as u64).to_le_bytes());
-            for (checked, expr) in context_checked.iter().zip(context_exprs) {
+        if !extra_checked.is_empty() || !extra_exprs.is_empty() {
+            feed_bytes(&mut h, b"extra");
+            h.update((extra_checked.len() as u64).to_le_bytes());
+            for (checked, expr) in extra_checked.iter().zip(extra_exprs) {
                 feed_bytes(&mut h, checked.expr_hash.as_bytes());
                 feed_bytes(&mut h, expr.as_bytes());
+            }
+        }
+        if !ts_zscore_col_indices.is_empty() {
+            feed_bytes(&mut h, b"ts_zscore");
+            h.update((ts_norm_window.unwrap_or(0) as u64).to_le_bytes());
+            h.update((ts_zscore_col_indices.len() as u64).to_le_bytes());
+            for &idx in ts_zscore_col_indices {
+                h.update((idx as u64).to_le_bytes());
             }
         }
         feed_bytes(&mut h, model_sha256.as_bytes());
@@ -1903,6 +1911,7 @@ mod tests {
                 &[],
                 &[],
                 None,
+                &[],
                 "sha-1",
             )
         };
@@ -1912,5 +1921,27 @@ mod tests {
         assert_ne!(k_none, k_25);
         assert_ne!(k_25, k_30);
         assert_eq!(k_25, key(Some(2.5)));
+
+        let k_ts = BacktestSignalKey::for_combine(
+            "m1".into(),
+            start,
+            end,
+            qsuite_factor_types::combine::CombineModelKind::Linear,
+            FeaturePreprocess::CsZscore,
+            None,
+            Some(3.0),
+            None,
+            &UniverseSpec::AllStock,
+            bench,
+            60,
+            &checked,
+            &exprs,
+            &[],
+            &[],
+            Some(20),
+            &[0],
+            "sha-1",
+        );
+        assert_ne!(k_none, k_ts);
     }
 }

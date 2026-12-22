@@ -87,6 +87,8 @@ pub(super) fn load_study(db: &Connection, id: Option<i64>) -> Result<StudyRecord
         min_list_days: r.get("min_list_days")?,
         neutralize: r.get("neutralize")?,
         exec_price: r.get("exec_price")?,
+        ignore_discovery_watermark: r.get::<_, i64>("ignore_discovery_watermark")? != 0,
+        holdout_policy: parse_stored(r.get("holdout_policy")?)?,
         current_segment_seq: r.get("current_segment_seq")?,
         status: parse_stored(r.get("status")?)?,
         is_default: r.get("is_default")?,
@@ -991,8 +993,8 @@ impl FactorStore {
             }
             let stamp = now();
             db.execute(
-                "INSERT INTO studies(market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,created_at,updated_at)
- VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NOT EXISTS(SELECT 1 FROM studies WHERE market=?1 AND is_default=1),?11,?11)",
+                "INSERT INTO studies(market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,ignore_discovery_watermark,holdout_policy,is_default,created_at,updated_at)
+ VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NOT EXISTS(SELECT 1 FROM studies WHERE market=?1 AND is_default=1),?13,?13)",
                 params![
                     input.market,
                     input.bar_interval,
@@ -1004,6 +1006,8 @@ impl FactorStore {
                     input.min_list_days,
                     input.neutralize,
                     input.exec_price,
+                    i64::from(input.ignore_discovery_watermark),
+                    input.holdout_policy.to_string(),
                     stamp
                 ],
             )?;
@@ -1038,6 +1042,30 @@ impl FactorStore {
                 "study contract is locked after research activity begins".into(),
             ));
         }
+        let policy_change = input
+            .ignore_discovery_watermark
+            .is_some_and(|v| v != s.ignore_discovery_watermark)
+            || input.holdout_policy.is_some_and(|v| v != s.holdout_policy);
+        if policy_change
+            && (s.status != StudyStatus::Active || s.is_phase_active(PhaseKind::HoldoutAudit))
+        {
+            return Err(StudyBoundaryViolation(
+                "watermark and holdout policy are locked in holdout_audit or closed studies".into(),
+            ));
+        }
+        if input.holdout_policy.is_some_and(|v| v != s.holdout_policy) {
+            let has_seg_models: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM factor_combine_segment_models WHERE study_id=?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            if has_seg_models {
+                return Err(StudyBoundaryViolation(
+                    "holdout_policy cannot be changed after segment continuation models exist"
+                        .into(),
+                ));
+            }
+        }
         let name = input.name.unwrap_or(&s.name).trim();
         validate_name(tx, name, id)?;
         let segments: Vec<_> = s
@@ -1063,6 +1091,10 @@ impl FactorStore {
             segments: input.segments.unwrap_or(&segments),
             phases: input.phases.unwrap_or(&s.phases),
             set_default: false,
+            ignore_discovery_watermark: input
+                .ignore_discovery_watermark
+                .unwrap_or(s.ignore_discovery_watermark),
+            holdout_policy: input.holdout_policy.unwrap_or(s.holdout_policy),
         };
         if change {
             validate_contract(&merged)?;
@@ -1096,7 +1128,7 @@ impl FactorStore {
         }
         tx.execute(
                 "UPDATE studies
-             SET bar_interval=?,fee_bps=?,name=?,description=?,universe=?,benchmark=?,min_list_days=?,neutralize=?,exec_price=?,status=?,updated_at=?
+             SET bar_interval=?,fee_bps=?,name=?,description=?,universe=?,benchmark=?,min_list_days=?,neutralize=?,exec_price=?,ignore_discovery_watermark=?,holdout_policy=?,status=?,updated_at=?
              WHERE id=?",
                 params![
                     merged.bar_interval,
@@ -1108,6 +1140,8 @@ impl FactorStore {
                     merged.min_list_days,
                     merged.neutralize,
                     merged.exec_price,
+                    i64::from(merged.ignore_discovery_watermark),
+                    merged.holdout_policy.to_string(),
                     status.to_string(),
                     now(),
                     id

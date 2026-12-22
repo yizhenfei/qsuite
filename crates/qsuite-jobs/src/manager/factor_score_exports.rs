@@ -178,8 +178,22 @@ pub(super) fn build_wire_source_with_index(
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
             let model_blob = attach_dedup_blob(blobs, blob_index, &model_sha256, &blob)
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
-            let ts_norm_window = (!spec.context_factors.is_empty())
-                .then(|| spec.combine_config.resolved_context_ts_norm_window());
+            let ts_zscore_col_indices = spec.ts_zscore_col_indices();
+            let ts_norm_window = (!ts_zscore_col_indices.is_empty())
+                .then(|| spec.combine_config.resolved_ts_norm_window());
+            let seen_input_ids: std::collections::BTreeSet<i64> =
+                spec.input_factors.iter().filter_map(|i| i.id).collect();
+            let input_exprs = spec
+                .input_factors
+                .into_iter()
+                .map(|i| i.expr_toml)
+                .collect();
+            let extra_exprs = spec
+                .extra_factors
+                .into_iter()
+                .filter(|i| i.id.is_none_or(|fid| !seen_input_ids.contains(&fid)))
+                .map(|i| i.expr_toml)
+                .collect();
             Ok(WireBacktestFactorSource::Combine {
                 model_kind: spec.combine_config.model_kind(),
                 preprocess: spec.combine_config.effective_preprocess(),
@@ -195,17 +209,10 @@ pub(super) fn build_wire_source_with_index(
                     .parse()
                     .map_err(|_| JobsError::Invalid("invalid train_benchmark".into()))?,
                 train_min_list_days: spec.train_min_list_days,
-                input_exprs: spec
-                    .input_factors
-                    .into_iter()
-                    .map(|i| i.expr_toml)
-                    .collect(),
-                context_exprs: spec
-                    .context_factors
-                    .into_iter()
-                    .map(|i| i.expr_toml)
-                    .collect(),
+                input_exprs,
+                extra_exprs,
                 ts_norm_window,
+                ts_zscore_col_indices,
                 model_sha256,
                 model_blob,
             })
@@ -759,13 +766,36 @@ impl JobManager {
                 if segment_seq > study.current_segment_seq {
                     return Err(JobsError::Conflict("segment is not unlocked".into()));
                 }
-                let detail =
+                let mut detail =
                     store.get_factor_detail_in_study(Some(study_id), &factor_id.to_string())?;
                 let actual_hash = factor_version_hash(&detail)?;
                 if actual_hash != spec.factor_version_hash {
                     return Err(JobsError::Conflict(
                         "factor version changed after export was queued".into(),
                     ));
+                }
+                if matches!(detail.factor.kind, FactorKind::Lgbm | FactorKind::Linear)
+                    && study.holdout_policy
+                        == qsuite_factor_store::HoldoutCombinePolicy::RollingContinuation
+                {
+                    let train_seg = store
+                        .factor_combine_train_segment_seq(study.id, detail.factor.id)?
+                        .unwrap_or(1);
+                    if segment_seq > train_seg {
+                        let seg_model = store
+                            .get_segment_combine_model(detail.factor.id, study.id, segment_seq)?
+                            .ok_or_else(|| {
+                                JobsError::Conflict(
+                                    "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
+                                        .into(),
+                                )
+                            })?;
+                        if let Some(ref mut lgbm_spec) = detail.lgbm_spec {
+                            lgbm_spec.input_factors = seg_model.input_factors;
+                            lgbm_spec.extra_factors = seg_model.extra_factors;
+                            lgbm_spec.model_blob_sha256 = seg_model.model_blob_sha256;
+                        }
+                    }
                 }
                 let mut blobs = Vec::new();
                 let source = build_wire_source(detail, &m.layout().blobs_dir(), &mut blobs)?;

@@ -2300,10 +2300,10 @@ fn estimate_source_recompute_bytes(
         WireBacktestFactorSource::Expr { .. } => Ok(signal_f64),
         WireBacktestFactorSource::Combine {
             input_exprs,
-            context_exprs,
+            extra_exprs,
             ..
         } => {
-            let features = ((input_exprs.len() + context_exprs.len()).max(1)) as u64;
+            let features = ((input_exprs.len() + extra_exprs.len()).max(1)) as u64;
             let raw_grid =
                 checked_mul(checked_mul(cells, features, "lgbm_cells")?, 4, "lgbm_grid")?;
             checked_add(raw_grid.min(SPILL_CAP_BYTES), signal_f64, "lgbm_total")
@@ -2449,11 +2449,11 @@ pub(crate) fn estimate_factor_signal_bytes(
     let signal_gen = match source {
         WireBacktestFactorSource::Combine {
             input_exprs,
-            context_exprs,
+            extra_exprs,
             ..
         } => eval_days
             .saturating_mul(sec)
-            .saturating_mul((input_exprs.len() + context_exprs.len()).max(1) as u64)
+            .saturating_mul((input_exprs.len() + extra_exprs.len()).max(1) as u64)
             .saturating_mul(4)
             .min(SPILL_CAP_BYTES),
         WireBacktestFactorSource::Gru {
@@ -2682,7 +2682,9 @@ mod broker_tests {
             eval_template: EvalConfig::new(day),
             combine_config: Default::default(),
             inputs: vec![],
-            context_inputs: vec![],
+            extra_inputs: vec![],
+            factor_set_slices: vec![],
+            fold_index_offset: 0,
         });
         assert!(kernel.estimate_private_bytes(&combine_req).unwrap() > 0);
 
@@ -2838,8 +2840,9 @@ mod broker_tests {
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 0,
             input_exprs: (0..inputs).map(|i| format!("close + {i}")).collect(),
-            context_exprs: vec![],
+            extra_exprs: vec![],
             ts_norm_window: None,
+            ts_zscore_col_indices: vec![],
             model_sha256: "0".repeat(64),
             model_blob: BlobRef { offset: 0, len: 0 },
         };

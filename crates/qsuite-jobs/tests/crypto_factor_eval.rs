@@ -165,6 +165,8 @@ fn create_crypto_study(
                     segment_seq: 2,
                 },
             ],
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap()
@@ -193,6 +195,8 @@ fn create_cn_a_study(manager: &JobManager, name: &str) -> qsuite_factor_store::S
                 phase_kind: PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap()

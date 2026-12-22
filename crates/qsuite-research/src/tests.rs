@@ -83,6 +83,8 @@ fn study_input<'a>(
         exec_price: "open",
         segments,
         phases,
+        ignore_discovery_watermark: false,
+        holdout_policy: HoldoutCombinePolicy::default(),
         set_default: false,
     }
 }
@@ -1703,6 +1705,8 @@ fn lgbm_eval_request_and_archived_eval_include_context_factors() {
         retrain_every: 4,
         label_horizon: 1,
         embargo_days: Some(2),
+        extra_factor_ids: Some(vec![100]),
+        ts_zscore_factor_ids: Some(vec![100]),
         ts_norm_window: Some(12),
         preprocess: FeaturePreprocess::CsRank,
         ..Default::default()
@@ -1731,10 +1735,12 @@ fn lgbm_eval_request_and_archived_eval_include_context_factors() {
         spec: qsuite_factor::FactorSpec::parse_toml(ctx_expr).unwrap(),
     }];
 
-    let (_scope, report) = qsuite_combine::run_combine_with_context_options(
+    let (_scope, report) = qsuite_combine::run_combine_with_extra_options(
         &mut engine,
         &inputs,
         &ctx_inputs,
+        &[],
+        0,
         &eval,
         &cfg,
         None,
@@ -1772,7 +1778,7 @@ fn lgbm_eval_request_and_archived_eval_include_context_factors() {
                 expr_toml: (*e).into(),
             })
             .collect(),
-        context_factors: vec![LgbmInputFactorSnapshot {
+        extra_factors: vec![LgbmInputFactorSnapshot {
             id: Some(100),
             name: "ctx0".into(),
             expr_hash: "ch0".into(),
@@ -1794,19 +1800,17 @@ fn lgbm_eval_request_and_archived_eval_include_context_factors() {
     .unwrap();
     match req {
         qsuite_worker_proto::ComputeRequest::EvalCombine(ev_req) => {
-            assert_eq!(ev_req.context_inputs.len(), 1);
+            assert_eq!(ev_req.extra_inputs.len(), 1);
             assert_eq!(ev_req.ts_norm_window, Some(12));
+            assert_eq!(ev_req.ts_zscore_col_indices, vec![2]);
         }
         _ => panic!("expected EvalCombine"),
     }
 
     let checked_in = spec.checked_inputs().unwrap();
-    let checked_ctx = spec.checked_context_inputs().unwrap();
-    let fields = qsuite_combine::combine_fields_with_context(
-        &checked_in,
-        &checked_ctx,
-        &spec.combine_config,
-    );
+    let checked_ctx = spec.checked_extra_inputs().unwrap();
+    let fields =
+        qsuite_combine::combine_fields_with_extra(&checked_in, &checked_ctx, &spec.combine_config);
     let eval_ctx = EvalContext::prepare(&mut engine, &eval, spec.warmup_days(), fields).unwrap();
     let dummy_factor = FactorRecord {
         id: 999,
@@ -1836,6 +1840,380 @@ fn lgbm_eval_request_and_archived_eval_include_context_factors() {
     )
     .unwrap();
     assert!(!archived.daily.is_empty());
+}
+
+#[test]
+fn rolling_factor_set_combine_and_holdout_continuation_e2e() {
+    use qsuite_core::*;
+    use qsuite_factor_types::combine::{CombineConfig, LinearMethod, LinearTrainParams};
+
+    let f = Fixture::empty();
+    let market = qsuite_store::DataStore::new(f.dir.join("market"));
+    let blobs_dir = f.dir.join("blobs");
+    let mut dates = Vec::new();
+    for year in 2018..=2024 {
+        for month in [1u8, 4, 7, 10] {
+            for d in 1..=20u8 {
+                if let Ok(td) = TradeDate::from_ymd(year, month, d) {
+                    dates.push(td);
+                }
+            }
+        }
+    }
+    let listed = "2010-01-01".parse().unwrap();
+    let mut securities =
+        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+    let mut bars_by_year: std::collections::BTreeMap<i32, Vec<DailyBar>> =
+        std::collections::BTreeMap::new();
+    for i in 0..16u32 {
+        let id = format!("6000{i:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        for (t, &td) in dates.iter().enumerate() {
+            let t = t as u32;
+            let open = 1000 + i * 37 + (t * 17 + i * 11) % 73;
+            let close = 1005 + i * 41 + (t * t + i * 29 + 13 * t) % 97;
+            let volume = 1000 + (i * 19 + t * 23) % 500;
+            bars_by_year.entry(td.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: td,
+                open: open.into(),
+                high: (open.max(close) + 100).into(),
+                low: (open.min(close).saturating_sub(100).max(1)).into(),
+                close: close.into(),
+                pre_close: open.into(),
+                volume: volume.into(),
+                amount: (volume * close).into(),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    market
+        .publish_trading_calendar(
+            &TradingCalendar::new(
+                std::iter::once(CALENDAR_START_DATE)
+                    .chain(dates.iter().copied())
+                    .collect(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    market.publish_security_info(&securities).unwrap();
+    market
+        .publish_market_tables(&[], &bars_by_year, true)
+        .unwrap();
+    let mut data = qsuite_data_engine::DataEngine::new(market);
+
+    let segments = [
+        StudySegmentInput {
+            name: "train".into(),
+            start_date: "2019-01-01".into(),
+            end_date: Some("2022-12-31".into()),
+        },
+        StudySegmentInput {
+            name: "holdout".into(),
+            start_date: "2023-01-01".into(),
+            end_date: Some("2024-12-31".into()),
+        },
+    ];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+        binding(PhaseKind::HoldoutAudit, 2),
+    ];
+    let mut s_in = study_input("rolling-e2e", &segments, &phases);
+    s_in.min_list_days = 0;
+    s_in.neutralize = "none";
+    s_in.ignore_discovery_watermark = true;
+    s_in.holdout_policy = HoldoutCombinePolicy::RollingContinuation;
+    let study = f.store.create_study(s_in).unwrap();
+    let db = Connection::open(f.store.path()).unwrap();
+
+    let mut fids = Vec::new();
+    for (name, toml) in [
+        ("r1", "[steps]\noutput = 'close / open - 1'"),
+        (
+            "r2",
+            "[steps]\noutput = 'volume / ts_sma(volume, 5, 2) - 1'",
+        ),
+        ("r3", "[steps]\noutput = 'ts_std(close, 5) / close'"),
+        ("r4", "[steps]\noutput = '(high - low) / close'"),
+    ] {
+        let factor = f
+            .store
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    expr_toml: toml,
+                    name: Some(name),
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                    is_composite: false,
+                },
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE study_factors SET status='evaluated' WHERE study_id=?1 AND factor_id=?2",
+            [study.id, factor.id],
+        )
+        .unwrap();
+        fids.push(factor.id);
+    }
+    let f_new = f
+        .store
+        .create_factor_in_study(
+            study.id,
+            CreateFactorInput {
+                expr_toml: "[steps]\noutput = 'low / open - 1'",
+                name: Some("r5_new"),
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+                is_composite: false,
+            },
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE study_factors SET status='evaluated' WHERE study_id=?1 AND factor_id=?2",
+        [study.id, f_new.id],
+    )
+    .unwrap();
+
+    // 1. Build rolling factor set with orthogonal selection & hysteresis.
+    let spec = FactorSetFilterSpec {
+        exclude_ids: vec![f_new.id],
+        max_abs_rank_corr: Some(0.95),
+        max_factors: Some(3),
+        round_trip_cost_bps: Some(15.0),
+        sort_by: FactorSetPriority::CustomNetHeadExcess,
+        rolling: Some(FactorSetRollingSpec {
+            step_bars: 60,
+            window_bars: 60,
+            eval_horizon: 1,
+            head_quantile: 0.25,
+            max_replacements: Some(1),
+            auto_import_global: true,
+        }),
+        ..Default::default()
+    };
+    let created = f
+        .store
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "rolling-e2e-set".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec,
+                factor_ids: None,
+                tags: vec![],
+                include_composites: false,
+            },
+        )
+        .unwrap();
+    let set_id = created.set.id;
+    let task_id = created.set.build_task_id.expect("rolling build task");
+    db.execute(
+        "UPDATE tasks SET status='running' WHERE task_id=?",
+        [task_id],
+    )
+    .unwrap();
+    let built = f
+        .store
+        .execute_study_factor_set_build(task_id, &mut data, Some(&ComputePool::new(2)), None)
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "UPDATE tasks SET status='completed' WHERE task_id=?",
+        [task_id],
+    )
+    .unwrap();
+    assert!(!built.slices.is_empty());
+    assert!(
+        built
+            .items
+            .iter()
+            .all(|i| i.total_slices == built.slices.len())
+    );
+
+    // 2. Run a rolling zero-param Linear combine with extra_factor_ids & ts_zscore_factor_ids.
+    let mut lin_cfg = CombineConfig {
+        train_window: 0,
+        valid_window: 0,
+        retrain_every: 20,
+        label_horizon: 1,
+        ts_norm_window: Some(10),
+        preprocess: qsuite_combine::FeaturePreprocess::None,
+        extra_factor_ids: Some(vec![fids[3]]),
+        ts_zscore_factor_ids: Some(vec![fids[3]]),
+        ..Default::default()
+    };
+    lin_cfg.linear = Some(LinearTrainParams {
+        method: LinearMethod::EqualRank,
+        ..Default::default()
+    });
+    let run_lin = f
+        .store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("roll_lin".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: Some(set_id),
+                input_factor_ids: None,
+                combine_config: lin_cfg,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let lin_done = f
+        .store
+        .execute_study_combine_run(run_lin.id, &mut data, &blobs_dir, None, None, None)
+        .unwrap();
+    let lin_fid = lin_done.result_factor_id.expect("lin result factor");
+    db.execute(
+        "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+        [study.id, lin_fid],
+    )
+    .unwrap();
+
+    // 3. Also run a tiny Lgbm combine on the rolling set with monotone_by_factor.
+    let mut lgbm_cfg = CombineConfig {
+        train_window: 40,
+        valid_window: 20,
+        retrain_every: 40,
+        label_horizon: 1,
+        embargo_days: Some(2),
+        ts_norm_window: Some(10),
+        preprocess: qsuite_combine::FeaturePreprocess::None,
+        extra_factor_ids: Some(vec![fids[3]]),
+        ts_zscore_factor_ids: Some(vec![fids[3]]),
+        monotone_by_factor: Some(std::collections::BTreeMap::from([(fids[0], 1)])),
+        ..Default::default()
+    };
+    lgbm_cfg.lgbm.num_boost_round = 5;
+    lgbm_cfg.lgbm.early_stopping_rounds = 3;
+    lgbm_cfg.lgbm.num_leaves = 4;
+    lgbm_cfg.lgbm.min_data_in_leaf = 4;
+    lgbm_cfg.lgbm.feature_fraction = 1.0;
+    let run_lgbm = f
+        .store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("roll_lgbm".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: Some(set_id),
+                input_factor_ids: None,
+                combine_config: lgbm_cfg,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let lgbm_done = f
+        .store
+        .execute_study_combine_run(run_lgbm.id, &mut data, &blobs_dir, None, None, None)
+        .unwrap();
+    let lgbm_fid = lgbm_done.result_factor_id.expect("lgbm result factor");
+    db.execute(
+        "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+        [study.id, lgbm_fid],
+    )
+    .unwrap();
+
+    // 4. Advance study to HoldoutAudit (segment 2) and run natural extend_rolling_factor_set_slices
+    //    + causal RollingContinuation evaluation first.
+    f.store.advance_study(&study.id.to_string()).unwrap();
+    let eval_count = f
+        .store
+        .evaluate_accepted_lgbm_on_segment(study.id, 2, &mut data, &blobs_dir, None, None)
+        .unwrap();
+    assert_eq!(eval_count, 2);
+    assert!(
+        f.store
+            .get_segment_combine_model(lin_fid, study.id, 2)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.store
+            .get_segment_combine_model(lgbm_fid, study.id, 2)
+            .unwrap()
+            .is_some()
+    );
+
+    // 4b. Append a brand-new factor in segment 2 slice and re-evaluate lin_fid to exercise
+    //     idempotent extend_rolling_factor_set_slices AND active_input_indices remapping.
+    let prev_slices = f.store.load_factor_set_slices(set_id).unwrap();
+    let next_seq = prev_slices.last().map_or(0, |s| s.slice_seq + 1);
+    f.store
+        .append_rolling_factor_set_slices(
+            study.id,
+            set_id,
+            2,
+            &[FactorSetSliceRecord {
+                set_id,
+                segment_seq: 2,
+                slice_seq: next_seq,
+                window_start: "2023-06-01".into(),
+                window_end: "2024-05-20".into(),
+                effective_date: "2024-06-01".into(),
+                eval_config_hash: "h_seg2_remap".into(),
+                factor_ids: vec![fids[0], f_new.id],
+                replaced_count: 1,
+                jaccard_prev: Some(0.5),
+                created_at: String::new(),
+            }],
+        )
+        .unwrap();
+    db.execute(
+        "DELETE FROM factor_combine_segment_models WHERE factor_id=?1 AND study_id=?2 AND segment_seq=2",
+        [lin_fid, study.id],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM study_segment_evals WHERE factor_id=?1 AND study_id=?2 AND segment_seq=2",
+        [lin_fid, study.id],
+    )
+    .unwrap();
+    let re_eval = f
+        .store
+        .evaluate_accepted_lgbm_on_segment(study.id, 2, &mut data, &blobs_dir, None, None)
+        .unwrap();
+    assert_eq!(re_eval, 1);
+    let lin_seg2 = f
+        .store
+        .get_segment_combine_model(lin_fid, study.id, 2)
+        .unwrap()
+        .expect("lin seg2 model after remap");
+    assert!(
+        lin_seg2
+            .input_factors
+            .iter()
+            .any(|x| x.id == Some(f_new.id))
+    );
+
+    // 5. Idempotency: calling extend_rolling_factor_set_slices again returns identical slices.
+    let slices_before = f.store.load_factor_set_slices(set_id).unwrap();
+    let pool = ComputePool::new(2);
+    let slices_after =
+        qsuite_worker_proto::KernelSession::with_local_cache(&mut data, &pool, |backend| {
+            crate::factor_sets::extend_rolling_factor_set_slices(
+                &f.store, study.id, set_id, 2, backend, None,
+            )
+        })
+        .unwrap();
+    assert_eq!(slices_before, slices_after);
 }
 
 mod gru;

@@ -59,10 +59,10 @@ impl Head {
         }
     }
 
-    fn finish(self, h: usize) -> (Option<f64>, Option<f64>, Option<f64>) {
-        let summary = metrics::ic_summary(self.returns, h);
+    fn finish(self, h: usize, ann: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let summary = metrics::ic_summary_with_ann(self.returns, h, ann);
         (
-            summary.mean.map(|m| m * metrics::ANN / h as f64),
+            summary.mean.map(|m| m * ann / h as f64),
             summary.annualized_ir,
             self.turnover.mean(),
         )
@@ -157,6 +157,7 @@ pub(crate) fn summarize(
     primary: &IcSummary,
     quantiles: Option<&QuantileSummary>,
 ) -> ResearchMetrics {
+    let ann = config.periods_per_year.unwrap_or(metrics::ANN);
     let ic = |h| {
         if h == config.ic_horizon {
             return primary.clone();
@@ -166,7 +167,9 @@ pub(crate) fn summarize(
             quantiles: false,
             ..config.clone()
         };
-        sim::prepare_ic(sample, &c, ctx.mode(), None).0.summary(h)
+        sim::prepare_ic(sample, &c, ctx.mode(), None)
+            .0
+            .summary_with_ann(h, ann)
     };
     let [one, five, ten, twenty] = [1, 5, 10, 20].map(ic);
     let days = &sample.observations[sample.first..];
@@ -177,6 +180,8 @@ pub(crate) fn summarize(
     let mut sorted = Vec::with_capacity(width);
     let mut exposure = Exposure::default();
     let mut heads: [[Head; 2]; 4] = Default::default();
+    let mut custom_head: Option<(qsuite_factor_types::eval::HeadEvalSpec, Head)> =
+        config.custom_head.map(|spec| (spec, Head::default()));
     let mut pool = Average::default();
     for (t, obs) in days.iter().enumerate() {
         pool.push(obs.members.len() as f64);
@@ -210,16 +215,40 @@ pub(crate) fn summarize(
                 );
             }
         }
+        if let Some((spec, head)) = custom_head.as_mut() {
+            let h = spec.horizon;
+            if t % h == 0 && t + h < sample.prices.len() {
+                if sorted.is_empty() {
+                    head.previous.clear();
+                } else {
+                    let mut sum = 0.;
+                    for &i in &obs.members {
+                        let r =
+                            period_return(sample.price(t, i), sample.price(t + h, i)).unwrap_or(0.);
+                        returns[i] = r;
+                        sum += r;
+                    }
+                    let benchmark = sum / sorted.len() as f64;
+                    let top_k = ((sorted.len() as f64) * spec.head_quantile)
+                        .ceil()
+                        .clamp(1.0, sorted.len() as f64) as usize;
+                    head.rebalance(&sorted[..top_k], &returns, benchmark, h > 1);
+                }
+            }
+        }
     }
     let [[a1, b1], [a5, b5], [a10, b10], [a20, b20]] = heads;
-    let (top5_ann_excess, top5_ir, top5_one_sided_turnover) = a1.finish(1);
-    let (top10_ann_excess, top10_ir, top10_one_sided_turnover) = b1.finish(1);
-    let (top5_ann_excess_5d, top5_ir_5d, top5_one_sided_turnover_5d) = a5.finish(5);
-    let (top10_ann_excess_5d, top10_ir_5d, top10_one_sided_turnover_5d) = b5.finish(5);
-    let (top5_ann_excess_10d, top5_ir_10d, top5_one_sided_turnover_10d) = a10.finish(10);
-    let (top10_ann_excess_10d, top10_ir_10d, top10_one_sided_turnover_10d) = b10.finish(10);
-    let (top5_ann_excess_20d, top5_ir_20d, top5_one_sided_turnover_20d) = a20.finish(20);
-    let (top10_ann_excess_20d, top10_ir_20d, top10_one_sided_turnover_20d) = b20.finish(20);
+    let (top5_ann_excess, top5_ir, top5_one_sided_turnover) = a1.finish(1, ann);
+    let (top10_ann_excess, top10_ir, top10_one_sided_turnover) = b1.finish(1, ann);
+    let (top5_ann_excess_5d, top5_ir_5d, top5_one_sided_turnover_5d) = a5.finish(5, ann);
+    let (top10_ann_excess_5d, top10_ir_5d, top10_one_sided_turnover_5d) = b5.finish(5, ann);
+    let (top5_ann_excess_10d, top5_ir_10d, top5_one_sided_turnover_10d) = a10.finish(10, ann);
+    let (top10_ann_excess_10d, top10_ir_10d, top10_one_sided_turnover_10d) = b10.finish(10, ann);
+    let (top5_ann_excess_20d, top5_ir_20d, top5_one_sided_turnover_20d) = a20.finish(20, ann);
+    let (top10_ann_excess_20d, top10_ir_20d, top10_one_sided_turnover_20d) = b20.finish(20, ann);
+    let (custom_head_ann_excess, custom_head_ir, custom_head_one_sided_turnover) = custom_head
+        .map(|(spec, head)| head.finish(spec.horizon, ann))
+        .unwrap_or((None, None, None));
     let universe = ctx.avg_universe_size();
     ResearchMetrics {
         rank_ic_1d: one.mean,
@@ -273,5 +302,56 @@ pub(crate) fn summarize(
         coverage: pool.mean().filter(|_| universe > 0.).map(|p| p / universe),
         tie_ratio: Some(health::ties(days)),
         rank_autocorr_1d: health::autocorrelation(days),
+        custom_head_ann_excess,
+        custom_head_ir,
+        custom_head_one_sided_turnover,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qsuite_factor_types::eval::{HeadEvalSpec, annualization_periods};
+
+    #[test]
+    fn dynamic_annualization_periods_match_market_and_interval() {
+        assert_eq!(
+            annualization_periods("cn_a", "1d").to_bits(),
+            242.0_f64.to_bits()
+        );
+        assert_eq!(
+            annualization_periods("crypto", "1d").to_bits(),
+            365.0_f64.to_bits()
+        );
+        assert_eq!(
+            annualization_periods("crypto", "4h").to_bits(),
+            2_190.0_f64.to_bits()
+        );
+        assert_eq!(
+            annualization_periods("crypto", "1h").to_bits(),
+            8_760.0_f64.to_bits()
+        );
+        assert_eq!(
+            annualization_periods("crypto", "15m").to_bits(),
+            35_040.0_f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn custom_head_eval_populates_ann_excess_ir_and_turnover() {
+        let mut head = Head::default();
+        let returns = [0.02, 0.01, -0.01, 0.0];
+        head.rebalance(&[0, 1], &returns, 0.0, true);
+        head.rebalance(&[0, 2], &returns, 0.0, true);
+        head.rebalance(&[0, 1], &returns, 0.0, true);
+        let (ann_excess, ir, turnover) = head.finish(5, 365.0);
+        assert!(ann_excess.is_some_and(|v| v > 0.0 && v.is_finite()));
+        assert!(ir.is_some_and(f64::is_finite));
+        assert!(turnover.is_some_and(|v| (0.0..=1.0).contains(&v)));
+        let spec = HeadEvalSpec {
+            horizon: 5,
+            head_quantile: 0.1,
+        };
+        assert_eq!(spec.horizon, 5);
     }
 }

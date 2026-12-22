@@ -269,6 +269,9 @@ impl IcWorkspace {
 }
 
 pub(crate) fn ic_summary(x: Vec<f64>, h: usize) -> IcSummary {
+    ic_summary_with_ann(x, h, ANN)
+}
+pub(crate) fn ic_summary_with_ann(x: Vec<f64>, h: usize, ann: f64) -> IcSummary {
     let periods = x.len();
     let avg = (periods > 0).then(|| mean(&x));
     let std = avg.and_then(|m| std(&x, m));
@@ -278,19 +281,30 @@ pub(crate) fn ic_summary(x: Vec<f64>, h: usize) -> IcSummary {
         mean: avg,
         std,
         ir,
-        annualized_ir: ir.map(|v| v * (ANN / h as f64).sqrt()),
+        annualized_ir: ir.map(|v| v * (ann / h as f64).sqrt()),
         t_stat: ir.map(|v| v * (periods as f64).sqrt()),
         win_rate: avg.map(|_| x.iter().filter(|&&v| v > 0.0).count() as f64 / periods as f64),
     }
 }
+#[cfg(test)]
 pub(crate) fn portfolio(rows: &[DailyEvalRow], book: f64, skip_build: bool) -> PortfolioMetrics {
+    portfolio_with_ann(rows, book, skip_build, ANN)
+}
+pub(crate) fn portfolio_with_ann(
+    rows: &[DailyEvalRow],
+    book: f64,
+    skip_build: bool,
+    ann_periods: f64,
+) -> PortfolioMetrics {
     let l = rows.len() as f64;
     let returns: Vec<_> = rows.iter().map(|r| r.excess_pnl / book).collect();
     let avg = mean(&returns);
     let vol = std(&returns, avg);
-    let ir = vol.filter(|s| *s > 1e-15).map(|s| avg / s * ANN.sqrt());
+    let ir = vol
+        .filter(|s| *s > 1e-15)
+        .map(|s| avg / s * ann_periods.sqrt());
     let excess_pnl = rows.iter().map(|r| r.excess_pnl).sum::<f64>();
-    let ann = excess_pnl / book / l * ANN;
+    let ann = excess_pnl / book / l * ann_periods;
     let (mut c, mut peak, mut dd) = (0.0, 0.0_f64, 0.0_f64);
     let (mut duration, mut longest) = (0, 0);
     for r in rows {
@@ -312,8 +326,8 @@ pub(crate) fn portfolio(rows: &[DailyEvalRow], book: f64, skip_build: bool) -> P
         excess_pnl,
         total_excess_return: excess_pnl / book,
         ann_excess_return: ann,
-        ann_raw_return: rows.iter().map(|r| r.raw_pnl).sum::<f64>() / book / l * ANN,
-        ann_excess_vol: vol.map(|s| s * ANN.sqrt()),
+        ann_raw_return: rows.iter().map(|r| r.raw_pnl).sum::<f64>() / book / l * ann_periods,
+        ann_excess_vol: vol.map(|s| s * ann_periods.sqrt()),
         ir,
         max_drawdown: dd,
         max_dd_days: longest,
@@ -330,25 +344,37 @@ pub(crate) fn portfolio(rows: &[DailyEvalRow], book: f64, skip_build: bool) -> P
             .map(|(v, s)| s * (ann.abs() / v.max(0.125)).sqrt()),
     }
 }
+#[cfg(test)]
 pub(crate) fn yearly(rows: &[DailyEvalRow], book: f64) -> Vec<YearlyMetrics> {
+    yearly_with_ann(rows, book, ANN)
+}
+pub(crate) fn yearly_with_ann(
+    rows: &[DailyEvalRow],
+    book: f64,
+    ann_periods: f64,
+) -> Vec<YearlyMetrics> {
     rows.chunk_by(|a, b| a.date.year() == b.date.year())
         .enumerate()
         .map(|(i, year)| YearlyMetrics {
             year: year[0].date.year(),
             trading_days: year.len(),
-            metrics: portfolio(year, book, i == 0),
+            metrics: portfolio_with_ann(year, book, i == 0, ann_periods),
         })
         .collect()
 }
+#[cfg(test)]
 pub(crate) fn quantiles(series: [Vec<f64>; 5]) -> QuantileSummary {
+    quantiles_with_ann(series, ANN)
+}
+pub(crate) fn quantiles_with_ann(series: [Vec<f64>; 5], ann_periods: f64) -> QuantileSummary {
     let buckets = std::array::from_fn(|i| {
         let avg = mean(&series[i]);
         QuantileBucketMetrics {
             label: format!("Q{}", i + 1),
-            ann_excess_return: avg * ANN,
+            ann_excess_return: avg * ann_periods,
             ir: std(&series[i], avg)
                 .filter(|s| *s > 1e-15)
-                .map(|s| avg / s * ANN.sqrt()),
+                .map(|s| avg / s * ann_periods.sqrt()),
         }
     });
     let returns = buckets.each_ref().map(|q| q.ann_excess_return);

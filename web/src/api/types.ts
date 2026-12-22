@@ -337,7 +337,9 @@ export interface CombineConfig extends SampleOptions {
   label_horizon: number;
   label_mode: LabelMode;
   signal_ema_halflife?: number | null;
-  context_factor_ids?: number[] | null;
+  extra_factor_ids?: number[] | null;
+  ts_zscore_factor_ids?: number[] | null;
+  monotone_by_factor?: Record<string, number> | null;
   ts_norm_window?: number | null;
   preprocess: FeaturePreprocess;
   lgbm: LgbmTrainParams;
@@ -370,6 +372,29 @@ export type FactorSetPriority =
   | 'net_top5_excess_5d'
   | 'net_top5_excess_10d';
 
+export interface FactorSetRollingSpec {
+  step_bars: number;
+  window_bars: number;
+  eval_horizon: number;
+  head_quantile?: number;
+  max_replacements?: number | null;
+  auto_import_global?: boolean;
+}
+
+export interface FactorSetSliceRecord {
+  set_id: number;
+  segment_seq: number;
+  slice_seq: number;
+  window_start: string;
+  window_end: string;
+  effective_date: string;
+  eval_config_hash: string;
+  factor_ids: number[];
+  replaced_count: number;
+  jaccard_prev: number | null;
+  created_at: string;
+}
+
 export interface FactorSetFilterSpec {
   accepted_only?: boolean;
   parent_set_id?: number | null;
@@ -377,6 +402,8 @@ export interface FactorSetFilterSpec {
   combine_op?: FactorSetCombineOp | null;
   eval_start?: string | null;
   eval_end?: string | null;
+  neutralize?: string | null;
+  rolling?: FactorSetRollingSpec | null;
   round_trip_cost_bps?: number | null;
   min_ir?: number | null;
   min_fitness?: number | null;
@@ -410,6 +437,8 @@ export interface FactorSetItemSummary {
   positive_year_ratio: number | null;
   folded_count: number;
   has_fingerprint: boolean;
+  active_slices?: number;
+  total_slices?: number;
 }
 
 export interface FactorSetPreview {
@@ -468,6 +497,7 @@ export interface StudyFactorSetPage {
 export interface StudyFactorSetDetail extends StudyFactorSetRecord {
   factor_ids: number[];
   items: FactorSetItemSummary[];
+  slices?: FactorSetSliceRecord[];
 }
 
 export interface CreateStudyFactorSetInput {
@@ -539,8 +569,10 @@ export interface LgbmFactorSpec {
   oos_predicted_cells: number;
   combine_config: CombineConfig;
   input_factors: { id: number | null; name: string; expr_hash: string; warmup_days: number; expr_toml: string }[];
+  extra_factors?: { id: number | null; name: string; expr_hash: string; warmup_days: number; expr_toml: string }[];
   folds: {
     fold_index: number;
+    slice_seq?: number | null;
     train_start: string;
     train_end: string;
     valid_start: string | null;
@@ -569,7 +601,7 @@ export interface LgbmFactorSpec {
     split_share: number;
     mean_coef?: number | null;
     coef_std?: number | null;
-    is_context?: boolean;
+    is_extra?: boolean;
   }[];
 }
 
@@ -1142,6 +1174,8 @@ export interface StudyRecord {
   min_list_days: number;
   neutralize: string;
   exec_price: string;
+  ignore_discovery_watermark?: boolean;
+  holdout_policy?: 'frozen_last_fold' | 'rolling_continuation';
   current_segment_seq: number;
   status: StudyStatus;
   is_default: boolean;

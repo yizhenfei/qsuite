@@ -1,7 +1,9 @@
 mod allocate;
+mod attribution;
 mod filter;
 
 pub use allocate::*;
+pub use attribution::*;
 pub use filter::*;
 
 use crate::context::{
@@ -72,6 +74,10 @@ impl_portfolio_trade_ctx!(BarCloseContext);
 
 /// 错峰多子桶权重账本别名（与 [`TrancheBook`] 完全等价）。
 pub type StaggeredWeightBook = TrancheBook;
+/// 滚动多子桶权重账本别名（与 [`TrancheBook`] 完全等价）。
+pub type RollingWeightBook = TrancheBook;
+/// 冷启动/预热分母模式别名（与 [`TrancheWarmupMode`] 完全等价）。
+pub type ColdStartMode = TrancheWarmupMode;
 
 /// 零浮点权重调仓死区规则。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +88,8 @@ pub enum Deadband {
     RelativePct(u16),
     /// 相对死区附加最小绝对下限：`max(min_bps, target * pct / 100)`。
     RelativePctMinBps { pct: u16, min_bps: i32 },
+    /// 有符号双向相对死区（以 `max(|current|, |target|)` 为基准）：不跳过清仓与跨零轴翻仓。
+    RelativeBps { rel_bps: i32, min_bps: i32 },
 }
 
 impl Deadband {
@@ -94,12 +102,19 @@ impl Deadband {
             Self::RelativePctMinBps { pct, min_bps } if pct > 100 || min_bps < 0 => Err(format!(
                 "invalid RelativePctMinBps deadband: pct={pct}, min_bps={min_bps}"
             )),
+            Self::RelativeBps { rel_bps, min_bps }
+                if !(0..=10_000).contains(&rel_bps) || min_bps < 0 =>
+            {
+                Err(format!(
+                    "invalid RelativeBps deadband: rel_bps={rel_bps}, min_bps={min_bps}"
+                ))
+            }
             _ => Ok(()),
         }
     }
 
     pub fn should_skip(self, current_bps: i32, target_bps: i32) -> bool {
-        let diff = i128::from((target_bps - current_bps).abs());
+        let diff = i128::from((i64::from(target_bps) - i64::from(current_bps)).abs());
         match self {
             Self::Bps(bps) => diff <= i128::from(bps),
             Self::RelativePct(pct) => {
@@ -108,6 +123,20 @@ impl Deadband {
             Self::RelativePctMinBps { pct, min_bps } => {
                 diff <= i128::from(min_bps)
                     || (target_bps > 0 && diff * 100 <= i128::from(target_bps) * i128::from(pct))
+            }
+            Self::RelativeBps { rel_bps, min_bps } => {
+                if (target_bps == 0 && current_bps != 0)
+                    || (i64::from(current_bps) * i64::from(target_bps) < 0)
+                {
+                    return false;
+                }
+                let base = i128::from(
+                    i64::from(current_bps)
+                        .abs()
+                        .max(i64::from(target_bps).abs()),
+                );
+                let threshold = (base * i128::from(rel_bps) / BPS_DENOM).max(i128::from(min_bps));
+                diff <= threshold
             }
         }
     }
@@ -140,6 +169,8 @@ pub struct TrancheBook {
     cursor: usize,
     filled: usize,
     warmup_mode: TrancheWarmupMode,
+    allow_short: bool,
+    max_gross_bps: Option<i32>,
 }
 
 impl TrancheBook {
@@ -156,6 +187,31 @@ impl TrancheBook {
             cursor: 0,
             filled: 0,
             warmup_mode,
+            allow_short: false,
+            max_gross_bps: None,
+        }
+    }
+
+    /// 创建支持多空有符号双向权重的子桶账本。
+    pub fn new_signed(capacity: usize, max_gross_bps: i32) -> Self {
+        Self::with_signed_warmup(capacity, TrancheWarmupMode::Immediate, max_gross_bps)
+    }
+
+    /// 创建指定预热模式与总敞口上限的有符号双向子桶账本。
+    pub fn with_signed_warmup(
+        capacity: usize,
+        warmup_mode: TrancheWarmupMode,
+        max_gross_bps: i32,
+    ) -> Self {
+        assert!(capacity >= 1, "tranche book capacity must be >= 1");
+        assert!(max_gross_bps >= 0, "max_gross_bps must be >= 0");
+        Self {
+            buckets: vec![BTreeMap::new(); capacity],
+            cursor: 0,
+            filled: 0,
+            warmup_mode,
+            allow_short: true,
+            max_gross_bps: Some(max_gross_bps),
         }
     }
 
@@ -187,7 +243,50 @@ impl TrancheBook {
         Ok(())
     }
 
-    /// 计算当前各标的合成目标权重（bps），总权重保证 `<= 10_000`。
+    /// 推入新一期有符号（可多可空）子桶权重，按总绝对敞口 `sum(|w_i|) <= max_gross_bps` 校验。
+    pub fn push_signed_tranche(
+        &mut self,
+        weights_bps: BTreeMap<Symbol, i32>,
+    ) -> StrategyResult<()> {
+        let cap = i64::from(self.max_gross_bps.unwrap_or(MAX_WEIGHT_BPS));
+        let mut gross: i64 = 0;
+        let mut clean = BTreeMap::new();
+        for (sym, w) in weights_bps {
+            if w == 0 {
+                continue;
+            }
+            gross = gross
+                .checked_add(i64::from(w).abs())
+                .ok_or_else(|| "signed tranche gross weight overflow".to_owned())?;
+            if gross > cap {
+                return Err(format!(
+                    "signed tranche gross weight {gross} bps exceeds max_gross_bps {cap} bps"
+                ));
+            }
+            clean.insert(sym, w);
+        }
+        self.buckets[self.cursor] = clean;
+        self.cursor = (self.cursor + 1) % self.buckets.len();
+        if self.filled < self.buckets.len() {
+            self.filled += 1;
+        }
+        Ok(())
+    }
+
+    /// 推入新一期子桶权重并立即返回融合后的目标权重表。
+    pub fn push_and_blend(
+        &mut self,
+        weights_bps: BTreeMap<Symbol, i32>,
+    ) -> StrategyResult<BTreeMap<Symbol, i32>> {
+        if self.allow_short {
+            self.push_signed_tranche(weights_bps)?;
+        } else {
+            self.push_tranche(weights_bps)?;
+        }
+        Ok(self.target_weights_bps())
+    }
+
+    /// 计算当前各标的合成目标权重（bps）。
     pub fn target_weights_bps(&self) -> BTreeMap<Symbol, i32> {
         if self.filled == 0 {
             return BTreeMap::new();
@@ -203,11 +302,28 @@ impl TrancheBook {
             }
         }
         let mut out = BTreeMap::new();
+        let mut gross: i128 = 0;
         for (sym, sum) in sums {
             let avg = (sum / denom) as i32;
-            if avg > 0 {
+            if self.allow_short {
+                if avg != 0 {
+                    gross += i128::from(avg).abs();
+                    out.insert(sym, avg);
+                }
+            } else if avg > 0 {
                 out.insert(sym, avg);
             }
+        }
+        if self.allow_short
+            && let Some(cap) = self.max_gross_bps
+            && gross > i128::from(cap)
+            && gross > 0
+        {
+            let cap_i = i128::from(cap);
+            for v in out.values_mut() {
+                *v = ((i128::from(*v) * cap_i) / gross) as i32;
+            }
+            out.retain(|_, v| *v != 0);
         }
         out
     }
@@ -289,6 +405,12 @@ pub struct RebalancePolicy {
     pub cost_buffer_bps: i32,
     /// 单笔最小手续费预留；`None` 时 CNY 账户默认预留 `5.0000 CNY`，其余币种为 `0`。
     pub min_order_fee_reserve: Option<Money>,
+    /// 是否允许多空有符号目标权重与先平后开翻仓（默认 `false` 保持纯多头语义）。
+    pub allow_short: bool,
+    /// 可选总杠杆/毛敞口上限（bps，如 `20_000` 表示 2.0x）。
+    pub max_leverage_bps: Option<i32>,
+    /// `on_bar_close` 阶段下是否将隔夜解锁后的 `total_qty` 视作可卖数量（默认 `false`）。
+    pub include_overnight_unlock: bool,
     /// 委托类型，默认市价单。
     pub order_type: OrderType,
     /// 委托标签原始字节。
@@ -307,6 +429,9 @@ impl Default for RebalancePolicy {
             max_total_weight_bps: DEFAULT_MAX_TOTAL_WEIGHT_BPS,
             cost_buffer_bps: DEFAULT_COST_BUFFER_BPS,
             min_order_fee_reserve: None,
+            allow_short: false,
+            max_leverage_bps: None,
+            include_overnight_unlock: false,
             order_type: OrderType::Market,
             tag: [0; 32],
             tag_len: 0,
@@ -351,6 +476,21 @@ impl RebalancePolicy {
         self
     }
 
+    pub fn with_allow_short(mut self, allow_short: bool) -> Self {
+        self.allow_short = allow_short;
+        self
+    }
+
+    pub fn with_max_leverage_bps(mut self, max_leverage_bps: i32) -> Self {
+        self.max_leverage_bps = Some(max_leverage_bps);
+        self
+    }
+
+    pub fn with_include_overnight_unlock(mut self, include: bool) -> Self {
+        self.include_overnight_unlock = include;
+        self
+    }
+
     pub fn with_order_type(mut self, order_type: OrderType) -> Self {
         self.order_type = order_type;
         self
@@ -374,6 +514,7 @@ impl RebalancePolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RebalanceReport {
     pub exited: usize,
+    pub flipped: usize,
     pub trimmed: usize,
     pub bought: usize,
     pub skipped_deadband: usize,
@@ -566,7 +707,12 @@ pub fn rebalance_target_weights_bps(
     if let Some(etf_db) = policy.etf_deadband {
         etf_db.validate()?;
     }
-    if !(1..=MAX_WEIGHT_BPS).contains(&policy.max_total_weight_bps) {
+    if let Some(lev) = policy.max_leverage_bps
+        && lev <= 0
+    {
+        return Err(format!("max_leverage_bps must be positive: {lev}"));
+    }
+    if !(1..=MAX_WEIGHT_BPS).contains(&policy.max_total_weight_bps) && !policy.allow_short {
         return Err(format!(
             "max_total_weight_bps {} outside 1..={MAX_WEIGHT_BPS}",
             policy.max_total_weight_bps
@@ -577,6 +723,9 @@ pub fn rebalance_target_weights_bps(
             "cost_buffer_bps {} outside 0..{MAX_COST_BUFFER_BPS}",
             policy.cost_buffer_bps
         ));
+    }
+    if policy.allow_short {
+        return rebalance_signed_weights_bps(ctx, target_weights_bps, policy);
     }
     let mut raw_sum: i64 = 0;
     for (&sym, &w) in target_weights_bps {
@@ -650,6 +799,7 @@ pub fn rebalance_target_weights_bps(
 
     let mut report = RebalanceReport {
         exited: 0,
+        flipped: 0,
         trimmed: 0,
         bought: 0,
         skipped_deadband: 0,
@@ -670,7 +820,12 @@ pub fn rebalance_target_weights_bps(
         if scaled_targets.contains_key(&sym) || !pos.total_qty.is_positive() {
             continue;
         }
-        if !pos.sellable_qty.is_positive() {
+        let avail_qty = if phase == TradingPhase::OnBarClose && policy.include_overnight_unlock {
+            pos.total_qty
+        } else {
+            pos.sellable_qty
+        };
+        if !avail_qty.is_positive() {
             report.skipped_t1_locked += 1;
             continue;
         }
@@ -686,7 +841,7 @@ pub fn rebalance_target_weights_bps(
             report.skipped_suspended_or_limit += 1;
             continue;
         };
-        let qty = pos.sellable_qty;
+        let qty = avail_qty;
         let order_id = ctx.submit_order(&make_order(sym, Side::Sell, qty, policy))?;
         report.orders.push(order_id);
         report.exited += 1;
@@ -947,6 +1102,366 @@ pub fn rebalance_target_weights_bps(
     Ok(report)
 }
 
+fn signed_value_to_bps(
+    qty: Qty,
+    ref_px: Price,
+    equity: Money,
+    currency: Currency,
+    scale: u8,
+) -> Result<(i32, Money), SdkError> {
+    if qty.raw() == 0 {
+        return Ok((0, Money::zero(currency, scale)));
+    }
+    let abs_qty = Qty::from_raw(qty.raw().abs(), qty.scale);
+    let abs_val = align_money_to(ref_px.notional(abs_qty)?, currency, scale)?;
+    let abs_bps = value_to_bps_floor(abs_val, equity)?;
+    let signed_bps = if qty.is_negative() { -abs_bps } else { abs_bps };
+    Ok((signed_bps, abs_val))
+}
+
+fn rebalance_signed_weights_bps(
+    ctx: &mut (impl StrategyContext + ?Sized),
+    target_weights_bps: &BTreeMap<Symbol, i32>,
+    policy: &RebalancePolicy,
+) -> StrategyResult<RebalanceReport> {
+    let account = ctx.account();
+    let equity = account.total_equity;
+    let avail_cash = account.available_cash;
+    if equity.is_none() || !equity.is_positive() {
+        return Err("invalid total equity".into());
+    }
+    let currency = equity.currency;
+    let money_scale = equity.scale;
+    let equity_aligned = align_money_to(equity, currency, money_scale)?;
+    let fee_reserve = match policy.min_order_fee_reserve {
+        Some(m) => align_money_to(m, currency, money_scale)?,
+        None => Money::zero(currency, money_scale),
+    };
+    let cost_buf_bps = i128::from(policy.cost_buffer_bps);
+    let phase = ctx.trading_phase();
+    let effective_gross_cap = i64::from(
+        policy
+            .max_leverage_bps
+            .unwrap_or(policy.max_total_weight_bps),
+    );
+    let mut raw_gross: i64 = 0;
+    for &w in target_weights_bps.values() {
+        raw_gross = raw_gross
+            .checked_add(i64::from(w).abs())
+            .ok_or_else(|| "signed target gross weight overflow".to_owned())?;
+    }
+    let mut scaled_targets: BTreeMap<Symbol, i32> = BTreeMap::new();
+    for (&sym, &w) in target_weights_bps {
+        if w == 0 {
+            continue;
+        }
+        let eff = if raw_gross > effective_gross_cap && raw_gross > 0 {
+            ((i128::from(w) * i128::from(effective_gross_cap)) / i128::from(raw_gross)) as i32
+        } else {
+            w
+        };
+        if eff != 0 {
+            scaled_targets.insert(sym, eff);
+        }
+    }
+    let mut pos_map = BTreeMap::new();
+    for pos in ctx.positions().to_vec() {
+        if pos.total_qty.raw() != 0 {
+            pos_map.insert(pos.symbol, pos);
+        }
+    }
+    let base_avail =
+        if !account.available_margin.is_none() && account.available_margin.is_positive() {
+            align_money_to(account.available_margin, currency, money_scale)?
+        } else if !avail_cash.is_none() && avail_cash.is_positive() {
+            align_money_to(avail_cash, currency, money_scale)?
+        } else {
+            Money::zero(currency, money_scale)
+        };
+    let mut report = RebalanceReport {
+        exited: 0,
+        flipped: 0,
+        trimmed: 0,
+        bought: 0,
+        skipped_deadband: 0,
+        skipped_suspended_or_limit: 0,
+        skipped_t1_locked: 0,
+        scaled_buys: 0,
+        estimated_sell_proceeds: Money::zero(currency, money_scale),
+        buy_budget: base_avail,
+        orders: Vec::new(),
+    };
+
+    // Track post-unwind signed quantities and remaining gross notional for Pass 2 & Pass 3.
+    let mut effective_qty: BTreeMap<Symbol, Qty> =
+        pos_map.iter().map(|(&s, p)| (s, p.total_qty)).collect();
+    let mut held_gross_notional_raw: i128 = 0;
+
+    let lev_bps = i128::from(policy.max_leverage_bps.unwrap_or(BPS_DENOM as i32));
+    let cost_mult_bps = lev_bps.max(BPS_DENOM);
+    let eff_cost_buf_bps = (cost_buf_bps.saturating_mul(cost_mult_bps) + BPS_DENOM - 1) / BPS_DENOM;
+    let eff_fee_reserve = money_mul_bps_ceil(fee_reserve, cost_mult_bps)?;
+    let mut released_notional_raw: i128 = 0;
+    let close_released_notional = |qty: Qty, ref_px: Price| -> StrategyResult<i128> {
+        let notional = align_money_to(ref_px.notional(qty)?, currency, money_scale)?;
+        let close_cost = money_mul_bps_ceil(notional, cost_buf_bps)?.checked_add(fee_reserve)?;
+        let cost_notional_raw =
+            (i128::from(close_cost.raw()).saturating_mul(cost_mult_bps) + BPS_DENOM - 1)
+                / BPS_DENOM;
+        Ok(i128::from(notional.raw())
+            .saturating_sub(cost_notional_raw)
+            .max(0))
+    };
+
+    // Pass 1: Close non-target positions AND unwind opposite-side leg of cross-zero flips (reduce_only).
+    for (&sym, pos) in &pos_map {
+        let cur_qty = pos.total_qty;
+        let target_bps = scaled_targets.get(&sym).copied().unwrap_or(0);
+        let is_flip =
+            (cur_qty.is_positive() && target_bps < 0) || (cur_qty.is_negative() && target_bps > 0);
+        let is_exit = target_bps == 0;
+        if !is_exit && !is_flip {
+            if let Some(bar) = ctx.bar(sym)
+                && let Some(ref_px) = phase_ref_price(&bar, phase).filter(|p| p.is_positive())
+            {
+                let abs_q = Qty::from_raw(cur_qty.raw().abs(), cur_qty.scale);
+                if let Ok(val) = align_money_to(ref_px.notional(abs_q)?, currency, money_scale) {
+                    held_gross_notional_raw += i128::from(val.raw());
+                }
+            }
+            continue;
+        }
+        let Some(bar) = ctx.bar(sym) else {
+            report.skipped_suspended_or_limit += 1;
+            continue;
+        };
+        let Some(ref_px) = phase_ref_price(&bar, phase).filter(|p| p.is_positive()) else {
+            report.skipped_suspended_or_limit += 1;
+            continue;
+        };
+        let abs_qty = Qty::from_raw(cur_qty.raw().abs(), cur_qty.scale);
+        let side = if cur_qty.is_positive() {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
+        let order = make_order(sym, side, abs_qty, policy).with_reduce_only(true);
+        let oid = ctx.submit_order(&order)?;
+        report.orders.push(oid);
+        if is_flip {
+            report.flipped += 1;
+        } else {
+            report.exited += 1;
+        }
+        let released = estimate_sell_net(
+            abs_qty,
+            ref_px,
+            currency,
+            money_scale,
+            cost_buf_bps,
+            fee_reserve,
+        )?;
+        report.estimated_sell_proceeds = report.estimated_sell_proceeds.checked_add(released)?;
+        released_notional_raw =
+            released_notional_raw.saturating_add(close_released_notional(abs_qty, ref_px)?);
+        effective_qty.insert(sym, Qty::ZERO);
+    }
+
+    struct OpenCandidate {
+        symbol: Symbol,
+        side: Side,
+        ref_price: Price,
+        min_order_qty: Qty,
+        order_qty_step: Qty,
+        desired_notional: Money,
+    }
+    let mut opens = Vec::new();
+    let primary_db = policy
+        .deadband
+        .unwrap_or(Deadband::Bps(policy.deadband_bps));
+
+    // Pass 2: Same-sign reductions (reduce_only) & collect Pass 3 increases/opens/flip second legs.
+    for (&sym, &target_bps) in &scaled_targets {
+        let cur_qty = effective_qty.get(&sym).copied().unwrap_or(Qty::ZERO);
+        let Some(bar) = ctx.bar(sym) else {
+            report.skipped_suspended_or_limit += 1;
+            continue;
+        };
+        let Some(ref_px) = phase_ref_price(&bar, phase).filter(|p| p.is_positive()) else {
+            report.skipped_suspended_or_limit += 1;
+            continue;
+        };
+        let Some(info) = ctx.security_info(sym) else {
+            report.skipped_suspended_or_limit += 1;
+            continue;
+        };
+        let (cur_bps, cur_abs_val) =
+            signed_value_to_bps(cur_qty, ref_px, equity_aligned, currency, money_scale)?;
+        let is_new_entry = cur_qty.raw() == 0;
+        let effective_db = match policy.etf_deadband {
+            Some(etf_db) if info.security_type == SecurityType::Etf => etf_db,
+            _ => primary_db,
+        };
+        if !(policy.skip_deadband_on_entry && is_new_entry)
+            && effective_db.should_skip(cur_bps, target_bps)
+        {
+            report.skipped_deadband += 1;
+            continue;
+        }
+        let target_abs_val = equity_aligned.checked_mul_bps(i64::from(target_bps).abs())?;
+        if cur_qty.raw() != 0 && target_abs_val.raw() < cur_abs_val.raw() {
+            let excess_val = cur_abs_val.checked_sub(target_abs_val)?;
+            let raw_qty = excess_val.affordable_qty(ref_px, info.order_qty_step)?;
+            let abs_held = Qty::from_raw(cur_qty.raw().abs(), cur_qty.scale);
+            let reduce_qty = if raw_qty > abs_held {
+                abs_held
+            } else {
+                raw_qty
+            };
+            if !reduce_qty.is_positive() {
+                report.skipped_deadband += 1;
+                continue;
+            }
+            let side = if cur_qty.is_positive() {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            let order = make_order(sym, side, reduce_qty, policy).with_reduce_only(true);
+            let oid = ctx.submit_order(&order)?;
+            report.orders.push(oid);
+            report.trimmed += 1;
+            let released = estimate_sell_net(
+                reduce_qty,
+                ref_px,
+                currency,
+                money_scale,
+                cost_buf_bps,
+                fee_reserve,
+            )?;
+            report.estimated_sell_proceeds =
+                report.estimated_sell_proceeds.checked_add(released)?;
+            released_notional_raw =
+                released_notional_raw.saturating_add(close_released_notional(reduce_qty, ref_px)?);
+            let reduced_notional =
+                align_money_to(ref_px.notional(reduce_qty)?, currency, money_scale)?;
+            held_gross_notional_raw =
+                held_gross_notional_raw.saturating_sub(i128::from(reduced_notional.raw()));
+        } else if target_abs_val.raw() > cur_abs_val.raw() {
+            let desired_notional = target_abs_val.checked_sub(cur_abs_val)?;
+            let side = if target_bps > 0 {
+                Side::Buy
+            } else {
+                Side::Sell
+            };
+            opens.push(OpenCandidate {
+                symbol: sym,
+                side,
+                ref_price: ref_px,
+                min_order_qty: info.min_order_qty,
+                order_qty_step: info.order_qty_step,
+                desired_notional,
+            });
+        }
+    }
+
+    // Pass 3: Notional budget capped by gross leverage room AND margin/cash availability.
+    let max_gross_notional_raw = i128::from(equity_aligned.raw())
+        .saturating_mul(i128::from(effective_gross_cap))
+        / BPS_DENOM;
+    let leverage_room_raw = max_gross_notional_raw.saturating_sub(held_gross_notional_raw);
+    let base_notional_room = i128::from(base_avail.raw()).saturating_mul(lev_bps) / BPS_DENOM;
+    let max_margin_notional_raw = base_notional_room.saturating_add(released_notional_raw);
+    let budget_raw = leverage_room_raw.min(max_margin_notional_raw).max(0);
+    let budget_money = Money::from_raw(
+        i64::try_from(budget_raw).unwrap_or(i64::MAX),
+        currency,
+        money_scale,
+    );
+    report.buy_budget = budget_money;
+
+    if !opens.is_empty() && budget_money.is_positive() {
+        let mut total_desired: i128 = 0;
+        let mut total_required: i128 = 0;
+        for c in &opens {
+            let req = money_mul_bps_ceil(c.desired_notional, BPS_DENOM + eff_cost_buf_bps)?
+                .checked_add(eff_fee_reserve)?;
+            total_desired = total_desired.saturating_add(i128::from(c.desired_notional.raw()));
+            total_required = total_required.saturating_add(i128::from(req.raw()));
+        }
+        let needs_scaling = total_required > budget_raw;
+        let total_fees = i128::from(eff_fee_reserve.raw()).saturating_mul(opens.len() as i128);
+        let net_for_notional = budget_raw.saturating_sub(total_fees);
+        let scaled_notional_budget = if net_for_notional > 0 {
+            net_for_notional.saturating_mul(BPS_DENOM) / (BPS_DENOM + eff_cost_buf_bps)
+        } else {
+            0
+        };
+        let mut remaining = budget_money;
+        for c in opens {
+            let alloc = if needs_scaling {
+                if scaled_notional_budget <= 0 || total_desired <= 0 {
+                    break;
+                }
+                report.scaled_buys += 1;
+                money_mul_ratio_floor(c.desired_notional, scaled_notional_budget, total_desired)?
+            } else {
+                c.desired_notional
+            };
+            if !alloc.is_positive() {
+                continue;
+            }
+            let raw_qty = alloc.affordable_qty(c.ref_price, c.order_qty_step)?;
+            let mut qty = round_buy_qty(raw_qty, c.min_order_qty, c.order_qty_step);
+            if !qty.is_positive() {
+                continue;
+            }
+            let mut est_cost = estimate_buy_gross_with_buffer(
+                qty,
+                c.ref_price,
+                currency,
+                money_scale,
+                eff_cost_buf_bps,
+                eff_fee_reserve,
+            )?;
+            while est_cost.raw() > remaining.raw() {
+                if remaining.raw() <= eff_fee_reserve.raw() {
+                    qty = Qty::ZERO;
+                    break;
+                }
+                let max_notional = money_mul_ratio_floor(
+                    remaining.checked_sub(eff_fee_reserve)?,
+                    BPS_DENOM,
+                    BPS_DENOM + eff_cost_buf_bps,
+                )?;
+                let retry_raw = max_notional.affordable_qty(c.ref_price, c.order_qty_step)?;
+                let retry_qty = round_buy_qty(retry_raw, c.min_order_qty, c.order_qty_step);
+                if !retry_qty.is_positive() || retry_qty >= qty {
+                    qty = Qty::ZERO;
+                    break;
+                }
+                qty = retry_qty;
+                est_cost = estimate_buy_gross_with_buffer(
+                    qty,
+                    c.ref_price,
+                    currency,
+                    money_scale,
+                    eff_cost_buf_bps,
+                    eff_fee_reserve,
+                )?;
+            }
+            if !qty.is_positive() {
+                continue;
+            }
+            let oid = ctx.submit_order(&make_order(c.symbol, c.side, qty, policy))?;
+            report.orders.push(oid);
+            report.bought += 1;
+            remaining = remaining.checked_sub(est_cost)?;
+        }
+    }
+    Ok(report)
+}
+
 /// 三段式现金安全组合执行器（默认股票相对死区 `±20%`、ETF 绝对死区 `50 bps`、新开仓豁免死区）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreePassExecutor {
@@ -1000,6 +1515,21 @@ impl ThreePassExecutor {
 
     pub fn with_min_order_fee_reserve(mut self, reserve: Money) -> Self {
         self.policy = self.policy.with_min_order_fee_reserve(reserve);
+        self
+    }
+
+    pub fn with_allow_short(mut self, allow_short: bool) -> Self {
+        self.policy = self.policy.with_allow_short(allow_short);
+        self
+    }
+
+    pub fn with_max_leverage_bps(mut self, max_leverage_bps: i32) -> Self {
+        self.policy = self.policy.with_max_leverage_bps(max_leverage_bps);
+        self
+    }
+
+    pub fn with_include_overnight_unlock(mut self, include: bool) -> Self {
+        self.policy = self.policy.with_include_overnight_unlock(include);
         self
     }
 
@@ -2666,5 +3196,353 @@ mod tests {
         // LockedPositions::scan invalid equity error.
         ctx.account.total_equity = Money::zero(Currency::Cny, 4);
         assert!(LockedPositions::scan(&ctx, None).is_err());
+    }
+
+    #[test]
+    fn v6_signed_rolling_book_deadband_merge_flip_margin_unlock_and_attribution() {
+        // ABI version untouched.
+        assert_eq!(crate::ABI_VERSION, 5);
+
+        let a = sym("BTCUSDT-PERP.BINANCE");
+        let b = sym("ETHUSDT-PERP.BINANCE");
+        let s1 = sym("000001.SZ");
+        let s2 = sym("000002.SZ");
+
+        // Signed RollingWeightBook / ColdStartMode aliases + push_and_blend + gross cap.
+        let mut book = RollingWeightBook::with_signed_warmup(2, ColdStartMode::Immediate, 20_000);
+        let w1 = book
+            .push_and_blend(BTreeMap::from([(a, 10_000), (b, -10_000)]))
+            .unwrap();
+        assert_eq!(w1[&a], 10_000);
+        assert_eq!(w1[&b], -10_000);
+        let w2 = book
+            .push_and_blend(BTreeMap::from([(a, -10_000), (b, 10_000)]))
+            .unwrap();
+        assert!(w2.is_empty());
+        assert!(
+            book.push_signed_tranche(BTreeMap::from([(a, 15_000), (b, -6_000)]))
+                .is_err()
+        );
+
+        // Deadband::RelativeBps: scales with max(|cur|, |target|), never skips full exit or cross-zero flip.
+        let db = Deadband::RelativeBps {
+            rel_bps: 2_000, // 20%
+            min_bps: 20,
+        };
+        assert!(db.validate().is_ok());
+        assert!(
+            Deadband::RelativeBps {
+                rel_bps: 10_001,
+                min_bps: 0
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(db.should_skip(1_000, 1_150)); // diff=150 <= max(20, 230)=230
+        assert!(!db.should_skip(1_000, 1_300)); // diff=300 > 260
+        assert!(db.should_skip(50, 65)); // diff=15 <= min_bps=20
+        assert!(!db.should_skip(100, 0)); // full close never skipped
+        assert!(!db.should_skip(10, -10)); // cross-zero flip never skipped
+
+        // merge_weight_books_bps netting, gross cap, and error paths.
+        let b1 = BTreeMap::from([(a, 10_000), (b, -8_000)]);
+        let b2 = BTreeMap::from([(a, -6_000), (b, -8_000)]);
+        let merged = merge_weight_books_bps(&[(&b1, 5_000), (&b2, 5_000)], Some(9_000)).unwrap();
+        // raw: a = +2000, b = -8000 -> gross = 10000 > 9000 -> scaled by 0.9
+        assert_eq!(merged[&a], 1_800);
+        assert_eq!(merged[&b], -7_200);
+        assert!(merge_weight_books_bps(&[(&b1, -1)], None).is_err());
+        assert!(merge_weight_books_bps(&[(&b1, 5_000)], Some(-1)).is_err());
+        assert!(
+            merge_weight_books_bps(&[(&b1, 5_000)], Some(0))
+                .unwrap()
+                .is_empty()
+        );
+
+        // CryptoPerp 2x leveraged cross-zero flip with tight margin: Pass 1 reduce_only unwind,
+        // Pass 3 second leg safely capped without over-allocating margin for leverage-amplified fees.
+        let mk_perp_info = |s: Symbol| crate::types::SecurityInfoView {
+            symbol: s,
+            security_type: crate::types::SecurityType::CryptoPerp,
+            exchange: crate::types::Exchange::Binance,
+            board: crate::types::Board::CryptoPerp,
+            quote_currency: Currency::Usdt,
+            list_date: crate::types::DateInt(20200101),
+            delist_date: crate::types::DateInt(crate::types::DATE_NONE),
+            tick_size: Price::usdt_raw(100),
+            min_order_qty: Qty::from_raw(100, 4),
+            order_qty_step: Qty::from_raw(100, 4),
+            settlement_cycle: crate::types::SettlementCycle::T0,
+            fee_type: crate::types::FeeType::CryptoPerp,
+        };
+        let mk_perp_bar = |s: Symbol, px_usdt: i64| {
+            let p = Price::from_raw(px_usdt * 10_000, Currency::Usdt, 4);
+            BarView {
+                symbol: s,
+                trade_date: crate::types::DateInt(20240102),
+                time_ms: 0,
+                pre_close: p,
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                volume: Qty::from_raw(10_000_000, 4),
+                amount: Money::from_raw(px_usdt * 10_000_000, Currency::Usdt, 4),
+                trade_status: TradeStatus::Trading,
+                risk_status: crate::types::RiskStatus::Normal,
+                has_price_limit: false,
+                limit_up: Price::NONE,
+                limit_down: Price::NONE,
+                unit_nav: Price::NONE,
+            }
+        };
+        let mut perp_acct = mk_account(0, 100_000, Currency::Usdt);
+        // Holding +1500 @ 100 = 150,000 notional -> margin_used=75,000, available_margin=25,000 (2x max lev).
+        perp_acct.margin_used = Money::from_raw(75_000 * 10_000, Currency::Usdt, 4);
+        perp_acct.available_margin = Money::from_raw(25_000 * 10_000, Currency::Usdt, 4);
+        let perp_pos = crate::types::PositionView {
+            symbol: a,
+            total_qty: Qty::from_raw(1_500 * 10_000, 4),
+            sellable_qty: Qty::from_raw(1_500 * 10_000, 4),
+            today_bought_qty: Qty::ZERO,
+            frozen_sell_qty: Qty::ZERO,
+            avg_cost: Price::from_raw(100 * 10_000, Currency::Usdt, 4),
+            last_price: Price::from_raw(100 * 10_000, Currency::Usdt, 4),
+            market_value: Money::from_raw(150_000 * 10_000, Currency::Usdt, 4),
+            unrealized_pnl: Money::zero(Currency::Usdt, 4),
+        };
+        let mut perp_ctx = MockCtx {
+            phase: TradingPhase::OnBarClose,
+            account: perp_acct,
+            positions: vec![perp_pos],
+            bars: BTreeMap::from([(a, mk_perp_bar(a, 100)), (b, mk_perp_bar(b, 100))]),
+            infos: BTreeMap::from([(a, mk_perp_info(a)), (b, mk_perp_info(b))]),
+            orders: Vec::new(),
+        };
+        let exec = ThreePassExecutor::new()
+            .with_allow_short(true)
+            .with_max_leverage_bps(20_000)
+            .with_stock_deadband(db)
+            .with_cost_buffer_bps(50);
+        let targets = BTreeMap::from([(a, -10_000), (b, 10_000)]);
+        let rep = exec.execute(&mut perp_ctx, &targets).unwrap();
+        assert_eq!(rep.flipped, 1);
+        assert!(perp_ctx.orders[0].reduce_only);
+        assert_eq!(perp_ctx.orders[0].symbol, a);
+        assert_eq!(perp_ctx.orders[0].side, Side::Sell);
+        assert_eq!(perp_ctx.orders[0].qty, Qty::from_raw(1_500 * 10_000, 4));
+        // Leveraged margin check: close notional 150k, close cost = 750 margin -> 1.5k notional eq ->
+        // released = 148,500; base_notional_room = 25k * 2 = 50k -> total budget = 198,500 (<= 200k gross cap).
+        assert_eq!(rep.buy_budget.raw(), 198_500 * 10_000);
+        assert_eq!(rep.scaled_buys, 2);
+        // Sum of Pass 3 opening notionals + 2x leveraged opening buffer (100 bps) must fit within budget.
+        let open_notional_raw: i128 = perp_ctx.orders[1..]
+            .iter()
+            .map(|o| i128::from(o.qty.raw()) * 100 / 10_000 * 10_000)
+            .sum();
+        let req_with_lev_buf = open_notional_raw * 10_100 / 10_000;
+        assert!(req_with_lev_buf <= i128::from(rep.buy_budget.raw()));
+
+        // A-share OnBarClose full rotation with include_overnight_unlock=true uses total_qty (sellable_qty=0).
+        let mut cn_ctx = MockCtx {
+            phase: TradingPhase::OnBarClose,
+            account: mk_account(0, 100_000, Currency::Cny),
+            positions: vec![mk_pos(s1, 10_000, 0, 10)],
+            bars: BTreeMap::from([
+                (s1, mk_bar(s1, 10, TradeStatus::Trading, None, None)),
+                (s2, mk_bar(s2, 10, TradeStatus::Trading, None, None)),
+            ]),
+            infos: BTreeMap::from([(s1, mk_info(s1)), (s2, mk_info(s2))]),
+            orders: Vec::new(),
+        };
+        let cn_exec = ThreePassExecutor::new().with_include_overnight_unlock(true);
+        let cn_rep = cn_exec
+            .execute(&mut cn_ctx, &BTreeMap::from([(s2, 9_500)]))
+            .unwrap();
+        assert_eq!(cn_rep.exited, 1);
+        assert_eq!(cn_rep.bought, 1);
+        assert_eq!(cn_rep.skipped_t1_locked, 0);
+
+        // BookAttributionTracker causal shadow returns & correlation matrix.
+        let mut tracker = BookAttributionTracker::new(365);
+        assert_eq!(tracker.periods_per_year(), 365);
+        let p = |v: i64| Price::from_raw(v * 10_000, Currency::Usdt, 4);
+        // Bar 0 records weights only (no prior bar return).
+        tracker.record_bar(
+            "alpha",
+            &BTreeMap::from([(a, 10_000)]),
+            &BTreeMap::from([(a, p(100))]),
+        );
+        tracker.record_bar(
+            "beta",
+            &BTreeMap::from([(a, -10_000)]),
+            &BTreeMap::from([(a, p(100))]),
+        );
+        assert!(tracker.book_returns_e8("alpha").unwrap().is_empty());
+        // Bar 1 realizes +10% for alpha, -10% for beta.
+        tracker.record_bar(
+            "alpha",
+            &BTreeMap::from([(a, 10_000)]),
+            &BTreeMap::from([(a, p(110))]),
+        );
+        tracker.record_bar(
+            "beta",
+            &BTreeMap::from([(a, -10_000)]),
+            &BTreeMap::from([(a, p(110))]),
+        );
+        // Bar 2 realizes -10/110 for alpha, +10/110 for beta.
+        tracker.record_bar(
+            "alpha",
+            &BTreeMap::from([(a, 10_000)]),
+            &BTreeMap::from([(a, p(100))]),
+        );
+        tracker.record_bar(
+            "beta",
+            &BTreeMap::from([(a, -10_000)]),
+            &BTreeMap::from([(a, p(100))]),
+        );
+        assert_eq!(tracker.book_returns_e8("alpha").unwrap()[0], 10_000_000);
+        assert_eq!(tracker.book_returns_e8("beta").unwrap()[0], -10_000_000);
+        let summary = tracker.summary();
+        assert_eq!(summary.names, vec!["alpha", "beta"]);
+        assert!(summary.correlation_matrix[0][1] < -0.999);
+        assert!(summary.metrics["alpha"].ann_volatility > 0.0);
+
+        // Additional edge branches for TrancheBook::new_signed, merge_weight_books_bps,
+        // rebalance_signed_weights_bps (exit, trim, short open, deadband skip, missing bar),
+        // BookAttributionTracker skips, and empty/constant stats.
+        let mut signed_only = TrancheBook::new_signed(2, 10_000);
+        assert!(
+            signed_only
+                .push_signed_tranche(BTreeMap::from([(a, 0), (b, -5_000)]))
+                .is_ok()
+        );
+        let merged_edge =
+            merge_weight_books_bps(&[(&BTreeMap::from([(a, 0), (b, 5_000)]), 0)], Some(10_000))
+                .unwrap();
+        assert!(merged_edge.is_empty());
+        let mut trim_ctx = MockCtx {
+            phase: TradingPhase::OnBarClose,
+            account: perp_acct,
+            positions: vec![
+                perp_pos,
+                crate::types::PositionView {
+                    symbol: s1,
+                    total_qty: Qty::from_raw(-500 * 10_000, 4),
+                    sellable_qty: Qty::from_raw(500 * 10_000, 4),
+                    today_bought_qty: Qty::ZERO,
+                    frozen_sell_qty: Qty::ZERO,
+                    avg_cost: Price::from_raw(10 * 10_000, Currency::Usdt, 4),
+                    last_price: Price::from_raw(10 * 10_000, Currency::Usdt, 4),
+                    market_value: Money::from_raw(5_000 * 10_000, Currency::Usdt, 4),
+                    unrealized_pnl: Money::zero(Currency::Usdt, 4),
+                },
+            ],
+            bars: BTreeMap::from([(a, mk_perp_bar(a, 100)), (b, mk_perp_bar(b, 100))]),
+            infos: BTreeMap::from([(a, mk_perp_info(a)), (b, mk_perp_info(b))]),
+            orders: Vec::new(),
+        };
+        let trim_exec = ThreePassExecutor::new()
+            .with_allow_short(true)
+            .with_max_leverage_bps(20_000)
+            .with_stock_deadband(Deadband::RelativeBps {
+                rel_bps: 1_000,
+                min_bps: 20,
+            })
+            .with_cost_buffer_bps(10);
+        // Trim a from +150% -> +100% (reduce_only sell), exit s1 (skipped no bar), short b -50%.
+        let trim_rep = trim_exec
+            .execute(&mut trim_ctx, &BTreeMap::from([(a, 10_000), (b, -5_000)]))
+            .unwrap();
+        assert_eq!(trim_rep.trimmed, 1);
+        assert_eq!(trim_rep.bought, 1);
+        assert_eq!(trim_rep.skipped_suspended_or_limit, 1);
+        assert!(trim_ctx.orders[0].reduce_only);
+        // Tracker edge cases: zero weight, missing price, NONE price, currency mismatch.
+        tracker.record_bar(
+            "edge",
+            &BTreeMap::from([(a, 10_000), (b, 0), (s1, 5_000)]),
+            &BTreeMap::from([(a, p(100)), (b, Price::NONE)]),
+        );
+        tracker.record_bar(
+            "edge",
+            &BTreeMap::from([(a, 10_000)]),
+            &BTreeMap::from([(a, Price::cny_yuan(100))]),
+        );
+        let edge_summary = tracker.summary();
+        assert_eq!(edge_summary.metrics["edge"].bars, 1);
+        let mut long_only = TrancheBook::new(2);
+        let lo_w = long_only
+            .push_and_blend(BTreeMap::from([(s1, 5_000)]))
+            .unwrap();
+        assert_eq!(lo_w[&s1], 5_000);
+        // stats.rs empty & constant-series edge branches.
+        let empty_metrics = crate::stats::compute_book_attribution_fixed(&[], 365.0);
+        assert_eq!(empty_metrics.bars, 0);
+        assert_eq!(empty_metrics.sharpe.to_bits(), 0.0_f64.to_bits());
+        let const_corr = crate::stats::return_correlation_matrix_fixed(&[&[1, 1, 1], &[0, 0, 0]]);
+        assert_eq!(const_corr[0][1].to_bits(), 0.0_f64.to_bits());
+        let short_exit_pos = crate::types::PositionView {
+            symbol: b,
+            total_qty: Qty::from_raw(-100 * 10_000, 4),
+            sellable_qty: Qty::from_raw(100 * 10_000, 4),
+            today_bought_qty: Qty::ZERO,
+            frozen_sell_qty: Qty::ZERO,
+            avg_cost: Price::from_raw(100 * 10_000, Currency::Usdt, 4),
+            last_price: Price::from_raw(100 * 10_000, Currency::Usdt, 4),
+            market_value: Money::from_raw(10_000 * 10_000, Currency::Usdt, 4),
+            unrealized_pnl: Money::zero(Currency::Usdt, 4),
+        };
+        let mut db_skip_ctx = MockCtx {
+            phase: TradingPhase::OnBarClose,
+            account: perp_acct,
+            positions: vec![perp_pos, short_exit_pos],
+            bars: BTreeMap::from([(a, mk_perp_bar(a, 100)), (b, mk_perp_bar(b, 100))]),
+            infos: BTreeMap::from([(a, mk_perp_info(a)), (b, mk_perp_info(b))]),
+            orders: Vec::new(),
+        };
+        // a stays within RelativeBps deadband (150% vs 145%); b flips short -> long (reduce_only Buy + open Buy).
+        let db_rep = exec
+            .execute(&mut db_skip_ctx, &BTreeMap::from([(a, 14_500), (b, 4_000)]))
+            .unwrap();
+        assert_eq!(db_rep.flipped, 1);
+        assert_eq!(db_rep.skipped_deadband, 1);
+        assert_eq!(db_skip_ctx.orders[0].side, Side::Buy);
+        assert!(db_skip_ctx.orders[0].reduce_only);
+        // Short exit with target=0 (buy to close).
+        let mut close_short_ctx = MockCtx {
+            phase: TradingPhase::OnBarClose,
+            account: perp_acct,
+            positions: vec![short_exit_pos],
+            bars: BTreeMap::from([(b, mk_perp_bar(b, 100))]),
+            infos: BTreeMap::from([(b, mk_perp_info(b))]),
+            orders: Vec::new(),
+        };
+        let cs_rep = exec
+            .execute(&mut close_short_ctx, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(cs_rep.exited, 1);
+        assert_eq!(close_short_ctx.orders[0].side, Side::Buy);
+        assert!(close_short_ctx.orders[0].reduce_only);
+        // Zero-target exit with no bar is skipped; invalid total_equity returns Err.
+        let mut err_ctx = close_short_ctx;
+        err_ctx.account.total_equity = Money::zero(Currency::Usdt, 4);
+        assert!(exec.execute(&mut err_ctx, &BTreeMap::new()).is_err());
+        // Signed RollingWeightBook cap scaling when average gross exceeds max_gross_bps (edge).
+        let mut sb = RollingWeightBook::new_signed(1, 10_000);
+        sb.push_signed_tranche(BTreeMap::from([(a, 6_000), (b, -4_000)]))
+            .unwrap();
+        let sb_w = sb.target_weights_bps();
+        assert_eq!(sb_w[&a], 6_000);
+        assert_eq!(sb_w[&b], -4_000);
+        assert!(
+            sb.push_signed_tranche(BTreeMap::from([(a, i32::MAX)]))
+                .is_err()
+        );
+        assert!(
+            TrancheBook::new_signed(1, 5_000)
+                .push_signed_tranche(BTreeMap::from([(a, 3_000), (b, -3_000)]))
+                .is_err()
+        );
     }
 }

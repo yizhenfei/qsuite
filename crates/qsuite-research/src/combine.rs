@@ -1,7 +1,7 @@
 use super::{Result, invalid, parse_stored};
 use qsuite_combine::{
     FoldModelSnapshot, decode_fold_models_blob, encode_fold_models_blob,
-    predict_on_view_with_context_runtime,
+    predict_on_view_with_progress,
 };
 use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport, NeutralizeMode};
 use qsuite_factor_store::*;
@@ -11,6 +11,7 @@ use qsuite_worker_proto::{
     FinalizeCombineRequest, KernelBackend, KernelProgress, MAX_MESSAGE_BYTES, OrderedItemSpec,
     OrderedRequestSource, PrepareCombineRequest, ProtoError, RequestStream, RunCombineRequest,
     RunCombineShardRequest, StreamDecision, WireCombineInputFactor, WireCombineShardPart,
+    WireFactorSetSlice,
 };
 use std::{
     ops::Range,
@@ -67,7 +68,9 @@ struct CombineShardSource {
     eval_template: EvalConfig,
     combine_config: qsuite_combine::CombineConfig,
     inputs: Vec<WireCombineInputFactor>,
-    context_inputs: Vec<WireCombineInputFactor>,
+    extra_inputs: Vec<WireCombineInputFactor>,
+    factor_set_slices: Vec<WireFactorSetSlice>,
+    fold_index_offset: usize,
     all_ranges: Vec<Range<usize>>,
     pending_indices: Vec<usize>,
     total_folds: usize,
@@ -109,7 +112,9 @@ impl OrderedRequestSource for CombineShardSource {
             eval_template: self.eval_template.clone(),
             combine_config: self.combine_config.clone(),
             inputs: self.inputs.clone(),
-            context_inputs: self.context_inputs.clone(),
+            extra_inputs: self.extra_inputs.clone(),
+            factor_set_slices: self.factor_set_slices.clone(),
+            fold_index_offset: self.fold_index_offset,
             fold_start: range.start,
             fold_end: range.end,
             total_folds: self.total_folds,
@@ -180,18 +185,34 @@ pub fn evaluate_archived_lgbm_factor(
     config: &EvalConfig,
     factor: &FactorRecord,
 ) -> Result<FactorEvalReport> {
-    let checked = spec.checked_inputs()?;
-    let context_checked = spec.checked_context_inputs()?;
+    let mut checked = spec.checked_inputs()?;
+    let seen_ids: std::collections::BTreeSet<i64> =
+        spec.input_factors.iter().filter_map(|f| f.id).collect();
+    for (snap, c) in spec.extra_factors.iter().zip(spec.checked_extra_inputs()?) {
+        if snap.id.is_none_or(|id| !seen_ids.contains(&id)) {
+            checked.push(c);
+        }
+    }
     let models = read_models(spec, blobs_dir)?;
-    let signals = predict_on_view_with_context_runtime(
+    let ts_cols = spec.ts_zscore_col_indices();
+    let projection = qsuite_combine::Projection {
+        preprocess: spec.combine_config.effective_preprocess(),
+        sampling: spec.combine_config.sampling(),
+        signal_ema_halflife: spec.combine_config.signal_ema_halflife,
+        winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
+        ts_norm_window: (!ts_cols.is_empty())
+            .then(|| spec.combine_config.resolved_ts_norm_window()),
+        ts_zscore_col_indices: ts_cols,
+    };
+    let signals = predict_on_view_with_progress(
         context.0,
-        spec.combine_config.projection(),
+        projection,
         &checked,
-        &context_checked,
         &models,
         library_path,
         None,
         || false,
+        None,
     )
     .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
     let values = qsuite_combine::signal_matrix(context, signals);
@@ -218,7 +239,22 @@ pub(super) fn execute_study_combine_run_with_backend(
         return Ok(run);
     }
     let (study, factors) = store.study_combine_inputs(&run)?;
-    let context_factors = store.study_combine_context_inputs(&run)?;
+    let extra_factors = store.study_combine_extra_inputs(&run)?;
+    let factor_set_slices: Vec<WireFactorSetSlice> = if let Some(set_id) = run.factor_set_id {
+        store
+            .load_factor_set_slices(set_id)?
+            .into_iter()
+            .map(|s| {
+                Ok(WireFactorSetSlice {
+                    slice_seq: s.slice_seq,
+                    effective_date: parse_stored(s.effective_date)?,
+                    factor_ids: s.factor_ids,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let eval_template = segment_template(&study, run.segment_seq)?;
     let to_wire = |f: &FactorRecord| WireCombineInputFactor {
         id: Some(f.id),
@@ -226,7 +262,7 @@ pub(super) fn execute_study_combine_run_with_backend(
         expr_toml: f.expr_toml.clone(),
     };
     let inputs = factors.iter().map(to_wire).collect();
-    let context_inputs = context_factors.iter().map(to_wire).collect();
+    let extra_inputs = extra_factors.iter().map(to_wire).collect();
     let expected_sampling = run.combine_config.sampling();
     let single_req = RunCombineRequest {
         segment_start: eval_template.start,
@@ -234,7 +270,9 @@ pub(super) fn execute_study_combine_run_with_backend(
         eval_template: eval_template.clone(),
         combine_config: run.combine_config.clone(),
         inputs,
-        context_inputs,
+        extra_inputs,
+        factor_set_slices,
+        fold_index_offset: 0,
     };
     let seeds_count = run
         .combine_config
@@ -262,7 +300,9 @@ pub(super) fn execute_study_combine_run_with_backend(
             eval_template: single_req.eval_template.clone(),
             combine_config: single_req.combine_config.clone(),
             inputs: single_req.inputs.clone(),
-            context_inputs: single_req.context_inputs.clone(),
+            extra_inputs: single_req.extra_inputs.clone(),
+            factor_set_slices: single_req.factor_set_slices.clone(),
+            fold_index_offset: single_req.fold_index_offset,
         });
         let prep_result = backend.execute_request_with_progress(prep_req, stop, None);
         if stop.load(Ordering::Acquire) || matches!(prep_result, Err(ProtoError::Cancelled)) {
@@ -317,7 +357,9 @@ pub(super) fn execute_study_combine_run_with_backend(
                 &single_req.eval_template,
                 &single_req.combine_config,
                 &single_req.inputs,
-                &single_req.context_inputs,
+                &single_req.extra_inputs,
+                &single_req.factor_set_slices,
+                single_req.fold_index_offset,
                 prepared.resolved_start,
                 prepared.resolved_end,
                 total_folds,
@@ -381,7 +423,9 @@ pub(super) fn execute_study_combine_run_with_backend(
                     eval_template: single_req.eval_template.clone(),
                     combine_config: single_req.combine_config.clone(),
                     inputs: single_req.inputs.clone(),
-                    context_inputs: single_req.context_inputs.clone(),
+                    extra_inputs: single_req.extra_inputs.clone(),
+                    factor_set_slices: single_req.factor_set_slices.clone(),
+                    fold_index_offset: single_req.fold_index_offset,
                     all_ranges: shard_ranges.clone(),
                     pending_indices: pending_indices.clone(),
                     total_folds,
@@ -452,8 +496,8 @@ pub(super) fn execute_study_combine_run_with_backend(
                         if shard_ckpt.factors.is_none() {
                             shard_ckpt.factors = Some(shard.factors);
                         }
-                        if shard_ckpt.context_factors.is_none() {
-                            shard_ckpt.context_factors = Some(shard.context_factors);
+                        if shard_ckpt.extra_factors.is_none() {
+                            shard_ckpt.extra_factors = Some(shard.extra_factors);
                         }
                         shard_ckpt.completed.insert(
                             orig_idx,
@@ -562,11 +606,12 @@ pub(super) fn execute_study_combine_run_with_backend(
                 eval_template: single_req.eval_template,
                 combine_config: single_req.combine_config,
                 inputs: single_req.inputs,
-                context_inputs: single_req.context_inputs,
+                extra_inputs: single_req.extra_inputs,
+                factor_set_slices: single_req.factor_set_slices,
                 factors: shard_ckpt
                     .factors
                     .ok_or_else(|| invalid("missing finalized combine factors"))?,
-                context_factors: shard_ckpt.context_factors.unwrap_or_default(),
+                extra_factors: shard_ckpt.extra_factors.unwrap_or_default(),
                 shards: finalize_parts,
                 blobs: finalize_blobs,
             });
@@ -625,7 +670,7 @@ pub(super) fn execute_study_combine_run_with_backend(
         || report.combo_hash.len() != 64
         || !report.combo_hash.bytes().all(|b| b.is_ascii_hexdigit())
         || report.factors.len() != factors.len()
-        || report.context_factors.len() != context_factors.len()
+        || report.extra_factors.len() != extra_factors.len()
         || output.fold_summaries.is_empty()
         || output.fold_summaries.len() != report.folds.len()
         || !output
@@ -652,10 +697,10 @@ pub(super) fn execute_study_combine_run_with_backend(
             expr_toml: f.expr_toml.clone(),
         })
         .collect::<Vec<_>>();
-    let context_snapshots = report
-        .context_factors
+    let extra_snapshots = report
+        .extra_factors
         .iter()
-        .zip(&context_factors)
+        .zip(&extra_factors)
         .map(|(meta, f)| LgbmInputFactorSnapshot {
             id: meta.id,
             name: meta.name.clone(),
@@ -668,11 +713,11 @@ pub(super) fn execute_study_combine_run_with_backend(
     if !sha.eq_ignore_ascii_case(&output.model_sha256) {
         return Err(invalid("combination model CAS digest mismatch"));
     }
-    let saved = store.complete_study_combine_run_with_context(
+    let saved = store.complete_study_combine_run_with_extra(
         run_id,
         &report,
         &snapshots,
-        &context_snapshots,
+        &extra_snapshots,
         &sha,
         Some(stop),
     );
@@ -691,17 +736,45 @@ pub fn lgbm_eval_request(
     eval_template: EvalConfig,
     blobs_dir: &Path,
 ) -> Result<ComputeRequest> {
-    let blobs = read_blob(blobs_dir, &spec.model_blob_sha256)?;
-    let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
+    let ts_zscore_col_indices = spec.ts_zscore_col_indices();
+    lgbm_eval_request_for_model(
+        spec.input_factors,
+        spec.extra_factors,
+        spec.model_blob_sha256,
+        spec.combine_config,
+        ts_zscore_col_indices,
+        factor_expr_hash,
+        eval_template,
+        blobs_dir,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds EvalCombineRequest from either base LgbmFactorSpec or SegmentCombineModelRecord"
+)]
+pub fn lgbm_eval_request_for_model(
+    input_factors: Vec<LgbmInputFactorSnapshot>,
+    extra_factors: Vec<LgbmInputFactorSnapshot>,
+    model_blob_sha256: String,
+    combine_config: qsuite_combine::CombineConfig,
+    ts_zscore_col_indices: Vec<usize>,
+    factor_expr_hash: String,
+    eval_template: EvalConfig,
+    blobs_dir: &Path,
+) -> Result<ComputeRequest> {
+    let blobs = read_blob(blobs_dir, &model_blob_sha256)?;
+    let model_sha256 = model_blob_sha256.to_ascii_lowercase();
     qsuite_worker_proto::verify_blob_sha256(&blobs, &model_sha256).map_err(combine_error)?;
     let model_blob = qsuite_worker_proto::BlobRef {
         offset: 0,
         len: u32::try_from(blobs.len()).map_err(invalid)?,
     };
-    let ts_norm_window = (!spec.context_factors.is_empty())
-        .then(|| spec.combine_config.resolved_context_ts_norm_window());
-    let inputs = spec
-        .input_factors
+    let ts_norm_window =
+        (!ts_zscore_col_indices.is_empty()).then(|| combine_config.resolved_ts_norm_window());
+    let seen_input_ids: std::collections::BTreeSet<i64> =
+        input_factors.iter().filter_map(|f| f.id).collect();
+    let inputs = input_factors
         .into_iter()
         .map(|f| WireCombineInputFactor {
             id: f.id,
@@ -709,9 +782,9 @@ pub fn lgbm_eval_request(
             expr_toml: f.expr_toml,
         })
         .collect();
-    let context_inputs = spec
-        .context_factors
+    let extra_inputs = extra_factors
         .into_iter()
+        .filter(|f| f.id.is_none_or(|id| !seen_input_ids.contains(&id)))
         .map(|f| WireCombineInputFactor {
             id: f.id,
             name: f.name,
@@ -723,19 +796,213 @@ pub fn lgbm_eval_request(
         segment_end: eval_template.end,
         eval_template,
         factor_expr_hash,
-        model_kind: spec.combine_config.model_kind(),
-        preprocess: spec.combine_config.effective_preprocess(),
-        sampling: spec.combine_config.sampling(),
-        signal_ema_halflife: spec.combine_config.signal_ema_halflife,
-        winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
+        model_kind: combine_config.model_kind(),
+        preprocess: combine_config.effective_preprocess(),
+        sampling: combine_config.sampling(),
+        signal_ema_halflife: combine_config.signal_ema_halflife,
+        winsor_clip_sigma: combine_config.effective_winsor_clip_sigma(),
         ts_norm_window,
+        ts_zscore_col_indices,
         inputs,
-        context_inputs,
+        extra_inputs,
         fold_count: None,
         model_sha256,
         model_blob,
         blobs,
     }))
+}
+
+fn unified_snapshot_ids(
+    inputs: &[LgbmInputFactorSnapshot],
+    extra: &[LgbmInputFactorSnapshot],
+) -> Vec<Option<i64>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(inputs.len() + extra.len());
+    for f in inputs.iter().chain(extra.iter()) {
+        if let Some(id) = f.id
+            && !seen.insert(id)
+        {
+            continue;
+        }
+        out.push(f.id);
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds segment continuation model by extending rolling slices and concatenating prior and new folds"
+)]
+fn ensure_segment_continuation_model(
+    store: &FactorStore,
+    study: &StudyRecord,
+    segment_seq: i32,
+    factor: &FactorRecord,
+    spec: &LgbmFactorSpec,
+    backend: &mut dyn KernelBackend,
+    blobs_dir: &Path,
+    stop: &AtomicBool,
+) -> Result<SegmentCombineModelRecord> {
+    if let Some(existing) = store.get_segment_combine_model(factor.id, study.id, segment_seq)? {
+        return Ok(existing);
+    }
+    let mut wire_slices: Vec<WireFactorSetSlice> = Vec::new();
+    let mut slice_records: Vec<FactorSetSliceRecord> = Vec::new();
+    if let Some(set_id) = spec.factor_set_id {
+        let fs = store.get_study_factor_set(Some(&study.id.to_string()), set_id)?;
+        if fs.set.spec.is_rolling() {
+            slice_records = crate::factor_sets::extend_rolling_factor_set_slices(
+                store,
+                study.id,
+                set_id,
+                segment_seq,
+                backend,
+                Some(stop),
+            )?;
+            wire_slices = slice_records
+                .iter()
+                .map(|s| {
+                    Ok(WireFactorSetSlice {
+                        slice_seq: s.slice_seq,
+                        effective_date: parse_stored(s.effective_date.clone())?,
+                        factor_ids: s.factor_ids.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+        }
+    }
+    let (prev_inputs, prev_extra, prev_sha, prev_summaries, prev_cells) = if let Some(prev) =
+        store.latest_segment_combine_model_up_to(factor.id, study.id, segment_seq - 1)?
+    {
+        (
+            prev.input_factors,
+            prev.extra_factors,
+            prev.model_blob_sha256,
+            prev.folds,
+            prev.oos_predicted_cells,
+        )
+    } else {
+        (
+            spec.input_factors.clone(),
+            spec.extra_factors.clone(),
+            spec.model_blob_sha256.clone(),
+            spec.folds.clone(),
+            spec.oos_predicted_cells,
+        )
+    };
+    let prev_bytes = read_blob(blobs_dir, &prev_sha)?;
+    qsuite_worker_proto::verify_blob_sha256(&prev_bytes, &prev_sha).map_err(combine_error)?;
+    let mut prev_folds = decode_fold_models_blob(&prev_bytes)
+        .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
+    let mut new_inputs = prev_inputs.clone();
+    let mut known_ids: std::collections::BTreeSet<i64> =
+        new_inputs.iter().filter_map(|f| f.id).collect();
+    if !slice_records.is_empty() {
+        let mut extra_needed = Vec::new();
+        for s in &slice_records {
+            for &fid in &s.factor_ids {
+                if known_ids.insert(fid) {
+                    extra_needed.push(fid);
+                }
+            }
+        }
+        for fid in extra_needed {
+            let rec = store.get_factor_in_study(Some(study.id), &fid.to_string())?;
+            let checked = qsuite_factor::check_factor(
+                &qsuite_factor::FactorSpec::parse_toml(&rec.expr_toml)
+                    .map_err(FactorStoreError::Factor)?,
+            )
+            .map_err(FactorStoreError::Factor)?;
+            new_inputs.push(LgbmInputFactorSnapshot {
+                id: Some(rec.id),
+                name: rec.name.unwrap_or_else(|| format!("#{fid}")),
+                expr_hash: rec.expr_hash,
+                warmup_days: checked.warmup_days,
+                expr_toml: rec.expr_toml,
+            });
+        }
+    }
+    let old_unified = unified_snapshot_ids(&prev_inputs, &prev_extra);
+    let new_unified = unified_snapshot_ids(&new_inputs, &prev_extra);
+    let new_pos_by_id: std::collections::HashMap<i64, usize> = new_unified
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| id.map(|fid| (fid, i)))
+        .collect();
+    if new_unified != old_unified {
+        let old_to_new: Vec<u16> = old_unified
+            .iter()
+            .enumerate()
+            .map(|(old_idx, id_opt)| {
+                let mapped = id_opt
+                    .and_then(|fid| new_pos_by_id.get(&fid).copied())
+                    .unwrap_or(old_idx);
+                u16::try_from(mapped).map_err(|_| invalid("feature index exceeds u16"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for fold in &mut prev_folds {
+            if let Some(indices) = &mut fold.active_input_indices {
+                for idx in indices.iter_mut() {
+                    let old_i = usize::from(*idx);
+                    if let Some(&new_i) = old_to_new.get(old_i) {
+                        *idx = new_i;
+                    }
+                }
+            } else {
+                fold.active_input_indices = Some(old_to_new.clone());
+            }
+        }
+    }
+    let to_wire = |f: &LgbmInputFactorSnapshot| WireCombineInputFactor {
+        id: f.id,
+        name: f.name.clone(),
+        expr_toml: f.expr_toml.clone(),
+    };
+    let seen_input_ids: std::collections::BTreeSet<i64> =
+        new_inputs.iter().filter_map(|f| f.id).collect();
+    let eval_template = segment_template(study, segment_seq)?;
+    let req = ComputeRequest::RunCombine(RunCombineRequest {
+        segment_start: eval_template.start,
+        segment_end: eval_template.end,
+        eval_template,
+        combine_config: spec.combine_config.clone(),
+        inputs: new_inputs.iter().map(to_wire).collect(),
+        extra_inputs: prev_extra
+            .iter()
+            .filter(|f| f.id.is_none_or(|id| !seen_input_ids.contains(&id)))
+            .map(to_wire)
+            .collect(),
+        factor_set_slices: wire_slices,
+        fold_index_offset: prev_folds.len(),
+    });
+    let res = backend.execute_request_with_progress(req, stop, None);
+    let ComputeResponse::CombineCompleted(out) = res.map_err(combine_error)? else {
+        return Err(invalid("expected CombineCompleted for continuation"));
+    };
+    let new_model_bytes = out.model_blob.bytes(&out.blobs).map_err(combine_error)?;
+    qsuite_worker_proto::verify_blob_sha256(new_model_bytes, &out.model_sha256)
+        .map_err(combine_error)?;
+    let new_folds = decode_fold_models_blob(new_model_bytes)
+        .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
+    let mut combined_folds = prev_folds;
+    combined_folds.extend(new_folds);
+    let mut combined_summaries = prev_summaries;
+    combined_summaries.extend(out.report.folds);
+    let combined_bytes = encode_fold_models_blob(&combined_folds).map_err(invalid)?;
+    let combined_sha = put_blob(blobs_dir, &combined_bytes)?;
+    let rec = SegmentCombineModelRecord {
+        factor_id: factor.id,
+        study_id: study.id,
+        segment_seq,
+        input_factors: new_inputs,
+        extra_factors: prev_extra,
+        model_blob_sha256: combined_sha,
+        folds: combined_summaries,
+        oos_predicted_cells: prev_cells.saturating_add(out.report.oos_predicted_cells),
+        created_at: String::new(),
+    };
+    store.save_segment_combine_model(&rec)?;
+    Ok(rec)
 }
 
 pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
@@ -817,7 +1084,40 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
             cfg.booksize = locked.booksize;
             cfg.ic_horizon = locked.ic_horizon;
         }
-        let req = lgbm_eval_request(spec, factor.expr_hash, cfg, blobs_dir)?;
+        let train_seg = store
+            .factor_combine_train_segment_seq(study_id, factor.id)?
+            .unwrap_or(1);
+        let req = if study.holdout_policy == HoldoutCombinePolicy::RollingContinuation
+            && segment_seq > train_seg
+        {
+            let seg_model = ensure_segment_continuation_model(
+                store,
+                &study,
+                segment_seq,
+                &factor,
+                &spec,
+                backend,
+                blobs_dir,
+                stop,
+            )?;
+            let ts_cols = resolve_ts_zscore_col_indices(
+                &seg_model.input_factors,
+                &seg_model.extra_factors,
+                &spec.combine_config,
+            );
+            lgbm_eval_request_for_model(
+                seg_model.input_factors,
+                seg_model.extra_factors,
+                seg_model.model_blob_sha256,
+                spec.combine_config,
+                ts_cols,
+                factor.expr_hash,
+                cfg,
+                blobs_dir,
+            )?
+        } else {
+            lgbm_eval_request(spec, factor.expr_hash, cfg, blobs_dir)?
+        };
         let result = backend.execute_request_with_progress(req, stop, None);
         if stop.load(Ordering::Acquire) {
             break;

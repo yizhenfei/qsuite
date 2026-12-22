@@ -1656,6 +1656,8 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
             min_list_days: 60,
             neutralize: "none",
             exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[StudySegmentInput {
                 name: "Screening".into(),

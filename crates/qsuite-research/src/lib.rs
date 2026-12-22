@@ -929,6 +929,36 @@ fn prepare_seed_eval_for_window(
     backend: &mut dyn KernelBackend,
     stop: Option<&AtomicBool>,
 ) -> Result<PrepareSeedEvalOutput> {
+    prepare_seed_eval_with_overrides(
+        study,
+        segment_start,
+        segment_end,
+        None,
+        None,
+        None,
+        backend,
+        stop,
+    )
+}
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal seed eval preparation supporting optional neutralize, custom head, and annualization overrides"
+)]
+fn prepare_seed_eval_with_overrides(
+    study: &StudyRecord,
+    segment_start: TradeDate,
+    segment_end: Option<TradeDate>,
+    neutralize_override: Option<NeutralizeMode>,
+    custom_head: Option<qsuite_factor_types::eval::HeadEvalSpec>,
+    periods_per_year: Option<f64>,
+    backend: &mut dyn KernelBackend,
+    stop: Option<&AtomicBool>,
+) -> Result<PrepareSeedEvalOutput> {
+    let neutralize = match neutralize_override {
+        Some(mode) => mode,
+        None if study.neutralize == "none" => NeutralizeMode::None,
+        None => parse_stored(study.neutralize.clone())?,
+    };
     let request = PrepareSeedEvalRequest {
         segment_start,
         segment_end,
@@ -938,12 +968,10 @@ fn prepare_seed_eval_for_window(
             .min_list_days
             .try_into()
             .map_err(|_| invalid("invalid min_list_days"))?,
-        neutralize: if study.neutralize == "none" {
-            NeutralizeMode::None
-        } else {
-            parse_stored(study.neutralize.clone())?
-        },
+        neutralize,
         exec_price: parse_stored(study.exec_price.clone())?,
+        custom_head,
+        periods_per_year,
     };
     let ComputeResponse::SeedEvalPrepared(prepared) =
         compute(backend, ComputeRequest::PrepareSeedEval(request), stop)?

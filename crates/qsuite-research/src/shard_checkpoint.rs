@@ -117,8 +117,12 @@ pub struct CombineShardCheckpoint {
     pub total_folds: usize,
     pub shard_ranges: Vec<(usize, usize)>,
     pub factors: Option<Vec<CombineFactorMeta>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_factors: Option<Vec<CombineFactorMeta>>,
+    #[serde(
+        default,
+        alias = "context_factors",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extra_factors: Option<Vec<CombineFactorMeta>>,
     pub completed: BTreeMap<usize, SavedCombineShard>,
 }
 
@@ -130,7 +134,7 @@ impl CombineShardCheckpoint {
             total_folds,
             shard_ranges: ranges.iter().map(|r| (r.start, r.end)).collect(),
             factors: None,
-            context_factors: None,
+            extra_factors: None,
             completed: BTreeMap::new(),
         }
     }
@@ -174,10 +178,10 @@ impl CombineShardCheckpoint {
             ok
         });
         if loaded.completed.is_empty()
-            && (loaded.factors.is_some() || loaded.context_factors.is_some())
+            && (loaded.factors.is_some() || loaded.extra_factors.is_some())
         {
             loaded.factors = None;
-            loaded.context_factors = None;
+            loaded.extra_factors = None;
             dirty = true;
         }
         (loaded, dirty)
@@ -267,7 +271,9 @@ pub fn compute_combine_plan_hash(
     eval_template: &EvalConfig,
     combine_config: &qsuite_combine::CombineConfig,
     inputs: &[WireCombineInputFactor],
-    context_inputs: &[WireCombineInputFactor],
+    extra_inputs: &[WireCombineInputFactor],
+    factor_set_slices: &[qsuite_worker_proto::WireFactorSetSlice],
+    fold_index_offset: usize,
     resolved_start: TradeDate,
     resolved_end: TradeDate,
     total_folds: usize,
@@ -280,7 +286,9 @@ pub fn compute_combine_plan_hash(
         "eval_template": eval_template,
         "combine_config": combine_config,
         "inputs": inputs,
-        "context_inputs": context_inputs,
+        "extra_inputs": extra_inputs,
+        "factor_set_slices": factor_set_slices,
+        "fold_index_offset": fold_index_offset,
         "resolved_start": resolved_start.to_string(),
         "resolved_end": resolved_end.to_string(),
         "total_folds": total_folds,

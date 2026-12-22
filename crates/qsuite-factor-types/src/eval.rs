@@ -106,6 +106,25 @@ pub enum EvalTypeError {
     #[error("{0}")]
     InvalidConfig(String),
 }
+/// Specification for an additional arbitrary head-quantile portfolio evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeadEvalSpec {
+    pub horizon: usize,
+    pub head_quantile: f64,
+}
+
+/// Returns the annualization periods per year for a market domain and bar interval.
+pub fn annualization_periods(market: &str, bar_interval: &str) -> f64 {
+    match market {
+        "crypto" => bar_interval
+            .parse::<qsuite_core::BarInterval>()
+            .map(|i| i.crypto_bars_per_year() as f64)
+            .unwrap_or(365.0),
+        _ => 242.0,
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EvalConfig {
     #[serde(with = "crate::display_serde")]
@@ -124,6 +143,10 @@ pub struct EvalConfig {
     pub ic_horizon: usize,
     pub quantiles: bool,
     pub param_overrides: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_head: Option<HeadEvalSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods_per_year: Option<f64>,
 }
 impl EvalConfig {
     pub fn new(start: TradeDate) -> Self {
@@ -141,6 +164,8 @@ impl EvalConfig {
             ic_horizon: 1,
             quantiles: true,
             param_overrides: vec![],
+            custom_head: None,
+            periods_per_year: None,
         }
     }
     pub fn resolved_benchmark(&self) -> SecurityId {
@@ -175,6 +200,21 @@ impl EvalConfig {
             if invalid {
                 return Err(EvalTypeError::InvalidConfig(format!("invalid {field}")));
             }
+        }
+        if let Some(ch) = self.custom_head
+            && (!(1..=60).contains(&ch.horizon)
+                || !ch.head_quantile.is_finite()
+                || ch.head_quantile <= 0.0
+                || ch.head_quantile > 0.5)
+        {
+            return Err(EvalTypeError::InvalidConfig("invalid custom_head".into()));
+        }
+        if let Some(ann) = self.periods_per_year
+            && (!ann.is_finite() || ann <= 0.0)
+        {
+            return Err(EvalTypeError::InvalidConfig(
+                "invalid periods_per_year".into(),
+            ));
         }
         Ok(mode)
     }
@@ -525,6 +565,12 @@ pub struct ResearchMetrics {
     pub coverage: Option<f64>,
     pub tie_ratio: Option<f64>,
     pub rank_autocorr_1d: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_head_ann_excess: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_head_ir: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_head_one_sided_turnover: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

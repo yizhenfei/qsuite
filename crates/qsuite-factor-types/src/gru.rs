@@ -766,6 +766,8 @@ impl GruMineEvalConfig {
             booksize: self.booksize,
             ic_horizon: self.ic_horizon,
             quantiles: self.quantiles.unwrap_or(true),
+            custom_head: None,
+            periods_per_year: None,
             param_overrides: Vec::new(),
         })
     }

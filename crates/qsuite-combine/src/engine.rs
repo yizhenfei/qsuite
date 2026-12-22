@@ -48,6 +48,13 @@ pub struct Fold {
     pub pred: Range<usize>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CombineSlice {
+    pub slice_seq: usize,
+    pub effective_date: TradeDate,
+    pub factor_ids: Vec<i64>,
+}
+
 pub fn combine_fields(checked: &[CheckedFactor]) -> FieldSet {
     let mut fields = FieldSet::from_batch(checked);
     fields.insert(BuiltinField::AdjVolume);
@@ -55,16 +62,16 @@ pub fn combine_fields(checked: &[CheckedFactor]) -> FieldSet {
 }
 
 pub fn combine_fields_for_config(checked: &[CheckedFactor], config: &CombineConfig) -> FieldSet {
-    combine_fields_with_context(checked, &[], config)
+    combine_fields_with_extra(checked, &[], config)
 }
 
-pub fn combine_fields_with_context(
+pub fn combine_fields_with_extra(
     checked: &[CheckedFactor],
-    context_checked: &[CheckedFactor],
+    extra_checked: &[CheckedFactor],
     config: &CombineConfig,
 ) -> FieldSet {
     let mut fields = combine_fields(checked);
-    for c in context_checked {
+    for c in extra_checked {
         for &f in FieldSet::from_checked(c).iter() {
             fields.insert(f);
         }
@@ -77,23 +84,232 @@ pub fn combine_fields_with_context(
 
 pub fn combine_inference_warmup(
     checked: &[CheckedFactor],
-    context_checked: &[CheckedFactor],
+    ts_zscore_col_indices: &[usize],
     ts_norm_window: Option<usize>,
 ) -> usize {
     let input_warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
-    if context_checked.is_empty() {
+    if ts_zscore_col_indices.is_empty() {
         return input_warmup;
     }
-    let ctx_lead = ts_norm_window
-        .unwrap_or(qsuite_factor_types::combine::DEFAULT_CONTEXT_TS_NORM_WINDOW)
+    let ts_lead = ts_norm_window
+        .unwrap_or(qsuite_factor_types::combine::DEFAULT_TS_NORM_WINDOW)
         .saturating_sub(1);
-    let ctx_warmup = context_checked
+    let ts_warmup = ts_zscore_col_indices
         .iter()
+        .filter_map(|&idx| checked.get(idx))
         .map(|f| f.warmup_days)
         .max()
         .unwrap_or(0)
-        .saturating_add(ctx_lead);
-    input_warmup.max(ctx_warmup)
+        .saturating_add(ts_lead);
+    input_warmup.max(ts_warmup)
+}
+
+pub fn resolve_ts_zscore_col_indices(
+    factor_ids: &[Option<i64>],
+    ts_zscore_factor_ids: Option<&[i64]>,
+) -> Result<Vec<usize>, CombineError> {
+    let Some(ids) = ts_zscore_factor_ids else {
+        return Ok(Vec::new());
+    };
+    let mut cols = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let Some(pos) = factor_ids.iter().position(|fid| *fid == Some(id)) else {
+            return Err(CombineError::InvalidConfig(format!(
+                "ts_zscore_factor_ids entry #{id} is not present in combine inputs or extra_factor_ids"
+            )));
+        };
+        if !cols.contains(&pos) {
+            cols.push(pos);
+        }
+    }
+    cols.sort_unstable();
+    Ok(cols)
+}
+
+fn slice_matrix_cols(matrix: &[f32], rows: usize, total_cols: usize, active: &[u16]) -> Vec<f32> {
+    let width = active.len();
+    let mut out = vec![0.0_f32; rows * width];
+    for (src, dst) in matrix
+        .chunks_exact(total_cols)
+        .zip(out.chunks_exact_mut(width))
+    {
+        for (d, &col) in dst.iter_mut().zip(active) {
+            *d = src[usize::from(col)];
+        }
+    }
+    out
+}
+
+fn build_monotone_vector(
+    mono_map: &BTreeMap<i64, i8>,
+    all_inputs: &[CombineInputFactor],
+    active: Option<&[u16]>,
+) -> Vec<i8> {
+    match active {
+        Some(cols) => cols
+            .iter()
+            .map(|&col| {
+                all_inputs[usize::from(col)]
+                    .id
+                    .and_then(|id| mono_map.get(&id).copied())
+                    .unwrap_or(0)
+            })
+            .collect(),
+        None => all_inputs
+            .iter()
+            .map(|f| f.id.and_then(|id| mono_map.get(&id).copied()).unwrap_or(0))
+            .collect(),
+    }
+}
+
+type UnifiedInputs = (
+    Vec<CombineInputFactor>,
+    Vec<bool>,
+    HashMap<i64, usize>,
+    Vec<usize>,
+    Vec<usize>,
+);
+
+fn resolve_unified_inputs(
+    inputs: &[CombineInputFactor],
+    extra_inputs: &[CombineInputFactor],
+    combine_config: &CombineConfig,
+    slices: &[CombineSlice],
+) -> Result<UnifiedInputs, CombineError> {
+    let mut all_inputs = Vec::with_capacity(inputs.len() + extra_inputs.len());
+    let mut is_extra = Vec::with_capacity(inputs.len() + extra_inputs.len());
+    let mut id_to_col: HashMap<i64, usize> = HashMap::new();
+    for inp in inputs {
+        let col = all_inputs.len();
+        if let Some(id) = inp.id {
+            id_to_col.entry(id).or_insert(col);
+        }
+        all_inputs.push(inp.clone());
+        is_extra.push(false);
+    }
+    for ext in extra_inputs {
+        if let Some(id) = ext.id
+            && let Some(&existing) = id_to_col.get(&id)
+        {
+            is_extra[existing] = true;
+            continue;
+        }
+        let col = all_inputs.len();
+        if let Some(id) = ext.id {
+            id_to_col.insert(id, col);
+        }
+        all_inputs.push(ext.clone());
+        is_extra.push(true);
+    }
+    if let Some(extra_ids) = combine_config.extra_factor_ids.as_deref() {
+        for &id in extra_ids {
+            let Some(&col) = id_to_col.get(&id) else {
+                return Err(CombineError::InvalidConfig(format!(
+                    "extra_factor_ids entry #{id} missing from combine extra_inputs"
+                )));
+            };
+            is_extra[col] = true;
+        }
+    }
+    let extra_cols: Vec<usize> = is_extra
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &flag)| flag.then_some(idx))
+        .collect();
+    let fids: Vec<Option<i64>> = all_inputs.iter().map(|f| f.id).collect();
+    let ts_cols =
+        resolve_ts_zscore_col_indices(&fids, combine_config.ts_zscore_factor_ids.as_deref())?;
+    if !slices.is_empty() && combine_config.lgbm.monotone_constraints.is_some() {
+        return Err(CombineError::InvalidConfig(
+            "rolling factor set requires monotone_by_factor instead of positional lgbm.monotone_constraints".into(),
+        ));
+    }
+    if slices.is_empty()
+        && let Some(mono) = &combine_config.monotone_by_factor
+    {
+        for &id in mono.keys() {
+            if !id_to_col.contains_key(&id) {
+                return Err(CombineError::InvalidConfig(format!(
+                    "monotone_by_factor key #{id} is not present in combine inputs or extra_factor_ids"
+                )));
+            }
+        }
+    }
+    for s in slices {
+        for &id in &s.factor_ids {
+            if !id_to_col.contains_key(&id) {
+                return Err(CombineError::InvalidConfig(format!(
+                    "factor set slice #{} references unknown factor #{id}",
+                    s.slice_seq
+                )));
+            }
+        }
+    }
+    Ok((all_inputs, is_extra, id_to_col, extra_cols, ts_cols))
+}
+
+fn schedule_with_slices(
+    oos: Range<usize>,
+    dates: &[TradeDate],
+    combine_config: &CombineConfig,
+    slices: &[CombineSlice],
+) -> Vec<(Fold, Option<(usize, usize)>)> {
+    if !slices.is_empty() && combine_config.is_zero_param_linear() {
+        if oos.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cur = oos.start;
+        while cur < oos.end {
+            let cur_date = dates[cur];
+            let pos = slices.partition_point(|s| s.effective_date <= cur_date);
+            if pos == 0 {
+                // Advance to the first date covered by slices[0].
+                let first_eff = slices[0].effective_date;
+                let next_idx = dates[cur..oos.end].partition_point(|&d| d < first_eff);
+                if next_idx == 0 {
+                    cur += 1;
+                } else {
+                    cur += next_idx;
+                }
+                continue;
+            }
+            let slice_idx = pos - 1;
+            let next_slice_start = slices
+                .get(slice_idx + 1)
+                .map(|s| cur + dates[cur..oos.end].partition_point(|&d| d < s.effective_date))
+                .unwrap_or(oos.end);
+            let seg_end = next_slice_start.min(oos.end);
+            if seg_end > cur {
+                out.push((
+                    Fold {
+                        train: 0..0,
+                        valid: None,
+                        pred: cur..seg_end,
+                    },
+                    Some((slice_idx, slices[slice_idx].slice_seq)),
+                ));
+            }
+            cur = seg_end.max(cur + 1);
+        }
+        return out;
+    }
+    let raw_folds: Vec<Fold> = schedule(oos, combine_config).collect();
+    if slices.is_empty() {
+        return raw_folds.into_iter().map(|f| (f, None)).collect();
+    }
+    let mut out = Vec::with_capacity(raw_folds.len());
+    for fold in raw_folds {
+        let lookup_idx = fold.valid.as_ref().map_or(fold.pred.start, |v| v.start);
+        let lookup_date = dates[lookup_idx];
+        let pos = slices.partition_point(|s| s.effective_date <= lookup_date);
+        if pos == 0 {
+            continue;
+        }
+        let slice_idx = pos - 1;
+        out.push((fold, Some((slice_idx, slices[slice_idx].slice_seq))));
+    }
+    out
 }
 
 fn validate_monotone_len(
@@ -311,7 +527,7 @@ pub struct CombineShardResult {
     pub oos_row_end: usize,
     pub securities_count: usize,
     pub factors: Vec<CombineFactorMeta>,
-    pub context_factors: Vec<CombineFactorMeta>,
+    pub extra_factors: Vec<CombineFactorMeta>,
     pub folds: Vec<FoldSummary>,
     pub fold_models: Vec<FoldModelSnapshot>,
     pub per_fold_gain: Vec<Vec<f64>>,
@@ -878,7 +1094,8 @@ fn linear_config_hash_view(c: &CombineConfig) -> serde_json::Value {
 
 fn combo_hash(
     factors: &[CombineFactorMeta],
-    context_factors: &[CombineFactorMeta],
+    extra_factors: &[CombineFactorMeta],
+    slices: &[CombineSlice],
     combine_config: &CombineConfig,
     eval_config: &EvalConfig,
     ctx: &EvalContext,
@@ -901,7 +1118,26 @@ fn combo_hash(
         eval_config.ic_horizon,
         eval_config.quantiles,
     );
-    let bytes = if combine_config.is_linear() {
+    let has_new_fields = !extra_factors.is_empty()
+        || !slices.is_empty()
+        || combine_config.ts_zscore_factor_ids.is_some()
+        || combine_config.monotone_by_factor.is_some();
+    let bytes = if has_new_fields {
+        let extra_hashes: Vec<_> = extra_factors.iter().map(|f| &f.expr_hash).collect();
+        let slice_sig: Vec<_> = slices
+            .iter()
+            .map(|s| (s.slice_seq, s.effective_date.to_string(), &s.factor_ids))
+            .collect();
+        serde_json::to_vec(&(
+            "combine_v5_rolling",
+            ctx.0.manifest_id.as_str(),
+            hashes,
+            extra_hashes,
+            slice_sig,
+            combine_config,
+            eval_details,
+        ))
+    } else if combine_config.is_linear() {
         serde_json::to_vec(&(
             "combine_linear_v1",
             ctx.0.manifest_id.as_str(),
@@ -909,21 +1145,11 @@ fn combo_hash(
             linear_config_hash_view(combine_config),
             eval_details,
         ))
-    } else if context_factors.is_empty() {
+    } else {
         serde_json::to_vec(&(
             "combine_v3",
             ctx.0.manifest_id.as_str(),
             hashes,
-            combine_config,
-            eval_details,
-        ))
-    } else {
-        let context_hashes: Vec<_> = context_factors.iter().map(|f| &f.expr_hash).collect();
-        serde_json::to_vec(&(
-            "combine_v4",
-            ctx.0.manifest_id.as_str(),
-            hashes,
-            context_hashes,
             combine_config,
             eval_details,
         ))
@@ -932,29 +1158,63 @@ fn combo_hash(
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn normalize_importance(rows: &mut [FeatureImportanceRow], fold_count: usize) {
-    let n = fold_count as f64;
+fn normalize_importance_with_models(
+    rows: &mut [FeatureImportanceRow],
+    fold_models: &[FoldModelSnapshot],
+) {
+    let fold_count = fold_models.len();
+    if fold_count == 0 {
+        return;
+    }
+    let has_active = fold_models.iter().any(|m| m.active_input_indices.is_some());
     let total_gain = rows.iter().map(|row| row.gain).sum::<f64>();
     let total_split = rows.iter().map(|row| row.split).sum::<f64>();
-    for row in rows.iter_mut() {
+    for (col_idx, row) in rows.iter_mut().enumerate() {
+        let seen = if has_active {
+            fold_models
+                .iter()
+                .filter(|m| {
+                    m.active_input_indices
+                        .as_ref()
+                        .is_none_or(|idxs| idxs.iter().any(|&i| usize::from(i) == col_idx))
+                })
+                .count()
+        } else {
+            fold_count
+        };
         if total_gain > 0.0 {
             row.gain_share = row.gain / total_gain;
         }
         if total_split > 0.0 {
             row.split_share = row.split / total_split;
         }
-        row.total_folds = fold_count;
-        row.gain /= n;
-        row.split /= n;
+        row.total_folds = seen;
+        let denom = seen.max(1) as f64;
+        row.gain /= denom;
+        row.split /= denom;
     }
     rows.sort_by(|a, b| b.gain.total_cmp(&a.gain));
 }
 
 fn finalize_linear_importance(
     rows: &mut [FeatureImportanceRow],
-    models: &[&qsuite_factor_types::combine::LinearFoldModel],
+    fold_models: &[FoldModelSnapshot],
 ) {
-    let fold_count = models.len();
+    let slices: Vec<_> = fold_models
+        .iter()
+        .filter_map(|m| Some((m.linear.as_ref()?, m.active_input_indices.as_deref())))
+        .collect();
+    finalize_linear_importance_slices(rows, &slices);
+}
+
+fn finalize_linear_importance_slices(
+    rows: &mut [FeatureImportanceRow],
+    fold_models: &[(
+        &qsuite_factor_types::combine::LinearFoldModel,
+        Option<&[u16]>,
+    )],
+) {
+    let fold_count = fold_models.len();
     if fold_count == 0 {
         return;
     }
@@ -964,29 +1224,51 @@ fn finalize_linear_importance(
         let mut sum_abs = 0.0;
         let mut sum_coef = 0.0;
         let mut active = 0usize;
-        for m in models {
-            let w = m.weights[j];
-            sum_abs += w.abs();
-            sum_coef += w;
-            if w.abs() > 1e-12 {
-                active += 1;
+        let mut seen_folds = 0usize;
+        let mut coefs = Vec::with_capacity(fold_count);
+        for &(m, active_indices) in fold_models {
+            let w_opt = if let Some(indices) = active_indices {
+                indices
+                    .iter()
+                    .position(|&idx| usize::from(idx) == j)
+                    .map(|pos| m.weights[pos])
+            } else {
+                m.weights.get(j).copied()
+            };
+            if let Some(w) = w_opt {
+                seen_folds += 1;
+                sum_abs += w.abs();
+                sum_coef += w;
+                coefs.push(w);
+                if w.abs() > 1e-12 {
+                    active += 1;
+                }
             }
         }
-        let mean_abs = sum_abs / n;
-        let mean_coef = sum_coef / n;
-        let var = models
-            .iter()
-            .map(|m| {
-                let d = m.weights[j] - mean_coef;
-                d * d
-            })
-            .sum::<f64>()
-            / n;
+        let denom = if seen_folds > 0 { seen_folds as f64 } else { n };
+        let mean_abs = sum_abs / denom;
+        let mean_coef = sum_coef / denom;
+        let var = if coefs.is_empty() {
+            0.0
+        } else {
+            coefs
+                .iter()
+                .map(|&w| {
+                    let d = w - mean_coef;
+                    d * d
+                })
+                .sum::<f64>()
+                / denom
+        };
         row.gain = mean_abs;
         row.split = 0.0;
         row.split_share = 0.0;
         row.active_folds = active;
-        row.total_folds = fold_count;
+        row.total_folds = if seen_folds > 0 {
+            seen_folds
+        } else {
+            fold_count
+        };
         row.mean_coef = Some(mean_coef);
         row.coef_std = Some(var.max(0.0).sqrt());
         total_gain += mean_abs;
@@ -1064,6 +1346,8 @@ pub fn run_combine_with_runtime(
         store,
         inputs,
         &[],
+        &[],
+        0,
         eval_config,
         combine_config,
         library_path,
@@ -1168,10 +1452,12 @@ pub fn run_combine_with_options<L>(
     scratch: Option<&dyn ScratchAdmission>,
     options: CombineRuntimeOptions,
 ) -> Result<(String, CombineReport), CombineError> {
-    run_combine_with_context_options(
+    run_combine_with_extra_options(
         store,
         inputs,
         &[],
+        &[],
+        0,
         eval_config,
         combine_config,
         library_path,
@@ -1185,12 +1471,14 @@ pub fn run_combine_with_options<L>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "public entry point forwarding runtime options and context inputs without a wrapper struct break"
+    reason = "public entry point forwarding runtime options, extra inputs, and rolling slices"
 )]
-pub fn run_combine_with_context_options<L>(
+pub fn run_combine_with_extra_options<L>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
-    context_inputs: &[CombineInputFactor],
+    extra_inputs: &[CombineInputFactor],
+    slices: &[CombineSlice],
+    fold_index_offset: usize,
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
@@ -1203,7 +1491,9 @@ pub fn run_combine_with_context_options<L>(
     run_inner(
         store,
         inputs,
-        context_inputs,
+        extra_inputs,
+        slices,
+        fold_index_offset,
         eval_config,
         combine_config,
         library_path,
@@ -1223,13 +1513,14 @@ pub fn prepare_combine_schedule(
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
 ) -> Result<CombinePrepareInfo, CombineError> {
-    prepare_combine_schedule_with_context(store, inputs, &[], eval_config, combine_config)
+    prepare_combine_schedule_with_extra(store, inputs, &[], &[], eval_config, combine_config)
 }
 
-pub fn prepare_combine_schedule_with_context(
+pub fn prepare_combine_schedule_with_extra(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
-    context_inputs: &[CombineInputFactor],
+    extra_inputs: &[CombineInputFactor],
+    slices: &[CombineSlice],
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
 ) -> Result<CombinePrepareInfo, CombineError> {
@@ -1246,19 +1537,17 @@ pub fn prepare_combine_schedule_with_context(
             "at least two input factors are required".into(),
         ));
     }
+    let (all_inputs, _, _, _, ts_cols) =
+        resolve_unified_inputs(inputs, extra_inputs, combine_config, slices)?;
     validate_monotone_len(combine_config, inputs.len())?;
-    let checked = inputs
-        .iter()
-        .map(|input| check_factor(&input.spec))
-        .collect::<Result<Vec<_>, _>>()?;
-    let context_checked = context_inputs
+    let checked = all_inputs
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
     let max_factor_warmup = combine_inference_warmup(
         &checked,
-        &context_checked,
-        (!context_checked.is_empty()).then(|| combine_config.resolved_context_ts_norm_window()),
+        &ts_cols,
+        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
     );
     let history_days = combine_config.required_history_days();
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
@@ -1278,7 +1567,15 @@ pub fn prepare_combine_schedule_with_context(
         return Err(CombineError::Data("market panel has no securities".into()));
     }
     let obs_days = ctx.obs_dates().len();
-    let total_folds = schedule(history_days..history_days + obs_days, combine_config).count();
+    let feature_start_idx = panel.eval_start_idx - history_days;
+    let dates = &ctx.dates()[feature_start_idx..];
+    let total_folds = schedule_with_slices(
+        history_days..history_days + obs_days,
+        dates,
+        combine_config,
+        slices,
+    )
+    .len();
     Ok(CombinePrepareInfo {
         panel_scope: ctx.panel_cache_scope(eval_config),
         resolved_start: eval_config.start,
@@ -1303,10 +1600,12 @@ pub fn run_combine_shard_with_options<L>(
     scratch: Option<&dyn ScratchAdmission>,
     options: CombineRuntimeOptions,
 ) -> Result<CombineShardResult, CombineError> {
-    run_combine_shard_with_context_options(
+    run_combine_shard_with_extra_options(
         store,
         inputs,
         &[],
+        &[],
+        0,
         eval_config,
         combine_config,
         library_path,
@@ -1321,12 +1620,14 @@ pub fn run_combine_shard_with_options<L>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "public shard entry point forwarding fold range, runtime options, and context inputs"
+    reason = "public shard entry point forwarding fold range, runtime options, extra inputs, and rolling slices"
 )]
-pub fn run_combine_shard_with_context_options<L>(
+pub fn run_combine_shard_with_extra_options<L>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
-    context_inputs: &[CombineInputFactor],
+    extra_inputs: &[CombineInputFactor],
+    slices: &[CombineSlice],
+    fold_index_offset: usize,
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
@@ -1352,19 +1653,17 @@ pub fn run_combine_shard_with_context_options<L>(
             "at least two input factors are required".into(),
         ));
     }
+    let (all_inputs, is_extra, id_to_col, extra_cols, ts_cols) =
+        resolve_unified_inputs(inputs, extra_inputs, combine_config, slices)?;
     validate_monotone_len(combine_config, inputs.len())?;
-    let checked = inputs
-        .iter()
-        .map(|input| check_factor(&input.spec))
-        .collect::<Result<Vec<_>, _>>()?;
-    let context_checked = context_inputs
+    let checked = all_inputs
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
     let max_factor_warmup = combine_inference_warmup(
         &checked,
-        &context_checked,
-        (!context_checked.is_empty()).then(|| combine_config.resolved_context_ts_norm_window()),
+        &ts_cols,
+        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
     );
     let history_days = combine_config.required_history_days();
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
@@ -1372,7 +1671,7 @@ pub fn run_combine_shard_with_context_options<L>(
     })?;
     let mut request = eval_config.data_request(
         total_warmup,
-        combine_fields_with_context(&checked, &context_checked, combine_config),
+        combine_fields_with_extra(&checked, &[], combine_config),
     )?;
     request
         .sim_context
@@ -1385,9 +1684,15 @@ pub fn run_combine_shard_with_context_options<L>(
     let out = run_folds_inner(
         &ctx,
         inputs,
+        &all_inputs,
+        &is_extra,
+        &id_to_col,
+        &extra_cols,
+        &ts_cols,
         checked,
-        context_inputs,
-        context_checked,
+        extra_inputs,
+        slices,
+        fold_index_offset,
         eval_config,
         combine_config,
         library_path,
@@ -1408,7 +1713,7 @@ pub fn run_combine_shard_with_context_options<L>(
         oos_row_end: out.oos_row_end,
         securities_count: out.securities_count,
         factors: out.factors,
-        context_factors: out.context_factors,
+        extra_factors: out.extra_factors,
         folds: out.folds,
         fold_models: out.fold_models,
         per_fold_gain: out.per_fold_gain,
@@ -1426,9 +1731,10 @@ pub fn finalize_combine_shards(
     shards: Vec<CombineShardFinalInput>,
     stopped: impl Fn() -> bool + Sync,
 ) -> Result<(String, CombineReport), CombineError> {
-    finalize_combine_shards_with_context(
+    finalize_combine_shards_with_extra(
         store,
         inputs,
+        &[],
         &[],
         eval_config,
         combine_config,
@@ -1441,47 +1747,43 @@ pub fn finalize_combine_shards(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "public finalize entry point taking shard outputs, factor metadata, and context inputs"
+    reason = "public finalize entry point taking shard outputs, factor metadata, extra inputs, and rolling slices"
 )]
-pub fn finalize_combine_shards_with_context(
+pub fn finalize_combine_shards_with_extra(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
-    context_inputs: &[CombineInputFactor],
+    extra_inputs: &[CombineInputFactor],
+    slices: &[CombineSlice],
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
     factors: Vec<CombineFactorMeta>,
-    context_factors: Vec<CombineFactorMeta>,
+    extra_factors: Vec<CombineFactorMeta>,
     mut shards: Vec<CombineShardFinalInput>,
     stopped: impl Fn() -> bool + Sync,
 ) -> Result<(String, CombineReport), CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
     combine_config.validate()?;
-    if inputs.len() < 2
-        || factors.len() != inputs.len()
-        || context_factors.len() != context_inputs.len()
-    {
+    if inputs.len() < 2 || factors.len() != inputs.len() {
         return Err(CombineError::InvalidConfig(
             "invalid combination factors metadata".into(),
         ));
     }
+    let (all_inputs, is_extra, _, _, ts_cols) =
+        resolve_unified_inputs(inputs, extra_inputs, combine_config, slices)?;
     validate_monotone_len(combine_config, inputs.len())?;
     if shards.is_empty() {
         return Err(CombineError::Data("no combination shards provided".into()));
     }
     shards.sort_by_key(|s| s.fold_start);
-    let checked = inputs
-        .iter()
-        .map(|input| check_factor(&input.spec))
-        .collect::<Result<Vec<_>, _>>()?;
-    let context_checked = context_inputs
+    let checked = all_inputs
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
     let max_factor_warmup = combine_inference_warmup(
         &checked,
-        &context_checked,
-        (!context_checked.is_empty()).then(|| combine_config.resolved_context_ts_norm_window()),
+        &ts_cols,
+        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
     );
     let history_days = combine_config.required_history_days();
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
@@ -1491,23 +1793,33 @@ pub fn finalize_combine_shards_with_context(
     let ctx = EvalContext(store.prepare(&request)?);
     let n = ctx.panel().securities.len();
     let obs_days = ctx.obs_dates().len();
-    let expected_total_folds =
-        schedule(history_days..history_days + obs_days, combine_config).count();
+    let feature_start_idx = ctx.panel().eval_start_idx - history_days;
+    let dates = &ctx.dates()[feature_start_idx..];
+    let scheduled = schedule_with_slices(
+        history_days..history_days + obs_days,
+        dates,
+        combine_config,
+        slices,
+    );
+    let expected_total_folds = scheduled.len();
+    let first_oos_row = scheduled
+        .first()
+        .map_or(0, |(f, _)| f.pred.start - history_days);
     let seeds_len = combine_config.resolved_seeds()?.len();
     let inv_seeds = 1.0 / seeds_len as f64;
     let mut expected_fold = 0usize;
-    let mut expected_oos_row = 0usize;
+    let mut expected_oos_row = first_oos_row;
     let mut folds = Vec::with_capacity(expected_total_folds);
     let mut fold_models = Vec::with_capacity(expected_total_folds);
     let mut oos_signal = vec![f64::NAN; obs_days * n];
-    let mut feature_importance: Vec<FeatureImportanceRow> = factors
+    let mut feature_importance: Vec<FeatureImportanceRow> = all_inputs
         .iter()
-        .map(|m| (m, false))
-        .chain(context_factors.iter().map(|m| (m, true)))
-        .map(|(m, is_context)| FeatureImportanceRow {
-            factor_id: m.id,
-            name: m.name.clone(),
-            expr_hash: m.expr_hash.clone(),
+        .zip(&checked)
+        .zip(&is_extra)
+        .map(|((inp, chk), &ext)| FeatureImportanceRow {
+            factor_id: inp.id,
+            name: inp.name.clone(),
+            expr_hash: chk.expr_hash.clone(),
             gain: 0.0,
             gain_share: 0.0,
             split: 0.0,
@@ -1516,7 +1828,7 @@ pub fn finalize_combine_shards_with_context(
             total_folds: 0,
             mean_coef: None,
             coef_std: None,
-            is_context,
+            is_extra: ext,
         })
         .collect();
     let mut ema = combine_config
@@ -1570,22 +1882,19 @@ pub fn finalize_combine_shards_with_context(
         ));
     }
     if combine_config.is_linear() {
-        let linear_models: Vec<_> = fold_models
-            .iter()
-            .filter_map(|m| m.linear.as_ref())
-            .collect();
-        if linear_models.len() != fold_models.len() {
+        if fold_models.iter().any(|m| m.linear.is_none()) {
             return Err(CombineError::Data(
                 "missing linear fold model in combination shard".into(),
             ));
         }
-        finalize_linear_importance(&mut feature_importance, &linear_models);
+        finalize_linear_importance(&mut feature_importance, &fold_models);
     } else {
-        normalize_importance(&mut feature_importance, folds.len());
+        normalize_importance_with_models(&mut feature_importance, &fold_models);
     }
     let combo_hash = combo_hash(
         &factors,
-        &context_factors,
+        &extra_factors,
+        slices,
         combine_config,
         eval_config,
         &ctx,
@@ -1602,7 +1911,7 @@ pub fn finalize_combine_shards_with_context(
         CombineReport {
             combo_hash,
             factors,
-            context_factors,
+            extra_factors,
             combine_config: combine_config.clone(),
             eval,
             folds,
@@ -1635,6 +1944,9 @@ struct FoldDatasetBundle {
 
 struct FoldJob {
     fold_index: usize,
+    slice_seq: Option<usize>,
+    active_indices: Option<Vec<u16>>,
+    monotone_constraints: Option<Vec<i8>>,
     train_data: FoldDatasetBundle,
     valid_data: Option<FoldDatasetBundle>,
     pred_blocks: Vec<PredBlock>,
@@ -1678,6 +1990,20 @@ fn execute_fold_job(
     stopped: &(impl Fn() -> bool + Sync),
 ) -> Result<FoldOutput, CombineError> {
     check_stop(stopped)?;
+    let local_features = job
+        .active_indices
+        .as_ref()
+        .map_or(shared.feature_count, Vec::len);
+    let project_vec = |local: Vec<f64>| -> Vec<f64> {
+        let Some(indices) = &job.active_indices else {
+            return local;
+        };
+        let mut full = vec![0.0_f64; shared.feature_count];
+        for (&col, v) in indices.iter().zip(local) {
+            full[usize::from(col)] = v;
+        }
+        full
+    };
     if let Some(linear_params) = shared.linear_params {
         let train_ds = crate::linear::LinearDataset {
             x: &job.train_data.x,
@@ -1697,7 +2023,7 @@ fn execute_fold_job(
         let fit = crate::linear::fit_linear_fold(
             &train_ds,
             valid_ds.as_ref(),
-            shared.feature_count,
+            local_features,
             linear_params,
             stopped,
         )?;
@@ -1712,7 +2038,7 @@ fn execute_fold_job(
                 &fit.model,
                 &block.matrix,
                 block.sample_count,
-                shared.feature_count,
+                local_features,
             );
             check_stop(stopped)?;
             for day in &block.days {
@@ -1735,7 +2061,7 @@ fn execute_fold_job(
                 daily_fused.push((day.row, fused_row));
             }
         }
-        let fold_gain: Vec<f64> = fit.model.weights.iter().map(|w| w.abs()).collect();
+        let fold_gain = project_vec(fit.model.weights.iter().map(|w| w.abs()).collect());
         let fold_split = vec![0.0_f64; shared.feature_count];
         let selected_alpha = fit.model.selected_alpha;
         let active_features = fit.active_features;
@@ -1747,6 +2073,7 @@ fn execute_fold_job(
             model_str: String::new(),
             members: Vec::new(),
             linear: Some(fit.model),
+            active_input_indices: job.active_indices,
         };
         let fold_summary = FoldSummary {
             fold_index: job.fold_index,
@@ -1768,6 +2095,7 @@ fn execute_fold_job(
             selected_alpha: (linear_params.method == LinearMethod::Regularized)
                 .then_some(selected_alpha),
             active_features: Some(active_features),
+            slice_seq: job.slice_seq,
         };
         return Ok(FoldOutput {
             fold_index: job.fold_index,
@@ -1778,6 +2106,15 @@ fn execute_fold_job(
             daily_fused,
         });
     }
+    let fold_params_owned;
+    let params_ref = if let Some(mc) = job.monotone_constraints {
+        let mut p = shared.params.clone();
+        p.monotone_constraints = Some(mc);
+        fold_params_owned = p;
+        &fold_params_owned
+    } else {
+        shared.params
+    };
     let library = shared
         .library
         .ok_or_else(|| CombineError::Data("missing LightGBM library handle".into()))?;
@@ -1788,8 +2125,8 @@ fn execute_fold_job(
         &train_data.y,
         train_data.w.as_deref(),
         train_data.g.as_deref(),
-        shared.feature_count,
-        shared.params,
+        local_features,
+        params_ref,
         None,
     )?;
     drop(train_data);
@@ -1801,8 +2138,8 @@ fn execute_fold_job(
             &valid_data.y,
             valid_data.w.as_deref(),
             valid_data.g.as_deref(),
-            shared.feature_count,
-            shared.params,
+            local_features,
+            params_ref,
             Some(&train_ds),
         )?;
         drop(valid_data);
@@ -1817,7 +2154,7 @@ fn execute_fold_job(
             out.push(train_one_seed(
                 Arc::clone(&train_ds),
                 valid_ds.clone(),
-                shared.params,
+                params_ref,
                 seed,
                 shared.booster_threads,
                 stopped,
@@ -1834,7 +2171,7 @@ fn execute_fold_job(
                 .map(|&seed| {
                     let tr = Arc::clone(&train_ds);
                     let va = valid_ds.clone();
-                    let params = shared.params;
+                    let params = params_ref;
                     let booster_threads = shared.booster_threads;
                     let abort = &seed_abort;
                     let check = &seed_stopped;
@@ -1856,17 +2193,17 @@ fn execute_fold_job(
     drop(train_ds);
     drop(valid_ds);
 
-    let mut fold_gain = vec![0.0_f64; shared.feature_count];
-    let mut fold_split = vec![0.0_f64; shared.feature_count];
+    let mut fold_gain_local = vec![0.0_f64; local_features];
+    let mut fold_split_local = vec![0.0_f64; local_features];
     let mut member_models = Vec::with_capacity(seed_results.len());
     let mut member_best_iterations = Vec::with_capacity(seed_results.len());
     let mut first_iterations_run = 0usize;
     let mut first_best_valid_loss = None;
     for (member_idx, sr) in seed_results.into_iter().enumerate() {
-        for ((fg, g), (fs, s)) in fold_gain
+        for ((fg, g), (fs, s)) in fold_gain_local
             .iter_mut()
             .zip(sr.gain)
-            .zip(fold_split.iter_mut().zip(sr.split))
+            .zip(fold_split_local.iter_mut().zip(sr.split))
         {
             *fg += g;
             *fs += s;
@@ -1882,6 +2219,8 @@ fn execute_fold_job(
             model_str: sr.model_str,
         });
     }
+    let fold_gain = project_vec(fold_gain_local);
+    let fold_split = project_vec(fold_split_local);
 
     let archived: Vec<(usize, Booster)> = member_models
         .iter()
@@ -1905,7 +2244,7 @@ fn execute_fold_job(
             all_preds.push(booster.predict_row_major_f32_with_threads(
                 &block.matrix,
                 block.sample_count,
-                shared.feature_count,
+                local_features,
                 iter,
                 predict_threads,
             )?);
@@ -1947,6 +2286,7 @@ fn execute_fold_job(
             model_str: String::new(),
             members: member_models,
             linear: None,
+            active_input_indices: job.active_indices,
         }
     } else {
         let only = member_models.pop().expect("single seed member");
@@ -1958,6 +2298,7 @@ fn execute_fold_job(
             model_str: only.model_str,
             members: Vec::new(),
             linear: None,
+            active_input_indices: job.active_indices,
         }
     };
     let fold_summary = FoldSummary {
@@ -1982,7 +2323,8 @@ fn execute_fold_job(
             Vec::new()
         },
         selected_alpha: None,
-        active_features: None,
+        active_features: Some(local_features),
+        slice_seq: job.slice_seq,
     };
     Ok(FoldOutput {
         fold_index: job.fold_index,
@@ -2045,7 +2387,7 @@ struct FoldRunOutput {
     oos_row_end: usize,
     securities_count: usize,
     factors: Vec<CombineFactorMeta>,
-    context_factors: Vec<CombineFactorMeta>,
+    extra_factors: Vec<CombineFactorMeta>,
     feature_importance: Vec<FeatureImportanceRow>,
     folds: Vec<FoldSummary>,
     fold_models: Vec<FoldModelSnapshot>,
@@ -2058,9 +2400,15 @@ struct FoldRunOutput {
 fn run_folds_inner(
     ctx: &EvalContext<'_>,
     inputs: &[CombineInputFactor],
+    all_inputs: &[CombineInputFactor],
+    is_extra: &[bool],
+    id_to_col: &HashMap<i64, usize>,
+    extra_cols: &[usize],
+    ts_cols: &[usize],
     checked: Vec<CheckedFactor>,
-    context_inputs: &[CombineInputFactor],
-    context_checked: Vec<CheckedFactor>,
+    extra_inputs: &[CombineInputFactor],
+    slices: &[CombineSlice],
+    fold_index_offset: usize,
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
@@ -2075,11 +2423,11 @@ fn run_folds_inner(
 ) -> Result<FoldRunOutput, CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
-    let total_feature_count = inputs.len() + context_inputs.len();
+    let total_feature_count = all_inputs.len();
     let max_factor_warmup = combine_inference_warmup(
         &checked,
-        &context_checked,
-        (!context_checked.is_empty()).then(|| combine_config.resolved_context_ts_norm_window()),
+        ts_cols,
+        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
     );
     let history_days = combine_config.required_history_days();
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
@@ -2099,7 +2447,7 @@ fn run_folds_inner(
                 inputs.len()
             )));
         }
-        // Appended macro context features always carry zero monotonicity constraint.
+        // Appended extra features always carry zero monotonicity constraint.
         mc.resize(total_feature_count, 0);
     }
 
@@ -2119,7 +2467,7 @@ fn run_folds_inner(
 
     let oos_start = history_days;
     let oos_end = oos_start + ctx.obs_dates().len();
-    let all_scheduled: Vec<_> = schedule(oos_start..oos_end, combine_config).collect();
+    let all_scheduled = schedule_with_slices(oos_start..oos_end, dates, combine_config, slices);
     let total_folds_all = all_scheduled.len();
     if requested_fold_range.is_empty() || requested_fold_range.end > total_folds_all {
         return Err(CombineError::InvalidConfig(format!(
@@ -2127,12 +2475,24 @@ fn run_folds_inner(
             requested_fold_range.start, requested_fold_range.end
         )));
     }
-    let scheduled = &all_scheduled[requested_fold_range.clone()];
-    let shard_folds = scheduled.len();
-    let shard_start = scheduled.iter().map(|f| f.train.start).min().unwrap_or(0);
-    let first_pred_start = scheduled[0].pred.start;
+    let scheduled_pairs = &all_scheduled[requested_fold_range.clone()];
+    let scheduled_folds: Vec<Fold> = scheduled_pairs
+        .iter()
+        .map(|(f, _)| Fold {
+            train: f.train.clone(),
+            valid: f.valid.clone(),
+            pred: f.pred.clone(),
+        })
+        .collect();
+    let shard_folds = scheduled_pairs.len();
+    let shard_start = scheduled_folds
+        .iter()
+        .map(|f| f.train.start)
+        .min()
+        .unwrap_or(0);
+    let first_pred_start = scheduled_folds[0].pred.start;
     let shard_oos_row_start = first_pred_start - oos_start;
-    let shard_oos_row_end = scheduled.last().unwrap().pred.end - oos_start;
+    let shard_oos_row_end = scheduled_folds.last().unwrap().pred.end - oos_start;
     check_stop()?;
 
     if let Some(callback) = &mut on_progress {
@@ -2142,7 +2502,7 @@ fn run_folds_inner(
             line: format!(
                 "行情面板就绪（{n} 只证券 × {} 评估日，共 {shard_folds} 折），正在使用 {threads} 线程并行计算 {} 项入模特征...\n",
                 ctx.obs_dates().len(),
-                inputs.len()
+                all_inputs.len()
             ),
         });
         check_stop()?;
@@ -2150,16 +2510,13 @@ fn run_folds_inner(
 
     let is_zero_param = combine_config.is_zero_param_linear();
     let pool = ctx.sample_pool(combine_config.sampling(), true)?;
-    let context_spec = (!context_checked.is_empty()).then_some(window::ContextSpec {
-        factors: &context_checked,
-        ts_norm_window: combine_config.resolved_context_ts_norm_window(),
-    });
-    let mut features = window::Features::new_for_range_with_context(
+    let mut features = window::Features::new_for_range_with_ts_cols(
         panel,
         ctx.mask(),
         feature_start_idx,
         &checked,
-        context_spec,
+        ts_cols,
+        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
         combine_config.effective_preprocess(),
         threads,
         pool.as_ref(),
@@ -2170,19 +2527,29 @@ fn run_folds_inner(
     .with_winsor_clip_sigma(combine_config.effective_winsor_clip_sigma());
 
     let mut factors = Vec::with_capacity(inputs.len());
-    let mut context_factors = Vec::with_capacity(context_inputs.len());
+    let mut extra_factors = Vec::with_capacity(extra_inputs.len());
     let mut feature_importance = Vec::with_capacity(total_feature_count);
-    for (input, checked) in inputs.iter().zip(checked) {
-        factors.push(CombineFactorMeta {
-            id: input.id,
-            name: input.name.clone(),
-            expr_hash: checked.expr_hash.clone(),
-            warmup_days: checked.warmup_days,
-        });
+    for (idx, ((input, chk), &ext)) in all_inputs.iter().zip(&checked).zip(is_extra).enumerate() {
+        if idx < inputs.len() {
+            factors.push(CombineFactorMeta {
+                id: input.id,
+                name: input.name.clone(),
+                expr_hash: chk.expr_hash.clone(),
+                warmup_days: chk.warmup_days,
+            });
+        }
+        if ext {
+            extra_factors.push(CombineFactorMeta {
+                id: input.id,
+                name: input.name.clone(),
+                expr_hash: chk.expr_hash.clone(),
+                warmup_days: chk.warmup_days,
+            });
+        }
         feature_importance.push(FeatureImportanceRow {
             factor_id: input.id,
             name: input.name.clone(),
-            expr_hash: checked.expr_hash,
+            expr_hash: chk.expr_hash.clone(),
             gain: 0.0,
             gain_share: 0.0,
             split: 0.0,
@@ -2191,29 +2558,7 @@ fn run_folds_inner(
             total_folds: 0,
             mean_coef: None,
             coef_std: None,
-            is_context: false,
-        });
-    }
-    for (input, checked) in context_inputs.iter().zip(context_checked) {
-        context_factors.push(CombineFactorMeta {
-            id: input.id,
-            name: input.name.clone(),
-            expr_hash: checked.expr_hash.clone(),
-            warmup_days: checked.warmup_days,
-        });
-        feature_importance.push(FeatureImportanceRow {
-            factor_id: input.id,
-            name: input.name.clone(),
-            expr_hash: checked.expr_hash,
-            gain: 0.0,
-            gain_share: 0.0,
-            split: 0.0,
-            split_share: 0.0,
-            active_folds: 0,
-            total_folds: 0,
-            mean_coef: None,
-            coef_std: None,
-            is_context: true,
+            is_extra: ext,
         });
     }
 
@@ -2256,7 +2601,7 @@ fn run_folds_inner(
         &features.layout,
         &labels,
         weights.as_deref(),
-        scheduled,
+        &scheduled_folds,
         total_feature_count,
         options.max_in_memory_bytes,
         scratch,
@@ -2456,11 +2801,38 @@ fn run_folds_inner(
 
     let build_fold_job = |fold_index: usize,
                           fold: &Fold,
+                          slice_info: Option<(usize, usize)>,
                           features: &mut window::Features<'_>,
                           window: &mut TrainingWindow,
                           stop_fn: &(dyn Fn() -> bool + Sync)|
      -> Result<FoldJob, CombineError> {
-        let (train_data, train_samples, train_start, train_end) = if fold.train.is_empty() {
+        let (slice_seq, active_indices) = if let Some((sidx, sseq)) = slice_info {
+            let mut cols: Vec<u16> = slices[sidx]
+                .factor_ids
+                .iter()
+                .map(|id| id_to_col[id] as u16)
+                .chain(extra_cols.iter().map(|&c| c as u16))
+                .collect();
+            cols.sort_unstable();
+            cols.dedup();
+            if cols.len() < 2 {
+                return Err(CombineError::InvalidConfig(format!(
+                    "rolling slice #{sseq} + extra_factor_ids has fewer than 2 active features"
+                )));
+            }
+            (Some(sseq), Some(cols))
+        } else {
+            (None, None)
+        };
+        let monotone_constraints = if !is_linear {
+            combine_config
+                .monotone_by_factor
+                .as_ref()
+                .map(|mono| build_monotone_vector(mono, all_inputs, active_indices.as_deref()))
+        } else {
+            None
+        };
+        let (mut train_data, train_samples, train_start, train_end) = if fold.train.is_empty() {
             (
                 FoldDatasetBundle {
                     x: Vec::new(),
@@ -2496,8 +2868,14 @@ fn run_folds_inner(
                 dates[fold.train.end - 1],
             )
         };
+        if let Some(ref cols) = active_indices
+            && !train_data.x.is_empty()
+        {
+            train_data.x =
+                slice_matrix_cols(&train_data.x, train_samples, total_feature_count, cols);
+        }
         check_stop()?;
-        let (valid_data, valid_samples) = if let Some(valid_rows) = fold.valid.as_ref() {
+        let (mut valid_data, valid_samples) = if let Some(valid_rows) = fold.valid.as_ref() {
             let (vx, vy, vw, vg) = window.dataset_bundle(
                 valid_rows.clone(),
                 fold_index,
@@ -2520,11 +2898,21 @@ fn run_folds_inner(
         } else {
             (None, 0)
         };
+        if let (Some(cols), Some(vd)) = (&active_indices, valid_data.as_mut())
+            && !vd.x.is_empty()
+        {
+            vd.x = slice_matrix_cols(&vd.x, valid_samples, total_feature_count, cols);
+        }
         let mut pred_blocks = Vec::new();
         while features.next < fold.pred.end {
             let block = features.advance(fold.pred.end, Some(window), stop_fn)?;
             let samples = block.samples.clone();
-            let matrix = block.matrix(samples.clone());
+            let raw_matrix = block.matrix(samples.clone());
+            let matrix = if let Some(ref cols) = active_indices {
+                slice_matrix_cols(&raw_matrix, samples.len(), total_feature_count, cols)
+            } else {
+                raw_matrix
+            };
             let mut days = Vec::with_capacity(block.rows.len());
             let mut offset = 0usize;
             for r in block.rows.clone() {
@@ -2572,6 +2960,9 @@ fn run_folds_inner(
         };
         Ok(FoldJob {
             fold_index,
+            slice_seq,
+            active_indices,
+            monotone_constraints,
             train_data,
             valid_data,
             pred_blocks,
@@ -2589,10 +2980,17 @@ fn run_folds_inner(
     };
 
     if fold_concurrency <= 1 {
-        for (local_idx, fold) in scheduled.iter().enumerate() {
+        for (local_idx, (fold, slice_info)) in scheduled_pairs.iter().enumerate() {
             check_stop()?;
-            let fold_index = requested_fold_range.start + local_idx;
-            let job = build_fold_job(fold_index, fold, &mut features, &mut window, &stopped)?;
+            let fold_index = fold_index_offset + requested_fold_range.start + local_idx;
+            let job = build_fold_job(
+                fold_index,
+                fold,
+                *slice_info,
+                &mut features,
+                &mut window,
+                &stopped,
+            )?;
             let out = execute_fold_job(job, &shared, &stopped)?;
             commit_fold(out)?;
         }
@@ -2648,7 +3046,7 @@ fn run_folds_inner(
             drop(res_tx);
 
             let mut completed = BTreeMap::<usize, FoldOutput>::new();
-            let mut next_emit = requested_fold_range.start;
+            let mut next_emit = fold_index_offset + requested_fold_range.start;
             let mut in_flight = 0usize;
 
             let drain_ready = |completed: &mut BTreeMap<usize, FoldOutput>,
@@ -2662,7 +3060,7 @@ fn run_folds_inner(
                 Ok(())
             };
 
-            for (local_idx, fold) in scheduled.iter().enumerate() {
+            for (local_idx, (fold, slice_info)) in scheduled_pairs.iter().enumerate() {
                 if worker_stopped() {
                     if first_error.is_none() {
                         first_error = Some(CombineError::Cancelled);
@@ -2726,10 +3124,11 @@ fn run_folds_inner(
                 if first_error.is_some() {
                     break;
                 }
-                let fold_index = requested_fold_range.start + local_idx;
+                let fold_index = fold_index_offset + requested_fold_range.start + local_idx;
                 let job = match build_fold_job(
                     fold_index,
                     fold,
+                    *slice_info,
                     &mut features,
                     &mut window,
                     &worker_stopped,
@@ -2804,7 +3203,7 @@ fn run_folds_inner(
         oos_row_end: shard_oos_row_end,
         securities_count: n,
         factors,
-        context_factors,
+        extra_factors,
         feature_importance,
         folds,
         fold_models,
@@ -2818,7 +3217,9 @@ fn run_folds_inner(
 fn run_inner<L>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
-    context_inputs: &[CombineInputFactor],
+    extra_inputs: &[CombineInputFactor],
+    slices: &[CombineSlice],
+    fold_index_offset: usize,
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
@@ -2844,19 +3245,17 @@ fn run_inner<L>(
             "at least two input factors are required".into(),
         ));
     }
+    let (all_inputs, is_extra, id_to_col, extra_cols, ts_cols) =
+        resolve_unified_inputs(inputs, extra_inputs, combine_config, slices)?;
     validate_monotone_len(combine_config, inputs.len())?;
-    let checked = inputs
-        .iter()
-        .map(|input| check_factor(&input.spec))
-        .collect::<Result<Vec<_>, _>>()?;
-    let context_checked = context_inputs
+    let checked = all_inputs
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
     let max_factor_warmup = combine_inference_warmup(
         &checked,
-        &context_checked,
-        (!context_checked.is_empty()).then(|| combine_config.resolved_context_ts_norm_window()),
+        &ts_cols,
+        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
     );
     let history_days = combine_config.required_history_days();
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
@@ -2864,7 +3263,7 @@ fn run_inner<L>(
     })?;
     let mut request = eval_config.data_request(
         total_warmup,
-        combine_fields_with_context(&checked, &context_checked, combine_config),
+        combine_fields_with_extra(&checked, &[], combine_config),
     )?;
     request
         .sim_context
@@ -2874,17 +3273,32 @@ fn run_inner<L>(
     let ctx = EvalContext(store.prepare(&request)?);
     check_stop()?;
     let (compute_threads, _lease) = acquire()?;
-    let total_folds = schedule(
+    let feature_start_idx = ctx.panel().eval_start_idx.saturating_sub(history_days);
+    let dates = &ctx.dates()[feature_start_idx..];
+    let total_folds = schedule_with_slices(
         history_days..history_days + ctx.obs_dates().len(),
+        dates,
         combine_config,
+        slices,
     )
-    .count();
+    .len();
+    if total_folds == 0 {
+        return Err(CombineError::Data(
+            "no walk-forward folds overlap active rolling factor set slices".into(),
+        ));
+    }
     let mut out = run_folds_inner(
         &ctx,
         inputs,
+        &all_inputs,
+        &is_extra,
+        &id_to_col,
+        &extra_cols,
+        &ts_cols,
         checked,
-        context_inputs,
-        context_checked,
+        extra_inputs,
+        slices,
+        fold_index_offset,
         eval_config,
         combine_config,
         library_path,
@@ -2897,40 +3311,37 @@ fn run_inner<L>(
         options,
         scratch,
     )?;
-    if combine_config.is_linear() {
-        let linear_models: Vec<_> = out
-            .fold_models
-            .iter()
-            .filter_map(|m| m.linear.as_ref())
-            .collect();
-        finalize_linear_importance(&mut out.feature_importance, &linear_models);
+    let obs_days = ctx.obs_dates().len();
+    let n = out.securities_count;
+    let full_oos = if out.oos_row_start == 0 && out.oos_row_end == obs_days {
+        out.oos_signals
     } else {
-        normalize_importance(&mut out.feature_importance, out.folds.len());
+        let mut padded = vec![f64::NAN; obs_days * n];
+        padded[out.oos_row_start * n..out.oos_row_end * n].copy_from_slice(&out.oos_signals);
+        padded
+    };
+    if combine_config.is_linear() {
+        finalize_linear_importance(&mut out.feature_importance, &out.fold_models);
+    } else {
+        normalize_importance_with_models(&mut out.feature_importance, &out.fold_models);
     }
     let combo_hash = combo_hash(
         &out.factors,
-        &out.context_factors,
+        &out.extra_factors,
+        slices,
         combine_config,
         eval_config,
         &ctx,
     )?;
-    let eval = ctx.evaluate_signal_matrix(
-        &out.oos_signals,
-        &combo_hash,
-        max_factor_warmup,
-        eval_config,
-    )?;
-    let oos_predicted_cells = out
-        .oos_signals
-        .iter()
-        .filter(|signal| signal.is_finite())
-        .count();
+    let eval =
+        ctx.evaluate_signal_matrix(&full_oos, &combo_hash, max_factor_warmup, eval_config)?;
+    let oos_predicted_cells = full_oos.iter().filter(|signal| signal.is_finite()).count();
     Ok((
         out.panel_scope,
         CombineReport {
             combo_hash,
             factors: out.factors,
-            context_factors: out.context_factors,
+            extra_factors: out.extra_factors,
             combine_config: combine_config.clone(),
             eval,
             folds: out.folds,
@@ -2938,7 +3349,7 @@ fn run_inner<L>(
             feature_importance: out.feature_importance,
             oos_predicted_cells,
         },
-        out.oos_signals,
+        full_oos,
     ))
 }
 
@@ -3161,60 +3572,12 @@ pub fn predict_on_view_with_runtime(
         None,
     )
 }
+
 #[expect(clippy::too_many_arguments)]
 pub fn predict_on_view_with_progress(
     view: &DataView,
     preprocess: impl Into<crate::Projection>,
     checked: &[CheckedFactor],
-    fold_models: &[FoldModelSnapshot],
-    library_path: Option<&Path>,
-    compute_threads: Option<usize>,
-    stopped: impl Fn() -> bool + Sync,
-    on_progress: Option<&mut dyn FnMut(usize, usize)>,
-) -> Result<Signals, CombineError> {
-    predict_on_view_with_context_progress(
-        view,
-        preprocess,
-        checked,
-        &[],
-        fold_models,
-        library_path,
-        compute_threads,
-        stopped,
-        on_progress,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-pub fn predict_on_view_with_context_runtime(
-    view: &DataView,
-    preprocess: impl Into<crate::Projection>,
-    checked: &[CheckedFactor],
-    context_checked: &[CheckedFactor],
-    fold_models: &[FoldModelSnapshot],
-    library_path: Option<&Path>,
-    compute_threads: Option<usize>,
-    stopped: impl Fn() -> bool + Sync,
-) -> Result<Signals, CombineError> {
-    predict_on_view_with_context_progress(
-        view,
-        preprocess,
-        checked,
-        context_checked,
-        fold_models,
-        library_path,
-        compute_threads,
-        stopped,
-        None,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-pub fn predict_on_view_with_context_progress(
-    view: &DataView,
-    preprocess: impl Into<crate::Projection>,
-    checked: &[CheckedFactor],
-    context_checked: &[CheckedFactor],
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
     compute_threads: Option<usize>,
@@ -3227,7 +3590,7 @@ pub fn predict_on_view_with_context_progress(
             "prediction requires two inputs and a fold model".into(),
         ));
     }
-    let total_feature_count = checked.len() + context_checked.len();
+    let total_feature_count = checked.len();
     let panel = view.panel_view();
     let mask = view.mask();
     let first = panel.eval_start_idx;
@@ -3237,6 +3600,18 @@ pub fn predict_on_view_with_context_progress(
         &view.dates()[first..]
     };
     validate_fold_models(fold_models)?;
+    for fold in fold_models {
+        if let Some(indices) = &fold.active_input_indices
+            && indices
+                .iter()
+                .any(|&idx| usize::from(idx) >= total_feature_count)
+        {
+            return Err(CombineError::InvalidConfig(format!(
+                "fold {} active_input_indices exceeds feature count ({total_feature_count})",
+                fold.fold_index
+            )));
+        }
+    }
     let mut models: Vec<_> = fold_models.iter().collect();
     models.sort_by_key(|model| model.pred_start);
     let is_linear = models[0].linear.is_some();
@@ -3253,19 +3628,14 @@ pub fn predict_on_view_with_context_progress(
         .unwrap_or_else(qsuite_eval::default_compute_threads)
         .max(1);
     let projection = preprocess.into();
-    let context_spec = (!context_checked.is_empty()).then_some(window::ContextSpec {
-        factors: context_checked,
-        ts_norm_window: projection
-            .ts_norm_window
-            .unwrap_or(qsuite_factor_types::combine::DEFAULT_CONTEXT_TS_NORM_WINDOW),
-    });
     let pool = view.sample_pool(projection.sampling, false)?;
-    let mut features = Features::new_with_context(
+    let mut features = Features::new_with_ts_cols(
         panel,
         mask,
         first,
         checked,
-        context_spec,
+        &projection.ts_zscore_col_indices,
+        projection.ts_norm_window,
         projection.preprocess,
         threads,
         pool.as_ref(),
@@ -3320,13 +3690,26 @@ pub fn predict_on_view_with_context_progress(
             }
             let batch_samples = features.layout.samples(r..r_end);
             let snapshot = models[fold_idx];
-            let matrix = block.matrix(batch_samples.clone());
+            let raw_matrix = block.matrix(batch_samples.clone());
+            let (matrix, local_features) = if let Some(indices) = &snapshot.active_input_indices {
+                (
+                    slice_matrix_cols(
+                        &raw_matrix,
+                        batch_samples.len(),
+                        total_feature_count,
+                        indices,
+                    ),
+                    indices.len(),
+                )
+            } else {
+                (raw_matrix, total_feature_count)
+            };
             let mut all_scores = if let Some(linear_model) = &snapshot.linear {
                 vec![crate::linear::predict_linear_matrix(
                     linear_model,
                     &matrix,
                     batch_samples.len(),
-                    checked.len(),
+                    local_features,
                 )]
             } else {
                 let lib = library
@@ -3351,7 +3734,7 @@ pub fn predict_on_view_with_context_progress(
                     scores.push(booster.predict_row_major_f32_with_threads(
                         &matrix,
                         batch_samples.len(),
-                        total_feature_count,
+                        local_features,
                         best_iter,
                         Some(threads),
                     )?);
@@ -3742,7 +4125,7 @@ fn run_time_series_combine_with_threads(
             split_share: 0.0,
             mean_coef: None,
             coef_std: None,
-            is_context: false,
+            is_extra: false,
         })
         .collect();
     let mut oos_predicted_cells = 0_usize;
@@ -4024,11 +4407,11 @@ fn run_time_series_combine_with_threads(
     }
 
     if is_linear {
-        let linear_models: Vec<_> = fold_models
+        let slices: Vec<_> = fold_models
             .iter()
-            .filter_map(|m| m.linear.as_ref())
+            .filter_map(|m| Some((m.linear.as_ref()?, None)))
             .collect();
-        finalize_linear_importance(&mut feature_importance, &linear_models);
+        finalize_linear_importance_slices(&mut feature_importance, &slices);
     } else {
         let gain_sum: f64 = feature_importance.iter().map(|r| r.gain).sum();
         let split_sum: f64 = feature_importance.iter().map(|r| r.split).sum();
@@ -4153,6 +4536,8 @@ mod tests {
                     &mut DataEngine::new(store.clone()),
                     &inputs,
                     &[],
+                    &[],
+                    0,
                     &eval,
                     &config,
                     None,
@@ -4554,6 +4939,7 @@ fn predict_combo_signals_with_threads_validates_before_prepare() {
         model_str: String::new(),
         members: Vec::new(),
         linear: None,
+        active_input_indices: None,
     }];
 
     // Pre-cancelled stops before DataEngine::prepare (which would return Store/ManifestNotFound).
@@ -5382,23 +5768,27 @@ fn shard_codec_validation_and_parallel_fold_cancellation() {
 }
 
 #[test]
-fn start_dependent_context_factor_exercises_context_overrides() {
+fn start_dependent_extra_ts_zscore_exercises_overrides() {
     let (_dir, store, dates) = common::fixture(false);
     let (eval, mut config) = common::configs(&dates);
     config.lgbm.num_threads = 1;
+    config.extra_factor_ids = Some(vec![99]);
+    config.ts_zscore_factor_ids = Some(vec![99]);
     config.ts_norm_window = Some(10);
     config.train_window = config.train_window.saturating_sub(4);
     let inputs = common::inputs().to_vec();
-    let context_inputs = vec![CombineInputFactor {
+    let extra_inputs = vec![CombineInputFactor {
         id: Some(99),
-        name: "ctx_sma".into(),
+        name: "extra_sma".into(),
         spec: FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 5, 2)'").unwrap(),
     }];
     let mut engine = DataEngine::new(store);
-    let (_scope, report) = run_combine_with_context_options(
+    let (_scope, report) = run_combine_with_extra_options(
         &mut engine,
         &inputs,
-        &context_inputs,
+        &extra_inputs,
+        &[],
+        0,
         &eval,
         &config,
         None,
@@ -5409,6 +5799,6 @@ fn start_dependent_context_factor_exercises_context_overrides() {
         CombineRuntimeOptions::default(),
     )
     .unwrap();
-    assert_eq!(report.context_factors.len(), 1);
+    assert_eq!(report.extra_factors.len(), 1);
     assert!(!report.eval.daily.is_empty());
 }

@@ -1,23 +1,39 @@
 use super::*;
 use qsuite_combine::{
-    CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput, combine_inference_warmup,
-    decode_signals_blob, encode_signals_blob, finalize_combine_shards_with_context,
-    predict_on_view_with_context_runtime, prepare_combine_schedule_with_context,
-    run_combine_shard_with_context_options, run_combine_with_context_options, signal_matrix,
+    CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput, CombineSlice,
+    combine_inference_warmup, decode_signals_blob, encode_signals_blob,
+    finalize_combine_shards_with_extra, predict_on_view_with_progress,
+    prepare_combine_schedule_with_extra, run_combine_shard_with_extra_options,
+    run_combine_with_extra_options, signal_matrix,
 };
 use qsuite_core::TradeDate;
 
-fn combine_inference_fields(
-    checked: &[CheckedFactor],
-    context_checked: &[CheckedFactor],
-) -> FieldSet {
-    let mut fields = qsuite_combine::combine_fields(checked);
-    for c in context_checked {
-        for &f in FieldSet::from_checked(c).iter() {
-            fields.insert(f);
+fn parse_slices(items: Vec<WireFactorSetSlice>) -> Vec<CombineSlice> {
+    items
+        .into_iter()
+        .map(|s| CombineSlice {
+            slice_seq: s.slice_seq,
+            effective_date: s.effective_date,
+            factor_ids: s.factor_ids,
+        })
+        .collect()
+}
+
+fn unify_checked_inputs(
+    inputs: &[WireCombineInputFactor],
+    extra_inputs: &[WireCombineInputFactor],
+) -> Result<Vec<CheckedFactor>, ProtoError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(inputs.len() + extra_inputs.len());
+    for item in inputs.iter().chain(extra_inputs.iter()) {
+        if let Some(id) = item.id
+            && !seen.insert(id)
+        {
+            continue;
         }
+        out.push(check_factor(&FactorSpec::parse_toml(&item.expr_toml)?)?);
     }
-    fields
+    Ok(out)
 }
 
 fn parse_combine_inputs(
@@ -81,11 +97,13 @@ impl KernelSession<'_> {
             req.eval_template,
         )?;
         let inputs = parse_combine_inputs(req.inputs)?;
-        let context_inputs = parse_combine_inputs(req.context_inputs)?;
-        let info = prepare_combine_schedule_with_context(
+        let extra_inputs = parse_combine_inputs(req.extra_inputs)?;
+        let slices = parse_slices(req.factor_set_slices);
+        let info = prepare_combine_schedule_with_extra(
             self.data,
             &inputs,
-            &context_inputs,
+            &extra_inputs,
+            &slices,
             &eval,
             &req.combine_config,
         )?;
@@ -113,13 +131,16 @@ impl KernelSession<'_> {
             req.eval_template,
         )?;
         let inputs = parse_combine_inputs(req.inputs)?;
-        let context_inputs = parse_combine_inputs(req.context_inputs)?;
+        let extra_inputs = parse_combine_inputs(req.extra_inputs)?;
+        let slices = parse_slices(req.factor_set_slices);
         let scratch_ref = self.scratch.as_deref();
         let options = self.combine_runtime_options();
-        let (panel_scope, mut report) = run_combine_with_context_options(
+        let (panel_scope, mut report) = run_combine_with_extra_options(
             self.data,
             &inputs,
-            &context_inputs,
+            &extra_inputs,
+            &slices,
+            req.fold_index_offset,
             &eval,
             &req.combine_config,
             self.lgbm_library_path,
@@ -195,13 +216,16 @@ impl KernelSession<'_> {
             req.eval_template,
         )?;
         let inputs = parse_combine_inputs(req.inputs)?;
-        let context_inputs = parse_combine_inputs(req.context_inputs)?;
+        let extra_inputs = parse_combine_inputs(req.extra_inputs)?;
+        let slices = parse_slices(req.factor_set_slices);
         let scratch_ref = self.scratch.as_deref();
         let options = self.combine_runtime_options();
-        let shard = run_combine_shard_with_context_options(
+        let shard = run_combine_shard_with_extra_options(
             self.data,
             &inputs,
-            &context_inputs,
+            &extra_inputs,
+            &slices,
+            req.fold_index_offset,
             &eval,
             &req.combine_config,
             self.lgbm_library_path,
@@ -268,7 +292,7 @@ impl KernelSession<'_> {
             oos_row_end: shard.oos_row_end,
             securities_count: shard.securities_count,
             factors: shard.factors,
-            context_factors: shard.context_factors,
+            extra_factors: shard.extra_factors,
             folds: shard.folds,
             fold_summaries,
             per_fold_gain: shard.per_fold_gain,
@@ -300,7 +324,8 @@ impl KernelSession<'_> {
             req.eval_template,
         )?;
         let inputs = parse_combine_inputs(req.inputs)?;
-        let context_inputs = parse_combine_inputs(req.context_inputs)?;
+        let extra_inputs = parse_combine_inputs(req.extra_inputs)?;
+        let slices = parse_slices(req.factor_set_slices);
         let mut decoded_shards = Vec::with_capacity(req.shards.len());
         for part in req.shards {
             check_stop(stop)?;
@@ -330,14 +355,15 @@ impl KernelSession<'_> {
                 oos_raw_signals,
             });
         }
-        let (panel_scope, mut report) = finalize_combine_shards_with_context(
+        let (panel_scope, mut report) = finalize_combine_shards_with_extra(
             self.data,
             &inputs,
-            &context_inputs,
+            &extra_inputs,
+            &slices,
             &eval,
             &req.combine_config,
             req.factors,
-            req.context_factors,
+            req.extra_factors,
             decoded_shards,
             || stop.load(Ordering::Acquire),
         )?;
@@ -396,18 +422,10 @@ impl KernelSession<'_> {
             req.segment_end,
             req.eval_template,
         )?;
-        let checked = req
-            .inputs
-            .iter()
-            .map(|f| check_factor(&FactorSpec::parse_toml(&f.expr_toml)?))
-            .collect::<Result<Vec<_>, _>>()?;
-        let context_checked = req
-            .context_inputs
-            .iter()
-            .map(|f| check_factor(&FactorSpec::parse_toml(&f.expr_toml)?))
-            .collect::<Result<Vec<_>, _>>()?;
-        let warmup = combine_inference_warmup(&checked, &context_checked, req.ts_norm_window);
-        let fields = combine_inference_fields(&checked, &context_checked);
+        let checked = unify_checked_inputs(&req.inputs, &req.extra_inputs)?;
+        let warmup =
+            combine_inference_warmup(&checked, &req.ts_zscore_col_indices, req.ts_norm_window);
+        let fields = qsuite_combine::combine_fields(&checked);
         check_stop(stop)?;
         let earliest = fold_models.iter().map(|m| m.pred_start).min().unwrap();
         let mut pred_engine = self.data.fork_admitted_session();
@@ -426,6 +444,7 @@ impl KernelSession<'_> {
             signal_ema_halflife: req.signal_ema_halflife,
             winsor_clip_sigma: req.winsor_clip_sigma,
             ts_norm_window: req.ts_norm_window,
+            ts_zscore_col_indices: req.ts_zscore_col_indices,
         };
         let signals = if req.signal_ema_halflife.is_some()
             && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
@@ -433,26 +452,26 @@ impl KernelSession<'_> {
             let mut pred_eval = eval.clone();
             pred_eval.start = earliest;
             let pred_ctx = EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
-            predict_on_view_with_context_runtime(
+            predict_on_view_with_progress(
                 pred_ctx.0,
                 projection,
                 &checked,
-                &context_checked,
                 &fold_models,
                 self.lgbm_library_path,
                 Some(threads),
                 || stop.load(Ordering::Acquire),
+                None,
             )?
         } else {
-            predict_on_view_with_context_runtime(
+            predict_on_view_with_progress(
                 ctx.0,
                 projection,
                 &checked,
-                &context_checked,
                 &fold_models,
                 self.lgbm_library_path,
                 Some(threads),
                 || stop.load(Ordering::Acquire),
+                None,
             )?
         };
         check_stop(stop)?;

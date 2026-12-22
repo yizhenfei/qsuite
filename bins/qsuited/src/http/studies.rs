@@ -92,6 +92,10 @@ struct CreateStudyBody {
     segments: Vec<StudySegmentInput>,
     phases: Vec<StudyPhaseBinding>,
     #[serde(default)]
+    ignore_discovery_watermark: Option<bool>,
+    #[serde(default)]
+    holdout_policy: Option<qsuite_factor_store::HoldoutCombinePolicy>,
+    #[serde(default)]
     set_default: bool,
 }
 
@@ -140,6 +144,8 @@ async fn create_study(
             exec_price: body.exec_price.as_deref().unwrap_or("open"),
             segments: &body.segments,
             phases: &body.phases,
+            ignore_discovery_watermark: body.ignore_discovery_watermark.unwrap_or(false),
+            holdout_policy: body.holdout_policy.unwrap_or_default(),
             set_default: body.set_default,
         })
     })
@@ -184,6 +190,10 @@ struct UpdateStudyBody {
     exec_price: Option<String>,
     segments: Option<Vec<StudySegmentInput>>,
     phases: Option<Vec<StudyPhaseBinding>>,
+    #[serde(default)]
+    ignore_discovery_watermark: Option<bool>,
+    #[serde(default)]
+    holdout_policy: Option<qsuite_factor_store::HoldoutCombinePolicy>,
 }
 
 async fn update_study(
@@ -210,6 +220,8 @@ async fn update_study(
                 exec_price: body.exec_price.as_deref(),
                 segments: body.segments.as_deref(),
                 phases: body.phases.as_deref(),
+                ignore_discovery_watermark: body.ignore_discovery_watermark,
+                holdout_policy: body.holdout_policy,
             },
         )?;
         study_detail(&manager, &updated.id.to_string())

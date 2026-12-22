@@ -574,6 +574,12 @@ impl FactorStore {
             FactorSortField::TwoSidedTurnover => {
                 format!("e.two_sided_turnover {direction} NULLS LAST, f.id")
             }
+            FactorSortField::NetTop5Excess5d => format!(
+                "(json_extract(e.detail_json, '$.research.top5_ann_excess_5d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_5d') * (242.0 / 5.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+            ),
+            FactorSortField::NetTop5Excess10d => format!(
+                "(json_extract(e.detail_json, '$.research.top5_ann_excess_10d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_10d') * (242.0 / 10.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+            ),
             FactorSortField::CreatedAt => format!("f.created_at {direction}, f.id {direction}"),
             FactorSortField::UpdatedAt => format!("f.updated_at {direction}, f.id {direction}"),
             field => format!(
@@ -1043,6 +1049,12 @@ impl FactorStore {
             FactorSortField::TwoSidedTurnover => {
                 format!("e.two_sided_turnover {direction} NULLS LAST, f.id")
             }
+            FactorSortField::NetTop5Excess5d => format!(
+                "(json_extract(e.detail_json, '$.research.top5_ann_excess_5d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_5d') * (242.0 / 5.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+            ),
+            FactorSortField::NetTop5Excess10d => format!(
+                "(json_extract(e.detail_json, '$.research.top5_ann_excess_10d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_10d') * (242.0 / 10.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+            ),
             FactorSortField::CreatedAt => format!("f.created_at {direction}, f.id {direction}"),
             FactorSortField::UpdatedAt => format!("f.updated_at {direction}, f.id {direction}"),
             field => format!(

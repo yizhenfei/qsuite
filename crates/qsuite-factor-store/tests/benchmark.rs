@@ -42,6 +42,8 @@ fn evaluations_keep_their_benchmark_across_idempotent_opens() {
                 phase_kind: PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap();
