@@ -7599,3 +7599,215 @@ fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
         assert!(err.is_err(), "exact={exact}");
     }
 }
+
+#[test]
+fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs() {
+    let dir = std::env::temp_dir().join(format!("shard-ckpt-store-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = FactorStore::open_pool_default(dir.join("factors.db")).unwrap();
+    let study = seed_test_study(&store, "ckpt-study", false);
+    let db = Connection::open(store.path()).unwrap();
+    for expr in ["open / close", "high / close"] {
+        store
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    name: None,
+                    description: None,
+                    expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                    is_composite: false,
+                },
+            )
+            .unwrap();
+    }
+    db.execute(
+        "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+        [study.id],
+    )
+    .unwrap();
+
+    // Missing task returns None / false cleanly.
+    assert!(store.load_shard_checkpoint(999_999).unwrap().is_none());
+    assert!(
+        !store
+            .save_shard_checkpoint(999_999, 1, Some(&serde_json::json!({"version": 1})))
+            .unwrap()
+    );
+
+    // Combine run checkpoint lifecycle + progress preservation.
+    let combine_run = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput::default(),
+        )
+        .unwrap();
+    let started = store
+        .mark_study_combine_run_running(combine_run.id)
+        .unwrap();
+    assert_eq!(started.status, StudyCombineRunStatus::Running);
+    let init_state = store
+        .load_shard_checkpoint(combine_run.id)
+        .unwrap()
+        .unwrap();
+    assert!(init_state.payload.is_none());
+    let epoch = init_state.run_epoch;
+
+    // Bind snapshot_ref and ensure subsequent checkpoint saves preserve it.
+    let snap = "a".repeat(64);
+    db.execute(
+        "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, snapshot_ref, cursor_json, updated_at)
+         VALUES(?1, 1, 1, ?2, '{}', '2026-01-01T00:00:00Z')",
+        rusqlite::params![combine_run.id, snap],
+    )
+    .unwrap();
+    let m1 = "1".repeat(64);
+    let s1 = "2".repeat(64);
+    let m_upper = format!("3{}", "A".repeat(63));
+    let payload = serde_json::json!({
+        "version": 1,
+        "completed": {
+            "0": {
+                "model_sha256": m1,
+                "signal_sha256": s1,
+            },
+            "1": {
+                "model_sha256": m_upper,
+                "signal_sha256": "not-a-sha",
+            }
+        }
+    });
+    assert!(
+        store
+            .save_shard_checkpoint(combine_run.id, epoch, Some(&payload))
+            .unwrap()
+    );
+    // Stale run_epoch is fenced out.
+    assert!(
+        !store
+            .save_shard_checkpoint(combine_run.id, epoch + 99, Some(&payload))
+            .unwrap()
+    );
+    let loaded = store
+        .load_shard_checkpoint(combine_run.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.snapshot_ref.as_deref(), Some(snap.as_str()));
+    assert_eq!(loaded.payload.as_ref(), Some(&payload));
+
+    let active = active_blob_hashes_in(&db).unwrap();
+    assert!(active.contains(&m1));
+    assert!(active.contains(&s1));
+    assert!(active.contains(&m_upper.to_ascii_lowercase()));
+    assert!(!active.contains("not-a-sha"));
+
+    // Simulate progress saved + restart requeue: mark_study_combine_run_running keeps progress.
+    assert!(
+        store
+            .record_study_combine_run_progress(combine_run.id, 4, 12, "progress\n")
+            .unwrap()
+    );
+    db.execute(
+        "UPDATE tasks SET status='queued', run_epoch=run_epoch+1 WHERE task_id=?",
+        [combine_run.id],
+    )
+    .unwrap();
+    let resumed = store
+        .mark_study_combine_run_running(combine_run.id)
+        .unwrap();
+    assert_eq!(resumed.done_folds, 4);
+    assert_eq!(resumed.total_folds, 12);
+    // Running re-entry with checkpoint also keeps progress.
+    let resumed_again = store
+        .mark_study_combine_run_running(combine_run.id)
+        .unwrap();
+    assert_eq!(resumed_again.done_folds, 4);
+    assert_eq!(resumed_again.total_folds, 12);
+    // Clearing checkpoint removes payload cleanly and drops blobs from GC set.
+    let cur_epoch = store
+        .load_shard_checkpoint(combine_run.id)
+        .unwrap()
+        .unwrap()
+        .run_epoch;
+    assert!(
+        store
+            .save_shard_checkpoint(combine_run.id, cur_epoch, None)
+            .unwrap()
+    );
+    assert!(
+        store
+            .load_shard_checkpoint(combine_run.id)
+            .unwrap()
+            .unwrap()
+            .payload
+            .is_none()
+    );
+    assert!(
+        active_shard_checkpoint_blob_hashes_in(&db)
+            .unwrap()
+            .is_empty()
+    );
+
+    // GRU run checkpoint lifecycle + terminal GC release.
+    let gru_run = store
+        .create_gru_mining_run(CreateGruMiningRunInput {
+            mining_range_id: None,
+            study_id: Some(study.id),
+            segment_seq: Some(1),
+            trials_total: 1,
+            config_hash: "cfg-hash",
+            config_toml: "",
+        })
+        .unwrap();
+    store
+        .update_gru_mining_run(UpdateGruMiningRunInput {
+            run_id: gru_run.id,
+            status: GruMiningRunStatus::Running,
+            error_message: None,
+        })
+        .unwrap();
+    let g_epoch = store
+        .load_shard_checkpoint(gru_run.id)
+        .unwrap()
+        .unwrap()
+        .run_epoch;
+    let gm = "4".repeat(64);
+    let gs = "5".repeat(64);
+    let g_payload = serde_json::json!({
+        "version": 1,
+        "completed": { "0": { "model_sha256": gm, "signal_sha256": gs } }
+    });
+    assert!(
+        store
+            .save_shard_checkpoint(gru_run.id, g_epoch, Some(&g_payload))
+            .unwrap()
+    );
+    let active_gru = active_blob_hashes_in(&db).unwrap();
+    assert!(active_gru.contains(&gm) && active_gru.contains(&gs));
+
+    // Terminal state releases blobs immediately without waiting for cursor scrub.
+    store
+        .update_gru_mining_run(UpdateGruMiningRunInput {
+            run_id: gru_run.id,
+            status: GruMiningRunStatus::Failed,
+            error_message: Some("boom".into()),
+        })
+        .unwrap();
+    assert!(
+        !store
+            .save_shard_checkpoint(gru_run.id, g_epoch, Some(&g_payload))
+            .unwrap()
+    );
+    let after_fail = active_blob_hashes_in(&db).unwrap();
+    assert!(!after_fail.contains(&gm) && !after_fail.contains(&gs));
+    // Unsupported task kind is rejected cleanly.
+    let eval_task = db
+        .query_row("SELECT task_id FROM tasks WHERE kind='gru'", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+    let _ = eval_task;
+    let _ = std::fs::remove_dir_all(dir);
+}

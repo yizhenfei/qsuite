@@ -1333,3 +1333,4 @@ fn factor_set_exact_history_respects_priority_before_cache_hits() {
 }
 
 mod gru;
+mod shard_checkpoint;

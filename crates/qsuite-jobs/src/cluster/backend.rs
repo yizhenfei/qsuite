@@ -32,6 +32,8 @@ impl Drop for ChunkLease {
 }
 
 type StreamChunk = Result<(Range<usize>, u64, ComputeResponse, ChunkLease), ProtoError>;
+type OrderedChunk =
+    Result<(Range<usize>, u64, ComputeResponse, ChunkLease), (Option<Range<usize>>, ProtoError)>;
 type ReadyChunks = BTreeMap<usize, (usize, u64, usize, ComputeResponse)>;
 
 struct TaggedProgress {
@@ -42,7 +44,7 @@ struct TaggedProgress {
 #[allow(clippy::large_enum_variant)]
 enum OrderedEvent {
     Progress(TaggedProgress),
-    Chunk(StreamChunk),
+    Chunk(OrderedChunk),
     NeedMore(usize),
 }
 
@@ -972,11 +974,13 @@ impl Dispatch {
         input: Arc<Input>,
         mut producer_rx: mpsc::Receiver<ProducerMsg>,
         events_tx: mpsc::Sender<OrderedEvent>,
+        out_of_order: bool,
     ) -> Result<(), ProtoError> {
         let total = input.len();
         let kind = input.kind();
         let ticket = self.admit(input.clone(), None, true, None).await?;
-        let mut delivered = 0usize;
+        let mut next_ordered = 0usize;
+        let mut delivered_count = 0usize;
         let cluster = &self.cluster;
         let mut updates = cluster.updates();
         let mut tasks = JoinSet::<AttemptResult>::new();
@@ -1071,13 +1075,24 @@ impl Dispatch {
             while progress_tasks.try_join_next().is_some() {}
 
             loop {
-                if let Some((end, worker, bytes, response)) = output.remove(&delivered) {
-                    let start = std::mem::replace(&mut delivered, end);
+                let ready_ok = if out_of_order {
+                    output.pop_first()
+                } else {
+                    output.remove(&next_ordered).map(|v| (next_ordered, v))
+                };
+                if let Some((start, (end, worker, bytes, response))) = ready_ok {
+                    delivered_count += 1;
+                    let ordered_end = if out_of_order {
+                        delivered_count
+                    } else {
+                        next_ordered = end;
+                        end
+                    };
                     let lease = ChunkLease {
                         cluster: cluster.clone(),
                         batch_id: ticket.1,
                         bytes,
-                        ordered_end: Some(end),
+                        ordered_end: Some(ordered_end),
                     };
                     accounting.flush();
                     let _bp = BackpressureGuard::enter(cluster, ticket.1);
@@ -1090,17 +1105,25 @@ impl Dispatch {
                         ))))
                         .await
                         .map_err(|_| ProtoError::Cancelled)?;
-                } else if let Some(err) = item_errors.remove(&delivered) {
-                    let start = delivered;
-                    delivered += 1;
+                } else if let Some((idx, err)) = if out_of_order {
+                    item_errors.pop_first()
+                } else {
+                    item_errors.remove(&next_ordered).map(|e| (next_ordered, e))
+                } {
+                    delivered_count += 1;
+                    let ordered_end = if out_of_order {
+                        delivered_count
+                    } else {
+                        next_ordered = idx + 1;
+                        next_ordered
+                    };
                     if let Some(b) = cluster.scheduler.lock().unwrap().batches.get_mut(&ticket.1) {
-                        b.delivered = b.delivered.max(delivered);
+                        b.delivered = b.delivered.max(ordered_end);
                     }
                     events_tx
-                        .send(OrderedEvent::Chunk(Err(err)))
+                        .send(OrderedEvent::Chunk(Err((Some(idx..idx + 1), err))))
                         .await
                         .map_err(|_| ProtoError::Cancelled)?;
-                    let _ = start;
                 } else {
                     break;
                 }
@@ -1115,7 +1138,7 @@ impl Dispatch {
                         .filter(|n| n.usable(local))
                         .map(Node::effective_threads)
                         .sum::<usize>();
-                    delivered
+                    delivered_count
                         .saturating_add(slots.saturating_mul(2).clamp(2, 64))
                         .min(total)
                 };
@@ -1143,9 +1166,9 @@ impl Dispatch {
                     idx,
                 )
             };
-            if delivered >= total || (!pending && tasks.is_empty() && producer_closed) {
+            if delivered_count >= total || (!pending && tasks.is_empty() && producer_closed) {
                 self.context()?;
-                if delivered != total {
+                if delivered_count != total {
                     return Err(ProtoError::Invalid("incomplete ordered stream"));
                 }
                 let _ = wait_tracker.update(None, now);
@@ -1765,6 +1788,7 @@ impl ClusterComputeBackend {
             specs,
             self.dispatch.manifest.clone(),
         ));
+        let out_of_order = source.deliver_out_of_order();
         let mut dispatch = self.dispatch.clone();
         let handle = self
             .runtime
@@ -1781,8 +1805,11 @@ impl ClusterComputeBackend {
             let ev_tx = ev_tx.clone();
             handle.spawn(async move {
                 let work = async {
-                    if let Err(err) = dispatch.run_ordered(input, prod_rx, ev_tx.clone()).await {
-                        let _ = ev_tx.send(OrderedEvent::Chunk(Err(err))).await;
+                    if let Err(err) = dispatch
+                        .run_ordered(input, prod_rx, ev_tx.clone(), out_of_order)
+                        .await
+                    {
+                        let _ = ev_tx.send(OrderedEvent::Chunk(Err((None, err)))).await;
                     }
                 };
                 let aborted = async {
@@ -1878,11 +1905,11 @@ impl ClusterComputeBackend {
                         cb(tagged.idx, tagged.progress);
                     }
                 }
-                OrderedEvent::Chunk(Err(e)) => {
+                OrderedEvent::Chunk(Err((maybe_range, e))) => {
                     if matches!(e, ProtoError::Cancelled) {
                         break Err(ProtoError::Cancelled);
                     }
-                    let range = delivered..delivered + 1;
+                    let range = maybe_range.unwrap_or(delivered..delivered + 1);
                     delivered += 1;
                     produced_bytes_window = 0;
                     match on_chunk(self, range, Err(e)) {
@@ -1893,7 +1920,7 @@ impl ClusterComputeBackend {
                 }
                 OrderedEvent::Chunk(Ok((range, worker, out, lease))) => {
                     self.observe_response(worker, &out, &mut best);
-                    delivered = range.end;
+                    delivered += 1;
                     produced_bytes_window = 0;
                     // Release trial ChunkLease BEFORE invoking callback so nested EvalGru
                     // never contends with its own trial's memory/result reservation.

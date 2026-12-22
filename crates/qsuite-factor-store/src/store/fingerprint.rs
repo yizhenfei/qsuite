@@ -956,6 +956,7 @@ pub fn active_fingerprint_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<S
 pub fn active_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
     let mut hashes = active_model_blob_hashes_in(conn)?;
     hashes.extend(active_fingerprint_blob_hashes_in(conn)?);
+    hashes.extend(active_shard_checkpoint_blob_hashes_in(conn)?);
     Ok(hashes)
 }
 

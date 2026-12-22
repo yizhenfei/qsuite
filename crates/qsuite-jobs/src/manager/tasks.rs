@@ -543,11 +543,26 @@ impl TaskExecutor for GruExecutor {
         cp: &TaskCheckpoint,
     ) -> Result<()> {
         let expected: String = db.query_row(
-            "SELECT json_object('segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
+            "SELECT json_object('mining_range_id',mining_range_id,'segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
             [task_id],
             |r| r.get(0),
         )?;
-        validate_json_cursor(self.kind(), cp, &expected)
+        let mut cursor = checkpoint_inputs(self.kind(), cp)?;
+        let expected_val = serde_json::from_str::<serde_json::Value>(&expected)?;
+        if let Some(obj) = cursor.as_object_mut()
+            && !obj.contains_key("mining_range_id")
+            && expected_val
+                .get("mining_range_id")
+                .is_some_and(serde_json::Value::is_null)
+        {
+            obj.insert("mining_range_id".into(), serde_json::Value::Null);
+        }
+        if cursor != expected_val {
+            return Err(JobsError::Invalid(
+                "checkpoint does not match committed task inputs".into(),
+            ));
+        }
+        Ok(())
     }
     async fn run(&self, ctx: TaskContext, _checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
         let mut shutdown = ctx.shutdown.clone();
@@ -1363,10 +1378,13 @@ impl TaskContext {
 
 fn checkpoint_inputs(kind: TaskKind, checkpoint: &TaskCheckpoint) -> Result<serde_json::Value> {
     let mut cursor = serde_json::from_str::<serde_json::Value>(&checkpoint.cursor_json)?;
-    if kind == TaskKind::FactorSet
-        && let Some(inputs) = cursor.as_object_mut()
-    {
-        inputs.remove("orthogonal");
+    if let Some(inputs) = cursor.as_object_mut() {
+        if kind == TaskKind::FactorSet {
+            inputs.remove("orthogonal");
+        }
+        if matches!(kind, TaskKind::Gru | TaskKind::Combine) {
+            inputs.remove(qsuite_factor_store::SHARD_CHECKPOINT_KEY);
+        }
     }
     Ok(cursor)
 }
@@ -1416,7 +1434,7 @@ pub(crate) fn initial_checkpoint_cursor_in(
     match kind {
         TaskKind::FactorSet => tx.query_row(FACTOR_SET_INPUTS, [task_id], |r| r.get(0)),
         TaskKind::Gru => tx.query_row(
-            "SELECT json_object('segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
+            "SELECT json_object('mining_range_id',mining_range_id,'segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
             [task_id],
             |r| r.get(0),
         ),
@@ -2206,5 +2224,154 @@ mod tests {
         };
         assert_eq!(bound_cur_2, Some(cur_id));
         assert_eq!(cur_count, 1);
+    }
+
+    #[test]
+    fn gru_and_combine_validate_checkpoint_strip_shard_checkpoint_and_handle_legacy_range_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
+        let manager = TaskManager::new(crate::JobsConfig::new(layout)).unwrap();
+        let factors = manager.factor_store();
+        let study = factors
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "ckpt-val",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                set_default: false,
+                segments: &[StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-03".into(),
+                    end_date: None,
+                }],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorCombine,
+                        segment_seq: 1,
+                    },
+                ],
+            })
+            .unwrap();
+        for expr in ["open / close", "high / close"] {
+            factors
+                .create_factor_in_study(
+                    study.id,
+                    qsuite_factor_store::CreateFactorInput {
+                        name: None,
+                        description: None,
+                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                        parents: &[],
+                        source: qsuite_factor_store::FactorSource::Manual,
+                        source_model: None,
+                    },
+                )
+                .unwrap();
+        }
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+                    [study.id],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+
+        let gru_run = factors
+            .create_gru_mining_run(qsuite_factor_store::CreateGruMiningRunInput {
+                mining_range_id: None,
+                study_id: Some(study.id),
+                segment_seq: Some(1),
+                trials_total: 1,
+                config_hash: "h1",
+                config_toml: "",
+            })
+            .unwrap();
+        let combine_run = factors
+            .create_study_combine_run(
+                Some(&study.id.to_string()),
+                &qsuite_factor_store::CreateStudyCombineRunInput::default(),
+            )
+            .unwrap();
+
+        let (gru_cursor, combine_cursor) = manager
+            .db_pool()
+            .write_tx(|tx| {
+                let g = initial_checkpoint_cursor_in(tx, gru_run.id, TaskKind::Gru)?;
+                let c = initial_checkpoint_cursor_in(tx, combine_run.id, TaskKind::Combine)?;
+                Ok::<_, rusqlite::Error>((g, c))
+            })
+            .unwrap();
+
+        let mut g_obj: serde_json::Value = serde_json::from_str(&gru_cursor).unwrap();
+        g_obj["shard_checkpoint"] = serde_json::json!({"version": 1, "completed": {}});
+        let g_cp = TaskCheckpoint {
+            task_id: gru_run.id,
+            schema_version: 1,
+            commit_seq: 1,
+            snapshot_ref: None,
+            cursor_json: g_obj.to_string(),
+            artifact_refs: None,
+            updated_at: now(),
+        };
+        let db = manager.db_pool().read();
+        GruExecutor
+            .validate_checkpoint(&db, &manager, gru_run.id, &g_cp)
+            .unwrap();
+
+        // Legacy GRU row missing mining_range_id (when expected is NULL) still passes.
+        let mut legacy = g_obj.clone();
+        legacy.as_object_mut().unwrap().remove("mining_range_id");
+        let legacy_cp = TaskCheckpoint {
+            cursor_json: legacy.to_string(),
+            ..g_cp.clone()
+        };
+        GruExecutor
+            .validate_checkpoint(&db, &manager, gru_run.id, &legacy_cp)
+            .unwrap();
+
+        // Tampered config_hash is rejected.
+        let mut bad_g = g_obj;
+        bad_g["config_hash"] = serde_json::json!("tampered");
+        assert!(
+            GruExecutor
+                .validate_checkpoint(
+                    &db,
+                    &manager,
+                    gru_run.id,
+                    &TaskCheckpoint {
+                        cursor_json: bad_g.to_string(),
+                        ..g_cp
+                    },
+                )
+                .is_err()
+        );
+
+        // Combine checkpoint strips shard_checkpoint cleanly.
+        let mut c_obj: serde_json::Value = serde_json::from_str(&combine_cursor).unwrap();
+        c_obj["shard_checkpoint"] = serde_json::json!({"version": 1, "completed": {}});
+        let c_cp = TaskCheckpoint {
+            task_id: combine_run.id,
+            schema_version: 1,
+            commit_seq: 1,
+            snapshot_ref: None,
+            cursor_json: c_obj.to_string(),
+            artifact_refs: None,
+            updated_at: now(),
+        };
+        CombineExecutor
+            .validate_checkpoint(&db, &manager, combine_run.id, &c_cp)
+            .unwrap();
     }
 }

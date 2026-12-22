@@ -30,6 +30,10 @@ pub(crate) use lgbm::enqueue_segment_eval_in;
 pub(crate) mod migrate_v23;
 pub(crate) mod mining;
 pub mod mining_ranges;
+pub mod shard_checkpoint;
+pub use shard_checkpoint::{
+    SHARD_CHECKPOINT_KEY, ShardCheckpointState, active_shard_checkpoint_blob_hashes_in,
+};
 pub(crate) mod upgrade_v20;
 pub(crate) mod upgrade_v21;
 

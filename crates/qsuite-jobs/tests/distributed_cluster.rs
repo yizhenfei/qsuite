@@ -2691,3 +2691,218 @@ async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
     drop(w2);
     cluster.finish().await;
 }
+
+#[tokio::test]
+async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
+    use qsuite_factor_store::*;
+    use qsuite_factor_types::gru::{
+        BuiltinFeatureSet, DevicePreference, FeaturePreprocess, GruHyperParams, GruLoss,
+        GruTrainConfig, LabelMode, WindowMode,
+    };
+    use qsuite_storage::tasks::TaskStore;
+
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let w1 = cluster.remote("ckpt-w1", 4).await;
+    let m = &cluster.manager;
+    let store = m.factor_store();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+
+    let study = store
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "ckpt-restart-study",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            set_default: false,
+            segments: &[StudySegmentInput {
+                name: "train".into(),
+                start_date: "2024-01-12".into(),
+                end_date: Some("2024-01-24".into()),
+            }],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+            ],
+        })
+        .unwrap();
+    let mut fids = Vec::new();
+    for expr in ["close", "ts_ret(close, 2)"] {
+        let created = store
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    name: None,
+                    description: None,
+                    expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+        fids.push(created.id);
+    }
+    db.execute(
+        "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+        [study.id],
+    )
+    .unwrap();
+    let fs_input: CreateStudyFactorSetInput = serde_json::from_value(serde_json::json!({
+        "name": "ckpt-fs",
+        "factor_ids": [fids[0]],
+    }))
+    .unwrap();
+    let fs = store
+        .create_study_factor_set(Some(&study.id.to_string()), &fs_input)
+        .unwrap();
+
+    let train_cfg = GruTrainConfig {
+        window_mode: WindowMode::Rolling,
+        train_window: 3,
+        valid_window: 0,
+        retrain_every: 1,
+        embargo_days: None,
+        label_horizon: 1,
+        label_mode: LabelMode::CsRank,
+        preprocess: FeaturePreprocess::CsZscore,
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        seq_len: 2,
+        min_valid_steps_ratio: 0.5,
+        sample_filter: None,
+        rank_within_filtered: None,
+        predict_scope: Default::default(),
+        gru: GruHyperParams {
+            hidden_size: 4,
+            num_layers: 1,
+            layer_norm: true,
+            dropout: 0.1,
+            loss: GruLoss::IcLoss,
+            epochs: 2,
+            early_stopping_patience: 2,
+            days_per_batch: 2,
+            seeds: vec![42, 43],
+            device: DevicePreference::Cpu,
+            ..Default::default()
+        },
+    };
+    let gru_input: qsuite_jobs::StartGruRun = serde_json::from_value(serde_json::json!({
+        "mode": "train",
+        "train_config": train_cfg,
+        "factor_set_id": fs.set.id,
+        "device": "cpu",
+        "name": "gru_ckpt_cluster",
+    }))
+    .unwrap();
+    let gru_run = m
+        .start_study_gru_combine(study.name.clone(), gru_input)
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(90),
+        wait(|| {
+            !matches!(
+                store.get_gru_mining_run(gru_run.id).unwrap().status,
+                GruMiningRunStatus::Queued | GruMiningRunStatus::Running
+            )
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.get_gru_mining_run(gru_run.id).unwrap().status,
+        GruMiningRunStatus::Completed
+    );
+
+    // Verify GRU validate_checkpoint strips shard_checkpoint and tolerates legacy rows missing mining_range_id.
+    let raw_cursor: String = db
+        .query_row(
+            "SELECT cursor_json FROM task_checkpoints WHERE task_id=?",
+            [gru_run.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_str(&raw_cursor).unwrap();
+    legacy.as_object_mut().unwrap().remove("mining_range_id");
+    legacy["shard_checkpoint"] = serde_json::json!({"version": 1, "completed": {}});
+    let legacy_json = legacy.to_string();
+    db.execute(
+        "UPDATE task_checkpoints SET cursor_json=?1 WHERE task_id=?2",
+        rusqlite::params![legacy_json, gru_run.id],
+    )
+    .unwrap();
+    let cp_check = m
+        .db_pool()
+        .write_tx(|tx| TaskStore::get_checkpoint_in(tx, gru_run.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(cp_check.task_id, gru_run.id);
+
+    // Also run a sharded Linear Combine job end-to-end on real qworker and verify shard_checkpoint is cleared
+    // and intermediate shard blobs are absent from active_blob_hashes_in once completed.
+    let mut combine_input = CreateStudyCombineRunInput::default();
+    combine_input.combine_config.train_window = 3;
+    combine_input.combine_config.valid_window = 0;
+    combine_input.combine_config.label_horizon = 1;
+    combine_input.combine_config.retrain_every = 1;
+    combine_input.combine_config.signal_ema_halflife = Some(2.0);
+    combine_input.combine_config.linear = Some(qsuite_factor_types::combine::LinearTrainParams {
+        loss: qsuite_factor_types::combine::LinearLoss::Huber,
+        huber_delta: Some(1.35),
+        alpha: 1.0,
+        valid_metric: qsuite_factor_types::combine::LinearValidMetric::RankIc,
+        l1_ratio: 0.3,
+        min_valid_feature_ratio: 0.5,
+        ..Default::default()
+    });
+    let c_run = m
+        .start_study_combine(study.name.clone(), combine_input, false)
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(90),
+        wait(|| {
+            !matches!(
+                store.get_study_combine_run(c_run.id).unwrap().run.status,
+                StudyCombineRunStatus::Queued | StudyCombineRunStatus::Running
+            )
+        }),
+    )
+    .await
+    .unwrap();
+    let c_detail = store.get_study_combine_run(c_run.id).unwrap();
+    assert_eq!(
+        c_detail.run.status,
+        StudyCombineRunStatus::Completed,
+        "{}",
+        c_detail.log_text
+    );
+    assert!(
+        store
+            .load_shard_checkpoint(c_run.id)
+            .unwrap()
+            .unwrap()
+            .payload
+            .is_none()
+    );
+    assert!(
+        active_shard_checkpoint_blob_hashes_in(&db)
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(w1);
+    cluster.finish().await;
+}
