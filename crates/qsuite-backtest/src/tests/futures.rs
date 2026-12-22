@@ -904,7 +904,7 @@ fn futures_edge_cases_limits_close_today_yesterday_and_market_views() {
             let sym = Symbol::from_str("IF2406.CCFX");
             let b = ctx.future_bar(sym).unwrap();
             assert!(b.settle_opt().is_some());
-            assert!(ctx.future_history(sym, 5).len() >= 1);
+            assert!(!ctx.future_history(sym, 5).is_empty());
             Ok(())
         }
     }
