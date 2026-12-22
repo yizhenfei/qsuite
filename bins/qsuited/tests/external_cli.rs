@@ -227,12 +227,16 @@ async fn external_cli() {
     let original = original
         .replace(
             "rebalance_days: usize,",
-            "rebalance_days: usize, etfs: Vec<Symbol>,",
+            "rebalance_days: usize,\n    #[param(default = \"\", desc = \"目标 ETF\")]\n    etfs: String,",
         )
         .replace(
-            "self.rebalance_days = params",
-            r#"self.etfs = params.get("etfs").map(|raw| raw.split(',').map(|code| Symbol::from_str(code.trim())).collect()).unwrap_or_default();
-        self.rebalance_days = params"#,
+            "params: Params,",
+            "params: Params,\n    etfs: Vec<Symbol>,",
+        )
+        .replace(
+            "self.params = params;",
+            r#"self.etfs = params.etfs.split(',').filter(|s| !s.trim().is_empty()).map(|code| Symbol::from_str(code.trim())).collect();
+        self.params = params;"#,
         );
     let source = original.replace(
         "ctx.log(LogLevel::Debug, \"调仓日\");",

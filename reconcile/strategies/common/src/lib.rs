@@ -110,8 +110,7 @@ pub fn sell_qty(pos: PositionView, price: Price, target: i128) -> i64 {
     if target == 0 {
         whole(pos.sellable_qty)
     } else {
-        whole(pos.sellable_qty)
-            .min(lots(value(whole(pos.total_qty), price) - target, price))
+        whole(pos.sellable_qty).min(lots(value(whole(pos.total_qty), price) - target, price))
     }
 }
 

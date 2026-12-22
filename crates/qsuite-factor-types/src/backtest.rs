@@ -25,6 +25,12 @@ pub struct StrategyParamSpec {
     pub key: String,
     pub default_value: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,11 +120,23 @@ impl fmt::Display for WorkerTargetAbi {
 pub const EMBEDDED_STRATEGY_SDK_FILES: &[(&str, &str)] = &[
     (
         "Cargo.toml",
-        "[package]\nname = \"qsuite-strategy-sdk\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[package]\nname = \"qsuite-strategy-sdk\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nqsuite-strategy-sdk-macros = { path = \"macros\" }\n",
+    ),
+    (
+        "macros/Cargo.toml",
+        "[package]\nname = \"qsuite-strategy-sdk-macros\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+    ),
+    (
+        "macros/src/lib.rs",
+        include_str!("../../qsuite-strategy-sdk-macros/src/lib.rs"),
     ),
     (
         "src/lib.rs",
         include_str!("../../qsuite-strategy-sdk/src/lib.rs"),
+    ),
+    (
+        "src/mock.rs",
+        include_str!("../../qsuite-strategy-sdk/src/mock.rs"),
     ),
     (
         "src/stats.rs",

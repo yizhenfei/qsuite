@@ -53,7 +53,7 @@ fn symbol_inline_ascii_and_checked_parsing() {
 
 #[test]
 fn abi_v3_fixed_point_sizes_currency_safety_and_cross_scale_math() {
-    assert_eq!(ABI_VERSION, 3);
+    assert_eq!(ABI_VERSION, 4);
     assert_eq!(size_of::<Money>(), 16);
     assert_eq!(align_of::<Money>(), 8);
     assert_eq!(size_of::<Price>(), 16);
@@ -907,12 +907,29 @@ fn ffi_context_roundtrips_queries_trades_and_logs() {
     assert_eq!(host.logs, [(LogLevel::Warn, "撤单".into())]);
 }
 
+#[derive(Debug, StrategyParams)]
+struct TestParams {
+    #[param(default = "600000.SH", desc = "标的")]
+    target: Symbol,
+    #[param(default = 20, range = 1..=500, desc = "持仓数量")]
+    top_k: usize,
+    #[param(default = 0.05, range = 0.0..=1.0, desc = "单票上限")]
+    max_weight: f64,
+    #[param(default = "open", choices = ["open", "close"], desc = "成交价格口径")]
+    exec_mode: String,
+    #[param(default = false, desc = "启用防守")]
+    hedge: bool,
+}
+
 #[derive(Default)]
 struct TestStrategy {
     initialized: bool,
+    params: TestParams,
 }
 
 impl Strategy for TestStrategy {
+    type Params = TestParams;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "测试".into(),
@@ -920,29 +937,26 @@ impl Strategy for TestStrategy {
             description: "标".repeat(100),
         }
     }
-    fn init(
-        &mut self,
-        ctx: &mut dyn StrategyContext,
-        params: &BTreeMap<String, String>,
-    ) -> StrategyResult<()> {
-        self.initialized = params.get("标的").is_some_and(|value| value == "600000.SH");
+    fn init(&mut self, ctx: &mut InitContext<'_>, params: Self::Params) -> StrategyResult<()> {
+        self.initialized = params.target == symbol();
+        self.params = params;
         ctx.info("initialized");
         Ok(())
     }
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
         if !self.initialized {
             return Err("missing parameters".into());
         }
         ctx.order_target_qty(symbol(), Qty::shares(200), OrderType::Market)?;
         Ok(())
     }
-    fn on_bar_close(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_close(&mut self, _: &mut BarCloseContext<'_>) -> StrategyResult<()> {
         Err("strategy error".into())
     }
-    fn on_after_trading(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_after_trading(&mut self, _: &mut AfterTradingContext<'_>) -> StrategyResult<()> {
         panic!("strategy panic");
     }
-    fn on_finish(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_finish(&mut self, _: &mut FinishContext<'_>) -> StrategyResult<()> {
         struct PanickingPayload;
         impl Drop for PanickingPayload {
             fn drop(&mut self) {
@@ -1004,9 +1018,27 @@ fn export_strategy_dispatches_metadata_init_and_callbacks() {
         vtable: &VTABLE,
     };
     let param = FfiParam {
-        key: FfiStr::from_str("标的"),
+        key: FfiStr::from_str("target"),
         value: FfiStr::from_str("600000.SH"),
     };
+    unsafe extern "C" fn capture_specs(out: *mut std::ffi::c_void, s: FfiStr) {
+        unsafe {
+            *out.cast::<String>() = s.as_str().to_owned();
+        }
+    }
+    let mut specs_json = String::new();
+    assert_eq!(
+        unsafe {
+            (plugin.param_specs)(state, capture_specs, ptr::from_mut(&mut specs_json).cast())
+        },
+        0
+    );
+    assert!(specs_json.contains("\"key\":\"top_k\""), "{specs_json}");
+    assert!(specs_json.contains("\"range\":\"1..=500\""), "{specs_json}");
+    assert!(
+        specs_json.contains("\"choices\":[\"open\",\"close\"]"),
+        "{specs_json}"
+    );
     let mut err = error_buffer();
     assert_eq!(
         unsafe { (plugin.on_bar_open)(state, &mut handle, &mut err) },
@@ -1075,6 +1107,7 @@ fn ffi_guards_construction_metadata_and_destruction_panics() {
         }
     }
     impl Strategy for PanicsOnCreate {
+        type Params = NoParams;
         fn metadata(&self) -> StrategyMeta {
             unreachable!();
         }
@@ -1085,6 +1118,7 @@ fn ffi_guards_construction_metadata_and_destruction_panics() {
     #[derive(Default)]
     struct PanicsOnMetadataAndDrop;
     impl Strategy for PanicsOnMetadataAndDrop {
+        type Params = NoParams;
         fn metadata(&self) -> StrategyMeta {
             panic!("metadata panic");
         }
@@ -1118,4 +1152,481 @@ fn ffi_error_buffer_truncates_at_utf8_boundary_and_clears() {
     assert_eq!(err.as_str(), &message[..510]);
     err.write_str("");
     assert_eq!(err.as_str(), "");
+}
+
+#[test]
+fn strategy_params_derive_validates_defaults_ranges_choices_and_reserved_keys() {
+    let mut map = BTreeMap::new();
+    let defaults = TestParams::from_map(&map).unwrap();
+    assert_eq!(defaults.target, symbol());
+    assert_eq!(defaults.top_k, 20);
+    assert_eq!(defaults.exec_mode, "open");
+    assert!(!defaults.hedge);
+
+    // Engine-reserved safe_haven keys are allowed even when not declared on the struct.
+    map.insert("safe_haven_etf".into(), "511260.SH".into());
+    map.insert("safe_haven_income".into(), "price_only".into());
+    assert!(TestParams::from_map(&map).is_ok());
+
+    map.insert("unknown_key".into(), "1".into());
+    assert!(
+        TestParams::from_map(&map)
+            .unwrap_err()
+            .contains("unknown parameter")
+    );
+    map.remove("unknown_key");
+
+    map.insert("top_k".into(), "0".into());
+    assert!(TestParams::from_map(&map).unwrap_err().contains("top_k"));
+    map.insert("top_k".into(), "501".into());
+    assert!(TestParams::from_map(&map).unwrap_err().contains("top_k"));
+    map.insert("top_k".into(), "500".into());
+
+    map.insert("max_weight".into(), "NaN".into());
+    assert!(
+        TestParams::from_map(&map)
+            .unwrap_err()
+            .contains("max_weight")
+    );
+    map.insert("max_weight".into(), "1.5".into());
+    assert!(
+        TestParams::from_map(&map)
+            .unwrap_err()
+            .contains("max_weight")
+    );
+    map.insert("max_weight".into(), "0.25".into());
+
+    map.insert("exec_mode".into(), "vwap".into());
+    assert!(
+        TestParams::from_map(&map)
+            .unwrap_err()
+            .contains("exec_mode")
+    );
+    map.insert("exec_mode".into(), "close".into());
+
+    map.insert("hedge".into(), "yes".into());
+    assert!(TestParams::from_map(&map).unwrap_err().contains("hedge"));
+    map.insert("hedge".into(), "true".into());
+
+    let parsed = TestParams::from_map(&map).unwrap();
+    assert_eq!(parsed.top_k, 500);
+    assert_eq!(parsed.max_weight.to_bits(), 0.25_f64.to_bits());
+    assert_eq!(parsed.exec_mode, "close");
+    assert!(parsed.hedge);
+
+    let specs = TestParams::param_specs();
+    assert_eq!(specs.len(), 5);
+    assert_eq!(specs[1].key, "top_k");
+    assert_eq!(specs[1].range.as_deref(), Some("1..=500"));
+    assert_eq!(
+        specs[3].choices.as_deref(),
+        Some(&["open".into(), "close".into()][..])
+    );
+}
+
+#[test]
+fn mock_context_smoke_tracks_slots_and_masks_pre_open_views() {
+    #[derive(Default)]
+    struct SmokeStrategy {
+        saw_pre_open_cap: bool,
+    }
+    impl Strategy for SmokeStrategy {
+        type Params = NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "smoke".into(),
+                version: "1.0.0".into(),
+                description: "smoke".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            let rows = ctx.factors("signal");
+            assert!(!rows.is_empty());
+            let sym = rows[0].symbol;
+            if let Some(cap) = ctx.share_capital(sym) {
+                self.saw_pre_open_cap = cap.prev_circulating_market_cap_opt().is_some();
+            }
+            if let Some(bar) = ctx.bar(sym) {
+                assert!(bar.pre_close_opt().is_some());
+            }
+            assert!(ctx.all_bars(&SecurityFilter::stocks_only()).len() == 3);
+            ctx.order_target_weight_bps(sym, 5000, OrderType::Market)?;
+            Ok(())
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            let bar = ctx.bar(symbol()).unwrap();
+            assert!(bar.open_opt().is_some());
+            Ok(())
+        }
+        fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+            let bar = ctx.bar(symbol()).unwrap();
+            assert!(bar.close_opt().is_some());
+            let cap = ctx.share_capital(symbol()).unwrap();
+            assert!(!cap.circulating_market_cap.is_none());
+            Ok(())
+        }
+    }
+    let summary = crate::mock::run_smoke::<SmokeStrategy>("cn_a", &["signal"]).unwrap();
+    assert_eq!(summary.days, 3);
+    assert_eq!(summary.queried_slots, vec!["signal"]);
+    assert!(summary.orders_submitted >= 1);
+}
+
+#[test]
+fn mock_context_crypto_builders_and_all_phase_contexts_work() {
+    #[derive(Debug, StrategyParams)]
+    struct AllTypesParams {
+        #[param(default = -5, range = -10..10, desc = "i32")]
+        p_i32: i32,
+        #[param(default = -100, range = -1000..=1000, desc = "i64")]
+        p_i64: i64,
+        #[param(default = 3, range = 1..5, desc = "u32")]
+        p_u32: u32,
+        #[param(default = 42, range = 0..=100, desc = "u64")]
+        p_u64: u64,
+        #[param(default = -2, range = -5..=5, desc = "isize")]
+        p_isize: isize,
+        #[param(default = 7, range = 1..=20, desc = "usize")]
+        p_usize: usize,
+        #[param(default = 0.25, range = 0.0..1.0, desc = "f64")]
+        p_f64: f64,
+        #[param(default = true, desc = "bool")]
+        p_bool: bool,
+        #[param(default = "BTCUSDT.BINANCE", desc = "sym")]
+        p_sym: Symbol,
+        #[param(default = "alpha", choices = ["alpha", "beta"], desc = "mode")]
+        p_str: String,
+    }
+    let all_defaults = AllTypesParams::from_map(&BTreeMap::new()).unwrap();
+    assert_eq!(all_defaults.p_i32, -5);
+    assert_eq!(all_defaults.p_i64, -100);
+    assert_eq!(all_defaults.p_u32, 3);
+    assert_eq!(all_defaults.p_u64, 42);
+    assert_eq!(all_defaults.p_isize, -2);
+    assert_eq!(all_defaults.p_usize, 7);
+    assert_eq!(all_defaults.p_f64.to_bits(), 0.25_f64.to_bits());
+    assert!(all_defaults.p_bool);
+    assert_eq!(all_defaults.p_sym, Symbol::from_str("BTCUSDT.BINANCE"));
+    assert_eq!(all_defaults.p_str, "alpha");
+    // Exclusive range upper bound rejects exact match.
+    let mut bad = BTreeMap::new();
+    bad.insert("p_i32".into(), "10".into());
+    assert!(AllTypesParams::from_map(&bad).is_err());
+    bad.insert("p_i32".into(), "0".into());
+    bad.insert("p_u32".into(), "5".into());
+    assert!(AllTypesParams::from_map(&bad).is_err());
+    bad.insert("p_u32".into(), "2".into());
+    bad.insert("p_f64".into(), "1.0".into());
+    assert!(AllTypesParams::from_map(&bad).is_err());
+
+    // Cover encode_param_specs_json escaping & optional metadata.
+    let encoded = encode_param_specs_json(&[
+        ParamSpec {
+            key: "k\"\\".into(),
+            default_value: "a\nb\rc\td\x01".into(),
+            description: "desc".into(),
+            value_type: Some("string".into()),
+            range: Some("1..=2".into()),
+            choices: Some(vec!["x".into(), "y".into()]),
+        },
+        ParamSpec {
+            key: "k2".into(),
+            default_value: "v2".into(),
+            description: "d2".into(),
+            value_type: None,
+            range: None,
+            choices: None,
+        },
+    ]);
+    assert!(encoded.contains("\\\"\\\\"));
+    assert!(encoded.contains("\\n"));
+    assert!(encoded.contains("\\r"));
+    assert!(encoded.contains("\\t"));
+    assert!(encoded.contains("\\u0001"));
+    assert!(encoded.contains("\"choices\":[\"x\",\"y\"]"));
+
+    // Cover MockContext crypto synthetic + all phase context wrappers + restricted views.
+    let mut ctx = crate::mock::MockContext::synthetic("crypto", &["sig"]);
+    ctx.set_day_phase(0, TradingPhase::OnBarClose);
+    let perp = Symbol::from_str("BTCUSDT-PERP.BINANCE");
+    let spot = Symbol::from_str("BTCUSDT.BINANCE");
+    let idx = Symbol::from_str("000300.SH");
+    let bar_day0 = ctx.bar(perp).unwrap();
+    let sc = ShareCapitalView {
+        symbol: perp,
+        total_shares: Qty::shares(100),
+        circulating_shares: Qty::shares(80),
+        total_market_cap: Money::cny_yuan(1_000),
+        circulating_market_cap: Money::cny_yuan(800),
+        prev_total_market_cap: Money::cny_yuan(900),
+        prev_circulating_market_cap: Money::cny_yuan(700),
+    };
+    ctx.set_share_capital(sc);
+    ctx.set_bar(0, bar_day0);
+    ctx.set_factor("sig", perp, 0.99);
+    ctx.set_cash(Money::usdt_raw(50_000 * 10_000));
+    assert!(ctx.crypto_quote(perp).is_some());
+    assert!(ctx.crypto_quote(spot).is_none());
+    assert!(ctx.index_history(idx, 5).is_empty());
+    assert!(ctx.history(idx, 5, AdjustMode::Raw).is_empty());
+    assert_eq!(ctx.factor("sig", perp), Some(0.99));
+    assert!(ctx.factor("missing", perp).is_none());
+
+    // Restricted bar views & BarViewSlice methods.
+    let pre = PreOpenBarView::from(bar_day0);
+    assert_eq!(pre.symbol(), perp);
+    assert_eq!(pre.trade_date(), bar_day0.trade_date);
+    assert_eq!(pre.time_ms(), bar_day0.time_ms);
+    assert_eq!(pre.pre_close(), bar_day0.pre_close);
+    assert_eq!(pre.pre_close_opt(), bar_day0.pre_close_opt());
+    assert_eq!(pre.trade_status(), TradeStatus::Trading);
+    assert_eq!(pre.risk_status(), RiskStatus::Normal);
+    assert!(!pre.has_price_limit());
+    assert_eq!(pre.limit_up(), Price::NONE);
+    assert_eq!(pre.limit_up_opt(), None);
+    assert_eq!(pre.limit_down(), Price::NONE);
+    assert_eq!(pre.limit_down_opt(), None);
+    assert_eq!(BarStatusView::symbol(&bar_day0), perp);
+    assert_eq!(BarStatusView::trade_date(&bar_day0), bar_day0.trade_date);
+    assert_eq!(BarStatusView::time_ms(&bar_day0), bar_day0.time_ms);
+    assert_eq!(BarStatusView::pre_close(&bar_day0), bar_day0.pre_close);
+    assert_eq!(
+        BarStatusView::pre_close_opt(&bar_day0),
+        bar_day0.pre_close_opt()
+    );
+    assert_eq!(BarStatusView::trade_status(&bar_day0), TradeStatus::Trading);
+    assert_eq!(BarStatusView::risk_status(&bar_day0), RiskStatus::Normal);
+    assert!(!BarStatusView::has_price_limit(&bar_day0));
+    assert_eq!(BarStatusView::limit_up(&bar_day0), Price::NONE);
+    assert_eq!(BarStatusView::limit_up_opt(&bar_day0), None);
+    assert_eq!(BarStatusView::limit_down(&bar_day0), Price::NONE);
+    assert_eq!(BarStatusView::limit_down_opt(&bar_day0), None);
+
+    let open_v = BarOpenView::from(bar_day0);
+    assert_eq!(open_v.symbol(), perp);
+    assert_eq!(open_v.trade_date(), bar_day0.trade_date);
+    assert_eq!(open_v.time_ms(), bar_day0.time_ms);
+    assert_eq!(open_v.pre_close(), bar_day0.pre_close);
+    assert_eq!(open_v.pre_close_opt(), bar_day0.pre_close_opt());
+    assert_eq!(open_v.open(), bar_day0.open);
+    assert_eq!(open_v.open_opt(), bar_day0.open_opt());
+    assert_eq!(open_v.trade_status(), TradeStatus::Trading);
+    assert_eq!(open_v.risk_status(), RiskStatus::Normal);
+    assert!(!open_v.has_price_limit());
+    assert_eq!(open_v.limit_up(), Price::NONE);
+    assert_eq!(open_v.limit_up_opt(), None);
+    assert_eq!(open_v.limit_down(), Price::NONE);
+    assert_eq!(open_v.limit_down_opt(), None);
+
+    let pre_sc = PreOpenShareCapitalView::from_view(sc);
+    assert_eq!(pre_sc.symbol(), perp);
+    assert_eq!(pre_sc.total_shares(), Qty::shares(100));
+    assert_eq!(pre_sc.circulating_shares(), Qty::shares(80));
+    assert_eq!(pre_sc.prev_total_market_cap(), Money::cny_yuan(900));
+    assert_eq!(pre_sc.prev_circulating_market_cap(), Money::cny_yuan(700));
+    assert_eq!(
+        pre_sc.prev_total_market_cap_opt(),
+        Some(Money::cny_yuan(900))
+    );
+    assert_eq!(
+        pre_sc.prev_circulating_market_cap_opt(),
+        Some(Money::cny_yuan(700))
+    );
+    let empty_sc = PreOpenShareCapitalView::from_view(ShareCapitalView {
+        symbol: perp,
+        total_shares: Qty::ZERO,
+        circulating_shares: Qty::ZERO,
+        total_market_cap: Money::NONE,
+        circulating_market_cap: Money::NONE,
+        prev_total_market_cap: Money::NONE,
+        prev_circulating_market_cap: Money::NONE,
+    });
+    assert_eq!(empty_sc.prev_total_market_cap_opt(), None);
+    assert_eq!(empty_sc.prev_circulating_market_cap_opt(), None);
+    let empty_ib = IndexBarView {
+        symbol: idx,
+        trade_date: bar_day0.trade_date,
+        pre_close: Price::NONE,
+        open: Price::NONE,
+        high: Price::NONE,
+        low: Price::NONE,
+        close: Price::NONE,
+        volume: Qty::NONE,
+        amount: Money::NONE,
+    };
+    assert_eq!(
+        PreOpenIndexBarView::from_view(empty_ib).pre_close_opt(),
+        None
+    );
+    assert_eq!(IndexBarOpenView::from_view(empty_ib).pre_close_opt(), None);
+    assert_eq!(IndexBarOpenView::from_view(empty_ib).open_opt(), None);
+
+    let ib = IndexBarView {
+        symbol: idx,
+        trade_date: bar_day0.trade_date,
+        pre_close: Price::cny_yuan(3_500),
+        open: Price::cny_yuan(3_510),
+        high: Price::cny_yuan(3_550),
+        low: Price::cny_yuan(3_490),
+        close: Price::cny_yuan(3_540),
+        volume: Qty::shares(1_000),
+        amount: Money::cny_yuan(50_000),
+    };
+    let pre_ib = PreOpenIndexBarView::from_view(ib);
+    assert_eq!(pre_ib.symbol(), idx);
+    assert_eq!(pre_ib.trade_date(), bar_day0.trade_date);
+    assert_eq!(pre_ib.pre_close(), Price::cny_yuan(3_500));
+    assert_eq!(pre_ib.pre_close_opt(), Some(Price::cny_yuan(3_500)));
+    let open_ib = IndexBarOpenView::from_view(ib);
+    assert_eq!(open_ib.symbol(), idx);
+    assert_eq!(open_ib.trade_date(), bar_day0.trade_date);
+    assert_eq!(open_ib.pre_close(), Price::cny_yuan(3_500));
+    assert_eq!(open_ib.pre_close_opt(), Some(Price::cny_yuan(3_500)));
+    assert_eq!(open_ib.open(), Price::cny_yuan(3_510));
+    assert_eq!(open_ib.open_opt(), Some(Price::cny_yuan(3_510)));
+
+    let raw_slice = [bar_day0];
+    let slice = BarViewSlice::<PreOpenBarView>::new(&raw_slice);
+    assert_eq!(slice.len(), 1);
+    assert!(!slice.is_empty());
+    assert_eq!(slice.get(0).unwrap().symbol(), perp);
+    assert_eq!(slice.iter().count(), 1);
+    assert_eq!(slice.into_iter().count(), 1);
+
+    // Exercise InitContext + BeforeTradingContext + BarOpenContext + BarCloseContext + AfterTradingContext + FinishContext.
+    ctx.set_day_phase(0, TradingPhase::Init);
+    {
+        let mut ic = InitContext::new(&mut ctx);
+        assert_eq!(ic.current_date(), bar_day0.trade_date);
+        assert_eq!(ic.current_time_ms(), bar_day0.time_ms);
+        assert_eq!(ic.bar_interval(), BarIntervalView::H1);
+        assert_eq!(ic.trading_phase(), TradingPhase::Init);
+        assert_eq!(ic.trade_day_index(), 0);
+        assert_eq!(ic.prev_trade_date(0), Some(bar_day0.trade_date));
+        assert!(ic.is_month_start());
+        assert!(!ic.is_month_end());
+        assert!(ic.is_week_start());
+        assert!(!ic.is_week_end());
+        assert!(ic.security_info(perp).is_some());
+        assert_eq!(ic.all_securities(&SecurityFilter::all_tradable()).len(), 3);
+        assert_eq!(ic.index_constituents(idx).len(), 3);
+        assert!(ic.industry(perp).is_none());
+        assert!(!ic.account().total_equity.is_none());
+        ic.info("init");
+        ic.debug("d");
+        ic.warn("w");
+        ic.error("e");
+    }
+
+    ctx.set_day_phase(0, TradingPhase::BeforeTrading);
+    {
+        let mut bc = BeforeTradingContext::new(&mut ctx);
+        assert_eq!(bc.bar_interval(), BarIntervalView::H1);
+        assert_eq!(bc.trading_phase(), TradingPhase::BeforeTrading);
+        assert_eq!(bc.trade_day_index(), 0);
+        assert!(bc.prev_trade_date(1).is_none());
+        assert!(bc.is_month_start());
+        assert!(!bc.is_month_end());
+        assert!(bc.is_week_start());
+        assert!(!bc.is_week_end());
+        assert!(bc.security_info(perp).is_some());
+        assert_eq!(bc.all_securities(&SecurityFilter::all_tradable()).len(), 3);
+        assert_eq!(bc.index_constituents(idx).len(), 3);
+        assert!(bc.industry(perp).is_none());
+        assert!(bc.history(perp, 5, AdjustMode::Raw).is_empty());
+        assert!(bc.crypto_quote(perp).is_some());
+        assert!(bc.index_history(idx, 5).is_empty());
+        assert!(bc.position(perp).is_none());
+        assert!(bc.positions().is_empty());
+        assert!(bc.open_orders().is_empty());
+        assert!(bc.today_orders().is_empty());
+        assert!(bc.today_fills().is_empty());
+        assert_eq!(bc.factor("sig", perp), Some(0.99));
+        let oid = bc
+            .submit_order(&OrderRequest::new(
+                perp,
+                Side::Buy,
+                Qty::shares(1),
+                OrderType::Market,
+            ))
+            .unwrap();
+        bc.cancel_order(oid).unwrap();
+        bc.order_target_qty(perp, Qty::ZERO, OrderType::Market)
+            .unwrap();
+        bc.order_target_value(
+            perp,
+            Money::zero(Currency::Usdt, CRYPTO_PRICE_SCALE),
+            OrderType::Market,
+        )
+        .unwrap();
+        bc.order_target_weight_bps(perp, 0, OrderType::Market)
+            .unwrap();
+        assert!(bc.bar(perp).is_some());
+        assert!(bc.share_capital(perp).is_some());
+        assert!(bc.index_bar(idx).is_none());
+        bc.log(LogLevel::Info, "bt");
+    }
+
+    ctx.set_day_phase(0, TradingPhase::OnBarOpen);
+    {
+        let mut oc = BarOpenContext::new(&mut ctx);
+        assert_eq!(oc.all_bars(&SecurityFilter::all_tradable()).len(), 3);
+        assert!(oc.bar(perp).is_some());
+        assert!(oc.share_capital(perp).is_some());
+        assert!(oc.index_bar(idx).is_none());
+        assert_eq!(oc.current_time_ms(), bar_day0.time_ms);
+        assert_eq!(oc.bar_interval(), BarIntervalView::H1);
+        assert!(!oc.account().total_equity.is_none());
+        oc.as_raw_mut().log(LogLevel::Debug, "raw");
+    }
+
+    ctx.set_day_phase(2, TradingPhase::OnBarClose);
+    {
+        let mut cc = BarCloseContext::new(&mut ctx);
+        assert!(cc.is_month_end());
+        assert!(cc.is_week_end());
+        assert_eq!(cc.history(perp, 5, AdjustMode::Raw).len(), 3);
+        assert!(cc.share_capital(perp).is_some());
+        assert_eq!(cc.all_bars(&SecurityFilter::all_tradable()).len(), 3);
+        assert!(cc.bar(perp).is_some());
+        assert!(cc.index_bar(idx).is_none());
+        cc.log(LogLevel::Info, "close");
+    }
+
+    ctx.set_day_phase(2, TradingPhase::AfterTrading);
+    {
+        let mut ac = AfterTradingContext::new(&mut ctx);
+        assert!(ac.bar(perp).is_some());
+        assert_eq!(ac.all_bars(&SecurityFilter::all_tradable()).len(), 3);
+        assert!(ac.share_capital(perp).is_some());
+        assert!(ac.index_bar(idx).is_none());
+        ac.log(LogLevel::Info, "after");
+    }
+
+    ctx.set_day_phase(2, TradingPhase::Finish);
+    {
+        let mut fc = FinishContext::new(&mut ctx);
+        assert_eq!(fc.trading_phase(), TradingPhase::Finish);
+        fc.log(LogLevel::Info, "finish");
+    }
+    assert!(!ctx.submitted_orders().is_empty());
+    assert!(!ctx.cancelled_orders().is_empty());
+    assert!(!ctx.logs().is_empty());
+
+    // Crypto smoke run covers full lifecycle.
+    #[derive(Default)]
+    struct CryptoSmoke;
+    impl Strategy for CryptoSmoke {
+        type Params = NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "crypto_smoke".into(),
+                version: "1.0.0".into(),
+                description: "smoke".into(),
+            }
+        }
+    }
+    let cs = crate::mock::run_smoke::<CryptoSmoke>("crypto", &["sig"]).unwrap();
+    assert_eq!(cs.days, 3);
+    assert!(cs.param_specs.is_empty());
 }

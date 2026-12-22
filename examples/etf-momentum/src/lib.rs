@@ -1,9 +1,18 @@
-use std::collections::BTreeMap;
-
 use qsuite_strategy_sdk::{
-    AdjustMode, OrderType, Qty, Strategy, StrategyContext, StrategyContextExt, StrategyMeta,
-    StrategyResult, Symbol,
+    AdjustMode, BaseContext, BeforeTradingContext, InitContext, OrderType, Qty, Strategy,
+    StrategyMeta, StrategyParams, StrategyResult, Symbol, TradingContext,
 };
+
+#[derive(StrategyParams)]
+pub struct EtfMomentumParams {
+    #[param(
+        default = "510300.SH,510500.SH,518880.SH",
+        desc = "逗号分隔的 ETF 候选池"
+    )]
+    pool: String,
+    #[param(default = 20, range = 1..=252, desc = "动量回看交易日数")]
+    lookback: usize,
+}
 
 #[derive(Default)]
 pub struct EtfMomentum {
@@ -12,6 +21,8 @@ pub struct EtfMomentum {
 }
 
 impl Strategy for EtfMomentum {
+    type Params = EtfMomentumParams;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "etf_momentum".into(),
@@ -20,28 +31,16 @@ impl Strategy for EtfMomentum {
         }
     }
 
-    fn init(
-        &mut self,
-        ctx: &mut dyn StrategyContext,
-        params: &BTreeMap<String, String>,
-    ) -> StrategyResult<()> {
+    fn init(&mut self, ctx: &mut InitContext<'_>, params: Self::Params) -> StrategyResult<()> {
         let pool = params
-            .get("pool")
-            .map_or("510300.SH,510500.SH,518880.SH", String::as_str);
-        let pool = pool
+            .pool
             .split(',')
             .map(|entry| {
                 let entry = entry.trim();
                 Symbol::parse(entry).ok_or_else(|| format!("invalid pool symbol: {entry:?}"))
             })
             .collect::<Result<_, _>>()?;
-        let lookback = params
-            .get("lookback")
-            .map_or("20", String::as_str)
-            .parse::<usize>()
-            .ok()
-            .filter(|&days| days > 0 && days < usize::MAX)
-            .ok_or("lookback must be a positive number of trading days")?;
+        let lookback = params.lookback;
         self.pool = pool;
         self.lookback = lookback;
         ctx.info(&format!("ETF momentum lookback: {lookback} trading days"));
@@ -49,7 +48,7 @@ impl Strategy for EtfMomentum {
     }
 
     // 月初盘前的历史窗口截至上一个交易日收盘。
-    fn on_before_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
         if !ctx.is_month_start() {
             return Ok(());
         }

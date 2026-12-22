@@ -7,7 +7,7 @@ use std::{
     str,
 };
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 pub const PRICE_SCALE_FACTOR: i64 = 10_000;
 pub const CRYPTO_PRICE_SCALE: u8 = 4;
 pub const CRYPTO_QTY_SCALE: u8 = 8;
@@ -1093,6 +1093,7 @@ abi_structs! {
     struct ShareCapitalView {
         symbol: Symbol, total_shares: Qty, circulating_shares: Qty,
         total_market_cap: Money, circulating_market_cap: Money,
+        prev_total_market_cap: Money, prev_circulating_market_cap: Money,
     }
     struct AccountView {
         initial_cash: Money, available_cash: Money, frozen_cash: Money, market_value: Money,
@@ -1311,5 +1312,381 @@ impl OrderRequest {
 
     pub fn tag_str(&self) -> &str {
         read_prefix(&self.tag, self.tag_len)
+    }
+}
+
+/// 策略参数元数据，由 `#[derive(StrategyParams)]` 单一数据源生成。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamSpec {
+    pub key: String,
+    pub default_value: String,
+    pub description: String,
+    pub value_type: Option<String>,
+    pub range: Option<String>,
+    pub choices: Option<Vec<String>>,
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// 将参数规格编码为紧凑 JSON（SDK 保持零外部依赖）。
+pub fn encode_param_specs_json(specs: &[ParamSpec]) -> String {
+    let mut out = String::from("[");
+    for (idx, spec) in specs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"key\":");
+        push_json_string(&mut out, &spec.key);
+        out.push_str(",\"default_value\":");
+        push_json_string(&mut out, &spec.default_value);
+        out.push_str(",\"description\":");
+        push_json_string(&mut out, &spec.description);
+        if let Some(vt) = &spec.value_type {
+            out.push_str(",\"value_type\":");
+            push_json_string(&mut out, vt);
+        }
+        if let Some(range) = &spec.range {
+            out.push_str(",\"range\":");
+            push_json_string(&mut out, range);
+        }
+        if let Some(choices) = &spec.choices {
+            out.push_str(",\"choices\":[");
+            for (ci, choice) in choices.iter().enumerate() {
+                if ci > 0 {
+                    out.push(',');
+                }
+                push_json_string(&mut out, choice);
+            }
+            out.push(']');
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+/// 跨阶段共享的只读行情状态与涨跌停视图（不包含任何当日未来价格字段）。
+pub trait BarStatusView {
+    fn symbol(&self) -> Symbol;
+    fn trade_date(&self) -> DateInt;
+    fn time_ms(&self) -> i64;
+    fn pre_close(&self) -> Price;
+    fn pre_close_opt(&self) -> Option<Price>;
+    fn trade_status(&self) -> TradeStatus;
+    fn risk_status(&self) -> RiskStatus;
+    fn has_price_limit(&self) -> bool;
+    fn limit_up(&self) -> Price;
+    fn limit_up_opt(&self) -> Option<Price>;
+    fn limit_down(&self) -> Price;
+    fn limit_down_opt(&self) -> Option<Price>;
+}
+
+impl BarStatusView for BarView {
+    fn symbol(&self) -> Symbol {
+        self.symbol
+    }
+    fn trade_date(&self) -> DateInt {
+        self.trade_date
+    }
+    fn time_ms(&self) -> i64 {
+        self.time_ms
+    }
+    fn pre_close(&self) -> Price {
+        self.pre_close
+    }
+    fn pre_close_opt(&self) -> Option<Price> {
+        self.pre_close_opt()
+    }
+    fn trade_status(&self) -> TradeStatus {
+        self.trade_status
+    }
+    fn risk_status(&self) -> RiskStatus {
+        self.risk_status
+    }
+    fn has_price_limit(&self) -> bool {
+        self.has_price_limit
+    }
+    fn limit_up(&self) -> Price {
+        self.limit_up
+    }
+    fn limit_up_opt(&self) -> Option<Price> {
+        self.limit_up_opt()
+    }
+    fn limit_down(&self) -> Price {
+        self.limit_down
+    }
+    fn limit_down_opt(&self) -> Option<Price> {
+        self.limit_down_opt()
+    }
+}
+
+/// 盘前行情视图：编译器阻断 `open` / `high` / `low` / `close` / `volume` / `amount` / `unit_nav` 读取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreOpenBarView(BarView);
+
+impl PreOpenBarView {
+    pub(crate) const fn from_bar(bar: BarView) -> Self {
+        Self(bar)
+    }
+}
+
+impl From<BarView> for PreOpenBarView {
+    fn from(bar: BarView) -> Self {
+        Self(bar)
+    }
+}
+
+impl BarStatusView for PreOpenBarView {
+    fn symbol(&self) -> Symbol {
+        self.0.symbol
+    }
+    fn trade_date(&self) -> DateInt {
+        self.0.trade_date
+    }
+    fn time_ms(&self) -> i64 {
+        self.0.time_ms
+    }
+    fn pre_close(&self) -> Price {
+        self.0.pre_close
+    }
+    fn pre_close_opt(&self) -> Option<Price> {
+        self.0.pre_close_opt()
+    }
+    fn trade_status(&self) -> TradeStatus {
+        self.0.trade_status
+    }
+    fn risk_status(&self) -> RiskStatus {
+        self.0.risk_status
+    }
+    fn has_price_limit(&self) -> bool {
+        self.0.has_price_limit
+    }
+    fn limit_up(&self) -> Price {
+        self.0.limit_up
+    }
+    fn limit_up_opt(&self) -> Option<Price> {
+        self.0.limit_up_opt()
+    }
+    fn limit_down(&self) -> Price {
+        self.0.limit_down
+    }
+    fn limit_down_opt(&self) -> Option<Price> {
+        self.0.limit_down_opt()
+    }
+}
+
+/// 开盘行情视图：开放 `pre_close` 与当日 `open`，阻断 `high` / `low` / `close` / `volume` / `amount` / `unit_nav`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarOpenView(BarView);
+
+impl BarOpenView {
+    pub(crate) const fn from_bar(bar: BarView) -> Self {
+        Self(bar)
+    }
+    pub const fn open(&self) -> Price {
+        self.0.open
+    }
+    pub const fn open_opt(&self) -> Option<Price> {
+        self.0.open_opt()
+    }
+}
+
+impl From<BarView> for BarOpenView {
+    fn from(bar: BarView) -> Self {
+        Self(bar)
+    }
+}
+
+impl BarStatusView for BarOpenView {
+    fn symbol(&self) -> Symbol {
+        self.0.symbol
+    }
+    fn trade_date(&self) -> DateInt {
+        self.0.trade_date
+    }
+    fn time_ms(&self) -> i64 {
+        self.0.time_ms
+    }
+    fn pre_close(&self) -> Price {
+        self.0.pre_close
+    }
+    fn pre_close_opt(&self) -> Option<Price> {
+        self.0.pre_close_opt()
+    }
+    fn trade_status(&self) -> TradeStatus {
+        self.0.trade_status
+    }
+    fn risk_status(&self) -> RiskStatus {
+        self.0.risk_status
+    }
+    fn has_price_limit(&self) -> bool {
+        self.0.has_price_limit
+    }
+    fn limit_up(&self) -> Price {
+        self.0.limit_up
+    }
+    fn limit_up_opt(&self) -> Option<Price> {
+        self.0.limit_up_opt()
+    }
+    fn limit_down(&self) -> Price {
+        self.0.limit_down
+    }
+    fn limit_down_opt(&self) -> Option<Price> {
+        self.0.limit_down_opt()
+    }
+}
+
+/// 零拷贝受限行情切片包装器。
+#[derive(Debug, Clone, Copy)]
+pub struct BarViewSlice<'a, V> {
+    raw: &'a [BarView],
+    _marker: std::marker::PhantomData<V>,
+}
+
+impl<'a, V: From<BarView> + Copy + 'a> BarViewSlice<'a, V> {
+    pub(crate) const fn new(raw: &'a [BarView]) -> Self {
+        Self {
+            raw,
+            _marker: std::marker::PhantomData,
+        }
+    }
+    pub const fn len(&self) -> usize {
+        self.raw.len()
+    }
+    pub const fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+    pub fn get(&self, index: usize) -> Option<V> {
+        self.raw.get(index).copied().map(V::from)
+    }
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = V> + 'a {
+        self.raw.iter().copied().map(V::from)
+    }
+}
+
+impl<'a, V: From<BarView> + Copy + 'a> IntoIterator for BarViewSlice<'a, V> {
+    type Item = V;
+    type IntoIter =
+        std::iter::Map<std::iter::Copied<std::slice::Iter<'a, BarView>>, fn(BarView) -> V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.raw.iter().copied().map(V::from)
+    }
+}
+
+/// 盘前/开盘股本与无前视前收盘市值视图（阻断当日收盘市值 `total_market_cap` / `circulating_market_cap`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreOpenShareCapitalView(ShareCapitalView);
+
+impl PreOpenShareCapitalView {
+    pub(crate) const fn from_view(view: ShareCapitalView) -> Self {
+        Self(view)
+    }
+    pub const fn symbol(&self) -> Symbol {
+        self.0.symbol
+    }
+    pub const fn total_shares(&self) -> Qty {
+        self.0.total_shares
+    }
+    pub const fn circulating_shares(&self) -> Qty {
+        self.0.circulating_shares
+    }
+    pub const fn prev_total_market_cap(&self) -> Money {
+        self.0.prev_total_market_cap
+    }
+    pub const fn prev_circulating_market_cap(&self) -> Money {
+        self.0.prev_circulating_market_cap
+    }
+    pub const fn prev_total_market_cap_opt(&self) -> Option<Money> {
+        if self.0.prev_total_market_cap.is_none() {
+            None
+        } else {
+            Some(self.0.prev_total_market_cap)
+        }
+    }
+    pub const fn prev_circulating_market_cap_opt(&self) -> Option<Money> {
+        if self.0.prev_circulating_market_cap.is_none() {
+            None
+        } else {
+            Some(self.0.prev_circulating_market_cap)
+        }
+    }
+}
+
+/// 盘前指数视图（仅暴露 `pre_close`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreOpenIndexBarView(IndexBarView);
+
+impl PreOpenIndexBarView {
+    pub(crate) const fn from_view(view: IndexBarView) -> Self {
+        Self(view)
+    }
+    pub const fn symbol(&self) -> Symbol {
+        self.0.symbol
+    }
+    pub const fn trade_date(&self) -> DateInt {
+        self.0.trade_date
+    }
+    pub const fn pre_close(&self) -> Price {
+        self.0.pre_close
+    }
+    pub const fn pre_close_opt(&self) -> Option<Price> {
+        if self.0.pre_close.is_none() {
+            None
+        } else {
+            Some(self.0.pre_close)
+        }
+    }
+}
+
+/// 开盘指数视图（暴露 `pre_close` 与 `open`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexBarOpenView(IndexBarView);
+
+impl IndexBarOpenView {
+    pub(crate) const fn from_view(view: IndexBarView) -> Self {
+        Self(view)
+    }
+    pub const fn symbol(&self) -> Symbol {
+        self.0.symbol
+    }
+    pub const fn trade_date(&self) -> DateInt {
+        self.0.trade_date
+    }
+    pub const fn pre_close(&self) -> Price {
+        self.0.pre_close
+    }
+    pub const fn pre_close_opt(&self) -> Option<Price> {
+        if self.0.pre_close.is_none() {
+            None
+        } else {
+            Some(self.0.pre_close)
+        }
+    }
+    pub const fn open(&self) -> Price {
+        self.0.open
+    }
+    pub const fn open_opt(&self) -> Option<Price> {
+        if self.0.open.is_none() {
+            None
+        } else {
+            Some(self.0.open)
+        }
     }
 }

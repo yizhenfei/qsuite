@@ -111,19 +111,41 @@ impl JobManager {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<StudyCombineRunRecord>> {
+        self.list_study_combine_runs_with_meta(
+            target,
+            status_filter,
+            search,
+            Vec::new(),
+            true,
+            limit,
+            offset,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_study_combine_runs_with_meta(
+        &self,
+        target: String,
+        status_filter: Option<CombineRunListFilter>,
+        search: Option<String>,
+        tags: Vec<String>,
+        include_archived: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<StudyCombineRunRecord>> {
         use CombineRunListFilter as Filter;
         self.blocking(move |m| {
             let store = m.factor_store();
             let study = store.resolve_study(Some(&target))?;
             let status = match status_filter {
-                Some(Filter::Ended) if search.is_none() && offset == 0 => {
-                    return Ok(store.list_ended_study_combine_runs(study.id, limit)?);
-                }
                 Some(Filter::Ended) => {
-                    let all = store.list_study_combine_runs_filtered(
+                    let all = store.list_study_combine_runs_with_meta(
                         study.id,
                         None,
                         search.as_deref(),
+                        &tags,
+                        include_archived,
                         usize::MAX,
                         0,
                     )?;
@@ -146,13 +168,28 @@ impl JobManager {
                 Some(Filter::Failed) => Some(Status::Failed),
                 None => None,
             };
-            Ok(store.list_study_combine_runs_filtered(
+            Ok(store.list_study_combine_runs_with_meta(
                 study.id,
                 status,
                 search.as_deref(),
+                &tags,
+                include_archived,
                 limit,
                 offset,
             )?)
+        })
+        .await
+    }
+
+    pub async fn update_study_combine_run_meta(
+        &self,
+        target: String,
+        run_id: i64,
+        input: qsuite_factor_store::UpdateAssetMetaInput,
+    ) -> Result<StudyCombineRunRecord> {
+        self.blocking(move |m| {
+            Ok(m.factor_store()
+                .update_study_combine_run_meta(Some(&target), run_id, &input)?)
         })
         .await
     }

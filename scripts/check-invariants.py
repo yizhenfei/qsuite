@@ -124,6 +124,10 @@ FLOAT_ALLOWLIST_IN_FIXED_POINT_DIRS: dict[str, str] = {
         "Post-trade portfolio analytics (Sharpe/Sortino/volatility); "
         "does not touch quote storage, order matching, or cash ledger"
     ),
+    "crates/qsuite-backtest-store/src/store/runs.rs": (
+        "Post-trade phase-group summary statistics (mean/stddev/spread of CAGR/Sharpe/MaxDD/Calmar); "
+        "does not touch quote storage, order matching, or cash ledger"
+    ),
 }
 
 

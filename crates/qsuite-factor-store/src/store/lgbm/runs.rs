@@ -20,7 +20,7 @@ pub struct SegmentEvalTaskRecord {
 
 const RUN_SELECT: &str = "SELECT r.task_id,r.study_id,r.segment_seq,
  CASE t.status WHEN 'pausing' THEN 'running' WHEN 'paused' THEN 'running' WHEN 'cancelling' THEN 'running' ELSE t.status END AS status,
- r.target_name,r.description,r.base_factor_id,
+ r.target_name,r.description,r.tags_json,r.archived_at,r.base_factor_id,
  r.input_factor_ids_json,r.combine_config_json,
  t.progress_done AS done_folds,coalesce(t.progress_total,0) AS total_folds,
  r.result_factor_id,f.name AS result_factor_name,t.error_message,r.consecutive_failures,
@@ -55,6 +55,12 @@ fn read_run(db: &Connection, r: &rusqlite::Row<'_>) -> Result<StudyCombineRunRec
         status: parse_stored(r.get("status")?)?,
         target_name: r.get("target_name")?,
         description: r.get("description")?,
+        tags: r
+            .get::<_, Option<String>>("tags_json")
+            .unwrap_or(None)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default(),
+        archived_at: r.get("archived_at").unwrap_or(None),
         base_factor_id,
         input_factor_ids,
         combine_config,
@@ -291,17 +297,22 @@ impl FactorStore {
                 "UPDATE tasks SET progress_unit='折', updated_at=?1 WHERE task_id=?2",
                 params![stamp, task_id],
             )?;
+            let norm_tags =
+                qsuite_factor_types::meta::normalize_tags(&input.tags).map_err(InvalidInput)?;
+            let norm_desc = qsuite_factor_types::meta::normalize_note(input.description.as_deref())
+                .map_err(InvalidInput)?;
             tx.execute(
                 "INSERT INTO study_combine_runs(
-                task_id,study_id,segment_seq,target_name,description,base_factor_id,
+                task_id,study_id,segment_seq,target_name,description,tags_json,base_factor_id,
                 input_factor_ids_json,combine_config_json,factor_set_id
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     task_id,
                     study.id,
                     study.current_segment_seq,
                     name,
-                    input.description,
+                    norm_desc,
+                    serde_json::to_string(&norm_tags)?,
                     input.base_factor_id,
                     serde_json::to_string(&ids)?,
                     serde_json::to_string(&input.combine_config)?,
@@ -329,7 +340,31 @@ impl FactorStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<StudyCombineRunRecord>> {
-        self.list_combine_runs(study_id, status, false, search, limit, offset)
+        self.list_combine_runs(study_id, status, false, search, &[], true, limit, offset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_study_combine_runs_with_meta(
+        &self,
+        study_id: i64,
+        status: Option<StudyCombineRunStatus>,
+        search: Option<&str>,
+        tags: &[String],
+        include_archived: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<StudyCombineRunRecord>> {
+        let norm_tags = qsuite_factor_types::meta::normalize_tags(tags).map_err(InvalidInput)?;
+        self.list_combine_runs(
+            study_id,
+            status,
+            false,
+            search,
+            &norm_tags,
+            include_archived,
+            limit,
+            offset,
+        )
     }
 
     pub fn list_ended_study_combine_runs(
@@ -337,15 +372,59 @@ impl FactorStore {
         study_id: i64,
         limit: usize,
     ) -> Result<Vec<StudyCombineRunRecord>> {
-        self.list_combine_runs(study_id, None, true, None, limit, 0)
+        self.list_combine_runs(study_id, None, true, None, &[], true, limit, 0)
     }
 
+    pub fn update_study_combine_run_meta(
+        &self,
+        target: Option<&str>,
+        run_id: i64,
+        input: &UpdateAssetMetaInput,
+    ) -> Result<StudyCombineRunRecord> {
+        let norm_note = match &input.note {
+            Some(opt) => Some(
+                qsuite_factor_types::meta::normalize_note(opt.as_deref()).map_err(InvalidInput)?,
+            ),
+            None => None,
+        };
+        self.write_tx(|tx| {
+            let study = load_study(tx, Some(study::resolve_id(tx, target)?))?;
+            let existing = run_record(tx, run_id)?;
+            if existing.study_id != study.id {
+                return Err(FactorStoreError::NotFound(format!("combine run #{run_id}")));
+            }
+            let next_tags = qsuite_factor_types::meta::apply_tag_delta(
+                &existing.tags,
+                &input.add_tags,
+                &input.remove_tags,
+            )
+            .map_err(InvalidInput)?;
+            let next_desc = match &norm_note {
+                Some(n) => n.clone(),
+                None => existing.description.clone(),
+            };
+            let next_archived = match input.archived {
+                Some(true) => existing.archived_at.clone().or_else(|| Some(now())),
+                Some(false) => None,
+                None => existing.archived_at.clone(),
+            };
+            tx.execute(
+                "UPDATE study_combine_runs SET tags_json=?1, description=?2, archived_at=?3 WHERE task_id=?4",
+                params![serde_json::to_string(&next_tags)?, next_desc, next_archived, run_id],
+            )?;
+            run_record(tx, run_id)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn list_combine_runs(
         &self,
         study_id: i64,
         status: Option<StudyCombineRunStatus>,
         ended: bool,
         search: Option<&str>,
+        tags: &[String],
+        include_archived: bool,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<StudyCombineRunRecord>> {
@@ -356,27 +435,32 @@ impl FactorStore {
         let mut stmt = db.prepare(&format!(
             "{RUN_SELECT} WHERE r.study_id=?1
             AND (?2 IS NULL OR CASE t.status WHEN 'pausing' THEN 'running' WHEN 'paused' THEN 'running' WHEN 'cancelling' THEN 'running' ELSE t.status END = ?2)
-            AND (NOT ?4 OR t.status IN ('completed','cancelled','failed'))
+            AND (NOT ?3 OR t.status IN ('completed','cancelled','failed'))
+            AND (?4 = 1 OR r.archived_at IS NULL)
             AND (?5 IS NULL
                  OR CAST(r.task_id AS TEXT) = ?5
                  OR instr(lower(coalesce(r.target_name,'')), lower(?5)) > 0
+                 OR instr(lower(coalesce(r.description,'')), lower(?5)) > 0
                  OR instr(lower(coalesce(s.name,'')), lower(?5)) > 0
                  OR instr(lower(coalesce(f.name,'')), lower(?5)) > 0)
-            ORDER BY r.task_id DESC LIMIT ?3 OFFSET ?6"
+            ORDER BY r.task_id DESC"
         ))?;
         let mut rows = stmt.query(params![
             study_id,
             status.map(|s| s.to_string()),
-            i64::try_from(limit).unwrap_or(i64::MAX),
             ended,
+            i32::from(include_archived),
             search,
-            i64::try_from(offset).unwrap_or(i64::MAX),
         ])?;
         let mut runs = vec![];
         while let Some(row) = rows.next()? {
-            runs.push(read_run(&db, row)?);
+            let run = read_run(&db, row)?;
+            if !tags.is_empty() && !tags.iter().all(|t| run.tags.contains(t)) {
+                continue;
+            }
+            runs.push(run);
         }
-        Ok(runs)
+        Ok(runs.into_iter().skip(offset).take(limit).collect())
     }
     pub fn get_study_combine_run(&self, id: i64) -> Result<StudyCombineRunDetail> {
         let mut db = self

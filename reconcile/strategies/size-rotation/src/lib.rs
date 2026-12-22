@@ -17,11 +17,16 @@ fn rising(ctx: &dyn StrategyContext, symbol: Symbol) -> Option<(Symbol, i128, i1
 }
 
 impl Strategy for SizeRotation {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("大小市值轮动极简基线", "06_d04eb8b2")
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let large = rising(ctx, Symbol::from_str("510300.SH"));
         let small = rising(ctx, Symbol::from_str("512100.SH"));
         let target = match (large, small) {

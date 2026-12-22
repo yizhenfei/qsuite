@@ -212,6 +212,8 @@ pub struct BacktestTradePage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestPhase {
     pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
     pub manifest_id: String,
     pub offset: u8,
     pub count: u8,
@@ -244,6 +246,10 @@ pub struct BacktestTaskRequest {
     pub maintenance_margin_rate: Option<String>,
     pub liquidation_fee_rate: Option<String>,
     pub intrabar_1m: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub factor_bindings: Vec<BacktestFactorBinding>,
     pub params: BTreeMap<String, String>,
 }
@@ -408,6 +414,117 @@ pub struct HoldoutBacktestPairDetail {
 pub struct UpstreamReplaySource {
     pub run: BacktestRunSummary,
     pub persisted_request: Option<BacktestTaskRequest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BacktestExperimentSort {
+    #[default]
+    Created,
+    Sharpe,
+    Calmar,
+    Cagr,
+    Maxdd,
+}
+
+impl std::str::FromStr for BacktestExperimentSort {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "created" | "created_at" | "id" => Ok(Self::Created),
+            "sharpe" | "sharpe_ratio" => Ok(Self::Sharpe),
+            "calmar" | "calmar_ratio" => Ok(Self::Calmar),
+            "cagr" | "annualized_return" => Ok(Self::Cagr),
+            "maxdd" | "max_dd" | "max_drawdown" => Ok(Self::Maxdd),
+            other => Err(format!(
+                "unknown sort field '{other}' (expected created, sharpe, calmar, cagr, or maxdd)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BacktestListFilter {
+    pub segment_seq: Option<i32>,
+    pub query: Option<String>,
+    pub tags: Vec<String>,
+    pub strategy: Option<String>,
+    pub factor: Option<String>,
+    pub include_archived: bool,
+    pub sort: BacktestExperimentSort,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct MetricSummary {
+    pub count: usize,
+    pub mean: Option<f64>,
+    pub stddev: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub spread: Option<f64>,
+    pub min_offset: Option<u8>,
+    pub max_offset: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestExperimentRow {
+    pub kind: String,
+    pub id: String,
+    pub run_id: Option<i64>,
+    pub group_id: Option<String>,
+    pub name: Option<String>,
+    pub strategy_name: String,
+    pub segment_seq: Option<i32>,
+    pub start_date: String,
+    pub end_date: String,
+    pub tags: Vec<String>,
+    pub note: Option<String>,
+    pub archived_at: Option<String>,
+    pub phases_completed: usize,
+    pub phases_expected: usize,
+    pub cagr: MetricSummary,
+    pub sharpe: MetricSummary,
+    pub max_drawdown: MetricSummary,
+    pub calmar: MetricSummary,
+    pub turnover: MetricSummary,
+    pub capacity_wan: Option<f64>,
+    pub config: serde_json::Value,
+    pub created_at: String,
+    pub member_run_ids: Vec<i64>,
+    pub max_run_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestExperimentPage {
+    pub items: Vec<BacktestExperimentRow>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResolvedBacktestTarget {
+    Single {
+        run: Box<BacktestRunSummary>,
+        summary: BacktestExperimentRow,
+    },
+    Group {
+        group_id: String,
+        name: Option<String>,
+        summary: BacktestExperimentRow,
+        phases: Vec<BacktestRunSummary>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateBacktestMetaInput {
+    #[serde(default)]
+    pub add_tags: Vec<String>,
+    #[serde(default)]
+    pub remove_tags: Vec<String>,
+    #[serde(default)]
+    pub note: Option<Option<String>>,
+    #[serde(default)]
+    pub archived: Option<bool>,
 }
 
 #[cfg(test)]

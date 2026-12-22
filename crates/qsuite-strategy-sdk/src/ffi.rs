@@ -1,7 +1,7 @@
 #![allow(unsafe_code)]
 
 use crate::{
-    context::{context_queries, lifecycle_callbacks, query_type},
+    context::{context_queries, query_type},
     types::write_prefix,
     *,
 };
@@ -300,72 +300,159 @@ fn lifecycle_result(err: *mut FfiErrorOut, call: impl FnOnce() -> StrategyResult
     )
 }
 
-macro_rules! plugin_descriptor {
-    ($($callback:ident),+) => {
-        #[repr(C)]
-        pub struct PluginDescriptor {
-            pub abi_version: u32,
-            pub layout_hash: u64,
-            pub create: extern "C" fn() -> *mut c_void,
-            pub destroy: unsafe extern "C" fn(*mut c_void),
-            pub metadata: unsafe extern "C" fn(*const c_void, *mut FfiMetaOut),
-            pub init: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *const FfiParam, usize, *mut FfiErrorOut) -> i32,
-            $(pub $callback: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,)+
-        }
-        impl AbiLayout for PluginDescriptor {
-            const FINGERPRINT: u64 = struct_layout!(Self;
-                abi_version: u32,
-                layout_hash: u64,
-                create: extern "C" fn() -> *mut c_void,
-                destroy: unsafe extern "C" fn(*mut c_void),
-                metadata: unsafe extern "C" fn(*const c_void, *mut FfiMetaOut),
-                init: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *const FfiParam, usize, *mut FfiErrorOut) -> i32,
-                $($callback: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32),+
-            );
-        }
-        pub fn make_plugin_descriptor<S: Strategy + Default>() -> PluginDescriptor {
-            extern "C" fn create<S: Strategy + Default>() -> *mut c_void {
-                guard(|| Box::into_raw(Box::new(S::default())).cast(), |_| std::ptr::null_mut())
-            }
-            unsafe extern "C" fn destroy<S: Strategy>(state: *mut c_void) {
-                guard(|| {
-                    if !state.is_null() { drop(unsafe { Box::from_raw(state.cast::<S>()) }); }
-                }, |_| ());
-            }
-            unsafe extern "C" fn metadata<S: Strategy>(state: *const c_void, out: *mut FfiMetaOut) {
-                let mut buffer = FfiMetaOut {
-                    name: [0; 64], name_len: 0, version: [0; 32], version_len: 0,
-                    description: [0; 256], description_len: 0,
-                };
-                if let Some(meta) = guard(|| Some(unsafe { &*state.cast::<S>() }.metadata()), |_| None) {
-                    buffer.name_len = write_prefix(&mut buffer.name, &meta.name);
-                    buffer.version_len = write_prefix(&mut buffer.version, &meta.version);
-                    buffer.description_len = write_prefix(&mut buffer.description, &meta.description);
-                }
-                unsafe { out.write(buffer) };
-            }
-            unsafe extern "C" fn init<S: Strategy>(state: *mut c_void, handle: *mut HostContextHandle, ptr: *const FfiParam, len: usize, err: *mut FfiErrorOut) -> i32 {
-                lifecycle_result(err, || unsafe {
-                    let params = FfiSlice { ptr, len }.as_slice().iter()
-                        .map(|param| (param.key.as_str().to_owned(), param.value.as_str().to_owned()))
-                        .collect();
-                    (&mut *state.cast::<S>()).init(&mut FfiContext::new(&mut *handle), &params)
-                })
-            }
-            $(unsafe extern "C" fn $callback<S: Strategy>(state: *mut c_void, handle: *mut HostContextHandle, err: *mut FfiErrorOut) -> i32 {
-                lifecycle_result(err, || unsafe {
-                    (&mut *state.cast::<S>()).$callback(&mut FfiContext::new(&mut *handle))
-                })
-            })+
-            PluginDescriptor {
-                abi_version: ABI_VERSION, layout_hash: LAYOUT_HASH, create: create::<S>,
-                destroy: destroy::<S>, metadata: metadata::<S>, init: init::<S>,
-                $($callback: $callback::<S>,)+
-            }
-        }
-    };
+pub type EmitJsonFn = unsafe extern "C" fn(*mut c_void, FfiStr);
+
+#[repr(C)]
+pub struct PluginDescriptor {
+    pub abi_version: u32,
+    pub layout_hash: u64,
+    pub create: extern "C" fn() -> *mut c_void,
+    pub destroy: unsafe extern "C" fn(*mut c_void),
+    pub metadata: unsafe extern "C" fn(*const c_void, *mut FfiMetaOut),
+    pub param_specs: unsafe extern "C" fn(*const c_void, EmitJsonFn, *mut c_void) -> i32,
+    pub init: unsafe extern "C" fn(
+        *mut c_void,
+        *mut HostContextHandle,
+        *const FfiParam,
+        usize,
+        *mut FfiErrorOut,
+    ) -> i32,
+    pub on_before_trading:
+        unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
+    pub on_bar_open:
+        unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
+    pub on_bar_close:
+        unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
+    pub on_after_trading:
+        unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
+    pub on_finish:
+        unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
 }
-lifecycle_callbacks!(plugin_descriptor);
+
+impl AbiLayout for PluginDescriptor {
+    const FINGERPRINT: u64 = struct_layout!(Self;
+        abi_version: u32,
+        layout_hash: u64,
+        create: extern "C" fn() -> *mut c_void,
+        destroy: unsafe extern "C" fn(*mut c_void),
+        metadata: unsafe extern "C" fn(*const c_void, *mut FfiMetaOut),
+        param_specs: unsafe extern "C" fn(*const c_void, EmitJsonFn, *mut c_void) -> i32,
+        init: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *const FfiParam, usize, *mut FfiErrorOut) -> i32,
+        on_before_trading: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
+        on_bar_open: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
+        on_bar_close: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
+        on_after_trading: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,
+        on_finish: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32
+    );
+}
+
+pub fn make_plugin_descriptor<S: Strategy + Default>() -> PluginDescriptor {
+    extern "C" fn create<S: Strategy + Default>() -> *mut c_void {
+        guard(
+            || Box::into_raw(Box::new(S::default())).cast(),
+            |_| std::ptr::null_mut(),
+        )
+    }
+    unsafe extern "C" fn destroy<S: Strategy>(state: *mut c_void) {
+        guard(
+            || {
+                if !state.is_null() {
+                    drop(unsafe { Box::from_raw(state.cast::<S>()) });
+                }
+            },
+            |_| (),
+        );
+    }
+    unsafe extern "C" fn metadata<S: Strategy>(state: *const c_void, out: *mut FfiMetaOut) {
+        let mut buffer = FfiMetaOut {
+            name: [0; 64],
+            name_len: 0,
+            version: [0; 32],
+            version_len: 0,
+            description: [0; 256],
+            description_len: 0,
+        };
+        if let Some(meta) = guard(|| Some(unsafe { &*state.cast::<S>() }.metadata()), |_| None) {
+            buffer.name_len = write_prefix(&mut buffer.name, &meta.name);
+            buffer.version_len = write_prefix(&mut buffer.version, &meta.version);
+            buffer.description_len = write_prefix(&mut buffer.description, &meta.description);
+        }
+        unsafe { out.write(buffer) };
+    }
+    unsafe extern "C" fn param_specs<S: Strategy>(
+        state: *const c_void,
+        emit: EmitJsonFn,
+        user_data: *mut c_void,
+    ) -> i32 {
+        guard(
+            || {
+                let specs = unsafe { &*state.cast::<S>() }.param_specs();
+                let json = encode_param_specs_json(&specs);
+                unsafe { emit(user_data, FfiStr::from_str(&json)) };
+                0
+            },
+            |_| 2,
+        )
+    }
+    unsafe extern "C" fn init<S: Strategy>(
+        state: *mut c_void,
+        handle: *mut HostContextHandle,
+        ptr: *const FfiParam,
+        len: usize,
+        err: *mut FfiErrorOut,
+    ) -> i32 {
+        lifecycle_result(err, || unsafe {
+            let params = FfiSlice { ptr, len }
+                .as_slice()
+                .iter()
+                .map(|param| {
+                    (
+                        param.key.as_str().to_owned(),
+                        param.value.as_str().to_owned(),
+                    )
+                })
+                .collect();
+            let mut raw = FfiContext::new(&mut *handle);
+            let mut ctx = InitContext::new(&mut raw);
+            (&mut *state.cast::<S>()).init_raw(&mut ctx, &params)
+        })
+    }
+    macro_rules! wrap_cb {
+        ($fn_name:ident, $ctx_ty:ident) => {
+            unsafe extern "C" fn $fn_name<S: Strategy>(
+                state: *mut c_void,
+                handle: *mut HostContextHandle,
+                err: *mut FfiErrorOut,
+            ) -> i32 {
+                lifecycle_result(err, || unsafe {
+                    let mut raw = FfiContext::new(&mut *handle);
+                    let mut ctx = $ctx_ty::new(&mut raw);
+                    (&mut *state.cast::<S>()).$fn_name(&mut ctx)
+                })
+            }
+        };
+    }
+    wrap_cb!(on_before_trading, BeforeTradingContext);
+    wrap_cb!(on_bar_open, BarOpenContext);
+    wrap_cb!(on_bar_close, BarCloseContext);
+    wrap_cb!(on_after_trading, AfterTradingContext);
+    wrap_cb!(on_finish, FinishContext);
+
+    PluginDescriptor {
+        abi_version: ABI_VERSION,
+        layout_hash: LAYOUT_HASH,
+        create: create::<S>,
+        destroy: destroy::<S>,
+        metadata: metadata::<S>,
+        param_specs: param_specs::<S>,
+        init: init::<S>,
+        on_before_trading: on_before_trading::<S>,
+        on_bar_open: on_bar_open::<S>,
+        on_bar_close: on_bar_close::<S>,
+        on_after_trading: on_after_trading::<S>,
+        on_finish: on_finish::<S>,
+    }
+}
 
 #[macro_export]
 macro_rules! export_strategy {

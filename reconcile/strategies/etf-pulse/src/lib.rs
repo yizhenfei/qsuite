@@ -82,11 +82,16 @@ fn indicators(ctx: &dyn StrategyContext, symbol: Symbol) -> Option<Indicators> {
 }
 
 impl Strategy for EtfPulse {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("多资产ETF双模脉冲策略", "13_cea9aaa3")
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let symbols = ASSETS.map(Symbol::from_str);
         let mut funds = OpeningCash::new(ctx, 2, 5);
         let mut occupied = 0;

@@ -445,12 +445,13 @@ impl BacktestStore {
             tx.execute(
                 "UPDATE strategies
                  SET latest_build_id=?1, last_compile_status='succeeded', last_compile_output=?2,
-                     last_diagnostics_json=?3, last_compiled_at=?4, updated_at=?4
-                 WHERE id=?5 AND last_compile_status='building' AND updated_at=?6",
+                     last_diagnostics_json=?3, param_specs_json=?4, last_compiled_at=?5, updated_at=?5
+                 WHERE id=?6 AND last_compile_status='building' AND updated_at=?7",
                 params![
                     build_id,
                     b.compiler_output,
                     serde_json::to_string(&b.diagnostics)?,
+                    serde_json::to_string(&b.param_specs)?,
                     time,
                     id,
                     expected_updated_at
@@ -536,14 +537,15 @@ impl BacktestStore {
             let build_id = tx.last_insert_rowid();
             let sql = "UPDATE strategies
                  SET latest_build_id=?1, last_compile_status='succeeded', last_compile_output=?2,
-                     last_diagnostics_json=?3, last_compiled_at=?4, updated_at=?4
-                 WHERE id=?5";
+                     last_diagnostics_json=?3, param_specs_json=?4, last_compiled_at=?5, updated_at=?5
+                 WHERE id=?6";
             tx.execute(
                 sql,
                 params![
                     build_id,
                     b.compiler_output,
                     serde_json::to_string(&b.diagnostics)?,
+                    serde_json::to_string(&b.param_specs)?,
                     time,
                     id
                 ],

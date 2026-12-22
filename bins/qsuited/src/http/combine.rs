@@ -1,4 +1,6 @@
 use super::*;
+use axum::routing::patch;
+use qsuite_factor_store::UpdateAssetMetaInput;
 
 pub(super) fn routes() -> Router<JobManager> {
     Router::new()
@@ -11,6 +13,10 @@ pub(super) fn routes() -> Router<JobManager> {
             get(get_combine_run),
         )
         .route(
+            "/studies/{target}/combine-runs/{run_id}/meta",
+            patch(update_combine_run_meta),
+        )
+        .route(
             "/studies/{target}/combine-runs/{run_id}/cancel",
             post(cancel_combine_run),
         )
@@ -20,6 +26,8 @@ pub(super) fn routes() -> Router<JobManager> {
 struct CombineRunsQuery {
     status: Option<CombineRunListFilter>,
     q: Option<String>,
+    tag: Option<String>,
+    include_archived: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -30,11 +38,15 @@ async fn list_combine_runs(
     ApiPath(target): ApiPath<String>,
     ApiQuery(query): ApiQuery<CombineRunsQuery>,
 ) -> Result<Json<Vec<StudyCombineRunRecord>>, ApiError> {
+    let tags = qsuite_factor_types::meta::parse_tag_filter(query.tag.as_deref())
+        .map_err(JobsError::Invalid)?;
     let mut runs = manager
-        .list_study_combine_runs_filtered(
+        .list_study_combine_runs_with_meta(
             target,
             query.status,
             query.q.as_deref().and_then(non_blank).map(str::to_owned),
+            tags,
+            query.include_archived.unwrap_or(false),
             page_limit(query.limit)?,
             query.offset.unwrap_or(0),
         )
@@ -75,6 +87,19 @@ async fn get_combine_run(
     let mut detail = manager.get_study_combine_run(target, run_id).await?;
     sanitize_error_opt(&principal, &mut detail.run.error_message);
     Ok(Json(detail))
+}
+
+async fn update_combine_run_meta(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+    ApiJson(input): ApiJson<UpdateAssetMetaInput>,
+) -> Result<Json<StudyCombineRunRecord>, ApiError> {
+    let mut run = manager
+        .update_study_combine_run_meta(target, run_id, input)
+        .await?;
+    sanitize_error_opt(&principal, &mut run.error_message);
+    Ok(Json(run))
 }
 
 async fn cancel_combine_run(

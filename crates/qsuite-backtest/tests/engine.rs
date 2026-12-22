@@ -212,6 +212,8 @@ impl Script {
 }
 
 impl Strategy for Script {
+    type Params = qsuite_strategy_sdk::NoParams;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "script".into(),
@@ -219,27 +221,42 @@ impl Strategy for Script {
             description: "Offline fixture".into(),
         }
     }
-    fn init(
+    fn init_raw(
         &mut self,
-        ctx: &mut dyn StrategyContext,
+        ctx: &mut qsuite_strategy_sdk::InitContext<'_>,
         _: &BTreeMap<String, String>,
     ) -> StrategyResult<()> {
-        self.callback(ctx)
+        self.callback(ctx.as_raw_mut())
     }
-    fn on_before_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        self.callback(ctx)
+    fn on_before_trading(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BeforeTradingContext<'_>,
+    ) -> StrategyResult<()> {
+        self.callback(ctx.as_raw_mut())
     }
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        self.callback(ctx)
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        self.callback(ctx.as_raw_mut())
     }
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        self.callback(ctx)
+    fn on_bar_close(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarCloseContext<'_>,
+    ) -> StrategyResult<()> {
+        self.callback(ctx.as_raw_mut())
     }
-    fn on_after_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        self.callback(ctx)
+    fn on_after_trading(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::AfterTradingContext<'_>,
+    ) -> StrategyResult<()> {
+        self.callback(ctx.as_raw_mut())
     }
-    fn on_finish(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        self.callback(ctx)
+    fn on_finish(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::FinishContext<'_>,
+    ) -> StrategyResult<()> {
+        self.callback(ctx.as_raw_mut())
     }
 }
 

@@ -10,35 +10,79 @@ pub struct StrategyMeta {
     pub description: String,
 }
 
-macro_rules! callback_doc {
-    (on_before_trading) => {
-        "盘前已完成 T+1 解锁和送转股入账。因子和历史行情截至前一交易日收盘，可按更新后的持仓提交当日委托。"
-    };
-    (on_bar_close) => {
-        "收盘委托排队至下一交易日撮合。目标仓位在调用时换算为固定股数，隔夜委托不会随除权自动扩量。需要按除权后持仓清仓时，在 on_before_trading 下单。"
-    };
-    (on_bar_open) => { "开盘阶段可读取前收盘价和当日开盘价。" };
-    (on_after_trading) => { "当日交易结束后调用，用于盘后处理。" };
-    (on_finish) => { "回测结束时调用，用于策略收尾。" };
+/// 强类型策略参数单一数据源契约，通常通过 `#[derive(StrategyParams)]` 自动实现。
+pub trait StrategyParams: Sized {
+    fn param_specs() -> Vec<ParamSpec>;
+    fn from_map(params: &BTreeMap<String, String>) -> StrategyResult<Self>;
 }
 
-macro_rules! lifecycle {
-    ($($callback:ident),+) => {
-        pub trait Strategy {
-            fn metadata(&self) -> StrategyMeta;
-            fn init(&mut self, _: &mut dyn StrategyContext, _: &BTreeMap<String, String>) -> StrategyResult<()> { Ok(()) }
-            $(#[doc = callback_doc!($callback)]
-            fn $callback(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> { Ok(()) })+
+/// 无自定义参数的策略占位类型。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoParams;
+
+impl StrategyParams for NoParams {
+    fn param_specs() -> Vec<ParamSpec> {
+        Vec::new()
+    }
+
+    fn from_map(params: &BTreeMap<String, String>) -> StrategyResult<Self> {
+        for key in params.keys() {
+            if !matches!(key.as_str(), "safe_haven_etf" | "safe_haven_income") {
+                return Err(format!("unknown parameter: {key}"));
+            }
         }
-    };
+        Ok(Self)
+    }
 }
-macro_rules! lifecycle_callbacks {
-    ($declare:ident) => {
-        $declare! { on_before_trading, on_bar_open, on_bar_close, on_after_trading, on_finish }
-    };
+
+/// 策略核心契约（ABI v4）：回调按交易阶段拆分为专属能力 Context，编译期阻断前视掩码读取与非法阶段下单。
+pub trait Strategy {
+    type Params: StrategyParams;
+
+    fn metadata(&self) -> StrategyMeta;
+
+    fn param_specs(&self) -> Vec<ParamSpec> {
+        Self::Params::param_specs()
+    }
+
+    fn init(&mut self, _ctx: &mut InitContext<'_>, _params: Self::Params) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    fn init_raw(
+        &mut self,
+        ctx: &mut InitContext<'_>,
+        params: &BTreeMap<String, String>,
+    ) -> StrategyResult<()> {
+        let parsed = Self::Params::from_map(params)?;
+        self.init(ctx, parsed)
+    }
+
+    /// 盘前已完成 T+1 解锁和送转股入账。因子和历史行情截至前一交易日收盘，可按更新后的持仓提交当日委托。
+    fn on_before_trading(&mut self, _ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    /// 开盘阶段可读取前收盘价和当日开盘价。
+    fn on_bar_open(&mut self, _ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    /// 收盘委托排队至下一交易日撮合。目标仓位在调用时换算为固定股数，隔夜委托不会随除权自动扩量。需要按除权后持仓清仓时，在 on_before_trading 下单。
+    fn on_bar_close(&mut self, _ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    /// 当日交易结束后调用，仅提供只读上下文（编译期禁止下单）。
+    fn on_after_trading(&mut self, _ctx: &mut AfterTradingContext<'_>) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    /// 回测结束时调用，仅提供只读汇总上下文（编译期禁止下单或读取当日行情）。
+    fn on_finish(&mut self, _ctx: &mut FinishContext<'_>) -> StrategyResult<()> {
+        Ok(())
+    }
 }
-pub(crate) use lifecycle_callbacks;
-lifecycle_callbacks!(lifecycle);
 
 macro_rules! context_queries {
     ($declare:ident) => {
@@ -87,6 +131,7 @@ pub(crate) use query_type;
 
 macro_rules! declare_context {
     ($($name:ident($($arg:ident: $input:ty),*) -> $mode:ident $output:ty;)*) => {
+        /// 宿主引擎 / FFI / Mock 实现的底层原始上下文接口。
         pub trait StrategyContext {
             $(fn $name(&self, $($arg: $input),*) -> query_type!($mode $output);)*
             fn factor(&self, name: &str, symbol: Symbol) -> Option<f64>;
@@ -153,6 +198,345 @@ pub trait StrategyContextExt: StrategyContext {
     log_methods!(debug => Debug, info => Info, warn => Warn, error => Error);
 }
 impl<T: StrategyContext + ?Sized> StrategyContextExt for T {}
+
+/// 跨阶段只读共享能力接口，便于编写可复用的通用选股/风控辅助函数。
+pub trait BaseContext {
+    fn current_date(&self) -> DateInt;
+    fn current_time_ms(&self) -> i64;
+    fn bar_interval(&self) -> BarIntervalView;
+    fn trading_phase(&self) -> TradingPhase;
+    fn trade_day_index(&self) -> usize;
+    fn prev_trade_date(&self, offset: usize) -> Option<DateInt>;
+    fn is_month_start(&self) -> bool;
+    fn is_month_end(&self) -> bool;
+    fn is_week_start(&self) -> bool;
+    fn is_week_end(&self) -> bool;
+
+    fn security_info(&self, symbol: Symbol) -> Option<SecurityInfoView>;
+    fn all_securities(&self, filter: &SecurityFilter) -> &[Symbol];
+    fn index_constituents(&self, index_id: Symbol) -> &[Symbol];
+    fn industry(&self, symbol: Symbol) -> Option<IndustryView>;
+
+    fn history(&self, symbol: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar];
+    fn crypto_quote(&self, symbol: Symbol) -> Option<CryptoQuoteView>;
+    fn index_history(&self, index_id: Symbol, count: usize) -> &[IndexBarView];
+
+    fn account(&self) -> AccountView;
+    fn position(&self, symbol: Symbol) -> Option<PositionView>;
+    fn positions(&self) -> &[PositionView];
+    fn open_orders(&self) -> &[OrderView];
+    fn today_orders(&self) -> &[OrderView];
+    fn today_fills(&self) -> &[FillView];
+
+    fn factor(&self, name: &str, symbol: Symbol) -> Option<f64>;
+    fn factors(&self, name: &str) -> &[FactorView];
+
+    fn log(&mut self, level: LogLevel, message: &str);
+    log_methods!(debug => Debug, info => Info, warn => Warn, error => Error);
+}
+
+/// 可下单阶段的能力接口（仅 `BeforeTradingContext`、`BarOpenContext`、`BarCloseContext` 实现）。
+pub trait TradingContext: BaseContext {
+    fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId>;
+    fn cancel_order(&mut self, order_id: OrderId) -> StrategyResult<()>;
+    fn order_target_qty(&mut self, symbol: Symbol, target: Qty, kind: OrderType) -> TargetResult;
+    fn order_target_value(
+        &mut self,
+        symbol: Symbol,
+        target: Money,
+        kind: OrderType,
+    ) -> TargetResult;
+    fn order_target_weight_bps(
+        &mut self,
+        symbol: Symbol,
+        weight_bps: i32,
+        kind: OrderType,
+    ) -> TargetResult;
+}
+
+macro_rules! impl_phase_base {
+    ($name:ident) => {
+        impl BaseContext for $name<'_> {
+            fn current_date(&self) -> DateInt {
+                self.inner.current_date()
+            }
+            fn current_time_ms(&self) -> i64 {
+                self.inner.current_time_ms()
+            }
+            fn bar_interval(&self) -> BarIntervalView {
+                self.inner.bar_interval()
+            }
+            fn trading_phase(&self) -> TradingPhase {
+                self.inner.trading_phase()
+            }
+            fn trade_day_index(&self) -> usize {
+                self.inner.trade_day_index()
+            }
+            fn prev_trade_date(&self, offset: usize) -> Option<DateInt> {
+                self.inner.prev_trade_date(offset)
+            }
+            fn is_month_start(&self) -> bool {
+                self.inner.is_month_start()
+            }
+            fn is_month_end(&self) -> bool {
+                self.inner.is_month_end()
+            }
+            fn is_week_start(&self) -> bool {
+                self.inner.is_week_start()
+            }
+            fn is_week_end(&self) -> bool {
+                self.inner.is_week_end()
+            }
+
+            fn security_info(&self, symbol: Symbol) -> Option<SecurityInfoView> {
+                self.inner.security_info(symbol)
+            }
+            fn all_securities(&self, filter: &SecurityFilter) -> &[Symbol] {
+                self.inner.all_securities(filter)
+            }
+            fn index_constituents(&self, index_id: Symbol) -> &[Symbol] {
+                self.inner.index_constituents(index_id)
+            }
+            fn industry(&self, symbol: Symbol) -> Option<IndustryView> {
+                self.inner.industry(symbol)
+            }
+
+            fn history(&self, symbol: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar] {
+                self.inner.history(symbol, count, adj)
+            }
+            fn crypto_quote(&self, symbol: Symbol) -> Option<CryptoQuoteView> {
+                self.inner.crypto_quote(symbol)
+            }
+            fn index_history(&self, index_id: Symbol, count: usize) -> &[IndexBarView] {
+                self.inner.index_history(index_id, count)
+            }
+
+            fn account(&self) -> AccountView {
+                self.inner.account()
+            }
+            fn position(&self, symbol: Symbol) -> Option<PositionView> {
+                self.inner.position(symbol)
+            }
+            fn positions(&self) -> &[PositionView] {
+                self.inner.positions()
+            }
+            fn open_orders(&self) -> &[OrderView] {
+                self.inner.open_orders()
+            }
+            fn today_orders(&self) -> &[OrderView] {
+                self.inner.today_orders()
+            }
+            fn today_fills(&self) -> &[FillView] {
+                self.inner.today_fills()
+            }
+
+            fn factor(&self, name: &str, symbol: Symbol) -> Option<f64> {
+                self.inner.factor(name, symbol)
+            }
+            fn factors(&self, name: &str) -> &[FactorView] {
+                self.inner.factors(name)
+            }
+
+            fn log(&mut self, level: LogLevel, message: &str) {
+                self.inner.log(level, message)
+            }
+        }
+    };
+}
+
+macro_rules! impl_phase_trading {
+    ($name:ident) => {
+        impl TradingContext for $name<'_> {
+            fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId> {
+                self.inner.submit_order(req)
+            }
+            fn cancel_order(&mut self, order_id: OrderId) -> StrategyResult<()> {
+                self.inner.cancel_order(order_id)
+            }
+            fn order_target_qty(
+                &mut self,
+                symbol: Symbol,
+                target: Qty,
+                kind: OrderType,
+            ) -> TargetResult {
+                self.inner.order_target_qty(symbol, target, kind)
+            }
+            fn order_target_value(
+                &mut self,
+                symbol: Symbol,
+                target: Money,
+                kind: OrderType,
+            ) -> TargetResult {
+                self.inner.order_target_value(symbol, target, kind)
+            }
+            fn order_target_weight_bps(
+                &mut self,
+                symbol: Symbol,
+                weight_bps: i32,
+                kind: OrderType,
+            ) -> TargetResult {
+                self.inner.order_target_weight_bps(symbol, weight_bps, kind)
+            }
+        }
+    };
+}
+
+macro_rules! declare_phase_ctx {
+    ($name:ident) => {
+        pub struct $name<'a> {
+            inner: &'a mut dyn StrategyContext,
+        }
+        impl<'a> $name<'a> {
+            pub fn new(inner: &'a mut dyn StrategyContext) -> Self {
+                Self { inner }
+            }
+            pub fn as_raw_mut(&mut self) -> &mut dyn StrategyContext {
+                self.inner
+            }
+        }
+    };
+}
+
+macro_rules! pub_log_methods {
+    ($($name:ident => $level:ident),+) => {
+        $(pub fn $name(&mut self, message: &str) { self.log(LogLevel::$level, message); })+
+    };
+}
+
+declare_phase_ctx!(InitContext);
+impl InitContext<'_> {
+    pub fn current_date(&self) -> DateInt {
+        self.inner.current_date()
+    }
+    pub fn current_time_ms(&self) -> i64 {
+        self.inner.current_time_ms()
+    }
+    pub fn bar_interval(&self) -> BarIntervalView {
+        self.inner.bar_interval()
+    }
+    pub fn trading_phase(&self) -> TradingPhase {
+        self.inner.trading_phase()
+    }
+    pub fn trade_day_index(&self) -> usize {
+        self.inner.trade_day_index()
+    }
+    pub fn prev_trade_date(&self, offset: usize) -> Option<DateInt> {
+        self.inner.prev_trade_date(offset)
+    }
+    pub fn is_month_start(&self) -> bool {
+        self.inner.is_month_start()
+    }
+    pub fn is_month_end(&self) -> bool {
+        self.inner.is_month_end()
+    }
+    pub fn is_week_start(&self) -> bool {
+        self.inner.is_week_start()
+    }
+    pub fn is_week_end(&self) -> bool {
+        self.inner.is_week_end()
+    }
+    pub fn security_info(&self, symbol: Symbol) -> Option<SecurityInfoView> {
+        self.inner.security_info(symbol)
+    }
+    pub fn all_securities(&self, filter: &SecurityFilter) -> &[Symbol] {
+        self.inner.all_securities(filter)
+    }
+    pub fn index_constituents(&self, index_id: Symbol) -> &[Symbol] {
+        self.inner.index_constituents(index_id)
+    }
+    pub fn industry(&self, symbol: Symbol) -> Option<IndustryView> {
+        self.inner.industry(symbol)
+    }
+    pub fn account(&self) -> AccountView {
+        self.inner.account()
+    }
+    pub fn log(&mut self, level: LogLevel, message: &str) {
+        self.inner.log(level, message)
+    }
+    pub_log_methods!(debug => Debug, info => Info, warn => Warn, error => Error);
+}
+
+declare_phase_ctx!(BeforeTradingContext);
+impl_phase_base!(BeforeTradingContext);
+impl_phase_trading!(BeforeTradingContext);
+impl BeforeTradingContext<'_> {
+    pub fn bar(&self, symbol: Symbol) -> Option<PreOpenBarView> {
+        self.inner.bar(symbol).map(PreOpenBarView::from_bar)
+    }
+    pub fn all_bars(&self, filter: &SecurityFilter) -> BarViewSlice<'_, PreOpenBarView> {
+        BarViewSlice::new(self.inner.all_bars(filter))
+    }
+    pub fn share_capital(&self, symbol: Symbol) -> Option<PreOpenShareCapitalView> {
+        self.inner
+            .share_capital(symbol)
+            .map(PreOpenShareCapitalView::from_view)
+    }
+    pub fn index_bar(&self, index_id: Symbol) -> Option<PreOpenIndexBarView> {
+        self.inner
+            .index_bar(index_id)
+            .map(PreOpenIndexBarView::from_view)
+    }
+}
+
+declare_phase_ctx!(BarOpenContext);
+impl_phase_base!(BarOpenContext);
+impl_phase_trading!(BarOpenContext);
+impl BarOpenContext<'_> {
+    pub fn bar(&self, symbol: Symbol) -> Option<BarOpenView> {
+        self.inner.bar(symbol).map(BarOpenView::from_bar)
+    }
+    pub fn all_bars(&self, filter: &SecurityFilter) -> BarViewSlice<'_, BarOpenView> {
+        BarViewSlice::new(self.inner.all_bars(filter))
+    }
+    pub fn share_capital(&self, symbol: Symbol) -> Option<PreOpenShareCapitalView> {
+        self.inner
+            .share_capital(symbol)
+            .map(PreOpenShareCapitalView::from_view)
+    }
+    pub fn index_bar(&self, index_id: Symbol) -> Option<IndexBarOpenView> {
+        self.inner
+            .index_bar(index_id)
+            .map(IndexBarOpenView::from_view)
+    }
+}
+
+declare_phase_ctx!(BarCloseContext);
+impl_phase_base!(BarCloseContext);
+impl_phase_trading!(BarCloseContext);
+impl BarCloseContext<'_> {
+    pub fn bar(&self, symbol: Symbol) -> Option<BarView> {
+        self.inner.bar(symbol)
+    }
+    pub fn all_bars(&self, filter: &SecurityFilter) -> &[BarView] {
+        self.inner.all_bars(filter)
+    }
+    pub fn share_capital(&self, symbol: Symbol) -> Option<ShareCapitalView> {
+        self.inner.share_capital(symbol)
+    }
+    pub fn index_bar(&self, index_id: Symbol) -> Option<IndexBarView> {
+        self.inner.index_bar(index_id)
+    }
+}
+
+declare_phase_ctx!(AfterTradingContext);
+impl_phase_base!(AfterTradingContext);
+impl AfterTradingContext<'_> {
+    pub fn bar(&self, symbol: Symbol) -> Option<BarView> {
+        self.inner.bar(symbol)
+    }
+    pub fn all_bars(&self, filter: &SecurityFilter) -> &[BarView] {
+        self.inner.all_bars(filter)
+    }
+    pub fn share_capital(&self, symbol: Symbol) -> Option<ShareCapitalView> {
+        self.inner.share_capital(symbol)
+    }
+    pub fn index_bar(&self, index_id: Symbol) -> Option<IndexBarView> {
+        self.inner.index_bar(index_id)
+    }
+}
+
+declare_phase_ctx!(FinishContext);
+impl_phase_base!(FinishContext);
 
 fn target_qty(
     ctx: &mut (impl StrategyContext + ?Sized),

@@ -169,11 +169,16 @@ struct AllWeather {
 }
 
 impl Strategy for AllWeather {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("达利欧原版全天候策略_A股本土版", "16_64493b7e")
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         if !ctx.is_month_start() && ctx.trade_day_index() != 0 {
             return Ok(());
         }

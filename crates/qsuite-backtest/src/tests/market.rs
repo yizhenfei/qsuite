@@ -686,7 +686,7 @@ fn monthly_index_changes_reach_the_strategy_only_on_the_next_trading_day() {
 fn compact_market_base_matches_reference_and_enforces_phase_and_window_bounds() {
     use crate::{BacktestConfig, BacktestEngine, MarketSnapshotBase};
     use qsuite_strategy_sdk::{
-        OrderKind, OrderRequest, Side, Strategy, StrategyContext, StrategyMeta, StrategyResult,
+        OrderKind, OrderRequest, Side, Strategy, StrategyMeta, StrategyResult,
     };
     use std::collections::BTreeMap;
 
@@ -873,6 +873,8 @@ fn compact_market_base_matches_reference_and_enforces_phase_and_window_bounds() 
         bought: bool,
     }
     impl Strategy for HoldStrategy {
+        type Params = qsuite_strategy_sdk::NoParams;
+
         fn metadata(&self) -> StrategyMeta {
             StrategyMeta {
                 name: "hold".into(),
@@ -880,7 +882,11 @@ fn compact_market_base_matches_reference_and_enforces_phase_and_window_bounds() 
                 description: "test".into(),
             }
         }
-        fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        fn on_bar_open(
+            &mut self,
+            ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+        ) -> StrategyResult<()> {
+            use qsuite_strategy_sdk::TradingContext;
             if !self.bought {
                 let _ = ctx.submit_order(&OrderRequest {
                     symbol: self.target,
@@ -990,4 +996,47 @@ fn resolve_window_counts_exact_trading_days_on_sparse_calendar() {
     assert_eq!(window.last_date, dates[149]);
     assert_eq!(window.loaded_trading_days, 151);
     assert_eq!(window.eval_trading_days, 110);
+}
+
+#[test]
+fn pre_open_share_capital_exposes_prev_market_caps_and_masks_close_caps() {
+    let prev = day("2024-01-02");
+    let today = day("2024-01-03");
+    let sec = stock();
+    let (_tmp, store) = fixture(
+        &[prev, today],
+        vec![sec.clone()],
+        vec![bar(&sec, prev, "10", "10"), bar(&sec, today, "10", "15")],
+        vec![],
+    );
+    store
+        .publish_share_capital(&[ShareCapital {
+            security_id: sec.security_id,
+            change_date: prev,
+            total_shares: 1_000,
+            circulating_shares: 600,
+        }])
+        .unwrap();
+    let sym = Symbol::from_str(STOCK);
+    let mut market = MarketView::load(&store, today, today, 1).unwrap();
+
+    for phase in [TradingPhase::BeforeTrading, TradingPhase::OnBarOpen] {
+        market.set_day_phase(today, phase).unwrap();
+        let cap = market.share_capital(sym).unwrap();
+        // Zero-lookahead: pre_close (10) * shares (1000 / 600)
+        assert_eq!(cap.prev_total_market_cap, Money::cny_yuan(10_000));
+        assert_eq!(cap.prev_circulating_market_cap, Money::cny_yuan(6_000));
+        // Today's close market caps remain masked before close.
+        assert!(cap.total_market_cap.is_none());
+        assert!(cap.circulating_market_cap.is_none());
+    }
+
+    market
+        .set_day_phase(today, TradingPhase::OnBarClose)
+        .unwrap();
+    let cap = market.share_capital(sym).unwrap();
+    assert_eq!(cap.prev_total_market_cap, Money::cny_yuan(10_000));
+    assert_eq!(cap.prev_circulating_market_cap, Money::cny_yuan(6_000));
+    assert_eq!(cap.total_market_cap, Money::cny_yuan(15_000));
+    assert_eq!(cap.circulating_market_cap, Money::cny_yuan(9_000));
 }

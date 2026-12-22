@@ -108,6 +108,13 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
         name: "holdout_replay_lineage",
         sql: include_str!("schema_v10.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 11,
+        name: "experiment_assets_and_phase_groups",
+        sql: include_str!("schema_v11.sql"),
+    },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 
@@ -298,7 +305,7 @@ impl BacktestStore {
         result: impl Into<BacktestRunInput>,
     ) -> Result<BacktestRunSummary> {
         self.pool.write_tx(|tx| {
-            Self::save_run_with_lineage_in(
+            Self::save_run_with_lineage_and_meta_in(
                 tx,
                 study_id,
                 segment_seq,
@@ -308,12 +315,15 @@ impl BacktestStore {
                 strategy_id,
                 strategy_build_id,
                 factor_bindings,
+                None,
+                &[],
+                None,
                 result,
             )
         })
     }
     #[allow(clippy::too_many_arguments)]
-    fn save_run_with_lineage_in(
+    fn save_run_with_lineage_and_meta_in(
         tx: &Connection,
         study_id: Option<i64>,
         segment_seq: Option<i32>,
@@ -323,6 +333,9 @@ impl BacktestStore {
         strategy_id: Option<i64>,
         strategy_build_id: Option<i64>,
         factor_bindings: &[crate::BacktestFactorBinding],
+        phase: Option<&crate::BacktestPhase>,
+        tags: &[String],
+        note: Option<&str>,
         result: impl Into<BacktestRunInput>,
     ) -> Result<BacktestRunSummary> {
         let result = result.into();
@@ -388,14 +401,38 @@ impl BacktestStore {
                 "上游回测 #{src_id} 已在当前样本外段完成重放"
             )));
         }
+        let tags_norm = qsuite_factor_types::meta::normalize_tags(tags)
+            .map_err(BacktestStoreError::InvalidInput)?;
+        let note_norm = qsuite_factor_types::meta::normalize_note(note)
+            .map_err(BacktestStoreError::InvalidInput)?;
+        let phase_group_id = phase.map(|p| p.group_id.as_str());
+        let phase_offset = phase.map(|p| i64::from(p.offset));
+        let phase_count = phase.map(|p| i64::from(p.count));
+        let group_name = phase.and_then(|p| p.group_name.as_deref()).or_else(|| {
+            if phase.is_some() {
+                name.and_then(|n| {
+                    if n.len() > 4
+                        && n.as_bytes()[n.len() - 4..n.len() - 2] == *b"-p"
+                        && n.as_bytes()[n.len() - 2..].iter().all(u8::is_ascii_digit)
+                    {
+                        Some(&n[..n.len() - 4])
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        });
         let changed = tx.execute(
             "INSERT INTO backtest_runs (
                 market, bar_interval, quote_currency, max_leverage, total_funding_pnl, liquidation_count,
                 name, strategy_name, strategy_version, strategy_description, plugin_sha256,
                 start_date, end_date, data_latest_date, benchmark, initial_cash, final_equity,
                 config_json, params_json, metrics_json, created_at, study_id, segment_seq,
-                strategy_id, strategy_build_id, factor_bindings_json, timing_json, source_run_id
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)
+                strategy_id, strategy_build_id, factor_bindings_json, timing_json, source_run_id,
+                phase_group_id, phase_offset, phase_count, group_name, tags_json, note
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)
              ON CONFLICT(name) DO NOTHING",
             params![
                 result.market,
@@ -426,6 +463,12 @@ impl BacktestStore {
                 serde_json::to_string(factor_bindings)?,
                 timing_json,
                 source_run_id,
+                phase_group_id,
+                phase_offset,
+                phase_count,
+                group_name,
+                serde_json::to_string(&tags_norm)?,
+                note_norm,
             ],
         )?;
         if changed == 0 {

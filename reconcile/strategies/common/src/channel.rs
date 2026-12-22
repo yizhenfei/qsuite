@@ -1,7 +1,7 @@
 use crate::daily::{D, adjustment, atr, buy, d, fund_qty, fund_qty_with_tenths_bps, rows};
 use crate::{cash, metadata, open_bar, open_equity, submit_qty};
 use qsuite_strategy_sdk::{
-    AdjustMode, OrderId, Side, Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol,
+    AdjustMode, OrderId, Side, Strategy, StrategyMeta, StrategyResult, Symbol,
 };
 
 pub type Etf30 = Channel<0>;
@@ -20,6 +20,7 @@ pub struct Channel<const KIND: u8> {
 }
 
 impl<const KIND: u8> Strategy for Channel<KIND> {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         match KIND {
             0 => metadata("趋势跟踪-20日最高价-ETF30", "19_7fc233ea"),
@@ -28,7 +29,11 @@ impl<const KIND: u8> Strategy for Channel<KIND> {
         }
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let gold = KIND == 1;
         let symbol = Symbol::from_str(if gold { "518880.SH" } else { "510050.SH" });
         let Some(bar) = open_bar(ctx, symbol) else {
@@ -107,7 +112,11 @@ impl<const KIND: u8> Strategy for Channel<KIND> {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_close(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarCloseContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         if KIND == 1
             && let Some(sale) = ctx
                 .today_fills()

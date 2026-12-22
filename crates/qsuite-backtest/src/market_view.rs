@@ -870,6 +870,7 @@ impl MarketView {
         let row = latest_on(&sec.capital, date, |row| row.change_date)?;
         let bar = self.bar(sym);
         let close = bar.and_then(|bar| bar.close_opt());
+        let pre_close = bar.and_then(|bar| bar.pre_close_opt());
         Some(ShareCapitalView {
             symbol: sym,
             total_shares: Qty::shares(row.total_shares),
@@ -880,6 +881,11 @@ impl MarketView {
                     row.circulating_shares > 0
                         && bar.is_some_and(|bar| bar.trade_status == TradeStatus::Trading)
                 }),
+                row.circulating_shares,
+            ),
+            prev_total_market_cap: market_cap(pre_close, row.total_shares),
+            prev_circulating_market_cap: market_cap(
+                pre_close.filter(|_| row.circulating_shares > 0),
                 row.circulating_shares,
             ),
         })

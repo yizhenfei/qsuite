@@ -42,6 +42,8 @@ struct Inspection {
     abi_version: u32,
     layout_hash: u64,
     metadata: InspectionMetadata,
+    #[serde(default)]
+    param_specs: Vec<qsuite_factor_types::backtest::StrategyParamSpec>,
 }
 
 #[derive(Deserialize)]
@@ -362,9 +364,12 @@ impl StrategyBuilder {
             blobs,
         };
         let sdk_dir = self.work_dir.join(sdk_fp);
-        ensure_dir_private(&sdk_dir.join("src"))?;
+        ensure_dir_private(&sdk_dir)?;
         for (file, text) in EMBEDDED_STRATEGY_SDK_FILES {
             let path = sdk_dir.join(file);
+            if let Some(parent) = path.parent() {
+                ensure_dir_private(parent)?;
+            }
             if fs::read(&path).as_deref().ok() != Some(text.as_bytes()) {
                 let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
                 use std::io::Write;
@@ -544,6 +549,7 @@ unsafe_code = "deny"
                 meta_name: info.metadata.name,
                 meta_version: info.metadata.version,
                 meta_description: info.metadata.description,
+                param_specs: info.param_specs,
                 diagnostics,
                 compiler_output,
                 duration_ms: duration_ms(),
