@@ -25,6 +25,10 @@ pub(super) fn routes() -> Router<JobManager> {
             post(retry_factor_set),
         )
         .route(
+            "/studies/{target}/factor-sets/{set_id}/meta",
+            axum::routing::patch(update_factor_set_meta),
+        )
+        .route(
             "/studies/{target}/factor-sets/{set_id}",
             get(get_factor_set)
                 .put(update_factor_set)
@@ -223,6 +227,8 @@ async fn update_factor(
 struct FactorSetsPageParams {
     status: Option<FactorSetStatus>,
     q: Option<String>,
+    tag: Option<String>,
+    include_archived: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -235,13 +241,18 @@ async fn list_factor_sets_page(
 ) -> Result<Json<StudyFactorSetPage>, ApiError> {
     let limit = page_limit(params.limit)?;
     let offset = params.offset.unwrap_or(0);
+    let tags = qsuite_factor_types::meta::parse_tag_filter(params.tag.as_deref())
+        .map_err(JobsError::Invalid)?;
+    let include_archived = params.include_archived.unwrap_or(false);
     let mut page = blocking(move || {
         let store = factor_store(&manager);
         let study = store.resolve_study(Some(&target))?;
-        store.list_study_factor_sets_page(
+        store.list_study_factor_sets_page_with_meta(
             study.id,
             params.status,
             params.q.as_deref().and_then(non_blank),
+            &tags,
+            include_archived,
             limit,
             offset,
         )
@@ -253,19 +264,47 @@ async fn list_factor_sets_page(
     Ok(Json(page))
 }
 
+#[derive(Deserialize)]
+struct FactorSetsListParams {
+    tag: Option<String>,
+    include_archived: Option<bool>,
+}
+
 async fn list_factor_sets(
     State(manager): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
+    ApiQuery(params): ApiQuery<FactorSetsListParams>,
 ) -> Result<Json<Vec<StudyFactorSetRecord>>, ApiError> {
+    let tags = qsuite_factor_types::meta::parse_tag_filter(params.tag.as_deref())
+        .map_err(JobsError::Invalid)?;
+    let include_archived = params.include_archived.unwrap_or(false);
     let mut result = blocking(move || {
         let store = factor_store(&manager);
-        store.list_study_factor_sets(store.resolve_study(Some(&target))?.id)
+        store.list_study_factor_sets_with_meta(
+            store.resolve_study(Some(&target))?.id,
+            &tags,
+            include_archived,
+        )
     })
     .await?;
     for item in &mut result {
         sanitize_error_opt(&principal, &mut item.error_message);
     }
+    Ok(Json(result))
+}
+
+async fn update_factor_set_meta(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+    ApiJson(input): ApiJson<qsuite_factor_store::UpdateAssetMetaInput>,
+) -> Result<Json<StudyFactorSetDetail>, ApiError> {
+    let mut result = blocking(move || {
+        factor_store(&manager).update_study_factor_set_meta(Some(&target), id, &input)
+    })
+    .await?;
+    sanitize_error_opt(&principal, &mut result.set.error_message);
     Ok(Json(result))
 }
 

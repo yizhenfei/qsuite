@@ -1,13 +1,11 @@
--- Migration v27: factor is_composite metadata & backfill
-ALTER TABLE factors
-    ADD COLUMN is_composite INTEGER NOT NULL DEFAULT 0
-    CHECK (is_composite IN (0, 1));
+-- 改进 6：合成任务与因子集补充正交标签与归档标记
+ALTER TABLE study_combine_runs ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE study_combine_runs ADD COLUMN archived_at TEXT;
 
--- 存量无损回填：所有模型合成因子 (lgbm/linear/gru) 及有父因子的衍生因子标记为 composite
-UPDATE factors
-   SET is_composite = 1
- WHERE kind IN ('lgbm', 'linear', 'gru')
-    OR EXISTS (SELECT 1 FROM factor_parents p WHERE p.child_id = factors.id);
+ALTER TABLE study_factor_sets ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE study_factor_sets ADD COLUMN archived_at TEXT;
 
-CREATE INDEX idx_factors_market_kind_composite
-    ON factors(market, kind, is_composite, id DESC);
+CREATE INDEX idx_study_combine_runs_study_archived
+    ON study_combine_runs(study_id, archived_at, task_id DESC);
+CREATE INDEX idx_study_factor_sets_study_archived
+    ON study_factor_sets(study_id, archived_at, id DESC);

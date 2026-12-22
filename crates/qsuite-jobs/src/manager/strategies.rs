@@ -84,6 +84,7 @@ impl JobManager {
                 meta_name,
                 meta_version,
                 meta_description,
+                param_specs,
                 diagnostics,
                 compiler_output,
                 duration_ms,
@@ -114,6 +115,7 @@ impl JobManager {
                     meta_name,
                     meta_version,
                     meta_description,
+                    param_specs,
                     diagnostics,
                     compiler_output,
                     duration_ms,
@@ -185,7 +187,7 @@ impl JobManager {
         target: String,
         draft_update: Option<UpdateStrategyInput>,
     ) -> Result<StrategyDetail> {
-        let (id, expected_updated_at, source_code, factor_slots, param_specs) = self
+        let (id, expected_updated_at, source_code, factor_slots, _draft_param_specs) = self
             .blocking(move |manager| {
                 let store = manager.backtest_store();
                 let draft = store.save_draft_and_begin_compile(&target, draft_update.as_ref())?;
@@ -214,6 +216,7 @@ impl JobManager {
                         meta_name,
                         meta_version,
                         meta_description,
+                        param_specs,
                         diagnostics,
                         compiler_output,
                         duration_ms,

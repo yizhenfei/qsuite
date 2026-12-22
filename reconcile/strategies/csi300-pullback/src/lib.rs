@@ -126,12 +126,10 @@ fn score(
     let pair_return =
         |pair: &[HistoryBar]| pair[1].close.raw() as f64 / pair[0].close.raw() as f64 - 1.0;
     if vol_ratio >= 0.92
-        || bars[76..]
-            .windows(2)
-            .any(|pair| {
-                pair_return(pair) < -0.05
-                    && jq_strategy_common::whole(pair[1].volume) as f64 > 2.0 * vol20
-            })
+        || bars[76..].windows(2).any(|pair| {
+            pair_return(pair) < -0.05
+                && jq_strategy_common::whole(pair[1].volume) as f64 > 2.0 * vol20
+        })
     {
         return None;
     }
@@ -280,20 +278,25 @@ fn protection(bar: BarView, side: Side) -> OrderType {
 }
 
 impl Strategy for Pullback {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("沪深300横截面短周期反弹_消融对照", "07_a59facc2")
     }
 
-    fn init(
+    fn init_raw(
         &mut self,
-        _: &mut dyn StrategyContext,
+        _: &mut qsuite_strategy_sdk::InitContext<'_>,
         params: &BTreeMap<String, String>,
     ) -> StrategyResult<()> {
         self.snapshots = IndexSnapshots::load(params, "000300.SH")?;
         Ok(())
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let Some(day) = ctx.prev_trade_date(1) else {
             return Ok(());
         };
@@ -421,7 +424,11 @@ impl Strategy for Pullback {
         Ok(())
     }
 
-    fn on_after_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_after_trading(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::AfterTradingContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         for fill in ctx.today_fills() {
             match fill.side {
                 Side::Buy => {

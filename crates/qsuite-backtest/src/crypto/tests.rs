@@ -6,8 +6,9 @@ use qsuite_core::{
 };
 use qsuite_store::{CryptoDataStore, CryptoSnapshotInput};
 use qsuite_strategy_sdk::{
-    LiquidityRole, OrderRequest, OrderStatus, OrderType, Price, Qty, SecurityFilter, Side,
-    Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol, TradingPhase,
+    BarCloseContext, BarOpenContext, BaseContext, BeforeTradingContext, InitContext, LiquidityRole,
+    NoParams, OrderRequest, OrderStatus, OrderType, Price, Qty, SecurityFilter, Side, Strategy,
+    StrategyMeta, StrategyResult, Symbol, TradingContext, TradingPhase,
 };
 use rust_decimal::Decimal;
 use tempfile::TempDir;
@@ -193,6 +194,8 @@ fn multi_leg_visibility_and_spot_perp_carry_arb_funding_and_margin_constraints()
         saw_perp_only: bool,
     }
     impl Strategy for CarryStrat {
+        type Params = NoParams;
+
         fn metadata(&self) -> StrategyMeta {
             StrategyMeta {
                 name: "carry".into(),
@@ -200,9 +203,9 @@ fn multi_leg_visibility_and_spot_perp_carry_arb_funding_and_margin_constraints()
                 description: "test".into(),
             }
         }
-        fn init(
+        fn init_raw(
             &mut self,
-            ctx: &mut dyn StrategyContext,
+            ctx: &mut InitContext<'_>,
             _: &BTreeMap<String, String>,
         ) -> StrategyResult<()> {
             let spot_sym = crypto_symbol(btc_spot().instrument_id);
@@ -216,7 +219,7 @@ fn multi_leg_visibility_and_spot_perp_carry_arb_funding_and_margin_constraints()
                 ctx.all_securities(&SecurityFilter::crypto_perp_only()) == [perp_sym];
             Ok(())
         }
-        fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
             let spot_sym = self.spot_sym.unwrap();
             let perp_sym = self.perp_sym.unwrap();
             if ctx.trade_day_index() == 0 {
@@ -286,6 +289,8 @@ fn order_types_stop_market_post_only_reduce_only_and_currency_mismatch() {
     #[derive(Default)]
     struct OrderStrat;
     impl Strategy for OrderStrat {
+        type Params = NoParams;
+
         fn metadata(&self) -> StrategyMeta {
             StrategyMeta {
                 name: "orders".into(),
@@ -293,7 +298,7 @@ fn order_types_stop_market_post_only_reduce_only_and_currency_mismatch() {
                 description: "test".into(),
             }
         }
-        fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
             let perp = crypto_symbol(btc_perp().instrument_id);
             if ctx.trade_day_index() == 0 {
                 // 1. CurrencyMismatch: CNY price on USDT perp
@@ -423,6 +428,8 @@ fn liquidation_mark_low_conservative_order_and_intrabar_1m_disambiguation() {
     #[derive(Default)]
     struct LiqStrat;
     impl Strategy for LiqStrat {
+        type Params = NoParams;
+
         fn metadata(&self) -> StrategyMeta {
             StrategyMeta {
                 name: "liq".into(),
@@ -430,7 +437,7 @@ fn liquidation_mark_low_conservative_order_and_intrabar_1m_disambiguation() {
                 description: "test".into(),
             }
         }
-        fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
             let perp = crypto_symbol(btc_perp().instrument_id);
             if ctx.trade_day_index() == 0 {
                 ctx.submit_order(&OrderRequest::new(
@@ -514,6 +521,8 @@ fn halted_bar_skips_matching_and_phase_views_hide_future_fields() {
         close_ok: bool,
     }
     impl Strategy for PhaseStrat {
+        type Params = NoParams;
+
         fn metadata(&self) -> StrategyMeta {
             StrategyMeta {
                 name: "phase".into(),
@@ -521,8 +530,11 @@ fn halted_bar_skips_matching_and_phase_views_hide_future_fields() {
                 description: "test".into(),
             }
         }
-        fn on_before_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-            let b = ctx.bar(crypto_symbol(btc_perp().instrument_id)).unwrap();
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            let b = ctx
+                .as_raw_mut()
+                .bar(crypto_symbol(btc_perp().instrument_id))
+                .unwrap();
             self.before_ok = b.open_opt().is_none()
                 && b.high_opt().is_none()
                 && b.low_opt().is_none()
@@ -530,9 +542,9 @@ fn halted_bar_skips_matching_and_phase_views_hide_future_fields() {
                 && b.volume_opt().is_none();
             Ok(())
         }
-        fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
             let perp = crypto_symbol(btc_perp().instrument_id);
-            let b = ctx.bar(perp).unwrap();
+            let b = ctx.as_raw_mut().bar(perp).unwrap();
             self.open_ok = b.open_opt().is_some()
                 && b.high_opt().is_none()
                 && b.low_opt().is_none()
@@ -547,7 +559,7 @@ fn halted_bar_skips_matching_and_phase_views_hide_future_fields() {
             ))?;
             Ok(())
         }
-        fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
             let b = ctx.bar(crypto_symbol(btc_perp().instrument_id)).unwrap();
             self.close_ok = b.high_opt().is_some()
                 && b.low_opt().is_some()

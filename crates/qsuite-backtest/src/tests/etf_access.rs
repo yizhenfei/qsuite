@@ -6,8 +6,8 @@ use qsuite_core::{
 };
 use qsuite_store::DataStore;
 use qsuite_strategy_sdk::{
-    OrderType, Qty, SecurityFilter, Strategy, StrategyContext, StrategyContextExt, StrategyMeta,
-    StrategyResult, Symbol,
+    BarOpenContext, BaseContext, NoParams, OrderType, Qty, SecurityFilter, Strategy, StrategyMeta,
+    StrategyResult, Symbol, TradingContext,
 };
 use rust_decimal::Decimal;
 use tempfile::TempDir;
@@ -114,6 +114,8 @@ struct EtfTradeStrategy {
 }
 
 impl Strategy for EtfTradeStrategy {
+    type Params = NoParams;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "etf-first-class".into(),
@@ -122,7 +124,7 @@ impl Strategy for EtfTradeStrategy {
         }
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
         if ctx.trade_day_index() == self.buy_day {
             let stocks = ctx.all_securities(&SecurityFilter::stocks_only());
             let etfs = ctx.all_securities(&SecurityFilter::etfs_only());
@@ -215,6 +217,7 @@ fn pre_listing_etf_returns_none_and_rejects_with_not_listed() {
     };
     struct RawSubmit(Symbol, bool);
     impl Strategy for RawSubmit {
+        type Params = NoParams;
         fn metadata(&self) -> StrategyMeta {
             StrategyMeta {
                 name: "raw-pre-list".into(),
@@ -222,7 +225,7 @@ fn pre_listing_etf_returns_none_and_rejects_with_not_listed() {
                 description: "pre-listing order reject test".into(),
             }
         }
-        fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
             if ctx.trade_day_index() == 0 {
                 self.1 = ctx.security_info(self.0).is_none();
                 ctx.submit_order(&qsuite_strategy_sdk::OrderRequest::new(

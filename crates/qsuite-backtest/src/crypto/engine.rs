@@ -7,10 +7,11 @@ use std::{
 use qsuite_core::{DAY_MS, TradeDate};
 use qsuite_store::CryptoDataStore;
 use qsuite_strategy_sdk::{
-    AccountView, AdjustMode, BarIntervalView, BarView, CryptoQuoteView, DateInt, FactorView,
-    FillView, HistoryBar, IndexBarView, IndustryView, LogLevel, OrderId, OrderRequest, OrderStatus,
-    OrderView, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView, Strategy,
-    StrategyContext, StrategyMeta, StrategyResult, Symbol, TradingPhase,
+    AccountView, AdjustMode, AfterTradingContext, BarCloseContext, BarIntervalView, BarOpenContext,
+    BarView, BeforeTradingContext, CryptoQuoteView, DateInt, FactorView, FillView, FinishContext,
+    HistoryBar, IndexBarView, IndustryView, InitContext, LogLevel, OrderId, OrderRequest,
+    OrderStatus, OrderView, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView,
+    Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol, TradingPhase,
 };
 
 use crate::{
@@ -106,7 +107,7 @@ impl CryptoBacktestEngine {
         ctx.market.set_phase(0, TradingPhase::Init);
         check_stop()?;
         strategy
-            .init(&mut ctx, params)
+            .init_raw(&mut InitContext::new(&mut ctx), params)
             .map_err(|m| BacktestError::StrategyError(format!("callback init failed: {m}")))?;
 
         let mut equity_curve = Vec::with_capacity(times.len());
@@ -127,14 +128,18 @@ impl CryptoBacktestEngine {
 
             // Step 2: BeforeTrading & OnBarOpen callbacks (strict zero-lookahead views).
             ctx.market.set_phase(idx, TradingPhase::BeforeTrading);
-            strategy.on_before_trading(&mut ctx).map_err(|m| {
-                BacktestError::StrategyError(format!("callback on_before_trading failed: {m}"))
-            })?;
+            strategy
+                .on_before_trading(&mut BeforeTradingContext::new(&mut ctx))
+                .map_err(|m| {
+                    BacktestError::StrategyError(format!("callback on_before_trading failed: {m}"))
+                })?;
 
             ctx.market.set_phase(idx, TradingPhase::OnBarOpen);
-            strategy.on_bar_open(&mut ctx).map_err(|m| {
-                BacktestError::StrategyError(format!("callback on_bar_open failed: {m}"))
-            })?;
+            strategy
+                .on_bar_open(&mut BarOpenContext::new(&mut ctx))
+                .map_err(|m| {
+                    BacktestError::StrategyError(format!("callback on_bar_open failed: {m}"))
+                })?;
 
             // Step 3: Execute bar matching (default conservative or optional 1m intrabar replay).
             let fill_start = ctx.broker.fills.len();
@@ -181,21 +186,25 @@ impl CryptoBacktestEngine {
 
             // OnBarClose & AfterTrading callbacks (orders submitted here target bar `t + 1`).
             ctx.market.set_phase(idx, TradingPhase::OnBarClose);
-            strategy.on_bar_close(&mut ctx).map_err(|m| {
-                BacktestError::StrategyError(format!("callback on_bar_close failed: {m}"))
-            })?;
+            strategy
+                .on_bar_close(&mut BarCloseContext::new(&mut ctx))
+                .map_err(|m| {
+                    BacktestError::StrategyError(format!("callback on_bar_close failed: {m}"))
+                })?;
 
             ctx.market.set_phase(idx, TradingPhase::AfterTrading);
-            strategy.on_after_trading(&mut ctx).map_err(|m| {
-                BacktestError::StrategyError(format!("callback on_after_trading failed: {m}"))
-            })?;
+            strategy
+                .on_after_trading(&mut AfterTradingContext::new(&mut ctx))
+                .map_err(|m| {
+                    BacktestError::StrategyError(format!("callback on_after_trading failed: {m}"))
+                })?;
         }
 
         ctx.market.set_phase(times.len() - 1, TradingPhase::Finish);
         ctx.broker.finish();
         ctx.refresh_orders();
         strategy
-            .on_finish(&mut ctx)
+            .on_finish(&mut FinishContext::new(&mut ctx))
             .map_err(|m| BacktestError::StrategyError(format!("callback on_finish failed: {m}")))?;
         if let Some(writer) = ctx.log_writer.as_mut() {
             let _ = writer.flush();

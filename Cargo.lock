@@ -2603,6 +2603,8 @@ dependencies = [
  "qsuite-store",
  "qsuite-strategy-sdk",
  "rust_decimal",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
 ]
@@ -2695,6 +2697,13 @@ dependencies = [
 
 [[package]]
 name = "qsuite-strategy-sdk"
+version = "0.1.0"
+dependencies = [
+ "qsuite-strategy-sdk-macros",
+]
+
+[[package]]
+name = "qsuite-strategy-sdk-macros"
 version = "0.1.0"
 
 [[package]]

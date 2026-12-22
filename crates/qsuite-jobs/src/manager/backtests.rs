@@ -232,6 +232,7 @@ impl JobManager {
         study: &StudyRecord,
         request: BacktestTaskRequest,
         count: Option<u8>,
+        group_name: Option<&str>,
     ) -> Result<Vec<BacktestTaskRequest>> {
         if request.phase.is_some() {
             return Err(JobsError::Invalid("phase is assigned by the server".into()));
@@ -270,12 +271,14 @@ impl JobManager {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|e| JobsError::External(e.to_string()))?;
         let group_id = format!("{:032x}", u128::from_be_bytes(bytes));
+        let group_name = group_name.map(str::to_owned);
         Ok(windows
             .into_iter()
             .enumerate()
             .map(|(k, (a, b))| BacktestTaskRequest {
                 phase: Some(BacktestPhase {
                     group_id: group_id.clone(),
+                    group_name: group_name.clone(),
                     manifest_id: manifest_id.clone(),
                     offset: k as u8,
                     count,
@@ -386,7 +389,11 @@ impl JobManager {
                 })?,
             };
             resolve_bindings(&factors, study.id, &build, &mut request)?;
-            let requests = manager.phase_requests(&study, request, phase_count)?;
+            request.tags = qsuite_factor_types::meta::normalize_tags(&request.tags)
+                .map_err(JobsError::Invalid)?;
+            request.note = qsuite_factor_types::meta::normalize_note(request.note.as_deref())
+                .map_err(JobsError::Invalid)?;
+            let requests = manager.phase_requests(&study, request, phase_count, name.as_deref())?;
             let task = manager.db_pool().write_tx(|tx| {
                 let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
                 if current.current_segment_seq != study.current_segment_seq

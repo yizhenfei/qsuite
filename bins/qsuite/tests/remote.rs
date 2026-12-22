@@ -219,23 +219,31 @@ fn hash(s: &str) -> String {
 }
 fn sdk() -> Value {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/qsuite-strategy-sdk");
+    let macros_root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/qsuite-strategy-sdk-macros");
+    let workspace: toml::Value = toml::from_str(include_str!("../../../Cargo.toml")).unwrap();
     let files = [
-        "Cargo.toml",
-        "src/lib.rs",
-        "src/context.rs",
-        "src/stats.rs",
-        "src/types.rs",
-        "src/ffi.rs",
-        "src/tests.rs",
+        ("Cargo.toml", root.join("Cargo.toml")),
+        ("macros/Cargo.toml", macros_root.join("Cargo.toml")),
+        ("macros/src/lib.rs", macros_root.join("src/lib.rs")),
+        ("src/lib.rs", root.join("src/lib.rs")),
+        ("src/mock.rs", root.join("src/mock.rs")),
+        ("src/context.rs", root.join("src/context.rs")),
+        ("src/stats.rs", root.join("src/stats.rs")),
+        ("src/types.rs", root.join("src/types.rs")),
+        ("src/ffi.rs", root.join("src/ffi.rs")),
+        ("src/tests.rs", root.join("src/tests.rs")),
     ]
-    .map(|path| {
-        let mut content = fs::read_to_string(root.join(path)).unwrap();
-        if path == "Cargo.toml" {
+    .map(|(path, src)| {
+        let mut content = fs::read_to_string(src).unwrap();
+        if path == "Cargo.toml" || path == "macros/Cargo.toml" {
             let mut manifest: toml::Value = toml::from_str(&content).unwrap();
-            let workspace: toml::Value =
-                toml::from_str(include_str!("../../../Cargo.toml")).unwrap();
             for key in ["edition", "version", "license", "rust-version"] {
                 manifest["package"][key] = workspace["workspace"]["package"][key].clone();
+            }
+            if path == "Cargo.toml" {
+                manifest["dependencies"]["qsuite-strategy-sdk-macros"]["path"] =
+                    toml::Value::String("macros".into());
             }
             content = toml::to_string(&manifest).unwrap();
         }
@@ -643,6 +651,10 @@ fn remaining_routes() {
         ("strategy build a 3", "GET /strategies/a/builds/3"),
         (
             "backtest list --segment 2",
+            "GET /studies/s/backtests/experiments?segment_seq=2",
+        ),
+        (
+            "backtest list --segment 2 --expand-phases",
             "GET /studies/s/backtests?segment_seq=2",
         ),
         (
@@ -1335,15 +1347,15 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     m.run(
         "backtest report 99 --study s",
         vec![(
-            "GET /studies/s/backtests/99/summary",
-            json!({"id":99,"metrics":{"cagr":0.1,"sharpe":1.2}}),
+            "GET /studies/s/backtests/resolve/99",
+            json!({"kind":"single","summary":{"id":"99","metrics":{"cagr":0.1,"sharpe":1.2}}}),
         )],
     );
     m.run(
         "backtest report grp_1 --study s",
         vec![(
-            "GET /studies/s/backtest-groups/grp_1",
-            json!({"group_id":"grp_1","phases":[]}),
+            "GET /studies/s/backtests/resolve/grp_1",
+            json!({"kind":"group","group_id":"grp_1","summary":{"id":"grp_1"},"phases":[]}),
         )],
     );
     m.run(
@@ -1483,11 +1495,14 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     );
     assert!(!grp_err.as_str().unwrap().is_empty());
 
-    let bad_cmp = m
-        .cli("backtest compare 1 not_an_id --study s")
-        .output()
-        .unwrap();
-    assert!(!bad_cmp.status.success());
+    let (mixed_cmp, _) = m.run(
+        "backtest compare 1 not_an_id --study s",
+        vec![(
+            "GET /studies/s/backtests/compare-targets?targets=1%2Cnot_an_id",
+            json!({"baseline_id":"1","rows":[],"warnings":[]}),
+        )],
+    );
+    assert_eq!(mixed_cmp["baseline_id"], "1");
 
     let (inc_err, _) = m.execute(
         m.cli("backtest compare grp_inc --study s"),
@@ -1505,4 +1520,355 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
 
     let bad_zero = m.cli("backtest compare 1 0 --study s").output().unwrap();
     assert!(!bad_zero.status.success());
+}
+
+#[test]
+fn strategy_check_offline_validates_params_slots_and_phase_isolation() {
+    let m = Mock::new();
+    m.run("init", vec![("GET /strategy-sdk", sdk())]);
+    let cache_home = m.path("cache");
+    let run_check = |dir: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_qsuite"))
+            .current_dir(m.dir.path())
+            .env("HOME", m.dir.path())
+            .env("XDG_CACHE_HOME", &cache_home)
+            .env_remove("QSUITE_URL")
+            .env_remove("QSUITE_TOKEN")
+            .args(["--json", "strategy", "check", dir.to_str().unwrap()])
+            .output()
+            .unwrap()
+    };
+
+    // 1. Valid ABI v4 strategy with #[derive(StrategyParams)] succeeds offline with MockContext smoke.
+    let valid = m.path("strategies/valid");
+    fs::create_dir_all(&valid).unwrap();
+    fs::write(
+        valid.join("strategy.toml"),
+        "name = \"valid_v4\"\nsource = \"strategy.rs\"\ndescription = \"ok\"\n\n[[factor_slots]]\nslot = \"signal\"\nrequired = true\ndescription = \"alpha\"\n",
+    )
+    .unwrap();
+    fs::write(
+        valid.join("strategy.rs"),
+        r#"use qsuite_strategy_sdk::*;
+
+#[derive(StrategyParams)]
+struct Params {
+    #[param(default = 3, range = 1..=10, desc = "top k")]
+    top_k: usize,
+}
+
+#[derive(Default)]
+struct Demo { params: Params }
+
+impl Strategy for Demo {
+    type Params = Params;
+    fn metadata(&self) -> StrategyMeta {
+        StrategyMeta { name: "valid_v4".into(), version: "1.0.0".into(), description: "ok".into() }
+    }
+    fn init(&mut self, _ctx: &mut InitContext<'_>, params: Self::Params) -> StrategyResult<()> {
+        self.params = params;
+        Ok(())
+    }
+    fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+        let _ = ctx.factors("signal");
+        let _ = self.params.top_k;
+        Ok(())
+    }
+}
+export_strategy!(Demo);
+"#,
+    )
+    .unwrap();
+    let out = run_check(&valid);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["param_specs"][0]["key"], "top_k");
+    assert_eq!(v["param_specs"][0]["range"], "1..=10");
+
+    // 2. Hand-written [[param_specs]] in strategy.toml is rejected.
+    let bad_toml = m.path("strategies/bad_toml");
+    fs::create_dir_all(&bad_toml).unwrap();
+    fs::write(
+        bad_toml.join("strategy.toml"),
+        "name = \"bad\"\nsource = \"strategy.rs\"\n\n[[param_specs]]\nkey = \"top_k\"\ndefault_value = \"3\"\n",
+    )
+    .unwrap();
+    fs::write(
+        bad_toml.join("strategy.rs"),
+        fs::read_to_string(valid.join("strategy.rs")).unwrap(),
+    )
+    .unwrap();
+    let out = run_check(&bad_toml);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("param_specs"), "{text}");
+
+    // 3. Undeclared factor slot queried at runtime fails slot consistency check.
+    let bad_slot = m.path("strategies/bad_slot");
+    fs::create_dir_all(&bad_slot).unwrap();
+    fs::write(
+        bad_slot.join("strategy.toml"),
+        "name = \"bad_slot\"\nsource = \"strategy.rs\"\n",
+    )
+    .unwrap();
+    fs::write(
+        bad_slot.join("strategy.rs"),
+        fs::read_to_string(valid.join("strategy.rs")).unwrap(),
+    )
+    .unwrap();
+    let out = run_check(&bad_slot);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("signal"), "{text}");
+
+    // 4. Reading bar.close inside on_before_trading fails at compile time.
+    let bad_phase = m.path("strategies/bad_phase");
+    fs::create_dir_all(&bad_phase).unwrap();
+    fs::write(
+        bad_phase.join("strategy.toml"),
+        "name = \"bad_phase\"\nsource = \"strategy.rs\"\n",
+    )
+    .unwrap();
+    fs::write(
+        bad_phase.join("strategy.rs"),
+        r#"use qsuite_strategy_sdk::*;
+#[derive(Default)]
+struct Bad;
+impl Strategy for Bad {
+    type Params = NoParams;
+    fn metadata(&self) -> StrategyMeta {
+        StrategyMeta { name: "bad_phase".into(), version: "1.0.0".into(), description: "".into() }
+    }
+    fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+        if let Some(bar) = ctx.bar(Symbol::from_str("600000.SH")) {
+            let _ = bar.close;
+        }
+        Ok(())
+    }
+}
+export_strategy!(Bad);
+"#,
+    )
+    .unwrap();
+    let out = run_check(&bad_phase);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("close"), "{text}");
+}
+
+#[test]
+fn experiment_assets_and_leaderboard_routes() {
+    let m = Mock::new();
+    m.run(
+        "backtest list --study s --tag r18 --tag base --sort sharpe --include-archived --strategy strat_a --factor alpha",
+        vec![(
+            "GET /studies/s/backtests/experiments?factor=alpha&include_archived=true&sort=sharpe&strategy=strat_a&tag=r18%2Cbase",
+            json!({"items":[],"total":0}),
+        )],
+    );
+    m.run(
+        "backtest report r18c_group --study s",
+        vec![(
+            "GET /studies/s/backtests/resolve/r18c_group",
+            json!({"kind":"group","group_id":"abc","name":"r18c_group","summary":{"id":"abc","name":"r18c_group","strategy_name":"st","tags":[],"phases_completed":1,"phases_expected":1,"cagr":{},"sharpe":{},"max_drawdown":{},"calmar":{},"turnover":{}},"phases":[]}),
+        )],
+    );
+    m.run(
+        "backtest compare r18c_group solo_best --study s --baseline r18c_group --sort sharpe",
+        vec![(
+            "GET /studies/s/backtests/compare-targets?baseline=r18c_group&sort=sharpe&targets=r18c_group%2Csolo_best",
+            json!({"baseline_id":"abc","rows":[],"warnings":[]}),
+        )],
+    );
+
+    let (_, bodies) = m.run(
+        "backtest tag r18c_group --study s --add winner --remove wip --note kept",
+        vec![(
+            "PATCH /studies/s/backtests/targets/r18c_group/meta",
+            json!({"kind":"group"}),
+        )],
+    );
+    assert_eq!(bodies[0]["add_tags"], json!(["winner"]));
+    assert_eq!(bodies[0]["remove_tags"], json!(["wip"]));
+    assert_eq!(bodies[0]["note"], "kept");
+
+    let (_, bodies) = m.run(
+        "backtest archive r18c_group --study s",
+        vec![(
+            "PATCH /studies/s/backtests/targets/r18c_group/meta",
+            json!({"kind":"group"}),
+        )],
+    );
+    assert_eq!(bodies[0]["archived"], true);
+
+    let (_, bodies) = m.run(
+        "combine tag 7 --study s --add cand",
+        vec![("PATCH /studies/s/combine-runs/7/meta", json!({"id":7}))],
+    );
+    assert_eq!(bodies[0]["add_tags"], json!(["cand"]));
+
+    let (_, bodies) = m.run(
+        "combine archive 7 --study s",
+        vec![("PATCH /studies/s/combine-runs/7/meta", json!({"id":7}))],
+    );
+    assert_eq!(bodies[0]["archived"], true);
+
+    let (_, bodies) = m.run(
+        "factor-set tag 9 --study s --add clean",
+        vec![("PATCH /studies/s/factor-sets/9/meta", json!({"id":9}))],
+    );
+    assert_eq!(bodies[0]["add_tags"], json!(["clean"]));
+
+    let (_, bodies) = m.run(
+        "factor-set archive 9 --study s",
+        vec![("PATCH /studies/s/factor-sets/9/meta", json!({"id":9}))],
+    );
+    assert_eq!(bodies[0]["archived"], true);
+
+    let (_, bodies) = m.run(
+        "factor-set unarchive 9 --study s",
+        vec![("PATCH /studies/s/factor-sets/9/meta", json!({"id":9}))],
+    );
+    assert_eq!(bodies[0]["archived"], false);
+
+    let (_, bodies) = m.run(
+        "backtest unarchive r18c_group --study s",
+        vec![(
+            "PATCH /studies/s/backtests/targets/r18c_group/meta",
+            json!({"kind":"group"}),
+        )],
+    );
+    assert_eq!(bodies[0]["archived"], false);
+
+    let (_, bodies) = m.run(
+        "combine unarchive 7 --study s",
+        vec![("PATCH /studies/s/combine-runs/7/meta", json!({"id":7}))],
+    );
+    assert_eq!(bodies[0]["archived"], false);
+
+    let (_, bodies) = m.run(
+        "combine run --factor-set 1 --study s --tag r19 --note combo_note --no-wait",
+        vec![("POST /studies/s/combine-runs", json!({"id":11}))],
+    );
+    assert_eq!(bodies[0]["tags"], json!(["r19"]));
+    assert_eq!(bodies[0]["description"], "combo_note");
+
+    let (_, bodies) = m.run(
+        "factor-set create --study s --name fs_t --tag clean --note fs_note --factors 1,2",
+        vec![("POST /studies/s/factor-sets", json!({"id":12}))],
+    );
+    assert_eq!(bodies[0]["tags"], json!(["clean"]));
+    assert_eq!(bodies[0]["description"], "fs_note");
+
+    // Non-JSON human table output paths in main.rs
+    let serve_once = |expected_path: &'static str, body: String| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains(expected_path), "{line}");
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        (format!("http://{addr}"), handle)
+    };
+    for (path, body, args, expect) in [
+        (
+            "/api/studies/s/backtests/experiments",
+            json!({"items":[],"total":0}).to_string(),
+            vec!["backtest", "list", "--study", "s"],
+            "No experiments found.",
+        ),
+        (
+            "/api/studies/s/backtests/resolve/solo",
+            json!({"kind":"single","run":{"id":1,"name":"solo","start_date":"2024-01-02","end_date":"2024-12-31","metrics":{}},"summary":{"kind":"single","id":"1","run_id":1,"name":"solo","strategy_name":"st","segment_seq":1,"start_date":"2024-01-02","end_date":"2024-12-31","tags":[],"phases_completed":1,"phases_expected":1,"cagr":{},"sharpe":{},"max_drawdown":{},"calmar":{},"turnover":{}}}).to_string(),
+            vec!["backtest", "report", "solo", "--study", "s"],
+            "solo",
+        ),
+        (
+            "/api/studies/s/backtests/compare-targets",
+            json!({"baseline_id":"1","baseline_name":"a","rows":[],"warnings":[]}).to_string(),
+            vec!["backtest", "compare", "a", "b", "--study", "s"],
+            "baseline: a",
+        ),
+    ] {
+        let (url, srv) = serve_once(path, body);
+        let out = Command::new(env!("CARGO_BIN_EXE_qsuite"))
+            .current_dir(m.dir.path())
+            .env("HOME", m.dir.path())
+            .args(["--url", &url, "--token", "secret"])
+            .args(&args)
+            .output()
+            .unwrap();
+        srv.join().unwrap();
+        assert!(out.status.success(), "args={args:?} stderr={}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(expect), "{text}");
+    }
+
+    // Cover backtest show by name (single -> detail, group -> resolved), compare --targets & errors, tag error
+    let (_, _) = m.run(
+        "backtest show solo_one --study s",
+        vec![
+            (
+                "GET /studies/s/backtests/resolve/solo_one",
+                json!({"kind":"single","run":{"id":42}}),
+            ),
+            ("GET /studies/s/backtests/42", json!({"summary":{"id":42}})),
+        ],
+    );
+    m.run(
+        "backtest show grp_name --study s",
+        vec![(
+            "GET /studies/s/backtests/resolve/grp_name",
+            json!({"kind":"group","group_id":"abc"}),
+        )],
+    );
+    m.run(
+        "backtest compare --targets a,b --study s",
+        vec![(
+            "GET /studies/s/backtests/compare-targets?targets=a%2Cb",
+            json!({"baseline_id":"a","rows":[],"warnings":[]}),
+        )],
+    );
+    let (e, _) = m.execute(
+        m.cli("backtest tag solo --study s"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(e.as_str().unwrap().contains("--add"), "{e}");
+    let (e, _) = m.execute(
+        m.cli("backtest compare 42 --study s"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(e.as_str().unwrap().contains("at least 2"), "{e}");
+    let (e, _) = m.execute(
+        m.cli("backtest compare 1 2 --sort sharpe --legacy-array --study s"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(e.as_str().unwrap().contains("legacy-array"), "{e}");
+    let (e, _) = m.execute(
+        m.cli("backtest compare a b --legacy-array --study s"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(e.as_str().unwrap().contains("legacy-array"), "{e}");
 }

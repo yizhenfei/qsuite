@@ -849,6 +849,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(Command::InspectStrategy { strategy, .. }) = args.command {
         let p = qsuite_plugin_loader::inspect_plugin(&strategy)?;
         let m = p.metadata;
+        let param_specs: Vec<serde_json::Value> = p
+            .param_specs
+            .into_iter()
+            .map(|s| {
+                let mut obj = serde_json::json!({
+                    "key": s.key,
+                    "default_value": s.default_value,
+                    "description": s.description,
+                });
+                if let Some(vt) = s.value_type {
+                    obj["value_type"] = serde_json::json!(vt);
+                }
+                if let Some(r) = s.range {
+                    obj["range"] = serde_json::json!(r);
+                }
+                if let Some(c) = s.choices {
+                    obj["choices"] = serde_json::json!(c);
+                }
+                obj
+            })
+            .collect();
         println!(
             "{}",
             serde_json::json!({
@@ -858,7 +879,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "layout_hash": p.layout_hash,
                 "metadata": {
                     "name": m.name, "version": m.version, "description": m.description
-                }
+                },
+                "param_specs": param_specs
             })
         );
         return Ok(());

@@ -12,3 +12,10 @@ dependencies = [
 [[package]]
 name = "qsuite-strategy-sdk"
 version = "0.1.0"
+dependencies = [
+ "qsuite-strategy-sdk-macros",
+]
+
+[[package]]
+name = "qsuite-strategy-sdk-macros"
+version = "0.1.0"

@@ -437,6 +437,8 @@ export interface StudyFactorSetRecord {
   mean_fitness: number | null;
   mean_turnover: number | null;
   mean_autocorr: number | null;
+  tags?: string[];
+  archived_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -471,6 +473,7 @@ export interface CreateStudyCombineRunInput {
   factor_set_id?: number | null;
   target_name: string | null;
   description: string | null;
+  tags?: string[];
   base_factor_id: number | null;
   input_factor_ids: number[] | null;
   combine_config: CombineConfig;
@@ -490,6 +493,7 @@ export interface StudyCombineRunRecord extends CreateStudyCombineRunInput {
   result_factor_name: string | null;
   error_message: string | null;
   consecutive_failures: number;
+  archived_at?: string | null;
   created_at: string;
   started_at: string | null;
   updated_at: string;
@@ -1590,6 +1594,9 @@ export interface StrategyParamSpec {
   key: string;
   default_value: string;
   description: string;
+  value_type?: string | null;
+  range?: string | null;
+  choices?: string[] | null;
 }
 
 export interface CompilerDiagnostic {
@@ -1910,6 +1917,13 @@ export interface BacktestRunSummary {
   study_id: number | null;
   segment_seq: number | null;
   source_run_id?: number | null;
+  phase_group_id?: string | null;
+  phase_offset?: number | null;
+  phase_count?: number | null;
+  group_name?: string | null;
+  tags?: string[];
+  note?: string | null;
+  archived_at?: string | null;
   name: string | null;
   strategy_id: number | null;
   strategy_build_id: number | null;

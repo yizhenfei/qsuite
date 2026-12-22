@@ -1,7 +1,6 @@
 use jq_strategy_common::{held, history, metadata, open_bar, open_equity, whole};
 use qsuite_strategy_sdk::{
-    OrderType, Qty, Strategy, StrategyContext, StrategyContextExt, StrategyMeta, StrategyResult,
-    Symbol,
+    OrderType, Qty, Strategy, StrategyContextExt, StrategyMeta, StrategyResult, Symbol,
 };
 
 #[derive(Default)]
@@ -12,11 +11,16 @@ struct MovingAverageCross {
 }
 
 impl Strategy for MovingAverageCross {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("双均线交叉_沪深300ETF_5_20", "20_36bc3cfe")
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let symbol = Symbol::from_str("510300.SH");
         let rows = history(ctx, symbol, 21);
         if rows.len() != 21 || rows.iter().any(|bar| bar.close.is_none()) {

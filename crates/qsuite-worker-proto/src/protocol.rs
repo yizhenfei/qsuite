@@ -1090,6 +1090,8 @@ pub enum CompileStrategyOutcome {
         meta_name: String,
         meta_version: String,
         meta_description: String,
+        #[serde(default)]
+        param_specs: Vec<qsuite_factor_types::backtest::StrategyParamSpec>,
         diagnostics: Vec<CompilerDiagnostic>,
         compiler_output: String,
         duration_ms: u64,

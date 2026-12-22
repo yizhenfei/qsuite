@@ -5804,6 +5804,7 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
             manifest_id: "m1".into(),
             offset: off,
             count: 2,
+            group_name: None,
         }),
         ..Default::default()
     };
@@ -5980,4 +5981,280 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
         StatusCode::BAD_REQUEST,
     )
     .await;
+}
+
+#[tokio::test]
+async fn experiment_assets_leaderboard_resolve_compare_and_meta_http() {
+    let (_dir, m, r) = fixture(None);
+    let created = api(
+        &r,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name": "exp_http",
+            "universe": "000300.SH",
+            "benchmark": "000300.SH",
+            "min_list_days": 60,
+            "neutralize": "market",
+            "exec_price": "open",
+            "segments": [{"name": "S1", "start_date": "2024-01-02", "end_date": "2024-12-31"}],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1},
+                {"phase_kind": "factor_combine", "segment_seq": 1},
+                {"phase_kind": "strategy_backtest", "segment_seq": 1}
+            ]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let sid = created["id"].as_i64().unwrap();
+    let gid = "11223344556677889900aabbccddeeff";
+    let (f1, f2, combo_task_id, fset_id) = m
+        .db_pool()
+        .write_tx(|tx| -> Result<(i64, i64, i64, i64), qsuite_jobs::JobsError> {
+            tx.execute(
+                "INSERT INTO strategies(id,name,description,source_code,created_at,updated_at) VALUES(1,'st_a','','code','2026-01-01','2026-01-01')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO strategy_builds(id,strategy_id,build_seq,source_code,source_sha256,meta_name,meta_version,meta_description,compile_duration_ms,created_at) VALUES(1,1,1,'code','sha','st_a','1.0','',1,'2026-01-01')",
+                [],
+            )?;
+            let metrics = |cagr: f64, sharpe: f64, mdd: f64, calmar: f64| {
+                format!(
+                    r#"{{"trading_days":10,"start_date":"2024-01-02","end_date":"2024-12-31","initial_cash":"1000000","final_equity":"1200000","total_return":{cagr},"annualized_return":{cagr},"benchmark_total_return":null,"benchmark_annualized_return":null,"excess_return":null,"annualized_excess_return":null,"annualized_volatility":null,"sharpe_ratio":{sharpe},"sortino_ratio":null,"max_drawdown":{mdd},"max_drawdown_peak_date":null,"max_drawdown_trough_date":null,"max_drawdown_recovery_date":null,"max_drawdown_days":0,"calmar_ratio":{calmar},"information_ratio":null,"daily_win_rate":0.5,"total_fills":2,"closed_trades":1,"trade_win_rate":null,"profit_loss_ratio":null,"avg_daily_turnover":0.0,"annualized_turnover":0.5,"total_commission":"0","total_stamp_duty":"0","total_dividend_tax":"0","total_transfer_fee":"0","total_slippage_cost":"0","reject_stats":{{"not_listed_or_delisted":0,"suspended":0,"invalid_lot_size":0,"insufficient_sellable_qty":0,"insufficient_cash":0,"limit_up_blocked":0,"limit_down_blocked":0,"price_out_of_limit":0,"zero_volume":0,"invalid_phase":0,"total_rejected":0,"partial_fill_count":0}},"yearly":[]}}"#
+                )
+            };
+            for (id, name, g, off, cnt, gname, mjson) in [
+                (101_i64, "grp-p00", Some(gid), Some(0_i32), Some(2_i32), Some("grp"), metrics(0.20, 1.5, 0.10, 2.0)),
+                (102_i64, "grp-p01", Some(gid), Some(1_i32), Some(2_i32), Some("grp"), metrics(0.30, 2.5, 0.12, 2.5)),
+                (103_i64, "solo_one", None, None, None, None, metrics(0.40, 3.0, 0.06, 6.6)),
+            ] {
+                tx.execute(
+                    "INSERT INTO backtest_runs(id,name,strategy_name,strategy_version,strategy_description,plugin_sha256,start_date,end_date,data_latest_date,initial_cash,final_equity,config_json,params_json,metrics_json,created_at,study_id,segment_seq,strategy_id,strategy_build_id,factor_bindings_json,phase_group_id,phase_offset,phase_count,group_name)
+                     VALUES(?1,?2,'st_a','1.0','','plug','2024-01-02','2024-12-31','2024-12-31','1000000','1200000','{}','{}',?3,'2026-01-01',?4,1,1,1,'[{\"slot\":\"signal\",\"factor_id\":1,\"factor_name\":\"alpha\"}]',?5,?6,?7,?8)",
+                    params![id, name, mjson, sid, g, off, cnt, gname],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO factors(name,description,expr_toml,expr_hash,kind,source,created_at,updated_at) VALUES('f1','','','h1','expr','manual','2026-01-01','2026-01-01'),('f2','','','h2','expr','manual','2026-01-01','2026-01-01')",
+                [],
+            )?;
+            let f2 = tx.last_insert_rowid();
+            let f1 = f2 - 1;
+            tx.execute(
+                "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES(?1,?2,'evaluated','manual','2026-01-01','2026-01-01'),(?1,?3,'evaluated','manual','2026-01-01','2026-01-01')",
+                params![sid, f1, f2],
+            )?;
+            tx.execute(
+                "INSERT INTO study_factor_sets(study_id,name,description,tags_json,source_kind,spec_json,created_at,updated_at) VALUES(?1,'fs_http','note','[\"clean\"]','manual','{}','2026-01-01','2026-01-01')",
+                [sid],
+            )?;
+            let fset_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at) VALUES('combine','cmb_http',?1,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                [sid],
+            )?;
+            let tid = tx.last_insert_rowid();
+            let cfg_json = r#"{"window_mode":"rolling","train_window":242,"valid_window":60,"retrain_every":20,"embargo_days":null,"label_horizon":5,"label_mode":"cs_rank","preprocess":"cs_rank","lgbm":{"objective":"regression","num_boost_round":150,"early_stopping_rounds":20,"learning_rate":0.05,"num_leaves":15,"max_depth":4,"min_data_in_leaf":100,"feature_fraction":0.7,"bagging_fraction":0.8,"bagging_freq":1,"lambda_l1":1.0,"lambda_l2":5.0,"seed":42,"num_threads":4}}"#;
+            tx.execute(
+                "INSERT INTO study_combine_runs(task_id,study_id,segment_seq,target_name,description,tags_json,input_factor_ids_json,combine_config_json) VALUES(?1,?2,1,'cmb_http','d','[\"r18\"]',?3,?4)",
+                params![tid, sid, format!("[{f1},{f2}]"), cfg_json],
+            )?;
+            Ok((f1, f2, tid, fset_id))
+        })
+        .unwrap();
+    let _ = (f1, f2);
+
+    // Experiments list with sorting & filters
+    for sort in ["created", "sharpe", "calmar", "cagr", "maxdd"] {
+        let page = get(
+            &r,
+            &format!(
+                "/api/studies/{sid}/backtests/experiments?sort={sort}&strategy=st_a&factor=alpha"
+            ),
+        )
+        .await;
+        assert_eq!(page["total"], 2);
+    }
+    // Expanded flat list with filters
+    for sort in ["created", "sharpe", "calmar", "cagr", "maxdd"] {
+        let flat = get(
+            &r,
+            &format!("/api/studies/{sid}/backtests?sort={sort}&strategy=st_a&factor=alpha&q=grp"),
+        )
+        .await;
+        assert_eq!(flat["total"], 2);
+    }
+    // Resolve single, group, hex prefix, 404
+    assert_eq!(
+        get(
+            &r,
+            &format!("/api/studies/{sid}/backtests/resolve/solo_one")
+        )
+        .await["kind"],
+        "single"
+    );
+    assert_eq!(
+        get(
+            &r,
+            &format!("/api/studies/{sid}/backtests/resolve/g:{}", &gid[..10])
+        )
+        .await["kind"],
+        "group"
+    );
+    api(
+        &r,
+        Method::GET,
+        &format!("/api/studies/{sid}/backtests/resolve/nonexistent"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    // Compare targets valid + invalid (<2 targets)
+    let cmp = get(
+        &r,
+        &format!("/api/studies/{sid}/backtests/compare-targets?targets=grp,solo_one&baseline=grp&sort=sharpe"),
+    )
+    .await;
+    assert_eq!(cmp["rows"].as_array().unwrap().len(), 2);
+    api(
+        &r,
+        Method::GET,
+        &format!("/api/studies/{sid}/backtests/compare-targets?targets=grp"),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    // Duplicate target -> 400
+    api(
+        &r,
+        Method::GET,
+        &format!("/api/studies/{sid}/backtests/compare-targets?targets=grp,grp"),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    // Default baseline + all sort fields
+    for sort in ["created", "calmar", "cagr", "maxdd"] {
+        let c = get(
+            &r,
+            &format!(
+                "/api/studies/{sid}/backtests/compare-targets?targets=grp,solo_one&sort={sort}"
+            ),
+        )
+        .await;
+        assert_eq!(c["rows"].as_array().unwrap().len(), 2);
+    }
+    // Config/date/segment mismatch warnings in compare-targets
+    m.db_pool()
+        .write_tx(|tx| -> Result<(), qsuite_jobs::JobsError> {
+            tx.execute(
+                "UPDATE backtest_runs SET end_date='2024-11-30', config_json='{\"slippage_bps\":5}' WHERE id=103",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let warned = get(
+        &r,
+        &format!("/api/studies/{sid}/backtests/compare-targets?targets=grp,solo_one&baseline=grp"),
+    )
+    .await;
+    assert!(
+        warned["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("date range"))
+    );
+
+    // Backtest meta PATCH on group & single + tag/archived filters
+    api(
+        &r,
+        Method::PATCH,
+        &format!("/api/studies/{sid}/backtests/targets/grp/meta"),
+        Some(json!({"add_tags":["best"],"note":"kept","archived":true})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        get(&r, &format!("/api/studies/{sid}/backtests/experiments")).await["total"],
+        1
+    );
+    assert_eq!(
+        get(
+            &r,
+            &format!("/api/studies/{sid}/backtests/experiments?include_archived=true&tag=best")
+        )
+        .await["total"],
+        1
+    );
+    api(
+        &r,
+        Method::PATCH,
+        &format!("/api/studies/{sid}/backtests/targets/solo_one/meta"),
+        Some(json!({"add_tags":["solo"],"note":"s_note","archived":false})),
+        StatusCode::OK,
+    )
+    .await;
+
+    // Combine meta PATCH + list with status=ended, tag, include_archived
+    api(
+        &r,
+        Method::PATCH,
+        &format!("/api/studies/{sid}/combine-runs/{combo_task_id}/meta"),
+        Some(json!({"add_tags":["cand"],"archived":true,"note":"c_note"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        get(&r, &format!("/api/studies/{sid}/combine-runs?status=ended"))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        get(
+            &r,
+            &format!("/api/studies/{sid}/combine-runs?status=ended&tag=cand&include_archived=true")
+        )
+        .await
+        .as_array()
+        .unwrap()
+        .len(),
+        1
+    );
+
+    // Factor-set meta PATCH + list with tag, include_archived
+    api(
+        &r,
+        Method::PATCH,
+        &format!("/api/studies/{sid}/factor-sets/{fset_id}/meta"),
+        Some(json!({"add_tags":["old"],"archived":true,"note":"fs_note"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        get(&r, &format!("/api/studies/{sid}/factor-sets"))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        get(
+            &r,
+            &format!("/api/studies/{sid}/factor-sets?tag=old&include_archived=true")
+        )
+        .await
+        .as_array()
+        .unwrap()
+        .len(),
+        1
+    );
 }

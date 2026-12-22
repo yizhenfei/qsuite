@@ -1,12 +1,19 @@
 use qsuite_strategy_sdk::*;
-use std::collections::BTreeMap;
 
-#[derive(Default)]
-struct CustomStrategy {
+#[derive(StrategyParams)]
+struct Params {
+    #[param(default = 20, range = 1..=252, desc = "调仓间隔交易日数")]
     rebalance_days: usize,
 }
 
+#[derive(Default)]
+struct CustomStrategy {
+    params: Params,
+}
+
 impl Strategy for CustomStrategy {
+    type Params = Params;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "空白策略最小骨架".into(),
@@ -16,25 +23,16 @@ impl Strategy for CustomStrategy {
         }
     }
 
-    fn init(
-        &mut self,
-        _ctx: &mut dyn StrategyContext,
-        params: &BTreeMap<String, String>,
-    ) -> StrategyResult<()> {
-        self.rebalance_days = params
-            .get("rebalance_days")
-            .map(String::as_str)
-            .unwrap_or("20")
-            .parse()
-            .map_err(|_| "无效参数 rebalance_days")?;
-        if self.rebalance_days == 0 {
-            return Err("调仓参数超出范围".into());
-        }
+    fn init(&mut self, _ctx: &mut InitContext<'_>, params: Self::Params) -> StrategyResult<()> {
+        self.params = params;
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        if !ctx.trade_day_index().is_multiple_of(self.rebalance_days) {
+    fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+        if !ctx
+            .trade_day_index()
+            .is_multiple_of(self.params.rebalance_days)
+        {
             return Ok(());
         }
         ctx.log(LogLevel::Debug, "调仓日");

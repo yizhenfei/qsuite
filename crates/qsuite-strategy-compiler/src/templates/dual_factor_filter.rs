@@ -1,15 +1,24 @@
 use qsuite_strategy_sdk::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-#[derive(Default)]
-struct CustomStrategy {
+#[derive(StrategyParams)]
+struct Params {
+    #[param(default = 15, range = 1..=500, desc = "目标持仓标的数")]
     top_k: usize,
+    #[param(default = 50, range = 1..=100, desc = "filter 槽位保留前百分比（1..=100）")]
     keep_top_pct: usize,
+    #[param(default = 10, range = 1..=252, desc = "调仓间隔交易日数")]
     rebalance_days: usize,
+    #[param(default = 9500, range = 0..=10000, desc = "总目标仓位上限（万分比）")]
     max_total_weight_bps: i32,
 }
 
-fn eligible(ctx: &dyn StrategyContext, symbol: Symbol) -> bool {
+#[derive(Default)]
+struct CustomStrategy {
+    params: Params,
+}
+
+fn eligible(ctx: &BeforeTradingContext<'_>, symbol: Symbol) -> bool {
     let Some(info) = ctx.security_info(symbol) else {
         return false;
     };
@@ -17,8 +26,8 @@ fn eligible(ctx: &dyn StrategyContext, symbol: Symbol) -> bool {
         return false;
     };
     (info.delist_date.is_none() || info.delist_date > ctx.current_date())
-        && bar.trade_status != TradeStatus::Suspended
-        && bar.risk_status == RiskStatus::Normal
+        && bar.trade_status() != TradeStatus::Suspended
+        && bar.risk_status() == RiskStatus::Normal
 }
 
 fn ranked(rows: &[FactorView]) -> Vec<Symbol> {
@@ -28,59 +37,27 @@ fn ranked(rows: &[FactorView]) -> Vec<Symbol> {
 }
 
 impl Strategy for CustomStrategy {
+    type Params = Params;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
- name: "双槽位过滤选股调仓".into(),
- version: "1.0.0".into(),
- description: "盘前按前一交易日的 filter 排名筛选，再按 alpha 排名等权调仓。".into(),
-}
+            name: "双槽位过滤选股调仓".into(),
+            version: "1.0.0".into(),
+            description: "盘前按前一交易日的 filter 排名筛选，再按 alpha 排名等权调仓。".into(),
+        }
     }
 
-    fn init(
-        &mut self,
-        _ctx: &mut dyn StrategyContext,
-        params: &BTreeMap<String, String>,
-    ) -> StrategyResult<()> {
-        self.top_k = params
-            .get("top_k")
-            .map(String::as_str)
-            .unwrap_or("15")
-            .parse()
-            .map_err(|_| "无效参数 top_k")?;
-        self.keep_top_pct = params
-            .get("keep_top_pct")
-            .map(String::as_str)
-            .unwrap_or("50")
-            .parse()
-            .map_err(|_| "无效参数 keep_top_pct")?;
-        self.rebalance_days = params
-            .get("rebalance_days")
-            .map(String::as_str)
-            .unwrap_or("10")
-            .parse()
-            .map_err(|_| "无效参数 rebalance_days")?;
-        self.max_total_weight_bps = params
-            .get("max_total_weight_bps")
-            .map(String::as_str)
-            .unwrap_or("9500")
-            .parse()
-            .map_err(|_| "无效参数 max_total_weight_bps")?;
-        if self.rebalance_days == 0
-            || self.top_k == 0
-            || !(0..=10000).contains(&self.max_total_weight_bps)
-            || !(1..=100).contains(&self.keep_top_pct)
-        {
-            return Err("调仓参数超出范围".into());
-        }
+    fn init(&mut self, _ctx: &mut InitContext<'_>, params: Self::Params) -> StrategyResult<()> {
+        self.params = params;
         Ok(())
     }
 
-    fn on_before_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
         // 沿用第 0、N、2N 日收盘信号，次日权益入账后再确定委托股数。
         let Some(signal_day) = ctx.trade_day_index().checked_sub(1) else {
             return Ok(());
         };
-        if !signal_day.is_multiple_of(self.rebalance_days) {
+        if !signal_day.is_multiple_of(self.params.rebalance_days) {
             return Ok(());
         }
         let held: BTreeSet<_> = ctx
@@ -94,19 +71,19 @@ impl Strategy for CustomStrategy {
         let allowed: BTreeSet<_> = filters
             .into_iter()
             .enumerate()
-            .take_while(|(rank, _)| rank * 100 < len * self.keep_top_pct)
+            .take_while(|(rank, _)| rank * 100 < len * self.params.keep_top_pct)
             .map(|(_, s)| s)
             .collect();
         let selected: BTreeSet<_> = ranked(ctx.factors("alpha"))
             .into_iter()
             .filter(|s| allowed.contains(s) && eligible(ctx, *s))
-            .take(self.top_k)
+            .take(self.params.top_k)
             .collect();
         for &sym in held.difference(&selected) {
             ctx.order_target_qty(sym, Qty::ZERO, OrderType::Market)?;
         }
         if !selected.is_empty() {
-            let per_weight_bps = self.max_total_weight_bps / selected.len() as i32;
+            let per_weight_bps = self.params.max_total_weight_bps / selected.len() as i32;
             for sym in selected {
                 ctx.order_target_weight_bps(sym, per_weight_bps, OrderType::Market)?;
             }

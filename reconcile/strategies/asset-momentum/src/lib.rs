@@ -55,11 +55,16 @@ fn listed_quote(ctx: &dyn StrategyContext, symbol: Symbol) -> Option<BarView> {
 }
 
 impl Strategy for AssetMomentum {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("大类资产动量轮动ETF-v1", "12_a10791da")
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         if !ctx.is_week_start() {
             return Ok(());
         }

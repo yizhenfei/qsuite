@@ -135,40 +135,49 @@ fn emit_error(json_mode: bool, err: &CliError) -> ! {
     std::process::exit(err.exit_code);
 }
 
-fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool)> {
+fn run(cli: Cli) -> Result<(String, bool)> {
     let c = Client::new(
-        cli.options
-            .load(matches!(cli.command, Command::Init { .. }))?,
+        cli.options.load(matches!(
+            cli.command,
+            Command::Init { .. } | Command::Strategy(strategy::Strategy::Check { .. })
+        ))?,
         cli.poll_ms,
         cli.wait_timeout_secs,
     );
-    let compare_table = matches!(
-        &cli.command,
-        Command::Backtest(backtest::Backtest::Compare {
-            targets,
-            baseline: None,
-            sort: None,
-        }) if targets.len() == 2 && targets.iter().all(|t| t.parse::<i64>().is_ok())
-    );
-    let multi_compare_table = matches!(
-        &cli.command,
-        Command::Backtest(backtest::Backtest::Compare {
-            targets,
-            baseline,
-            sort,
-        }) if targets.len() != 2 || baseline.is_some() || sort.is_some() || !targets.iter().all(|t| t.parse::<i64>().is_ok())
-    );
+    enum OutputFormat {
+        Json,
+        Compare,
+        Sweep,
+        Holdout,
+        Experiments,
+        Report,
+        StrategyCheck,
+        PrettyJson,
+    }
+    let json_flag = cli.json;
+    let output_format = if json_flag {
+        OutputFormat::Json
+    } else {
+        match &cli.command {
+            Command::Backtest(backtest::Backtest::Compare { .. }) => OutputFormat::Compare,
+            Command::Backtest(backtest::Backtest::Sweep { .. }) => OutputFormat::Sweep,
+            Command::Backtest(
+                backtest::Backtest::HoldoutList { .. }
+                | backtest::Backtest::Replay { wait: true, .. },
+            ) => OutputFormat::Holdout,
+            Command::Backtest(backtest::Backtest::List {
+                expand_phases: false,
+                ..
+            }) => OutputFormat::Experiments,
+            Command::Backtest(backtest::Backtest::Report { .. }) => OutputFormat::Report,
+            Command::Strategy(strategy::Strategy::Check { .. }) => OutputFormat::StrategyCheck,
+            _ => OutputFormat::PrettyJson,
+        }
+    };
     let sweep_cmd = matches!(
         &cli.command,
         Command::Backtest(backtest::Backtest::Sweep { .. })
     );
-    let holdout_table = matches!(
-        &cli.command,
-        Command::Backtest(
-            backtest::Backtest::HoldoutList { .. } | backtest::Backtest::Replay { wait: true, .. }
-        )
-    );
-    let json_flag = cli.json;
     let v = match cli.command {
         Command::Init { no_sdk, force } => project::init(&c, no_sdk, force),
         Command::Auth(Auth::Whoami) => c.get("auth/me"),
@@ -191,13 +200,26 @@ fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool)> {
         Command::Strategy(x) => x.run(&c),
         Command::Backtest(x) => x.run(&c, json_flag),
     }?;
-    Ok((
-        v,
-        compare_table,
-        multi_compare_table,
-        sweep_cmd,
-        holdout_table,
-    ))
+    let rendered = match output_format {
+        OutputFormat::Json => format!("{v}\n"),
+        OutputFormat::Compare => {
+            if v.get("rows").is_some() {
+                backtest::compare_targets_table(&v)
+            } else if v.get("runs").is_some() {
+                backtest::multi_table(&v)
+            } else {
+                backtest::table(&v)
+            }
+        }
+        OutputFormat::Sweep => backtest::sweep_table(&v),
+        OutputFormat::Holdout => backtest::holdout_pairs_table(&v),
+        OutputFormat::Experiments => backtest::experiments_table(&v),
+        OutputFormat::Report => backtest::report_table(&v),
+        OutputFormat::StrategyCheck => strategy::check_table(&v),
+        OutputFormat::PrettyJson => format!("{v:#}\n"),
+    };
+    let exit_fail = sweep_cmd && v["ok"].as_bool() == Some(false);
+    Ok((rendered, exit_fail))
 }
 
 fn main() {
@@ -222,21 +244,9 @@ fn main() {
     };
     let json_mode = cli.json || json_mode;
     match run(cli) {
-        Ok((v, compare_table, multi_compare_table, sweep_cmd, holdout_table)) => {
-            if json_mode {
-                println!("{v}")
-            } else if compare_table {
-                print!("{}", backtest::table(&v))
-            } else if multi_compare_table {
-                print!("{}", backtest::multi_table(&v))
-            } else if sweep_cmd {
-                print!("{}", backtest::sweep_table(&v))
-            } else if holdout_table {
-                print!("{}", backtest::holdout_pairs_table(&v))
-            } else {
-                println!("{v:#}")
-            }
-            if sweep_cmd && v["ok"].as_bool() == Some(false) {
+        Ok((rendered, exit_fail)) => {
+            print!("{rendered}");
+            if exit_fail {
                 std::process::exit(1);
             }
         }

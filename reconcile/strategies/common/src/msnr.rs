@@ -250,13 +250,14 @@ impl Msnr {
 }
 
 impl Strategy for Msnr {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("MrT_马来西亚SnR_黄金ETF实证", "04_6cd118b3")
     }
 
-    fn init(
+    fn init_raw(
         &mut self,
-        _: &mut dyn StrategyContext,
+        _: &mut qsuite_strategy_sdk::InitContext<'_>,
         params: &BTreeMap<String, String>,
     ) -> StrategyResult<()> {
         if let Some(group) = params.get("group_id") {
@@ -269,7 +270,11 @@ impl Strategy for Msnr {
         Ok(())
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let symbol = Symbol::from_str(ETF);
         let mmf = Symbol::from_str(MMF);
         let amount = held(ctx, symbol);
@@ -403,7 +408,11 @@ impl Strategy for Msnr {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_close(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarCloseContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         if let Some((id, pos)) = self.pending_buy.take()
             && ctx.today_fills().iter().any(|fill| fill.order_id == id)
         {

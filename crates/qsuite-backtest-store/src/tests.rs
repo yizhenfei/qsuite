@@ -484,15 +484,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 12 WHERE namespace = 'backtest' AND version = 11",
+        "UPDATE schema_migrations SET version = 13 WHERE namespace = 'backtest' AND version = 12",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 12,
-            supported: 11
+            found: 13,
+            supported: 12
         })
     ));
 }
@@ -790,7 +790,7 @@ fn migration_v5_to_v6_preserves_timing_and_supports_fractional_crypto() {
 }
 
 #[test]
-fn v10_to_v11_migration_backfills_phase_group_id() {
+fn v11_to_v12_migration_backfills_phase_group_id() {
     let mut conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
@@ -798,7 +798,7 @@ fn v10_to_v11_migration_backfills_phase_group_id() {
     qsuite_storage::sqlite::migrate_with(
         &mut conn,
         "backtest",
-        &BACKTEST_MIGRATIONS[..10],
+        &BACKTEST_MIGRATIONS[..11],
         |tx, m| {
             if m.version == 7 {
                 converge_backtest_tasks_in(tx)?;
@@ -862,4 +862,357 @@ fn legacy_metrics_json_deserializes_to_canonical_fields() {
     assert!(reencoded.get("sharpe_ratio").is_none());
     assert_eq!(reencoded["cagr"], 0.18);
     assert_eq!(reencoded["sharpe"], 1.45);
+}
+
+#[test]
+fn v11_migration_backfills_phase_group_and_supports_resolve_leaderboard_meta() {
+    let root = tempfile::tempdir().unwrap();
+    let db_path = root.path().join("qsuite.db");
+    let group_id = "abcdef0123456789abcdef0123456789";
+    let study_id = 1_i64;
+
+    // Build DB at v10 first, then insert historical phase-sweep runs linked via backtest_tasks.request_json.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+        sqlite::migrate_with(
+            &mut conn,
+            "backtest",
+            &BACKTEST_MIGRATIONS[..10],
+            |tx, migration| -> std::result::Result<(), BacktestStoreError> {
+                if migration.version == 7 {
+                    crate::converge_backtest_tasks_in(tx)?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO strategies(id,name,description,source_code,created_at,updated_at)
+             VALUES(1,'strat_a','','code','2026-01-01','2026-01-01'),
+                   (2,'strat_b','','code','2026-01-01','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO strategy_builds(id,strategy_id,build_seq,source_code,source_sha256,meta_name,meta_version,meta_description,compile_duration_ms,created_at)
+             VALUES(1,1,1,'code','sha1','strat_a','1.0','',1,'2026-01-01'),
+                   (2,2,1,'code','sha2','strat_b','1.0','',1,'2026-01-01')",
+            [],
+        )
+        .unwrap();
+
+        let make_metrics = |cagr: f64, sharpe: f64, maxdd: f64, calmar: f64, cap: f64| {
+            let mut m = result().metrics;
+            m.cagr = Some(cagr);
+            m.sharpe = Some(sharpe);
+            m.max_drawdown = maxdd;
+            m.calmar = Some(calmar);
+            let ha = qsuite_factor_types::backtest::HoldingsAttribution {
+                capacity_wan: Some(Decimal::try_from(cap).unwrap()),
+                ..Default::default()
+            };
+            serde_json::to_string(&types::StoredMetrics {
+                metrics: &m,
+                holdings_attribution: Some(&ha),
+            })
+            .unwrap()
+        };
+
+        for (run_id, name, offset, strat_id, metrics_json, bindings_json, created_at) in [
+            (
+                10_i64,
+                "r18c-p00",
+                Some(0_i32),
+                1_i64,
+                make_metrics(0.20, 1.5, 0.10, 2.0, 5000.0),
+                r#"[{"slot":"signal","factor_id":1,"factor_name":"alpha_v1"}]"#,
+                "2026-01-02T00:00:00Z",
+            ),
+            (
+                11_i64,
+                "r18c-p01",
+                Some(1_i32),
+                1_i64,
+                make_metrics(0.30, 2.5, 0.15, 2.0, 4000.0),
+                r#"[{"slot":"signal","factor_id":1,"factor_name":"alpha_v1"}]"#,
+                "2026-01-02T00:01:00Z",
+            ),
+            (
+                12_i64,
+                "solo_best",
+                None,
+                2_i64,
+                make_metrics(0.40, 3.0, 0.05, 8.0, 2000.0),
+                r#"[{"slot":"signal","factor_id":2,"factor_name":"beta_v1"}]"#,
+                "2026-01-03T00:00:00Z",
+            ),
+            (
+                13_i64,
+                "dup_name",
+                None,
+                2_i64,
+                make_metrics(0.05, 0.4, 0.30, 0.17, 1000.0),
+                r#"[{"slot":"signal","factor_id":2,"factor_name":"beta_v1"}]"#,
+                "2026-01-01T00:00:00Z",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO backtest_runs(id,name,strategy_name,strategy_version,strategy_description,plugin_sha256,start_date,end_date,data_latest_date,initial_cash,final_equity,config_json,params_json,metrics_json,created_at,study_id,segment_seq,strategy_id,strategy_build_id,factor_bindings_json)
+                 VALUES(?1,?2,?3,'1.0','','plug','2024-01-02','2024-12-31','2024-12-31','1000000','1200000','{}','{}',?4,?5,?6,1,?7,?7,?8)",
+                rusqlite::params![
+                    run_id,
+                    name,
+                    if strat_id == 1 { "strat_a" } else { "strat_b" },
+                    metrics_json,
+                    created_at,
+                    study_id,
+                    strat_id,
+                    bindings_json,
+                ],
+            )
+            .unwrap();
+            if let Some(off) = offset {
+                let task_id = run_id + 100;
+                let req = serde_json::json!({
+                    "phase": { "group_id": group_id, "offset": off, "count": 2 }
+                })
+                .to_string();
+                conn.execute(
+                    "INSERT INTO tasks(task_id,kind,title,study_id,priority,status,created_at,enqueued_at,updated_at)
+                     VALUES(?1,'backtest',?2,?3,2,'completed',?4,?4,?4)",
+                    rusqlite::params![task_id, name, study_id, created_at],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO backtest_tasks(task_id,study_id,segment_seq,name,strategy_id,strategy_build_id,request_json,run_id)
+                     VALUES(?1,?2,1,?3,?4,?4,?5,?6)",
+                    rusqlite::params![task_id, study_id, name, strat_id, req, run_id],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    // Re-open runs v11 migration & backfill.
+    let store = BacktestStore::open_cli(&db_path).unwrap();
+
+    // 1. Backfill verification & target resolution (group_id, prefix, group_name, run_id, #id, name)
+    let resolved_group = store
+        .resolve_target_in_study(study_id, 1, group_id)
+        .unwrap();
+    let ResolvedBacktestTarget::Group {
+        group_id: gid,
+        name: gname,
+        phases,
+        summary: gsum,
+    } = resolved_group
+    else {
+        panic!("expected Group");
+    };
+    assert_eq!(gid, group_id);
+    assert_eq!(gname.as_deref(), Some("r18c"));
+    assert_eq!(phases.len(), 2);
+    assert_eq!(gsum.phases_completed, 2);
+    assert_eq!(gsum.phases_expected, 2);
+    assert!(gsum.cagr.mean.is_some_and(|v| (0.24..=0.26).contains(&v)));
+    assert!(gsum.cagr.stddev.is_some_and(|v| v > 0.0));
+    assert!(gsum.sharpe.mean.is_some_and(|v| (1.9..=2.1).contains(&v)));
+    assert!(
+        gsum.capacity_wan
+            .is_some_and(|v| (3999.0..=5001.0).contains(&v))
+    );
+
+    assert!(matches!(
+        store
+            .resolve_target_in_study(study_id, 1, &group_id[..12])
+            .unwrap(),
+        ResolvedBacktestTarget::Group { .. }
+    ));
+    assert!(matches!(
+        store.resolve_target_in_study(study_id, 1, "r18c").unwrap(),
+        ResolvedBacktestTarget::Group { .. }
+    ));
+    assert!(matches!(
+        store.resolve_target_in_study(study_id, 1, "12").unwrap(),
+        ResolvedBacktestTarget::Single { run, .. } if run.id == 12
+    ));
+    assert!(matches!(
+        store.resolve_target_in_study(study_id, 1, "#12").unwrap(),
+        ResolvedBacktestTarget::Single { run, .. } if run.id == 12
+    ));
+    assert!(matches!(
+        store.resolve_target_in_study(study_id, 1, "solo_best").unwrap(),
+        ResolvedBacktestTarget::Single { run, .. } if run.id == 12
+    ));
+
+    // Ambiguous group_name conflict: point run 13's group_name to "r18c" (no wait, name "r18c" conflicts with group_name "r18c"!).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE backtest_runs SET name='r18c' WHERE id=13", [])
+            .unwrap();
+    }
+    assert!(matches!(
+        store.resolve_target_in_study(study_id, 1, "r18c"),
+        Err(BacktestStoreError::Conflict(_))
+    ));
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE backtest_runs SET name='dup_name' WHERE id=13", [])
+            .unwrap();
+    }
+
+    // 2. Atomic meta update across all phases + archive filtering
+    store
+        .update_target_meta_in_study(
+            study_id,
+            1,
+            "r18c",
+            &UpdateBacktestMetaInput {
+                add_tags: vec!["r18".into(), "baseline".into()],
+                note: Some(Some("two-phase sweep".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ResolvedBacktestTarget::Group { phases, .. } =
+        store.resolve_target_in_study(study_id, 1, "r18c").unwrap()
+    else {
+        panic!("expected Group");
+    };
+    assert!(phases.iter().all(|p| p.tags == vec!["baseline", "r18"]));
+    assert!(
+        phases
+            .iter()
+            .all(|p| p.note.as_deref() == Some("two-phase sweep"))
+    );
+
+    store
+        .update_target_meta_in_study(
+            study_id,
+            1,
+            "dup_name",
+            &UpdateBacktestMetaInput {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Collapsed default excludes archived run 13 -> 2 rows (r18c group + solo_best).
+    let page = store
+        .list_experiments_page_in_study(
+            study_id,
+            1,
+            &BacktestListFilter {
+                sort: BacktestExperimentSort::Sharpe,
+                ..Default::default()
+            },
+            20,
+            0,
+        )
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items[0].name.as_deref(), Some("solo_best"));
+    assert_eq!(page.items[1].name.as_deref(), Some("r18c"));
+
+    // include_archived brings back run 13; Maxdd sorts ascending (smallest drawdown first).
+    let by_dd = store
+        .list_experiments_page_in_study(
+            study_id,
+            1,
+            &BacktestListFilter {
+                include_archived: true,
+                sort: BacktestExperimentSort::Maxdd,
+                ..Default::default()
+            },
+            20,
+            0,
+        )
+        .unwrap();
+    assert_eq!(by_dd.total, 3);
+    assert_eq!(by_dd.items[0].name.as_deref(), Some("solo_best"));
+    assert_eq!(by_dd.items[2].name.as_deref(), Some("dup_name"));
+
+    // Tag AND filter + strategy + factor filters.
+    let by_tag = store
+        .list_experiments_page_in_study(
+            study_id,
+            1,
+            &BacktestListFilter {
+                tags: vec!["r18".into(), "baseline".into()],
+                strategy: Some("strat_a".into()),
+                factor: Some("alpha_v1".into()),
+                ..Default::default()
+            },
+            20,
+            0,
+        )
+        .unwrap();
+    assert_eq!(by_tag.total, 1);
+    assert_eq!(by_tag.items[0].group_id.as_deref(), Some(group_id));
+
+    let miss_tag = store
+        .list_experiments_page_in_study(
+            study_id,
+            1,
+            &BacktestListFilter {
+                tags: vec!["r18".into(), "missing".into()],
+                ..Default::default()
+            },
+            20,
+            0,
+        )
+        .unwrap();
+    assert_eq!(miss_tag.total, 0);
+
+    // Unarchive + remove tag.
+    store
+        .update_target_meta_in_study(
+            study_id,
+            1,
+            "r18c",
+            &UpdateBacktestMetaInput {
+                remove_tags: vec!["baseline".into()],
+                archived: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ResolvedBacktestTarget::Group { phases, .. } =
+        store.resolve_target_in_study(study_id, 1, "r18c").unwrap()
+    else {
+        panic!("expected Group");
+    };
+    assert!(phases.iter().all(|p| p.tags == vec!["r18"]));
+}
+
+#[test]
+fn experiment_sort_parses_all_aliases_and_rejects_unknown() {
+    use std::str::FromStr;
+    assert_eq!(
+        BacktestExperimentSort::from_str("").unwrap(),
+        BacktestExperimentSort::Created
+    );
+    assert_eq!(
+        BacktestExperimentSort::from_str("created_at").unwrap(),
+        BacktestExperimentSort::Created
+    );
+    assert_eq!(
+        BacktestExperimentSort::from_str("sharpe_ratio").unwrap(),
+        BacktestExperimentSort::Sharpe
+    );
+    assert_eq!(
+        BacktestExperimentSort::from_str("calmar").unwrap(),
+        BacktestExperimentSort::Calmar
+    );
+    assert_eq!(
+        BacktestExperimentSort::from_str("annualized_return").unwrap(),
+        BacktestExperimentSort::Cagr
+    );
+    assert_eq!(
+        BacktestExperimentSort::from_str("max_dd").unwrap(),
+        BacktestExperimentSort::Maxdd
+    );
+    assert!(BacktestExperimentSort::from_str("bogus").is_err());
 }

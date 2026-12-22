@@ -1,12 +1,14 @@
 use super::*;
 use crate::{BacktestEngine, MarketView};
 use qsuite_strategy_sdk::{
-    OrderType, Qty, Strategy, StrategyContext, StrategyContextExt, StrategyMeta, StrategyResult,
-    Symbol,
+    BarOpenContext, BaseContext, NoParams, OrderType, Qty, Strategy, StrategyMeta, StrategyResult,
+    Symbol, TradingContext,
 };
 
 struct Buy;
 impl Strategy for Buy {
+    type Params = NoParams;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "test".into(),
@@ -14,7 +16,7 @@ impl Strategy for Buy {
             description: String::new(),
         }
     }
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
         if ctx.trade_day_index() == 0 {
             ctx.order_target_qty(Symbol::from_str(STOCK), Qty::shares(100), OrderType::Market)?;
         }

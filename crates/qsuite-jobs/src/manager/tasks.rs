@@ -1786,8 +1786,8 @@ impl TaskManager {
                         tx.execute("UPDATE tasks SET title=?1 WHERE task_id=?2",params![old.title.replace(orig,next),new])?;
                     }
                     tx.execute("UPDATE tasks SET progress_unit='折' WHERE task_id=?",[new])?;
-                    if tx.execute("INSERT INTO study_combine_runs(task_id,study_id,segment_seq,target_name,description,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id)
-                        SELECT ?1,study_id,segment_seq,?4,description,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id FROM study_combine_runs WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
+                    if tx.execute("INSERT INTO study_combine_runs(task_id,study_id,segment_seq,target_name,description,tags_json,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id)
+                        SELECT ?1,study_id,segment_seq,?4,description,tags_json,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id FROM study_combine_runs WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
                     None
                 }
                 TaskKind::Backtest=>{

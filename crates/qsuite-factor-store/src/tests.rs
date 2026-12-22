@@ -3664,6 +3664,7 @@ fn factor_set_bounds_visibility_and_combine_membership() {
     let input = |name: &str, ids: Vec<i64>| CreateStudyFactorSetInput {
         name: name.into(),
         description: None,
+        tags: Vec::new(),
         source_kind: FactorSetSourceKind::Manual,
         source_model_id: None,
         spec: Default::default(),
@@ -4260,6 +4261,7 @@ fn large_pool_scalar_preview_and_cancel() {
             &CreateStudyFactorSetInput {
                 name: "large".into(),
                 description: None,
+                tags: Vec::new(),
                 source_kind: FactorSetSourceKind::Derived,
                 source_model_id: None,
                 spec,
@@ -6479,6 +6481,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
         &CreateStudyFactorSetInput {
             name: "wide".into(),
             description: None,
+            tags: Vec::new(),
             source_kind: FactorSetSourceKind::Manual,
             source_model_id: None,
             spec: Default::default(),
@@ -6495,6 +6498,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
         &CreateStudyFactorSetInput {
             name: "pruned".into(),
             description: None,
+            tags: Vec::new(),
             source_kind: FactorSetSourceKind::ModelPrune,
             source_model_id: None,
             spec: Default::default(),
@@ -7385,12 +7389,12 @@ fn list_studies_sorting_and_trim_description() {
 }
 
 #[test]
-fn v26_to_v27_migration_backfills_is_composite() {
+fn v27_to_v28_migration_backfills_is_composite() {
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
     qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
-    qsuite_storage::sqlite::migrate_with(&mut conn, "factor", &FACTOR_MIGRATIONS[..26], |tx, m| {
+    qsuite_storage::sqlite::migrate_with(&mut conn, "factor", &FACTOR_MIGRATIONS[..27], |tx, m| {
         if m.version == 18 {
             crate::store::convergence::converge_factor_tasks_in(tx, false)?;
         } else if m.version == 20 {
@@ -7478,6 +7482,7 @@ fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
         &CreateStudyFactorSetInput {
             name: "denied_comp".into(),
             description: None,
+            tags: Vec::new(),
             source_kind: FactorSetSourceKind::Manual,
             source_model_id: None,
             spec: Default::default(),
@@ -7506,6 +7511,7 @@ fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
             &CreateStudyFactorSetInput {
                 name: "sleeve_1".into(),
                 description: None,
+                tags: Vec::new(),
                 source_kind: FactorSetSourceKind::Manual,
                 source_model_id: None,
                 spec: Default::default(),
@@ -7589,6 +7595,7 @@ fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
             &CreateStudyFactorSetInput {
                 name: format!("deny_inc_{exact}"),
                 description: None,
+                tags: Vec::new(),
                 source_kind: FactorSetSourceKind::Derived,
                 source_model_id: None,
                 spec: spec_inc,
@@ -7810,4 +7817,155 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
         .unwrap();
     let _ = eval_task;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn v27_experiment_assets_tags_archive_and_validate_link() {
+    assert_eq!(CURRENT_DB_VERSION, 28);
+    let f = Fixture::empty();
+    let s = &f.store;
+    let study = s
+        .create_study(study_input(
+            "assets_v27",
+            &test_segments(),
+            &[
+                binding(PhaseKind::FactorScreening, 1),
+                binding(PhaseKind::FactorCombine, 1),
+                binding(PhaseKind::HoldoutAudit, 2),
+            ],
+        ))
+        .unwrap();
+    let a = create_accepted(s, "f_a", "close");
+    let b = create_accepted(s, "f_b", "open");
+
+    // Create factor set with tags & note.
+    let fset = s
+        .create_study_factor_set(
+            Some("assets_v27"),
+            &CreateStudyFactorSetInput {
+                name: "fs_clean".into(),
+                description: Some("initial note".into()),
+                tags: vec!["r18".into(), "Clean".into()],
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: Default::default(),
+                include_composites: false,
+                factor_ids: Some(vec![a.id, b.id]),
+            },
+        )
+        .unwrap()
+        .set;
+    assert_eq!(fset.tags, vec!["clean", "r18"]);
+    assert!(fset.archived_at.is_none());
+
+    // Archive factor set -> hidden from default list, visible with include_archived, and rejected by validate_link.
+    let archived = s
+        .update_study_factor_set_meta(
+            Some("assets_v27"),
+            fset.id,
+            &UpdateAssetMetaInput {
+                add_tags: vec!["obsolete".into()],
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .set;
+    assert!(archived.archived_at.is_some());
+    assert_eq!(archived.tags, vec!["clean", "obsolete", "r18"]);
+    assert!(
+        s.list_study_factor_sets_with_meta(study.id, &[], false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s.list_study_factor_sets_with_meta(study.id, &["obsolete".into()], true)
+            .unwrap()
+            .len(),
+        1
+    );
+    let err = s
+        .create_study_combine_run(
+            Some("assets_v27"),
+            &CreateStudyCombineRunInput {
+                factor_set_id: Some(fset.id),
+                target_name: Some("blocked_combo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("archived"),
+        "expected archived error, got: {err}"
+    );
+
+    // Unarchive factor set -> combine run succeeds with tags & note.
+    s.update_study_factor_set_meta(
+        Some("assets_v27"),
+        fset.id,
+        &UpdateAssetMetaInput {
+            remove_tags: vec!["obsolete".into()],
+            archived: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let combo = s
+        .create_study_combine_run(
+            Some("assets_v27"),
+            &CreateStudyCombineRunInput {
+                factor_set_id: Some(fset.id),
+                target_name: Some("tagged_combo".into()),
+                description: Some("combo note".into()),
+                tags: vec!["r19".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(combo.tags, vec!["r19"]);
+    assert!(combo.archived_at.is_none());
+
+    let updated = s
+        .update_study_combine_run_meta(
+            Some("assets_v27"),
+            combo.id,
+            &UpdateAssetMetaInput {
+                add_tags: vec!["cand".into()],
+                note: Some(Some("updated note".into())),
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.tags, vec!["cand", "r19"]);
+    assert_eq!(updated.description.as_deref(), Some("updated note"));
+    assert!(updated.archived_at.is_some());
+    assert!(
+        s.list_study_combine_runs_with_meta(study.id, None, None, &[], false, 20, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s.list_study_combine_runs_with_meta(study.id, None, None, &["cand".into()], true, 20, 0)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        s.list_study_factor_sets_page(study.id, None, None, 20, 0)
+            .unwrap()
+            .total,
+        1
+    );
+    assert!(
+        s.create_study_combine_run(
+            Some("assets_v27"),
+            &CreateStudyCombineRunInput {
+                factor_set_id: Some(999_999),
+                target_name: Some("missing_fs".into()),
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
 }

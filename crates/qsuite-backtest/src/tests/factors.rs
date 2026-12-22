@@ -90,6 +90,8 @@ fn check_ex_date_exit(
 
     struct Overnight(Symbol, i64);
     impl Strategy for Overnight {
+        type Params = qsuite_strategy_sdk::NoParams;
+
         fn metadata(&self) -> StrategyMeta {
             StrategyMeta {
                 name: "overnight".into(),
@@ -97,8 +99,11 @@ fn check_ex_date_exit(
                 description: String::new(),
             }
         }
-        fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-            use qsuite_strategy_sdk::{OrderType, Qty, StrategyContextExt};
+        fn on_bar_close(
+            &mut self,
+            ctx: &mut qsuite_strategy_sdk::BarCloseContext<'_>,
+        ) -> StrategyResult<()> {
+            use qsuite_strategy_sdk::{BaseContext, OrderType, Qty, TradingContext};
             match ctx.trade_day_index() {
                 0 => {
                     ctx.order_target_qty(self.0, Qty::shares(self.1), OrderType::Market)?;
@@ -208,6 +213,8 @@ impl Observe {
 }
 
 impl Strategy for Observe {
+    type Params = qsuite_strategy_sdk::NoParams;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "observe".into(),
@@ -216,37 +223,52 @@ impl Strategy for Observe {
         }
     }
 
-    fn init(
+    fn init_raw(
         &mut self,
-        ctx: &mut dyn StrategyContext,
+        ctx: &mut qsuite_strategy_sdk::InitContext<'_>,
         _: &BTreeMap<String, String>,
     ) -> StrategyResult<()> {
-        self.record(ctx);
+        self.record(ctx.as_raw_mut());
         Ok(())
     }
 
-    fn on_before_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        self.record(ctx);
+    fn on_before_trading(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BeforeTradingContext<'_>,
+    ) -> StrategyResult<()> {
+        self.record(ctx.as_raw_mut());
         Ok(())
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        self.record(ctx);
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        self.record(ctx.as_raw_mut());
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        self.record(ctx);
+    fn on_bar_close(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarCloseContext<'_>,
+    ) -> StrategyResult<()> {
+        self.record(ctx.as_raw_mut());
         Ok(())
     }
 
-    fn on_after_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        self.record(ctx);
+    fn on_after_trading(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::AfterTradingContext<'_>,
+    ) -> StrategyResult<()> {
+        self.record(ctx.as_raw_mut());
         Ok(())
     }
 
-    fn on_finish(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
-        self.record(ctx);
+    fn on_finish(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::FinishContext<'_>,
+    ) -> StrategyResult<()> {
+        self.record(ctx.as_raw_mut());
         Ok(())
     }
 }
@@ -398,9 +420,11 @@ fn staggered_sells_only_due_fills_and_keeps_limit_down_inventory() {
 #[test]
 fn end_of_day_exposures_use_only_current_and_previous_sessions() {
     use qsuite_core::{IndexDailyBar, SecurityIndustry, ShareCapital};
-    use qsuite_strategy_sdk::{OrderType, StrategyContextExt};
+    use qsuite_strategy_sdk::OrderType;
     struct Equal(Vec<Symbol>);
     impl Strategy for Equal {
+        type Params = qsuite_strategy_sdk::NoParams;
+
         fn metadata(&self) -> StrategyMeta {
             StrategyMeta {
                 name: "equal".into(),
@@ -408,7 +432,11 @@ fn end_of_day_exposures_use_only_current_and_previous_sessions() {
                 description: String::new(),
             }
         }
-        fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        fn on_bar_open(
+            &mut self,
+            ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+        ) -> StrategyResult<()> {
+            use qsuite_strategy_sdk::{BaseContext, TradingContext};
             if ctx.trade_day_index() == 0 {
                 for &sym in &self.0 {
                     ctx.order_target_qty(

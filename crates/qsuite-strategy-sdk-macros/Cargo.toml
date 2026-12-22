@@ -1,0 +1,12 @@
+[package]
+name = "qsuite-strategy-sdk-macros"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[lints.rust]
+unsafe_code = "forbid"

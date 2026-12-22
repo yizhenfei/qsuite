@@ -233,8 +233,15 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 27,
-        name: "factor_is_composite",
+        name: "experiment_asset_tags_and_archive",
         sql: include_str!("schema_v27.sql"),
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 28,
+        name: "factor_is_composite",
+        sql: include_str!("schema_v28.sql"),
     },
 ];
 

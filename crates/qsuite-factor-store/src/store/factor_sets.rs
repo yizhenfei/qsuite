@@ -133,10 +133,25 @@ fn exists(db: &Connection, sid: i64, id: i64) -> Result<bool> {
 
 pub(super) fn validate_link(db: &Connection, sid: i64, id: Option<i64>) -> Result<()> {
     if let Some(id) = id {
-        if !exists(db, sid, id)? {
-            return Err(InvalidInput(format!(
-                "invalid factor set #{id} for this study"
-            )));
+        let archived: Option<Option<String>> = db
+            .query_row(
+                "SELECT archived_at FROM study_factor_sets WHERE study_id=? AND id=?",
+                [sid, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match archived {
+            None => {
+                return Err(InvalidInput(format!(
+                    "invalid factor set #{id} for this study"
+                )));
+            }
+            Some(Some(_)) => {
+                return Err(InvalidInput(format!(
+                    "factor set #{id} is archived and cannot be referenced by new runs"
+                )));
+            }
+            Some(None) => {}
         }
         require_ready(db, id)?;
     }
@@ -744,6 +759,12 @@ fn records(
             study_id: study.id,
             name: r.get("name")?,
             description: r.get("description")?,
+            tags: r
+                .get::<_, Option<String>>("tags_json")
+                .unwrap_or(None)
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .unwrap_or_default(),
+            archived_at: r.get("archived_at").unwrap_or(None),
             source_kind: parse_stored(r.get("source_kind")?)?,
             parent_set_id: spec.parent_set_id,
             secondary_set_id: spec.secondary_set_id,
@@ -817,11 +838,23 @@ impl FactorStore {
     }
 
     pub fn list_study_factor_sets(&self, study_id: i64) -> Result<Vec<StudyFactorSetRecord>> {
+        self.list_study_factor_sets_with_meta(study_id, &[], true)
+    }
+
+    pub fn list_study_factor_sets_with_meta(
+        &self,
+        study_id: i64,
+        tags: &[String],
+        include_archived: bool,
+    ) -> Result<Vec<StudyFactorSetRecord>> {
+        let norm_tags = qsuite_factor_types::meta::normalize_tags(tags).map_err(InvalidInput)?;
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         Ok(records(&tx, &load_study(&tx, Some(study_id))?, None)?
             .into_iter()
             .map(|d| d.set)
+            .filter(|s| include_archived || s.archived_at.is_none())
+            .filter(|s| norm_tags.is_empty() || norm_tags.iter().all(|t| s.tags.contains(t)))
             .collect())
     }
 
@@ -833,6 +866,29 @@ impl FactorStore {
         limit: usize,
         offset: usize,
     ) -> Result<StudyFactorSetPage> {
+        self.list_study_factor_sets_page_with_meta(
+            study_id,
+            status,
+            query,
+            &[],
+            true,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_study_factor_sets_page_with_meta(
+        &self,
+        study_id: i64,
+        status: Option<FactorSetStatus>,
+        query: Option<&str>,
+        tags: &[String],
+        include_archived: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<StudyFactorSetPage> {
+        let norm_tags = qsuite_factor_types::meta::normalize_tags(tags).map_err(InvalidInput)?;
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         let study = load_study(&tx, Some(study_id))?;
@@ -844,9 +900,15 @@ impl FactorStore {
             .into_iter()
             .map(|d| d.set)
             .filter(|s| status.is_none_or(|st| s.status == st))
+            .filter(|s| include_archived || s.archived_at.is_none())
+            .filter(|s| norm_tags.is_empty() || norm_tags.iter().all(|t| s.tags.contains(t)))
             .filter(|s| {
                 needle.as_deref().is_none_or(|q| {
-                    s.name.to_ascii_lowercase().contains(q) || s.id.to_string() == q
+                    s.name.to_ascii_lowercase().contains(q)
+                        || s.id.to_string() == q
+                        || s.description
+                            .as_deref()
+                            .is_some_and(|d| d.to_ascii_lowercase().contains(q))
                 })
             })
             .collect();
@@ -1015,15 +1077,20 @@ impl FactorStore {
                 ));
             }
             let stamp = now();
+            let norm_tags = qsuite_factor_types::meta::normalize_tags(&input.tags)
+                .map_err(InvalidInput)?;
+            let norm_desc = qsuite_factor_types::meta::normalize_note(input.description.as_deref())
+                .map_err(InvalidInput)?;
             db.execute(
-                "INSERT INTO study_factor_sets(study_id, name, description,
+                "INSERT INTO study_factor_sets(study_id, name, description, tags_json,
                 source_kind, parent_set_id, secondary_set_id, source_model_id,
                 spec_json, factor_count, created_at, updated_at) VALUES(?1, ?2,
-                ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
                 params![
                     sid,
                     name,
-                    input.description,
+                    norm_desc,
+                    serde_json::to_string(&norm_tags)?,
                     input.source_kind.to_string(),
                     spec.parent_set_id,
                     spec.secondary_set_id,
@@ -1088,6 +1155,56 @@ impl FactorStore {
                 "UPDATE study_factor_sets SET name=coalesce(?, name),
                 description=coalesce(?, description), updated_at=? WHERE id=?",
                 params![name, input.description, now(), id],
+            )?;
+            detail(db, &study, id)
+        })
+    }
+
+    pub fn update_study_factor_set_meta(
+        &self,
+        target: Option<&str>,
+        id: i64,
+        input: &UpdateAssetMetaInput,
+    ) -> Result<StudyFactorSetDetail> {
+        let norm_note = match &input.note {
+            Some(opt) => Some(
+                qsuite_factor_types::meta::normalize_note(opt.as_deref()).map_err(InvalidInput)?,
+            ),
+            None => None,
+        };
+        self.write_tx(|db| {
+            let study = resolve(db, target)?;
+            if !exists(db, study.id, id)? {
+                return Err(NotFound(format!("set #{id}")));
+            }
+            let existing = detail(db, &study, id)?.set;
+            let next_tags = qsuite_factor_types::meta::apply_tag_delta(
+                &existing.tags,
+                &input.add_tags,
+                &input.remove_tags,
+            )
+            .map_err(InvalidInput)?;
+            let next_desc = match &norm_note {
+                Some(n) => n.clone(),
+                None => existing.description.clone(),
+            };
+            let next_archived = match input.archived {
+                Some(true) => existing.archived_at.clone().or_else(|| Some(now())),
+                Some(false) => None,
+                None => existing.archived_at.clone(),
+            };
+            db.execute(
+                "UPDATE study_factor_sets
+                 SET tags_json=?1, description=?2, archived_at=?3, updated_at=?4
+                 WHERE id=?5 AND study_id=?6",
+                params![
+                    serde_json::to_string(&next_tags)?,
+                    next_desc,
+                    next_archived,
+                    now(),
+                    id,
+                    study.id
+                ],
             )?;
             detail(db, &study, id)
         })

@@ -672,6 +672,599 @@ impl BacktestStore {
             })
             .collect()
     }
+
+    pub fn list_experiments_page_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        filter: &BacktestListFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<BacktestExperimentPage> {
+        let norm_tags =
+            qsuite_factor_types::meta::normalize_tags(&filter.tags).map_err(Error::InvalidInput)?;
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
+        let runs = load_filtered_runs(&tx, study, max, filter, &norm_tags)?;
+        let mut groups: std::collections::BTreeMap<String, Vec<BacktestRunSummary>> =
+            std::collections::BTreeMap::new();
+        let mut singles: Vec<BacktestRunSummary> = Vec::new();
+        for run in runs {
+            if let Some(gid) = run.phase_group_id.clone() {
+                groups.entry(gid).or_default().push(run);
+            } else {
+                singles.push(run);
+            }
+        }
+        let mut rows = Vec::with_capacity(groups.len() + singles.len());
+        for (gid, mut members) in groups {
+            members.sort_by_key(|r| (r.phase_offset.unwrap_or(0), r.id));
+            rows.push(build_group_experiment_row(gid, &members));
+        }
+        for run in singles {
+            rows.push(build_single_experiment_row(&run));
+        }
+        sort_experiment_rows(&mut rows, filter.sort);
+        let total = rows.len();
+        let items = rows.into_iter().skip(offset).take(limit).collect();
+        Ok(BacktestExperimentPage { items, total })
+    }
+
+    pub fn list_runs_page_in_study_filtered(
+        &self,
+        study: i64,
+        max: i32,
+        filter: &BacktestListFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<BacktestRunPage> {
+        let norm_tags =
+            qsuite_factor_types::meta::normalize_tags(&filter.tags).map_err(Error::InvalidInput)?;
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
+        let mut runs = load_filtered_runs(&tx, study, max, filter, &norm_tags)?;
+        sort_run_summaries(&mut runs, filter.sort);
+        let total = runs.len();
+        let items = runs.into_iter().skip(offset).take(limit).collect();
+        Ok(BacktestRunPage { items, total })
+    }
+
+    pub fn resolve_target_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        target: &str,
+    ) -> Result<ResolvedBacktestTarget> {
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
+        resolve_target_in(&tx, study, max, target)
+    }
+
+    pub fn update_target_meta_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        target: &str,
+        input: &UpdateBacktestMetaInput,
+    ) -> Result<ResolvedBacktestTarget> {
+        let norm_note = match &input.note {
+            Some(opt) => Some(
+                qsuite_factor_types::meta::normalize_note(opt.as_deref())
+                    .map_err(Error::InvalidInput)?,
+            ),
+            None => None,
+        };
+        self.pool.write_tx(|tx| {
+            let resolved = resolve_target_in(tx, study, max, target)?;
+            let now_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+            match resolved {
+                ResolvedBacktestTarget::Single { run, .. } => {
+                    let next_tags = qsuite_factor_types::meta::apply_tag_delta(
+                        &run.tags,
+                        &input.add_tags,
+                        &input.remove_tags,
+                    )
+                    .map_err(Error::InvalidInput)?;
+                    let next_note = match &norm_note {
+                        Some(n) => n.clone(),
+                        None => run.note.clone(),
+                    };
+                    let next_archived = match input.archived {
+                        Some(true) => run.archived_at.clone().or(Some(now_ts.clone())),
+                        Some(false) => None,
+                        None => run.archived_at.clone(),
+                    };
+                    tx.execute(
+                        "UPDATE backtest_runs SET tags_json=?1, note=?2, archived_at=?3 WHERE id=?4",
+                        params![
+                            serde_json::to_string(&next_tags)?,
+                            next_note,
+                            next_archived,
+                            run.id
+                        ],
+                    )?;
+                }
+                ResolvedBacktestTarget::Group {
+                    group_id, phases, ..
+                } => {
+                    let base_tags = phases.first().map_or(&[][..], |r| r.tags.as_slice());
+                    let next_tags = qsuite_factor_types::meta::apply_tag_delta(
+                        base_tags,
+                        &input.add_tags,
+                        &input.remove_tags,
+                    )
+                    .map_err(Error::InvalidInput)?;
+                    let tags_json = serde_json::to_string(&next_tags)?;
+                    let base_note = phases.first().and_then(|r| r.note.clone());
+                    let next_note = match &norm_note {
+                        Some(n) => n.clone(),
+                        None => base_note,
+                    };
+                    let existing_archived = phases.first().and_then(|r| r.archived_at.clone());
+                    let next_archived = match input.archived {
+                        Some(true) => existing_archived.or(Some(now_ts.clone())),
+                        Some(false) => None,
+                        None => existing_archived,
+                    };
+                    tx.execute(
+                        "UPDATE backtest_runs SET tags_json=?1, note=?2, archived_at=?3
+                         WHERE study_id=?4 AND segment_seq<=?5 AND phase_group_id=?6",
+                        params![tags_json, next_note, next_archived, study, max, group_id],
+                    )?;
+                }
+            }
+            resolve_target_in(tx, study, max, target)
+        })
+    }
+}
+
+fn load_filtered_runs(
+    tx: &Connection,
+    study: i64,
+    max: i32,
+    filter: &BacktestListFilter,
+    norm_tags: &[String],
+) -> Result<Vec<BacktestRunSummary>> {
+    let search = filter.query.as_deref().unwrap_or_default().trim();
+    let sql = format!(
+        "SELECT r.*, {RUN_TASK_SUBQUERY}
+         FROM backtest_runs r
+         WHERE r.study_id=?1
+           AND r.segment_seq<=?2
+           AND (?3 IS NULL OR r.segment_seq=?3)
+           AND (?4 = 1 OR r.archived_at IS NULL)
+           AND (?5 = '' OR instr(lower(COALESCE(r.name, '')), lower(?5))>0
+                OR instr(lower(COALESCE(r.group_name, '')), lower(?5))>0
+                OR instr(lower(r.strategy_name), lower(?5))>0
+                OR instr(lower(COALESCE(r.note, '')), lower(?5))>0)
+         ORDER BY r.id DESC"
+    );
+    let rows = tx
+        .prepare(&sql)?
+        .query_map(
+            params![
+                study,
+                max,
+                filter.segment_seq,
+                i32::from(filter.include_archived),
+                search
+            ],
+            |r| {
+                Ok((
+                    BacktestRunSummary::from_row(r)?,
+                    r.get::<_, Option<i64>>("resolved_task_id")?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let strat_filter = filter
+        .strategy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let factor_filter = filter
+        .factor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut out = Vec::with_capacity(rows.len());
+    for (summary, resolved) in rows {
+        let run = decode_summary_pair(summary, resolved)?;
+        if !norm_tags.is_empty() && !norm_tags.iter().all(|t| run.tags.contains(t)) {
+            continue;
+        }
+        if let Some(sf) = strat_filter {
+            let matched = sf
+                .parse::<i64>()
+                .ok()
+                .is_some_and(|id| run.strategy_id == Some(id))
+                || run.strategy_name.eq_ignore_ascii_case(sf)
+                || run
+                    .strategy_name
+                    .to_ascii_lowercase()
+                    .contains(&sf.to_ascii_lowercase());
+            if !matched {
+                continue;
+            }
+        }
+        if let Some(ff) = factor_filter {
+            let matched = if let Ok(fid) = ff.parse::<i64>() {
+                run.factor_bindings.iter().any(|b| b.factor_id == fid)
+            } else {
+                run.factor_bindings.iter().any(|b| {
+                    b.factor_name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(ff))
+                })
+            };
+            if !matched {
+                continue;
+            }
+        }
+        out.push(run);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::float_arithmetic)]
+fn summarize_metric(values: impl Iterator<Item = (u8, Option<f64>)>) -> MetricSummary {
+    let mut iter =
+        values.filter_map(|(offset, v)| v.filter(|x| x.is_finite()).map(|x| (offset, x)));
+    let Some(first) = iter.next() else {
+        return MetricSummary::default();
+    };
+    let (mut low, mut high) = (first, first);
+    let (mut n, mut mean, mut m2) = (1usize, first.1, 0.0_f64);
+    for pair in iter {
+        if pair.1 < low.1 {
+            low = pair;
+        }
+        if pair.1 > high.1 {
+            high = pair;
+        }
+        n += 1;
+        let delta = pair.1 - mean;
+        mean += delta / n as f64;
+        m2 += delta * (pair.1 - mean);
+    }
+    MetricSummary {
+        count: n,
+        mean: Some(mean),
+        stddev: Some((m2 / n as f64).sqrt()),
+        min: Some(low.1),
+        max: Some(high.1),
+        spread: Some(high.1 - low.1),
+        min_offset: Some(low.0),
+        max_offset: Some(high.0),
+    }
+}
+
+fn capacity_wan_of(run: &BacktestRunSummary) -> Option<f64> {
+    use rust_decimal::prelude::ToPrimitive;
+    run.holdings_attribution
+        .as_ref()?
+        .capacity_wan
+        .and_then(|d| d.to_f64())
+        .filter(|v| v.is_finite())
+}
+
+fn build_single_experiment_row(run: &BacktestRunSummary) -> BacktestExperimentRow {
+    BacktestExperimentRow {
+        kind: "single".into(),
+        id: run.id.to_string(),
+        run_id: Some(run.id),
+        group_id: None,
+        name: run.name.clone(),
+        strategy_name: run.strategy_name.clone(),
+        segment_seq: run.segment_seq,
+        start_date: run.start_date.clone(),
+        end_date: run.end_date.clone(),
+        tags: run.tags.clone(),
+        note: run.note.clone(),
+        archived_at: run.archived_at.clone(),
+        phases_completed: 1,
+        phases_expected: 1,
+        cagr: summarize_metric(std::iter::once((0, run.metrics.cagr))),
+        sharpe: summarize_metric(std::iter::once((0, run.metrics.sharpe))),
+        max_drawdown: summarize_metric(std::iter::once((0, Some(run.metrics.max_drawdown)))),
+        calmar: summarize_metric(std::iter::once((0, run.metrics.calmar))),
+        turnover: summarize_metric(std::iter::once((0, run.metrics.turnover))),
+        capacity_wan: capacity_wan_of(run),
+        config: run.config.clone(),
+        created_at: run.created_at.clone(),
+        member_run_ids: vec![run.id],
+        max_run_id: run.id,
+    }
+}
+
+fn build_group_experiment_row(
+    group_id: String,
+    members: &[BacktestRunSummary],
+) -> BacktestExperimentRow {
+    let first = &members[0];
+    let latest = members.iter().max_by_key(|r| r.id).unwrap_or(first);
+    let expected = members
+        .iter()
+        .filter_map(|r| r.phase_count.map(usize::from))
+        .max()
+        .unwrap_or(members.len());
+    let mut tags_set = std::collections::BTreeSet::new();
+    for m in members {
+        tags_set.extend(m.tags.iter().cloned());
+    }
+    let capacity_wan = members.iter().filter_map(capacity_wan_of).reduce(f64::min);
+    let all_archived = members.iter().all(|m| m.archived_at.is_some());
+    let archived_at = all_archived
+        .then(|| members.iter().filter_map(|m| m.archived_at.clone()).max())
+        .flatten();
+    let display_name = first
+        .group_name
+        .clone()
+        .or_else(|| members.iter().find_map(|m| m.group_name.clone()))
+        .or_else(|| first.name.clone());
+    let start_date = members
+        .iter()
+        .map(|m| m.start_date.as_str())
+        .min()
+        .unwrap_or("")
+        .to_owned();
+    let end_date = members
+        .iter()
+        .map(|m| m.end_date.as_str())
+        .max()
+        .unwrap_or("")
+        .to_owned();
+    BacktestExperimentRow {
+        kind: "phase_group".into(),
+        id: group_id.clone(),
+        run_id: None,
+        group_id: Some(group_id),
+        name: display_name,
+        strategy_name: first.strategy_name.clone(),
+        segment_seq: first.segment_seq,
+        start_date,
+        end_date,
+        tags: tags_set.into_iter().collect(),
+        note: members.iter().find_map(|m| m.note.clone()),
+        archived_at,
+        phases_completed: members.len(),
+        phases_expected: expected,
+        cagr: summarize_metric(
+            members
+                .iter()
+                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.cagr)),
+        ),
+        sharpe: summarize_metric(
+            members
+                .iter()
+                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.sharpe)),
+        ),
+        max_drawdown: summarize_metric(
+            members
+                .iter()
+                .map(|r| (r.phase_offset.unwrap_or(0), Some(r.metrics.max_drawdown))),
+        ),
+        calmar: summarize_metric(
+            members
+                .iter()
+                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.calmar)),
+        ),
+        turnover: summarize_metric(
+            members
+                .iter()
+                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.turnover)),
+        ),
+        capacity_wan,
+        config: first.config.clone(),
+        created_at: latest.created_at.clone(),
+        member_run_ids: members.iter().map(|m| m.id).collect(),
+        max_run_id: latest.id,
+    }
+}
+
+fn cmp_opt_desc(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    match (a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite())) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn cmp_opt_asc(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    match (a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite())) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn sort_experiment_rows(rows: &mut [BacktestExperimentRow], sort: BacktestExperimentSort) {
+    rows.sort_by(|a, b| {
+        let ord = match sort {
+            BacktestExperimentSort::Created => b.max_run_id.cmp(&a.max_run_id),
+            BacktestExperimentSort::Sharpe => cmp_opt_desc(a.sharpe.mean, b.sharpe.mean),
+            BacktestExperimentSort::Calmar => cmp_opt_desc(a.calmar.mean, b.calmar.mean),
+            BacktestExperimentSort::Cagr => cmp_opt_desc(a.cagr.mean, b.cagr.mean),
+            BacktestExperimentSort::Maxdd => cmp_opt_asc(a.max_drawdown.mean, b.max_drawdown.mean),
+        };
+        ord.then_with(|| b.max_run_id.cmp(&a.max_run_id))
+    });
+}
+
+fn sort_run_summaries(rows: &mut [BacktestRunSummary], sort: BacktestExperimentSort) {
+    rows.sort_by(|a, b| {
+        let ord = match sort {
+            BacktestExperimentSort::Created => b.id.cmp(&a.id),
+            BacktestExperimentSort::Sharpe => cmp_opt_desc(a.metrics.sharpe, b.metrics.sharpe),
+            BacktestExperimentSort::Calmar => cmp_opt_desc(a.metrics.calmar, b.metrics.calmar),
+            BacktestExperimentSort::Cagr => cmp_opt_desc(a.metrics.cagr, b.metrics.cagr),
+            BacktestExperimentSort::Maxdd => {
+                cmp_opt_asc(Some(a.metrics.max_drawdown), Some(b.metrics.max_drawdown))
+            }
+        };
+        ord.then_with(|| b.id.cmp(&a.id))
+    });
+}
+
+fn fetch_group_members(
+    tx: &Connection,
+    study: i64,
+    max: i32,
+    group_id: &str,
+) -> Result<Vec<BacktestRunSummary>> {
+    let rows = tx
+        .prepare(&format!(
+            "SELECT r.*, {RUN_TASK_SUBQUERY}
+             FROM backtest_runs r
+             WHERE r.study_id=?1 AND r.segment_seq<=?2 AND r.phase_group_id=?3
+             ORDER BY COALESCE(r.phase_offset, 0) ASC, r.id ASC"
+        ))?
+        .query_map(params![study, max, group_id], |r| {
+            Ok((
+                BacktestRunSummary::from_row(r)?,
+                r.get::<_, Option<i64>>("resolved_task_id")?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(s, t)| decode_summary_pair(s, t))
+        .collect()
+}
+
+fn resolve_target_in(
+    tx: &Connection,
+    study: i64,
+    max: i32,
+    raw_target: &str,
+) -> Result<ResolvedBacktestTarget> {
+    let target = raw_target.trim();
+    if target.is_empty() {
+        return Err(Error::InvalidInput(
+            "backtest target cannot be empty".into(),
+        ));
+    }
+    let normalized = target.strip_prefix('#').unwrap_or(target);
+    if !normalized.is_empty()
+        && normalized.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(id) = normalized.parse::<i64>()
+        && id > 0
+    {
+        let run = visible(tx, study, max, id)?;
+        let summary = build_single_experiment_row(&run);
+        return Ok(ResolvedBacktestTarget::Single {
+            run: Box::new(run),
+            summary,
+        });
+    }
+
+    let group_probe = target
+        .strip_prefix("g:")
+        .unwrap_or(target)
+        .to_ascii_lowercase();
+    let is_hex = !group_probe.is_empty()
+        && (8..=32).contains(&group_probe.len())
+        && group_probe.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_hex {
+        let mut stmt = if group_probe.len() == 32 {
+            tx.prepare(
+                "SELECT DISTINCT phase_group_id FROM backtest_runs
+                 WHERE study_id=?1 AND segment_seq<=?2 AND phase_group_id=?3
+                 ORDER BY phase_group_id",
+            )?
+        } else {
+            tx.prepare(
+                "SELECT DISTINCT phase_group_id FROM backtest_runs
+                 WHERE study_id=?1 AND segment_seq<=?2 AND phase_group_id LIKE ?3 || '%'
+                 ORDER BY phase_group_id",
+            )?
+        };
+        let matched: Vec<String> = stmt
+            .query_map(params![study, max, group_probe], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        match matched.as_slice() {
+            [gid] => {
+                let phases = fetch_group_members(tx, study, max, gid)?;
+                let summary = build_group_experiment_row(gid.clone(), &phases);
+                let name = summary.name.clone();
+                return Ok(ResolvedBacktestTarget::Group {
+                    group_id: gid.clone(),
+                    name,
+                    summary,
+                    phases,
+                });
+            }
+            [] if group_probe.len() == 32 => {
+                return Err(Error::NotFound(format!("backtest group {group_probe}")));
+            }
+            [] => {}
+            many => {
+                return Err(Error::Conflict(format!(
+                    "ambiguous group prefix '{target}' matches {} groups: {}",
+                    many.len(),
+                    many.join(", ")
+                )));
+            }
+        }
+    }
+
+    // Exact match on group_name (distinct phase_group_id) and single run name.
+    let mut group_ids: Vec<String> = tx
+        .prepare(
+            "SELECT DISTINCT phase_group_id FROM backtest_runs
+             WHERE study_id=?1 AND segment_seq<=?2
+               AND phase_group_id IS NOT NULL
+               AND group_name=?3
+             ORDER BY phase_group_id",
+        )?
+        .query_map(params![study, max, target], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    group_ids.dedup();
+    let single_ids: Vec<i64> = tx
+        .prepare(
+            "SELECT id FROM backtest_runs
+             WHERE study_id=?1 AND segment_seq<=?2 AND name=?3
+             ORDER BY id",
+        )?
+        .query_map(params![study, max, target], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    match (group_ids.as_slice(), single_ids.as_slice()) {
+        ([gid], []) => {
+            let phases = fetch_group_members(tx, study, max, gid)?;
+            let summary = build_group_experiment_row(gid.clone(), &phases);
+            let name = summary.name.clone();
+            Ok(ResolvedBacktestTarget::Group {
+                group_id: gid.clone(),
+                name,
+                summary,
+                phases,
+            })
+        }
+        ([], [id]) => {
+            let run = visible(tx, study, max, *id)?;
+            let summary = build_single_experiment_row(&run);
+            Ok(ResolvedBacktestTarget::Single {
+                run: Box::new(run),
+                summary,
+            })
+        }
+        ([], []) => Err(Error::NotFound(format!("backtest '{target}'"))),
+        (gs, ss) => {
+            let mut candidates = Vec::new();
+            for g in gs {
+                candidates.push(format!("g:{}", &g[..g.len().min(8)]));
+            }
+            for s in ss {
+                candidates.push(format!("#{s}"));
+            }
+            Err(Error::Conflict(format!(
+                "ambiguous backtest name '{target}' matches: {}",
+                candidates.join(", ")
+            )))
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2,8 +2,7 @@ use std::collections::BTreeMap;
 
 use jq_strategy_common::{approximate_target, cash, metadata, open_bar, trading_history};
 use qsuite_strategy_sdk::{
-    DateInt, OrderType, Price, Strategy, StrategyContext, StrategyContextExt, StrategyMeta,
-    StrategyResult, Symbol,
+    DateInt, OrderType, Price, Strategy, StrategyContextExt, StrategyMeta, StrategyResult, Symbol,
 };
 
 struct Rebound {
@@ -33,13 +32,14 @@ impl Rebound {
 }
 
 impl Strategy for Rebound {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("空头均线5日新高搏反弹", "08_129f486a")
     }
 
-    fn init(
+    fn init_raw(
         &mut self,
-        _: &mut dyn StrategyContext,
+        _: &mut qsuite_strategy_sdk::InitContext<'_>,
         params: &BTreeMap<String, String>,
     ) -> StrategyResult<()> {
         if let Some(symbol) = params.get("symbol") {
@@ -48,7 +48,11 @@ impl Strategy for Rebound {
         Ok(())
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let symbol = self.symbol;
         let Some(rows) = trading_history(ctx, symbol, 20) else {
             return Ok(());
@@ -97,7 +101,11 @@ impl Strategy for Rebound {
                                 > i128::from(bar.limit_down.raw()) * 1_001
                     })
                 {
-                    ctx.order_target_qty(symbol, qsuite_strategy_sdk::Qty::ZERO, OrderType::Market)?;
+                    ctx.order_target_qty(
+                        symbol,
+                        qsuite_strategy_sdk::Qty::ZERO,
+                        OrderType::Market,
+                    )?;
                     self.reset();
                 }
             }
@@ -140,7 +148,11 @@ impl Strategy for Rebound {
         Ok(())
     }
 
-    fn on_after_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_after_trading(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::AfterTradingContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         if ctx
             .position(self.symbol)
             .is_none_or(|pos| pos.total_qty == qsuite_strategy_sdk::Qty::ZERO)

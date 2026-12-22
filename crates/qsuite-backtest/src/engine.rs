@@ -10,10 +10,11 @@ use std::{
 use qsuite_core::TradeDate;
 use qsuite_store::DataStore;
 use qsuite_strategy_sdk::{
-    AccountView, AdjustMode, BarIntervalView, BarView, CryptoQuoteView, DateInt, FactorView,
-    FillView, HistoryBar, IndexBarView, IndustryView, LogLevel, OrderId, OrderRequest, OrderStatus,
-    OrderView, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView, Strategy,
-    StrategyContext, StrategyMeta, StrategyResult, Symbol, TradingPhase,
+    AccountView, AdjustMode, AfterTradingContext, BarCloseContext, BarIntervalView, BarOpenContext,
+    BarView, BeforeTradingContext, CryptoQuoteView, DateInt, FactorView, FillView, FinishContext,
+    HistoryBar, IndexBarView, IndustryView, InitContext, LogLevel, OrderId, OrderRequest,
+    OrderStatus, OrderView, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView,
+    Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol, TradingPhase,
 };
 use rust_decimal::Decimal;
 
@@ -166,7 +167,7 @@ impl BacktestEngine {
         let strategy_meta = strategy.metadata();
         ctx.phase(TradingPhase::Init)?;
         check_stop()?;
-        let init = strategy.init(&mut ctx, params);
+        let init = strategy.init_raw(&mut InitContext::new(&mut ctx), params);
         ctx.callback_result("init", init)?;
 
         let mut equity_curve = Vec::with_capacity(trading_days.len());
@@ -192,11 +193,11 @@ impl BacktestEngine {
             ctx.refresh_orders();
             ctx.positions = ctx.account.position_views();
             ctx.phase(TradingPhase::BeforeTrading)?;
-            let pre_open = strategy.on_before_trading(&mut ctx);
+            let pre_open = strategy.on_before_trading(&mut BeforeTradingContext::new(&mut ctx));
             ctx.callback_result("on_before_trading", pre_open)?;
 
             ctx.phase(TradingPhase::OnBarOpen)?;
-            let open = strategy.on_bar_open(&mut ctx);
+            let open = strategy.on_bar_open(&mut BarOpenContext::new(&mut ctx));
             ctx.callback_result("on_bar_open", open)?;
 
             ctx.phase(TradingPhase::OnBarClose)?;
@@ -263,11 +264,11 @@ impl BacktestEngine {
                     cash + market_value,
                 );
             }
-            let close = strategy.on_bar_close(&mut ctx);
+            let close = strategy.on_bar_close(&mut BarCloseContext::new(&mut ctx));
             ctx.callback_result("on_bar_close", close)?;
 
             ctx.phase(TradingPhase::AfterTrading)?;
-            let after = strategy.on_after_trading(&mut ctx);
+            let after = strategy.on_after_trading(&mut AfterTradingContext::new(&mut ctx));
             ctx.callback_result("on_after_trading", after)?;
             if let Some(cb) = &mut on_progress {
                 cb(index + 1, trading_days.len());
@@ -277,7 +278,7 @@ impl BacktestEngine {
         ctx.phase(TradingPhase::Finish)?;
         ctx.broker.finish();
         ctx.refresh_orders();
-        let finish = strategy.on_finish(&mut ctx);
+        let finish = strategy.on_finish(&mut FinishContext::new(&mut ctx));
         ctx.callback_result("on_finish", finish)?;
         ctx.logs.flush()?;
 

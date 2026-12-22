@@ -1,17 +1,22 @@
 use jq_strategy_common::{cross_section::OpenOrders, lots, metadata, open_bar, value};
 use qsuite_strategy_sdk::{
-    AdjustMode, OrderType, SecurityFilter, Strategy, StrategyContext, StrategyMeta, StrategyResult,
+    AdjustMode, OrderType, SecurityFilter, Strategy, StrategyMeta, StrategyResult,
 };
 
 #[derive(Default)]
 struct EtfDiscount;
 
 impl Strategy for EtfDiscount {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("81143", "21_85cfb40a")
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let Some(signal_day) = ctx.prev_trade_date(1) else {
             return Ok(());
         };

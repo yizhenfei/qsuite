@@ -197,6 +197,14 @@ cli_enum!(BacktestSortArg {
     TradesPerYear => "trades_per_year",
 });
 
+cli_enum!(BacktestExperimentSortArg {
+    Created => "created",
+    Sharpe => "sharpe",
+    Calmar => "calmar",
+    Cagr => "cagr",
+    Maxdd => "maxdd",
+});
+
 cli_enum!(TradeSideArg {
     Buy => "buy",
     Sell => "sell",
@@ -248,6 +256,9 @@ mod tests {
         assert_enum_all_matches_variants::<TaskKindArg>(TaskKindArg::ALL);
         assert_enum_all_matches_variants::<TaskStatusArg>(TaskStatusArg::ALL);
         assert_enum_all_matches_variants::<BacktestSortArg>(BacktestSortArg::ALL);
+        assert_enum_all_matches_variants::<BacktestExperimentSortArg>(
+            BacktestExperimentSortArg::ALL,
+        );
         assert_enum_all_matches_variants::<TradeSideArg>(TradeSideArg::ALL);
         assert_enum_all_matches_variants::<ManualFactorSourceArg>(ManualFactorSourceArg::ALL);
         assert_enum_all_matches_variants::<GpSeedModeArg>(GpSeedModeArg::ALL);

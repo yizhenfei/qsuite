@@ -4,10 +4,12 @@ use super::{
     get, json, mining::LogQuery, page_limit, post, reject_wait, sanitize_error_opt,
 };
 use qsuite_backtest_store::{
-    BacktestCompareItem, BacktestRunDetail, BacktestRunPage, BacktestRunSort, BacktestSortOrder,
-    BacktestStore, BacktestTaskRecord, BacktestTaskRequest, BacktestTaskStatus,
-    BacktestTaskSummaryList, BacktestTradePage, HoldoutBacktestCandidatePage,
-    HoldoutBacktestPairDetail, HoldoutBacktestPairPage, ListHoldoutBacktestsQuery,
+    BacktestCompareItem, BacktestExperimentPage, BacktestExperimentSort, BacktestListFilter,
+    BacktestRunDetail, BacktestRunPage, BacktestRunSort, BacktestSortOrder, BacktestStore,
+    BacktestTaskRecord, BacktestTaskRequest, BacktestTaskStatus, BacktestTaskSummaryList,
+    BacktestTradePage, HoldoutBacktestCandidatePage, HoldoutBacktestPairDetail,
+    HoldoutBacktestPairPage, ListHoldoutBacktestsQuery, ResolvedBacktestTarget,
+    UpdateBacktestMetaInput,
 };
 use qsuite_factor_store::PhaseKind;
 use qsuite_jobs::LogChunk;
@@ -30,6 +32,19 @@ pub(super) fn routes() -> Router<JobManager> {
             get(backtest_group),
         )
         .route("/studies/{target}/backtests", get(runs))
+        .route("/studies/{target}/backtests/experiments", get(experiments))
+        .route(
+            "/studies/{target}/backtests/resolve/{exp_target}",
+            get(resolve_target),
+        )
+        .route(
+            "/studies/{target}/backtests/compare-targets",
+            get(compare_targets),
+        )
+        .route(
+            "/studies/{target}/backtests/targets/{exp_target}/meta",
+            axum::routing::patch(update_target_meta),
+        )
         .route(
             "/studies/{target}/backtests/{run_id}/summary",
             get(run_summary),
@@ -79,6 +94,11 @@ struct ListParams {
     limit: Option<usize>,
     offset: Option<usize>,
     q: Option<String>,
+    tag: Option<String>,
+    strategy: Option<String>,
+    factor: Option<String>,
+    include_archived: Option<bool>,
+    sort: Option<String>,
     view: Option<String>,
     status: Option<String>,
 }
@@ -445,15 +465,269 @@ async fn runs(
     ApiQuery(query): ApiQuery<ListParams>,
 ) -> Result<Json<BacktestRunPage>, ApiError> {
     let limit = page_limit(query.limit)?;
+    let tags = qsuite_factor_types::meta::parse_tag_filter(query.tag.as_deref())
+        .map_err(JobsError::Invalid)?;
+    let sort = query
+        .sort
+        .as_deref()
+        .map(|s| s.parse::<BacktestExperimentSort>())
+        .transpose()
+        .map_err(JobsError::Invalid)?
+        .unwrap_or_default();
+    let use_filtered = !tags.is_empty()
+        || query.strategy.is_some()
+        || query.factor.is_some()
+        || query.include_archived.is_some()
+        || query.sort.is_some();
     in_study(manager, target, move |store, study| {
-        Ok(store.list_runs_page_in_study(
+        let segment = query.segment(&study)?;
+        if use_filtered {
+            let filter = BacktestListFilter {
+                segment_seq: segment,
+                query: query.q,
+                tags,
+                strategy: query.strategy,
+                factor: query.factor,
+                include_archived: query.include_archived.unwrap_or(false),
+                sort,
+            };
+            Ok(store.list_runs_page_in_study_filtered(
+                study.id,
+                study.current_segment_seq,
+                &filter,
+                limit,
+                query.offset.unwrap_or_default(),
+            )?)
+        } else {
+            Ok(store.list_runs_page_in_study(
+                study.id,
+                study.current_segment_seq,
+                segment,
+                query.q.as_deref(),
+                limit,
+                query.offset.unwrap_or_default(),
+            )?)
+        }
+    })
+    .await
+}
+
+async fn experiments(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<ListParams>,
+) -> Result<Json<BacktestExperimentPage>, ApiError> {
+    let limit = page_limit(query.limit)?;
+    let tags = qsuite_factor_types::meta::parse_tag_filter(query.tag.as_deref())
+        .map_err(JobsError::Invalid)?;
+    let sort = query
+        .sort
+        .as_deref()
+        .map(|s| s.parse::<BacktestExperimentSort>())
+        .transpose()
+        .map_err(JobsError::Invalid)?
+        .unwrap_or_default();
+    in_study(manager, target, move |store, study| {
+        let filter = BacktestListFilter {
+            segment_seq: query.segment(&study)?,
+            query: query.q,
+            tags,
+            strategy: query.strategy,
+            factor: query.factor,
+            include_archived: query.include_archived.unwrap_or(false),
+            sort,
+        };
+        Ok(store.list_experiments_page_in_study(
             study.id,
             study.current_segment_seq,
-            query.segment(&study)?,
-            query.q.as_deref(),
+            &filter,
             limit,
             query.offset.unwrap_or_default(),
         )?)
+    })
+    .await
+}
+
+async fn resolve_target(
+    State(manager): State<JobManager>,
+    ApiPath((target, exp_target)): ApiPath<(String, String)>,
+) -> Result<Json<ResolvedBacktestTarget>, ApiError> {
+    in_study(manager, target, move |store, study| {
+        Ok(store.resolve_target_in_study(study.id, study.current_segment_seq, &exp_target)?)
+    })
+    .await
+}
+
+async fn update_target_meta(
+    State(manager): State<JobManager>,
+    ApiPath((target, exp_target)): ApiPath<(String, String)>,
+    ApiJson(input): ApiJson<UpdateBacktestMetaInput>,
+) -> Result<Json<ResolvedBacktestTarget>, ApiError> {
+    in_study(manager, target, move |store, study| {
+        Ok(store.update_target_meta_in_study(
+            study.id,
+            study.current_segment_seq,
+            &exp_target,
+            &input,
+        )?)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct CompareTargetsParams {
+    targets: String,
+    baseline: Option<String>,
+    sort: Option<String>,
+}
+
+#[allow(clippy::float_arithmetic)]
+fn opt_delta(base: Option<f64>, val: Option<f64>) -> Option<f64> {
+    let diff = val? - base?;
+    diff.is_finite().then_some(diff)
+}
+
+async fn compare_targets(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<CompareTargetsParams>,
+) -> Result<Json<Value>, ApiError> {
+    let raw_targets: Vec<String> = query
+        .targets
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !(2..=64).contains(&raw_targets.len()) {
+        return Err(JobsError::Invalid("compare-targets requires 2 to 64 targets".into()).into());
+    }
+    let sort_field = query
+        .sort
+        .as_deref()
+        .map(|s| s.parse::<BacktestExperimentSort>())
+        .transpose()
+        .map_err(JobsError::Invalid)?;
+    let baseline_target = query
+        .baseline
+        .clone()
+        .unwrap_or_else(|| raw_targets[0].clone());
+    in_study(manager, target, move |store, study| {
+        let mut resolved = Vec::with_capacity(raw_targets.len());
+        let mut seen = std::collections::HashSet::new();
+        for t in &raw_targets {
+            let item = store.resolve_target_in_study(study.id, study.current_segment_seq, t)?;
+            let summary = match &item {
+                ResolvedBacktestTarget::Single { summary, .. }
+                | ResolvedBacktestTarget::Group { summary, .. } => summary.clone(),
+            };
+            let canonical_key = format!("{}:{}", summary.kind, summary.id);
+            if !seen.insert(canonical_key) {
+                return Err(JobsError::Invalid(format!(
+                    "duplicate target in compare-targets: '{t}'"
+                )));
+            }
+            resolved.push(summary);
+        }
+        let base_item =
+            store.resolve_target_in_study(study.id, study.current_segment_seq, &baseline_target)?;
+        let base = match base_item {
+            ResolvedBacktestTarget::Single { summary, .. }
+            | ResolvedBacktestTarget::Group { summary, .. } => summary,
+        };
+        let base_key = format!("{}:{}", base.kind, base.id);
+        let mut warnings = Vec::<String>::new();
+        let mut rows = Vec::with_capacity(resolved.len());
+        for s in resolved {
+            let is_base = format!("{}:{}", s.kind, s.id) == base_key;
+            let mut row_warnings = Vec::<String>::new();
+            if !is_base {
+                if s.segment_seq != base.segment_seq {
+                    row_warnings.push(format!(
+                        "segment_seq differs (baseline={:?}, target={:?})",
+                        base.segment_seq, s.segment_seq
+                    ));
+                }
+                if s.start_date != base.start_date || s.end_date != base.end_date {
+                    row_warnings.push(format!(
+                        "date range differs (baseline={}..{}, target={}..{})",
+                        base.start_date, base.end_date, s.start_date, s.end_date
+                    ));
+                }
+                for field in ["slippage_bps", "slippage_ticks", "risk_free_rate"] {
+                    if s.config.get(field) != base.config.get(field) {
+                        row_warnings.push(format!(
+                            "{field} differs (baseline={}, target={})",
+                            base.config.get(field).unwrap_or(&Value::Null),
+                            s.config.get(field).unwrap_or(&Value::Null)
+                        ));
+                    }
+                }
+                for w in &row_warnings {
+                    warnings.push(format!("{}: {w}", s.name.as_deref().unwrap_or(&s.id)));
+                }
+            }
+            let delta = json!({
+                "cagr": opt_delta(base.cagr.mean, s.cagr.mean),
+                "sharpe": opt_delta(base.sharpe.mean, s.sharpe.mean),
+                "max_drawdown": opt_delta(base.max_drawdown.mean, s.max_drawdown.mean),
+                "calmar": opt_delta(base.calmar.mean, s.calmar.mean),
+                "turnover": opt_delta(base.turnover.mean, s.turnover.mean),
+            });
+            rows.push(json!({
+                "id": s.id,
+                "kind": s.kind,
+                "name": s.name,
+                "tags": s.tags,
+                "phases_completed": s.phases_completed,
+                "phases_expected": s.phases_expected,
+                "is_baseline": is_base,
+                "cagr": s.cagr,
+                "sharpe": s.sharpe,
+                "max_drawdown": s.max_drawdown,
+                "calmar": s.calmar,
+                "turnover": s.turnover,
+                "capacity_wan": s.capacity_wan,
+                "delta": delta,
+                "warnings": row_warnings,
+            }));
+        }
+        if let Some(sf) = sort_field {
+            let cmp_desc = |a: Option<f64>, b: Option<f64>| match (a, b) {
+                (Some(x), Some(y)) => y.total_cmp(&x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            let cmp_asc = |a: Option<f64>, b: Option<f64>| match (a, b) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            rows.sort_by(|a, b| match sf {
+                BacktestExperimentSort::Created => std::cmp::Ordering::Equal,
+                BacktestExperimentSort::Sharpe => {
+                    cmp_desc(a["sharpe"]["mean"].as_f64(), b["sharpe"]["mean"].as_f64())
+                }
+                BacktestExperimentSort::Calmar => {
+                    cmp_desc(a["calmar"]["mean"].as_f64(), b["calmar"]["mean"].as_f64())
+                }
+                BacktestExperimentSort::Cagr => {
+                    cmp_desc(a["cagr"]["mean"].as_f64(), b["cagr"]["mean"].as_f64())
+                }
+                BacktestExperimentSort::Maxdd => cmp_asc(
+                    a["max_drawdown"]["mean"].as_f64(),
+                    b["max_drawdown"]["mean"].as_f64(),
+                ),
+            });
+        }
+        Ok(json!({
+            "baseline_id": base.id,
+            "baseline_kind": base.kind,
+            "baseline_name": base.name,
+            "rows": rows,
+            "warnings": warnings,
+        }))
     })
     .await
 }

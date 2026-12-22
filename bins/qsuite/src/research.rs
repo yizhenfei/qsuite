@@ -944,7 +944,12 @@ impl Range {
 }
 #[derive(Subcommand)]
 pub enum FactorSet {
-    List,
+    List {
+        #[arg(long)]
+        tag: Vec<String>,
+        #[arg(long)]
+        include_archived: bool,
+    },
     Show {
         set_id: i64,
     },
@@ -969,6 +974,21 @@ pub enum FactorSet {
         #[arg(long)]
         description: Option<String>,
     },
+    Tag {
+        set_id: i64,
+        #[arg(long)]
+        add: Vec<String>,
+        #[arg(long)]
+        remove: Vec<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Archive {
+        set_id: i64,
+    },
+    Unarchive {
+        set_id: i64,
+    },
     Create {
         #[arg(long)]
         name: String,
@@ -989,8 +1009,12 @@ pub enum FactorSet {
         /// Explicitly wait for completion (default behavior)
         #[arg(long)]
         wait: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "note")]
         description: Option<String>,
+        #[arg(long, conflicts_with = "description")]
+        note: Option<String>,
+        #[arg(long)]
+        tag: Vec<String>,
     },
     Preview {
         /// Filter JSON or @path.json (@- for stdin)
@@ -1002,7 +1026,19 @@ impl FactorSet {
     pub fn run(self, c: &Client) -> Result<Value> {
         let path = format!("{}/factor-sets", c.cfg.study_path(None)?);
         match self {
-            Self::List => c.get(&path),
+            Self::List {
+                tag,
+                include_archived,
+            } => {
+                let tag_param = (!tag.is_empty()).then(|| tag.join(","));
+                c.get(&query(
+                    &path,
+                    json!({
+                        "tag": tag_param,
+                        "include_archived": include_archived.then_some(true),
+                    }),
+                ))
+            }
             Self::Show { set_id } => c.get(&format!("{path}/{set_id}")),
             Self::Wait { set_id } => {
                 let current = c.get(&format!("{path}/{set_id}"))?;
@@ -1049,6 +1085,35 @@ impl FactorSet {
                 }
                 c.put(&format!("{path}/{set_id}"), body)
             }
+            Self::Tag {
+                set_id,
+                add,
+                remove,
+                note,
+            } => {
+                if add.is_empty() && remove.is_empty() && note.is_none() {
+                    return Err(CliError::invalid_argument(
+                        "factor-set tag requires --add, --remove, or --note",
+                    )
+                    .into());
+                }
+                c.patch(
+                    &format!("{path}/{set_id}/meta"),
+                    compact(json!({
+                        "add_tags": add,
+                        "remove_tags": remove,
+                        "note": note,
+                    })),
+                )
+            }
+            Self::Archive { set_id } => c.patch(
+                &format!("{path}/{set_id}/meta"),
+                json!({ "archived": true }),
+            ),
+            Self::Unarchive { set_id } => c.patch(
+                &format!("{path}/{set_id}/meta"),
+                json!({ "archived": false }),
+            ),
             Self::Preview { filter } => {
                 let parsed = parse_json_arg(&filter)?;
                 c.post(&format!("{path}/preview"), parsed)
@@ -1062,7 +1127,10 @@ impl FactorSet {
                 no_wait,
                 wait: _,
                 description,
+                note,
+                tag,
             } => {
+                let desc = description.or(note).unwrap_or_default();
                 let body = match (factors.is_empty(), spec) {
                     (false, None) => {
                         if !exclude_set.is_empty() {
@@ -1074,7 +1142,8 @@ impl FactorSet {
                         let mut b = json!({
                             "name": name,
                             "factor_ids": factors,
-                            "description": description.unwrap_or_default()
+                            "description": desc,
+                            "tags": tag,
                         });
                         if include_composites {
                             b["include_composites"] = json!(true);
@@ -1117,7 +1186,8 @@ impl FactorSet {
                         let mut b = json!({
                             "name": name,
                             "source_kind": "derived",
-                            "description": description.unwrap_or_default(),
+                            "description": desc,
+                            "tags": tag,
                             "spec": spec,
                         });
                         if include_composites {
@@ -1160,6 +1230,10 @@ pub enum Combine {
         q: Option<String>,
         #[arg(long)]
         status: Option<enums::CombineStatusArg>,
+        #[arg(long)]
+        tag: Vec<String>,
+        #[arg(long)]
+        include_archived: bool,
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
         limit: Option<u32>,
         #[arg(long)]
@@ -1172,6 +1246,21 @@ pub enum Combine {
         run_id: i64,
     },
     Cancel {
+        run_id: i64,
+    },
+    Tag {
+        run_id: i64,
+        #[arg(long)]
+        add: Vec<String>,
+        #[arg(long)]
+        remove: Vec<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Archive {
+        run_id: i64,
+    },
+    Unarchive {
         run_id: i64,
     },
     Run {
@@ -1196,6 +1285,10 @@ pub enum Combine {
         no_wait: bool,
         /// Explicitly wait for completion (default behavior)
         #[arg(long)]
+        tag: Vec<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
         wait: bool,
         /// Validate overrides and print resolved_config without starting training
         #[arg(long)]
@@ -1215,24 +1308,62 @@ impl Combine {
             Self::List {
                 q,
                 status,
+                tag,
+                include_archived,
                 limit,
                 offset,
-            } => c.get(&query(
-                &path,
-                json!({
-                    "q": q,
-                    "status": status.map(|s| s.as_str()),
-                    "limit": limit,
-                    "offset": offset,
-                }),
-            )),
+            } => {
+                let tag_param = (!tag.is_empty()).then(|| tag.join(","));
+                c.get(&query(
+                    &path,
+                    json!({
+                        "q": q,
+                        "status": status.map(|s| s.as_str()),
+                        "tag": tag_param,
+                        "include_archived": include_archived.then_some(true),
+                        "limit": limit,
+                        "offset": offset,
+                    }),
+                ))
+            }
             Self::Show { run_id } => c.get(&format!("{path}/{run_id}")),
             Self::Wait { run_id } => c.poll_task(run_id, |c, _| c.get(&format!("{path}/{run_id}"))),
             Self::Cancel { run_id } => c.post(&format!("{path}/{run_id}/cancel"), json!({})),
+            Self::Tag {
+                run_id,
+                add,
+                remove,
+                note,
+            } => {
+                if add.is_empty() && remove.is_empty() && note.is_none() {
+                    return Err(CliError::invalid_argument(
+                        "combine tag requires --add, --remove, or --note",
+                    )
+                    .into());
+                }
+                c.patch(
+                    &format!("{path}/{run_id}/meta"),
+                    compact(json!({
+                        "add_tags": add,
+                        "remove_tags": remove,
+                        "note": note,
+                    })),
+                )
+            }
+            Self::Archive { run_id } => c.patch(
+                &format!("{path}/{run_id}/meta"),
+                json!({ "archived": true }),
+            ),
+            Self::Unarchive { run_id } => c.patch(
+                &format!("{path}/{run_id}/meta"),
+                json!({ "archived": false }),
+            ),
             Self::Run {
                 factor_set,
                 model_type,
                 no_wait,
+                tag,
+                note,
                 wait: _,
                 dry_run,
                 overrides,
@@ -1243,6 +1374,22 @@ impl Combine {
                 } else {
                     parse_json_arg(&overrides)?
                 };
+                {
+                    let fields = parsed.as_object_mut().ok_or_else(|| {
+                        CliError::invalid_argument("--overrides must contain a JSON object")
+                    })?;
+                    if !tag.is_empty() {
+                        fields.insert("tags".into(), json!(tag));
+                    }
+                    if let Some(note) = note {
+                        if fields.contains_key("description") {
+                            return Err(
+                                "cannot specify both --note and overrides.description".into()
+                            );
+                        }
+                        fields.insert("description".into(), json!(note));
+                    }
+                }
                 let mut body = normalize_combine_payload(&mut parsed, factor_set)?;
                 if let Some(settings) = body
                     .get_mut("combine_config")
@@ -1376,6 +1523,7 @@ const COMBINE_REQUEST_KEYS: &[&str] = &[
     "factor_set_id",
     "target_name",
     "description",
+    "tags",
     "base_factor_id",
     "input_factor_ids",
     "combine_config",
