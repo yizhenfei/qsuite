@@ -9,6 +9,7 @@ pub mod events;
 pub mod financial;
 pub mod forecast;
 pub mod fund_share;
+pub mod futures;
 mod http;
 pub mod index;
 pub mod index_weight;

@@ -67,6 +67,7 @@ fn is_money_market_code(id: SecurityId) -> bool {
     match id.exchange() {
         Exchange::Sse => ("511600"..="511999").contains(&code),
         Exchange::Szse => matches!(code, "159001" | "159003" | "159005"),
+        Exchange::Cffex => false,
     }
 }
 

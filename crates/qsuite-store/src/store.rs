@@ -8,8 +8,9 @@ use chrono::Utc;
 use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
 use qsuite_core::{
     CALENDAR_START_DATE, DailyBasic, EtfNav, Express, FinancialReport, Forecast, FundShare,
-    HolderNumber, HolderTrade, IndexWeight, MarginTrading, MoneyFlow, PledgeStat, Repurchase,
-    SecurityInfo, ShareCapital, ShareFloat, TradeDate, TradingCalendar,
+    FutureContract, FutureDailyBar, FutureDominant, HolderNumber, HolderTrade, IndexWeight,
+    MarginTrading, MoneyFlow, PledgeStat, Repurchase, SecurityInfo, ShareCapital, ShareFloat,
+    TradeDate, TradingCalendar,
 };
 use qsuite_storage::{StorageError, fs::atomic_write_bytes};
 
@@ -23,6 +24,7 @@ use crate::dataset_codec::{
 use crate::error::StoreError;
 use crate::etf_nav::*;
 use crate::financial::*;
+use crate::futures::*;
 use crate::index::*;
 use crate::index_info::*;
 use crate::industry::*;
@@ -1056,6 +1058,149 @@ impl DataStore {
         publish_fund_share,
         visit_fund_share_columns
     );
+
+    pub fn read_future_contract(&self) -> Result<Vec<FutureContract>, StoreError> {
+        let manifest = self.read_manifest()?;
+        let entry = manifest
+            .tables
+            .future_contract
+            .ok_or_else(|| missing_table(FUTURE_CONTRACT_TABLE_STEM))?;
+        let path = self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
+        read_future_contract_parquet(&path)
+    }
+
+    pub fn stage_future_contract(
+        session: &mut PublishSession<'_>,
+        manifest: &mut Manifest,
+        rows: &[FutureContract],
+    ) -> Result<(), StoreError> {
+        validate_future_contract_table(rows)?;
+        manifest.tables.future_contract = Some(session.stage_file(
+            DATA_DIR,
+            FUTURE_CONTRACT_TABLE_STEM,
+            rows.len() as u64,
+            |p| write_future_contract_parquet(p, rows),
+        )?);
+        Ok(())
+    }
+
+    pub fn publish_future_contract(&self, rows: &[FutureContract]) -> Result<Manifest, StoreError> {
+        let mut session = self.begin_publish()?;
+        let mut manifest = self.read_manifest()?;
+        Self::stage_future_contract(&mut session, &mut manifest, rows)?;
+        manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        session.commit(manifest)
+    }
+
+    pub fn read_future_dominant(&self) -> Result<Vec<FutureDominant>, StoreError> {
+        let manifest = self.read_manifest()?;
+        let entry = manifest
+            .tables
+            .future_dominant
+            .ok_or_else(|| missing_table(FUTURE_DOMINANT_TABLE_STEM))?;
+        let path = self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
+        read_future_dominant_parquet(&path)
+    }
+
+    pub fn stage_future_dominant(
+        session: &mut PublishSession<'_>,
+        manifest: &mut Manifest,
+        rows: &[FutureDominant],
+    ) -> Result<(), StoreError> {
+        validate_future_dominant_table(rows)?;
+        manifest.tables.future_dominant = Some(session.stage_file(
+            DATA_DIR,
+            FUTURE_DOMINANT_TABLE_STEM,
+            rows.len() as u64,
+            |p| write_future_dominant_parquet(p, rows),
+        )?);
+        Ok(())
+    }
+
+    pub fn publish_future_dominant(&self, rows: &[FutureDominant]) -> Result<Manifest, StoreError> {
+        let mut session = self.begin_publish()?;
+        let mut manifest = self.read_manifest()?;
+        Self::stage_future_dominant(&mut session, &mut manifest, rows)?;
+        manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        session.commit(manifest)
+    }
+
+    pub fn read_future_daily_bar_year(&self, year: i32) -> Result<Vec<FutureDailyBar>, StoreError> {
+        self.read_future_daily_bar_range(year, year)
+    }
+
+    pub fn read_future_daily_bar_range(
+        &self,
+        start_year: i32,
+        end_year: i32,
+    ) -> Result<Vec<FutureDailyBar>, StoreError> {
+        let manifest = self.read_manifest()?;
+        let table = manifest
+            .tables
+            .future_daily_bar
+            .as_ref()
+            .ok_or_else(|| missing_table(FUTURE_DAILY_BAR_TABLE_STEM))?;
+        table.validate_partitions(FUTURE_DAILY_BAR_TABLE_STEM)?;
+        let mut out = Vec::new();
+        for part in table
+            .partitions
+            .iter()
+            .filter(|p| (start_year..=end_year).contains(&p.year))
+        {
+            let path = self.ensure_and_verify_file(&part.path, part.byte_size, &part.sha256)?;
+            let rows = read_future_daily_bar_parquet(&path)?;
+            validate_future_daily_bar_partition(part.year, &rows)?;
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+
+    pub fn stage_future_daily_bar(
+        session: &mut PublishSession<'_>,
+        manifest: &mut Manifest,
+        rows_by_year: &BTreeMap<i32, Vec<FutureDailyBar>>,
+    ) -> Result<(), StoreError> {
+        let mut partitions = Vec::with_capacity(rows_by_year.len());
+        let mut total_rows = 0u64;
+        let mut latest_date: Option<TradeDate> = None;
+        for (&year, rows) in rows_by_year {
+            validate_future_daily_bar_partition(year, rows)?;
+            if let Some(last) = rows.last() {
+                latest_date = Some(latest_date.map_or(last.trade_date, |d| d.max(last.trade_date)));
+            }
+            let entry = session.stage_file(
+                FUTURE_DAILY_BAR_DIR,
+                &year.to_string(),
+                rows.len() as u64,
+                |p| write_future_daily_bar_parquet(p, rows),
+            )?;
+            total_rows += entry.row_count;
+            partitions.push(YearPartition {
+                year,
+                path: entry.path,
+                row_count: entry.row_count,
+                byte_size: entry.byte_size,
+                sha256: entry.sha256,
+            });
+        }
+        manifest.tables.future_daily_bar = Some(PartitionedTableManifest {
+            row_count: total_rows,
+            partitions,
+            latest_trade_date: latest_date.map(|d| d.to_string()),
+        });
+        Ok(())
+    }
+
+    pub fn publish_future_daily_bar(
+        &self,
+        rows_by_year: &BTreeMap<i32, Vec<FutureDailyBar>>,
+    ) -> Result<Manifest, StoreError> {
+        let mut session = self.begin_publish()?;
+        let mut manifest = self.read_manifest()?;
+        Self::stage_future_daily_bar(&mut session, &mut manifest, rows_by_year)?;
+        manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        session.commit(manifest)
+    }
 
     /// Compute maxima for required Date32 columns in bounded batches, in caller order.
     /// Keep the normal file integrity check even when projecting a subset of columns.

@@ -395,6 +395,11 @@ fn fees(
                 ..FillFees::default()
             });
         }
+        FeeType::IndexFuture => {
+            return Err(CoreError::InvalidFuture(
+                "index future execution is not supported in equity backtest".into(),
+            ));
+        }
     };
     let stamp_rate = match config.stamp_duty {
         StampDutyMode::Fixed(rate) => rate,

@@ -41,6 +41,8 @@ pub enum CoreError {
     InvalidCryptoFundingRate(String),
     /// Crypto open interest / metrics record violated a data invariant.
     InvalidCryptoOiMetrics(String),
+    /// Invalid CFFEX index future product, contract ID, or bar invariant.
+    InvalidFuture(String),
 }
 
 impl fmt::Display for CoreError {
@@ -66,6 +68,7 @@ impl fmt::Display for CoreError {
             Self::InvalidCryptoBar(m) => write!(f, "invalid crypto bar: {m}"),
             Self::InvalidCryptoFundingRate(m) => write!(f, "invalid crypto funding rate: {m}"),
             Self::InvalidCryptoOiMetrics(m) => write!(f, "invalid crypto OI metrics: {m}"),
+            Self::InvalidFuture(m) => write!(f, "invalid future: {m}"),
         }
     }
 }

@@ -92,13 +92,13 @@ impl VerifyReport {
         });
     }
 
-    fn check(&mut self, table: &str, key: &str, result: Result<(), StoreError>) {
+    pub(crate) fn check(&mut self, table: &str, key: &str, result: Result<(), StoreError>) {
         if let Err(e) = result {
             self.issue(table, key, "validation", e);
         }
     }
 
-    fn read<T>(
+    pub(crate) fn read<T>(
         &mut self,
         root: &Path,
         name: &str,
@@ -301,6 +301,8 @@ impl DataStore {
         let (phase2, weights) = inspect_phase2(root, t, daily_refs, latest, options);
         report.tables.extend(phase2.tables);
         report.issues.extend(phase2.issues);
+
+        crate::futures::verify_futures(root, t, cal.as_ref(), latest, options, &mut report);
 
         let index_required = t.index_daily_bar.is_some()
             || securities.iter().flatten().any(|s| {

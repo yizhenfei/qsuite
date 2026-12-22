@@ -43,6 +43,8 @@ fn print_manifest(m: &Manifest, out: &mut impl Write) -> io::Result<()> {
         ("index_info", &t.index_info),
         ("index_daily_bar", &t.index_daily_bar),
         ("index_constituent", &t.index_constituent),
+        ("future_contract", &t.future_contract),
+        ("future_dominant", &t.future_dominant),
     ] {
         if let Some(e) = table {
             writeln!(
@@ -77,6 +79,7 @@ fn print_manifest(m: &Manifest, out: &mut impl Write) -> io::Result<()> {
         ("margin_trading", &t.margin_trading),
         ("money_flow", &t.money_flow),
         ("fund_share", &t.fund_share),
+        ("future_daily_bar", &t.future_daily_bar),
     ] {
         if let Some(table) = table {
             writeln!(

@@ -82,6 +82,8 @@ pub mod repurchase;
 pub use repurchase::*;
 pub mod share_float;
 pub use share_float::*;
+pub mod futures;
+pub use futures::*;
 
 pub mod crypto;
 pub use crypto::{
