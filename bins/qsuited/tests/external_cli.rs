@@ -384,9 +384,30 @@ async fn external_cli() {
     assert_eq!(priced["summary"]["config"]["slippage_bps"], "15");
     assert_eq!(priced["summary"]["config"]["risk_free_rate"], "0.02");
     let comparison = cli(&format!("backtest compare {id} {other_id}"));
-    assert_eq!(comparison["delta"].as_object().unwrap().len(), 12);
+    assert_eq!(comparison["baseline_id"], id.to_string());
+    assert_eq!(comparison["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(comparison["rows"][1]["id"], other_id.to_string());
+    assert_eq!(comparison["rows"][1]["delta"].as_object().unwrap().len(), 5);
+    assert!(comparison["overlap_days"].as_u64().unwrap() > 0);
+    assert_eq!(
+        comparison["correlation_matrix"]["ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(comparison["warnings"].as_array().unwrap().len(), 2);
-    assert_eq!(comparison["items"][1]["summary"]["id"], other_id);
+    let rep = cli(&format!("backtest report {id} --monthly"));
+    assert_eq!(rep["kind"], "single");
+    assert!(rep["monthly"].is_array());
+    assert!(rep["reject_stats"].is_object());
+    assert_eq!(rep["log_diagnostics"]["source"], "archive");
+    assert!(
+        rep["index_exposures"]["000300.SH"]["pairs"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
     cli(&format!("backtest export {id} --out exported"));
     let export: Value =
         serde_json::from_slice(&fs::read(repo.join("exported/export.json")).unwrap()).unwrap();

@@ -1,7 +1,7 @@
 use super::{BacktestStore, Result};
 use crate::{BacktestArchive, BacktestStoreError as Error};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::collections::BTreeSet;
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 impl BacktestArchive {
     pub(super) fn save_in(&self, tx: &Transaction<'_>, run: i64) -> Result<()> {
@@ -78,5 +78,84 @@ impl BacktestStore {
             |r| r.get(0),
         )?;
         Ok(Some((hash, count)))
+    }
+
+    /// Returns ordered log archive blob SHA-256 hashes for visible runs that have a manifest row.
+    /// Legacy runs without a `backtest_archives` row are omitted from the returned map.
+    pub fn archive_log_hashes_by_run_ids_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        run_ids: &[i64],
+    ) -> Result<BTreeMap<i64, Vec<String>>> {
+        let mut unique = Vec::with_capacity(run_ids.len());
+        let mut seen = HashSet::with_capacity(run_ids.len());
+        for &id in run_ids {
+            if seen.insert(id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let db = self.pool.read();
+        let tx = db.unchecked_transaction()?;
+        let mut expected_counts: BTreeMap<i64, usize> = BTreeMap::new();
+        let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        for chunk in unique.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(2 + chunk.len());
+            bind.push(study.into());
+            bind.push(max.into());
+            for &id in chunk {
+                bind.push(id.into());
+            }
+            let manifest_sql = format!(
+                "SELECT r.id, a.log_parts
+                 FROM backtest_runs r
+                 INNER JOIN backtest_archives a ON r.id = a.run_id
+                 WHERE r.study_id = ? AND r.segment_seq <= ? AND r.id IN ({placeholders})
+                 ORDER BY r.id ASC"
+            );
+            let mut mstmt = tx.prepare(&manifest_sql)?;
+            let mrows = mstmt.query_map(params_from_iter(bind.clone()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?))
+            })?;
+            for mrow in mrows {
+                let (run_id, log_parts) = mrow?;
+                expected_counts.insert(run_id, log_parts);
+                out.entry(run_id).or_default();
+            }
+            let chunk_sql = format!(
+                "SELECT r.id, c.blob_sha256
+                 FROM backtest_runs r
+                 INNER JOIN backtest_archives a ON r.id = a.run_id
+                 INNER JOIN backtest_archive_chunks c
+                   ON c.run_id = r.id
+                  AND c.part >= a.position_parts
+                  AND c.part < a.position_parts + a.log_parts
+                 WHERE r.study_id = ? AND r.segment_seq <= ? AND r.id IN ({placeholders})
+                 ORDER BY r.id ASC, c.part ASC"
+            );
+            let mut cstmt = tx.prepare(&chunk_sql)?;
+            let crows = cstmt.query_map(params_from_iter(bind), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for crow in crows {
+                let (run_id, hash) = crow?;
+                out.entry(run_id).or_default().push(hash);
+            }
+        }
+        for (run_id, expected) in expected_counts {
+            let actual = out.get(&run_id).map_or(0, Vec::len);
+            if actual != expected {
+                return Err(Error::InvalidInput(format!(
+                    "incomplete backtest log archive for run {run_id}: expected {expected} parts, found {actual}"
+                )));
+            }
+        }
+        Ok(out)
     }
 }

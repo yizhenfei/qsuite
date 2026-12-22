@@ -673,11 +673,8 @@ fn remaining_routes() {
     m.run(
         "backtest compare 1 2 --study s",
         vec![(
-            "GET /studies/s/backtests/compare?ids=1,2",
-            json!([
-                {"summary":{"id":1,"metrics":{"cagr":0.1,"sharpe":1.0}}},
-                {"summary":{"id":2,"metrics":{"cagr":0.2,"sharpe":1.5}}}
-            ]),
+            "GET /studies/s/backtests/compare-targets?targets=1%2C2",
+            json!({"baseline_id":"1","rows":[],"warnings":[]}),
         )],
     );
     m.run(
@@ -1348,14 +1345,21 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     m.run(
         "backtest report 99 --study s",
         vec![(
-            "GET /studies/s/backtests/resolve/99",
+            "GET /studies/s/backtests/report/99",
             json!({"kind":"single","summary":{"id":"99","metrics":{"cagr":0.1,"sharpe":1.2}}}),
+        )],
+    );
+    m.run(
+        "backtest report 99 --study s --monthly --top-dd 3 --format json",
+        vec![(
+            "GET /studies/s/backtests/report/99?monthly=true&top_dd=3",
+            json!({"kind":"single","summary":{"id":"99"},"monthly":[]}),
         )],
     );
     m.run(
         "backtest report grp_1 --study s",
         vec![(
-            "GET /studies/s/backtests/resolve/grp_1",
+            "GET /studies/s/backtests/report/grp_1",
             json!({"kind":"group","group_id":"grp_1","summary":{"id":"grp_1"},"phases":[]}),
         )],
     );
@@ -1367,13 +1371,20 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
                 json!({"group_id":"grp_1","completed":true,"run_ids":[1,2]}),
             ),
             (
-                "GET /studies/s/backtests/compare?ids=1,2",
-                json!([
-                    {"summary":{"id":1,"metrics":{"cagr":0.1,"sharpe":1.0}}},
-                    {"summary":{"id":2,"metrics":{"cagr":0.2,"sharpe":1.5}}}
-                ]),
+                "GET /studies/s/backtests/compare-targets?targets=1%2C2",
+                json!({"baseline_id":"1","rows":[],"warnings":[]}),
             ),
         ],
+    );
+    let (conflict_err, _) = m.execute(
+        m.cli("backtest report 99 --study s --json --format markdown"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(
+        conflict_err.as_str().unwrap().contains("conflicts"),
+        "{conflict_err}"
     );
 
     let (_, fc) = m.run(
@@ -1676,7 +1687,7 @@ fn experiment_assets_and_leaderboard_routes() {
     m.run(
         "backtest report r18c_group --study s",
         vec![(
-            "GET /studies/s/backtests/resolve/r18c_group",
+            "GET /studies/s/backtests/report/r18c_group",
             json!({"kind":"group","group_id":"abc","name":"r18c_group","summary":{"id":"abc","name":"r18c_group","strategy_name":"st","tags":[],"phases_completed":1,"phases_expected":1,"cagr":{},"sharpe":{},"max_drawdown":{},"calmar":{},"turnover":{}},"phases":[]}),
         )],
     );
@@ -1793,10 +1804,22 @@ fn experiment_assets_and_leaderboard_routes() {
             "No experiments found.",
         ),
         (
-            "/api/studies/s/backtests/resolve/solo",
+            "/api/studies/s/backtests/report/solo",
             json!({"kind":"single","run":{"id":1,"name":"solo","start_date":"2024-01-02","end_date":"2024-12-31","metrics":{}},"summary":{"kind":"single","id":"1","run_id":1,"name":"solo","strategy_name":"st","segment_seq":1,"start_date":"2024-01-02","end_date":"2024-12-31","tags":[],"phases_completed":1,"phases_expected":1,"cagr":{},"sharpe":{},"max_drawdown":{},"calmar":{},"turnover":{}}}).to_string(),
             vec!["backtest", "report", "solo", "--study", "s"],
             "solo",
+        ),
+        (
+            "/api/studies/s/backtests/report/solo",
+            json!({"kind":"single","run":{"id":1,"benchmark":"000852.SH"},"summary":{"kind":"single","id":"1","run_id":1,"name":"solo","strategy_name":"st","segment_seq":1,"start_date":"2024-01-02","end_date":"2024-12-31","tags":[],"phases_completed":1,"phases_expected":1,"cagr":{"mean":0.2},"sharpe":{"mean":1.5},"max_drawdown":{"mean":0.1},"calmar":{"mean":2.0},"turnover":{}},"yearly":[{"period":"2024","trading_days":10,"ret":0.1,"ann_vol":0.15,"sharpe":1.5,"max_dd":0.05,"avg_util":0.9,"benchmark_ret":0.02,"excess_ret":0.08}]}).to_string(),
+            vec!["backtest", "report", "solo", "--study", "s", "--format", "markdown"],
+            "### Yearly",
+        ),
+        (
+            "/api/studies/s/backtests/compare-targets",
+            json!({"baseline_id":"1","baseline_name":"a","overlap_days":10,"rows":[{"kind":"single","id":"1","name":"a","is_baseline":true,"phases_completed":1,"phases_expected":1,"cagr":{"mean":0.1},"sharpe":{"mean":1.0},"max_drawdown":{"mean":0.1}}],"correlation_matrix":{"ids":["1"],"names":["a"],"matrix":[[1.0]],"pair_overlap_days":[[10]]},"warnings":[]}).to_string(),
+            vec!["backtest", "compare", "a", "b", "--study", "s", "--format", "markdown"],
+            "### Daily Return Correlation",
         ),
         (
             "/api/studies/s/backtests/compare-targets",

@@ -325,6 +325,7 @@ pub(crate) fn authorize(
                 ]
                 | ["studies", _, "factor-sets", "page"]
                 | ["studies", _, "backtests", "summaries"]
+                | ["studies", _, "backtests", "report", _]
                 | [
                     "studies",
                     _,
@@ -860,6 +861,8 @@ mod tests {
             "/api/studies/1/backtest-tasks",
             "/api/studies/1/backtests/1/logs",
             "/api/studies/1/backtests/1/summary",
+            "/api/studies/1/backtests/report/1",
+            "/api/studies/1/backtests/compare-targets",
             "/api/studies/1/backtests/1/export",
             "/api/studies/1/backtests/1/export/positions/0",
             "/api/factors",
