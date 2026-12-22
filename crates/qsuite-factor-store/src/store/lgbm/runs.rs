@@ -554,13 +554,35 @@ impl FactorStore {
             let stamp = now();
             let task = TaskStore::get_task_in(tx, run_id)?
                 .ok_or_else(|| FactorStoreError::NotFound(format!("combine run #{run_id}")))?;
+            let has_shard_checkpoint: bool = tx
+                .prepare_cached(
+                    "SELECT 1 FROM task_checkpoints
+                     WHERE task_id = ?1 AND json_extract(cursor_json, '$.shard_checkpoint') IS NOT NULL",
+                )?
+                .exists([run_id])?;
             if task.status == TaskStatus::Queued {
+                if has_shard_checkpoint {
+                    tx.execute(
+                        "UPDATE tasks SET status='running', state_version=state_version+1,
+                         run_epoch=run_epoch+1, started_at=coalesce(started_at,?1),
+                         error_message=NULL, progress_unit='折',
+                         updated_at=?1
+                         WHERE task_id=?2 AND status='queued'",
+                        params![stamp, run_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE tasks SET status='running', state_version=state_version+1,
+                         run_epoch=run_epoch+1, started_at=coalesce(started_at,?1),
+                         error_message=NULL, progress_done=0, progress_total=0, progress_unit='折',
+                         updated_at=?1
+                         WHERE task_id=?2 AND status='queued'",
+                        params![stamp, run_id],
+                    )?;
+                }
+            } else if has_shard_checkpoint {
                 tx.execute(
-                    "UPDATE tasks SET status='running', state_version=state_version+1,
-                     run_epoch=run_epoch+1, started_at=coalesce(started_at,?1),
-                     error_message=NULL, progress_done=0, progress_total=0, progress_unit='折',
-                     updated_at=?1
-                     WHERE task_id=?2 AND status='queued'",
+                    "UPDATE tasks SET error_message=NULL, progress_unit='折', updated_at=?1 WHERE task_id=?2",
                     params![stamp, run_id],
                 )?;
             } else {
@@ -691,6 +713,12 @@ impl FactorStore {
                  SET stage='归档', progress_done=?1, progress_total=?1, progress_unit='折', error_message=NULL, updated_at=?2
                  WHERE task_id=?3",
                 params![folds, &stamp, run_id],
+            )?;
+            tx.execute(
+                "UPDATE task_checkpoints
+                 SET cursor_json = json_remove(cursor_json, '$.shard_checkpoint'), updated_at = ?1
+                 WHERE task_id = ?2 AND json_extract(cursor_json, '$.shard_checkpoint') IS NOT NULL",
+                params![&stamp, run_id],
             )?;
             let saved = run_record(tx, run_id)?;
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {

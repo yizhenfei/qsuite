@@ -160,7 +160,7 @@ pub(crate) struct FoldTensorCache {
 
 - **协议演进**：`PROTOCOL_VERSION` 由 `28` 递增至 **`29`**（因主线 PR `#128` 与 PR `#132` 先行占用 `27` / `28`），新增 `ComputeKind::{PrepareGru, FinalizeGru}`（默认内置，无需 LightGBM）、`ComputeRequest::{PrepareGru, RunGruShard, FinalizeGru}` 与 `ComputeResponse::{GruPrepared, GruShardCompleted}`（`FinalizeGru` 直接复用 `ComputeResponse::RunGruTrain`）。大载荷二进制附件（`model_blob` / `signal_blob`）统一走 `#[serde(skip)] pub blobs: Vec<u8>` + 帧尾附件与 `SHA-256` 校验，复用 `qsuite_combine::{encode_signals_blob, decode_signals_blob}` 与 `FINALIZE_BLOB_BUDGET = MAX_MESSAGE_BYTES - 4 MiB`。
 - **弹性扩缩容复用**：`RunGruShard` 归入 `ComputeKind::RunGruTrain`，直接复用既有 CPU Spot Autoscaler 与 `SupplyForecast` 记账；`PrepareGru` / `FinalizeGru` 在调度层标记为 `serial`、`max_parallelism = 1`，避免占满算力槽。
-- **范围限定**：仅对单 trial CPU 训练（`non_dup_indices.len() == 1` 且非 CUDA/Metal）且预计折数 `>= MIN_GRU_SHARD_FOLDS (8)` 启用三段式分片；不做跨重启断点续训，保持 SQLite Schema 与状态机零膨胀。
+- **范围限定**：仅对单 trial CPU 训练（`non_dup_indices.len() == 1` 且非 CUDA/Metal）且预计折数 `>= MIN_GRU_SHARD_FOLDS (8)` 启用三段式分片。跨 `qsuited` 重启与瞬态重试的自动断点续训见 [sharded-training-checkpoint-resume.md](sharded-training-checkpoint-resume.md)。
 
 ### 8.2 分片规划与窗口快进
 

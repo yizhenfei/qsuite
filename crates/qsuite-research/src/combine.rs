@@ -6,7 +6,7 @@ use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport, Neutrali
 use qsuite_factor_store::*;
 use qsuite_storage::blobs::{put_blob, read_blob};
 use qsuite_worker_proto::{
-    BlobRef, ComputeDemandSpec, ComputeKind, ComputeRequest, ComputeResponse, EvalCombineRequest,
+    ComputeDemandSpec, ComputeKind, ComputeRequest, ComputeResponse, EvalCombineRequest,
     FinalizeCombineRequest, KernelBackend, KernelProgress, MAX_MESSAGE_BYTES, OrderedItemSpec,
     OrderedRequestSource, PrepareCombineRequest, ProtoError, RequestStream, RunCombineRequest,
     RunCombineShardRequest, StreamDecision, WireCombineInputFactor, WireCombineShardPart,
@@ -66,20 +66,25 @@ struct CombineShardSource {
     eval_template: EvalConfig,
     combine_config: qsuite_combine::CombineConfig,
     inputs: Vec<WireCombineInputFactor>,
-    ranges: Vec<Range<usize>>,
+    all_ranges: Vec<Range<usize>>,
+    pending_indices: Vec<usize>,
     total_folds: usize,
     seeds: usize,
 }
 
 impl OrderedRequestSource for CombineShardSource {
     fn len(&self) -> usize {
-        self.ranges.len()
+        self.pending_indices.len()
     }
     fn kind(&self) -> ComputeKind {
         ComputeKind::RunCombine
     }
+    fn deliver_out_of_order(&self) -> bool {
+        true
+    }
     fn item_spec(&self, index: usize) -> OrderedItemSpec {
-        let units = self.ranges[index]
+        let orig_idx = self.pending_indices[index];
+        let units = self.all_ranges[orig_idx]
             .len()
             .max(1)
             .saturating_mul(self.seeds.max(1));
@@ -94,7 +99,8 @@ impl OrderedRequestSource for CombineShardSource {
         }
     }
     fn build_request(&mut self, index: usize) -> std::result::Result<ComputeRequest, ProtoError> {
-        let range = self.ranges[index].clone();
+        let orig_idx = self.pending_indices[index];
+        let range = self.all_ranges[orig_idx].clone();
         Ok(ComputeRequest::RunCombineShard(RunCombineShardRequest {
             segment_start: self.segment_start,
             segment_end: self.segment_end,
@@ -290,14 +296,67 @@ pub(super) fn execute_study_combine_run_with_backend(
             *output
         } else {
             let total_folds = prepared.total_folds;
+            let shard_count = shard_ranges.len();
             let total_units = total_folds.max(1).saturating_mul(seeds_count);
             let demand_spec = ComputeDemandSpec::for_kind(ComputeKind::RunCombine);
-            let init_line = format!(
-                "已按 {} 个折分片并发派发（共 {total_folds} 折，{} 种子）...\n",
-                shard_ranges.len(),
-                seeds_count
-            );
-            match store.record_study_combine_run_progress(run_id, 0, total_folds, &init_line) {
+            let ckpt_state = store.load_shard_checkpoint(run_id)?;
+            let run_epoch = ckpt_state.as_ref().map(|s| s.run_epoch);
+            let snapshot_ref = ckpt_state.as_ref().and_then(|s| s.snapshot_ref.as_deref());
+            let plan_hash = crate::shard_checkpoint::compute_combine_plan_hash(
+                single_req.segment_start,
+                single_req.segment_end,
+                &single_req.eval_template,
+                &single_req.combine_config,
+                &single_req.inputs,
+                prepared.resolved_start,
+                prepared.resolved_end,
+                total_folds,
+                &shard_ranges,
+                snapshot_ref,
+            )?;
+            let (mut shard_ckpt, ckpt_dirty) =
+                crate::shard_checkpoint::CombineShardCheckpoint::restore(
+                    ckpt_state.as_ref().and_then(|s| s.payload.as_ref()),
+                    &plan_hash,
+                    total_folds,
+                    &shard_ranges,
+                    blobs_dir,
+                );
+            if ckpt_dirty && let Some(epoch) = run_epoch {
+                let value = if shard_ckpt.completed.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_value(&shard_ckpt)?)
+                };
+                let _ = store.save_shard_checkpoint(run_id, epoch, value.as_ref())?;
+            }
+            let pending_indices: Vec<usize> = (0..shard_count)
+                .filter(|idx| !shard_ckpt.completed.contains_key(idx))
+                .collect();
+            let restored_shards = shard_ckpt.completed.len();
+            let mut per_shard_done = vec![0usize; shard_count];
+            for &idx in shard_ckpt.completed.keys() {
+                per_shard_done[idx] = shard_ranges[idx].len();
+            }
+            let restored_folds = per_shard_done.iter().sum::<usize>().min(total_folds);
+            let remaining_units =
+                total_units.saturating_sub(restored_folds.saturating_mul(seeds_count));
+            let init_line = if restored_shards > 0 {
+                format!(
+                    "已从断点恢复 {restored_shards}/{shard_count} 分片（{restored_folds}/{total_folds} 折），继续派发剩余 {} 分片...\n",
+                    pending_indices.len()
+                )
+            } else {
+                format!(
+                    "已按 {shard_count} 个折分片并发派发（共 {total_folds} 折，{seeds_count} 种子）...\n"
+                )
+            };
+            match store.record_study_combine_run_progress(
+                run_id,
+                restored_folds,
+                total_folds,
+                &init_line,
+            ) {
                 Ok(true) => {}
                 Ok(false) => {
                     stop.store(true, Ordering::Release);
@@ -305,135 +364,192 @@ pub(super) fn execute_study_combine_run_with_backend(
                 }
                 Err(e) => return Err(e),
             }
-            let mut source = CombineShardSource {
-                segment_start: single_req.segment_start,
-                segment_end: single_req.segment_end,
-                eval_template: single_req.eval_template.clone(),
-                combine_config: single_req.combine_config.clone(),
-                inputs: single_req.inputs.clone(),
-                ranges: shard_ranges.clone(),
-                total_folds,
-                seeds: seeds_count,
-            };
-            let mut per_shard_done = vec![0usize; shard_ranges.len()];
-            let mut last_global_done = 0usize;
-            let mut on_shard_progress = |shard_idx: usize, p: KernelProgress| {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                if shard_idx < per_shard_done.len() {
-                    per_shard_done[shard_idx] = per_shard_done[shard_idx].max(p.done);
-                }
-                let global_done = per_shard_done.iter().sum::<usize>().min(total_folds);
-                last_global_done = last_global_done.max(global_done);
-                let line = if p.line.is_empty() {
-                    String::new()
-                } else {
-                    format!("[分片 {}/{}] {}", shard_idx + 1, shard_ranges.len(), p.line)
-                };
-                match store.record_study_combine_run_progress(
-                    run_id,
-                    last_global_done,
+            if !pending_indices.is_empty() {
+                let mut source = CombineShardSource {
+                    segment_start: single_req.segment_start,
+                    segment_end: single_req.segment_end,
+                    eval_template: single_req.eval_template.clone(),
+                    combine_config: single_req.combine_config.clone(),
+                    inputs: single_req.inputs.clone(),
+                    all_ranges: shard_ranges.clone(),
+                    pending_indices: pending_indices.clone(),
                     total_folds,
-                    &line,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => stop.store(true, Ordering::Release),
-                    Err(e) => {
-                        failure = Some(e);
-                        stop.store(true, Ordering::Release);
-                    }
-                }
-            };
-            let mut finalize_factors = None;
-            let mut finalize_parts = Vec::with_capacity(shard_ranges.len());
-            let mut finalize_blobs = Vec::new();
-            let mut on_chunk = |_b: &mut dyn KernelBackend,
-                                range: Range<usize>,
-                                res: std::result::Result<ComputeResponse, ProtoError>|
-             -> std::result::Result<StreamDecision, ProtoError> {
-                let out = res?;
-                let ComputeResponse::CombineShardCompleted(shard) = out else {
-                    return Err(ProtoError::Invalid("expected CombineShardCompleted"));
+                    seeds: seeds_count,
                 };
-                let expected = &shard_ranges[range.start];
-                if shard.fold_start != expected.start || shard.fold_end != expected.end {
-                    return Err(ProtoError::Invalid("combine shard range mismatch"));
+                let mut last_global_done = restored_folds;
+                let mut on_shard_progress = |stream_idx: usize, p: KernelProgress| {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let orig_idx = pending_indices
+                        .get(stream_idx)
+                        .copied()
+                        .unwrap_or(stream_idx);
+                    if orig_idx < per_shard_done.len() {
+                        per_shard_done[orig_idx] = per_shard_done[orig_idx].max(p.done);
+                    }
+                    let global_done = per_shard_done.iter().sum::<usize>().min(total_folds);
+                    last_global_done = last_global_done.max(global_done);
+                    let line = if p.line.is_empty() {
+                        String::new()
+                    } else {
+                        format!("[分片 {}/{}] {}", orig_idx + 1, shard_count, p.line)
+                    };
+                    match store.record_study_combine_run_progress(
+                        run_id,
+                        last_global_done,
+                        total_folds,
+                        &line,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => stop.store(true, Ordering::Release),
+                        Err(e) => {
+                            failure = Some(e);
+                            stop.store(true, Ordering::Release);
+                        }
+                    }
+                };
+                let mut chunk_failure: Option<FactorStoreError> = None;
+                let mut on_chunk =
+                    |_b: &mut dyn KernelBackend,
+                     range: Range<usize>,
+                     res: std::result::Result<ComputeResponse, ProtoError>|
+                     -> std::result::Result<StreamDecision, ProtoError> {
+                        let out = res?;
+                        let ComputeResponse::CombineShardCompleted(shard) = out else {
+                            return Err(ProtoError::Invalid("expected CombineShardCompleted"));
+                        };
+                        let orig_idx = pending_indices[range.start];
+                        let expected = &shard_ranges[orig_idx];
+                        if shard.fold_start != expected.start || shard.fold_end != expected.end {
+                            return Err(ProtoError::Invalid("combine shard range mismatch"));
+                        }
+                        let model_bytes = shard.model_blob.bytes(&shard.blobs)?;
+                        let signal_bytes = shard.signal_blob.bytes(&shard.blobs)?;
+                        if model_bytes.len().saturating_add(signal_bytes.len())
+                            > FINALIZE_BLOB_BUDGET
+                        {
+                            return Err(ProtoError::TooLarge);
+                        }
+                        crate::shard_checkpoint::persist_shard_blobs(
+                            blobs_dir,
+                            model_bytes,
+                            &shard.model_sha256,
+                            signal_bytes,
+                            &shard.signal_sha256,
+                        )?;
+                        if shard_ckpt.factors.is_none() {
+                            shard_ckpt.factors = Some(shard.factors);
+                        }
+                        shard_ckpt.completed.insert(
+                            orig_idx,
+                            crate::shard_checkpoint::SavedCombineShard {
+                                fold_start: shard.fold_start,
+                                fold_end: shard.fold_end,
+                                oos_row_start: shard.oos_row_start,
+                                oos_row_end: shard.oos_row_end,
+                                securities_count: shard.securities_count,
+                                folds: shard.folds,
+                                fold_summaries: shard.fold_summaries,
+                                per_fold_gain: shard.per_fold_gain,
+                                per_fold_split: shard.per_fold_split,
+                                model_sha256: shard.model_sha256,
+                                signal_sha256: shard.signal_sha256,
+                            },
+                        );
+                        if let Some(epoch) = run_epoch {
+                            let val = serde_json::to_value(&shard_ckpt).map_err(|e| {
+                                ProtoError::Storage(format!(
+                                    "serialize combine shard checkpoint: {e}"
+                                ))
+                            })?;
+                            match store.save_shard_checkpoint(run_id, epoch, Some(&val)) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    stop.store(true, Ordering::Release);
+                                    return Ok(StreamDecision::Stop);
+                                }
+                                Err(e) => {
+                                    chunk_failure = Some(e);
+                                    stop.store(true, Ordering::Release);
+                                    return Ok(StreamDecision::Stop);
+                                }
+                            }
+                        }
+                        Ok(StreamDecision::Continue)
+                    };
+                backend.report_supply_spec(
+                    "combine",
+                    demand_spec.clone(),
+                    remaining_units,
+                    remaining_units.max(pending_indices.len()),
+                );
+                let stream_result = {
+                    let _clear = CombineSupplyClear(backend, demand_spec.clone());
+                    _clear.0.execute_request_stream(
+                        RequestStream::Ordered {
+                            source: &mut source,
+                            on_progress: Some(&mut on_shard_progress),
+                        },
+                        stop,
+                        &mut on_chunk,
+                    )
+                };
+                if let Some(e) = failure.or(chunk_failure) {
+                    return Err(e);
                 }
-                let model_bytes = shard.model_blob.bytes(&shard.blobs)?;
-                qsuite_worker_proto::verify_blob_sha256(model_bytes, &shard.model_sha256)?;
-                let signal_bytes = shard.signal_blob.bytes(&shard.blobs)?;
-                qsuite_worker_proto::verify_blob_sha256(signal_bytes, &shard.signal_sha256)?;
-                let next_total = finalize_blobs
-                    .len()
-                    .checked_add(model_bytes.len())
-                    .and_then(|n| n.checked_add(signal_bytes.len()))
-                    .ok_or(ProtoError::TooLarge)?;
-                if next_total > FINALIZE_BLOB_BUDGET {
-                    return Err(ProtoError::TooLarge);
+                if stop.load(Ordering::Acquire)
+                    || matches!(stream_result, Err(ProtoError::Cancelled))
+                {
+                    return Ok(store.get_study_combine_run(run_id)?.run);
                 }
-                let model_offset =
-                    u32::try_from(finalize_blobs.len()).map_err(|_| ProtoError::TooLarge)?;
-                let model_len =
-                    u32::try_from(model_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
-                finalize_blobs.extend_from_slice(model_bytes);
-                let signal_offset =
-                    u32::try_from(finalize_blobs.len()).map_err(|_| ProtoError::TooLarge)?;
-                let signal_len =
-                    u32::try_from(signal_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
-                finalize_blobs.extend_from_slice(signal_bytes);
-                if finalize_factors.is_none() {
-                    finalize_factors = Some(shard.factors);
-                }
-                finalize_parts.push(WireCombineShardPart {
-                    fold_start: shard.fold_start,
-                    fold_end: shard.fold_end,
-                    oos_row_start: shard.oos_row_start,
-                    oos_row_end: shard.oos_row_end,
-                    securities_count: shard.securities_count,
-                    folds: shard.folds,
-                    fold_summaries: shard.fold_summaries,
-                    per_fold_gain: shard.per_fold_gain,
-                    per_fold_split: shard.per_fold_split,
-                    model_sha256: shard.model_sha256,
-                    model_blob: BlobRef {
-                        offset: model_offset,
-                        len: model_len,
-                    },
-                    signal_sha256: shard.signal_sha256,
-                    signal_blob: BlobRef {
-                        offset: signal_offset,
-                        len: signal_len,
-                    },
-                });
-                Ok(StreamDecision::Continue)
-            };
-            backend.report_supply_spec("combine", demand_spec.clone(), total_units, total_units);
-            let stream_result = {
-                let _clear = CombineSupplyClear(backend, demand_spec.clone());
-                _clear.0.execute_request_stream(
-                    RequestStream::Ordered {
-                        source: &mut source,
-                        on_progress: Some(&mut on_shard_progress),
-                    },
-                    stop,
-                    &mut on_chunk,
-                )
-            };
-            if let Some(e) = failure {
-                return Err(e);
+                stream_result.map_err(combine_error)?;
             }
-            if stop.load(Ordering::Acquire) || matches!(stream_result, Err(ProtoError::Cancelled)) {
-                return Ok(store.get_study_combine_run(run_id)?.run);
+            let mut ordered_shards = Vec::with_capacity(shard_count);
+            for idx in 0..shard_count {
+                let s = shard_ckpt
+                    .completed
+                    .get(&idx)
+                    .ok_or_else(|| invalid("missing completed combine shard"))?;
+                ordered_shards.push(s);
             }
-            stream_result.map_err(combine_error)?;
+            let pairs: Vec<(&str, &str)> = ordered_shards
+                .iter()
+                .map(|s| (s.model_sha256.as_str(), s.signal_sha256.as_str()))
+                .collect();
+            let (refs, finalize_blobs) = crate::shard_checkpoint::pack_cas_shard_blobs(
+                blobs_dir,
+                FINALIZE_BLOB_BUDGET,
+                &pairs,
+            )
+            .map_err(combine_error)?;
+            let finalize_parts: Vec<WireCombineShardPart> = ordered_shards
+                .into_iter()
+                .zip(refs)
+                .map(|(s, (model_blob, signal_blob))| WireCombineShardPart {
+                    fold_start: s.fold_start,
+                    fold_end: s.fold_end,
+                    oos_row_start: s.oos_row_start,
+                    oos_row_end: s.oos_row_end,
+                    securities_count: s.securities_count,
+                    folds: s.folds.clone(),
+                    fold_summaries: s.fold_summaries.clone(),
+                    per_fold_gain: s.per_fold_gain.clone(),
+                    per_fold_split: s.per_fold_split.clone(),
+                    model_sha256: s.model_sha256.clone(),
+                    model_blob,
+                    signal_sha256: s.signal_sha256.clone(),
+                    signal_blob,
+                })
+                .collect();
             let fin_req = ComputeRequest::FinalizeCombine(FinalizeCombineRequest {
                 segment_start: single_req.segment_start,
                 segment_end: single_req.segment_end,
                 eval_template: single_req.eval_template,
                 combine_config: single_req.combine_config,
                 inputs: single_req.inputs,
-                factors: finalize_factors
+                factors: shard_ckpt
+                    .factors
                     .ok_or_else(|| invalid("missing finalized combine factors"))?,
                 shards: finalize_parts,
                 blobs: finalize_blobs,

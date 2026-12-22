@@ -59,3 +59,4 @@
 
 - 本次新增协议消息与字段将 `PROTOCOL_VERSION` 递增至 `25`；控制面与 `qworker` 须配套升级发布（不改变 SQLite 表结构，也不影响已有归档模型 CAS 格式）。
 - 回退时只需成套回退 `qsuited` 与 `qworker` 镜像至上一健康版本；若仅需临时关闭单机并行折，可在任务配置中显式将 `lgbm.num_threads` 设为物理核数。
+- 跨 `qsuited` 重启与瞬态重试的自动分片断点续训见 [sharded-training-checkpoint-resume.md](sharded-training-checkpoint-resume.md)。
