@@ -148,6 +148,8 @@ pub fn seed_study(
             min_list_days: 60,
             neutralize: "none",
             exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[StudySegmentInput {
                 name: "Screening".into(),

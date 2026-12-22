@@ -563,6 +563,8 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
             min_list_days: 60,
             neutralize: "market",
             exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             segments: &[
                 StudySegmentInput {
                     name: "s1".into(),

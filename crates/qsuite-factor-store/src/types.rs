@@ -289,7 +289,8 @@ macro_rules! research_sorts {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub enum FactorSortField {
-            Id, Ir, Fitness, RankIcIr, AnnExcessReturn, MaxDrawdown, TwoSidedTurnover, CreatedAt, UpdatedAt,
+            Id, Ir, Fitness, RankIcIr, AnnExcessReturn, MaxDrawdown, TwoSidedTurnover,
+            NetTop5Excess5d, NetTop5Excess10d, CreatedAt, UpdatedAt,
             $(#[serde(rename = $label)] $variant,)+
         }
 
@@ -299,6 +300,7 @@ macro_rules! research_sorts {
             #[default]
             Fitness, Ir, AbsRankIcIr, LowTurnover, Margin,
             NetTop5Excess5d, NetTop5Excess10d,
+            CustomNetHeadExcess,
             $(#[serde(rename = $label)] $variant,)+
         }
 
@@ -308,23 +310,42 @@ macro_rules! research_sorts {
                 item: &FactorSetItemSummary,
                 round_trip_cost_bps: f64,
             ) -> Option<f64> {
+                self.score_with_ann(item, round_trip_cost_bps, 242.0, 10)
+            }
+
+            pub fn score_with_ann(
+                self,
+                item: &FactorSetItemSummary,
+                round_trip_cost_bps: f64,
+                periods_per_year: f64,
+                custom_horizon: usize,
+            ) -> Option<f64> {
                 match self {
                     Self::Fitness => item.fitness,
                     Self::Ir => item.ir,
                     Self::AbsRankIcIr => item.rank_ic_ir.map(f64::abs),
                     Self::LowTurnover => item.two_sided_turnover,
                     Self::Margin => item.margin_bps,
-                    Self::NetTop5Excess5d => net_top5_excess(
+                    Self::NetTop5Excess5d => net_head_excess(
                         item.research.top5_ann_excess_5d,
                         item.research.top5_one_sided_turnover_5d,
                         5,
                         round_trip_cost_bps,
+                        periods_per_year,
                     ),
-                    Self::NetTop5Excess10d => net_top5_excess(
+                    Self::NetTop5Excess10d => net_head_excess(
                         item.research.top5_ann_excess_10d,
                         item.research.top5_one_sided_turnover_10d,
                         10,
                         round_trip_cost_bps,
+                        periods_per_year,
+                    ),
+                    Self::CustomNetHeadExcess => net_head_excess(
+                        item.research.custom_head_ann_excess,
+                        item.research.custom_head_one_sided_turnover,
+                        custom_horizon,
+                        round_trip_cost_bps,
+                        periods_per_year,
                     ),
                     $(Self::$variant => item.research.$field,)+
                 }
@@ -717,8 +738,12 @@ pub struct LgbmFactorSpec {
     pub train_end_date: String,
     pub combine_config: CombineConfig,
     pub input_factors: Vec<LgbmInputFactorSnapshot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub context_factors: Vec<LgbmInputFactorSnapshot>,
+    #[serde(
+        default,
+        alias = "context_factors",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub extra_factors: Vec<LgbmInputFactorSnapshot>,
     pub model_blob_sha256: String,
     pub folds: Vec<FoldSummary>,
     pub feature_importance: Vec<FeatureImportanceRow>,
@@ -737,9 +762,22 @@ pub struct CreateLgbmFactorInput<'a> {
     pub train_min_list_days: i32,
     pub input_factors: &'a [LgbmInputFactorSnapshot],
     #[serde(default)]
-    pub context_factors: &'a [LgbmInputFactorSnapshot],
+    pub extra_factors: &'a [LgbmInputFactorSnapshot],
     pub model_blob_sha256: &'a str,
     pub report: &'a CombineReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentCombineModelRecord {
+    pub factor_id: i64,
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub input_factors: Vec<LgbmInputFactorSnapshot>,
+    pub extra_factors: Vec<LgbmInputFactorSnapshot>,
+    pub model_blob_sha256: String,
+    pub folds: Vec<FoldSummary>,
+    pub oos_predicted_cells: usize,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -953,6 +991,17 @@ controlled_enum!(StudyStatus, "lowercase", Active => "active", Completed => "com
 controlled_enum!(PhaseKind, "snake_case", FactorScreening => "factor_screening", FactorCombine => "factor_combine", StrategyBacktest => "strategy_backtest", HoldoutAudit => "holdout_audit");
 controlled_enum!(StudyFactorOrigin, "lowercase", Mined => "mined", Manual => "manual", Combined => "combined", Seeded => "seeded");
 controlled_enum!(StudySignalRole, "lowercase", Models => "models", Factors => "factors");
+controlled_enum!(HoldoutCombinePolicy, "snake_case", FrozenLastFold => "frozen_last_fold", RollingContinuation => "rolling_continuation");
+
+#[expect(
+    clippy::derivable_impls,
+    reason = "HoldoutCombinePolicy is generated by controlled_enum! macro which does not support #[default]"
+)]
+impl Default for HoldoutCombinePolicy {
+    fn default() -> Self {
+        Self::FrozenLastFold
+    }
+}
 
 impl PhaseKind {
     pub const ALL: [Self; 4] = [
@@ -1039,6 +1088,10 @@ pub struct StudyRecord {
     pub min_list_days: i32,
     pub neutralize: String,
     pub exec_price: String,
+    #[serde(default)]
+    pub ignore_discovery_watermark: bool,
+    #[serde(default)]
+    pub holdout_policy: HoldoutCombinePolicy,
     pub current_segment_seq: i32,
     pub status: StudyStatus,
     pub is_default: bool,
@@ -1150,6 +1203,8 @@ pub struct CreateStudyInput<'a> {
     pub segments: &'a [StudySegmentInput],
     pub phases: &'a [StudyPhaseBinding],
     pub set_default: bool,
+    pub ignore_discovery_watermark: bool,
+    pub holdout_policy: HoldoutCombinePolicy,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1163,6 +1218,8 @@ pub struct UpdateStudyInput<'a> {
     pub min_list_days: Option<i32>,
     pub neutralize: Option<&'a str>,
     pub exec_price: Option<&'a str>,
+    pub ignore_discovery_watermark: Option<bool>,
+    pub holdout_policy: Option<HoldoutCombinePolicy>,
     pub segments: Option<&'a [StudySegmentInput]>,
     pub phases: Option<&'a [StudyPhaseBinding]>,
     pub status: Option<StudyStatus>,
@@ -1335,24 +1392,83 @@ fn default_derived_kind() -> FactorSetSourceKind {
 }
 
 pub const DEFAULT_ROUND_TRIP_COST_BPS: f64 = 35.0;
+pub const DEFAULT_ROLLING_HEAD_QUANTILE: f64 = 0.05;
+
+fn default_head_quantile() -> f64 {
+    DEFAULT_ROLLING_HEAD_QUANTILE
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactorSetRollingSpec {
+    pub step_bars: usize,
+    pub window_bars: usize,
+    pub eval_horizon: usize,
+    #[serde(default = "default_head_quantile")]
+    pub head_quantile: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_replacements: Option<usize>,
+    #[serde(default = "default_true_flag")]
+    pub auto_import_global: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorSetSliceRecord {
+    pub set_id: i64,
+    pub segment_seq: i32,
+    pub slice_seq: usize,
+    pub window_start: String,
+    pub window_end: String,
+    pub effective_date: String,
+    pub eval_config_hash: String,
+    pub factor_ids: Vec<i64>,
+    pub replaced_count: usize,
+    pub jaccard_prev: Option<f64>,
+    pub created_at: String,
+}
 
 #[expect(
     clippy::float_arithmetic,
-    reason = "research screening metric for annualized net-of-cost top-5 excess return"
+    reason = "research screening metric for annualized net-of-cost head excess return"
 )]
+pub fn net_head_excess(
+    ann_excess: Option<f64>,
+    one_sided_turnover: Option<f64>,
+    horizon_bars: usize,
+    round_trip_cost_bps: f64,
+    periods_per_year: f64,
+) -> Option<f64> {
+    if horizon_bars == 0
+        || !round_trip_cost_bps.is_finite()
+        || !periods_per_year.is_finite()
+        || periods_per_year <= 0.0
+    {
+        return None;
+    }
+    let excess = ann_excess.filter(|v| v.is_finite())?;
+    let turnover = one_sided_turnover.filter(|v| v.is_finite())?;
+    let val = excess
+        - turnover * (periods_per_year / horizon_bars as f64) * (round_trip_cost_bps / 10_000.0);
+    val.is_finite().then_some(val)
+}
+
 pub fn net_top5_excess(
     ann_excess: Option<f64>,
     one_sided_turnover: Option<f64>,
     horizon_days: usize,
     round_trip_cost_bps: f64,
 ) -> Option<f64> {
-    if horizon_days == 0 || !round_trip_cost_bps.is_finite() {
-        return None;
-    }
-    let excess = ann_excess.filter(|v| v.is_finite())?;
-    let turnover = one_sided_turnover.filter(|v| v.is_finite())?;
-    let val = excess - turnover * (242.0 / horizon_days as f64) * (round_trip_cost_bps / 10_000.0);
-    val.is_finite().then_some(val)
+    net_head_excess(
+        ann_excess,
+        one_sided_turnover,
+        horizon_days,
+        round_trip_cost_bps,
+        242.0,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
@@ -1376,6 +1492,10 @@ pub struct FactorSetFilterSpec {
         with = "qsuite_factor_types::eval::optional_display"
     )]
     pub eval_end: Option<TradeDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutralize: Option<qsuite_factor_types::eval::NeutralizeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling: Option<FactorSetRollingSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_trip_cost_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1414,6 +1534,8 @@ const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
     "combine_op",
     "eval_start",
     "eval_end",
+    "neutralize",
+    "rolling",
     "round_trip_cost_bps",
     "min_net_top5_excess_5d",
     "min_net_top5_excess_10d",
@@ -1482,6 +1604,8 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
             eval_end: take::<String, _>(&mut map, "eval_end")?
                 .map(|s| s.parse().map_err(serde::de::Error::custom))
                 .transpose()?,
+            neutralize: take(&mut map, "neutralize")?,
+            rolling: take(&mut map, "rolling")?,
             round_trip_cost_bps: take(&mut map, "round_trip_cost_bps")?,
             min_net_top5_excess_5d: take(&mut map, "min_net_top5_excess_5d")?,
             min_net_top5_excess_10d: take(&mut map, "min_net_top5_excess_10d")?,
@@ -1523,6 +1647,10 @@ impl FactorSetFilterSpec {
         self.eval_start.is_some() || self.eval_end.is_some()
     }
 
+    pub fn is_rolling(&self) -> bool {
+        self.rolling.is_some()
+    }
+
     pub fn resolved_round_trip_cost_bps(&self) -> f64 {
         self.round_trip_cost_bps
             .unwrap_or(DEFAULT_ROUND_TRIP_COST_BPS)
@@ -1550,6 +1678,10 @@ pub struct FactorSetItemSummary {
     pub positive_year_ratio: Option<f64>,
     pub folded_count: usize,
     pub has_fingerprint: bool,
+    #[serde(default)]
+    pub active_slices: usize,
+    #[serde(default)]
+    pub total_slices: usize,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetPreview {
@@ -1620,6 +1752,8 @@ pub struct StudyFactorSetDetail {
     pub task_id: Option<i64>,
     pub factor_ids: Vec<i64>,
     pub items: Vec<FactorSetItemSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slices: Vec<FactorSetSliceRecord>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

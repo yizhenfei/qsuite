@@ -256,6 +256,8 @@ impl KernelSession<'_> {
             .map_err(|_| ProtoError::Config("invalid min_list_days".into()))?;
         eval.neutralize = Some(r.neutralize);
         eval.exec_price = r.exec_price;
+        eval.custom_head = r.custom_head;
+        eval.periods_per_year = r.periods_per_year;
         let view = self
             .data
             .prepare_shared(&eval.data_request(0, FieldSet::new())?)?;
@@ -266,6 +268,7 @@ impl KernelSession<'_> {
             panel_scope: ctx.panel_cache_scope(&eval),
             eval,
             resolved_end,
+            calendar_dates: dates.iter().map(|d| d.to_string()).collect(),
         })
     }
 

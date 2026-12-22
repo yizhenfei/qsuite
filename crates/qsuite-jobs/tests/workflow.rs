@@ -802,6 +802,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     29,
                     qsuite_factor_store::FACTOR_MIGRATIONS[28].name
                 ),
+                (
+                    "factor",
+                    30,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[29].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -2115,6 +2120,8 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
             min_list_days: 0,
             neutralize: "none",
             exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: true,
             segments: &[StudySegmentInput {
                 name: "training".into(),
@@ -2406,6 +2413,8 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
             min_list_days: 60,
             neutralize: "none",
             exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[StudySegmentInput {
                 name: "Mining".into(),
@@ -2607,6 +2616,7 @@ async fn seed_reply(ws: &mut WebSocket<TcpStream>, req_id: u64, success: bool) {
             eval_config_hash: "eval".into(),
             fp_config_hash: "fp".into(),
             panel_scope: "scope".into(),
+            calendar_dates: vec![],
         }))
     } else {
         Err(ComputeErrorWire {
@@ -3049,6 +3059,8 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
                     segment_seq: 2,
                 },
             ],
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap();
@@ -3437,6 +3449,8 @@ fn seed_auto_curate_single_slot_shares_curation_and_isolates_cancel() {
             min_list_days: 0,
             neutralize: "none",
             exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[qsuite_factor_store::StudySegmentInput {
                 name: "train".into(),
@@ -3518,8 +3532,16 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_delete;
          DROP TRIGGER IF EXISTS trg_factors_accepted_expr_update;
          DROP INDEX IF EXISTS idx_factors_discovery_end;
+         DROP INDEX IF EXISTS idx_factor_combine_seg_models_blob;
+         DROP TABLE IF EXISTS factor_combine_segment_models;
+         DROP INDEX IF EXISTS idx_study_factor_set_slices_seg;
+         DROP TABLE IF EXISTS study_factor_set_slices;
+         ALTER TABLE study_factor_set_items DROP COLUMN active_slices;
+         ALTER TABLE study_factor_set_items DROP COLUMN total_slices;
+         ALTER TABLE studies DROP COLUMN ignore_discovery_watermark;
+         ALTER TABLE studies DROP COLUMN holdout_policy;
          ALTER TABLE study_factor_sets DROP COLUMN eval_config_hash;
-         ALTER TABLE factor_combine_specs DROP COLUMN context_factors_json;
+         ALTER TABLE factor_combine_specs DROP COLUMN extra_factors_json;
          ALTER TABLE factor_combine_specs RENAME TO factor_lgbm_specs;
          ALTER TABLE factors DROP COLUMN discovery_end_date;
          ALTER TABLE study_seed_runs DROP COLUMN firewall_blocked_count;

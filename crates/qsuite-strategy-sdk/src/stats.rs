@@ -612,3 +612,125 @@ mod tests {
         assert!(daily_return_vol(&bars, 10).is_none());
     }
 }
+
+/// 影子账本归因指标（全部无量纲浮点运算集中于 `stats.rs`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BookAttributionMetrics {
+    pub bars: usize,
+    pub total_return: f64,
+    pub ann_return: f64,
+    pub ann_volatility: f64,
+    pub sharpe: f64,
+    pub max_drawdown: f64,
+}
+
+/// 从定点 `1e-8` 收益率序列计算影子账本绩效指标。
+pub fn compute_book_attribution_fixed(
+    bar_returns_e8: &[i64],
+    periods_per_year: f64,
+) -> BookAttributionMetrics {
+    let n = bar_returns_e8.len();
+    if n == 0 || !periods_per_year.is_finite() || periods_per_year <= 0.0 {
+        return BookAttributionMetrics {
+            bars: n,
+            total_return: 0.0,
+            ann_return: 0.0,
+            ann_volatility: 0.0,
+            sharpe: 0.0,
+            max_drawdown: 0.0,
+        };
+    }
+    let scale = 100_000_000.0;
+    let mut equity = 1.0;
+    let mut peak = 1.0;
+    let mut max_dd = 0.0;
+    let mut sum = 0.0;
+    let mut returns = Vec::with_capacity(n);
+    for &raw in bar_returns_e8 {
+        let r = raw as f64 / scale;
+        returns.push(r);
+        sum += r;
+        equity *= 1.0 + r;
+        if equity > peak {
+            peak = equity;
+        }
+        if peak > 0.0 {
+            let dd = (peak - equity) / peak;
+            if dd > max_dd {
+                max_dd = dd;
+            }
+        }
+    }
+    let total_return = equity - 1.0;
+    let mean = sum / n as f64;
+    let ann_return = mean * periods_per_year;
+    let ann_volatility = if n >= 2 {
+        let var = returns
+            .iter()
+            .map(|&r| {
+                let d = r - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (n - 1) as f64;
+        var.max(0.0).sqrt() * periods_per_year.sqrt()
+    } else {
+        0.0
+    };
+    let sharpe = if ann_volatility > 0.0 {
+        ann_return / ann_volatility
+    } else {
+        0.0
+    };
+    BookAttributionMetrics {
+        bars: n,
+        total_return,
+        ann_return,
+        ann_volatility,
+        sharpe,
+        max_drawdown: max_dd,
+    }
+}
+
+/// 计算多本影子账本定点 `1e-8` 收益率序列之间的两两 Pearson 相关系数矩阵。
+pub fn return_correlation_matrix_fixed(series_e8: &[&[i64]]) -> Vec<Vec<f64>> {
+    let m = series_e8.len();
+    let mut matrix = vec![vec![0.0; m]; m];
+    let scale = 100_000_000.0;
+    for i in 0..m {
+        matrix[i][i] = 1.0;
+        for j in (i + 1)..m {
+            let len = series_e8[i].len().min(series_e8[j].len());
+            if len < 2 {
+                continue;
+            }
+            let mut sum_x = 0.0;
+            let mut sum_y = 0.0;
+            for k in 0..len {
+                sum_x += series_e8[i][k] as f64 / scale;
+                sum_y += series_e8[j][k] as f64 / scale;
+            }
+            let mx = sum_x / len as f64;
+            let my = sum_y / len as f64;
+            let mut cov = 0.0;
+            let mut vx = 0.0;
+            let mut vy = 0.0;
+            for k in 0..len {
+                let dx = series_e8[i][k] as f64 / scale - mx;
+                let dy = series_e8[j][k] as f64 / scale - my;
+                cov += dx * dy;
+                vx += dx * dx;
+                vy += dy * dy;
+            }
+            let denom = (vx * vy).sqrt();
+            let corr = if denom > 0.0 {
+                (cov / denom).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            matrix[i][j] = corr;
+            matrix[j][i] = corr;
+        }
+    }
+    matrix
+}

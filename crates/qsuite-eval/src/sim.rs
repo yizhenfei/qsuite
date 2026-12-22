@@ -388,6 +388,10 @@ impl PreparedIc {
         crate::metrics::ic_summary(self.daily_rank_ics(), horizon)
     }
 
+    pub(crate) fn summary_with_ann(&self, horizon: usize, ann: f64) -> crate::IcSummary {
+        crate::metrics::ic_summary_with_ann(self.daily_rank_ics(), horizon, ann)
+    }
+
     pub(crate) fn daily_rank_ics(&self) -> Vec<f64> {
         self.rows.iter().flatten().map(|r| r.rank_ic).collect()
     }

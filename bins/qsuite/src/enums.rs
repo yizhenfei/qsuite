@@ -61,6 +61,8 @@ cli_enum!(FactorSortArg {
     AnnExcessReturn => "ann_excess_return",
     MaxDrawdown => "max_drawdown",
     TwoSidedTurnover => "two_sided_turnover",
+    NetTop5Excess5d => "net_top5_excess_5d",
+    NetTop5Excess10d => "net_top5_excess_10d",
     CreatedAt => "created_at",
     UpdatedAt => "updated_at",
     RankIc1d => "rank_ic_1d",
@@ -148,6 +150,11 @@ cli_enum!(StudyStatusArg {
     Active => "active",
     Completed => "completed",
     Voided => "voided",
+});
+
+cli_enum!(HoldoutPolicyArg {
+    FrozenLastFold => "frozen_last_fold",
+    RollingContinuation => "rolling_continuation",
 });
 
 cli_enum!(RangeStatusArg {
@@ -258,6 +265,7 @@ mod tests {
         assert_enum_all_matches_variants::<ExportFormatArg>(ExportFormatArg::ALL);
         assert_enum_all_matches_variants::<ReportFormatArg>(ReportFormatArg::ALL);
         assert_enum_all_matches_variants::<StudyStatusArg>(StudyStatusArg::ALL);
+        assert_enum_all_matches_variants::<HoldoutPolicyArg>(HoldoutPolicyArg::ALL);
         assert_enum_all_matches_variants::<RangeStatusArg>(RangeStatusArg::ALL);
         assert_enum_all_matches_variants::<CombineStatusArg>(CombineStatusArg::ALL);
         assert_enum_all_matches_variants::<TaskKindArg>(TaskKindArg::ALL);

@@ -790,8 +790,13 @@ pub(super) fn pending_sync_count(db: &Connection, study: &StudyRecord) -> Result
     if !study.can_sync_factors() {
         return Ok(0);
     }
+    let filter = if study.ignore_discovery_watermark {
+        SYNC_BASE_FILTER
+    } else {
+        SYNC_FILTER
+    };
     Ok(db.query_row(
-        &format!("SELECT count(*) {SYNC_FILTER}"),
+        &format!("SELECT count(*) {filter}"),
         params![
             study.id,
             sync_scope(study),
@@ -803,7 +808,7 @@ pub(super) fn pending_sync_count(db: &Connection, study: &StudyRecord) -> Result
     )?)
 }
 pub(super) fn firewall_blocked_count(db: &Connection, study: &StudyRecord) -> Result<usize> {
-    if !study.can_sync_factors() {
+    if !study.can_sync_factors() || study.ignore_discovery_watermark {
         return Ok(0);
     }
     let Some(end) = study.current_segment().and_then(|s| s.end_date.as_deref()) else {
@@ -893,21 +898,30 @@ impl ResearchSession {
         let (seeds, blocked) = self.read(|db| {
             let scope = sync_scope(study);
             let end_s = end.to_string();
-            let blocked: usize = db.query_row(
-                &format!(
-                    "SELECT count(*) {SYNC_BASE_FILTER} AND f.discovery_end_date IS NOT NULL AND f.discovery_end_date > ?3"
-                ),
-                params![
-                    study.id,
-                    scope,
-                    &end_s,
-                    study.current_segment_seq,
-                    fp_config_hash
-                ],
-                |r| r.get(0),
-            )?;
+            let blocked: usize = if study.ignore_discovery_watermark {
+                0
+            } else {
+                db.query_row(
+                    &format!(
+                        "SELECT count(*) {SYNC_BASE_FILTER} AND f.discovery_end_date IS NOT NULL AND f.discovery_end_date > ?3"
+                    ),
+                    params![
+                        study.id,
+                        scope,
+                        &end_s,
+                        study.current_segment_seq,
+                        fp_config_hash
+                    ],
+                    |r| r.get(0),
+                )?
+            };
+            let filter = if study.ignore_discovery_watermark {
+                SYNC_BASE_FILTER
+            } else {
+                SYNC_FILTER
+            };
             let mut stmt = db.prepare(&format!(
-                "SELECT f.id, f.expr_toml, f.source, f.expr_hash {SYNC_FILTER} ORDER BY f.id"
+                "SELECT f.id, f.expr_toml, f.source, f.expr_hash {filter} ORDER BY f.id"
             ))?;
             let mut rows = stmt.query(params![
                 study.id,

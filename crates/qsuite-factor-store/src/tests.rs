@@ -1608,7 +1608,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
                 warmup_days: 5,
             },
         ],
-        context_factors: vec![],
+        extra_factors: vec![],
         combine_config: CombineConfig {
             train_window: 20,
             ..Default::default()
@@ -1617,6 +1617,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
         folds: vec![FoldSummary {
             pool: None,
             fold_index: 0,
+            slice_seq: None,
             train_start: date,
             train_end: date,
             valid_start: Some(date),
@@ -1646,7 +1647,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
             split_share: 1.0,
             mean_coef: None,
             coef_std: None,
-            is_context: false,
+            is_extra: false,
         }],
         fold_models: Vec::new(),
         oos_predicted_cells: 7,
@@ -1678,7 +1679,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
         parent_ids,
         train_min_list_days: 30,
         input_factors: &snapshots,
-        context_factors: &[],
+        extra_factors: &[],
         model_blob_sha256: &model_sha,
         report,
     };
@@ -2447,6 +2448,8 @@ fn study_input<'a>(
         exec_price: "open",
         segments,
         phases,
+        ignore_discovery_watermark: false,
+        holdout_policy: HoldoutCombinePolicy::default(),
         set_default: false,
     }
 }
@@ -2914,7 +2917,7 @@ fn segment_visibility_and_production_locks() {
     let mut combo = qsuite_factor_types::combine::CombineReport {
         combo_hash: "combo".into(),
         factors: vec![],
-        context_factors: vec![],
+        extra_factors: vec![],
         combine_config: Default::default(),
         eval: later.clone(),
         folds: vec![],
@@ -2935,7 +2938,7 @@ fn segment_visibility_and_production_locks() {
                 parent_ids: &parents,
                 train_min_list_days: 60,
                 input_factors: &[],
-                context_factors: &[],
+                extra_factors: &[],
                 model_blob_sha256: &"b".repeat(64),
                 report: &combo,
             },
@@ -3949,6 +3952,7 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
             model_str: text.into(),
             members: Vec::new(),
             linear: None,
+            active_input_indices: None,
         }]
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), text);
@@ -4584,6 +4588,8 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
                 binding(PhaseKind::FactorCombine, 1),
                 binding(PhaseKind::HoldoutAudit, 2),
             ],
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
             set_default: true,
         })
         .unwrap();
@@ -4616,6 +4622,8 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
                 binding(PhaseKind::FactorCombine, 1),
                 binding(PhaseKind::HoldoutAudit, 2),
             ],
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap();
@@ -4835,6 +4843,8 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
                 phase_kind: PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
             set_default: true,
         })
         .unwrap();
@@ -5015,6 +5025,8 @@ fn holdout_audit_enforces_zero_tuning_contract_and_preserves_locked_eval() {
                 binding(PhaseKind::FactorScreening, 1),
                 binding(PhaseKind::HoldoutAudit, 2),
             ],
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
             set_default: true,
         })
         .unwrap();
@@ -5288,6 +5300,8 @@ fn advance_study_enqueues_and_deduplicates_segment_eval_tasks() {
                     segment_seq: 3,
                 },
             ],
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
             set_default: true,
         })
         .unwrap();
@@ -5377,6 +5391,8 @@ fn saved_study_cancels_all_active_and_paused_task_kinds() {
                 phase_kind: PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
             set_default: true,
         })
         .unwrap();
@@ -7070,6 +7086,8 @@ fn holdout_signal_role_filter_and_gru_combine_segment_eval_auto_enqueue() {
                 binding(PhaseKind::FactorCombine, 2),
                 binding(PhaseKind::HoldoutAudit, 3),
             ],
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
             set_default: true,
         })
         .unwrap();
@@ -7826,7 +7844,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
 
 #[test]
 fn v27_experiment_assets_tags_archive_and_validate_link() {
-    assert_eq!(CURRENT_DB_VERSION, 29);
+    assert_eq!(CURRENT_DB_VERSION, 30);
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
@@ -8054,25 +8072,22 @@ fn combine_run_validates_monotone_constraints_and_context_factors() {
         make_run(Some(vec![a.id, b.id]), bad_val),
         Err(FactorStoreError::InvalidInput(_))
     ));
-    // Linear model rejects context_factor_ids and monotone_constraints.
+    // Linear model accepts extra_factor_ids, rejects monotone_constraints.
     let mut lin_ctx = CombineConfig {
         linear: Some(LinearTrainParams::default()),
-        context_factor_ids: Some(vec![c.id]),
+        extra_factor_ids: Some(vec![c.id]),
         ..Default::default()
     };
-    assert!(matches!(
-        make_run(Some(vec![a.id, b.id]), lin_ctx.clone()),
-        Err(FactorStoreError::InvalidInput(_))
-    ));
-    lin_ctx.context_factor_ids = None;
+    assert!(make_run(Some(vec![a.id, b.id]), lin_ctx.clone()).is_ok());
+    lin_ctx.extra_factor_ids = None;
     lin_ctx.lgbm.monotone_constraints = Some(vec![1, -1]);
     assert!(matches!(
         make_run(Some(vec![a.id, b.id]), lin_ctx),
         Err(FactorStoreError::InvalidInput(_))
     ));
-    // Missing context factor rejected.
+    // Missing extra factor rejected.
     let bad_ctx = CombineConfig {
-        context_factor_ids: Some(vec![999_999]),
+        extra_factor_ids: Some(vec![999_999]),
         ..Default::default()
     };
     assert!(matches!(
@@ -8093,7 +8108,8 @@ fn combine_run_validates_monotone_constraints_and_context_factors() {
     ));
     // Out-of-order input_factor_ids are co-sorted with monotone_constraints.
     let mut ok_cfg = CombineConfig {
-        context_factor_ids: Some(vec![c.id]),
+        extra_factor_ids: Some(vec![c.id]),
+        ts_zscore_factor_ids: Some(vec![c.id]),
         ts_norm_window: Some(120),
         ..Default::default()
     };
@@ -8104,7 +8120,8 @@ fn combine_run_validates_monotone_constraints_and_context_factors() {
         run.combine_config.lgbm.monotone_constraints,
         Some(vec![-1, 1])
     );
-    assert_eq!(run.combine_config.context_factor_ids, Some(vec![c.id]));
+    assert_eq!(run.combine_config.extra_factor_ids, Some(vec![c.id]));
+    assert_eq!(run.combine_config.ts_zscore_factor_ids, Some(vec![c.id]));
     assert_eq!(run.combine_config.ts_norm_window, Some(120));
 }
 
@@ -8139,6 +8156,8 @@ fn net_top5_excess_cost_ranking_and_legacy_eval_v3_deser() {
         positive_year_ratio: None,
         folded_count: 0,
         has_fingerprint: false,
+        active_slices: 0,
+        total_slices: 0,
     };
     let high_gross_high_turn = item(1, 0.25, 0.95);
     let mod_gross_low_turn = item(2, 0.20, 0.15);
@@ -8206,6 +8225,8 @@ fn pit_factor_set_validation_and_static_candidate_selection() {
                 phase_kind: PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap();
@@ -8523,14 +8544,10 @@ fn combine_run_context_inputs_and_complete_lineage() {
             },
         )
         .unwrap();
-    assert!(
-        s.study_combine_context_inputs(&run_plain)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(s.study_combine_extra_inputs(&run_plain).unwrap().is_empty());
 
     let mut with_ctx_cfg = no_ctx_cfg.clone();
-    with_ctx_cfg.context_factor_ids = Some(vec![ctx.id]);
+    with_ctx_cfg.extra_factor_ids = Some(vec![ctx.id]);
     let run_ctx = s
         .create_study_combine_run(
             Some(&study.id.to_string()),
@@ -8545,7 +8562,7 @@ fn combine_run_context_inputs_and_complete_lineage() {
             },
         )
         .unwrap();
-    let loaded_ctx = s.study_combine_context_inputs(&run_ctx).unwrap();
+    let loaded_ctx = s.study_combine_extra_inputs(&run_ctx).unwrap();
     assert_eq!(
         loaded_ctx.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![ctx.id]
@@ -8570,7 +8587,7 @@ fn combine_run_context_inputs_and_complete_lineage() {
         CombineReport {
             combo_hash: hash.into(),
             factors: vec![make_meta(&a), make_meta(&b)],
-            context_factors: ctx_meta,
+            extra_factors: ctx_meta,
             combine_config: cfg.clone(),
             eval: ev,
             folds: vec![],
@@ -8595,7 +8612,7 @@ fn combine_run_context_inputs_and_complete_lineage() {
 
     s.mark_study_combine_run_running(run_ctx.id).unwrap();
     let done_ctx = s
-        .complete_study_combine_run_with_context(
+        .complete_study_combine_run_with_extra(
             run_ctx.id,
             &make_report("combo_hash_ctx", &with_ctx_cfg, vec![make_meta(&ctx)]),
             &[make_snap(&a), make_snap(&b)],
@@ -8610,11 +8627,785 @@ fn combine_run_context_inputs_and_complete_lineage() {
         .get_factor_detail_in_study(Some(study.id), &result_id.to_string())
         .unwrap();
     let lgbm_spec = detail.lgbm_spec.expect("lgbm_spec");
-    assert_eq!(lgbm_spec.context_factors.len(), 1);
-    assert_eq!(lgbm_spec.context_factors[0].id, Some(ctx.id));
+    assert_eq!(lgbm_spec.extra_factors.len(), 1);
+    assert_eq!(lgbm_spec.extra_factors[0].id, Some(ctx.id));
     let mut parents = detail.factor.parent_ids.clone();
     parents.sort_unstable();
     let mut expected_parents = vec![a.id, b.id, ctx.id];
     expected_parents.sort_unstable();
     assert_eq!(parents, expected_parents);
+}
+
+#[test]
+fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() {
+    // 1. Explicit v29 -> v30 schema migration preserves study & renames context_factors_json -> extra_factors_json.
+    let mig_dir = Fixture::empty_dir();
+    std::fs::create_dir_all(&mig_dir).unwrap();
+    let db_path = mig_dir.join("factors.db");
+    drop(FactorStore::open_pool_default(db_path.clone()).unwrap());
+    let legacy_conn = Connection::open(&db_path).unwrap();
+    legacy_conn
+        .execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             DROP INDEX IF EXISTS idx_factor_combine_seg_models_blob;
+             DROP TABLE IF EXISTS factor_combine_segment_models;
+             ALTER TABLE factor_combine_specs RENAME COLUMN extra_factors_json TO context_factors_json;
+             ALTER TABLE study_factor_set_items DROP COLUMN total_slices;
+             ALTER TABLE study_factor_set_items DROP COLUMN active_slices;
+             DROP INDEX IF EXISTS idx_study_factor_set_slices_seg;
+             DROP TABLE IF EXISTS study_factor_set_slices;
+             ALTER TABLE studies DROP COLUMN holdout_policy;
+             ALTER TABLE studies DROP COLUMN ignore_discovery_watermark;
+             DELETE FROM schema_migrations WHERE namespace = 'factor' AND version = 30;
+             PRAGMA foreign_keys=ON;",
+        )
+        .unwrap();
+    let stamp = "2025-01-01T00:00:00Z";
+    legacy_conn
+        .execute(
+            "INSERT INTO studies(market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,created_at,updated_at)
+             VALUES('cn_a','1d',0.0,'legacy','desc','all-stock','000300.SH',60,'none','open',1,?1,?1)",
+            [stamp],
+        )
+        .unwrap();
+    let legacy_study_id = legacy_conn.last_insert_rowid();
+    legacy_conn
+        .execute(
+            "INSERT INTO study_segments(study_id,seq,name,start_date,end_date) VALUES(?1,1,'S1','2020-01-02','2023-12-29')",
+            [legacy_study_id],
+        )
+        .unwrap();
+    legacy_conn
+        .execute(
+            "INSERT INTO study_phases(study_id,phase_kind,segment_seq) VALUES(?1,'factor_screening',1)",
+            [legacy_study_id],
+        )
+        .unwrap();
+    legacy_conn
+        .execute(
+            "INSERT INTO factors(market,name,expr_toml,expr_hash,kind,source,is_composite,created_at,updated_at)
+             VALUES('cn_a','leg_m','','h_leg','lgbm','manual',1,?1,?1)",
+            [stamp],
+        )
+        .unwrap();
+    let legacy_fid = legacy_conn.last_insert_rowid();
+    legacy_conn
+        .execute(
+            "INSERT INTO factor_combine_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,context_factors_json,model_blob_sha256,folds_json,feature_importance_json,oos_predicted_cells)
+             VALUES(?1,'all-stock','000300.SH',60,'2020-01-02','2023-12-29','{}','[]','[{\"id\":99,\"name\":\"ctx\",\"expr_hash\":\"hc\",\"warmup_days\":0,\"expr_toml\":\"x\"}]',?2,'[]','[]',0)",
+            rusqlite::params![legacy_fid, "a".repeat(64)],
+        )
+        .unwrap();
+    drop(legacy_conn);
+
+    let mig_store = FactorStore::open_pool_default(mig_dir.join("factors.db")).unwrap();
+    let conn = Connection::open(mig_store.path()).unwrap();
+    assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
+    let leg_study = mig_store
+        .resolve_study(Some(&legacy_study_id.to_string()))
+        .unwrap();
+    assert!(!leg_study.ignore_discovery_watermark);
+    assert_eq!(
+        leg_study.holdout_policy,
+        HoldoutCombinePolicy::FrozenLastFold
+    );
+    let renamed: String = conn
+        .query_row(
+            "SELECT extra_factors_json FROM factor_combine_specs WHERE factor_id=?1",
+            [legacy_fid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(renamed.contains("\"ctx\""));
+
+    // 2. V1: Rolling spec validation, all-etf neutralize rejection, watermark firewall & post-unlock leak block.
+    let f = Fixture::empty();
+    let s = &f.store;
+    let etf_study = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "etf_neut",
+            description: "",
+            universe: "all-etf",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::FrozenLastFold,
+            set_default: false,
+            segments: &[StudySegmentInput {
+                name: "S1".into(),
+                start_date: "2020-01-02".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            }],
+        })
+        .unwrap();
+    let err_etf = s.create_study_factor_set(
+        Some(&etf_study.id.to_string()),
+        &CreateStudyFactorSetInput {
+            name: "bad-etf-neut".into(),
+            description: None,
+            source_kind: FactorSetSourceKind::Derived,
+            source_model_id: None,
+            spec: FactorSetFilterSpec {
+                neutralize: Some(qsuite_factor_types::eval::NeutralizeMode::Sector),
+                ..Default::default()
+            },
+            factor_ids: None,
+            tags: vec![],
+            include_composites: false,
+        },
+    );
+    assert!(matches!(err_etf, Err(FactorStoreError::InvalidInput(_))));
+
+    let segs = [
+        StudySegmentInput {
+            name: "Train".into(),
+            start_date: "2020-01-02".into(),
+            end_date: Some("2023-12-29".into()),
+        },
+        StudySegmentInput {
+            name: "Holdout".into(),
+            start_date: "2024-01-02".into(),
+            end_date: Some("2024-12-31".into()),
+        },
+    ];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+        binding(PhaseKind::HoldoutAudit, 2),
+    ];
+    let mut rolling_input = study_input("rolling-study", &segs, &phases);
+    rolling_input.ignore_discovery_watermark = true;
+    rolling_input.holdout_policy = HoldoutCombinePolicy::RollingContinuation;
+    let study = s.create_study(rolling_input).unwrap();
+    assert!(study.ignore_discovery_watermark);
+    assert_eq!(
+        study.holdout_policy,
+        HoldoutCombinePolicy::RollingContinuation
+    );
+
+    // Invalid rolling specs rejected.
+    for bad_roll in [
+        FactorSetRollingSpec {
+            step_bars: 0,
+            window_bars: 20,
+            eval_horizon: 1,
+            head_quantile: 0.1,
+            max_replacements: None,
+            auto_import_global: true,
+        },
+        FactorSetRollingSpec {
+            step_bars: 5,
+            window_bars: 10,
+            eval_horizon: 0,
+            head_quantile: 0.1,
+            max_replacements: None,
+            auto_import_global: true,
+        },
+        FactorSetRollingSpec {
+            step_bars: 5,
+            window_bars: 10,
+            eval_horizon: 1,
+            head_quantile: 0.6,
+            max_replacements: None,
+            auto_import_global: true,
+        },
+    ] {
+        let err = s.create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "bad-roll".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    rolling: Some(bad_roll),
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+                include_composites: false,
+            },
+        );
+        assert!(matches!(err, Err(FactorStoreError::InvalidInput(_))));
+    }
+
+    // Create global factors: f_before (before unlock, null watermark), f_after (after unlock, null watermark), f_wm (watermark 2022-06-01).
+    let f_before = create(s, "f_before", "close", &[]).unwrap();
+    let f_wm = create(s, "f_wm", "open", &[]).unwrap();
+    let f_after = create(s, "f_after", "high", &[]).unwrap();
+    let db = Connection::open(s.path()).unwrap();
+    db.execute(
+        "UPDATE factors SET discovery_end_date = NULL, created_at = '2023-01-01T00:00:00Z' WHERE id = ?1",
+        [f_before.id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE factors SET discovery_end_date = '2022-06-01', created_at = '2023-01-01T00:00:00Z' WHERE id = ?1",
+        [f_wm.id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE factors SET discovery_end_date = NULL, created_at = '2024-06-01T00:00:00Z' WHERE id = ?1",
+        [f_after.id],
+    )
+    .unwrap();
+    let spec_roll = FactorSetFilterSpec {
+        rolling: Some(FactorSetRollingSpec {
+            step_bars: 5,
+            window_bars: 20,
+            eval_horizon: 1,
+            head_quantile: 0.1,
+            max_replacements: Some(1),
+            auto_import_global: true,
+        }),
+        ..Default::default()
+    };
+    let cands_on = s
+        .rolling_slice_candidates(
+            study.id,
+            &spec_roll,
+            "2022-01-01".parse().unwrap(),
+            Some("2024-01-02T00:00:00Z"),
+        )
+        .unwrap();
+    let ids_on: std::collections::BTreeSet<i64> = cands_on.iter().map(|c| c.factor_id).collect();
+    assert!(ids_on.contains(&f_before.id));
+    assert!(ids_on.contains(&f_wm.id));
+    assert!(!ids_on.contains(&f_after.id)); // post-unlock leak blocked even when ignore_discovery_watermark=true!
+
+    // With ignore_discovery_watermark=false, only watermark <= window_end passes.
+    let study_off = s
+        .update_study(
+            &study.id.to_string(),
+            UpdateStudyInput {
+                ignore_discovery_watermark: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let cands_off = s
+        .rolling_slice_candidates(
+            study_off.id,
+            &spec_roll,
+            "2022-01-01".parse().unwrap(),
+            Some("2024-01-02T00:00:00Z"),
+        )
+        .unwrap();
+    assert!(cands_off.is_empty());
+    let cands_off2 = s
+        .rolling_slice_candidates(
+            study_off.id,
+            &spec_roll,
+            "2022-06-01".parse().unwrap(),
+            Some("2024-01-02T00:00:00Z"),
+        )
+        .unwrap();
+    assert_eq!(
+        cands_off2.iter().map(|c| c.factor_id).collect::<Vec<_>>(),
+        vec![f_wm.id]
+    );
+
+    // complete_rolling_factor_set_build & append_rolling_factor_set_slices + immutability + auto-attach.
+    let created_set = s
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "roll-set".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: spec_roll,
+                factor_ids: None,
+                tags: vec![],
+                include_composites: false,
+            },
+        )
+        .unwrap();
+    let task_id = created_set.set.build_task_id.unwrap();
+    let set_id = created_set.set.id;
+    let plan = s.prepare_factor_set_build(task_id).unwrap();
+    db.execute(
+        "UPDATE tasks SET status='running', state_version=state_version+1 WHERE task_id=?1",
+        [task_id],
+    )
+    .unwrap();
+    let s0 = FactorSetSliceRecord {
+        set_id,
+        segment_seq: 1,
+        slice_seq: 0,
+        window_start: "2020-01-02".into(),
+        window_end: "2020-06-01".into(),
+        effective_date: "2020-06-03".into(),
+        eval_config_hash: "h0".into(),
+        factor_ids: vec![f_before.id, f_wm.id],
+        replaced_count: 0,
+        jaccard_prev: None,
+        created_at: String::new(),
+    };
+    assert!(
+        s.complete_rolling_factor_set_build(
+            task_id,
+            plan.run_epoch,
+            study.id,
+            1,
+            set_id,
+            std::slice::from_ref(&s0),
+            Some("h0"),
+        )
+        .unwrap()
+    );
+    // Reject overwriting prior slice_seq.
+    let bad_append = s.append_rolling_factor_set_slices(
+        study.id,
+        set_id,
+        2,
+        &[FactorSetSliceRecord {
+            segment_seq: 2,
+            slice_seq: 0,
+            ..s0
+        }],
+    );
+    assert!(matches!(bad_append, Err(FactorStoreError::InvalidInput(_))));
+    // Append new segment slice attaching f_after to study_factors as evaluated/seeded.
+    let s1 = FactorSetSliceRecord {
+        set_id,
+        segment_seq: 2,
+        slice_seq: 1,
+        window_start: "2023-06-01".into(),
+        window_end: "2023-12-28".into(),
+        effective_date: "2024-01-02".into(),
+        eval_config_hash: "h1".into(),
+        factor_ids: vec![f_wm.id, f_after.id],
+        replaced_count: 1,
+        jaccard_prev: Some(1.0 / 3.0),
+        created_at: String::new(),
+    };
+    let all_slices = s
+        .append_rolling_factor_set_slices(study.id, set_id, 2, &[s1])
+        .unwrap();
+    assert_eq!(all_slices.len(), 2);
+    assert!(s.has_slices_recorded_for_segment(set_id, 2).unwrap());
+    let detail = s
+        .get_study_factor_set(Some(&study.id.to_string()), set_id)
+        .unwrap();
+    assert_eq!(detail.slices.len(), 2);
+    let wm_item = detail
+        .items
+        .iter()
+        .find(|i| i.factor_id == f_wm.id)
+        .unwrap();
+    assert_eq!((wm_item.active_slices, wm_item.total_slices), (2, 2));
+    let before_item = detail
+        .items
+        .iter()
+        .find(|i| i.factor_id == f_before.id)
+        .unwrap();
+    assert_eq!(
+        (before_item.active_slices, before_item.total_slices),
+        (1, 2)
+    );
+
+    // FactorSortField::{NetTop5Excess5d, NetTop5Excess10d} sorting with custom annualization.
+    let mut sort_items = vec![
+        FactorSetItemSummary {
+            research: qsuite_factor_types::eval::ResearchMetrics {
+                top5_ann_excess_5d: Some(0.20),
+                top5_one_sided_turnover_5d: Some(0.9),
+                top5_ann_excess_10d: Some(0.10),
+                top5_one_sided_turnover_10d: Some(0.1),
+                ..Default::default()
+            },
+            margin_bps: None,
+            factor_id: 1,
+            name: None,
+            description: None,
+            ir: None,
+            fitness: None,
+            rank_ic_mean: None,
+            rank_ic_ir: None,
+            ann_excess_return: None,
+            two_sided_turnover: None,
+            rank_autocorr_1d: None,
+            positive_year_ratio: None,
+            folded_count: 0,
+            has_fingerprint: false,
+            active_slices: 0,
+            total_slices: 0,
+        },
+        FactorSetItemSummary {
+            research: qsuite_factor_types::eval::ResearchMetrics {
+                top5_ann_excess_5d: Some(0.15),
+                top5_one_sided_turnover_5d: Some(0.05),
+                top5_ann_excess_10d: Some(0.30),
+                top5_one_sided_turnover_10d: Some(0.9),
+                ..Default::default()
+            },
+            margin_bps: None,
+            factor_id: 2,
+            name: None,
+            description: None,
+            ir: None,
+            fitness: None,
+            rank_ic_mean: None,
+            rank_ic_ir: None,
+            ann_excess_return: None,
+            two_sided_turnover: None,
+            rank_autocorr_1d: None,
+            positive_year_ratio: None,
+            folded_count: 0,
+            has_fingerprint: false,
+            active_slices: 0,
+            total_slices: 0,
+        },
+    ];
+    sort_factor_set_items_with_ann(
+        &mut sort_items,
+        FactorSetPriority::NetTop5Excess5d,
+        30.0,
+        365.0,
+        5,
+    );
+    assert_eq!(sort_items[0].factor_id, 2);
+    sort_factor_set_items_with_ann(
+        &mut sort_items,
+        FactorSetPriority::NetTop5Excess10d,
+        30.0,
+        365.0,
+        10,
+    );
+    assert_eq!(sort_items[0].factor_id, 2);
+
+    // 3. V3: Segment combine model persistence, CAS GC protection, and holdout_policy lock.
+    let seg_sha = "c".repeat(64);
+    let rec = SegmentCombineModelRecord {
+        factor_id: f_before.id,
+        study_id: study.id,
+        segment_seq: 2,
+        input_factors: vec![],
+        extra_factors: vec![],
+        model_blob_sha256: seg_sha.clone(),
+        folds: vec![],
+        oos_predicted_cells: 42,
+        created_at: String::new(),
+    };
+    s.save_segment_combine_model(&rec).unwrap();
+    let got = s
+        .get_segment_combine_model(f_before.id, study.id, 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.model_blob_sha256, seg_sha);
+    assert_eq!(got.oos_predicted_cells, 42);
+    assert!(
+        s.latest_segment_combine_model_up_to(f_before.id, study.id, 1)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        s.latest_segment_combine_model_up_to(f_before.id, study.id, 3)
+            .unwrap()
+            .unwrap()
+            .segment_seq,
+        2
+    );
+    assert!(active_model_blob_hashes_in(&db).unwrap().contains(&seg_sha));
+    assert!(
+        s.factor_combine_train_segment_seq(study.id, f_before.id)
+            .unwrap()
+            .is_none()
+    );
+    let lock_err = s.update_study(
+        &study.id.to_string(),
+        UpdateStudyInput {
+            holdout_policy: Some(HoldoutCombinePolicy::FrozenLastFold),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        lock_err,
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
+
+    // 4. Additional rolling_slice_candidates branches (parent_set_id & auto_import=false)
+    //    and validated_extra_and_column_configs error paths.
+    let manual_parent = s
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "parent-manual".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![f_wm.id, f_before.id]),
+                tags: vec![],
+                include_composites: false,
+            },
+        )
+        .unwrap()
+        .set;
+    let spec_parent = FactorSetFilterSpec {
+        parent_set_id: Some(manual_parent.id),
+        exclude_ids: vec![f_before.id],
+        rolling: Some(FactorSetRollingSpec {
+            step_bars: 5,
+            window_bars: 20,
+            eval_horizon: 1,
+            head_quantile: 0.1,
+            max_replacements: Some(1),
+            auto_import_global: true,
+        }),
+        ..Default::default()
+    };
+    let parent_cands = s
+        .rolling_slice_candidates(study.id, &spec_parent, "2022-06-01".parse().unwrap(), None)
+        .unwrap();
+    assert_eq!(
+        parent_cands.iter().map(|c| c.factor_id).collect::<Vec<_>>(),
+        vec![f_wm.id]
+    );
+    let spec_local = FactorSetFilterSpec {
+        rolling: Some(FactorSetRollingSpec {
+            step_bars: 5,
+            window_bars: 20,
+            eval_horizon: 1,
+            head_quantile: 0.1,
+            max_replacements: None,
+            auto_import_global: false,
+        }),
+        ..Default::default()
+    };
+    let local_cands = s
+        .rolling_slice_candidates(
+            study.id,
+            &spec_local,
+            "2022-06-01".parse().unwrap(),
+            Some("2024-01-02T00:00:00Z"),
+        )
+        .unwrap();
+    assert!(local_cands.iter().any(|c| c.factor_id == f_wm.id));
+
+    // validated_extra_and_column_configs error paths on rolling & static combine runs.
+    db.execute(
+        "UPDATE tasks SET status='completed', state_version=state_version+1 WHERE task_id=?1",
+        [task_id],
+    )
+    .unwrap();
+    let mut cfg_pos_mono = qsuite_factor_types::combine::CombineConfig::default();
+    cfg_pos_mono.lgbm.monotone_constraints = Some(vec![1, 0]);
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_pos_mono".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: Some(set_id),
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_pos_mono,
+                tags: vec![],
+            },
+        ),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    let cfg_bad_extra = qsuite_factor_types::combine::CombineConfig {
+        extra_factor_ids: Some(vec![999_999]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_extra".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_bad_extra,
+                tags: vec![],
+            },
+        ),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    let cfg_bad_ts = qsuite_factor_types::combine::CombineConfig {
+        ts_zscore_factor_ids: Some(vec![999_999]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_ts".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_bad_ts,
+                tags: vec![],
+            },
+        ),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    let cfg_bad_mono_dir = qsuite_factor_types::combine::CombineConfig {
+        monotone_by_factor: Some(std::collections::BTreeMap::from([(f_wm.id, 2)])),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_mono_dir".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_bad_mono_dir,
+                tags: vec![],
+            },
+        ),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    let cfg_bad_mono_static = qsuite_factor_types::combine::CombineConfig {
+        monotone_by_factor: Some(std::collections::BTreeMap::from([(999_999, 1)])),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_mono_static".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_bad_mono_static,
+                tags: vec![],
+            },
+        ),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    let cfg_bad_mono_roll = qsuite_factor_types::combine::CombineConfig {
+        monotone_by_factor: Some(std::collections::BTreeMap::from([(999_999, 1)])),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_mono_roll".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: Some(set_id),
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_bad_mono_roll,
+                tags: vec![],
+            },
+        ),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        s.create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "bad-roll-maxrep".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    rolling: Some(FactorSetRollingSpec {
+                        step_bars: 5,
+                        window_bars: 0,
+                        eval_horizon: 1,
+                        head_quantile: 0.1,
+                        max_replacements: Some(0),
+                        auto_import_global: true,
+                    }),
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+                include_composites: false,
+            },
+        ),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    sort_factor_set_items_with_ann(
+        &mut sort_items,
+        FactorSetPriority::CustomNetHeadExcess,
+        30.0,
+        365.0,
+        5,
+    );
+    assert_eq!(sort_items.len(), 2);
+    let cfg_empty_ts = qsuite_factor_types::combine::CombineConfig {
+        ts_zscore_factor_ids: Some(vec![]),
+        ..Default::default()
+    };
+    assert!(resolve_ts_zscore_col_indices(&[], &[], &cfg_empty_ts).is_empty());
+
+    // Rolling set rejects secondary_set_id / combine_op and parent_set_id + auto_import_global=true.
+    for bad_spec in [
+        FactorSetFilterSpec {
+            secondary_set_id: Some(manual_parent.id),
+            rolling: Some(FactorSetRollingSpec {
+                step_bars: 5,
+                window_bars: 20,
+                eval_horizon: 1,
+                head_quantile: 0.1,
+                max_replacements: None,
+                auto_import_global: true,
+            }),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            parent_set_id: Some(manual_parent.id),
+            rolling: Some(FactorSetRollingSpec {
+                step_bars: 5,
+                window_bars: 20,
+                eval_horizon: 1,
+                head_quantile: 0.1,
+                max_replacements: None,
+                auto_import_global: true,
+            }),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            s.create_study_factor_set(
+                Some(&study.id.to_string()),
+                &CreateStudyFactorSetInput {
+                    name: "bad-roll-combo".into(),
+                    description: None,
+                    source_kind: FactorSetSourceKind::Derived,
+                    source_model_id: None,
+                    spec: bad_spec,
+                    factor_ids: None,
+                    tags: vec![],
+                    include_composites: false,
+                },
+            ),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
+
+    // ignore_discovery_watermark & holdout_policy locked once in HoldoutAudit phase.
+    s.advance_study(&study.id.to_string()).unwrap();
+    assert!(matches!(
+        s.update_study(
+            &study.id.to_string(),
+            UpdateStudyInput {
+                ignore_discovery_watermark: Some(true),
+                ..Default::default()
+            },
+        ),
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
 }

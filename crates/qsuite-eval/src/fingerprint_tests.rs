@@ -41,7 +41,7 @@ fn hash_canonicalizes_zero_and_parameter_order_and_tracks_the_watermark() {
     params.insert("a".into(), serde_json::json!(2.5));
     let manifest_v1 = "a".repeat(64);
     let manifest_v2 = "b".repeat(64);
-    let hash = fingerprint(&config, &params, &manifest_v1);
+    let hash = fingerprint(&config, &params, &manifest_v1, None);
     assert_eq!(hash.len(), 64);
     assert!(
         hash.bytes()
@@ -49,17 +49,17 @@ fn hash_canonicalizes_zero_and_parameter_order_and_tracks_the_watermark() {
     );
     let reversed = params.into_iter().rev().collect();
     config.truncation = -0.0;
-    assert_eq!(fingerprint(&config, &reversed, &manifest_v1), hash);
-    assert_ne!(fingerprint(&config, &reversed, &manifest_v2), hash);
+    assert_eq!(fingerprint(&config, &reversed, &manifest_v1, None), hash);
+    assert_ne!(fingerprint(&config, &reversed, &manifest_v2, None), hash);
     config.data_latest_date = config.end_date;
-    assert_ne!(fingerprint(&config, &reversed, &manifest_v1), hash);
+    assert_ne!(fingerprint(&config, &reversed, &manifest_v1, None), hash);
     config.data_latest_date = date;
     config.benchmark = "000905.SH".into();
-    assert_ne!(fingerprint(&config, &reversed, &manifest_v1), hash);
+    assert_ne!(fingerprint(&config, &reversed, &manifest_v1, None), hash);
 
     let mut legacy = serde_json::to_value(config).unwrap();
     legacy.as_object_mut().unwrap().remove("benchmark");
     let legacy: EvalSummaryConfig = serde_json::from_value(legacy).unwrap();
     assert_eq!(legacy.benchmark, "000300.SH");
-    assert_eq!(fingerprint(&legacy, &reversed, &manifest_v1), hash);
+    assert_eq!(fingerprint(&legacy, &reversed, &manifest_v1, None), hash);
 }

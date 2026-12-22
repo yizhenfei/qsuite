@@ -119,8 +119,9 @@ fn dedup_panel_and_fp(
             signal_ema_halflife,
             winsor_clip_sigma,
             input_exprs,
-            context_exprs,
+            extra_exprs,
             ts_norm_window,
+            ts_zscore_col_indices,
             model_sha256,
             model_blob,
             ..
@@ -129,25 +130,17 @@ fn dedup_panel_and_fp(
             verify_blob_sha256(model_bytes, model_sha256)?;
             let fold_models = qsuite_combine::decode_fold_models_blob(model_bytes)
                 .map_err(|e| ProtoError::Parse(e.to_string()))?;
-            let checked = input_exprs
+            let mut unified_checked = input_exprs
                 .iter()
-                .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
-                .collect::<Result<Vec<_>, _>>()?;
-            let context_checked = context_exprs
-                .iter()
+                .chain(extra_exprs.iter())
                 .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
                 .collect::<Result<Vec<_>, _>>()?;
             let warmup = qsuite_combine::combine_inference_warmup(
-                &checked,
-                &context_checked,
+                &unified_checked,
+                ts_zscore_col_indices,
                 *ts_norm_window,
             );
-            let mut fields = qsuite_combine::combine_fields(&checked);
-            for c in &context_checked {
-                for &f in FieldSet::from_checked(c).iter() {
-                    fields.insert(f);
-                }
-            }
+            let fields = qsuite_combine::combine_fields(&unified_checked);
             let mut pred_engine = data.fork_admitted_session();
             let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
             let earliest = fold_models
@@ -161,6 +154,7 @@ fn dedup_panel_and_fp(
                 signal_ema_halflife: *signal_ema_halflife,
                 winsor_clip_sigma: *winsor_clip_sigma,
                 ts_norm_window: *ts_norm_window,
+                ts_zscore_col_indices: ts_zscore_col_indices.clone(),
             };
             let mut signals = if signal_ema_halflife.is_some()
                 && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
@@ -168,28 +162,29 @@ fn dedup_panel_and_fp(
                 let mut pred_eval = eval.clone();
                 pred_eval.start = earliest;
                 let pred_ctx = EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
-                qsuite_combine::predict_on_view_with_context_runtime(
+                qsuite_combine::predict_on_view_with_progress(
                     pred_ctx.0,
                     projection,
-                    &checked,
-                    &context_checked,
+                    &unified_checked,
                     &fold_models,
                     library,
                     Some(1),
                     || stop.load(Ordering::Acquire),
+                    None,
                 )?
             } else {
-                qsuite_combine::predict_on_view_with_context_runtime(
+                qsuite_combine::predict_on_view_with_progress(
                     ctx.0,
                     projection,
-                    &checked,
-                    &context_checked,
+                    &unified_checked,
                     &fold_models,
                     library,
                     Some(1),
                     || stop.load(Ordering::Acquire),
+                    None,
                 )?
             };
+            let _ = &mut unified_checked;
             if clip_pre_fold {
                 signals.retain(|&date, _| date >= earliest);
             }

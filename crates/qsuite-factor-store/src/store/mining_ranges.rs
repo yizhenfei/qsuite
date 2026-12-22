@@ -884,6 +884,12 @@ impl FactorStore {
             FactorSortField::AnnExcessReturn => "e.ann_excess_return",
             FactorSortField::MaxDrawdown => "e.max_drawdown",
             FactorSortField::TwoSidedTurnover => "e.two_sided_turnover",
+            FactorSortField::NetTop5Excess5d => {
+                "(json_extract(e.detail_json, '$.research.top5_ann_excess_5d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_5d') * (242.0 / 5.0) * (35.0 / 10000.0))"
+            }
+            FactorSortField::NetTop5Excess10d => {
+                "(json_extract(e.detail_json, '$.research.top5_ann_excess_10d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_10d') * (242.0 / 10.0) * (35.0 / 10000.0))"
+            }
             FactorSortField::CreatedAt => "rf.added_at",
             FactorSortField::UpdatedAt => "rf.updated_at",
             _ => "f.id",

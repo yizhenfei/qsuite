@@ -1268,8 +1268,22 @@ impl Run<'_> {
                     &bytes,
                 )
                 .map_err(proto_error)?;
-                let ts_norm_window = (!spec.context_factors.is_empty())
-                    .then(|| spec.combine_config.resolved_context_ts_norm_window());
+                let ts_zscore_col_indices = spec.ts_zscore_col_indices();
+                let ts_norm_window = (!ts_zscore_col_indices.is_empty())
+                    .then(|| spec.combine_config.resolved_ts_norm_window());
+                let seen_input_ids: std::collections::BTreeSet<i64> =
+                    spec.input_factors.iter().filter_map(|s| s.id).collect();
+                let input_exprs = spec
+                    .input_factors
+                    .into_iter()
+                    .map(|s| s.expr_toml)
+                    .collect();
+                let extra_exprs = spec
+                    .extra_factors
+                    .into_iter()
+                    .filter(|s| s.id.is_none_or(|id| !seen_input_ids.contains(&id)))
+                    .map(|s| s.expr_toml)
+                    .collect();
                 Ok(WireBacktestFactorSource::Combine {
                     model_kind: spec.combine_config.model_kind(),
                     preprocess: spec.combine_config.effective_preprocess(),
@@ -1279,17 +1293,10 @@ impl Run<'_> {
                     train_universe: parse_stored(spec.train_universe)?,
                     train_benchmark: parse_stored(spec.train_benchmark)?,
                     train_min_list_days: spec.train_min_list_days,
-                    input_exprs: spec
-                        .input_factors
-                        .into_iter()
-                        .map(|s| s.expr_toml)
-                        .collect(),
-                    context_exprs: spec
-                        .context_factors
-                        .into_iter()
-                        .map(|s| s.expr_toml)
-                        .collect(),
+                    input_exprs,
+                    extra_exprs,
                     ts_norm_window,
+                    ts_zscore_col_indices,
                     model_sha256,
                     model_blob,
                 })

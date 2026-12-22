@@ -1,0 +1,169 @@
+# QSuite 滚动因子集、混合预处理合成、样本外两步续滚与有符号组合调仓底座技术设计
+
+本文档记录 QSuite 在 `main`（`2e32abd`，含 PR #142 与 PR #151 基建）上补齐的四层正交底层能力设计，覆盖需求规格 `QSUITE_MULTIFACTOR_REQUIREMENTS.md` 全部模块与已对齐决策。
+
+- **适用资产域**：全平台通用（A 股股票、ETF、Crypto 现货与永续合约等）
+- **关联基线**：[study-workflow.md](study-workflow.md)、[global-factor-mining.md](global-factor-mining.md)、[factor-combine.md](factor-combine.md)、[factor-eval.md](factor-eval.md)、[strategy-sdk-portfolio-infra.md](strategy-sdk-portfolio-infra.md)、[study-holdout-audit.md](study-holdout-audit.md)
+- **兼容边界**：不触碰 `factors` 主表 DDL（与 `refactor/factor-library` 完全隔离），不触碰策略插件 C ABI（保持 `ABI_VERSION = 5` 与零浮点守卫不变）。
+
+---
+
+## 1. 架构总览与职责分层
+
+```mermaid
+flowchart TB
+    subgraph Client["客户端层 (bins/qsuite CLI & Web 只读兼容)"]
+        CLI["qsuite study create/update/show\nqsuite factor-set create/show\nqsuite combine run\nqsuite backtest run"]
+        Web["web/src/api/types.ts\ncombine.ts / ConsoleUI.tsx"]
+    end
+
+    subgraph Control["控制面 (bins/qsuited + crates/qsuite-jobs + crates/qsuite-research)"]
+        StudyGate["Study 契约门禁\n• ignore_discovery_watermark\n• holdout_policy (frozen_last_fold | rolling_continuation)"]
+        FSOrch["Rolling FactorSet 编排器\n• 步进切片 + H_c+1 结算隔离\n• 水印过滤 + 留存迟滞"]
+        HoldoutOrch["SegmentEval 两步续滚编排\n① ExtendFactorSetSlices\n② 因果续训 Combine + 合并归档扩展 CAS Blob"]
+        BtMount["Backtest 因子装配\n按 (factor_id, study_id, segment_seq) 读取同源 CAS 包"]
+    end
+
+    subgraph Storage["单池 SQLite (factor v30) + CAS Blobs"]
+        StudiesDB["studies (+ignore_discovery_watermark, +holdout_policy)"]
+        SliceDB["study_factor_set_slices (set_id, slice_seq)\nstudy_factor_set_items (+active_slices, +total_slices)"]
+        SegModelDB["factor_combine_segment_models\n(factor_id, study_id, segment_seq) -> model_blob_sha256"]
+        CombineSpecDB["factor_combine_specs (extra_factors_json)"]
+        CAS["blobs CAS (active_model_blob_hashes_in 统一 GC 保护)"]
+    end
+
+    subgraph Compute["无状态算力面 qworker (PROTOCOL_VERSION 37 -> 38)"]
+        EvalK["qsuite-eval\n动态年化 + custom_head(h, q)"]
+        CombineK["qsuite-combine (Lgbm / Linear)\n按折切片查表 + monotone_by_factor\n+ 逐列因果 TsZscore (恒同折叠)"]
+        BtK["qsuite-backtest + qsuite-strategy-sdk\n有符号多空滚动账本 + 轧差合并\n+ 影子归因 + 释放优先三段式调仓"]
+    end
+
+    CLI --> StudyGate
+    CLI --> FSOrch
+    StudyGate --> StudiesDB
+    FSOrch --> SliceDB
+    FSOrch --> EvalK
+    HoldoutOrch --> FSOrch
+    HoldoutOrch --> CombineK
+    HoldoutOrch --> SegModelDB
+    HoldoutOrch --> CAS
+    BtMount --> SegModelDB
+    BtMount --> CombineSpecDB
+    BtMount --> BtK
+```
+
+### 关键架构取舍与设计依据（Design Rationale）
+
+1. **为何将 `holdout_policy` 上收至 `studies` 表而非留在 `CombineConfig`？**
+   - 样本外评估协议与 `ignore_discovery_watermark` 一样属于课题级实验防火墙契约；置于 `studies` 单点控管可确保同一课题内所有已采纳模型遵循统一验收口径，进入 `holdout_audit` 后随课题契约锁定只读，杜绝模型间事后挑选续滚方式。
+2. **为何新增 `factor_combine_segment_models` 存储后置段累计扩展折模型包，而非就地改写 `factor_combine_specs.model_blob_sha256`？**
+   - 保证前序研发段（Segment 1）的 `factor_combine_specs`、CAS 模型包与历史评测报告 100% 不可变；
+   - 扩展包中将前序段原 `input_factors` 固定于下标 `0..M_prev`，后置段新并集因子追加于 `M_prev..M_new`，并将前序段原 `FoldModelSnapshot`（原封不动）与后置段新训练折串联归档：无论单段样本外 `EvalCombine` / `RunBacktest`，还是跨已解锁历史段回测，均共用同一 CAS Blob 且 Segment 1 逐位无漂移、后置段评测与回测 `bit-exact` 一致。
+3. **为何将 `context_factor_ids` 直接替换为 `extra_factor_ids + ts_zscore_factor_ids`？**
+   - 将“常驻挂载”与“逐列因果时序标准化”两个正交维度解耦，消除旧中位数标量折叠对行业状态与个股纵向时序的破坏；当某列在评估窗口内每一交易日所有有效证券值 bit-equal 时自动折叠为单序列广播，在全市场宏观场景下既保性能又逐位等价，同时覆盖 `Lgbm` 与 `Linear`。
+4. **为何在 `qsuite-strategy-sdk::portfolio` 全程维持零浮点定点数实现？**
+   - 延续 [strategy-sdk-portfolio-infra.md](strategy-sdk-portfolio-infra.md) 与 `scripts/check-invariants.py` 约束：死区比例与权重缩放全部用 `i64`/`i128` 定点整数与 `bps` 完成，仅将 `BookAttributionTracker` 的夏普/回撤/相关系数等无量纲统计委托至既有白名单模块 `stats.rs`，零新增浮点豁免，保持 `ABI_VERSION = 5`。
+
+---
+
+## 2. 数据库 Schema 演进（`qsuite-factor-store` Migration `v30`）
+
+```sql
+-- Migration v30: multifactor_rolling_pipeline
+
+ALTER TABLE studies
+    ADD COLUMN ignore_discovery_watermark INTEGER NOT NULL DEFAULT 0
+        CHECK (ignore_discovery_watermark IN (0, 1));
+
+ALTER TABLE studies
+    ADD COLUMN holdout_policy TEXT NOT NULL DEFAULT 'frozen_last_fold'
+        CHECK (holdout_policy IN ('frozen_last_fold', 'rolling_continuation'));
+
+CREATE TABLE study_factor_set_slices (
+    set_id           INTEGER NOT NULL REFERENCES study_factor_sets(id) ON DELETE CASCADE,
+    segment_seq      INTEGER NOT NULL,
+    slice_seq        INTEGER NOT NULL,
+    window_start     TEXT NOT NULL,
+    window_end       TEXT NOT NULL,
+    effective_date   TEXT NOT NULL,
+    eval_config_hash TEXT NOT NULL,
+    factor_ids_json  TEXT NOT NULL,
+    replaced_count   INTEGER NOT NULL DEFAULT 0,
+    jaccard_prev     REAL,
+    created_at       TEXT NOT NULL,
+    PRIMARY KEY (set_id, slice_seq),
+    UNIQUE (set_id, effective_date)
+);
+
+CREATE INDEX idx_study_factor_set_slices_seg
+    ON study_factor_set_slices(set_id, segment_seq, slice_seq);
+
+ALTER TABLE study_factor_set_items
+    ADD COLUMN active_slices INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE study_factor_set_items
+    ADD COLUMN total_slices INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE factor_combine_specs
+    RENAME COLUMN context_factors_json TO extra_factors_json;
+
+CREATE TABLE factor_combine_segment_models (
+    factor_id           INTEGER NOT NULL REFERENCES factors(id) ON DELETE CASCADE,
+    study_id            INTEGER NOT NULL REFERENCES studies(id) ON DELETE CASCADE,
+    segment_seq         INTEGER NOT NULL,
+    input_factors_json  TEXT NOT NULL,
+    extra_factors_json  TEXT NOT NULL DEFAULT '[]',
+    model_blob_sha256   TEXT NOT NULL,
+    folds_json          TEXT NOT NULL,
+    oos_predicted_cells INTEGER NOT NULL DEFAULT 0,
+    created_at          TEXT NOT NULL,
+    PRIMARY KEY (factor_id, study_id, segment_seq),
+    FOREIGN KEY (study_id, segment_seq) REFERENCES study_segments(study_id, seq) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_factor_combine_seg_models_blob
+    ON factor_combine_segment_models(model_blob_sha256);
+```
+
+**CAS GC 保护**：`active_model_blob_hashes_in` 将 `"factor_combine_segment_models"` 纳入活跃模型哈希扫描表，确保扩展模型包绝不被 GC 误删。
+
+---
+
+## 3. 四大模块核心规格
+
+### 3.1 模块一：课题水印开关、中性化域覆盖与滚动时间片 `FactorSet`
+- `StudyRecord` 新增 `ignore_discovery_watermark: bool`（默认 `false`）与 `holdout_policy: HoldoutCombinePolicy`（默认 `frozen_last_fold`）。进入 `holdout_audit` 或关闭后只读锁定；存在 `factor_combine_segment_models` 记录后 `holdout_policy` 不可修改。
+- `ignore_discovery_watermark == true` 时，`Study Factor Sync` 与 `Rolling FactorSet` 均跳过 `f.discovery_end_date` 过滤且 `firewall_blocked_count == 0`，但数值评测与相关性去重仍严守 `<= t_win_end(s)`。
+- `FactorSetFilterSpec` 新增 `neutralize: Option<NeutralizeMode>` 与 `rolling: Option<FactorSetRollingSpec>`（`step_bars`, `window_bars`, `eval_horizon`, `head_quantile`, `max_replacements`, `auto_import_global`）。
+- 滚动切片因果边界：`i_win_end = i_eff - (eval_horizon + 1)`，`i_win_start = i_win_end - window_bars + 1`。跨样本段续算沿同一相位步进。
+- 在位留存迟滞（`max_replacements = Some(R)`）：阶段 A 保留 `include_ids` 与满足正净超额底线的前 `M_keep = |I_prev|.saturating_sub(R)` 位在位因子做正交基座；阶段 B 联合在位剩余与达标新挑战者按当期优先级降序正交补齐，新挑战者入选数严格 `<= R`。
+
+### 3.2 模块二：样本外锁定契约两步因果续滚
+- 课题 `holdout_policy == RollingContinuation` 推进至后置样本段时，在 `SegmentEval` 中对已采纳 `Lgbm` / `Linear` 模型执行：
+  1. 若绑定滚动 `FactorSet`，幂等续算该段新切片（同一滚动集仅执行一次，前序段切片只读）；
+  2. 基于锁定契约续训该段折模型（`fold_index_offset = prev_folds.len()`），保持前序段 `input_factors` 在 `0..M_prev`、新并集因子追加在 `M_prev..M_new`，串联 `[prev_folds..., new_folds...]` 写 CAS Blob 并登记至 `factor_combine_segment_models`；
+  3. 用该扩展模型包执行 `EvalCombine`，回测装配按同源 `(factor_id, study_id, segment_seq)` 加载（缺失时返回 `409 Conflict`，不静默降级）。
+
+### 3.3 模块三：`Combine` 按片查表、`monotone_by_factor` 与逐列因果 `TsZscore`
+- `CombineConfig` 移除 `context_factor_ids`，新增 `extra_factor_ids`、`ts_zscore_factor_ids`、`monotone_by_factor`（仅 `Lgbm`，与 `lgbm.monotone_constraints` 互斥且滚动集强制用前者）。
+- `FoldModelSnapshot` 新增 `active_input_indices: Option<Vec<u16>>`，`FoldSummary` 新增 `slice_seq: Option<usize>`。
+- 折查表截止日 `t_lookup(f) = valid.start`（`valid_window > 0`）或 `pred.start`（`valid_window == 0`），取满足 `effective_date <= t_lookup(f)` 的最新切片。
+- `window::Features` 逐列因果 `ts_zscore_column`：当整段每一日所有证券位模式恒同时自动折叠为单序列广播后结果逐位一致。
+
+### 3.4 模块四：动态年化扣费指标与 `qsuite-strategy-sdk` 有符号组合调仓底座
+- `qsuite-factor-types/src/eval.rs` 提供 `annualization_periods(market, bar_interval)`（`cn_a -> 242.0`，`crypto -> crypto_bars_per_year()`）与 `HeadEvalSpec` / `custom_head_*`。
+- `FactorSortField` 新增 `net_top5_excess_5d` 与 `net_top5_excess_10d`。
+- `qsuite-strategy-sdk`：`TrancheBook`（别名 `RollingWeightBook`、`ColdStartMode`）支持有符号多空双向权重、`merge_weight_books_bps` 净额轧差合并、`Deadband::RelativeBps`、释放优先三段式调仓支持永续多空与跨零轴先平后开及保证金预算封顶、`BookAttributionTracker` 内存影子归因（统计委托 `stats.rs`，零新增浮点豁免）。
+
+---
+
+## 4. 验收测试矩阵（V1–V6）
+
+| 编号 | 覆盖模块 | 验收标准 |
+| :---: | :--- | :--- |
+| **V1** | 滚动 `FactorSet` 因果性与水印开关 | 篡改 `> t_win_end(s)` 行情重建切片 `s` 逐位一致；水印开/关精确拦截/放行且 `firewall_blocked_count == 0`；`neutralize` 覆写、`max_replacements` 与 `jaccard_prev` 精确。 |
+| **V2** | `Combine` 按片查表与验证集零重叠 | 绑定滚动 `FactorSet` 的 `Lgbm` / `Linear`（`valid_window > 0`）每折 `effective_date <= valid_start`，训练 OOS 与推理逐位一致。 |
+| **V3** | 样本外两步续滚与推理等价性 | Segment 1 不可变；全局因子按水印增量导入且拦截超期及解锁后无水印公式；`factor_combine_segment_models` 受 GC 保护；后置段 `EvalCombine` 与 `RunBacktest` 信号 `bit-exact`。 |
+| **V4** | `monotone_by_factor` 与逐列 `TsZscore` | 轮换切片单调约束对齐；恒同折叠与逐列路径逐位一致；行业/个股分化因果无泄漏；在线/离线 `bit-exact`。 |
+| **V5** | 动态年化与存量兼容 | `cn_a` (`242`) 与 `crypto` (`365` / `1h=8760`) 动态年化及自定义 `head_quantile` 精确；`v29 -> v30` 与 v1/v2/v3 CAS 包兼容。 |
+| **V6** | SDK 有符号账本、归因与零拒单压测 | A 股满仓换股与 Crypto 永续多空翻仓资金/保证金不足拒单均为 `0`；`20 -> 200` 持仓比例死区自动缩放；轧差与影子归因准确；`ABI_VERSION == 5`。 |

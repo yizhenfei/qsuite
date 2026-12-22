@@ -244,3 +244,64 @@ pub fn merge_equity_and_etf(
     }
     Ok(combined)
 }
+
+/// 有符号多袖权重净额轧差合并（支持多空双向净额抵消与总敞口比例封顶）。
+///
+/// `books` 每项为 `(book_weights_bps, sleeve_weight_bps)`，先按
+/// `sum_k (w_ik * sleeve_bps_k) / 10_000` 在 `i128` 精确轧差并剔除 `0`，
+/// 若提供 `max_gross_bps` 且 `sum(|w_i|) > max_gross_bps`，按比例整数向零缩减。
+pub fn merge_weight_books_bps(
+    books: &[(&BTreeMap<Symbol, i32>, i32)],
+    max_gross_bps: Option<i32>,
+) -> StrategyResult<BTreeMap<Symbol, i32>> {
+    if let Some(cap) = max_gross_bps
+        && cap < 0
+    {
+        return Err(format!("negative max_gross_bps: {cap}"));
+    }
+    let mut sums: BTreeMap<Symbol, i128> = BTreeMap::new();
+    for &(weights, sleeve_bps) in books {
+        if sleeve_bps < 0 {
+            return Err(format!("negative sleeve weight: {sleeve_bps} bps"));
+        }
+        if sleeve_bps == 0 {
+            continue;
+        }
+        for (&sym, &w) in weights {
+            if w == 0 {
+                continue;
+            }
+            let contrib = i128::from(w)
+                .checked_mul(i128::from(sleeve_bps))
+                .ok_or_else(|| "signed sleeve weight overflow".to_owned())?;
+            let entry = sums.entry(sym).or_insert(0);
+            *entry = entry
+                .checked_add(contrib)
+                .ok_or_else(|| "signed sleeve sum overflow".to_owned())?;
+        }
+    }
+    let mut netted: BTreeMap<Symbol, i32> = BTreeMap::new();
+    let mut gross: i128 = 0;
+    for (sym, scaled_sum) in sums {
+        let w = (scaled_sum / 10_000) as i32;
+        if w != 0 {
+            gross = gross
+                .checked_add(i128::from(w).abs())
+                .ok_or_else(|| "gross weight overflow".to_owned())?;
+            netted.insert(sym, w);
+        }
+    }
+    if let Some(cap) = max_gross_bps {
+        let cap_i = i128::from(cap);
+        if gross > cap_i && gross > 0 {
+            if cap_i == 0 {
+                return Ok(BTreeMap::new());
+            }
+            for w in netted.values_mut() {
+                *w = ((i128::from(*w) * cap_i) / gross) as i32;
+            }
+            netted.retain(|_, w| *w != 0);
+        }
+    }
+    Ok(netted)
+}

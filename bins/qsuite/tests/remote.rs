@@ -238,6 +238,10 @@ fn sdk() -> Value {
             "src/portfolio/allocate.rs",
             root.join("src/portfolio/allocate.rs"),
         ),
+        (
+            "src/portfolio/attribution.rs",
+            root.join("src/portfolio/attribution.rs"),
+        ),
         ("src/stats.rs", root.join("src/stats.rs")),
         ("src/types.rs", root.join("src/types.rs")),
         ("src/ffi.rs", root.join("src/ffi.rs")),

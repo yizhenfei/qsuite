@@ -2,8 +2,9 @@ mod engine;
 mod linear;
 mod preprocess;
 pub use engine::{
-    Fold, combine_fields, combine_fields_for_config, combine_fields_with_context,
-    combine_inference_warmup, fill_forward_label_row, schedule, schedule_strict,
+    CombineSlice, Fold, combine_fields, combine_fields_for_config, combine_fields_with_extra,
+    combine_inference_warmup, fill_forward_label_row, resolve_ts_zscore_col_indices, schedule,
+    schedule_strict,
 };
 pub use linear::{predict_linear_matrix, predict_linear_row};
 pub use preprocess::{
@@ -16,13 +17,12 @@ pub use engine::{
     adaptive_combine_memory_limit_bytes, combine_scratch_required_bytes, compute_factor_signals,
     compute_factor_signals_cancellable, decode_signals_blob, default_scratch_dir,
     detect_physical_cores, encode_signals_blob, estimate_combine_window_bytes,
-    finalize_combine_shards, finalize_combine_shards_with_context, predict_combo_signals,
+    finalize_combine_shards, finalize_combine_shards_with_extra, predict_combo_signals,
     predict_combo_signals_cancellable, predict_combo_signals_with_threads, predict_on_view,
-    predict_on_view_with_context_progress, predict_on_view_with_context_runtime,
     predict_on_view_with_progress, predict_on_view_with_runtime, prepare_combine_schedule,
-    prepare_combine_schedule_with_context, probe_scratch_volume, run_combine,
-    run_combine_shard_with_context_options, run_combine_shard_with_options,
-    run_combine_with_context_options, run_combine_with_hooks, run_combine_with_lease,
+    prepare_combine_schedule_with_extra, probe_scratch_volume, run_combine,
+    run_combine_shard_with_extra_options, run_combine_shard_with_options,
+    run_combine_with_extra_options, run_combine_with_hooks, run_combine_with_lease,
     run_combine_with_lease_and_scratch, run_combine_with_library, run_combine_with_options,
     run_combine_with_progress, run_combine_with_runtime, run_time_series_combine,
     scratch_reserve_bytes, select_fold_index, signal_matrix,

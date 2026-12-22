@@ -423,7 +423,9 @@ async fn typed_errors_and_lightgbm_filter() {
         eval_template: qsuite_eval::EvalConfig::new(start),
         combine_config: Default::default(),
         inputs: vec![],
-        context_inputs: vec![],
+        extra_inputs: vec![],
+        factor_set_slices: vec![],
+        fold_index_offset: 0,
     });
     assert!(matches!(
         backend.compute(req, None).await,
@@ -1984,7 +1986,9 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
         eval_template: gru_eval,
         combine_config: Default::default(),
         inputs: vec![],
-        context_inputs: vec![],
+        extra_inputs: vec![],
+        factor_set_slices: vec![],
+        fold_index_offset: 0,
     });
     let comb_in = Arc::new(Input::new(comb_req, None).unwrap());
     assert!(comb_in.work_units > 1);
@@ -2412,6 +2416,8 @@ async fn ordered_gru_stream_runs_12_concurrent_trials_and_delivers_in_order_with
                 min_list_days: index,
                 neutralize: qsuite_eval::NeutralizeMode::None,
                 exec_price: qsuite_eval::ExecPriceMode::Open,
+                custom_head: None,
+                periods_per_year: None,
             }))
         }
     }
@@ -2529,6 +2535,7 @@ async fn ordered_gru_stream_runs_12_concurrent_trials_and_delivers_in_order_with
                 eval_config_hash: "e".into(),
                 fp_config_hash: "f".into(),
                 panel_scope: "p".into(),
+                calendar_dates: vec![],
             })),
             ChunkExecStats {
                 compute_core_secs: core_secs,
@@ -2616,6 +2623,8 @@ async fn ordered_gru_stream_uses_effective_threads_for_multi_thread_workers() {
                 min_list_days: index,
                 neutralize: qsuite_eval::NeutralizeMode::None,
                 exec_price: qsuite_eval::ExecPriceMode::Open,
+                custom_head: None,
+                periods_per_year: None,
             }))
         }
     }
@@ -2692,6 +2701,7 @@ async fn ordered_gru_stream_uses_effective_threads_for_multi_thread_workers() {
                 eval_config_hash: "e".into(),
                 fp_config_hash: "f".into(),
                 panel_scope: "p".into(),
+                calendar_dates: vec![],
             })),
             ChunkExecStats {
                 compute_core_secs: 1.0,
@@ -3802,7 +3812,9 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
                         expr_toml: "[steps]\noutput = 'open'".into(),
                     },
                 ],
-                context_inputs: vec![],
+                extra_inputs: vec![],
+                factor_set_slices: vec![],
+                fold_index_offset: 0,
                 fold_start: idx * 4,
                 fold_end: (idx + 1) * 4,
                 total_folds: 12,
@@ -3883,7 +3895,9 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         eval_template: EvalConfig::new(day),
         combine_config: linear_cfg,
         inputs: vec![],
-        context_inputs: vec![],
+        extra_inputs: vec![],
+        factor_set_slices: vec![],
+        fold_index_offset: 0,
     });
     let req_lgbm = ComputeRequest::RunCombine(RunCombineRequest {
         segment_start: day,
@@ -3891,7 +3905,9 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         eval_template: EvalConfig::new(day),
         combine_config: lgbm_cfg,
         inputs: vec![],
-        context_inputs: vec![],
+        extra_inputs: vec![],
+        factor_set_slices: vec![],
+        fold_index_offset: 0,
     });
     assert!(!req_linear.requires_lightgbm());
     assert!(req_lgbm.requires_lightgbm());
@@ -3910,8 +3926,9 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         signal_ema_halflife: None,
         winsor_clip_sigma: None,
         ts_norm_window: None,
+        ts_zscore_col_indices: vec![],
         inputs: vec![],
-        context_inputs: vec![],
+        extra_inputs: vec![],
         fold_count: Some(4),
         model_sha256: "0".repeat(64),
         model_blob: BlobRef { offset: 0, len: 0 },

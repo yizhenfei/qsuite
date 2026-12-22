@@ -110,6 +110,7 @@ pub struct Projection {
     pub sampling: Option<Sampling>,
     pub signal_ema_halflife: Option<f64>,
     pub winsor_clip_sigma: Option<f64>,
+    pub ts_zscore_col_indices: Vec<usize>,
     pub ts_norm_window: Option<usize>,
 }
 impl From<FeaturePreprocess> for Projection {
@@ -119,6 +120,7 @@ impl From<FeaturePreprocess> for Projection {
             sampling: None,
             signal_ema_halflife: None,
             winsor_clip_sigma: None,
+            ts_zscore_col_indices: Vec::new(),
             ts_norm_window: None,
         }
     }

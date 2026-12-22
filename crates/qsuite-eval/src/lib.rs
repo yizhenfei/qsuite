@@ -53,16 +53,18 @@ fn fingerprint(
     c: &EvalSummaryConfig,
     params: &BTreeMap<String, serde_json::Value>,
     manifest_id: &str,
+    extra: Option<(Option<qsuite_factor_types::eval::HeadEvalSpec>, Option<f64>)>,
 ) -> String {
-    config_hash(c, params, manifest_id).expect("serializable eval config")
+    config_hash(c, params, manifest_id, extra).expect("serializable eval config")
 }
 
 fn config_hash(
     c: &EvalSummaryConfig,
     params: &BTreeMap<String, serde_json::Value>,
     manifest_id: &str,
+    extra: Option<(Option<qsuite_factor_types::eval::HeadEvalSpec>, Option<f64>)>,
 ) -> Result<String, serde_json::Error> {
-    let bytes = serde_json::to_vec(&(
+    let base = (
         "eval_v4",
         manifest_id,
         c.start_date.to_string(),
@@ -79,7 +81,15 @@ fn config_hash(
         c.ic_horizon,
         c.quantiles,
         params,
-    ))?;
+    );
+    let bytes = match extra {
+        Some((ch, ann)) if ch.is_some() || ann.is_some() => serde_json::to_vec(&(
+            base,
+            ch.map(|s| (s.horizon, s.head_quantile.to_bits())),
+            ann.map(f64::to_bits),
+        ))?,
+        _ => serde_json::to_vec(&base)?,
+    };
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
@@ -104,7 +114,12 @@ pub fn seed_config_hash(
         ic_horizon: c.ic_horizon,
         quantiles: c.quantiles,
     };
-    config_hash(&summary, &BTreeMap::new(), view.manifest_id.as_str())
+    config_hash(
+        &summary,
+        &BTreeMap::new(),
+        view.manifest_id.as_str(),
+        Some((c.custom_head, c.periods_per_year)),
+    )
 }
 
 pub fn evaluate_factor_report(
@@ -441,7 +456,12 @@ impl EvalContext<'_> {
             self.obs_dates.len(),
             self.max_warmup_days,
         );
-        fingerprint(&summary, &BTreeMap::new(), self.0.manifest_id.as_str())
+        fingerprint(
+            &summary,
+            &BTreeMap::new(),
+            self.0.manifest_id.as_str(),
+            Some((config.custom_head, config.periods_per_year)),
+        )
     }
 }
 
@@ -454,24 +474,37 @@ fn build_report(
     params: BTreeMap<String, serde_json::Value>,
     config: &EvalConfig,
 ) -> FactorEvalReport {
+    let ann = config.periods_per_year.unwrap_or(metrics::ANN);
     let summary = summary_config(context, config, &sample.dates, sim.daily.len(), warmup_days);
-    let rank_ic = metrics::ic_summary(
+    let rank_ic = metrics::ic_summary_with_ann(
         sim.ic.iter().map(|r| r.rank_ic).collect(),
         config.ic_horizon,
+        ann,
     );
-    let quantiles = config.quantiles.then(|| metrics::quantiles(sim.quantiles));
+    let quantiles = config
+        .quantiles
+        .then(|| metrics::quantiles_with_ann(sim.quantiles, ann));
     let research = research::summarize(context, sample, config, &rank_ic, quantiles.as_ref());
     FactorEvalReport {
         research: Some(research),
         expr_hash,
-        eval_config_hash: fingerprint(&summary, &params, context.0.manifest_id.as_str()),
+        eval_config_hash: fingerprint(
+            &summary,
+            &params,
+            context.0.manifest_id.as_str(),
+            Some((config.custom_head, config.periods_per_year)),
+        ),
         param_overrides_json: serde_json::to_string(&params).expect("serializable parameters"),
         config: summary,
-        ic: metrics::ic_summary(sim.ic.iter().map(|r| r.ic).collect(), config.ic_horizon),
+        ic: metrics::ic_summary_with_ann(
+            sim.ic.iter().map(|r| r.ic).collect(),
+            config.ic_horizon,
+            ann,
+        ),
         rank_ic,
-        portfolio: metrics::portfolio(&sim.daily, config.booksize, true),
+        portfolio: metrics::portfolio_with_ann(&sim.daily, config.booksize, true, ann),
         constraints: sim.constraints,
-        yearly_breakdown: metrics::yearly(&sim.daily, config.booksize),
+        yearly_breakdown: metrics::yearly_with_ann(&sim.daily, config.booksize, ann),
         quantiles,
         daily: sim.daily,
         ic_series: sim.ic,

@@ -258,6 +258,36 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
         }
         require_ready(db, id)?;
     }
+    if let Some(mode) = s.neutralize
+        && study.universe == "all-etf"
+        && mode.requires_stock_universe()
+    {
+        return Err(InvalidInput(format!(
+            "neutralize mode {mode:?} is not supported for all-etf studies"
+        )));
+    }
+    if let Some(r) = &s.rolling {
+        if r.step_bars < 1
+            || r.window_bars < 20
+            || r.eval_horizon < 1
+            || r.eval_horizon >= r.window_bars
+            || !r.head_quantile.is_finite()
+            || r.head_quantile <= 0.0
+            || r.head_quantile > 0.5
+        {
+            return Err(InvalidInput("invalid rolling factor set parameters".into()));
+        }
+        if s.secondary_set_id.is_some() || s.combine_op.is_some() {
+            return Err(InvalidInput(
+                "rolling factor set cannot specify secondary_set_id or combine_op".into(),
+            ));
+        }
+        if s.parent_set_id.is_some() && r.auto_import_global {
+            return Err(InvalidInput(
+                "rolling factor set with parent_set_id requires auto_import_global=false".into(),
+            ));
+        }
+    }
     if s.max_factors == Some(0) {
         return Err(InvalidInput("max_factors must be positive".into()));
     }
@@ -451,6 +481,8 @@ fn pool(
                     positive_year_ratio: None,
                     folded_count: 0,
                     has_fingerprint: false,
+                    active_slices: 0,
+                    total_slices: 0,
                 },
                 eval_id: ev.map(|e| e.eval_id),
                 accepted: r.get(3)?,
@@ -657,6 +689,8 @@ fn load_window_evals_by_hash_in(
                     positive_year_ratio,
                     folded_count: 0,
                     has_fingerprint: false,
+                    active_slices: 0,
+                    total_slices: 0,
                 },
             );
         }
@@ -718,19 +752,25 @@ fn populate_has_fingerprint(
     populate_has_fingerprint_bounded(db, study, min_start, max_end, items, stop)
 }
 
-pub fn passes_factor_set_scalar(i: &FactorSetItemSummary, s: &FactorSetFilterSpec) -> bool {
+pub fn passes_factor_set_scalar_with_ann(
+    i: &FactorSetItemSummary,
+    s: &FactorSetFilterSpec,
+    periods_per_year: f64,
+) -> bool {
     let cost_bps = s.resolved_round_trip_cost_bps();
-    let net_5d = net_top5_excess(
+    let net_5d = net_head_excess(
         i.research.top5_ann_excess_5d,
         i.research.top5_one_sided_turnover_5d,
         5,
         cost_bps,
+        periods_per_year,
     );
-    let net_10d = net_top5_excess(
+    let net_10d = net_head_excess(
         i.research.top5_ann_excess_10d,
         i.research.top5_one_sided_turnover_10d,
         10,
         cost_bps,
+        periods_per_year,
     );
     [
         (i.ir, s.min_ir),
@@ -755,17 +795,20 @@ pub fn passes_factor_set_scalar(i: &FactorSetItemSummary, s: &FactorSetFilterSpe
             .is_none_or(|max| i.rank_autocorr_1d.is_some_and(|x| x <= max))
 }
 
-fn passes_scalar(i: &FactorSetItemSummary, s: &FactorSetFilterSpec) -> bool {
-    passes_factor_set_scalar(i, s)
+pub fn passes_factor_set_scalar(i: &FactorSetItemSummary, s: &FactorSetFilterSpec) -> bool {
+    passes_factor_set_scalar_with_ann(i, s, 242.0)
 }
 
-pub fn sort_factor_set_items(
+pub fn sort_factor_set_items_with_ann(
     items: &mut [FactorSetItemSummary],
     priority: FactorSetPriority,
     round_trip_cost_bps: f64,
+    periods_per_year: f64,
+    custom_horizon: usize,
 ) {
     let score = |i: &FactorSetItemSummary| {
-        let value = priority.score(i, round_trip_cost_bps)?;
+        let value =
+            priority.score_with_ann(i, round_trip_cost_bps, periods_per_year, custom_horizon)?;
         Some(if priority == FactorSetPriority::LowTurnover {
             -value
         } else {
@@ -780,8 +823,28 @@ pub fn sort_factor_set_items(
     });
 }
 
-fn sort(items: &mut [FactorSetItemSummary], s: &FactorSetFilterSpec) {
-    sort_factor_set_items(items, s.sort_by, s.resolved_round_trip_cost_bps());
+pub fn sort_factor_set_items(
+    items: &mut [FactorSetItemSummary],
+    priority: FactorSetPriority,
+    round_trip_cost_bps: f64,
+) {
+    sort_factor_set_items_with_ann(items, priority, round_trip_cost_bps, 242.0, 10);
+}
+
+fn sort_for_study(
+    items: &mut [FactorSetItemSummary],
+    study: &StudyRecord,
+    s: &FactorSetFilterSpec,
+) {
+    let ann = qsuite_factor_types::eval::annualization_periods(&study.market, &study.bar_interval);
+    let custom_h = s.rolling.as_ref().map_or(10, |r| r.eval_horizon);
+    sort_factor_set_items_with_ann(
+        items,
+        s.sort_by,
+        s.resolved_round_trip_cost_bps(),
+        ann,
+        custom_h,
+    );
 }
 
 fn mean(
@@ -838,10 +901,12 @@ fn expand_excluded_ids(db: &Connection, s: &FactorSetFilterSpec) -> Result<HashS
 
 fn scalar_items(
     db: &Connection,
+    study: &StudyRecord,
     s: &FactorSetFilterSpec,
     all: &Pool,
     stop: Option<&AtomicBool>,
 ) -> Result<(usize, Vec<FactorSetItemSummary>)> {
+    let ann = qsuite_factor_types::eval::annualization_periods(&study.market, &study.bar_interval);
     let allowed = |e: &PoolEntry| s.include_composites || !e.is_composite;
     let members = |id: Option<i64>| -> Result<BTreeSet<i64>> {
         let Some(id) = id else {
@@ -879,7 +944,7 @@ fn scalar_items(
             .collect()
     };
     let source_count = items.len();
-    items.retain(|i| passes_scalar(i, s));
+    items.retain(|i| passes_factor_set_scalar_with_ann(i, s, ann));
     if let Some(min_pyr) = s.min_positive_year_ratio {
         populate_positive_year_ratios(db, &mut items, all, stop)?;
         items.retain(|i| i.positive_year_ratio.is_some_and(|v| v >= min_pyr));
@@ -894,7 +959,7 @@ fn evaluate_set(
     all: &Pool,
     stop: Option<&AtomicBool>,
 ) -> Result<FactorSetPreview> {
-    let (source_count, mut items) = scalar_items(db, s, all, stop)?;
+    let (source_count, mut items) = scalar_items(db, study, s, all, stop)?;
     let metric_passed_count = items.len();
     let excluded = expand_excluded_ids(db, s)?;
     if !excluded.is_empty() {
@@ -911,7 +976,7 @@ fn evaluate_set(
             }
         }
     }
-    sort(&mut items, s);
+    sort_for_study(&mut items, study, s);
 
     let selected_count = items.len();
     let mean_ir = mean(&items, |i| i.ir);
@@ -964,8 +1029,9 @@ fn records(
     let mut rows = stmt.query(params![study.id, id])?;
     let mut result = Vec::new();
     let all = pool(db, study, false, id, None)?;
-    let mut members =
-        db.prepare("SELECT factor_id,folded_count FROM study_factor_set_items WHERE set_id=?")?;
+    let mut members = db.prepare(
+        "SELECT factor_id,folded_count,active_slices,total_slices FROM study_factor_set_items WHERE set_id=?",
+    )?;
     while let Some(r) = rows.next()? {
         let include_items = id.is_some();
         let id: i64 = r.get("id")?;
@@ -977,23 +1043,30 @@ fn records(
         let mut member_rows = Vec::new();
         let mut entries = members.query([id])?;
         while let Some(entry) = entries.next()? {
-            member_rows.push((entry.get::<_, i64>(0)?, entry.get::<_, usize>(1)?));
+            member_rows.push((
+                entry.get::<_, i64>(0)?,
+                entry.get::<_, usize>(1)?,
+                entry.get::<_, usize>(2)?,
+                entry.get::<_, usize>(3)?,
+            ));
         }
         let mut items = Vec::with_capacity(member_rows.len());
         if let Some(ref hash) = eval_hash {
-            let member_ids: Vec<i64> = member_rows.iter().map(|&(fid, _)| fid).collect();
+            let member_ids: Vec<i64> = member_rows.iter().map(|&(fid, _, _, _)| fid).collect();
             let window_map = load_window_evals_by_hash_in(db, hash, &member_ids)?;
             let mut missing_ids = Vec::new();
-            for &(fid, folded) in &member_rows {
+            for &(fid, folded, active_slices, total_slices) in &member_rows {
                 if let Some(mut item) = window_map.get(&fid).cloned() {
                     item.folded_count = folded;
+                    item.active_slices = active_slices;
+                    item.total_slices = total_slices;
                     items.push(item);
                 } else {
-                    missing_ids.push((fid, folded));
+                    missing_ids.push((fid, folded, active_slices, total_slices));
                 }
             }
             if !missing_ids.is_empty() {
-                for (fid, folded) in missing_ids {
+                for (fid, folded, active_slices, total_slices) in missing_ids {
                     if let Some((name, desc)) = db
                         .query_row(
                             "SELECT name, description FROM factors WHERE id=?",
@@ -1023,6 +1096,8 @@ fn records(
                             positive_year_ratio: None,
                             folded_count: folded,
                             has_fingerprint: false,
+                            active_slices,
+                            total_slices,
                         });
                     }
                 }
@@ -1045,20 +1120,22 @@ fn records(
                         None,
                     )?;
                 }
-                sort(&mut items, &spec);
+                sort_for_study(&mut items, study, &spec);
             }
         } else {
-            for (fid, folded) in member_rows {
+            for (fid, folded, active_slices, total_slices) in member_rows {
                 if let Some(pool_entry) = all.get(&fid) {
                     let mut item = pool_entry.item.clone();
                     item.folded_count = folded;
+                    item.active_slices = active_slices;
+                    item.total_slices = total_slices;
                     items.push(item);
                 }
             }
             if include_items {
                 populate_positive_year_ratios(db, &mut items, &all, None)?;
                 populate_has_fingerprint(db, study, &mut items, None)?;
-                sort(&mut items, &spec);
+                sort_for_study(&mut items, study, &spec);
             }
         }
         let status = readiness(r.get("status")?);
@@ -1112,12 +1189,18 @@ fn records(
         if !include_items {
             items = Vec::new();
         }
+        let slices = if include_items && set.spec.is_rolling() {
+            load_factor_set_slices_in(db, id)?
+        } else {
+            Vec::new()
+        };
         let task_id = set.build_task_id;
         result.push(StudyFactorSetDetail {
             set,
             task_id,
             factor_ids: items.iter().map(|i| i.factor_id).collect(),
             items,
+            slices,
         });
     }
     Ok(result)
@@ -1154,6 +1237,12 @@ impl FactorStore {
         if spec.is_point_in_time() {
             return Err(InvalidInput(
                 "point-in-time factor set preview is not supported; use factor-set create with --wait".into(),
+            ));
+        }
+        if spec.is_rolling() {
+            return Err(InvalidInput(
+                "rolling factor set preview is not supported; use factor-set create with --wait"
+                    .into(),
             ));
         }
         validate(&tx, &study, spec)?;
@@ -1294,6 +1383,12 @@ impl FactorStore {
             validate(db, &study, spec)?;
             let pit_window = resolve_pit_window(&study, spec)?;
             let is_pit = pit_window.is_some();
+            let is_rolling = spec.is_rolling();
+            if is_rolling && input.factor_ids.is_some() {
+                return Err(InvalidInput(
+                    "rolling factor set cannot specify explicit factor_ids".into(),
+                ));
+            }
             if let Some(mid) = input.source_model_id {
                 let valid = db
                     .prepare(
@@ -1307,9 +1402,14 @@ impl FactorStore {
             }
             let build = input.factor_ids.is_none()
                 && input.source_kind == FactorSetSourceKind::Derived
-                && (spec.max_abs_rank_corr.is_some() || is_pit);
+                && (spec.max_abs_rank_corr.is_some()
+                    || is_pit
+                    || is_rolling
+                    || spec.neutralize.is_some());
             let excluded = expand_excluded_ids(db, spec)?;
-            let (ids, frozen_candidates, metric_passed_count) = if is_pit && build {
+            let (ids, frozen_candidates, metric_passed_count) = if is_rolling && build {
+                (BTreeSet::new(), Vec::new(), 0)
+            } else if is_pit && build {
                 let end_bound = pit_window
                     .and_then(|(_, end)| end)
                     .map(|d| d.to_string());
@@ -1365,7 +1465,7 @@ impl FactorStore {
                             "include_ids contains composite factors (pass --include-composites / include_composites=true to allow): {composite_ids:?}"
                         )));
                     }
-                    let (_, mut items) = scalar_items(db, spec, &all, None)?;
+                    let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
                     if !excluded.is_empty() {
                         items.retain(|i| !excluded.contains(&i.factor_id));
                     }
@@ -1375,7 +1475,7 @@ impl FactorStore {
                             items.push(all[&id].item.clone());
                         }
                     }
-                    sort(&mut items, spec);
+                    sort_for_study(&mut items, &study, spec);
                     if spec.max_abs_rank_corr.is_none()
                         && let Some(limit) = spec.max_factors
                     {
@@ -1400,8 +1500,8 @@ impl FactorStore {
                             "include_ids contains composite factors (pass --include-composites / include_composites=true to allow): {composite_ids:?}"
                         )));
                     }
-                    let (_, mut items) = scalar_items(db, spec, &all, None)?;
-                    sort(&mut items, spec);
+                    let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
+                    sort_for_study(&mut items, &study, spec);
                     let frozen_candidates: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
                     let count = items.len();
                     let mut ids: BTreeSet<_> = items.into_iter().map(|i| i.factor_id).collect();
@@ -1417,7 +1517,7 @@ impl FactorStore {
                     (ids, frozen_candidates, count)
                 }
             };
-            if ids.is_empty() {
+            if !(is_rolling && build) && ids.is_empty() {
                 return Err(InvalidInput(
                     "factor set must contain at least one factor".into(),
                 ));
@@ -1448,10 +1548,15 @@ impl FactorStore {
             )?;
             let id = db.last_insert_rowid();
             if build {
+                let task_label = if is_rolling {
+                    format!("滚动建集 · {name}")
+                } else {
+                    format!("正交建集 · {name}")
+                };
                 let task = TaskStore::create_task_with_submitter_in(
                     db,
                     TaskKind::FactorSet,
-                    &format!("正交建集 · {name}"),
+                    &task_label,
                     Some(sid),
                     TaskPriority::Normal,
                     None,
@@ -1460,8 +1565,8 @@ impl FactorStore {
                 )?;
                 db.execute(
                     "UPDATE tasks SET stage='排队等待执行', progress_done=0,
-                     progress_total=?, progress_unit='因子' WHERE task_id=?",
-                    params![metric_passed_count, task],
+                     progress_total=?, progress_unit=? WHERE task_id=?",
+                    params![metric_passed_count, if is_rolling { "切片" } else { "因子" }, task],
                 )?;
                 db.execute(
                     "INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
@@ -1750,7 +1855,7 @@ impl FactorStore {
                             .difference(&candidate_ids)
                             .filter_map(|id| all.get(id).map(|e| e.item.clone())),
                     );
-                    sort(&mut items, &spec);
+                    sort_for_study(&mut items, &study, &spec);
                     for (rank, item) in items.into_iter().enumerate() {
                         let factor_id = item.factor_id;
                         final_rank.insert(factor_id, rank);
@@ -1772,14 +1877,14 @@ impl FactorStore {
                     }
                 }
             } else {
-                let (_, mut items) = scalar_items(&tx, &spec, &all, None)?;
+                let (_, mut items) = scalar_items(&tx, &study, &spec, &all, None)?;
                 let candidate_ids: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
                 items.extend(
                     included
                         .difference(&candidate_ids)
                         .filter_map(|id| all.get(id).map(|e| e.item.clone())),
                 );
-                sort(&mut items, &spec);
+                sort_for_study(&mut items, &study, &spec);
                 for (rank, item) in items.into_iter().enumerate() {
                     let factor_id = item.factor_id;
                     final_rank.insert(factor_id, rank);
@@ -1971,4 +2076,371 @@ impl FactorStore {
             Ok(true)
         })
     }
+
+    pub fn load_factor_set_slices(&self, set_id: i64) -> Result<Vec<FactorSetSliceRecord>> {
+        let Some(db) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        load_factor_set_slices_in(&db, set_id)
+    }
+
+    pub fn has_slices_recorded_for_segment(&self, set_id: i64, segment_seq: i32) -> Result<bool> {
+        let Some(db) = self.open_ro_if_exists()? else {
+            return Ok(false);
+        };
+        Ok(db
+            .prepare_cached(
+                "SELECT 1 FROM study_factor_set_slices WHERE set_id = ?1 AND segment_seq = ?2 LIMIT 1",
+            )?
+            .exists(params![set_id, segment_seq])?)
+    }
+
+    pub fn rolling_slice_candidates(
+        &self,
+        study_id: i64,
+        spec: &FactorSetFilterSpec,
+        window_end: TradeDate,
+        holdout_unlocked_at: Option<&str>,
+    ) -> Result<Vec<FactorSetBuildCandidate>> {
+        let mut reader = self.initialized_reader()?;
+        let db = reader.transaction()?;
+        let study = load_study(&db, Some(study_id))?;
+        let win_end_str = window_end.to_string();
+        let excluded = expand_excluded_ids(&db, spec)?;
+        let auto_import = spec.rolling.as_ref().is_some_and(|r| r.auto_import_global);
+        let scope_val = scope(&study);
+        let include_comp = i32::from(spec.include_composites);
+        let mut candidates = Vec::new();
+        if let Some(parent_id) = spec.parent_set_id {
+            let mut stmt = db.prepare(
+                "SELECT f.id, f.expr_toml, f.discovery_end_date, f.created_at
+                 FROM study_factor_set_items i
+                 JOIN factors f ON f.id = i.factor_id
+                 LEFT JOIN factor_curations c ON c.factor_id = f.id
+                 WHERE i.set_id = ?1
+                   AND f.market = ?2
+                   AND f.kind = 'expr'
+                   AND (?3 = 1 OR f.is_composite = 0)
+                   AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?4))
+                   AND COALESCE(c.manual_override, '') != 'force_skip'
+                   AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep'
+                        OR (c.verdict = 'empirical_deadwood' AND c.evidence_end_date > ?5))
+                 ORDER BY f.id ASC",
+            )?;
+            let mut rows = stmt.query(params![
+                parent_id,
+                study.market,
+                include_comp,
+                scope_val,
+                win_end_str
+            ])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                if excluded.contains(&id) {
+                    continue;
+                }
+                let disc: Option<String> = r.get(2)?;
+                let created_at: String = r.get(3)?;
+                if !passes_rolling_firewall(
+                    study.ignore_discovery_watermark,
+                    disc.as_deref(),
+                    &created_at,
+                    &win_end_str,
+                    holdout_unlocked_at,
+                ) {
+                    continue;
+                }
+                candidates.push(FactorSetBuildCandidate {
+                    factor_id: id,
+                    expr_toml: r.get(1)?,
+                });
+            }
+        } else if auto_import {
+            let mut stmt = db.prepare(
+                "SELECT f.id, f.expr_toml, f.discovery_end_date, f.created_at
+                 FROM factors f
+                 LEFT JOIN factor_curations c ON c.factor_id = f.id
+                 WHERE f.market = ?1
+                   AND f.kind = 'expr'
+                   AND (?2 = 1 OR f.is_composite = 0)
+                   AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
+                   AND COALESCE(c.manual_override, '') != 'force_skip'
+                   AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep'
+                        OR (c.verdict = 'empirical_deadwood' AND c.evidence_end_date > ?4))
+                 ORDER BY f.id ASC",
+            )?;
+            let mut rows =
+                stmt.query(params![study.market, include_comp, scope_val, win_end_str])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                if excluded.contains(&id) {
+                    continue;
+                }
+                let disc: Option<String> = r.get(2)?;
+                let created_at: String = r.get(3)?;
+                if !passes_rolling_firewall(
+                    study.ignore_discovery_watermark,
+                    disc.as_deref(),
+                    &created_at,
+                    &win_end_str,
+                    holdout_unlocked_at,
+                ) {
+                    continue;
+                }
+                candidates.push(FactorSetBuildCandidate {
+                    factor_id: id,
+                    expr_toml: r.get(1)?,
+                });
+            }
+        } else {
+            let mut stmt = db.prepare(&format!(
+                "SELECT f.id, f.expr_toml, f.discovery_end_date, f.created_at
+                 FROM study_factors sf
+                 JOIN factors f ON f.id = sf.factor_id
+                 LEFT JOIN factor_curations c ON c.factor_id = f.id
+                 WHERE sf.study_id = ?1
+                   AND (?4 = 1 OR f.is_composite = 0)
+                   AND {ELIGIBLE}
+                 ORDER BY f.id ASC"
+            ))?;
+            let mut rows = stmt.query(params![study.id, win_end_str, scope_val, include_comp])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                if excluded.contains(&id) {
+                    continue;
+                }
+                let disc: Option<String> = r.get(2)?;
+                let created_at: String = r.get(3)?;
+                if !passes_rolling_firewall(
+                    study.ignore_discovery_watermark,
+                    disc.as_deref(),
+                    &created_at,
+                    &win_end_str,
+                    holdout_unlocked_at,
+                ) {
+                    continue;
+                }
+                candidates.push(FactorSetBuildCandidate {
+                    factor_id: id,
+                    expr_toml: r.get(1)?,
+                });
+            }
+        }
+        Ok(candidates)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors complete_factor_set_build signature with rolling slice records"
+    )]
+    pub fn complete_rolling_factor_set_build(
+        &self,
+        task_id: i64,
+        run_epoch: i64,
+        study_id: i64,
+        segment_seq: i32,
+        set_id: i64,
+        slices: &[FactorSetSliceRecord],
+        last_eval_config_hash: Option<&str>,
+    ) -> Result<bool> {
+        self.write_tx(|db| {
+            let current = db
+                .prepare(
+                    "SELECT 1 FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+                     WHERE fst.task_id=?1 AND t.status='running' AND fst.study_id=?2
+                     AND fst.segment_seq=?3 AND fst.set_id=?4 AND t.run_epoch=?5
+                     AND fst.task_id=(SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?4)",
+                )?
+                .exists(params![task_id, study_id, segment_seq, set_id, run_epoch])?;
+            if !current {
+                return Ok(false);
+            }
+            build_study(db, study_id, segment_seq)?;
+            if slices.is_empty() {
+                return Err(InvalidInput(
+                    "rolling factor set must produce at least one slice".into(),
+                ));
+            }
+            db.execute(
+                "DELETE FROM study_factor_set_slices WHERE set_id = ?1",
+                [set_id],
+            )?;
+            let stamp = now();
+            insert_slices_in(db, set_id, slices, &stamp)?;
+            let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
+            if union_count == 0 {
+                return Err(InvalidInput(
+                    "rolling factor set must select at least one factor across slices".into(),
+                ));
+            }
+            db.execute(
+                "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, updated_at=?3 WHERE id=?4",
+                params![union_count, last_eval_config_hash, stamp, set_id],
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub fn append_rolling_factor_set_slices(
+        &self,
+        study_id: i64,
+        set_id: i64,
+        segment_seq: i32,
+        new_slices: &[FactorSetSliceRecord],
+    ) -> Result<Vec<FactorSetSliceRecord>> {
+        self.write_tx(|db| {
+            let max_existing: Option<i64> = db.query_row(
+                "SELECT MAX(slice_seq) FROM study_factor_set_slices WHERE set_id = ?1",
+                [set_id],
+                |r| r.get(0),
+            )?;
+            if !new_slices.is_empty() {
+                let min_allowed = max_existing.map_or(0, |m| m + 1);
+                for slice in new_slices {
+                    if slice.segment_seq != segment_seq {
+                        return Err(InvalidInput(format!(
+                            "new slice #{} segment_seq {} does not match target segment {}",
+                            slice.slice_seq, slice.segment_seq, segment_seq
+                        )));
+                    }
+                    if (slice.slice_seq as i64) < min_allowed {
+                        return Err(InvalidInput(format!(
+                            "cannot overwrite prior slice #{} (max existing: {:?})",
+                            slice.slice_seq, max_existing
+                        )));
+                    }
+                }
+                let stamp = now();
+                insert_slices_in(db, set_id, new_slices, &stamp)?;
+                let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
+                db.execute(
+                    "UPDATE study_factor_sets SET factor_count=?1, updated_at=?2 WHERE id=?3",
+                    params![union_count, stamp, set_id],
+                )?;
+            }
+            load_factor_set_slices_in(db, set_id)
+        })
+    }
+}
+
+fn passes_rolling_firewall(
+    ignore_discovery_watermark: bool,
+    discovery_end_date: Option<&str>,
+    created_at: &str,
+    window_end: &str,
+    holdout_unlocked_at: Option<&str>,
+) -> bool {
+    if let Some(unlocked_at) = holdout_unlocked_at
+        && discovery_end_date.is_none()
+        && created_at > unlocked_at
+    {
+        return false;
+    }
+    if ignore_discovery_watermark {
+        return true;
+    }
+    discovery_end_date.is_some_and(|d| d <= window_end)
+}
+
+fn load_factor_set_slices_in(db: &Connection, set_id: i64) -> Result<Vec<FactorSetSliceRecord>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
+                eval_config_hash, factor_ids_json, replaced_count, jaccard_prev, created_at
+         FROM study_factor_set_slices
+         WHERE set_id = ?1
+         ORDER BY slice_seq ASC",
+    )?;
+    let mut rows = stmt.query([set_id])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let raw_ids: String = r.get(7)?;
+        let factor_ids: Vec<i64> = serde_json::from_str(&raw_ids)?;
+        out.push(FactorSetSliceRecord {
+            set_id: r.get(0)?,
+            segment_seq: r.get(1)?,
+            slice_seq: r.get::<_, i64>(2)?.max(0) as usize,
+            window_start: r.get(3)?,
+            window_end: r.get(4)?,
+            effective_date: r.get(5)?,
+            eval_config_hash: r.get(6)?,
+            factor_ids,
+            replaced_count: r.get::<_, i64>(8)?.max(0) as usize,
+            jaccard_prev: r.get(9)?,
+            created_at: r.get(10)?,
+        });
+    }
+    Ok(out)
+}
+
+fn insert_slices_in(
+    db: &Connection,
+    set_id: i64,
+    slices: &[FactorSetSliceRecord],
+    stamp: &str,
+) -> Result<()> {
+    let mut stmt = db.prepare_cached(
+        "INSERT INTO study_factor_set_slices(
+            set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
+            eval_config_hash, factor_ids_json, replaced_count, jaccard_prev, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+    for s in slices {
+        let created_at = if s.created_at.is_empty() {
+            stamp
+        } else {
+            s.created_at.as_str()
+        };
+        stmt.execute(params![
+            set_id,
+            s.segment_seq,
+            s.slice_seq as i64,
+            s.window_start,
+            s.window_end,
+            s.effective_date,
+            s.eval_config_hash,
+            serde_json::to_string(&s.factor_ids)?,
+            s.replaced_count as i64,
+            s.jaccard_prev,
+            created_at,
+        ])?;
+    }
+    Ok(())
+}
+
+fn recompute_rolling_items_in(
+    db: &Connection,
+    study_id: i64,
+    set_id: i64,
+    stamp: &str,
+) -> Result<usize> {
+    let slices = load_factor_set_slices_in(db, set_id)?;
+    let total_slices = slices.len();
+    let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+    for s in &slices {
+        let mut seen = BTreeSet::new();
+        for &fid in &s.factor_ids {
+            if seen.insert(fid) {
+                *counts.entry(fid).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut attach_stmt = db.prepare_cached(
+        "INSERT OR IGNORE INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+         VALUES (?1, ?2, 'evaluated', 'seeded', ?3, ?3)",
+    )?;
+    for &fid in counts.keys() {
+        attach_stmt.execute(params![study_id, fid, stamp])?;
+    }
+    db.execute(
+        "DELETE FROM study_factor_set_items WHERE set_id = ?1",
+        [set_id],
+    )?;
+    let mut item_stmt = db.prepare_cached(
+        "INSERT INTO study_factor_set_items(set_id, factor_id, folded_count, active_slices, total_slices)
+         VALUES (?1, ?2, 0, ?3, ?4)",
+    )?;
+    for (&fid, &active) in &counts {
+        item_stmt.execute(params![set_id, fid, active as i64, total_slices as i64])?;
+    }
+    Ok(counts.len())
 }

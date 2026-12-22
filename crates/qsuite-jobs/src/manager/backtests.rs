@@ -1346,11 +1346,43 @@ impl JobManager {
                         let spec = detail.lgbm_spec.ok_or_else(|| {
                             JobsError::Invalid("missing combine specification".into())
                         })?;
+                        let study = store.resolve_study(Some(&task.study_id.to_string()))?;
+                        let train_seg = store
+                            .factor_combine_train_segment_seq(study.id, detail.factor.id)?
+                            .unwrap_or(1);
+                        let (input_factors, extra_factors, model_sha_raw) = if study.holdout_policy
+                            == qsuite_factor_store::HoldoutCombinePolicy::RollingContinuation
+                            && task.segment_seq > train_seg
+                        {
+                            let seg_model = store
+                                .get_segment_combine_model(
+                                    detail.factor.id,
+                                    study.id,
+                                    task.segment_seq,
+                                )?
+                                .ok_or_else(|| {
+                                    JobsError::Conflict(
+                                        "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
+                                            .into(),
+                                    )
+                                })?;
+                            (
+                                seg_model.input_factors,
+                                seg_model.extra_factors,
+                                seg_model.model_blob_sha256,
+                            )
+                        } else {
+                            (
+                                spec.input_factors,
+                                spec.extra_factors,
+                                spec.model_blob_sha256,
+                            )
+                        };
                         let blob = qsuite_storage::blobs::read_blob(
                             &self.layout().blobs_dir(),
-                            &spec.model_blob_sha256,
+                            &model_sha_raw,
                         )?;
-                        let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
+                        let model_sha256 = model_sha_raw.to_ascii_lowercase();
                         qsuite_worker_proto::verify_blob_sha256(&blob, &model_sha256)
                             .map_err(|e| JobsError::Invalid(e.to_string()))?;
                         let model_blob = qsuite_worker_proto::attach_dedup_blob(
@@ -1360,8 +1392,23 @@ impl JobManager {
                             &blob,
                         )
                         .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                        let ts_norm_window = (!spec.context_factors.is_empty())
-                            .then(|| spec.combine_config.resolved_context_ts_norm_window());
+                        let ts_zscore_col_indices =
+                            qsuite_factor_store::resolve_ts_zscore_col_indices(
+                                &input_factors,
+                                &extra_factors,
+                                &spec.combine_config,
+                            );
+                        let ts_norm_window = (!ts_zscore_col_indices.is_empty())
+                            .then(|| spec.combine_config.resolved_ts_norm_window());
+                        let seen_input_ids: std::collections::BTreeSet<i64> =
+                            input_factors.iter().filter_map(|i| i.id).collect();
+                        let input_exprs =
+                            input_factors.into_iter().map(|i| i.expr_toml).collect();
+                        let extra_exprs = extra_factors
+                            .into_iter()
+                            .filter(|i| i.id.is_none_or(|fid| !seen_input_ids.contains(&fid)))
+                            .map(|i| i.expr_toml)
+                            .collect();
                         WireBacktestFactorSource::Combine {
                             model_kind: spec.combine_config.model_kind(),
                             preprocess: spec.combine_config.effective_preprocess(),
@@ -1371,17 +1418,10 @@ impl JobManager {
                             train_universe: parse(&spec.train_universe)?,
                             train_benchmark: parse(&spec.train_benchmark)?,
                             train_min_list_days: spec.train_min_list_days,
-                            input_exprs: spec
-                                .input_factors
-                                .into_iter()
-                                .map(|i| i.expr_toml)
-                                .collect(),
-                            context_exprs: spec
-                                .context_factors
-                                .into_iter()
-                                .map(|i| i.expr_toml)
-                                .collect(),
+                            input_exprs,
+                            extra_exprs,
                             ts_norm_window,
+                            ts_zscore_col_indices,
                             model_sha256,
                             model_blob,
                         }
@@ -1449,6 +1489,8 @@ mod phase_tests {
             benchmark: "000300.SH".into(),
             neutralize: "none".into(),
             exec_price: "open".into(),
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
             min_list_days: 60,
             status: qsuite_factor_store::StudyStatus::Active,
             is_default: false,
@@ -1638,5 +1680,250 @@ mod phase_tests {
         assert!(cm.contains("future_close_yesterday_commission_rate"));
         assert!(cm.contains("future_close_today_commission_rate"));
         assert!(cm.contains("future_maintenance_margin_rate"));
+    }
+
+    #[test]
+    fn mounted_factors_rolling_continuation_and_conflict() {
+        use qsuite_factor_store::{
+            CreateFactorInput, CreateStudyInput, FactorSource, HoldoutCombinePolicy,
+            LgbmInputFactorSnapshot, PhaseKind, SegmentCombineModelRecord, StudyPhaseBinding,
+            StudySegmentInput, UpdateStudyInput,
+        };
+        use qsuite_factor_types::combine::{CombineConfig, LinearMethod, LinearTrainParams};
+        use qsuite_storage::{PathSource, StorageLayout};
+
+        let root = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(root.path().join("home"), PathSource::Cli);
+        let blobs_dir = layout.blobs_dir();
+        let manager = JobManager::new(crate::JobsConfig {
+            seed_defaults: false,
+            ..crate::JobsConfig::new(layout)
+        })
+        .unwrap();
+        let fstore = manager.factor_store();
+        let study = fstore
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "bt-roll-test",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                ignore_discovery_watermark: true,
+                holdout_policy: HoldoutCombinePolicy::FrozenLastFold,
+                set_default: false,
+                segments: &[
+                    StudySegmentInput {
+                        name: "train".into(),
+                        start_date: "2020-01-02".into(),
+                        end_date: Some("2022-12-30".into()),
+                    },
+                    StudySegmentInput {
+                        name: "holdout".into(),
+                        start_date: "2023-01-02".into(),
+                        end_date: Some("2023-12-29".into()),
+                    },
+                ],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorCombine,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::HoldoutAudit,
+                        segment_seq: 2,
+                    },
+                ],
+            })
+            .unwrap();
+        let f1 = fstore
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    expr_toml: "[steps]\noutput = 'close'",
+                    name: Some("bf1"),
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                    is_composite: false,
+                },
+            )
+            .unwrap();
+        let f2 = fstore
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    expr_toml: "[steps]\noutput = 'open'",
+                    name: Some("bf2"),
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                    is_composite: false,
+                },
+            )
+            .unwrap();
+        let base_bytes = b"base-model-bytes";
+        let seg_bytes = b"seg2-model-bytes";
+        let base_sha = qsuite_storage::blobs::put_blob(&blobs_dir, base_bytes).unwrap();
+        let seg_sha = qsuite_storage::blobs::put_blob(&blobs_dir, seg_bytes).unwrap();
+        let mut cfg = CombineConfig {
+            ts_norm_window: Some(10),
+            ts_zscore_factor_ids: Some(vec![f2.id]),
+            ..Default::default()
+        };
+        cfg.linear = Some(LinearTrainParams {
+            method: LinearMethod::EqualRank,
+            ..Default::default()
+        });
+        let snap1 = LgbmInputFactorSnapshot {
+            id: Some(f1.id),
+            name: "bf1".into(),
+            expr_hash: f1.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: f1.expr_toml.clone(),
+        };
+        let snap2 = LgbmInputFactorSnapshot {
+            id: Some(f2.id),
+            name: "bf2".into(),
+            expr_hash: f2.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: f2.expr_toml.clone(),
+        };
+        let inputs_json = serde_json::to_string(&vec![snap1.clone(), snap2.clone()]).unwrap();
+        let extra_json = serde_json::to_string(&vec![snap2.clone()]).unwrap();
+        let model_fid: i64 = manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO factors(market,name,expr_toml,expr_hash,kind,source,is_composite,created_at,updated_at)
+                     VALUES('cn_a','lin_bt','','h_lin_bt','linear','manual',1,'2022-01-01T00:00:00Z','2022-01-01T00:00:00Z')",
+                    [],
+                )?;
+                let fid = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                     VALUES(?1,?2,'accepted','combined','2022-01-01T00:00:00Z','2022-01-01T00:00:00Z')",
+                    rusqlite::params![study.id, fid],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_combine_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,extra_factors_json,model_blob_sha256,folds_json,feature_importance_json,oos_predicted_cells)
+                     VALUES(?1,'all-stock','000300.SH',0,'2020-01-02','2022-12-30',?2,?3,?4,?5,'[]','[]',10)",
+                    rusqlite::params![
+                        fid,
+                        serde_json::to_string(&cfg).unwrap(),
+                        inputs_json,
+                        extra_json,
+                        base_sha
+                    ],
+                )?;
+                Ok::<_, rusqlite::Error>(fid)
+            })
+            .unwrap();
+        let mk_task = |seg: i32| BacktestTaskRecord {
+            id: 1,
+            task_id: 1,
+            study_id: study.id,
+            segment_seq: seg,
+            source_run_id: None,
+            name: None,
+            strategy_id: 1,
+            strategy_name: "s".into(),
+            strategy_build_id: 1,
+            build_seq: 1,
+            build_source_sha256: "0".repeat(64),
+            status: BacktestTaskStatus::Running,
+            request: BacktestTaskRequest {
+                factor_bindings: vec![qsuite_backtest_store::BacktestFactorBinding {
+                    slot: "alpha".into(),
+                    factor_id: model_fid,
+                    factor_name: Some("lin_bt".into()),
+                    factor_kind: "linear".into(),
+                }],
+                ..BacktestTaskRequest::default()
+            },
+            run_id: None,
+            error_message: None,
+            stage: None,
+            progress_done: None,
+            progress_total: None,
+            timing: None,
+            created_at: String::new(),
+            started_at: None,
+            finished_at: None,
+            updated_at: String::new(),
+        };
+
+        // (a) FrozenLastFold uses base model blob and deduplicates extra_exprs.
+        let mut blobs = Vec::new();
+        let mounted_frozen = manager.mounted_factors(&mk_task(2), &mut blobs).unwrap();
+        match &mounted_frozen[0].source {
+            WireBacktestFactorSource::Combine {
+                model_sha256,
+                extra_exprs,
+                ts_zscore_col_indices,
+                ..
+            } => {
+                assert_eq!(model_sha256, &base_sha);
+                assert!(extra_exprs.is_empty());
+                assert_eq!(ts_zscore_col_indices, &vec![1]);
+            }
+            _ => panic!("expected Combine source"),
+        }
+
+        // Switch to RollingContinuation before HoldoutAudit.
+        fstore
+            .update_study(
+                &study.id.to_string(),
+                UpdateStudyInput {
+                    holdout_policy: Some(HoldoutCombinePolicy::RollingContinuation),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // (b) Missing segment 2 continuation model returns JobsError::Conflict.
+        let err = manager
+            .mounted_factors(&mk_task(2), &mut Vec::new())
+            .unwrap_err();
+        assert!(matches!(err, JobsError::Conflict(_)));
+
+        // (c) Saved segment 2 continuation model is mounted bit-exact.
+        fstore
+            .save_segment_combine_model(&SegmentCombineModelRecord {
+                factor_id: model_fid,
+                study_id: study.id,
+                segment_seq: 2,
+                input_factors: vec![snap1, snap2.clone()],
+                extra_factors: vec![snap2],
+                model_blob_sha256: seg_sha.clone(),
+                folds: vec![],
+                oos_predicted_cells: 20,
+                created_at: String::new(),
+            })
+            .unwrap();
+        let mut blobs2 = Vec::new();
+        let mounted_cont = manager.mounted_factors(&mk_task(2), &mut blobs2).unwrap();
+        match &mounted_cont[0].source {
+            WireBacktestFactorSource::Combine {
+                model_sha256,
+                extra_exprs,
+                ts_zscore_col_indices,
+                ..
+            } => {
+                assert_eq!(model_sha256, &seg_sha);
+                assert!(extra_exprs.is_empty());
+                assert_eq!(ts_zscore_col_indices, &vec![1]);
+            }
+            _ => panic!("expected Combine source"),
+        }
     }
 }

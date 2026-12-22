@@ -409,8 +409,9 @@ impl KernelSession<'_> {
                         train_benchmark,
                         train_min_list_days,
                         input_exprs,
-                        context_exprs,
+                        extra_exprs,
                         ts_norm_window,
+                        ts_zscore_col_indices,
                         model_sha256,
                         model_blob,
                     } => {
@@ -424,17 +425,21 @@ impl KernelSession<'_> {
                             .iter()
                             .map(check_factor)
                             .collect::<Result<Vec<_>, _>>()?;
-                        let context_specs = context_exprs
+                        let extra_specs = extra_exprs
                             .iter()
                             .map(|s| FactorSpec::parse_toml(s))
                             .collect::<Result<Vec<_>, _>>()?;
-                        let context_checked = context_specs
+                        let extra_checked = extra_specs.iter().map(check_factor).collect::<Result<
+                            Vec<_>,
+                            _,
+                        >>(
+                        )?;
+                        let mut unified_checked =
+                            Vec::with_capacity(checked.len() + extra_checked.len());
+                        unified_checked.extend(checked.iter().cloned());
+                        unified_checked.extend(extra_checked.iter().cloned());
+                        let (sig_start, sig_end) = if unified_checked
                             .iter()
-                            .map(check_factor)
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let (sig_start, sig_end) = if checked
-                            .iter()
-                            .chain(&context_checked)
                             .all(CheckedFactor::is_start_date_invariant)
                         {
                             align_calendar_month_window(
@@ -459,8 +464,9 @@ impl KernelSession<'_> {
                                 train_benchmark,
                                 train_min_list_days,
                                 input_exprs: Vec::new(),
-                                context_exprs: context_exprs.clone(),
+                                extra_exprs: extra_exprs.clone(),
                                 ts_norm_window,
+                                ts_zscore_col_indices: ts_zscore_col_indices.clone(),
                                 model_sha256: String::new(),
                                 model_blob,
                             },
@@ -481,9 +487,10 @@ impl KernelSession<'_> {
                             train_min_list_days,
                             &checked,
                             &input_exprs,
-                            &context_checked,
-                            &context_exprs,
+                            &extra_checked,
+                            &extra_exprs,
                             ts_norm_window,
+                            &ts_zscore_col_indices,
                             &model_sha256,
                         );
                         let mut last_hb: Option<Instant> = None;
@@ -512,16 +519,11 @@ impl KernelSession<'_> {
                                     )
                                     .map_err(|e| ProtoError::Parse(e.to_string()))?;
                                 let warmup = qsuite_combine::combine_inference_warmup(
-                                    &checked,
-                                    &context_checked,
+                                    &unified_checked,
+                                    &ts_zscore_col_indices,
                                     ts_norm_window,
                                 );
-                                let mut fields = qsuite_combine::combine_fields(&checked);
-                                for c in &context_checked {
-                                    for &f in FieldSet::from_checked(c).iter() {
-                                        fields.insert(f);
-                                    }
-                                }
+                                let fields = qsuite_combine::combine_fields(&unified_checked);
                                 let earliest =
                                     fold_models.iter().map(|m| m.pred_start).min().unwrap();
                                 let extend_for_ema =
@@ -550,25 +552,24 @@ impl KernelSession<'_> {
                                     || self.pool.num_threads(),
                                     ExternalThreadLease::threads,
                                 );
-                                let mut rows =
-                                    qsuite_combine::predict_on_view_with_context_progress(
-                                        view,
-                                        qsuite_combine::Projection {
-                                            preprocess,
-                                            sampling,
-                                            signal_ema_halflife,
-                                            winsor_clip_sigma,
-                                            ts_norm_window,
-                                        },
-                                        &checked,
-                                        &context_checked,
-                                        &fold_models,
-                                        library.as_deref(),
-                                        Some(threads),
-                                        || stop.load(Ordering::Acquire),
-                                        Some(&mut fold_cb),
-                                    )
-                                    .map_err(map_combine_error)?;
+                                let mut rows = qsuite_combine::predict_on_view_with_progress(
+                                    view,
+                                    qsuite_combine::Projection {
+                                        preprocess,
+                                        sampling,
+                                        signal_ema_halflife,
+                                        winsor_clip_sigma,
+                                        ts_norm_window,
+                                        ts_zscore_col_indices,
+                                    },
+                                    &unified_checked,
+                                    &fold_models,
+                                    library.as_deref(),
+                                    Some(threads),
+                                    || stop.load(Ordering::Acquire),
+                                    Some(&mut fold_cb),
+                                )
+                                .map_err(map_combine_error)?;
                                 if let Some(first_date) = target_first {
                                     rows.retain(|&date, _| date >= first_date);
                                 }

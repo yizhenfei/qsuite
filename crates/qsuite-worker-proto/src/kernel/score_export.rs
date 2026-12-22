@@ -298,8 +298,9 @@ impl KernelSession<'_> {
                 train_benchmark,
                 train_min_list_days,
                 input_exprs,
-                context_exprs,
+                extra_exprs,
                 ts_norm_window,
+                ts_zscore_col_indices,
                 model_sha256,
                 model_blob,
             } => {
@@ -313,14 +314,17 @@ impl KernelSession<'_> {
                     .iter()
                     .map(check_factor)
                     .collect::<Result<Vec<_>, _>>()?;
-                let context_specs = context_exprs
+                let extra_specs = extra_exprs
                     .iter()
                     .map(|s| FactorSpec::parse_toml(s))
                     .collect::<Result<Vec<_>, _>>()?;
-                let context_checked = context_specs
+                let extra_checked = extra_specs
                     .iter()
                     .map(check_factor)
                     .collect::<Result<Vec<_>, _>>()?;
+                let mut unified_checked = Vec::with_capacity(checked.len() + extra_checked.len());
+                unified_checked.extend(checked.iter().cloned());
+                unified_checked.extend(extra_checked.iter().cloned());
                 let key = BacktestSignalKey::for_combine(
                     manifest_id,
                     start,
@@ -335,9 +339,10 @@ impl KernelSession<'_> {
                     train_min_list_days,
                     &checked,
                     &input_exprs,
-                    &context_checked,
-                    &context_exprs,
+                    &extra_checked,
+                    &extra_exprs,
                     ts_norm_window,
+                    &ts_zscore_col_indices,
                     &model_sha256,
                 );
                 signal_cache.get_or_load(key, admission.as_deref(), stop, || {
@@ -350,16 +355,11 @@ impl KernelSession<'_> {
                         qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
                             .map_err(|e| ProtoError::Parse(e.to_string()))?;
                     let warmup = qsuite_combine::combine_inference_warmup(
-                        &checked,
-                        &context_checked,
+                        &unified_checked,
+                        &ts_zscore_col_indices,
                         ts_norm_window,
                     );
-                    let mut fields = qsuite_combine::combine_fields(&checked);
-                    for c in &context_checked {
-                        for &f in FieldSet::from_checked(c).iter() {
-                            fields.insert(f);
-                        }
-                    }
+                    let fields = qsuite_combine::combine_fields(&unified_checked);
                     let earliest = fold_models
                         .iter()
                         .map(|m| m.pred_start)
@@ -389,7 +389,7 @@ impl KernelSession<'_> {
                     let threads = lease
                         .as_ref()
                         .map_or_else(|| self.pool.num_threads(), ExternalThreadLease::threads);
-                    let mut rows = qsuite_combine::predict_on_view_with_context_progress(
+                    let mut rows = qsuite_combine::predict_on_view_with_progress(
                         view,
                         qsuite_combine::Projection {
                             preprocess,
@@ -397,9 +397,9 @@ impl KernelSession<'_> {
                             signal_ema_halflife,
                             winsor_clip_sigma,
                             ts_norm_window,
+                            ts_zscore_col_indices,
                         },
-                        &checked,
-                        &context_checked,
+                        &unified_checked,
                         &fold_models,
                         library,
                         Some(threads),
@@ -732,7 +732,7 @@ mod tests {
             "[steps]\noutput = 'close / open - 1'".to_owned(),
             "[steps]\noutput = 'ts_sma(close, 3, 2) / close - 1'".to_owned(),
         ];
-        let context_exprs = vec!["[steps]\noutput = 'ts_std(close, 3)'".to_owned()];
+        let extra_exprs = vec!["[steps]\noutput = 'ts_std(close, 3)'".to_owned()];
         let inputs: Vec<WireCombineInputFactor> = input_exprs
             .iter()
             .enumerate()
@@ -742,7 +742,7 @@ mod tests {
                 expr_toml: e.clone(),
             })
             .collect();
-        let context_inputs: Vec<WireCombineInputFactor> = context_exprs
+        let extra_inputs: Vec<WireCombineInputFactor> = extra_exprs
             .iter()
             .enumerate()
             .map(|(i, e)| WireCombineInputFactor {
@@ -766,7 +766,9 @@ mod tests {
                 eval_template: eval.clone(),
                 combine_config: cfg.clone(),
                 inputs: inputs.clone(),
-                context_inputs: context_inputs.clone(),
+                extra_inputs: extra_inputs.clone(),
+                factor_set_slices: vec![],
+                fold_index_offset: 0,
             });
             let ComputeResponse::CombineCompleted(ran) =
                 backend.execute_request(run_req, &stop).unwrap()
@@ -785,8 +787,9 @@ mod tests {
                 signal_ema_halflife: cfg.signal_ema_halflife,
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 ts_norm_window: cfg.ts_norm_window,
+                ts_zscore_col_indices: vec![],
                 inputs: inputs.clone(),
-                context_inputs: context_inputs.clone(),
+                extra_inputs: extra_inputs.clone(),
                 fold_count: Some(ran.report.folds.len()),
                 model_sha256: ran.model_sha256.clone(),
                 model_blob: ran.model_blob,
@@ -798,14 +801,16 @@ mod tests {
                 panic!("expected CombineEvaluated");
             };
 
-            // Also cover RunCombineShard + FinalizeCombine with context_inputs and EMA EvalCombine.
+            // Also cover RunCombineShard + FinalizeCombine with extra_inputs and EMA EvalCombine.
             let shard_req = ComputeRequest::RunCombineShard(RunCombineShardRequest {
                 segment_start: eval.start,
                 segment_end: eval.end,
                 eval_template: eval.clone(),
                 combine_config: cfg.clone(),
                 inputs: inputs.clone(),
-                context_inputs: context_inputs.clone(),
+                extra_inputs: extra_inputs.clone(),
+                factor_set_slices: vec![],
+                fold_index_offset: 0,
                 fold_start: 0,
                 fold_end: ran.report.folds.len(),
                 total_folds: ran.report.folds.len(),
@@ -822,9 +827,10 @@ mod tests {
                 eval_template: eval.clone(),
                 combine_config: cfg.clone(),
                 inputs: inputs.clone(),
-                context_inputs: context_inputs.clone(),
+                extra_inputs: extra_inputs.clone(),
+                factor_set_slices: vec![],
                 factors: shard_out.factors.clone(),
-                context_factors: shard_out.context_factors.clone(),
+                extra_factors: shard_out.extra_factors.clone(),
                 shards: vec![WireCombineShardPart {
                     fold_start: shard_out.fold_start,
                     fold_end: shard_out.fold_end,
@@ -866,8 +872,9 @@ mod tests {
                 signal_ema_halflife: Some(3.0),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 ts_norm_window: cfg.ts_norm_window,
+                ts_zscore_col_indices: vec![],
                 inputs: inputs.clone(),
-                context_inputs: context_inputs.clone(),
+                extra_inputs: extra_inputs.clone(),
                 fold_count: Some(ran.report.folds.len()),
                 model_sha256: ran.model_sha256.clone(),
                 model_blob: ran.model_blob,
@@ -906,8 +913,9 @@ mod tests {
                 train_benchmark: eval.resolved_benchmark(),
                 train_min_list_days: eval.min_list_days,
                 input_exprs: input_exprs.clone(),
-                context_exprs: context_exprs.clone(),
+                extra_exprs: extra_exprs.clone(),
                 ts_norm_window: cfg.ts_norm_window,
+                ts_zscore_col_indices: vec![],
                 model_sha256: ran.model_sha256.clone(),
                 model_blob: ran.model_blob,
             },
@@ -945,28 +953,17 @@ mod tests {
             "RunCombine vs EvalCombine daily mismatch"
         );
 
-        // Compare exported CSV daily scores bit-for-bit against predict_on_view_with_context_runtime.
-        let checked: Vec<_> = input_exprs
+        // Compare exported CSV daily scores bit-for-bit against predict_on_view_with_progress.
+        let unified_checked: Vec<_> = input_exprs
             .iter()
-            .map(|e| check_factor(&FactorSpec::parse_toml(e).unwrap()).unwrap())
-            .collect();
-        let context_checked: Vec<_> = context_exprs
-            .iter()
+            .chain(extra_exprs.iter())
             .map(|e| check_factor(&FactorSpec::parse_toml(e).unwrap()).unwrap())
             .collect();
         let fold_models =
             qsuite_factor_types::combine::decode_fold_models_blob(&ran.blobs).unwrap();
-        let warmup = qsuite_combine::combine_inference_warmup(
-            &checked,
-            &context_checked,
-            cfg.ts_norm_window,
-        );
-        let mut fields = qsuite_combine::combine_fields(&checked);
-        for c in &context_checked {
-            for &f in FieldSet::from_checked(c).iter() {
-                fields.insert(f);
-            }
-        }
+        let warmup =
+            qsuite_combine::combine_inference_warmup(&unified_checked, &[], cfg.ts_norm_window);
+        let fields = qsuite_combine::combine_fields(&unified_checked);
         let view = engine
             .prepare(&DataRequest {
                 eval_start: eval.start,
@@ -979,15 +976,15 @@ mod tests {
                 sim_context: None,
             })
             .unwrap();
-        let direct = qsuite_combine::predict_on_view_with_context_runtime(
+        let direct = qsuite_combine::predict_on_view_with_progress(
             view,
             cfg.projection(),
-            &checked,
-            &context_checked,
+            &unified_checked,
             &fold_models,
             None,
             Some(2),
             || false,
+            None,
         )
         .unwrap();
         let direct_map: std::collections::BTreeMap<(String, String), u64> = direct

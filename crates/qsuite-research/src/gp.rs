@@ -91,6 +91,8 @@ fn build_eval_config(
         booksize: 10_000_000.0,
         ic_horizon: 1,
         quantiles: true,
+        custom_head: None,
+        periods_per_year: None,
         param_overrides: Vec::new(),
     })
 }

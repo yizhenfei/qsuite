@@ -704,6 +704,8 @@ fn combine_study(manager: &JobManager, name: &str) -> i64 {
             min_list_days: 0,
             neutralize: "market",
             exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[
                 StudySegmentInput {

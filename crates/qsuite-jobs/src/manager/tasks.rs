@@ -2082,6 +2082,8 @@ mod tests {
                 min_list_days: 0,
                 neutralize: "none",
                 exec_price: "open",
+                ignore_discovery_watermark: false,
+                holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
                 set_default,
                 segments: &[StudySegmentInput {
                     name: "train".into(),
@@ -2244,6 +2246,8 @@ mod tests {
                 min_list_days: 0,
                 neutralize: "none",
                 exec_price: "open",
+                ignore_discovery_watermark: false,
+                holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
                 set_default: false,
                 segments: &[StudySegmentInput {
                     name: "train".into(),

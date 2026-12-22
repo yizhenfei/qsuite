@@ -23,10 +23,9 @@ pub const EXPR_ANALYSIS_VERSION: i64 = 1;
 pub mod gp;
 mod gru;
 mod lgbm;
-pub use lgbm::SegmentEvalTaskRecord;
-pub use lgbm::active_model_blob_hashes_in;
 #[cfg(test)]
 pub(crate) use lgbm::enqueue_segment_eval_in;
+pub use lgbm::{SegmentEvalTaskRecord, active_model_blob_hashes_in, resolve_ts_zscore_col_indices};
 pub(crate) mod migrate_v23;
 pub(crate) mod mining;
 pub mod mining_ranges;
@@ -249,6 +248,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 29,
         name: "pit_factor_sets_and_combine_context",
         sql: include_str!("schema_v29.sql"),
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 30,
+        name: "multifactor_rolling_pipeline",
+        sql: include_str!("schema_v30.sql"),
     },
 ];
 
