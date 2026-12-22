@@ -2273,6 +2273,7 @@ mod tests {
                         parents: &[],
                         source: qsuite_factor_store::FactorSource::Manual,
                         source_model: None,
+                        is_composite: false,
                     },
                 )
                 .unwrap();

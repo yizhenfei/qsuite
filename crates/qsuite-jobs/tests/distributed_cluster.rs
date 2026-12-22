@@ -2750,6 +2750,7 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
+                    is_composite: false,
                 },
             )
             .unwrap();
