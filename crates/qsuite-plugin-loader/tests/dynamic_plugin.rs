@@ -187,10 +187,10 @@ macro_rules! assert_metric_bits {
             total_slippage_cost,
         );
         assert_metric_bits!(@optional $actual, $expected;
-            total_return, annualized_return, benchmark_total_return, benchmark_annualized_return,
-            excess_return, annualized_excess_return, annualized_volatility, sharpe_ratio,
-            sortino_ratio, calmar_ratio, information_ratio, daily_win_rate, trade_win_rate,
-            profit_loss_ratio, avg_daily_turnover, annualized_turnover,
+            total_return, cagr, benchmark_total_return, benchmark_annualized_return,
+            excess_return, annualized_excess_return, volatility, sharpe,
+            sortino, calmar, information_ratio, daily_win_rate, trade_win_rate,
+            profit_loss_ratio, avg_daily_turnover, turnover,
         );
         assert_eq!($actual.max_drawdown.to_bits(), $expected.max_drawdown.to_bits());
     };

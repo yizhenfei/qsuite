@@ -108,21 +108,41 @@ fn run_order_clause(alias: &str, sort: BacktestRunSort, order: BacktestSortOrder
             )
         }
         field => {
-            let json_key = match field {
-                BacktestRunSort::AnnualizedReturn => "annualized_return",
-                BacktestRunSort::AnnualizedExcessReturn => "annualized_excess_return",
-                BacktestRunSort::SharpeRatio => "sharpe_ratio",
-                BacktestRunSort::MaxDrawdown => "max_drawdown",
-                BacktestRunSort::CalmarRatio => "calmar_ratio",
-                BacktestRunSort::AnnualizedTurnover => "annualized_turnover",
+            let expr = match field {
+                BacktestRunSort::AnnualizedReturn => {
+                    format!(
+                        "coalesce(json_extract({alias}.metrics_json, '$.cagr'), json_extract({alias}.metrics_json, '$.annualized_return'))"
+                    )
+                }
+                BacktestRunSort::AnnualizedExcessReturn => {
+                    format!("json_extract({alias}.metrics_json, '$.annualized_excess_return')")
+                }
+                BacktestRunSort::SharpeRatio => {
+                    format!(
+                        "coalesce(json_extract({alias}.metrics_json, '$.sharpe'), json_extract({alias}.metrics_json, '$.sharpe_ratio'))"
+                    )
+                }
+                BacktestRunSort::MaxDrawdown => {
+                    format!("json_extract({alias}.metrics_json, '$.max_drawdown')")
+                }
+                BacktestRunSort::CalmarRatio => {
+                    format!(
+                        "coalesce(json_extract({alias}.metrics_json, '$.calmar'), json_extract({alias}.metrics_json, '$.calmar_ratio'))"
+                    )
+                }
+                BacktestRunSort::AnnualizedTurnover => {
+                    format!(
+                        "coalesce(json_extract({alias}.metrics_json, '$.turnover'), json_extract({alias}.metrics_json, '$.annualized_turnover'))"
+                    )
+                }
                 BacktestRunSort::Id
                 | BacktestRunSort::CreatedAt
                 | BacktestRunSort::TotalFills
-                | BacktestRunSort::TotalFundingPnl => "created_at",
+                | BacktestRunSort::TotalFundingPnl => {
+                    format!("json_extract({alias}.metrics_json, '$.created_at')")
+                }
             };
-            format!(
-                "CAST(json_extract({alias}.metrics_json, '$.{json_key}') AS REAL) {dir} NULLS LAST, {alias}.id DESC"
-            )
+            format!("CAST({expr} AS REAL) {dir} NULLS LAST, {alias}.id DESC")
         }
     }
 }
@@ -944,11 +964,11 @@ fn build_single_experiment_row(run: &BacktestRunSummary) -> BacktestExperimentRo
         archived_at: run.archived_at.clone(),
         phases_completed: 1,
         phases_expected: 1,
-        cagr: summarize_metric(std::iter::once((0, run.metrics.annualized_return))),
-        sharpe: summarize_metric(std::iter::once((0, run.metrics.sharpe_ratio))),
+        cagr: summarize_metric(std::iter::once((0, run.metrics.cagr))),
+        sharpe: summarize_metric(std::iter::once((0, run.metrics.sharpe))),
         max_drawdown: summarize_metric(std::iter::once((0, Some(run.metrics.max_drawdown)))),
-        calmar: summarize_metric(std::iter::once((0, run.metrics.calmar_ratio))),
-        turnover: summarize_metric(std::iter::once((0, run.metrics.annualized_turnover))),
+        calmar: summarize_metric(std::iter::once((0, run.metrics.calmar))),
+        turnover: summarize_metric(std::iter::once((0, run.metrics.turnover))),
         capacity_wan: capacity_wan_of(run),
         config: run.config.clone(),
         created_at: run.created_at.clone(),
@@ -1012,12 +1032,12 @@ fn build_group_experiment_row(
         cagr: summarize_metric(
             members
                 .iter()
-                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.annualized_return)),
+                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.cagr)),
         ),
         sharpe: summarize_metric(
             members
                 .iter()
-                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.sharpe_ratio)),
+                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.sharpe)),
         ),
         max_drawdown: summarize_metric(
             members
@@ -1027,12 +1047,12 @@ fn build_group_experiment_row(
         calmar: summarize_metric(
             members
                 .iter()
-                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.calmar_ratio)),
+                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.calmar)),
         ),
         turnover: summarize_metric(
             members
                 .iter()
-                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.annualized_turnover)),
+                .map(|r| (r.phase_offset.unwrap_or(0), r.metrics.turnover)),
         ),
         capacity_wan,
         config: first.config.clone(),
@@ -1077,15 +1097,9 @@ fn sort_run_summaries(rows: &mut [BacktestRunSummary], sort: BacktestExperimentS
     rows.sort_by(|a, b| {
         let ord = match sort {
             BacktestExperimentSort::Created => b.id.cmp(&a.id),
-            BacktestExperimentSort::Sharpe => {
-                cmp_opt_desc(a.metrics.sharpe_ratio, b.metrics.sharpe_ratio)
-            }
-            BacktestExperimentSort::Calmar => {
-                cmp_opt_desc(a.metrics.calmar_ratio, b.metrics.calmar_ratio)
-            }
-            BacktestExperimentSort::Cagr => {
-                cmp_opt_desc(a.metrics.annualized_return, b.metrics.annualized_return)
-            }
+            BacktestExperimentSort::Sharpe => cmp_opt_desc(a.metrics.sharpe, b.metrics.sharpe),
+            BacktestExperimentSort::Calmar => cmp_opt_desc(a.metrics.calmar, b.metrics.calmar),
+            BacktestExperimentSort::Cagr => cmp_opt_desc(a.metrics.cagr, b.metrics.cagr),
             BacktestExperimentSort::Maxdd => {
                 cmp_opt_asc(Some(a.metrics.max_drawdown), Some(b.metrics.max_drawdown))
             }
@@ -1250,5 +1264,36 @@ fn resolve_target_in(
                 candidates.join(", ")
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_order_clause_coalesces_canonical_and_legacy_keys() {
+        for (sort, expected) in [
+            (BacktestRunSort::Id, "r.id DESC"),
+            (BacktestRunSort::CreatedAt, "r.created_at DESC, r.id DESC"),
+            (BacktestRunSort::AnnualizedReturn, "$.cagr"),
+            (
+                BacktestRunSort::AnnualizedExcessReturn,
+                "$.annualized_excess_return",
+            ),
+            (BacktestRunSort::SharpeRatio, "$.sharpe"),
+            (BacktestRunSort::MaxDrawdown, "$.max_drawdown"),
+            (BacktestRunSort::CalmarRatio, "$.calmar"),
+            (BacktestRunSort::AnnualizedTurnover, "$.turnover"),
+            (BacktestRunSort::TotalFills, "$.total_fills"),
+            (BacktestRunSort::TotalFundingPnl, "total_funding_pnl"),
+        ] {
+            let sql = run_order_clause("r", sort, BacktestSortOrder::Desc);
+            assert!(sql.contains(expected), "{sort:?}: {sql}");
+        }
+        assert!(
+            run_order_clause("r", BacktestRunSort::SharpeRatio, BacktestSortOrder::Asc)
+                .contains("ASC")
+        );
     }
 }

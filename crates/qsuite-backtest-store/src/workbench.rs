@@ -256,6 +256,8 @@ pub struct BacktestTaskRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestTaskRecord {
     pub id: i64,
+    #[serde(default)]
+    pub task_id: i64,
     pub study_id: i64,
     pub segment_seq: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,11 +336,15 @@ pub enum BacktestRunSort {
     Id,
     #[default]
     CreatedAt,
+    #[serde(alias = "cagr")]
     AnnualizedReturn,
     AnnualizedExcessReturn,
+    #[serde(alias = "sharpe")]
     SharpeRatio,
     MaxDrawdown,
+    #[serde(alias = "calmar")]
     CalmarRatio,
+    #[serde(alias = "turnover")]
     AnnualizedTurnover,
     TotalFills,
     TotalFundingPnl,

@@ -579,6 +579,7 @@ fn combine_linear_sharded_checkpoint_resumes_bit_exact_and_keeps_progress() {
                         parents: &[],
                         source: FactorSource::Manual,
                         source_model: None,
+                        is_composite: false,
                     },
                 )
                 .unwrap();

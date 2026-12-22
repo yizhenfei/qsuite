@@ -236,6 +236,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "experiment_asset_tags_and_archive",
         sql: include_str!("schema_v27.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 28,
+        name: "factor_is_composite",
+        sql: include_str!("schema_v28.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -596,6 +603,7 @@ fn record_from_row(r: &rusqlite::Row<'_>, parent_ids: Vec<i64>) -> Result<Factor
         source: parse_stored(r.get("source")?)?,
         source_model: r.get("source_model")?,
         discovery_end_date: r.get("discovery_end_date")?,
+        is_composite: r.get::<_, i64>("is_composite")? != 0,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
         parent_ids,
@@ -1055,9 +1063,10 @@ impl FactorStore {
                 .map(|p| resolve_in_market(tx, market, p))
                 .collect::<Result<BTreeSet<_>>>()?;
             let source_model = input.source_model.map(str::trim).filter(|s| !s.is_empty());
+            let is_composite = i64::from(input.is_composite || !parents.is_empty());
             tx.execute(
-                "INSERT INTO factors (market,name,description,expr_toml,expr_hash,source,source_model,discovery_end_date,created_at,updated_at,canonical_hash)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10)",
+                "INSERT INTO factors (market,name,description,expr_toml,expr_hash,source,source_model,discovery_end_date,is_composite,created_at,updated_at,canonical_hash)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?11)",
                 params![
                     market,
                     input.name,
@@ -1067,6 +1076,7 @@ impl FactorStore {
                     input.source.to_string(),
                     source_model,
                     discovery_end,
+                    is_composite,
                     now(),
                     checked.canonical_hash
                 ],
@@ -1139,10 +1149,11 @@ impl FactorStore {
                 .map(|p| resolve(tx, p))
                 .collect::<Result<BTreeSet<_>>>()?;
             let source_model = input.source_model.map(str::trim).filter(|s| !s.is_empty());
+            let is_composite = i64::from(input.is_composite || !parents.is_empty());
             tx.execute(
-     "INSERT INTO factors (market,name,description,expr_toml,expr_hash,source,source_model,created_at,updated_at,canonical_hash)
-                        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)",
-                        params![study.market,input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,now(),checked.canonical_hash])?;
+     "INSERT INTO factors (market,name,description,expr_toml,expr_hash,source,source_model,is_composite,created_at,updated_at,canonical_hash)
+                        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10)",
+                        params![study.market,input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,is_composite,now(),checked.canonical_hash])?;
             let id = tx.last_insert_rowid();
             for parent in parents {
                 tx.execute(

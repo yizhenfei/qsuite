@@ -478,16 +478,26 @@ fn crypto_factor_eval_overrides_and_ts_report_csv() {
 }
 
 #[test]
-fn backtest_cancel_and_poll_ready_paused() {
+fn tasks_cancel_and_poll_ready_paused() {
     let m = Mock::new();
     let (v, _) = m.run(
-        "backtest cancel 77 --study s",
-        vec![(
-            "POST /studies/s/backtest-tasks/77/cancel",
-            json!({"id":77,"status":"cancelling"}),
-        )],
+        "tasks cancel 77",
+        vec![
+            (
+                "GET /tasks/77",
+                json!({"task_id":77,"kind":"backtest","status":"queued","state_version":1}),
+            ),
+            (
+                "POST /tasks/77/cancel",
+                json!({"task_id":77,"kind":"backtest","status":"cancelling","state_version":2}),
+            ),
+        ],
     );
     assert_eq!(v["status"], "cancelling");
+
+    // backtest cancel is removed; task cancellation lives under `qsuite tasks cancel`
+    let bad = m.cli("backtest cancel 77 --study s").output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
 
     // Ready completes a wait. Pausing is transient, paused stops the wait with an error.
     let (v_ready, _) = m.run(
@@ -536,6 +546,7 @@ fn backtest() {
                 "POST /studies/s/backtest-tasks",
                 json!({"status":"queued","id":7}),
             ),
+            ("GET /tasks/7", json!({"task_id":7,"status":"succeeded"})),
             (
                 "GET /studies/s/backtest-tasks/7",
                 json!({"status":"completed","run_id":99}),
@@ -594,7 +605,7 @@ fn backtest_json_run_id() {
     }
     let task = json!({"id":7,"status":"queued"});
     let (queued, _) = m.run(
-        "backtest run --study s --strategy a",
+        "backtest run --study s --strategy a --no-wait",
         vec![("POST /studies/s/backtest-tasks", task.clone())],
     );
     assert_eq!(queued, task);
@@ -647,14 +658,10 @@ fn remaining_routes() {
             "GET /studies/s/backtests?segment_seq=2",
         ),
         (
-            "backtest compare 1 2 --legacy-array",
-            "GET /studies/s/backtests/compare?ids=1,2",
-        ),
-        (
             "backtest trades 1 --side buy",
             "GET /studies/s/backtests/1/trades?side=buy",
         ),
-        ("backtest logs 2", "GET /studies/s/backtest-tasks/2/logs"),
+        ("backtest logs 2", "GET /studies/s/backtests/2/logs"),
     ] {
         if cmd.starts_with("factor ") {
             m.run(cmd, vec![(route, json!({}))]);
@@ -662,6 +669,16 @@ fn remaining_routes() {
             m.run(&format!("{cmd} --study s"), vec![(route, json!({}))]);
         }
     }
+    m.run(
+        "backtest compare 1 2 --study s",
+        vec![(
+            "GET /studies/s/backtests/compare?ids=1,2",
+            json!([
+                {"summary":{"id":1,"metrics":{"cagr":0.1,"sharpe":1.0}}},
+                {"summary":{"id":2,"metrics":{"cagr":0.2,"sharpe":1.5}}}
+            ]),
+        )],
+    );
     m.run(
         "study seed s --wait",
         vec![
@@ -695,6 +712,7 @@ fn remaining_routes() {
                 "POST /studies/s/combine-runs",
                 json!({"id":1,"status":"queued"}),
             ),
+            ("GET /tasks/1", json!({"task_id":1,"status":"succeeded"})),
             (
                 "GET /studies/s/combine-runs/1",
                 json!({"status":"succeeded"}),
@@ -819,6 +837,7 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
                 "POST /studies/s/gru-combines",
                 json!({"id":11,"status":"queued"}),
             ),
+            ("GET /tasks/11", json!({"task_id":11,"status":"succeeded"})),
             (
                 "GET /studies/s/gru-combines/11",
                 json!({"id":11,"status":"completed"}),
@@ -929,12 +948,12 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
         ],
     );
     let (_, bodies) = m.run(
-        "study update s --description updated --exec-price close --min-list-days 30",
+        "study update s --description updated --exec-price vwap --min-list-days 30",
         vec![("PUT /studies/s", json!({"study":{"id":1}}))],
     );
     assert_eq!(
         bodies[0],
-        json!({"description":"updated","exec_price":"close","min_list_days":30})
+        json!({"description":"updated","exec_price":"vwap","min_list_days":30})
     );
     m.run(
         "study single-factor-benchmark s --segment 1",
@@ -944,13 +963,13 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
         )],
     );
     let (_, bodies) = m.run(
-        "study create --name z --template x --universe abc --segment 2020-01-01: --exec-price close --min-list-days 20",
+        "study create --name z --template x --universe abc --segment 2020-01-01: --exec-price vwap --min-list-days 20",
         vec![
             ("GET /study-templates", json!([{"key":"x","segments":[{"seq":1,"name":"research"}],"phases":[]}])),
             ("POST /studies", json!({"id":2})),
         ],
     );
-    assert_eq!(bodies[1]["exec_price"], "close");
+    assert_eq!(bodies[1]["exec_price"], "vwap");
     assert_eq!(bodies[1]["min_list_days"], 20);
 
     m.run(
@@ -1019,7 +1038,7 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
 
     // backtest run --factor name: prefix, exact name lookup, and ambiguous error
     let (_, bodies) = m.run(
-        "backtest run --study s --strategy a --factor s1=name:12345 --factor s2=my_alpha",
+        "backtest run --study s --strategy a --factor s1=name:12345 --factor s2=my_alpha --no-wait",
         vec![
             (
                 "GET /studies/s",
@@ -1086,7 +1105,7 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
 fn range_list_show_and_global_factor_eval_commands() {
     let m = Mock::new();
     let (out, reqs) = m.execute(
-        m.cli("factor eval f1 --range r1 --register --stamp-watermark"),
+        m.cli("factor eval f1 --range r1 --register --stamp-watermark --no-wait"),
         vec![(
             "POST /mining-ranges/r1/factor-evals",
             json!({"eval_id":"fe_7","status":"queued"}),
@@ -1111,6 +1130,396 @@ fn range_list_show_and_global_factor_eval_commands() {
     assert_eq!(reqs[0]["mining_range"], "r1");
     assert_eq!(reqs[0]["stamp_watermark"], true);
     assert!(reqs[0].get("study").is_none());
+}
+
+#[test]
+fn poll_retries_transient_errors_and_keeps_stdout_clean_json() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("client.toml"),
+        format!("default_profile='p'\n[profiles.p]\nurl='{url}'\ntoken='secret'\n"),
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        let respond = |mut sock: std::net::TcpStream, status: u16, body: &str| {
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let _ = write!(
+                sock,
+                "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            line
+        };
+        // 1) GET /api/tasks/7 -> 502 transient
+        let (s1, _) = listener.accept().unwrap();
+        assert!(
+            respond(
+                s1,
+                502,
+                r#"{"error":{"code":"bad_gateway","message":"gw"}}"#
+            )
+            .starts_with("GET /api/tasks/7 ")
+        );
+        // 2) TCP drop (peer disconnected)
+        let (s2, _) = listener.accept().unwrap();
+        drop(s2);
+        // 3) GET /api/tasks/7 -> 503 transient
+        let (s3, _) = listener.accept().unwrap();
+        assert!(
+            respond(
+                s3,
+                503,
+                r#"{"error":{"code":"unavailable","message":"busy"}}"#
+            )
+            .starts_with("GET /api/tasks/7 ")
+        );
+        // 4) GET /api/tasks/7 -> running (enters poll() loop)
+        let (s4, _) = listener.accept().unwrap();
+        assert!(
+            respond(
+                s4,
+                200,
+                r#"{"task_id":7,"status":"running","progress_done":1,"progress_total":4}"#
+            )
+            .starts_with("GET /api/tasks/7 ")
+        );
+        // 5) GET /api/tasks/7 inside poll() -> 502 transient retry
+        let (s5, _) = listener.accept().unwrap();
+        assert!(
+            respond(
+                s5,
+                502,
+                r#"{"error":{"code":"bad_gateway","message":"gw2"}}"#
+            )
+            .starts_with("GET /api/tasks/7 ")
+        );
+        // 6) GET /api/tasks/7 -> succeeded
+        let (s6, _) = listener.accept().unwrap();
+        assert!(respond(s6, 200, r#"{"task_id":7,"status":"succeeded","detail_route":"/api/studies/s/backtest-tasks/7"}"#).starts_with("GET /api/tasks/7 "));
+        // 7) Final detail fetch
+        let (s7, _) = listener.accept().unwrap();
+        assert!(
+            respond(s7, 200, r#"{"id":7,"run_id":99,"status":"completed"}"#)
+                .starts_with("GET /api/studies/s/backtest-tasks/7 ")
+        );
+        // 8) Run detail fetch
+        let (s8, _) = listener.accept().unwrap();
+        assert!(
+            respond(
+                s8,
+                200,
+                r#"{"summary":{"id":99,"metrics":{"cagr":0.25,"sharpe":1.8}}}"#
+            )
+            .starts_with("GET /api/studies/s/backtests/99 ")
+        );
+    });
+    let out = Command::new(env!("CARGO_BIN_EXE_qsuite"))
+        .current_dir(dir.path())
+        .env("QSUITE_CLIENT_CONFIG", dir.path().join("client.toml"))
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .args([
+            "--poll-ms",
+            "1",
+            "--json",
+            "backtest",
+            "wait",
+            "7",
+            "--study",
+            "s",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    let v: Value = serde_json::from_str(&stdout).expect("stdout must be clean JSON");
+    assert_eq!(v["id"], 99);
+    assert_eq!(v["summary"]["metrics"]["cagr"], 0.25);
+    assert!(
+        stderr.contains("retry"),
+        "expected retry logs on stderr: {stderr}"
+    );
+}
+
+#[test]
+fn combine_overrides_file_at_prefix_dry_run_and_aliases() {
+    let m = Mock::new();
+    let ov_path = m.path("ov.json");
+    fs::write(
+        &ov_path,
+        r#"{"window_mode":"expanding","lgbm":{"max_depth":3,"lambda_l2":100}}"#,
+    )
+    .unwrap();
+    let (_, b1) = m.run(
+        "combine run --study s --factor-set 5 --overrides @ov.json --dry-run",
+        vec![(
+            "POST /studies/s/combine-runs/dry-run",
+            json!({"resolved_config":{"window_mode":"expanding","lgbm":{"max_depth":3}}}),
+        )],
+    );
+    assert_eq!(b1[0]["factor_set_id"], 5);
+    assert_eq!(b1[0]["combine_config"]["window_mode"], "expanding");
+    assert_eq!(b1[0]["combine_config"]["lgbm"]["max_depth"], 3);
+
+    let (_, b2) = m.run(
+        "combine run --study s --factor-set 5 --overrides-file ov.json --dry-run",
+        vec![(
+            "POST /studies/s/combine-runs/dry-run",
+            json!({"resolved_config":{"window_mode":"expanding"}}),
+        )],
+    );
+    assert_eq!(b2[0]["combine_config"]["lgbm"]["lambda_l2"], 100);
+
+    // --no-wait and wait aliases
+    m.run(
+        "combine run --study s --factor-set 5 --no-wait",
+        vec![(
+            "POST /studies/s/combine-runs",
+            json!({"id":11,"task_id":11,"status":"queued"}),
+        )],
+    );
+    m.run(
+        "combine wait 11 --study s",
+        vec![
+            ("GET /tasks/11", json!({"task_id":11,"status":"succeeded"})),
+            (
+                "GET /studies/s/combine-runs/11",
+                json!({"id":11,"status":"completed"}),
+            ),
+        ],
+    );
+    m.run(
+        "gru wait 12 --study s",
+        vec![
+            ("GET /tasks/12", json!({"task_id":12,"status":"succeeded"})),
+            (
+                "GET /studies/s/gru-combines/12",
+                json!({"id":12,"status":"completed"}),
+            ),
+        ],
+    );
+    m.run(
+        "factor-set wait 13 --study s",
+        vec![
+            (
+                "GET /studies/s/factor-sets/13",
+                json!({"id":13,"status":"queued","build_task_id":44}),
+            ),
+            ("GET /tasks/44", json!({"task_id":44,"status":"succeeded"})),
+            (
+                "GET /studies/s/factor-sets/13",
+                json!({"id":13,"status":"ready"}),
+            ),
+        ],
+    );
+    m.run(
+        "tasks logs 14 --offset 10 --limit 100",
+        vec![(
+            "GET /tasks/14/logs?limit=100&offset=10",
+            json!({"content":"ok","offset":10,"next_offset":12,"eof":true}),
+        )],
+    );
+}
+
+#[test]
+fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
+    let m = Mock::new();
+    let help = String::from_utf8(m.cli("factor list --help").output().unwrap().stdout).unwrap();
+    assert!(help.contains("rank_ic_10d"), "{help}");
+    assert!(help.contains("top5_ir_10d"), "{help}");
+    for bad in ["factor list --limit 0", "factor list --limit 201"] {
+        let out = m.cli(bad).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{bad}");
+    }
+
+    m.run(
+        "backtest report 99 --study s",
+        vec![(
+            "GET /studies/s/backtests/resolve/99",
+            json!({"kind":"single","summary":{"id":"99","metrics":{"cagr":0.1,"sharpe":1.2}}}),
+        )],
+    );
+    m.run(
+        "backtest report grp_1 --study s",
+        vec![(
+            "GET /studies/s/backtests/resolve/grp_1",
+            json!({"kind":"group","group_id":"grp_1","summary":{"id":"grp_1"},"phases":[]}),
+        )],
+    );
+    m.run(
+        "backtest compare grp_1 --study s",
+        vec![
+            (
+                "GET /studies/s/backtest-groups/grp_1",
+                json!({"group_id":"grp_1","completed":true,"run_ids":[1,2]}),
+            ),
+            (
+                "GET /studies/s/backtests/compare?ids=1,2",
+                json!([
+                    {"summary":{"id":1,"metrics":{"cagr":0.1,"sharpe":1.0}}},
+                    {"summary":{"id":2,"metrics":{"cagr":0.2,"sharpe":1.5}}}
+                ]),
+            ),
+        ],
+    );
+
+    let (_, fc) = m.run(
+        "factor create - --market cn_a --composite",
+        vec![("POST /factors", json!({"id":55,"is_composite":true}))],
+    );
+    assert_eq!(fc[0]["is_composite"], true);
+
+    fs::write(
+        m.path("spec.json"),
+        r#"{"sort_by":"top5_ir_10d","min_rank_ic_10d":0.02,"exclude_set_ids":[3]}"#,
+    )
+    .unwrap();
+    let (_, fs_body) = m.run(
+        "factor-set create --study s --name orth --spec @spec.json --include-composites --exclude-set 3,4 --no-wait",
+        vec![("POST /studies/s/factor-sets", json!({"id":18,"status":"queued","build_task_id":88}))],
+    );
+    assert_eq!(fs_body[0]["include_composites"], true);
+    assert_eq!(fs_body[0]["spec"]["include_composites"], true);
+    assert_eq!(fs_body[0]["spec"]["exclude_set_ids"], json!([3, 4]));
+    assert_eq!(fs_body[0]["spec"]["sort_by"], "top5_ir_10d");
+
+    // Validation & stdin edge cases
+    for bad in [
+        "backtest report 0 --study s",
+        "backtest compare 42 --study s",
+        "factor-set create --study s --name x --factors 1 --exclude-set 2",
+        "factor-set create --study s --name x --factors 1 --spec {}",
+        "factor-set create --study s --name x",
+    ] {
+        let out = m.cli(bad).output().unwrap();
+        assert!(!out.status.success(), "{bad}");
+    }
+    fs::write(m.path("gru_nw.json"), r#"{"mode":"train","device":"cpu"}"#).unwrap();
+    m.run(
+        "gru start --study s --config gru_nw.json --no-wait",
+        vec![(
+            "POST /studies/s/gru-combines",
+            json!({"id":21,"task_id":21,"status":"queued"}),
+        )],
+    );
+    m.run(
+        "backtest logs 99 --study s --offset 5 --limit 20",
+        vec![(
+            "GET /studies/s/backtests/99/logs?limit=20&offset=5",
+            json!({"content":"hi","offset":5,"next_offset":7,"eof":true}),
+        )],
+    );
+
+    // Extra CLI coverage: tasks wait (detail_route & self), factor corr, factor-set flags, backtest compare errors.
+    let (tw1, _) = m.run(
+        "tasks wait 15",
+        vec![
+            (
+                "GET /tasks/15",
+                json!({"task_id":15,"status":"succeeded","detail_route":"/api/studies/s/combine-runs/15"}),
+            ),
+            (
+                "GET /studies/s/combine-runs/15",
+                json!({"id":15,"status":"completed"}),
+            ),
+        ],
+    );
+    assert_eq!(tw1["id"], 15);
+    let (tw2, _) = m.run(
+        "tasks wait 16",
+        vec![(
+            "GET /tasks/16",
+            json!({"task_id":16,"status":"succeeded","detail_route":"/api/tasks/16"}),
+        )],
+    );
+    assert_eq!(tw2["task_id"], 16);
+
+    let (fc_nw, _) = m.run(
+        "factor corr --study s --factors 1,2 --no-wait",
+        vec![(
+            "POST /studies/s/factor-corrs",
+            json!({"corr_id":"fc_5","status":"queued"}),
+        )],
+    );
+    assert_eq!(fc_nw["corr_id"], "fc_5");
+    let (fc_w, _) = m.run(
+        "factor corr --study s --factors 1,2",
+        vec![
+            (
+                "POST /studies/s/factor-corrs",
+                json!({"corr_id":"fc_6","status":"queued"}),
+            ),
+            (
+                "GET /studies/s/factor-corrs/fc_6",
+                json!({"corr_id":"fc_6","status":"completed"}),
+            ),
+        ],
+    );
+    assert_eq!(fc_w["status"], "completed");
+
+    let (_, fs_inc) = m.run(
+        "factor-set create --study s --name m --factors 1,2 --include-composites --no-wait",
+        vec![(
+            "POST /studies/s/factor-sets",
+            json!({"id":31,"status":"ready"}),
+        )],
+    );
+    assert_eq!(fs_inc[0]["include_composites"], true);
+
+    let bad_exc = m
+        .cli("factor-set create --study s --name m --spec {} --exclude-set 0")
+        .output()
+        .unwrap();
+    assert!(!bad_exc.status.success());
+
+    let (grp_err, _) = m.execute(
+        m.cli("backtest compare grp_small --study s"),
+        vec![(
+            "GET /studies/s/backtest-groups/grp_small",
+            json!({"group_id":"grp_small","completed":true,"run_ids":[1]}),
+        )],
+        "secret",
+        false,
+    );
+    assert!(!grp_err.as_str().unwrap().is_empty());
+
+    let (mixed_cmp, _) = m.run(
+        "backtest compare 1 not_an_id --study s",
+        vec![(
+            "GET /studies/s/backtests/compare-targets?targets=1%2Cnot_an_id",
+            json!({"baseline_id":"1","rows":[],"warnings":[]}),
+        )],
+    );
+    assert_eq!(mixed_cmp["baseline_id"], "1");
+
+    let (inc_err, _) = m.execute(
+        m.cli("backtest compare grp_inc --study s"),
+        vec![(
+            "GET /studies/s/backtest-groups/grp_inc",
+            json!({"group_id":"grp_inc","completed":false,"run_ids":[1]}),
+        )],
+        "secret",
+        false,
+    );
+    assert!(
+        inc_err.as_str().unwrap().contains("incomplete"),
+        "{inc_err}"
+    );
+
+    let bad_zero = m.cli("backtest compare 1 0 --study s").output().unwrap();
+    assert!(!bad_zero.status.success());
 }
 
 #[test]
@@ -1344,7 +1753,7 @@ fn experiment_assets_and_leaderboard_routes() {
     assert_eq!(bodies[0]["archived"], false);
 
     let (_, bodies) = m.run(
-        "combine run --factor-set 1 --study s --tag r19 --note combo_note",
+        "combine run --factor-set 1 --study s --tag r19 --note combo_note --no-wait",
         vec![("POST /studies/s/combine-runs", json!({"id":11}))],
     );
     assert_eq!(bodies[0]["tags"], json!(["r19"]));
@@ -1442,7 +1851,7 @@ fn experiment_assets_and_leaderboard_routes() {
     );
     assert!(e.as_str().unwrap().contains("--add"), "{e}");
     let (e, _) = m.execute(
-        m.cli("backtest compare only_one --study s"),
+        m.cli("backtest compare 42 --study s"),
         vec![],
         "secret",
         false,

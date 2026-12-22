@@ -69,7 +69,7 @@ fn is_zero_f64(value: &f64) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GruHyperParams {
     pub hidden_size: usize,
     pub num_layers: usize,
@@ -161,7 +161,7 @@ impl GruHyperParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GruTrainConfig {
     pub window_mode: WindowMode,
     pub train_window: usize,

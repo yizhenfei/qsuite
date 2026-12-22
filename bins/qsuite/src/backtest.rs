@@ -2,7 +2,7 @@ use crate::*;
 mod compare;
 mod phase;
 mod sweep;
-pub use compare::table;
+pub use compare::{multi_table, table};
 pub use sweep::table as sweep_table;
 mod export;
 
@@ -119,42 +119,6 @@ fn resolve_factor_id_by_name(c: &Client, study_id: i64, max_seg: i32, name: &str
     }
 }
 
-pub fn tasks_table(v: &Value) -> String {
-    use std::fmt::Write;
-    let Some(items) = v.as_array() else {
-        return format!("{v:#}\n");
-    };
-    if items.is_empty() {
-        return "No backtest tasks found.\n".into();
-    }
-    let cell = |item: &Value, key: &str| -> String {
-        match &item[key] {
-            Value::Null => "—".into(),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        }
-    };
-    let mut out = format!(
-        "{:<8} {:<8} {:<10} {:<14} {:<12} {:<16} {:<20} {}\n",
-        "TASK", "RUN", "STATUS", "WAIT", "STAGE", "STRATEGY", "NAME", "ERROR"
-    );
-    for item in items {
-        let _ = writeln!(
-            out,
-            "{:<8} {:<8} {:<10} {:<14} {:<12} {:<16} {:<20} {}",
-            cell(item, "task_id"),
-            cell(item, "run_id"),
-            cell(item, "status"),
-            cell(item, "wait_reason"),
-            cell(item, "stage"),
-            cell(item, "strategy_name"),
-            cell(item, "name"),
-            cell(item, "error_message"),
-        );
-    }
-    out
-}
-
 pub fn holdout_pairs_table(v: &Value) -> String {
     use std::fmt::Write;
     let Some(items) = v.get("items").and_then(Value::as_array) else {
@@ -230,36 +194,13 @@ pub fn holdout_pairs_table(v: &Value) -> String {
             strat,
             fmt_pct(&u["metrics"], "annualized_excess_return"),
             fmt_pct(&h["metrics"], "annualized_excess_return"),
-            fmt_num(&u["metrics"], "sharpe_ratio"),
-            fmt_num(&h["metrics"], "sharpe_ratio"),
+            fmt_num(&u["metrics"], "sharpe"),
+            fmt_num(&h["metrics"], "sharpe"),
             fmt_dd(&h["metrics"]),
             label,
         );
     }
     out
-}
-
-fn normalize_status_filter(raw: Option<&str>) -> Result<Option<String>> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    if raw.is_empty() {
-        return Err("status filter cannot be empty".into());
-    }
-    let mut out = Vec::new();
-    for item in raw.split(',') {
-        let token = item.trim();
-        match token {
-            "queued" | "running" | "completed" | "failed" | "cancelled" => {
-                if !out.contains(&token) {
-                    out.push(token);
-                }
-            }
-            "" => return Err("status filter contains empty item".into()),
-            other => return Err(format!("unknown backtest task status: {other}").into()),
-        }
-    }
-    Ok(Some(out.join(",")))
 }
 
 // Decimal on the server stores a signed 96-bit magnitude and at most 28 places.
@@ -345,14 +286,22 @@ pub enum Backtest {
         /// Include end-of-day style, liquidity, capacity and index exposures (automatic for sweeps)
         #[arg(long)]
         holdings_attribution: bool,
+        /// Return immediately with task_id instead of waiting for completion
+        #[arg(long, conflicts_with = "wait")]
+        no_wait: bool,
         /// Attach repeatable experiment tags
         #[arg(long)]
         tag: Vec<String>,
         /// Attach experiment note
         #[arg(long)]
         note: Option<String>,
+        /// Explicitly wait for completion (default behavior)
         #[arg(long)]
         wait: bool,
+    },
+    /// Wait for a backtest task to finish and return its canonical run detail
+    Wait {
+        task_id: i64,
     },
     List {
         #[arg(long)]
@@ -363,8 +312,8 @@ pub enum Backtest {
         strategy: Option<String>,
         #[arg(long)]
         factor: Option<String>,
-        #[arg(long, value_parser = ["created", "sharpe", "calmar", "cagr", "maxdd"])]
-        sort: Option<String>,
+        #[arg(long)]
+        sort: Option<enums::BacktestExperimentSortArg>,
         #[arg(long)]
         q: Option<String>,
         /// Expand phase-sweep groups into individual child runs
@@ -373,8 +322,8 @@ pub enum Backtest {
         /// Include archived experiments
         #[arg(long)]
         include_archived: bool,
-        #[arg(long)]
-        limit: Option<usize>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
     },
     Show {
         target: String,
@@ -401,6 +350,7 @@ pub enum Backtest {
     Unarchive {
         target: String,
     },
+    /// Compare 2..=257 run IDs/targets or expand a single phase-sweep group_id
     Compare {
         #[arg(conflicts_with = "targets")]
         positional: Vec<String>,
@@ -409,10 +359,7 @@ pub enum Backtest {
         #[arg(long)]
         baseline: Option<String>,
         #[arg(long)]
-        sort: Option<String>,
-        /// Return the original HTTP array without deltas or warnings
-        #[arg(long)]
-        legacy_array: bool,
+        sort: Option<enums::BacktestExperimentSortArg>,
     },
     Sweep {
         #[arg(long)]
@@ -462,33 +409,19 @@ pub enum Backtest {
         run_id: i64,
         #[arg(long)]
         q: Option<String>,
-        #[arg(long,value_parser=["buy","sell"])]
-        side: Option<String>,
         #[arg(long)]
-        limit: Option<usize>,
+        side: Option<enums::TradeSideArg>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
         #[arg(long)]
         offset: Option<usize>,
     },
     Logs {
-        #[arg(required_unless_present = "run_id", conflicts_with = "run_id")]
-        task_id: Option<i64>,
-        #[arg(long, required_unless_present = "task_id", conflicts_with = "task_id")]
-        run_id: Option<i64>,
+        run_id: i64,
         #[arg(long)]
         offset: Option<u64>,
         #[arg(long)]
         limit: Option<u64>,
-    },
-    Tasks {
-        #[arg(long)]
-        status: Option<String>,
-        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=200))]
-        limit: u16,
-        #[arg(long)]
-        segment: Option<i32>,
-    },
-    Cancel {
-        task_id: i64,
     },
     Export {
         run_id: i64,
@@ -515,11 +448,11 @@ pub enum Backtest {
         #[arg(long)]
         q: Option<String>,
         #[arg(long)]
-        sort: Option<String>,
-        #[arg(long, value_parser = ["asc", "desc"])]
-        order: Option<String>,
+        sort: Option<enums::BacktestSortArg>,
         #[arg(long)]
-        limit: Option<usize>,
+        order: Option<enums::SortOrderArg>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
     },
 }
 impl Backtest {
@@ -558,9 +491,10 @@ impl Backtest {
                 risk_free_rate,
                 phase_sweep,
                 holdings_attribution,
+                no_wait,
                 tag,
                 note,
-                wait,
+                wait: _,
             } => {
                 let factors = resolve_factor_bindings(c, factor)?;
                 let request = compact(json!({
@@ -584,13 +518,22 @@ impl Backtest {
                 }));
                 if let Some(count) = phase_sweep {
                     let records = c.post(&tasks, json!({"phase_sweep":count,"experiment":body}))?;
-                    return phase::collect(c, &tasks, &runs, records, count, wait);
+                    return phase::collect(c, &tasks, &runs, records, count, !no_wait);
                 }
                 let task = c.post(&tasks, body)?;
-                if !wait {
+                if no_wait {
                     return Ok(task);
                 }
-                let result = c.poll(&format!("{tasks}/{}", id(&task, "id")?), task)?;
+                let task_id = task["task_id"]
+                    .as_i64()
+                    .or_else(|| task["id"].as_i64())
+                    .ok_or("missing task_id in backtest task response")?;
+                let result = c.poll_task(task_id, |c, _| c.get(&format!("{tasks}/{task_id}")))?;
+                let run_id = result["run_id"].as_i64().ok_or("missing backtest run_id")?;
+                detail(run_id)
+            }
+            Self::Wait { task_id } => {
+                let result = c.poll_task(task_id, |c, _| c.get(&format!("{tasks}/{task_id}")))?;
                 let run_id = result["run_id"].as_i64().ok_or("missing backtest run_id")?;
                 detail(run_id)
             }
@@ -618,7 +561,7 @@ impl Backtest {
                         "tag": tag_param,
                         "strategy": strategy,
                         "factor": factor,
-                        "sort": sort,
+                        "sort": sort.map(|s| s.as_str()),
                         "q": q,
                         "include_archived": include_archived.then_some(true),
                         "limit": limit,
@@ -643,7 +586,16 @@ impl Backtest {
                     }
                 }
             }
-            Self::Report { target } => c.get(&format!("{runs}/resolve/{}", encode(&target))),
+            Self::Report { target } => {
+                let normalized = target.trim().strip_prefix('#').unwrap_or(target.trim());
+                if normalized.parse::<i64>().is_ok_and(|id| id <= 0) {
+                    return Err(CliError::invalid_argument(format!(
+                        "run_id must be positive: {target}"
+                    ))
+                    .into());
+                }
+                c.get(&format!("{runs}/resolve/{}", encode(&target)))
+            }
             Self::Tag {
                 target,
                 add,
@@ -676,61 +628,128 @@ impl Backtest {
                 targets,
                 baseline,
                 sort,
-                legacy_array,
             } => {
                 let all_targets = if !targets.is_empty() {
                     targets
                 } else {
                     positional
                 };
-                if all_targets.len() < 2 {
+                if all_targets.is_empty() {
                     return Err(CliError::invalid_argument(
-                        "backtest compare requires at least 2 targets",
+                        "backtest compare requires at least 2 targets or 1 phase-sweep group_id",
                     )
                     .into());
                 }
-                let parsed_ids: Option<Vec<i64>> = all_targets
-                    .iter()
-                    .map(|t| {
-                        t.trim()
-                            .strip_prefix('#')
-                            .unwrap_or(t.trim())
-                            .parse::<i64>()
-                            .ok()
-                    })
-                    .collect();
-                let parsed_base = baseline.as_deref().map(|b| {
-                    b.trim()
+                if all_targets.len() == 1 {
+                    let group_id = &all_targets[0];
+                    if group_id
+                        .trim()
                         .strip_prefix('#')
-                        .unwrap_or(b.trim())
+                        .unwrap_or(group_id.trim())
                         .parse::<i64>()
-                        .ok()
-                });
-                let all_numeric =
-                    parsed_ids.is_some() && parsed_base.is_none_or(|opt| opt.is_some());
-
-                if all_numeric && all_targets.len() == 2 && baseline.is_none() && sort.is_none() {
-                    let ids = parsed_ids.unwrap();
-                    let (run_a, run_b) = (ids[0], ids[1]);
-                    let response = c.get(&format!("{runs}/compare?ids={run_a},{run_b}"))?;
-                    if legacy_array {
-                        Ok(response)
-                    } else {
-                        compare::comparison(response, run_a, run_b)
+                        .is_ok()
+                    {
+                        return Err(CliError::invalid_argument(
+                            "backtest compare requires at least 2 targets (or 1 phase-sweep group_id)",
+                        )
+                        .into());
                     }
-                } else if all_numeric && legacy_array {
-                    Err("--legacy-array is only supported for two-run numeric compare without --baseline or --sort".into())
-                } else if legacy_array {
-                    Err("--legacy-array is only supported for two numeric run IDs".into())
+                    let group = c.get(&format!("{root}/backtest-groups/{}", encode(group_id)))?;
+                    if group["completed"].as_bool() != Some(true) {
+                        return Err(CliError::task_error(
+                            "group_incomplete",
+                            format!("backtest group {group_id} has incomplete phases"),
+                            None,
+                            None,
+                        )
+                        .into());
+                    }
+                    let run_ids: Vec<i64> = group["run_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_i64)
+                        .collect();
+                    if run_ids.len() < 2 {
+                        return Err(CliError::invalid_response(format!(
+                            "backtest group {group_id} has fewer than 2 completed runs"
+                        ))
+                        .into());
+                    }
+                    let baseline_id = match baseline.as_deref() {
+                        Some(b) => {
+                            let norm = b.trim().strip_prefix('#').unwrap_or(b.trim());
+                            norm.parse::<i64>().map_err(|_| {
+                                CliError::invalid_argument(format!(
+                                    "baseline must be a numeric run_id when expanding a group: {b}"
+                                ))
+                            })?
+                        }
+                        None => run_ids[0],
+                    };
+                    let sort_key = sort.and_then(|s| match s {
+                        enums::BacktestExperimentSortArg::Created => None,
+                        enums::BacktestExperimentSortArg::Maxdd => Some("max_drawdown"),
+                        other => Some(other.as_str()),
+                    });
+                    if run_ids.len() == 2 && baseline.is_none() && sort_key.is_none() {
+                        let (run_a, run_b) = (run_ids[0], run_ids[1]);
+                        let response = c.get(&format!("{runs}/compare?ids={run_a},{run_b}"))?;
+                        compare::comparison(response, run_a, run_b)
+                    } else {
+                        let joined = run_ids
+                            .iter()
+                            .map(i64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let summaries = c.get(&format!("{runs}/summaries?ids={joined}"))?;
+                        compare::multi_comparison(summaries, &run_ids, baseline_id, sort_key)
+                    }
                 } else {
-                    c.get(&query(
-                        &format!("{runs}/compare-targets"),
-                        json!({
-                            "targets": all_targets.join(","),
-                            "baseline": baseline,
-                            "sort": sort,
-                        }),
-                    ))
+                    let mut parsed_ids = Vec::with_capacity(all_targets.len());
+                    let mut all_numeric = true;
+                    for t in &all_targets {
+                        let norm = t.trim().strip_prefix('#').unwrap_or(t.trim());
+                        if let Ok(id) = norm.parse::<i64>() {
+                            if id <= 0 {
+                                return Err(CliError::invalid_argument(format!(
+                                    "run_id must be positive: {t}"
+                                ))
+                                .into());
+                            }
+                            parsed_ids.push(id);
+                        } else {
+                            all_numeric = false;
+                        }
+                    }
+                    if let Some(b) = baseline.as_deref() {
+                        let norm = b.trim().strip_prefix('#').unwrap_or(b.trim());
+                        if let Ok(id) = norm.parse::<i64>() {
+                            if id <= 0 {
+                                return Err(CliError::invalid_argument(format!(
+                                    "baseline run_id must be positive: {b}"
+                                ))
+                                .into());
+                            }
+                        } else {
+                            all_numeric = false;
+                        }
+                    }
+                    if all_numeric && all_targets.len() == 2 && baseline.is_none() && sort.is_none()
+                    {
+                        let (run_a, run_b) = (parsed_ids[0], parsed_ids[1]);
+                        let response = c.get(&format!("{runs}/compare?ids={run_a},{run_b}"))?;
+                        compare::comparison(response, run_a, run_b)
+                    } else {
+                        c.get(&query(
+                            &format!("{runs}/compare-targets"),
+                            json!({
+                                "targets": all_targets.join(","),
+                                "baseline": baseline,
+                                "sort": sort.map(|s| s.as_str()),
+                            }),
+                        ))
+                    }
                 }
             }
             Self::Sweep {
@@ -783,50 +802,21 @@ impl Backtest {
                 offset,
             } => c.get(&query(
                 &format!("{runs}/{run_id}/trades"),
-                json!({"q":q,"side":side,"limit":limit,"offset":offset}),
+                json!({
+                    "q": q,
+                    "side": side.map(|s| s.as_str()),
+                    "limit": limit,
+                    "offset": offset
+                }),
             )),
             Self::Logs {
-                task_id,
                 run_id,
                 offset,
                 limit,
-            } => {
-                let path = match (task_id, run_id) {
-                    (Some(id), None) => format!("{tasks}/{id}/logs"),
-                    (None, Some(id)) => format!("{runs}/{id}/logs"),
-                    _ => return Err("specify either <TASK_ID> or --run-id <RUN_ID>".into()),
-                };
-                c.get(&query(&path, json!({"offset": offset, "limit": limit})))
-            }
-            Self::Tasks {
-                status,
-                limit,
-                segment,
-            } => {
-                let normalized_status = normalize_status_filter(status.as_deref())?;
-                let response = c.get(&query(
-                    &tasks,
-                    json!({
-                        "view": "summary",
-                        "status": normalized_status,
-                        "limit": limit,
-                        "segment_seq": segment,
-                    }),
-                ))?;
-                if response.is_array() {
-                    return Err(
-                        "server does not support backtest task summary view (received legacy array response)"
-                            .into(),
-                    );
-                }
-                let items = response
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .ok_or("invalid backtest task summary response: missing items array")?;
-                Ok(Value::Array(items))
-            }
-            Self::Cancel { task_id } => c.post(&format!("{tasks}/{task_id}/cancel"), json!({})),
+            } => c.get(&query(
+                &format!("{runs}/{run_id}/logs"),
+                json!({ "offset": offset, "limit": limit }),
+            )),
             Self::Export {
                 run_id,
                 out,
@@ -886,8 +876,8 @@ impl Backtest {
                 json!({
                     "strategy_id": strategy_id,
                     "q": q,
-                    "sort": sort,
-                    "order": order,
+                    "sort": sort.map(|s| s.as_str()),
+                    "order": order.map(|o| o.as_str()),
                     "limit": limit,
                 }),
             )),
@@ -1055,8 +1045,8 @@ pub fn report_table(v: &Value) -> String {
                 p["end_date"].as_str().unwrap_or("—")
             );
             let m = &p["metrics"];
-            let cagr = fmt_pct_summary(&json!({"mean": m["annualized_return"]}), true);
-            let sharpe = m["sharpe_ratio"]
+            let cagr = fmt_pct_summary(&json!({"mean": m["cagr"]}), true);
+            let sharpe = m["sharpe"]
                 .as_f64()
                 .map_or_else(|| "—".into(), |x| format!("{x:.2}"));
             let mdd = fmt_pct_summary(&json!({"mean": m["max_drawdown"]}), false);
@@ -1128,39 +1118,7 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn status_filter_dedups_and_rejects_invalid_inputs() {
-        assert_eq!(normalize_status_filter(None).unwrap(), None);
-        assert_eq!(
-            normalize_status_filter(Some("failed,running,failed,queued")).unwrap(),
-            Some("failed,running,queued".into())
-        );
-        for bad in ["", "failed,", ",failed", "unknown", "paused"] {
-            assert!(normalize_status_filter(Some(bad)).is_err(), "bad={bad}");
-        }
-    }
-
-    #[test]
-    fn tasks_table_formats_rows_and_empty_state() {
-        assert_eq!(tasks_table(&json!([])), "No backtest tasks found.\n");
-        let rendered = tasks_table(&json!([{
-            "task_id": 12,
-            "run_id": null,
-            "status": "failed",
-            "wait_reason": null,
-            "stage": "准备数据",
-            "strategy_name": "alpha",
-            "name": "probe",
-            "error_message": "boom"
-        }]));
-        assert!(rendered.contains("TASK"), "{rendered}");
-        assert!(rendered.contains("12"), "{rendered}");
-        assert!(rendered.contains("failed"), "{rendered}");
-        assert!(rendered.contains("alpha"), "{rendered}");
-        assert!(rendered.contains("boom"), "{rendered}");
-    }
-
-    #[test]
-    fn logs_and_tasks_cli_argument_validation() {
+    fn backtest_cli_id_semantics_and_bounds() {
         assert!(Cli::try_parse_from(["qsuite", "backtest", "logs"]).is_err());
         assert!(Cli::try_parse_from(["qsuite", "backtest", "logs", "5", "--run-id", "7"]).is_err());
         assert!(
@@ -1169,21 +1127,26 @@ mod tests {
             ])
             .is_ok()
         );
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "tasks"]).is_err());
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "cancel", "5"]).is_err());
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "report", "42"]).is_ok());
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "report", "ps_abc"]).is_ok());
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "compare", "ps_abc"]).is_ok());
         assert!(
             Cli::try_parse_from([
-                "qsuite", "backtest", "logs", "--run-id", "7", "--offset", "0", "--limit", "20"
+                "qsuite", "backtest", "compare", "1", "2", "--sort", "sharpe"
             ])
             .is_ok()
         );
-        assert!(Cli::try_parse_from(["qsuite", "backtest", "tasks", "--limit", "0"]).is_err());
-        assert!(Cli::try_parse_from(["qsuite", "backtest", "tasks", "--limit", "201"]).is_err());
-        match Cli::try_parse_from(["qsuite", "backtest", "tasks"])
-            .unwrap()
-            .command
-        {
-            Command::Backtest(Backtest::Tasks { limit, .. }) => assert_eq!(limit, 50),
-            _ => panic!("expected Backtest::Tasks"),
-        }
+        assert!(
+            Cli::try_parse_from(["qsuite", "backtest", "compare", "1", "2", "--legacy-array"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "wait", "9"]).is_ok());
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "list", "--limit", "0"]).is_err());
+        assert!(Cli::try_parse_from(["qsuite", "backtest", "list", "--limit", "201"]).is_err());
+        assert!(Cli::try_parse_from(["qsuite", "tasks", "wait", "9"]).is_ok());
+        assert!(Cli::try_parse_from(["qsuite", "tasks", "logs", "9"]).is_ok());
         assert!(Cli::try_parse_from(["qsuite", "backtest", "replay"]).is_err());
         assert!(
             Cli::try_parse_from(["qsuite", "backtest", "replay", "186", "191", "--wait"]).is_ok()
@@ -1194,7 +1157,7 @@ mod tests {
                 "backtest",
                 "holdout-list",
                 "--sort",
-                "sharpe_ratio",
+                "sharpe",
                 "--order",
                 "desc"
             ])
@@ -1228,7 +1191,7 @@ mod tests {
                     "strategy_name": "csi300_opt",
                     "metrics": {
                         "annualized_excess_return": 0.192,
-                        "sharpe_ratio": 1.84,
+                        "sharpe": 1.84,
                         "max_drawdown": 0.086
                     }
                 },
@@ -1238,7 +1201,7 @@ mod tests {
                     "strategy_name": "csi300_opt",
                     "metrics": {
                         "annualized_excess_return": 0.156,
-                        "sharpe_ratio": 1.68,
+                        "sharpe": 1.68,
                         "max_drawdown": 0.079
                     }
                 }
@@ -1334,7 +1297,7 @@ mod tests {
                     "phase_offset": 0,
                     "start_date": "2024-01-02",
                     "end_date": "2024-12-31",
-                    "metrics": {"annualized_return": 0.20, "sharpe_ratio": 1.5, "max_drawdown": 0.10}
+                    "metrics": {"cagr": 0.20, "sharpe": 1.5, "max_drawdown": 0.10}
                 }
             ]
         }));

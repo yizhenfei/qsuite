@@ -38,6 +38,8 @@ pub struct FactorEvalJobRecord {
     pub created_at: String,
     pub finished_at: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval: Option<qsuite_factor_store::FactorEvalSummary>,
     pub report: Option<FactorEvalReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_report: Option<qsuite_factor_types::eval::TimeSeriesEvalReport>,
@@ -299,6 +301,13 @@ fn decode_factor_eval_row(
             None,
         )
     };
+    let eval = report.as_ref().map(|r| {
+        qsuite_factor_store::FactorEvalSummary::from_report(
+            0,
+            r,
+            finished_at.clone().unwrap_or_else(|| created_at.clone()),
+        )
+    });
     Ok(Some(FactorEvalJobRecord {
         eval_id: format!("fe_{task_id}"),
         task_id,
@@ -311,6 +320,7 @@ fn decode_factor_eval_row(
         created_at,
         finished_at,
         error,
+        eval,
         report,
         ts_report,
     }))
@@ -673,6 +683,7 @@ impl JobManager {
             created_at: stamp,
             finished_at: None,
             error: None,
+            eval: None,
             report: None,
             ts_report: None,
         })
@@ -1019,6 +1030,7 @@ impl JobManager {
             created_at: stamp,
             finished_at: None,
             error: None,
+            eval: None,
             report: None,
             ts_report: None,
         })

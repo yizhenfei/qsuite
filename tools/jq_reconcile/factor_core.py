@@ -958,7 +958,7 @@ def summarize(daily, ic, quantile_series, stats, book, horizon):
                                 ir=avg / vol * sqrt(ANN) if vol is not None and vol > 1e-15 else None))
         returns = np.asarray([b['ann_excess_return'] for b in buckets])
         quantiles = dict(buckets=buckets, top_bottom_spread_ann=float(returns[0] - returns[-1]),
-                         monotonicity_corr=pearson(ranks(returns), np.asarray([1., .75, .5, .25, 0.])))
+                         monotonicity=pearson(ranks(returns), np.asarray([1., .75, .5, .25, 0.])))
     return dict(ic=ic_summary([r['ic'] for r in ic], horizon),
                 rank_ic=ic_summary([r['rank_ic'] for r in ic], horizon),
                 portfolio=portfolio(daily, book, True), yearly_breakdown=yearly, quantiles=quantiles,

@@ -1,6 +1,7 @@
 mod backtest;
 mod client;
 mod config;
+mod enums;
 mod ops;
 mod project;
 mod research;
@@ -43,7 +44,7 @@ enum Command {
     Auth(Auth),
     Capabilities {
         #[arg(long)]
-        market: Option<String>,
+        market: Option<enums::MarketArg>,
     },
     Universes,
     Benchmarks,
@@ -145,61 +146,21 @@ fn run(cli: Cli) -> Result<(String, bool)> {
     );
     enum OutputFormat {
         Json,
-        CompareTwo,
-        CompareTargets,
+        Compare,
         Sweep,
-        Tasks,
         Holdout,
         Experiments,
         Report,
         StrategyCheck,
         PrettyJson,
     }
-    let is_two_numeric = |positional: &[String],
-                          targets: &[String],
-                          baseline: &Option<String>,
-                          sort: &Option<String>,
-                          legacy_array: bool|
-     -> bool {
-        if legacy_array || baseline.is_some() || sort.is_some() {
-            return false;
-        }
-        let all = if !targets.is_empty() {
-            targets
-        } else {
-            positional
-        };
-        all.len() == 2
-            && all.iter().all(|t| {
-                t.trim()
-                    .strip_prefix('#')
-                    .unwrap_or(t.trim())
-                    .parse::<i64>()
-                    .is_ok()
-            })
-    };
     let json_flag = cli.json;
     let output_format = if json_flag {
         OutputFormat::Json
     } else {
         match &cli.command {
-            Command::Backtest(backtest::Backtest::Compare {
-                positional,
-                targets,
-                baseline,
-                sort,
-                legacy_array,
-            }) => {
-                if is_two_numeric(positional, targets, baseline, sort, *legacy_array) {
-                    OutputFormat::CompareTwo
-                } else if *legacy_array {
-                    OutputFormat::Json
-                } else {
-                    OutputFormat::CompareTargets
-                }
-            }
+            Command::Backtest(backtest::Backtest::Compare { .. }) => OutputFormat::Compare,
             Command::Backtest(backtest::Backtest::Sweep { .. }) => OutputFormat::Sweep,
-            Command::Backtest(backtest::Backtest::Tasks { .. }) => OutputFormat::Tasks,
             Command::Backtest(
                 backtest::Backtest::HoldoutList { .. }
                 | backtest::Backtest::Replay { wait: true, .. },
@@ -220,9 +181,10 @@ fn run(cli: Cli) -> Result<(String, bool)> {
     let v = match cli.command {
         Command::Init { no_sdk, force } => project::init(&c, no_sdk, force),
         Command::Auth(Auth::Whoami) => c.get("auth/me"),
-        Command::Capabilities { market } => {
-            c.get(&query("capabilities", json!({ "market": market })))
-        }
+        Command::Capabilities { market } => c.get(&query(
+            "capabilities",
+            json!({ "market": market.map(|m| m.as_str()) }),
+        )),
         Command::Universes => c.get("mining/universes"),
         Command::Benchmarks => c.get("mining/benchmarks"),
         Command::Sdk(Sdk::Sync { dir }) => project::sync(&c, dir.as_deref().unwrap_or(&c.cfg.sdk)),
@@ -240,10 +202,16 @@ fn run(cli: Cli) -> Result<(String, bool)> {
     }?;
     let rendered = match output_format {
         OutputFormat::Json => format!("{v}\n"),
-        OutputFormat::CompareTwo => backtest::table(&v),
-        OutputFormat::CompareTargets => backtest::compare_targets_table(&v),
+        OutputFormat::Compare => {
+            if v.get("rows").is_some() {
+                backtest::compare_targets_table(&v)
+            } else if v.get("runs").is_some() {
+                backtest::multi_table(&v)
+            } else {
+                backtest::table(&v)
+            }
+        }
         OutputFormat::Sweep => backtest::sweep_table(&v),
-        OutputFormat::Tasks => backtest::tasks_table(&v),
         OutputFormat::Holdout => backtest::holdout_pairs_table(&v),
         OutputFormat::Experiments => backtest::experiments_table(&v),
         OutputFormat::Report => backtest::report_table(&v),

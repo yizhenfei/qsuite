@@ -226,6 +226,7 @@ fn create_factor_in_study(
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         )
         .unwrap()
@@ -581,6 +582,7 @@ fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
             None,
             false,

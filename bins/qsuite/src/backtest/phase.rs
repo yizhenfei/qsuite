@@ -2,7 +2,7 @@ use crate::{Client, Result, Value, json};
 
 pub(super) fn collect(
     c: &Client,
-    tasks: &str,
+    _tasks: &str,
     runs: &str,
     records: Value,
     count: u8,
@@ -37,7 +37,7 @@ pub(super) fn collect(
     let mut phases = Vec::new();
     for (k, &task_id) in ids.iter().enumerate() {
         let fetch = || -> Result<Value> {
-            let task = c.poll(&format!("{tasks}/{task_id}"), members[k].clone())?;
+            let task = c.poll_task(task_id, |c, _| c.get(&format!("{_tasks}/{task_id}")))?;
             let run_id = task["run_id"].as_i64().ok_or("missing phase run_id")?;
             let summary = c.get(&format!("{runs}/{run_id}/summary"))?;
             let metrics = &summary["metrics"];
@@ -48,12 +48,16 @@ pub(super) fn collect(
             {
                 return Err("inconsistent phase result".into());
             }
-            Ok(json!({"offset":k,"task_id":task_id,"run_id":run_id,
-                "start_date":summary["start_date"],"end_date":summary["end_date"],
-                "trading_days":metrics["trading_days"],"cagr":metrics["annualized_return"],
-                "sharpe_ratio":metrics["sharpe_ratio"],"max_drawdown":metrics["max_drawdown"],
-                "calmar_ratio":metrics["calmar_ratio"],"annualized_turnover":metrics["annualized_turnover"],
-                "holdings_attribution":summary["holdings_attribution"]}))
+            Ok(json!({
+                "offset": k,
+                "task_id": task_id,
+                "run_id": run_id,
+                "start_date": summary["start_date"],
+                "end_date": summary["end_date"],
+                "trading_days": metrics["trading_days"],
+                "metrics": metrics,
+                "holdings_attribution": summary["holdings_attribution"],
+            }))
         };
         phases.push(fetch().map_err(|e| {
             format!("sweep {group}, offset {k}, task {task_id}, tasks {ids:?}: {e}")
@@ -76,7 +80,7 @@ fn summary_stats(rows: &[Value], key: &str) -> Value {
     let mut values = rows
         .iter()
         .enumerate()
-        .filter_map(|(offset, row)| row[key].as_f64().map(|v| (offset, v)));
+        .filter_map(|(offset, row)| row["metrics"][key].as_f64().map(|v| (offset, v)));
     let Some(first) = values.next() else {
         return json!({"count":0,"mean":null,"stddev":null,"min":null,"max":null,
             "min_offset":null,"max_offset":null,"spread":null});
@@ -101,18 +105,12 @@ fn summary_stats(rows: &[Value], key: &str) -> Value {
 
 fn summarize(rows: Vec<Value>) -> Value {
     let mut stats = json!({});
-    for key in [
-        "cagr",
-        "sharpe_ratio",
-        "max_drawdown",
-        "calmar_ratio",
-        "annualized_turnover",
-    ] {
+    for key in ["cagr", "sharpe", "max_drawdown", "calmar", "turnover"] {
         stats[key] = summary_stats(&rows, key);
     }
     json!({"phases":rows, "statistics":stats,"best_phase":stats["cagr"]["max_offset"],
         "worst_phase":stats["cagr"]["min_offset"],"cagr_spread":stats["cagr"]["spread"],
-        "sharpe_spread":stats["sharpe_ratio"]["spread"]})
+        "sharpe_spread":stats["sharpe"]["spread"]})
 }
 
 #[cfg(test)]
@@ -121,7 +119,7 @@ mod tests {
     #[test]
     fn population_statistics_skip_missing_and_break_ties_by_offset() {
         let rows = (1..=5)
-            .map(|i| json!({"cagr":i,"sharpe_ratio":if i>1 {Some(2)}else{None}}))
+            .map(|i| json!({"metrics":{"cagr":i,"sharpe":if i>1 {Some(2)}else{None}}}))
             .collect();
         let report = summarize(rows);
         assert_eq!(report["cagr_spread"], 4.0);
@@ -129,9 +127,9 @@ mod tests {
         assert_eq!(report["worst_phase"], 0);
         assert_eq!(report["statistics"]["cagr"]["mean"], 3.0);
         assert_eq!(report["statistics"]["cagr"]["stddev"], 2_f64.sqrt());
-        assert_eq!(report["statistics"]["sharpe_ratio"]["count"], 4);
-        assert_eq!(report["statistics"]["sharpe_ratio"]["max_offset"], 1);
+        assert_eq!(report["statistics"]["sharpe"]["count"], 4);
+        assert_eq!(report["statistics"]["sharpe"]["max_offset"], 1);
         assert_eq!(report["sharpe_spread"], 0.0);
-        assert!(report["statistics"]["calmar_ratio"]["mean"].is_null());
+        assert!(report["statistics"]["calmar"]["mean"].is_null());
     }
 }

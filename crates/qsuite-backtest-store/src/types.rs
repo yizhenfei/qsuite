@@ -104,7 +104,7 @@ impl BacktestRunSummary {
         struct Extras {
             holdings_attribution: Option<HoldingsAttribution>,
         }
-        let (metrics, holdings_attribution) = text_column(row, "metrics_json", |raw| {
+        let (mut metrics, holdings_attribution) = text_column(row, "metrics_json", |raw| {
             let metrics = serde_json::from_str::<BacktestMetrics>(raw)?;
             let stats = if raw.contains("\"holdings_attribution\"") {
                 serde_json::from_str::<Extras>(raw)?.holdings_attribution
@@ -113,6 +113,12 @@ impl BacktestRunSummary {
             };
             Ok::<_, serde_json::Error>((metrics, stats))
         })?;
+        if metrics.capacity_wan.is_none()
+            && let Some(cap) = holdings_attribution.as_ref().and_then(|a| a.capacity_wan)
+        {
+            use rust_decimal::prelude::ToPrimitive;
+            metrics.capacity_wan = cap.to_f64();
+        }
         Ok(Self {
             market: row.get("market")?,
             bar_interval: row.get("bar_interval")?,

@@ -432,7 +432,7 @@ export default function FactorsView({
             {!items.length && <tr><td colSpan={visibleColumns.length}><Empty>
               {loading ? '正在加载因子…' : error ? '因子列表暂不可用' : '暂无匹配的因子'}
             </Empty></td></tr>}
-            {items.map(({ factor, eval: evaluation, segment_evals }) => (
+            {items.map(({ factor, eval: evaluation, segment_history }) => (
               <tr key={factor.id} className={`clickable-row ${selected === factor.id ? 'factor-row-selected' : ''}`}
                 onClick={() => setSelected(factor.id)}>
                 <td className="numeric mono muted">#{factor.id}</td>
@@ -473,7 +473,7 @@ export default function FactorsView({
                     <td><FactorState status={factor.status} /></td>
                     <td className="mono muted nowrap">{factor.discovery_end_date || '免检'}</td>
                     {compare ? unlocked.flatMap((s) => {
-                      const result = segment_evals?.find((entry) => entry.segment_seq === s.seq)?.eval;
+                      const result = segment_history?.find((entry) => entry.segment_seq === s.seq)?.eval;
                       return [
                         <td key={s.seq + '-ir'} className={'numeric mono ' + irTone(result?.ir)}>{metric(result?.ir)}</td>,
                         <td key={s.seq + '-return'} className={'numeric mono ' + returnTone(result?.ann_excess_return)}>

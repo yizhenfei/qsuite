@@ -49,7 +49,7 @@ export default function HoldoutReplayModal({
 }) {
   const { q, search, setSearch, page, offset, setPage } = usePageSearch(pageSize);
   const [strategyId, setStrategyId] = useState<number>();
-  const [sort, setSort] = useState<BacktestRunSort>('sharpe_ratio');
+  const [sort, setSort] = useState<BacktestRunSort>('sharpe');
   const [order, setOrder] = useState<BacktestSortOrder>('desc');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [focused, setFocused] = useState<HoldoutBacktestCandidateItem>();
@@ -168,9 +168,9 @@ export default function HoldoutReplayModal({
                 {sortHeader('id', '验证 ID', false)}
                 <th>回测方案 / 策略构建</th>
                 {isCrypto
-                  ? sortHeader('annualized_return', '验证段年化')
+                  ? sortHeader('cagr', '验证段年化')
                   : sortHeader('annualized_excess_return', '验证段超额')}
-                {sortHeader('sharpe_ratio', '验证段夏普')}
+                {sortHeader('sharpe', '验证段夏普')}
                 {sortHeader('max_drawdown', '最大回撤')}
                 <th className="numeric">状态</th>
               </tr>
@@ -210,11 +210,11 @@ export default function HoldoutReplayModal({
                         ))}
                       </div>
                     </td>
-                    <td className={`numeric mono ${retTone(study.market, isCrypto ? u.metrics.annualized_return : u.metrics.annualized_excess_return)}`}>
-                      {formatSignedPct(isCrypto ? u.metrics.annualized_return : u.metrics.annualized_excess_return)}
+                    <td className={`numeric mono ${retTone(study.market, isCrypto ? u.metrics.cagr : u.metrics.annualized_excess_return)}`}>
+                      {formatSignedPct(isCrypto ? u.metrics.cagr : u.metrics.annualized_excess_return)}
                     </td>
-                    <td className={`numeric mono ${sharpeTone(u.metrics.sharpe_ratio)}`}>
-                      {formatNum(u.metrics.sharpe_ratio)}
+                    <td className={`numeric mono ${sharpeTone(u.metrics.sharpe)}`}>
+                      {formatNum(u.metrics.sharpe)}
                     </td>
                     <td className={`numeric mono ${isCrypto ? 'red' : 'green'}`}>
                       {formatPct(u.metrics.max_drawdown)}

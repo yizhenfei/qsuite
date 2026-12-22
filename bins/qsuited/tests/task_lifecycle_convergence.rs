@@ -602,6 +602,7 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         )
         .unwrap();

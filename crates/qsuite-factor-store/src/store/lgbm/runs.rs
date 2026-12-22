@@ -46,10 +46,12 @@ fn read_run(db: &Connection, r: &rusqlite::Row<'_>) -> Result<StudyCombineRunRec
     } else {
         None
     };
+    let task_id: i64 = r.get("task_id")?;
     Ok(StudyCombineRunRecord {
         factor_set_id: r.get("factor_set_id")?,
         factor_set_name: r.get("factor_set_name")?,
-        id: r.get("task_id")?,
+        id: task_id,
+        task_id,
         study_id: r.get("study_id")?,
         segment_seq: r.get("segment_seq")?,
         status: parse_stored(r.get("status")?)?,
@@ -206,6 +208,69 @@ fn check_duplicates(
 }
 
 impl FactorStore {
+    pub fn dry_run_study_combine(
+        &self,
+        study_target: Option<&str>,
+        input: &CreateStudyCombineRunInput,
+    ) -> Result<serde_json::Value> {
+        let mut conn = self.initialized_reader()?;
+        let tx = conn.transaction()?;
+        let study = load_study(&tx, Some(study::resolve_id(&tx, study_target)?))?;
+        require_phase(&study, PhaseKind::FactorCombine)?;
+        input
+            .combine_config
+            .validate()
+            .map_err(|e| InvalidInput(e.to_string()))?;
+        let name = input
+            .target_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = name {
+            validate_factor_name(name)?;
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT f.id FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
+                     WHERE sf.study_id=? AND f.name=?",
+                    params![study.id, name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(existing_id) = existing {
+                return Err(FactorStoreError::DuplicateName {
+                    existing_id,
+                    name: name.into(),
+                });
+            }
+        }
+        if let Some(base) = input.base_factor_id
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+                 WHERE sf.study_id=? AND f.id=? AND f.kind='lgbm')",
+                [study.id, base],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(InvalidInput(format!("invalid base model #{base}")));
+        }
+        factor_sets::validate_link(&tx, study.id, input.factor_set_id)?;
+        let ids = validated_inputs(
+            &tx,
+            study.id,
+            input.input_factor_ids.as_deref(),
+            input.factor_set_id,
+        )?;
+        Ok(serde_json::json!({
+            "valid": true,
+            "study_id": study.id,
+            "segment_seq": study.current_segment_seq,
+            "factor_set_id": input.factor_set_id,
+            "factor_count": ids.len(),
+            "model_kind": input.combine_config.model_kind().to_string(),
+            "resolved_config": input.combine_config,
+        }))
+    }
+
     pub fn prepare_combine_retry_in(tx: &Transaction<'_>, task_id: i64) -> Result<Option<String>> {
         let (study_id, name, inputs, config): (i64, Option<String>, String, String) = tx
             .query_row(

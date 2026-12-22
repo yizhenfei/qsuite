@@ -254,6 +254,7 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
             parents: &[],
             source: FactorSource::Manual,
             source_model: None,
+            is_composite: false,
         })
         .unwrap();
     let signal = expr("to_raw_number(volume)");
@@ -1165,6 +1166,7 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
             parents: &[],
             source: FactorSource::Manual,
             source_model: None,
+            is_composite: false,
         })
         .unwrap();
     store
@@ -1942,10 +1944,13 @@ fn sharded_multi_worker_fanout_is_bit_exact_with_single_worker() {
                 for k in ["created_at", "updated_at"] {
                     v["factor"].as_object_mut().unwrap().remove(k);
                 }
+                if let Some(eval) = v["eval"].as_object_mut() {
+                    eval.remove("evaluated_at");
+                }
                 for eval in v["evals"].as_array_mut().unwrap() {
                     eval.as_object_mut().unwrap().remove("evaluated_at");
                 }
-                for segment in v["segment_evals"].as_array_mut().unwrap() {
+                for segment in v["segment_history"].as_array_mut().unwrap() {
                     segment["eval"]
                         .as_object_mut()
                         .unwrap()

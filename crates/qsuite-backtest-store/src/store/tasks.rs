@@ -31,8 +31,10 @@ const SELECT: &str = "SELECT
     LEFT JOIN backtest_runs br ON br.id = t.run_id";
 
 fn row(r: &Row<'_>) -> rusqlite::Result<BacktestTaskRecord> {
+    let task_id: i64 = r.get("task_id")?;
     Ok(BacktestTaskRecord {
-        id: r.get("task_id")?,
+        id: task_id,
+        task_id,
         study_id: r.get("study_id")?,
         segment_seq: r.get("segment_seq")?,
         source_run_id: r.get("source_run_id").unwrap_or(None),
@@ -329,12 +331,13 @@ impl BacktestStore {
             "UPDATE tasks SET progress_unit='交易日', updated_at=?1 WHERE task_id=?2",
             params![stamp, task_id],
         )?;
+        let phase_group_id = request.phase.as_ref().map(|p| p.group_id.as_str());
         let sql = "INSERT INTO backtest_tasks (
-                task_id, study_id, segment_seq, source_run_id, name, strategy_id, strategy_build_id, request_json
+                task_id, study_id, segment_seq, source_run_id, phase_group_id, name, strategy_id, strategy_build_id, request_json
              )
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
              FROM strategy_builds
-             WHERE strategy_id=?6 AND id=?7";
+             WHERE strategy_id=?7 AND id=?8";
         if tx.execute(
             sql,
             params![
@@ -342,6 +345,7 @@ impl BacktestStore {
                 study,
                 segment,
                 source_run_id,
+                phase_group_id,
                 effective_name,
                 strategy,
                 build,
@@ -354,6 +358,43 @@ impl BacktestStore {
             )));
         }
         task(tx, task_id)
+    }
+
+    pub fn list_phase_group_in_study(
+        &self,
+        study: i64,
+        max_segment: i32,
+        group_id: &str,
+    ) -> Result<Vec<(BacktestTaskRecord, Option<crate::BacktestRunSummary>)>> {
+        let group_id = group_id.trim();
+        if group_id.is_empty() {
+            return Err(Error::InvalidInput("group_id cannot be empty".into()));
+        }
+        let db = self.pool.read();
+        let mut stmt = db.prepare(&format!(
+            "{SELECT} WHERE t.study_id=?1 AND t.segment_seq<=?2 AND t.phase_group_id=?3 ORDER BY t.task_id ASC"
+        ))?;
+        let mut tasks = stmt
+            .query_map(params![study, max_segment, group_id], row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if tasks.is_empty() {
+            return Err(Error::NotFound(format!("backtest group {group_id}")));
+        }
+        tasks.sort_by_key(|t| (t.request.phase.as_ref().map_or(u8::MAX, |p| p.offset), t.id));
+        let run_ids: Vec<i64> = tasks.iter().filter_map(|t| t.run_id).collect();
+        let mut summaries = std::collections::HashMap::with_capacity(run_ids.len());
+        if !run_ids.is_empty() {
+            for s in self.list_run_summaries_by_ids_in_study(study, max_segment, &run_ids)? {
+                summaries.insert(s.id, s);
+            }
+        }
+        Ok(tasks
+            .into_iter()
+            .map(|t| {
+                let s = t.run_id.and_then(|rid| summaries.remove(&rid));
+                (t, s)
+            })
+            .collect())
     }
 
     pub fn get_backtest_task(&self, id: i64) -> Result<BacktestTaskRecord> {

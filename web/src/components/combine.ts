@@ -101,10 +101,12 @@ export function formatFactorSetRules(s: FactorSetFilterSpec): string[] {
   add('正收益年 ≥', s.min_positive_year_ratio, true);
   add('秩相关 ≤', s.max_abs_rank_corr);
   if (s.max_abs_rank_corr != null) {
-    tags.push(priorities[s.priority ?? 'fitness']);
+    tags.push(priorities[s.sort_by ?? 'fitness']);
   }
+  if (s.include_composites) tags.push('含合成因子');
   if (s.include_ids?.length) tags.push(`指定纳入 ${s.include_ids.length} 项`);
   if (s.exclude_ids?.length) tags.push(`手动排除 ${s.exclude_ids.length} 项`);
+  if (s.exclude_set_ids?.length) tags.push(`排除因子集 ${s.exclude_set_ids.length} 个`);
   return tags;
 }
 

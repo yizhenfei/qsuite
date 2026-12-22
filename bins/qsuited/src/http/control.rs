@@ -9,6 +9,7 @@ pub(super) fn routes() -> Router<JobManager> {
         .route("/tasks", get(tasks))
         .route("/tasks/{id}", get(detail))
         .route("/tasks/{id}/events", get(events))
+        .route("/tasks/{id}/logs", get(logs))
         .route("/tasks/{id}/{action}", post(command).put(command))
         .route("/workers/{id}/metrics", get(metrics))
         .route("/autoscaler/events", get(history))
@@ -45,6 +46,16 @@ async fn events(
         .await
         .map(Json)
 }
+async fn logs(
+    State(m): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(id): ApiPath<i64>,
+    ApiQuery(q): ApiQuery<mining::LogQuery>,
+) -> Result<Json<qsuite_jobs::LogChunk>, ApiError> {
+    let actor = principal.task_actor();
+    Ok(Json(m.read_task_logs(&actor, id, q.offset, q.limit).await?))
+}
+
 async fn history(
     State(m): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,

@@ -7,6 +7,7 @@ use qsuite_factor_store::{
 use qsuite_research::FactorResearchExt;
 use qsuite_storage::tasks::TaskCheckpoint;
 use rusqlite::OptionalExtension;
+use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const RETRY_SECONDS: [u64; 4] = [3, 10, 20, 30];
@@ -33,6 +34,18 @@ fn retry_delay(error: &FactorStoreError, failures: usize) -> Option<Duration> {
 }
 
 impl JobManager {
+    pub async fn dry_run_study_combine(
+        &self,
+        target: String,
+        input: CreateStudyCombineRunInput,
+    ) -> Result<Value> {
+        self.blocking(move |m| {
+            Ok(m.factor_store()
+                .dry_run_study_combine(Some(&target), &input)?)
+        })
+        .await
+    }
+
     pub async fn start_study_combine(
         &self,
         target: String,

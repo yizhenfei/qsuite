@@ -15,6 +15,7 @@ pub fn add_expressions(store: &qsuite_factor_store::FactorStore, count: usize) {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             })
             .unwrap();
     }

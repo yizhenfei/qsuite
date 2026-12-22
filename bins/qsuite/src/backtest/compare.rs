@@ -1,16 +1,19 @@
 use super::{Result, Value, decimal_parts, json};
 use std::fmt::Write;
 
-pub(super) const METRICS: [&str; 9] = [
-    "annualized_return",
-    "sharpe_ratio",
+pub(super) const METRICS: [&str; 12] = [
+    "cagr",
+    "sharpe",
+    "sortino",
+    "volatility",
     "max_drawdown",
-    "calmar_ratio",
-    "annualized_turnover",
-    "avg_utilization",
+    "calmar",
+    "turnover",
+    "cost_ratio",
+    "utilization",
+    "capacity_wan",
     "trade_win_rate",
     "trades_per_year",
-    "total_cost_ratio",
 ];
 
 fn warnings(a: &Value, b: &Value) -> Vec<String> {
@@ -246,10 +249,10 @@ pub fn multi_table(report: &Value) -> String {
             "{:<8} {:<18} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12}",
             format!("{}{marker}", row["run_id"]),
             fmt_name(&row["name"]),
-            fmt_num(&row["metrics"]["annualized_return"]),
-            fmt_num(&row["delta"]["annualized_return"]),
-            fmt_num(&row["metrics"]["sharpe_ratio"]),
-            fmt_num(&row["delta"]["sharpe_ratio"]),
+            fmt_num(&row["metrics"]["cagr"]),
+            fmt_num(&row["delta"]["cagr"]),
+            fmt_num(&row["metrics"]["sharpe"]),
+            fmt_num(&row["delta"]["sharpe"]),
             fmt_num(&row["metrics"]["max_drawdown"]),
             fmt_num(&row["delta"]["max_drawdown"]),
         );
@@ -298,20 +301,20 @@ mod tests {
         let config = json!({"slippage_bps":"15.0","slippage_ticks":0,"risk_free_rate":"0.02",
             "slippage_limit_policy":"clamp","risk_free_daily_method":"simple_252"});
         let mut rows = json!([
-            {"summary":{"id":9,"study_id":3,"config":config,"metrics":{"annualized_return":0.25,"calmar_ratio":2}}},
-            {"summary":{"id":5,"study_id":3,"config":config,"metrics":{"annualized_return":0.5}}}
+            {"summary":{"id":9,"study_id":3,"config":config,"metrics":{"cagr":0.25,"calmar":2}}},
+            {"summary":{"id":5,"study_id":3,"config":config,"metrics":{"cagr":0.5}}}
         ]);
         rows[0]["summary"]["config"]["slippage_bps"] = json!("15");
         let forward = comparison(rows.clone(), 5, 9).unwrap();
         assert_eq!(forward["items"][0]["summary"]["id"], 5);
         assert_eq!(forward["warnings"], json!([]));
-        assert_eq!(forward["delta"].as_object().unwrap().len(), 9);
-        assert_eq!(forward["delta"]["annualized_return"], -0.25);
-        assert!(forward["delta"]["calmar_ratio"].is_null());
+        assert_eq!(forward["delta"].as_object().unwrap().len(), METRICS.len());
+        assert_eq!(forward["delta"]["cagr"], -0.25);
+        assert!(forward["delta"]["calmar"].is_null());
         rows[0]["summary"]["config"]["risk_free_rate"] = json!("0");
         rows[0]["summary"]["config"]["slippage_limit_policy"] = Value::Null;
         let reversed = comparison(rows.clone(), 9, 5).unwrap();
-        assert_eq!(reversed["delta"]["annualized_return"], 0.25);
+        assert_eq!(reversed["delta"]["cagr"], 0.25);
         let text = table(&reversed);
         for label in [
             "A (9)",
@@ -337,19 +340,14 @@ mod tests {
         let mut cfg_diff = cfg.clone();
         cfg_diff["slippage_bps"] = json!("20");
         let summaries = json!([
-            {"id":1,"study_id":3,"task_id":11,"name":"base","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{"annualized_return":0.10,"sharpe_ratio":1.0}},
+            {"id":1,"study_id":3,"task_id":11,"name":"base","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{"cagr":0.10,"sharpe":1.0}},
             {"id":2,"study_id":3,"task_id":12,"name":"null_ret","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{}},
-            {"id":3,"study_id":3,"task_id":13,"name":"best","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg_diff,"metrics":{"annualized_return":0.30,"sharpe_ratio":1.5}},
-            {"id":4,"study_id":3,"task_id":14,"name":"tie_a","strategy_name":"s","segment_seq":2,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{"annualized_return":0.20,"sharpe_ratio":1.2}},
-            {"id":5,"study_id":3,"task_id":15,"name":"tie_b","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{"annualized_return":0.20,"sharpe_ratio":1.1}},
+            {"id":3,"study_id":3,"task_id":13,"name":"best","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg_diff,"metrics":{"cagr":0.30,"sharpe":1.5}},
+            {"id":4,"study_id":3,"task_id":14,"name":"tie_a","strategy_name":"s","segment_seq":2,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{"cagr":0.20,"sharpe":1.2}},
+            {"id":5,"study_id":3,"task_id":15,"name":"tie_b","strategy_name":"s","segment_seq":1,"start_date":"2020-01-01","end_date":"2024-12-31","config":cfg,"metrics":{"cagr":0.20,"sharpe":1.1}},
         ]);
-        let report = multi_comparison(
-            summaries.clone(),
-            &[1, 2, 3, 4, 5],
-            1,
-            Some("annualized_return"),
-        )
-        .unwrap();
+        let report =
+            multi_comparison(summaries.clone(), &[1, 2, 3, 4, 5], 1, Some("cagr")).unwrap();
         let order: Vec<i64> = report["rows"]
             .as_array()
             .unwrap()
@@ -360,7 +358,7 @@ mod tests {
         assert_eq!(order, vec![3, 4, 5, 1, 2]);
         assert_eq!(report["baseline_id"], 1);
         let r3 = &report["rows"][0];
-        assert!((r3["delta"]["annualized_return"].as_f64().unwrap() - 0.20).abs() < 1e-12);
+        assert!((r3["delta"]["cagr"].as_f64().unwrap() - 0.20).abs() < 1e-12);
         assert!(
             r3["warnings"]
                 .as_array()

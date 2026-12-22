@@ -115,6 +115,13 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
         name: "experiment_assets_and_phase_groups",
         sql: include_str!("schema_v11.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 12,
+        name: "backtest_tasks_phase_group_id",
+        sql: include_str!("schema_v12.sql"),
+    },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 

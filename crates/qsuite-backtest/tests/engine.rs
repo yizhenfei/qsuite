@@ -679,7 +679,7 @@ fn one_way_bps_affects_fills_cash_budget_and_returns() {
     assert_eq!(slipped.fills[1].price, d("19.97"));
     assert_eq!(slipped.metrics.total_slippage_cost, d("6"));
     assert_eq!(slipped.metrics.final_equity, d("9994"));
-    assert!(slipped.metrics.annualized_return.unwrap() < base.metrics.annualized_return.unwrap());
+    assert!(slipped.metrics.cagr.unwrap() < base.metrics.cagr.unwrap());
     assert_eq!(run("0", "2000").fills.len(), 2);
     assert!(run("15", "2000").fills.is_empty());
 }

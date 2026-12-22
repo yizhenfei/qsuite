@@ -349,7 +349,19 @@ async fn external_cli() {
     let plain = cli(&cmd);
     let stats = cli(&format!("{cmd} --holdings-attribution"));
     assert!(plain["summary"].get("holdings_attribution").is_none());
-    assert_eq!(plain["summary"]["metrics"], stats["summary"]["metrics"]);
+    assert!(plain["summary"]["metrics"]["capacity_wan"].is_null());
+    assert!(stats["summary"]["metrics"]["capacity_wan"].is_number());
+    let mut plain_metrics = plain["summary"]["metrics"].clone();
+    let mut stats_metrics = stats["summary"]["metrics"].clone();
+    plain_metrics
+        .as_object_mut()
+        .unwrap()
+        .remove("capacity_wan");
+    stats_metrics
+        .as_object_mut()
+        .unwrap()
+        .remove("capacity_wan");
+    assert_eq!(plain_metrics, stats_metrics);
     assert_eq!(plain["equity_curve"], stats["equity_curve"]);
     let attr = &stats["summary"]["holdings_attribution"];
     assert!(attr["invested_days"].as_u64().unwrap() > 0, "{attr}");
@@ -372,7 +384,7 @@ async fn external_cli() {
     assert_eq!(priced["summary"]["config"]["slippage_bps"], "15");
     assert_eq!(priced["summary"]["config"]["risk_free_rate"], "0.02");
     let comparison = cli(&format!("backtest compare {id} {other_id}"));
-    assert_eq!(comparison["delta"].as_object().unwrap().len(), 9);
+    assert_eq!(comparison["delta"].as_object().unwrap().len(), 12);
     assert_eq!(comparison["warnings"].as_array().unwrap().len(), 2);
     assert_eq!(comparison["items"][1]["summary"]["id"], other_id);
     cli(&format!("backtest export {id} --out exported"));
@@ -429,12 +441,12 @@ async fn external_cli() {
     assert_eq!(error["error"]["code"], "forbidden_role");
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
-    let combine = cli(&format!("combine run --factor-set {set_id}"));
+    let combine = cli(&format!("combine run --factor-set {set_id} --no-wait"));
     assert_eq!(combine["factor_set_id"], set_id);
     assert_eq!(combine["status"], "queued");
     assert!(combine["combine_config"]["train_window"].is_number());
     let filtered = cli(&format!(
-        r#"combine run --factor-set {set_id} --overrides {{"label_horizon":5,"embargo_days":6,"train_window":480,"valid_window":60,"sample_filter":{{"min_circ_cap_yi":20.0,"min_avg_amount_20d_wan":3000.0,"min_price":2.0,"min_circ_cap_pct":0.30,"exclude_st":true,"exclude_star":true,"exclude_entry_limit_up":true}},"rank_within_filtered":true}}"#
+        r#"combine run --factor-set {set_id} --no-wait --overrides {{"label_horizon":5,"embargo_days":6,"train_window":480,"valid_window":60,"sample_filter":{{"min_circ_cap_yi":20.0,"min_avg_amount_20d_wan":3000.0,"min_price":2.0,"min_circ_cap_pct":0.30,"exclude_st":true,"exclude_star":true,"exclude_entry_limit_up":true}},"rank_within_filtered":true}}"#
     ));
     let config = &filtered["combine_config"];
     assert_eq!(config["train_window"], 480);

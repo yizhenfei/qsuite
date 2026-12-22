@@ -302,20 +302,20 @@ function HoldoutPerformance({
   const cards = isCrypto ? [
     {
       label: '样本外年化收益',
-      value: formatSignedPct(hm.annualized_return),
-      sub: `较${valSegmentName} ${formatDeltaPct(hm.annualized_return, um.annualized_return)} (${valSegmentName} ${formatSignedPct(um.annualized_return)})`,
-      tone: retTone('crypto', hm.annualized_return),
+      value: formatSignedPct(hm.cagr),
+      sub: `较${valSegmentName} ${formatDeltaPct(hm.cagr, um.cagr)} (${valSegmentName} ${formatSignedPct(um.cagr)})`,
+      tone: retTone('crypto', hm.cagr),
     },
     {
       label: '样本外夏普比率',
-      value: formatNum(hm.sharpe_ratio),
-      sub: `较${valSegmentName} ${formatDeltaNum(hm.sharpe_ratio, um.sharpe_ratio)} (${valSegmentName} ${formatNum(um.sharpe_ratio)})`,
-      tone: sharpeTone(hm.sharpe_ratio),
+      value: formatNum(hm.sharpe),
+      sub: `较${valSegmentName} ${formatDeltaNum(hm.sharpe, um.sharpe)} (${valSegmentName} ${formatNum(um.sharpe)})`,
+      tone: sharpeTone(hm.sharpe),
     },
     {
       label: '样本外最大回撤',
       value: formatPct(hm.max_drawdown),
-      sub: `${valSegmentName} ${formatPct(um.max_drawdown)} · 卡玛 ${formatNum(hm.calmar_ratio)}`,
+      sub: `${valSegmentName} ${formatPct(um.max_drawdown)} · 卡玛 ${formatNum(hm.calmar)}`,
       tone: 'red',
     },
     {
@@ -345,26 +345,26 @@ function HoldoutPerformance({
     },
     {
       label: '样本外夏普比率',
-      value: formatNum(hm.sharpe_ratio),
-      sub: `较${valSegmentName} ${formatDeltaNum(hm.sharpe_ratio, um.sharpe_ratio)} (${valSegmentName} ${formatNum(um.sharpe_ratio)})`,
-      tone: sharpeTone(hm.sharpe_ratio),
+      value: formatNum(hm.sharpe),
+      sub: `较${valSegmentName} ${formatDeltaNum(hm.sharpe, um.sharpe)} (${valSegmentName} ${formatNum(um.sharpe)})`,
+      tone: sharpeTone(hm.sharpe),
     },
     {
       label: '样本外最大回撤',
       value: formatPct(hm.max_drawdown),
-      sub: `${valSegmentName} ${formatPct(um.max_drawdown)} · 卡玛 ${formatNum(hm.calmar_ratio)}`,
+      sub: `${valSegmentName} ${formatPct(um.max_drawdown)} · 卡玛 ${formatNum(hm.calmar)}`,
       tone: 'green',
     },
     {
       label: '样本外年化收益',
-      value: formatSignedPct(hm.annualized_return),
-      sub: `${valSegmentName} ${formatSignedPct(um.annualized_return)} · 累计 ${formatSignedPct(hm.total_return)}`,
-      tone: retTone('cn_a', hm.annualized_return),
+      value: formatSignedPct(hm.cagr),
+      sub: `${valSegmentName} ${formatSignedPct(um.cagr)} · 累计 ${formatSignedPct(hm.total_return)}`,
+      tone: retTone('cn_a', hm.cagr),
     },
     {
       label: '年化双边换手',
-      value: formatPct(hm.annualized_turnover),
-      sub: `${valSegmentName} ${formatPct(um.annualized_turnover)} · 成交 ${hm.total_fills} 笔`,
+      value: formatPct(hm.turnover),
+      sub: `${valSegmentName} ${formatPct(um.turnover)} · 成交 ${hm.total_fills} 笔`,
       tone: '',
     },
     {
@@ -416,7 +416,7 @@ function Years({ yearly, market }: Pick<BacktestMetrics, 'yearly'> & { market?: 
               <td className="numeric muted">{formatSignedPct(y.benchmark_total_return)}</td>
               <td className={`numeric ${retTone(market, y.excess_return)}`}>{formatSignedPct(y.excess_return)}</td>
               <td className={`numeric ${market === 'crypto' ? 'red' : 'green'}`}>{formatPct(y.max_drawdown)}</td>
-              <td className={`numeric ${sharpeTone(y.sharpe_ratio)}`}>{formatNum(y.sharpe_ratio)}</td>
+              <td className={`numeric ${sharpeTone(y.sharpe)}`}>{formatNum(y.sharpe)}</td>
               <td className="numeric muted">{y.total_fills}</td>
             </tr>
           ))}

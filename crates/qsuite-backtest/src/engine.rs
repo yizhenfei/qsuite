@@ -282,7 +282,7 @@ impl BacktestEngine {
         ctx.callback_result("on_finish", finish)?;
         ctx.logs.flush()?;
 
-        let metrics = metrics::calculate(
+        let mut metrics = metrics::calculate(
             &mut equity_curve,
             ctx.account.initial_cash,
             config.risk_free_rate,
@@ -291,12 +291,17 @@ impl BacktestEngine {
             &ctx.broker,
             &settlement_events,
         );
+        let holdings_attribution = attribution.map(|a| a.finish());
+        if let Some(ref attr) = holdings_attribution {
+            use rust_decimal::prelude::ToPrimitive;
+            metrics.capacity_wan = attr.capacity_wan.and_then(|d| d.to_f64());
+        }
         Ok(BacktestResult {
             strategy_meta,
             params: params.clone(),
             data_latest_date: ctx.market.data_latest_date(),
             metrics,
-            holdings_attribution: attribution.map(|a| a.finish()),
+            holdings_attribution,
             equity_curve,
             orders: ctx.broker.orders,
             fills: ctx.broker.fills,

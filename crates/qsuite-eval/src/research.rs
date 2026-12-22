@@ -168,7 +168,7 @@ pub(crate) fn summarize(
         };
         sim::prepare_ic(sample, &c, ctx.mode(), None).0.summary(h)
     };
-    let [one, five, ten] = [1, 5, 10].map(ic);
+    let [one, five, ten, twenty] = [1, 5, 10, 20].map(ic);
     let days = &sample.observations[sample.first..];
     let width = sample.prices[0].len();
     let mut neutralizer = CrossSectionNeutralizer::default();
@@ -176,7 +176,7 @@ pub(crate) fn summarize(
     let mut returns = vec![0.; width];
     let mut sorted = Vec::with_capacity(width);
     let mut exposure = Exposure::default();
-    let mut heads: [[Head; 2]; 2] = Default::default();
+    let mut heads: [[Head; 2]; 4] = Default::default();
     let mut pool = Average::default();
     for (t, obs) in days.iter().enumerate() {
         pool.push(obs.members.len() as f64);
@@ -184,7 +184,7 @@ pub(crate) fn summarize(
         sim::prepare_alpha(obs, ctx.mode(), &mut neutralizer, &mut alpha);
         sorted.clone_from(&obs.members);
         sorted.sort_unstable_by(|&a, &b| alpha[b].total_cmp(&alpha[a]).then(a.cmp(&b)));
-        for (h, pair) in [1, 5].into_iter().zip(&mut heads) {
+        for (h, pair) in [1, 5, 10, 20].into_iter().zip(&mut heads) {
             if t % h != 0 || t + h >= sample.prices.len() {
                 continue;
             }
@@ -206,16 +206,20 @@ pub(crate) fn summarize(
                     &sorted[..sorted.len().div_ceil(divisor)],
                     &returns,
                     benchmark,
-                    h == 5,
+                    h > 1,
                 );
             }
         }
     }
-    let [[a, b], [c, d]] = heads;
-    let (top5_ann_excess, top5_ir, top5_one_sided_turnover) = a.finish(1);
-    let (top10_ann_excess, top10_ir, top10_one_sided_turnover) = b.finish(1);
-    let (top5_ann_excess_5d, top5_ir_5d, top5_one_sided_turnover_5d) = c.finish(5);
-    let (top10_ann_excess_5d, top10_ir_5d, top10_one_sided_turnover_5d) = d.finish(5);
+    let [[a1, b1], [a5, b5], [a10, b10], [a20, b20]] = heads;
+    let (top5_ann_excess, top5_ir, top5_one_sided_turnover) = a1.finish(1);
+    let (top10_ann_excess, top10_ir, top10_one_sided_turnover) = b1.finish(1);
+    let (top5_ann_excess_5d, top5_ir_5d, top5_one_sided_turnover_5d) = a5.finish(5);
+    let (top10_ann_excess_5d, top10_ir_5d, top10_one_sided_turnover_5d) = b5.finish(5);
+    let (top5_ann_excess_10d, top5_ir_10d, top5_one_sided_turnover_10d) = a10.finish(10);
+    let (top10_ann_excess_10d, top10_ir_10d, top10_one_sided_turnover_10d) = b10.finish(10);
+    let (top5_ann_excess_20d, top5_ir_20d, top5_one_sided_turnover_20d) = a20.finish(20);
+    let (top10_ann_excess_20d, top10_ir_20d, top10_one_sided_turnover_20d) = b20.finish(20);
     let universe = ctx.avg_universe_size();
     ResearchMetrics {
         rank_ic_1d: one.mean,
@@ -227,6 +231,9 @@ pub(crate) fn summarize(
         rank_ic_10d: ten.mean,
         rank_ic_ir_10d: ten.ir,
         rank_ic_ir_ann_10d: ten.annualized_ir,
+        rank_ic_20d: twenty.mean,
+        rank_ic_ir_20d: twenty.ir,
+        rank_ic_ir_ann_20d: twenty.annualized_ir,
         ic_decay_5d: one
             .mean
             .filter(|m| m.abs() >= 1e-6)
@@ -244,6 +251,18 @@ pub(crate) fn summarize(
         top10_ann_excess_5d,
         top10_ir_5d,
         top10_one_sided_turnover_5d,
+        top5_ann_excess_10d,
+        top5_ir_10d,
+        top5_one_sided_turnover_10d,
+        top10_ann_excess_10d,
+        top10_ir_10d,
+        top10_one_sided_turnover_10d,
+        top5_ann_excess_20d,
+        top5_ir_20d,
+        top5_one_sided_turnover_20d,
+        top10_ann_excess_20d,
+        top10_ir_20d,
+        top10_one_sided_turnover_20d,
         q1_spread_share: quantiles
             .filter(|q| q.top_bottom_spread_ann > 0.)
             .map(|q| q.buckets[0].ann_excess_return / q.top_bottom_spread_ann)

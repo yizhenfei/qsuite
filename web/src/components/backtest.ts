@@ -50,15 +50,15 @@ export type MetricSpec = {
 
 export const metrics: MetricSpec[] = [
   { label: '总收益', read: m => m.total_return, format: v => `${(v * 100).toFixed(2)}%` },
-  { label: '年化收益', read: m => m.annualized_return, format: v => `${(v * 100).toFixed(2)}%` },
+  { label: '年化收益', read: m => m.cagr, format: v => `${(v * 100).toFixed(2)}%` },
   { label: '年化超额', read: m => m.annualized_excess_return, format: v => `${(v * 100).toFixed(2)}%` },
-  { label: '年化波动', read: m => m.annualized_volatility, format: v => `${(v * 100).toFixed(2)}%`, lower: true },
-  { label: '夏普比率', short: '夏普', read: m => m.sharpe_ratio },
+  { label: '年化波动', read: m => m.volatility, format: v => `${(v * 100).toFixed(2)}%`, lower: true },
+  { label: '夏普比率', short: '夏普', read: m => m.sharpe },
   { label: '信息比率', read: m => m.information_ratio },
   { label: '最大回撤', read: m => m.max_drawdown, format: v => `${(v * 100).toFixed(2)}%`, lower: true },
-  { label: '卡玛比率', short: '卡玛', read: m => m.calmar_ratio },
+  { label: '卡玛比率', short: '卡玛', read: m => m.calmar },
   { label: '日胜率', read: m => m.daily_win_rate, format: v => `${(v * 100).toFixed(2)}%` },
-  { label: '年化双边换手', short: '年化换手', read: m => m.annualized_turnover, format: v => `${(v * 100).toFixed(2)}%`, lower: true },
+  { label: '年化双边换手', short: '年化换手', read: m => m.turnover, format: v => `${(v * 100).toFixed(2)}%`, lower: true },
   { label: '总成交笔数', short: '成交笔数', read: m => m.total_fills, format: v => String(Math.round(v)) },
   { label: '总交易税费', read: totalFeesValue, format: v => v.toFixed(2), lower: true },
 ];

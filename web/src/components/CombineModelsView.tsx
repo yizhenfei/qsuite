@@ -29,8 +29,8 @@ export default function CombineModelsView({ study, canCombine, onCreate, onMutat
   const checkEvals = !canCombine && study.current_segment_seq > (phaseSeq(study, 'factor_combine') ?? 1);
   const attempts = useRef(0);
   const interval = useCallback((page: FactorPage) => {
-    if (checkEvals && attempts.current < 6 && page.items.some(({ factor, segment_evals }) =>
-      factor.status === 'accepted' && !segment_evals?.some((entry) => entry.segment_seq === study.current_segment_seq))) {
+    if (checkEvals && attempts.current < 6 && page.items.some(({ factor, segment_history }) =>
+      factor.status === 'accepted' && !segment_history?.some((entry) => entry.segment_seq === study.current_segment_seq))) {
       attempts.current++;
       return 2500;
     }
@@ -132,7 +132,7 @@ export default function CombineModelsView({ study, canCombine, onCreate, onMutat
             </tr>
           </thead>
           <tbody>
-            {items.map(({ factor: f, eval: ev, segment_evals }) => {
+            {items.map(({ factor: f, eval: ev, segment_history }) => {
               const delta = best?.ir != null && ev?.ir != null ? ev.ir - best.ir : null;
               return (
                 <tr className={`clickable-row ${selected === f.id ? 'factor-row-selected' : ''}`} key={f.id} onClick={() => setSelected(f.id)}>
@@ -146,7 +146,7 @@ export default function CombineModelsView({ study, canCombine, onCreate, onMutat
                   <td className="numeric mono">{f.parent_ids.length}</td>
                   {compare
                     ? unlocked.flatMap((s) => {
-                        const result = segment_evals?.find((entry) => entry.segment_seq === s.seq)?.eval;
+                        const result = segment_history?.find((entry) => entry.segment_seq === s.seq)?.eval;
                         return [
                           <td className="numeric mono" key={s.seq}>{metric(result?.ir)}</td>,
                           <td className="numeric mono" key={'return' + s.seq}>{percent(result?.ann_excess_return)}</td>,

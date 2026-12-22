@@ -34,11 +34,18 @@ pub enum Gru {
         config: PathBuf,
         #[arg(long)]
         factor_set: Option<i64>,
+        /// Return immediately with task_id instead of waiting for completion
+        #[arg(long, conflicts_with = "wait")]
+        no_wait: bool,
+        /// Explicitly wait for completion (default behavior)
         #[arg(long)]
         wait: bool,
     },
     List,
     Show {
+        run_id: i64,
+    },
+    Wait {
         run_id: i64,
     },
     Cancel {
@@ -52,11 +59,13 @@ impl Gru {
         match self {
             Self::List => c.get(&path),
             Self::Show { run_id } => c.get(&format!("{path}/{run_id}")),
+            Self::Wait { run_id } => c.poll_task(run_id, |c, _| c.get(&format!("{path}/{run_id}"))),
             Self::Cancel { run_id } => c.post(&format!("{path}/{run_id}/cancel"), json!({})),
             Self::Start {
                 config,
                 factor_set,
-                wait,
+                no_wait,
+                wait: _,
             } => {
                 let raw = fs::read_to_string(&config)?;
                 let mut body: Value = serde_json::from_str(&raw)?;
@@ -67,12 +76,14 @@ impl Gru {
                     obj.insert("factor_set_id".into(), json!(fs_id));
                 }
                 let run = c.post(&path, body)?;
-                if wait {
-                    let run_id = id(&run, "id")?;
-                    c.poll(&format!("{path}/{run_id}"), run)
-                } else {
-                    Ok(run)
+                if no_wait {
+                    return Ok(run);
                 }
+                let task_id = run["task_id"]
+                    .as_i64()
+                    .or_else(|| run["id"].as_i64())
+                    .ok_or("missing task_id in GRU start response")?;
+                c.poll_task(task_id, |c, _| c.get(&format!("{path}/{task_id}")))
             }
         }
     }
@@ -87,8 +98,8 @@ pub enum Gp {
         config: Option<PathBuf>,
         #[arg(long)]
         name: Option<String>,
-        #[arg(long, value_parser = ["random", "hybrid", "seed_only"])]
-        seed_mode: Option<String>,
+        #[arg(long)]
+        seed_mode: Option<enums::GpSeedModeArg>,
         #[arg(long)]
         field_groups: Option<String>,
         #[arg(long)]
@@ -179,7 +190,7 @@ impl Gp {
                 if let Some(m) = seed_mode {
                     let seed = obj.entry("seed").or_insert_with(|| json!({}));
                     if let Some(s) = seed.as_object_mut() {
-                        s.insert("mode".into(), json!(m));
+                        s.insert("mode".into(), json!(m.as_str()));
                     }
                 }
                 if let Some(groups) = field_groups {
@@ -229,17 +240,17 @@ pub enum Tasks {
         #[arg(long)]
         study_id: Option<i64>,
         #[arg(long)]
-        kind: Option<String>,
+        kind: Option<enums::TaskKindArg>,
         #[arg(long)]
-        status: Option<String>,
+        status: Option<enums::TaskStatusArg>,
         #[arg(long)]
         priority: Option<String>,
         #[arg(long)]
         q: Option<String>,
         #[arg(long)]
         page: Option<i64>,
-        #[arg(long)]
-        limit: Option<i64>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
         #[arg(long)]
         offset: Option<i64>,
         #[arg(long)]
@@ -248,14 +259,24 @@ pub enum Tasks {
     Show {
         task_id: i64,
     },
+    Wait {
+        task_id: i64,
+    },
+    Logs {
+        task_id: i64,
+        #[arg(long)]
+        offset: Option<u64>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
     Events {
         task_id: i64,
         #[arg(long)]
         before_event_id: Option<i64>,
         #[arg(long)]
         filter: Option<String>,
-        #[arg(long)]
-        limit: Option<i64>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
     },
     Cancel {
         task_id: i64,
@@ -282,8 +303,8 @@ impl Tasks {
                     "tasks",
                     json!({
                         "study_id": study_id,
-                        "kind": kind,
-                        "status": status,
+                        "kind": kind.map(|k| k.as_str()),
+                        "status": status.map(|s| s.as_str()),
                         "priority": priority,
                         "q": q,
                         "page": page,
@@ -302,6 +323,26 @@ impl Tasks {
                     .map_err(|e| CliError::invalid_response(format!("invalid task record: {e}")))?;
                 Ok(serde_json::to_value(typed)?)
             }
+            Self::Wait { task_id } => c.poll_task(task_id, |c, done| {
+                let route = done["detail_route"].as_str().unwrap_or_default();
+                let api_path = route.strip_prefix("/api/").unwrap_or_default();
+                if api_path.is_empty()
+                    || api_path.starts_with("tasks/")
+                    || api_path.starts_with("curation/tasks/")
+                {
+                    Ok(done.clone())
+                } else {
+                    c.get(api_path)
+                }
+            }),
+            Self::Logs {
+                task_id,
+                offset,
+                limit,
+            } => c.get(&query(
+                &format!("tasks/{task_id}/logs"),
+                json!({ "offset": offset, "limit": limit }),
+            )),
             Self::Events {
                 task_id,
                 before_event_id,

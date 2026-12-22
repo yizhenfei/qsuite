@@ -18,10 +18,13 @@ pub enum Factor {
         desc: Option<String>,
         #[arg(long)]
         parent: Vec<String>,
-        #[arg(long,value_parser=["manual","llm"])]
-        source: Option<String>,
+        /// Mark this factor as composite (automatically set when --parent is provided)
         #[arg(long)]
-        market: Option<String>,
+        composite: bool,
+        #[arg(long)]
+        source: Option<enums::ManualFactorSourceArg>,
+        #[arg(long)]
+        market: Option<enums::MarketArg>,
         #[arg(long)]
         range: Option<String>,
         #[arg(long)]
@@ -40,12 +43,9 @@ pub enum Factor {
         #[arg(long)]
         param: Vec<String>,
         #[arg(long)]
-        exec_price: Option<String>,
-        #[arg(
-            long,
-            help = "Neutralization mode: none, market, sector, industry, market_size, sector_size, industry_size"
-        )]
-        neutralize: Option<String>,
+        exec_price: Option<enums::ExecPriceArg>,
+        #[arg(long)]
+        neutralize: Option<enums::NeutralizeArg>,
         #[arg(long)]
         decay: Option<u32>,
         #[arg(long)]
@@ -58,29 +58,33 @@ pub enum Factor {
         ic_horizon: Option<usize>,
         #[arg(long)]
         no_quantiles: bool,
-        #[arg(long, value_parser = ["long_short", "long_only"])]
-        position_mode: Option<String>,
+        #[arg(long)]
+        position_mode: Option<enums::PositionModeArg>,
         #[arg(long)]
         fee_bps: Option<serde_json::Number>,
         #[arg(long)]
         norm_window: Option<usize>,
         #[arg(long)]
         z_max: Option<serde_json::Number>,
+        /// Return immediately with task_id and eval_id instead of waiting for completion
+        #[arg(long, conflicts_with = "wait")]
+        no_wait: bool,
+        /// Explicitly wait for completion (default behavior)
         #[arg(long)]
         wait: bool,
-        #[arg(long, requires = "wait")]
+        #[arg(long, conflicts_with = "no_wait")]
         daily_csv: Option<PathBuf>,
-        #[arg(long, requires = "wait")]
+        #[arg(long, conflicts_with = "no_wait")]
         ic_csv: Option<PathBuf>,
-        #[arg(long, requires = "wait")]
+        #[arg(long, conflicts_with = "no_wait")]
         out: Option<PathBuf>,
     },
     /// Preview missing research summaries in the current segment, or rebuild a bounded page.
     EvalBackfill {
         #[arg(long)]
         segment: i32,
-        #[arg(long, value_parser = ["expr", "lgbm", "linear", "gru"])]
-        kind: Option<String>,
+        #[arg(long)]
+        kind: Option<enums::FactorKindArg>,
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
         after: i64,
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=100))]
@@ -91,31 +95,31 @@ pub enum Factor {
     },
     List {
         #[arg(long)]
-        market: Option<String>,
+        market: Option<enums::MarketArg>,
         #[arg(long)]
         range: Option<i64>,
         #[arg(long)]
         verdict: Option<String>,
         #[arg(long)]
         filter: Option<String>,
-        #[arg(long, value_parser = ["asc", "desc"])]
-        order: Option<String>,
+        #[arg(long)]
+        order: Option<enums::SortOrderArg>,
         #[arg(long)]
         segment: Option<i32>,
-        #[arg(long, value_parser = ["expr", "lgbm", "linear", "gru"])]
-        kind: Option<String>,
+        #[arg(long)]
+        kind: Option<enums::FactorKindArg>,
         #[arg(long, value_parser = ["models", "factors"])]
         signal_role: Option<String>,
         #[arg(long)]
-        status: Option<String>,
+        status: Option<enums::FactorStatusArg>,
         #[arg(long)]
-        source: Option<String>,
+        source: Option<enums::FactorSourceArg>,
         #[arg(long)]
         q: Option<String>,
         #[arg(long)]
-        sort: Option<String>,
-        #[arg(long)]
-        limit: Option<usize>,
+        sort: Option<enums::FactorSortArg>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
         #[arg(long)]
         offset: Option<usize>,
     },
@@ -150,8 +154,8 @@ pub enum Factor {
         top_k: u16,
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=500))]
         bottom_k: u16,
-        #[arg(long, value_parser = ["parquet", "csv"])]
-        format: Option<String>,
+        #[arg(long)]
+        format: Option<enums::ExportFormatArg>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -163,6 +167,12 @@ pub enum Factor {
         against_set: Option<i64>,
         #[arg(long)]
         segment: Option<i32>,
+        /// Return immediately with task_id and corr_id instead of waiting for completion
+        #[arg(long, conflicts_with = "wait")]
+        no_wait: bool,
+        /// Explicitly wait for completion (default behavior)
+        #[arg(long)]
+        wait: bool,
     },
 }
 fn input(file: PathBuf) -> Result<String> {
@@ -204,6 +214,7 @@ impl Factor {
                 name,
                 desc,
                 parent,
+                composite,
                 source,
                 market,
                 range,
@@ -214,14 +225,15 @@ impl Factor {
                     "factors",
                     compact(json!({
                         "study": (!global).then(|| c.cfg.study.clone()).flatten(),
-                        "market": market,
+                        "market": market.map(|m| m.as_str()),
                         "mining_range": range,
                         "stamp_watermark": stamp_watermark.then_some(true),
                         "toml": input(file)?,
                         "name": name,
                         "description": desc,
                         "parents": parent,
-                        "source": source
+                        "is_composite": composite.then_some(true),
+                        "source": source.map(|s| s.as_str())
                     })),
                 )
             }
@@ -244,7 +256,8 @@ impl Factor {
                 fee_bps,
                 norm_window,
                 z_max,
-                wait,
+                no_wait,
+                wait: _,
                 daily_csv,
                 ic_csv,
                 out,
@@ -261,15 +274,15 @@ impl Factor {
                     format!("{}/factor-evals", c.cfg.study_path(None)?)
                 };
                 let overrides = compact(json!({
-                    "exec_price": exec_price,
-                    "neutralize": neutralize,
+                    "exec_price": exec_price.map(|e| e.as_str()),
+                    "neutralize": neutralize.map(|n| n.as_str()),
                     "decay": decay,
                     "truncation": truncation,
                     "min_list_days": min_list_days,
                     "booksize": booksize,
                     "ic_horizon": ic_horizon,
                     "quantiles": no_quantiles.then_some(false),
-                    "position_mode": position_mode,
+                    "position_mode": position_mode.map(|p| p.as_str()),
                     "fee_bps": fee_bps,
                     "norm_window_bars": norm_window,
                     "z_max": z_max,
@@ -284,10 +297,15 @@ impl Factor {
                     "stamp_watermark": stamp_watermark.then_some(true)
                 }));
                 let job = c.post(&path, body)?;
-                if !wait {
+                if no_wait {
                     return Ok(job);
                 }
-                let v = c.poll(&format!("{path}/{}", id(&job, "eval_id")?), job)?;
+                let eval_id = id(&job, "eval_id")?;
+                let v = if let Some(task_id) = job["task_id"].as_i64() {
+                    c.poll_task(task_id, |c, _| c.get(&format!("{path}/{eval_id}")))?
+                } else {
+                    c.poll(&format!("{path}/{eval_id}"), job)?
+                };
                 if let Some(report) = v["report"].as_object() {
                     if let Some(path) = daily_csv {
                         csv(path, report, "daily")?
@@ -301,11 +319,15 @@ impl Factor {
                     if raw {
                         return Ok(v);
                     }
-                    let mut metrics = report.clone();
-                    metrics.retain(|k, _| {
-                        matches!(k.as_str(), "portfolio" | "ic" | "rank_ic" | "constraints")
-                    });
-                    Ok(json!({"factor":target,"status":v["status"],"summary":metrics}))
+                    Ok(json!({
+                        "task_id": v["task_id"],
+                        "eval_id": v["eval_id"],
+                        "factor": target,
+                        "factor_id": v["factor_id"],
+                        "factor_name": v["factor_name"],
+                        "status": v["status"],
+                        "eval": v["eval"],
+                    }))
                 } else if let Some(ts_report) = v["ts_report"].as_object() {
                     if ic_csv.is_some() {
                         return Err(CliError::invalid_argument(
@@ -322,7 +344,7 @@ impl Factor {
                     if raw {
                         return Ok(v);
                     }
-                    Ok(json!({"factor":target,"status":v["status"],"ts_report":v["ts_report"]}))
+                    Ok(json!({"task_id": v["task_id"], "eval_id": v["eval_id"], "factor":target,"status":v["status"],"ts_report":v["ts_report"]}))
                 } else {
                     Err("missing factor evaluation report".into())
                 }
@@ -331,7 +353,7 @@ impl Factor {
                 let study = study_id(c)?.ok_or("backfill requires a study")?;
                 let path = format!("studies/{study}/factor-evals");
                 let page = c.get(&query("factors", json!({
-                    "study_id":study, "segment_seq":segment, "kind":kind, "sort":"id", "order":"asc",
+                    "study_id":study, "segment_seq":segment, "kind":kind.map(|k| k.as_str()), "sort":"id", "order":"asc",
                     "missing_research_after":after, "limit":limit
                 })))?;
                 let items = page["items"].as_array().ok_or("missing factor page")?;
@@ -380,18 +402,18 @@ impl Factor {
                     "factors",
                     json!({
                         "study_id": if global { None } else { study_id(c)? },
-                        "market": market,
+                        "market": market.map(|m| m.as_str()),
                         "mining_range_id": range,
                         "verdict": verdict,
                         "segment_seq": segment,
                         "filter": filter,
-                        "order": order,
-                        "kind": kind,
+                        "order": order.map(|o| o.as_str()),
+                        "kind": kind.map(|k| k.as_str()),
                         "signal_role": signal_role,
-                        "status": status,
-                        "source": source,
+                        "status": status.map(|s| s.as_str()),
+                        "source": source.map(|s| s.as_str()),
                         "q": q,
-                        "sort": sort,
+                        "sort": sort.map(|s| s.as_str()),
                         "limit": limit,
                         "offset": offset,
                     }),
@@ -428,13 +450,15 @@ impl Factor {
                 end,
                 top_k,
                 bottom_k,
-                format.as_deref(),
+                format.map(|f| f.as_str()),
                 &out,
             ),
             Self::Corr {
                 factors,
                 against_set,
                 segment,
+                no_wait,
+                wait: _,
             } => {
                 validate_corr_factor_ids(&factors)?;
                 let root = c.cfg.study_path(None)?;
@@ -447,8 +471,15 @@ impl Factor {
                         "against_set_id": against_set,
                     })),
                 )?;
+                if no_wait {
+                    return Ok(job);
+                }
                 let corr_id = required(&job, "corr_id")?.to_owned();
-                c.poll(&format!("{path}/{corr_id}"), job)
+                if let Some(task_id) = job["task_id"].as_i64() {
+                    c.poll_task(task_id, |c, _| c.get(&format!("{path}/{corr_id}")))
+                } else {
+                    c.poll(&format!("{path}/{corr_id}"), job)
+                }
             }
             Self::Status {
                 target,
@@ -625,15 +656,15 @@ pub enum SeedRuns {
 pub enum Study {
     List {
         #[arg(long)]
-        market: Option<String>,
+        market: Option<enums::MarketArg>,
         #[arg(long)]
         q: Option<String>,
         #[arg(long)]
-        status: Option<String>,
+        status: Option<enums::StudyStatusArg>,
         #[arg(long)]
         universe: Option<String>,
-        #[arg(long)]
-        limit: Option<usize>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
         #[arg(long)]
         offset: Option<usize>,
     },
@@ -642,7 +673,7 @@ pub enum Study {
     },
     Create {
         #[arg(long, default_value = "cn_a")]
-        market: String,
+        market: enums::MarketArg,
         #[arg(long)]
         bar_interval: Option<String>,
         #[arg(long)]
@@ -653,17 +684,14 @@ pub enum Study {
         template: String,
         #[arg(long)]
         universe: String,
-        #[arg(
-            long,
-            help = "Neutralization mode: none, market, sector, industry, market_size, sector_size, industry_size"
-        )]
-        neutralize: Option<String>,
+        #[arg(long)]
+        neutralize: Option<enums::NeutralizeArg>,
         #[arg(long, value_name = "START:END", required = true)]
         segment: Vec<String>,
         #[arg(long)]
         benchmark: Option<String>,
         #[arg(long)]
-        exec_price: Option<String>,
+        exec_price: Option<enums::ExecPriceArg>,
         #[arg(long)]
         min_list_days: Option<i32>,
         #[arg(long)]
@@ -681,17 +709,14 @@ pub enum Study {
         universe: Option<String>,
         #[arg(long)]
         benchmark: Option<String>,
-        #[arg(
-            long,
-            help = "Neutralization mode: none, market, sector, industry, market_size, sector_size, industry_size"
-        )]
-        neutralize: Option<String>,
         #[arg(long)]
-        exec_price: Option<String>,
+        neutralize: Option<enums::NeutralizeArg>,
+        #[arg(long)]
+        exec_price: Option<enums::ExecPriceArg>,
         #[arg(long)]
         min_list_days: Option<i32>,
-        #[arg(long, value_parser = ["active", "completed", "voided"])]
-        status: Option<String>,
+        #[arg(long)]
+        status: Option<enums::StudyStatusArg>,
     },
     SingleFactorBenchmark {
         target: Option<String>,
@@ -726,9 +751,9 @@ impl Study {
             } => c.get(&query(
                 "studies",
                 json!({
-                    "market": market,
+                    "market": market.map(|m| m.as_str()),
                     "q": q,
-                    "status": status,
+                    "status": status.map(|s| s.as_str()),
                     "universe": universe,
                     "limit": limit,
                     "offset": offset,
@@ -758,10 +783,10 @@ impl Study {
                     "description": description,
                     "universe": universe,
                     "benchmark": benchmark,
-                    "neutralize": neutralize,
-                    "exec_price": exec_price,
+                    "neutralize": neutralize.map(|n| n.as_str()),
+                    "exec_price": exec_price.map(|e| e.as_str()),
                     "min_list_days": min_list_days,
-                    "status": status,
+                    "status": status.map(|s| s.as_str()),
                 }));
                 if body.as_object().is_none_or(serde_json::Map::is_empty) {
                     return Err(CliError::invalid_argument(
@@ -872,7 +897,7 @@ impl Study {
                     }));
                 }
                 let body = json!({
-                    "market": market,
+                    "market": market.as_str(),
                     "bar_interval": bar_interval,
                     "fee_bps": fee_bps,
                     "name": name,
@@ -880,8 +905,8 @@ impl Study {
                     "set_default": set_default,
                     "universe": universe,
                     "benchmark": benchmark,
-                    "neutralize": neutralize,
-                    "exec_price": exec_price,
+                    "neutralize": neutralize.map(|n| n.as_str()),
+                    "exec_price": exec_price.map(|e| e.as_str()),
                     "min_list_days": min_list_days,
                     "segments": segments,
                     "phases": t["phases"]
@@ -895,9 +920,9 @@ impl Study {
 pub enum Range {
     List {
         #[arg(long)]
-        market: Option<String>,
-        #[arg(long, value_parser = ["active", "archived"])]
-        status: Option<String>,
+        market: Option<enums::MarketArg>,
+        #[arg(long)]
+        status: Option<enums::RangeStatusArg>,
     },
     Show {
         target: String,
@@ -908,7 +933,10 @@ impl Range {
         match self {
             Self::List { market, status } => c.get(&query(
                 "mining-ranges",
-                json!({ "market": market, "status": status }),
+                json!({
+                    "market": market.map(|m| m.as_str()),
+                    "status": status.map(|s| s.as_str()),
+                }),
             )),
             Self::Show { target } => c.get(&format!("mining-ranges/{}", encode(&target))),
         }
@@ -923,6 +951,9 @@ pub enum FactorSet {
         include_archived: bool,
     },
     Show {
+        set_id: i64,
+    },
+    Wait {
         set_id: i64,
     },
     Accept {
@@ -963,8 +994,19 @@ pub enum FactorSet {
         name: String,
         #[arg(long, value_delimiter = ',', conflicts_with = "spec")]
         factors: Vec<i64>,
-        #[arg(long, value_parser = parse_json, conflicts_with = "factors")]
-        spec: Option<Value>,
+        /// Filter spec JSON or @path.json (@- for stdin)
+        #[arg(long, conflicts_with = "factors")]
+        spec: Option<String>,
+        /// Allow composite expression factors (is_composite=true)
+        #[arg(long)]
+        include_composites: bool,
+        /// Exclude all members of the specified existing factor set IDs (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        exclude_set: Vec<i64>,
+        /// Return immediately with task_id and set id instead of waiting for orthogonal build
+        #[arg(long, conflicts_with = "wait")]
+        no_wait: bool,
+        /// Explicitly wait for completion (default behavior)
         #[arg(long)]
         wait: bool,
         #[arg(long, conflicts_with = "note")]
@@ -975,8 +1017,9 @@ pub enum FactorSet {
         tag: Vec<String>,
     },
     Preview {
-        #[arg(long, default_value = "{}", value_parser=parse_json)]
-        filter: Value,
+        /// Filter JSON or @path.json (@- for stdin)
+        #[arg(long, default_value = "{}")]
+        filter: String,
     },
 }
 impl FactorSet {
@@ -997,12 +1040,33 @@ impl FactorSet {
                 ))
             }
             Self::Show { set_id } => c.get(&format!("{path}/{set_id}")),
+            Self::Wait { set_id } => {
+                let current = c.get(&format!("{path}/{set_id}"))?;
+                if current["status"].as_str() == Some("ready") {
+                    return Ok(current);
+                }
+                if let Some(tid) = current["build_task_id"]
+                    .as_i64()
+                    .or_else(|| current["task_id"].as_i64())
+                {
+                    c.poll_task(tid, |c, _| c.get(&format!("{path}/{set_id}")))
+                } else {
+                    c.poll(&format!("{path}/{set_id}"), current)
+                }
+            }
             Self::Accept { set_id } => c.post(&format!("{path}/{set_id}/accept"), json!({})),
             Self::Cancel { set_id } => c.post(&format!("{path}/{set_id}/cancel"), json!({})),
             Self::Retry { set_id, wait } => {
                 let retried = c.post(&format!("{path}/{set_id}/retry"), json!({}))?;
                 if wait && retried["status"].as_str() != Some("ready") {
-                    c.poll(&format!("{path}/{set_id}"), retried)
+                    if let Some(tid) = retried["build_task_id"]
+                        .as_i64()
+                        .or_else(|| retried["task_id"].as_i64())
+                    {
+                        c.poll_task(tid, |c, _| c.get(&format!("{path}/{set_id}")))
+                    } else {
+                        c.poll(&format!("{path}/{set_id}"), retried)
+                    }
                 } else {
                     Ok(retried)
                 }
@@ -1050,25 +1114,44 @@ impl FactorSet {
                 &format!("{path}/{set_id}/meta"),
                 json!({ "archived": false }),
             ),
-            Self::Preview { filter } => c.post(&format!("{path}/preview"), filter),
+            Self::Preview { filter } => {
+                let parsed = parse_json_arg(&filter)?;
+                c.post(&format!("{path}/preview"), parsed)
+            }
             Self::Create {
                 name,
                 factors,
                 spec,
-                wait,
+                include_composites,
+                exclude_set,
+                no_wait,
+                wait: _,
                 description,
                 note,
                 tag,
             } => {
                 let desc = description.or(note).unwrap_or_default();
                 let body = match (factors.is_empty(), spec) {
-                    (false, None) => json!({
-                        "name": name,
-                        "factor_ids": factors,
-                        "description": desc,
-                        "tags": tag,
-                    }),
-                    (true, Some(mut spec)) => {
+                    (false, None) => {
+                        if !exclude_set.is_empty() {
+                            return Err(CliError::invalid_argument(
+                                "--exclude-set requires --spec mode",
+                            )
+                            .into());
+                        }
+                        let mut b = json!({
+                            "name": name,
+                            "factor_ids": factors,
+                            "description": desc,
+                            "tags": tag,
+                        });
+                        if include_composites {
+                            b["include_composites"] = json!(true);
+                        }
+                        b
+                    }
+                    (true, Some(raw_spec)) => {
+                        let mut spec = parse_json_arg(&raw_spec)?;
                         let obj = spec.as_object_mut().ok_or("--spec must be a JSON object")?;
                         if let Some(flag) = obj.get("exact_orthogonal")
                             && flag.as_bool() != Some(true)
@@ -1076,13 +1159,41 @@ impl FactorSet {
                             return Err("spec.exact_orthogonal must be true".into());
                         }
                         obj.insert("exact_orthogonal".into(), json!(true));
-                        json!({
+                        if include_composites {
+                            obj.insert("include_composites".into(), json!(true));
+                        }
+                        if !exclude_set.is_empty() {
+                            let mut merged: Vec<i64> = obj
+                                .get("exclude_set_ids")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_i64)
+                                .collect();
+                            for sid in exclude_set {
+                                if sid <= 0 {
+                                    return Err(CliError::invalid_argument(
+                                        "--exclude-set must contain positive integers",
+                                    )
+                                    .into());
+                                }
+                                if !merged.contains(&sid) {
+                                    merged.push(sid);
+                                }
+                            }
+                            obj.insert("exclude_set_ids".into(), json!(merged));
+                        }
+                        let mut b = json!({
                             "name": name,
                             "source_kind": "derived",
                             "description": desc,
                             "tags": tag,
                             "spec": spec,
-                        })
+                        });
+                        if include_composites {
+                            b["include_composites"] = json!(true);
+                        }
+                        b
                     }
                     (true, None) => {
                         return Err("one of --factors or --spec is required".into());
@@ -1092,9 +1203,17 @@ impl FactorSet {
                     }
                 };
                 let created = c.post(&path, body)?;
-                if wait && created["status"].as_str() != Some("ready") {
+                if !no_wait && matches!(created["status"].as_str(), Some("queued" | "running")) {
                     let set_id = id(&created, "id")?;
-                    c.poll(&format!("{path}/{set_id}"), created).map_err(|e| {
+                    let polled = if let Some(tid) = created["build_task_id"]
+                        .as_i64()
+                        .or_else(|| created["task_id"].as_i64())
+                    {
+                        c.poll_task(tid, |c, _| c.get(&format!("{path}/{set_id}")))
+                    } else {
+                        c.poll(&format!("{path}/{set_id}"), created)
+                    };
+                    polled.map_err(|e| {
                         format!("factor set #{set_id} wait ended ({e}); task remains on server, inspect with `qsuite factor-set show {set_id}`").into()
                     })
                 } else {
@@ -1110,17 +1229,20 @@ pub enum Combine {
         #[arg(long)]
         q: Option<String>,
         #[arg(long)]
-        status: Option<String>,
+        status: Option<enums::CombineStatusArg>,
         #[arg(long)]
         tag: Vec<String>,
         #[arg(long)]
         include_archived: bool,
-        #[arg(long)]
-        limit: Option<usize>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
         #[arg(long)]
         offset: Option<usize>,
     },
     Show {
+        run_id: i64,
+    },
+    Wait {
         run_id: i64,
     },
     Cancel {
@@ -1158,14 +1280,25 @@ pub enum Combine {
             ]
         )]
         model_type: Option<String>,
+        /// Return immediately with task_id instead of waiting for completion
+        #[arg(long, conflicts_with = "wait")]
+        no_wait: bool,
+        /// Explicitly wait for completion (default behavior)
         #[arg(long)]
         tag: Vec<String>,
         #[arg(long)]
         note: Option<String>,
         #[arg(long)]
         wait: bool,
-        #[arg(long, default_value = "{}", value_parser=parse_json)]
-        overrides: Value,
+        /// Validate overrides and print resolved_config without starting training
+        #[arg(long)]
+        dry_run: bool,
+        /// Partial override JSON or @path.json (@- for stdin)
+        #[arg(long, default_value = "{}", conflicts_with = "overrides_file")]
+        overrides: String,
+        /// Read partial override JSON from file
+        #[arg(long, conflicts_with = "overrides")]
+        overrides_file: Option<PathBuf>,
     },
 }
 impl Combine {
@@ -1185,7 +1318,7 @@ impl Combine {
                     &path,
                     json!({
                         "q": q,
-                        "status": status,
+                        "status": status.map(|s| s.as_str()),
                         "tag": tag_param,
                         "include_archived": include_archived.then_some(true),
                         "limit": limit,
@@ -1194,6 +1327,7 @@ impl Combine {
                 ))
             }
             Self::Show { run_id } => c.get(&format!("{path}/{run_id}")),
+            Self::Wait { run_id } => c.poll_task(run_id, |c, _| c.get(&format!("{path}/{run_id}"))),
             Self::Cancel { run_id } => c.post(&format!("{path}/{run_id}/cancel"), json!({})),
             Self::Tag {
                 run_id,
@@ -1227,59 +1361,54 @@ impl Combine {
             Self::Run {
                 factor_set,
                 model_type,
+                no_wait,
                 tag,
                 note,
-                wait,
-                mut overrides,
+                wait: _,
+                dry_run,
+                overrides,
+                overrides_file,
             } => {
-                let fields = overrides.as_object_mut().ok_or("expected JSON object")?;
-                fields.insert("factor_set_id".into(), json!(factor_set));
-                if !tag.is_empty() {
-                    fields.insert("tags".into(), json!(tag));
-                }
-                if let Some(note) = note {
-                    if fields.contains_key("description") {
-                        return Err("cannot specify both --note and overrides.description".into());
-                    }
-                    fields.insert("description".into(), json!(note));
-                }
-                let mut config = fields.remove("combine_config").unwrap_or_else(|| json!({}));
-                let settings = config
-                    .as_object_mut()
-                    .ok_or("combine_config must be an object")?;
-                for name in [
-                    "window_mode",
-                    "train_window",
-                    "valid_window",
-                    "retrain_every",
-                    "embargo_days",
-                    "label_horizon",
-                    "label_mode",
-                    "label_neutralize",
-                    "sample_weight_mode",
-                    "ensemble_seeds",
-                    "signal_ema_halflife",
-                    "preprocess",
-                    "lgbm",
-                    "linear",
-                    "sample_filter",
-                    "rank_within_filtered",
-                    "predict_scope",
-                ] {
-                    if let Some(value) = fields.remove(name)
-                        && settings.insert(name.into(), value).is_some()
-                    {
-                        return Err(format!("duplicate combine_config.{name}").into());
-                    }
-                }
-                apply_combine_model_type(settings, model_type.as_deref())?;
-                fields.insert("combine_config".into(), config);
-                let run = c.post(&path, overrides)?;
-                if wait {
-                    c.poll(&format!("{path}/{}", id(&run, "id")?), run)
+                let mut parsed = if let Some(file) = overrides_file {
+                    load_json_file(&file)?
                 } else {
-                    Ok(run)
+                    parse_json_arg(&overrides)?
+                };
+                {
+                    let fields = parsed.as_object_mut().ok_or_else(|| {
+                        CliError::invalid_argument("--overrides must contain a JSON object")
+                    })?;
+                    if !tag.is_empty() {
+                        fields.insert("tags".into(), json!(tag));
+                    }
+                    if let Some(note) = note {
+                        if fields.contains_key("description") {
+                            return Err(
+                                "cannot specify both --note and overrides.description".into()
+                            );
+                        }
+                        fields.insert("description".into(), json!(note));
+                    }
                 }
+                let mut body = normalize_combine_payload(&mut parsed, factor_set)?;
+                if let Some(settings) = body
+                    .get_mut("combine_config")
+                    .and_then(Value::as_object_mut)
+                {
+                    apply_combine_model_type(settings, model_type.as_deref())?;
+                }
+                if dry_run {
+                    return c.post(&format!("{path}/dry-run"), body);
+                }
+                let run = c.post(&path, body)?;
+                if no_wait {
+                    return Ok(run);
+                }
+                let task_id = run["task_id"]
+                    .as_i64()
+                    .or_else(|| run["id"].as_i64())
+                    .ok_or("missing task_id in combine run response")?;
+                c.poll_task(task_id, |c, _| c.get(&format!("{path}/{task_id}")))
             }
         }
     }
@@ -1368,8 +1497,113 @@ fn apply_combine_model_type(
     Ok(())
 }
 
-fn parse_json(s: &str) -> serde_json::Result<Value> {
-    serde_json::from_str(s)
+const COMBINE_CONFIG_KEYS: &[&str] = &[
+    "window_mode",
+    "train_window",
+    "valid_window",
+    "retrain_every",
+    "embargo_days",
+    "label_horizon",
+    "label_mode",
+    "preprocess",
+    "label_neutralize",
+    "sample_weight_mode",
+    "ensemble_seeds",
+    "signal_ema_halflife",
+    "sample_filter",
+    "rank_within_filtered",
+    "predict_scope",
+    "ts_norm_window",
+    "vol_halflife_bars",
+    "lgbm",
+    "linear",
+];
+
+const COMBINE_REQUEST_KEYS: &[&str] = &[
+    "factor_set_id",
+    "target_name",
+    "description",
+    "tags",
+    "base_factor_id",
+    "input_factor_ids",
+    "combine_config",
+];
+
+fn normalize_combine_payload(overrides: &mut Value, factor_set: i64) -> Result<Value> {
+    let fields = overrides
+        .as_object_mut()
+        .ok_or_else(|| CliError::invalid_argument("--overrides must contain a JSON object"))?;
+    fields.insert("factor_set_id".into(), json!(factor_set));
+    let has_explicit_config = fields.contains_key("combine_config");
+    let mut config = fields.remove("combine_config").unwrap_or_else(|| json!({}));
+    let settings = config
+        .as_object_mut()
+        .ok_or_else(|| CliError::invalid_argument("combine_config must be a JSON object"))?;
+    let keys: Vec<String> = fields.keys().cloned().collect();
+    for name in keys {
+        if COMBINE_CONFIG_KEYS.contains(&name.as_str()) {
+            let value = fields.remove(&name).expect("key exists");
+            if settings.insert(name.clone(), value).is_some() {
+                return Err(
+                    CliError::invalid_argument(format!("duplicate combine_config.{name}")).into(),
+                );
+            }
+        } else if !has_explicit_config && !COMBINE_REQUEST_KEYS.contains(&name.as_str()) {
+            // Route unknown flat keys into combine_config so server 422 reports
+            // combine_config.<key> with spelling suggestions against CombineConfig fields.
+            let value = fields.remove(&name).expect("key exists");
+            settings.insert(name, value);
+        }
+    }
+    fields.insert("combine_config".into(), config);
+    Ok(overrides.clone())
+}
+
+const MAX_JSON_FILE_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn load_json_file(path: &Path) -> Result<Value> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e| {
+        CliError::invalid_argument(format!("cannot open JSON file {}: {e}", path.display()))
+    })?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_JSON_FILE_BYTES {
+        return Err(CliError::invalid_argument(format!(
+            "JSON file {} exceeds 1 MiB limit",
+            path.display()
+        ))
+        .into());
+    }
+    let mut buf = String::new();
+    file.take(MAX_JSON_FILE_BYTES + 1)
+        .read_to_string(&mut buf)?;
+    if buf.len() as u64 > MAX_JSON_FILE_BYTES {
+        return Err(CliError::invalid_argument(format!(
+            "JSON file {} exceeds 1 MiB limit",
+            path.display()
+        ))
+        .into());
+    }
+    serde_json::from_str(&buf).map_err(|e| {
+        CliError::invalid_argument(format!("invalid JSON in {}: {e}", path.display())).into()
+    })
+}
+
+pub(crate) fn parse_json_arg(raw: &str) -> Result<Value> {
+    if let Some(target) = raw.strip_prefix('@') {
+        if target == "-" {
+            let content = std::io::read_to_string(std::io::stdin())?;
+            if content.len() as u64 > MAX_JSON_FILE_BYTES {
+                return Err(CliError::invalid_argument("JSON stdin exceeds 1 MiB limit").into());
+            }
+            return serde_json::from_str(&content).map_err(|e| {
+                CliError::invalid_argument(format!("invalid JSON from stdin: {e}")).into()
+            });
+        }
+        return load_json_file(Path::new(target));
+    }
+    serde_json::from_str(raw)
+        .map_err(|e| CliError::invalid_argument(format!("invalid JSON argument: {e}")).into())
 }
 
 fn validate_corr_factor_ids(ids: &[i64]) -> Result<()> {
@@ -1691,7 +1925,7 @@ mod tests {
                 z_max,
                 ..
             }) => {
-                assert_eq!(position_mode.as_deref(), Some("long_only"));
+                assert_eq!(position_mode.map(|v| v.as_str()), Some("long_only"));
                 assert_eq!(fee_bps.as_ref().and_then(|n| n.as_f64()), Some(7.5));
                 assert_eq!(norm_window, Some(360));
                 assert_eq!(z_max.as_ref().and_then(|n| n.as_f64()), Some(2.5));
@@ -1833,5 +2067,29 @@ mod tests {
             .unwrap()
             .clone();
         assert!(apply_combine_model_type(&mut method_conflict, Some("equal_rank")).is_err());
+
+        assert!(normalize_combine_payload(&mut json!([]), 1).is_err());
+        assert!(normalize_combine_payload(&mut json!({"combine_config": 123}), 1).is_err());
+        assert!(
+            normalize_combine_payload(
+                &mut json!({"window_mode": "expanding", "combine_config": {"window_mode": "rolling"}}),
+                1
+            )
+            .is_err()
+        );
+        let routed =
+            normalize_combine_payload(&mut json!({"max_depht": 3}), 7).expect("routed cleanly");
+        assert_eq!(routed["factor_set_id"], 7);
+        assert_eq!(routed["combine_config"]["max_depht"], 3);
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_json_file(&dir.path().join("missing.json")).is_err());
+        let bad_json = dir.path().join("bad.json");
+        fs::write(&bad_json, "{nope").unwrap();
+        assert!(load_json_file(&bad_json).is_err());
+        let huge = dir.path().join("huge.json");
+        fs::write(&huge, vec![b'a'; (MAX_JSON_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(load_json_file(&huge).is_err());
+        assert!(parse_json_arg("{nope").is_err());
     }
 }

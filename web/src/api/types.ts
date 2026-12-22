@@ -62,6 +62,7 @@ export interface FactorRecord {
   source: FactorSource;
   source_model: string | null;
   discovery_end_date?: string | null;
+  is_composite?: boolean;
   created_at: string;
   updated_at: string;
   parent_ids: number[];
@@ -193,8 +194,32 @@ export interface FactorEvalSummary extends PortfolioMetrics {
   rank_ic_mean: number | null;
   rank_ic_ir: number | null;
   rank_ic_ann_ir: number | null;
-  monotonicity_corr: number | null;
+  monotonicity: number | null;
   top_bottom_spread_ann: number | null;
+  rank_ic_1d?: number | null;
+  rank_ic_ir_1d?: number | null;
+  rank_ic_ir_ann_1d?: number | null;
+  rank_ic_5d?: number | null;
+  rank_ic_ir_5d?: number | null;
+  rank_ic_ir_ann_5d?: number | null;
+  rank_ic_10d?: number | null;
+  rank_ic_ir_10d?: number | null;
+  rank_ic_ir_ann_10d?: number | null;
+  rank_ic_20d?: number | null;
+  rank_ic_ir_20d?: number | null;
+  rank_ic_ir_ann_20d?: number | null;
+  top5_ann_excess_10d?: number | null;
+  top5_ir_10d?: number | null;
+  top5_one_sided_turnover_10d?: number | null;
+  top10_ann_excess_10d?: number | null;
+  top10_ir_10d?: number | null;
+  top10_one_sided_turnover_10d?: number | null;
+  top5_ann_excess_20d?: number | null;
+  top5_ir_20d?: number | null;
+  top5_one_sided_turnover_20d?: number | null;
+  top10_ann_excess_20d?: number | null;
+  top10_ir_20d?: number | null;
+  top10_one_sided_turnover_20d?: number | null;
   evaluated_at: string;
 }
 
@@ -206,7 +231,7 @@ export interface FactorYearlyMetrics extends PortfolioMetrics {
 export interface QuantileSummary {
   buckets: { label: string; ann_excess_return: number; ir: number | null }[];
   top_bottom_spread_ann: number;
-  monotonicity_corr: number | null;
+  monotonicity: number | null;
 }
 
 export interface FactorEvalWithDetail extends FactorEvalSummary {
@@ -214,7 +239,7 @@ export interface FactorEvalWithDetail extends FactorEvalSummary {
 }
 
 export interface FactorListItem {
-  segment_evals?: FactorSegmentEval[];
+  segment_history?: FactorSegmentEval[];
   factor: FactorRecord;
   eval: FactorEvalSummary | null;
 }
@@ -349,9 +374,11 @@ export interface FactorSetFilterSpec {
   max_autocorr?: number | null;
   min_positive_year_ratio?: number | null;
   max_abs_rank_corr?: number | null;
-  priority?: FactorSetPriority;
+  sort_by?: FactorSetPriority;
+  include_composites?: boolean;
   include_ids?: number[];
   exclude_ids?: number[];
+  exclude_set_ids?: number[];
 }
 
 export interface FactorSetItemSummary {
@@ -532,8 +559,9 @@ export interface LgbmFactorSpec {
 
 export interface FactorFullDetail {
   curation?: FactorCurationRecord | null;
-  segment_evals?: FactorSegmentEval[];
+  segment_history?: FactorSegmentEval[];
   factor: FactorRecord;
+  eval?: FactorEvalSummary | null;
   parents: RelatedFactorSummary[];
   children: RelatedFactorSummary[];
   evals: FactorEvalWithDetail[];
@@ -1799,20 +1827,20 @@ export interface PeriodMetrics {
   initial_cash: Decimal;
   final_equity: Decimal;
   total_return: number | null;
-  annualized_return: number | null;
+  cagr: number | null;
   benchmark_total_return: number | null;
   benchmark_annualized_return: number | null;
   excess_return: number | null;
   annualized_excess_return: number | null;
-  annualized_volatility: number | null;
-  sharpe_ratio: number | null;
-  sortino_ratio: number | null;
+  volatility: number | null;
+  sharpe: number | null;
+  sortino: number | null;
   max_drawdown: number;
   max_drawdown_peak_date: string | null;
   max_drawdown_trough_date: string | null;
   max_drawdown_recovery_date: string | null;
   max_drawdown_days: number;
-  calmar_ratio: number | null;
+  calmar: number | null;
   information_ratio: number | null;
   daily_win_rate: number | null;
   total_fills: number;
@@ -1820,11 +1848,12 @@ export interface PeriodMetrics {
   trade_win_rate: number | null;
   profit_loss_ratio: number | null;
   avg_daily_turnover: number | null;
-  annualized_turnover: number | null;
-  avg_utilization: number | null;
+  turnover: number | null;
+  utilization: number | null;
   min_utilization: number | null;
   utilization_error: string | null;
-  total_cost_ratio: number | null;
+  capacity_wan?: number | null;
+  cost_ratio: number | null;
   trades_per_year: number | null;
   total_commission: Decimal;
   total_stamp_duty: Decimal;
@@ -1940,11 +1969,15 @@ export interface BacktestStrategyOption {
 export type BacktestRunSort =
   | 'id'
   | 'created_at'
+  | 'cagr'
   | 'annualized_return'
   | 'annualized_excess_return'
+  | 'sharpe'
   | 'sharpe_ratio'
   | 'max_drawdown'
+  | 'calmar'
   | 'calmar_ratio'
+  | 'turnover'
   | 'annualized_turnover'
   | 'total_fills'
   | 'total_funding_pnl';

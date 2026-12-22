@@ -8,9 +8,9 @@ import { priorities, summarizeCycleMix, toggleId } from './combine';
 import { MemberTable, SetTable } from './FactorSetTables';
 
 const presets: [string, Spec][] = [
-  ['全频正交基底 (秩相关≤0.60)', { min_ir: 0.6, min_fitness: 0.8, min_positive_year_ratio: 0.6, max_abs_rank_corr: 0.6, priority: 'fitness' }],
-  ['中慢周期低换手 (换手≤40% 自相关≥0.70)', { min_ir: 0.6, max_two_sided_turnover: 0.4, min_autocorr: 0.7, max_abs_rank_corr: 0.6, priority: 'fitness' }],
-  ['快周期高弹性 (自相关≤0.65 秩相关≤0.55)', { min_ir: 0.8, max_autocorr: 0.65, max_abs_rank_corr: 0.55, priority: 'ir' }],
+  ['全频正交基底 (秩相关≤0.60)', { min_ir: 0.6, min_fitness: 0.8, min_positive_year_ratio: 0.6, max_abs_rank_corr: 0.6, sort_by: 'fitness' }],
+  ['中慢周期低换手 (换手≤40% 自相关≥0.70)', { min_ir: 0.6, max_two_sided_turnover: 0.4, min_autocorr: 0.7, max_abs_rank_corr: 0.6, sort_by: 'fitness' }],
+  ['快周期高弹性 (自相关≤0.65 秩相关≤0.55)', { min_ir: 0.8, max_autocorr: 0.65, max_abs_rank_corr: 0.55, sort_by: 'ir' }],
   ['清空筛选条件', {}],
 ];
 
@@ -182,8 +182,8 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
           })}
           {spec.min_two_sided_turnover != null && <span className="muted">原规则双边换手下限 {percent(spec.min_two_sided_turnover)}</span>}
           {isAsyncBuild && (
-            <label>簇代表保留优先级<select value={spec.priority ?? 'fitness'}
-              onChange={e => patch({ priority: e.target.value as Spec['priority'] })}>
+            <label>簇代表保留优先级<select value={spec.sort_by ?? 'fitness'}
+              onChange={e => patch({ sort_by: e.target.value as Spec['sort_by'] })}>
               {Object.entries(priorities).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select></label>
           )}

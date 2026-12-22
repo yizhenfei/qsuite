@@ -225,8 +225,8 @@ fn register(
     } else {
         check_name(tx, &study.market, input.name, 0)?;
         tx.execute(
-            "INSERT INTO factors (market,name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
-             VALUES (?1,?2,?3,'',?4,?5,'manual',?6,?6)",
+            "INSERT INTO factors (market,name,description,expr_toml,expr_hash,kind,source,is_composite,created_at,updated_at)
+             VALUES (?1,?2,?3,'',?4,?5,'manual',1,?6,?6)",
             params![
                 study.market,
                 input.name,

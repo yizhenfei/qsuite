@@ -101,7 +101,7 @@ export default function StudyBacktestAuditView({
 
   const { q, search, setSearch, page, offset, setPage } = usePageSearch(pageSize);
   const [strategyId, setStrategyId] = useState<number>();
-  const [sort, setSort] = useState<BacktestRunSort>('sharpe_ratio');
+  const [sort, setSort] = useState<BacktestRunSort>('sharpe');
   const [order, setOrder] = useState<BacktestSortOrder>('desc');
   const [picking, setPicking] = useState(false);
   const [openRunId, setOpenRunId] = useState<number>();
@@ -272,8 +272,8 @@ export default function StudyBacktestAuditView({
               <th>方案名称 / 锁定策略与槽位</th>
               {isCrypto ? (
                 <>
-                  {sortHeader('annualized_return', '年化收益 (验证 → 样本外)')}
-                  {sortHeader('sharpe_ratio', '夏普 (验证 → 样本外)')}
+                  {sortHeader('cagr', '年化收益 (验证 → 样本外)')}
+                  {sortHeader('sharpe', '夏普 (验证 → 样本外)')}
                   {sortHeader('max_drawdown', '最大回撤 (验证 → 样本外)')}
                   {sortHeader('total_funding_pnl', '样本外累计资金费')}
                   <th className="numeric">杠杆 / 强平</th>
@@ -281,10 +281,10 @@ export default function StudyBacktestAuditView({
               ) : (
                 <>
                   {sortHeader('annualized_excess_return', '年化超额 (验证 → 样本外)')}
-                  {sortHeader('sharpe_ratio', '夏普 (验证 → 样本外)')}
+                  {sortHeader('sharpe', '夏普 (验证 → 样本外)')}
                   {sortHeader('max_drawdown', '最大回撤 (验证 → 样本外)')}
-                  {sortHeader('annualized_return', '样本外年化收益')}
-                  {sortHeader('annualized_turnover', '样本外年化换手')}
+                  {sortHeader('cagr', '样本外年化收益')}
+                  {sortHeader('turnover', '样本外年化换手')}
                 </>
               )}
               {sortHeader('created_at', '验收时间')}
@@ -315,16 +315,16 @@ export default function StudyBacktestAuditView({
                   {isCrypto ? (
                     <>
                       <td className="numeric mono">
-                        <div className={retTone('crypto', h.metrics.annualized_return)}>
-                          {formatSignedPct(h.metrics.annualized_return)}
+                        <div className={retTone('crypto', h.metrics.cagr)}>
+                          {formatSignedPct(h.metrics.cagr)}
                         </div>
                         <div className="muted holdout-cell-sub">
-                          {btSegment.name} {formatSignedPct(u.metrics.annualized_return)}
+                          {btSegment.name} {formatSignedPct(u.metrics.cagr)}
                         </div>
                       </td>
                       <td className="numeric mono">
-                        <div className={sharpeTone(h.metrics.sharpe_ratio)}>{formatNum(h.metrics.sharpe_ratio)}</div>
-                        <div className="muted holdout-cell-sub">{btSegment.name} {formatNum(u.metrics.sharpe_ratio)}</div>
+                        <div className={sharpeTone(h.metrics.sharpe)}>{formatNum(h.metrics.sharpe)}</div>
+                        <div className="muted holdout-cell-sub">{btSegment.name} {formatNum(u.metrics.sharpe)}</div>
                       </td>
                       <td className="numeric mono">
                         <div className="red">{formatPct(h.metrics.max_drawdown)}</div>
@@ -344,18 +344,18 @@ export default function StudyBacktestAuditView({
                         </div>
                       </td>
                       <td className="numeric mono">
-                        <div className={sharpeTone(h.metrics.sharpe_ratio)}>{formatNum(h.metrics.sharpe_ratio)}</div>
-                        <div className="muted holdout-cell-sub">{btSegment.name} {formatNum(u.metrics.sharpe_ratio)}</div>
+                        <div className={sharpeTone(h.metrics.sharpe)}>{formatNum(h.metrics.sharpe)}</div>
+                        <div className="muted holdout-cell-sub">{btSegment.name} {formatNum(u.metrics.sharpe)}</div>
                       </td>
                       <td className="numeric mono">
                         <div className="green">{formatPct(h.metrics.max_drawdown)}</div>
                         <div className="muted holdout-cell-sub">{btSegment.name} {formatPct(u.metrics.max_drawdown)}</div>
                       </td>
-                      <td className={`numeric mono ${retTone('cn_a', h.metrics.annualized_return)}`}>
-                        {formatSignedPct(h.metrics.annualized_return)}
+                      <td className={`numeric mono ${retTone('cn_a', h.metrics.cagr)}`}>
+                        {formatSignedPct(h.metrics.cagr)}
                       </td>
                       <td className="numeric mono muted">
-                        <div>{formatPct(h.metrics.annualized_turnover)}</div>
+                        <div>{formatPct(h.metrics.turnover)}</div>
                         <div className="holdout-cell-sub">{h.metrics.total_fills} 笔</div>
                       </td>
                     </>

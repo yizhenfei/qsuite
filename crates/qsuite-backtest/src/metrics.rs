@@ -240,20 +240,20 @@ fn summarize(
         initial_cash,
         final_equity: last.total_equity,
         total_return,
-        annualized_return,
+        cagr: annualized_return,
         benchmark_total_return: benchmark.total_return,
         benchmark_annualized_return: benchmark.annualized_return,
         excess_return: benchmark.excess_return,
         annualized_excess_return: benchmark.annualized_excess_return,
-        annualized_volatility: std_dev.map(|value| value * DAYS_PER_YEAR.sqrt()),
-        sharpe_ratio: annualized_ratio(excess_mean, std_dev),
-        sortino_ratio: annualized_ratio(excess_mean, downside),
+        volatility: std_dev.map(|value| value * DAYS_PER_YEAR.sqrt()),
+        sharpe: annualized_ratio(excess_mean, std_dev),
+        sortino: annualized_ratio(excess_mean, downside),
         max_drawdown: max_drawdown.depth,
         max_drawdown_peak_date: max_drawdown.peak_date,
         max_drawdown_trough_date: max_drawdown.trough_date,
         max_drawdown_recovery_date: max_drawdown.recovery_date,
         max_drawdown_days: max_drawdown.days,
-        calmar_ratio: divide(annualized_return, Some(max_drawdown.depth)),
+        calmar: divide(annualized_return, Some(max_drawdown.depth)),
         information_ratio: benchmark.information_ratio,
         daily_win_rate: proportion(
             returns.iter().filter(|&&value| value > 0.0).count(),
@@ -264,11 +264,12 @@ fn summarize(
         trade_win_rate: proportion(activity.wins, activity.closed_trades),
         profit_loss_ratio,
         avg_daily_turnover,
-        annualized_turnover: avg_daily_turnover.map(|value| value * DAYS_PER_YEAR),
-        avg_utilization,
+        turnover: avg_daily_turnover.map(|value| value * DAYS_PER_YEAR),
+        utilization: avg_utilization,
         min_utilization,
         utilization_error,
-        total_cost_ratio: ratio(costs, initial_cash),
+        capacity_wan: None,
+        cost_ratio: ratio(costs, initial_cash),
         trades_per_year: divide(
             Some(activity.fills as f64 * DAYS_PER_YEAR),
             Some(rows.len() as f64),
@@ -531,18 +532,18 @@ mod tests {
         );
         assert_eq!(metrics.trading_days, 1);
         assert_eq!(metrics.total_fills, 0);
-        near(metrics.avg_utilization, 0.0);
+        near(metrics.utilization, 0.0);
         assert_eq!(metrics.min_utilization, None);
         near(metrics.trades_per_year, 0.0);
-        near(metrics.total_cost_ratio, 0.0);
+        near(metrics.cost_ratio, 0.0);
         assert_eq!(metrics.total_return, Some(0.0));
-        assert_eq!(metrics.annualized_return, Some(0.0));
+        assert_eq!(metrics.cagr, Some(0.0));
         assert_eq!(metrics.daily_win_rate, Some(0.0));
         assert_eq!(metrics.avg_daily_turnover, Some(0.0));
-        assert_eq!(metrics.annualized_volatility, None);
-        assert_eq!(metrics.sortino_ratio, None);
-        assert_eq!(metrics.sharpe_ratio, None);
-        assert_eq!(metrics.calmar_ratio, None);
+        assert_eq!(metrics.volatility, None);
+        assert_eq!(metrics.sortino, None);
+        assert_eq!(metrics.sharpe, None);
+        assert_eq!(metrics.calmar, None);
         assert_eq!(metrics.trade_win_rate, None);
         assert_eq!(metrics.profit_loss_ratio, None);
         assert_eq!(metrics.benchmark_total_return, None);
@@ -577,7 +578,7 @@ mod tests {
             );
             assert_eq!(m.max_drawdown_days, days);
             near(Some(equity[2].drawdown), 0.325);
-            assert!(m.calmar_ratio.is_some());
+            assert!(m.calmar.is_some());
         }
     }
 
@@ -623,11 +624,11 @@ mod tests {
             &[],
         );
         let daily_target = 1.04_f64.powf(1.0 / 252.0) - 1.0;
-        near(m.annualized_volatility, 0.1 * 252.0_f64.sqrt());
-        near(m.sharpe_ratio, -daily_target / 0.1 * 252.0_f64.sqrt());
+        near(m.volatility, 0.1 * 252.0_f64.sqrt());
+        near(m.sharpe, -daily_target / 0.1 * 252.0_f64.sqrt());
         let downside =
             ((0.1 + daily_target).powi(2) + daily_target.powi(2)).sqrt() / 3.0_f64.sqrt();
-        near(m.sortino_ratio, -daily_target / downside * 252.0_f64.sqrt());
+        near(m.sortino, -daily_target / downside * 252.0_f64.sqrt());
         near(m.benchmark_total_return, 0.0);
         near(m.excess_return, -0.01);
         assert!(m.information_ratio.is_some());
@@ -655,21 +656,21 @@ mod tests {
             )
         };
         let all = calculate_sample(&mut equity);
-        near(all.sharpe_ratio, 3.439129492301936);
-        near(all.sortino_ratio, 8.217856095476797);
-        near(all.yearly[0].sharpe_ratio, all.sharpe_ratio.unwrap());
-        near(all.yearly[0].sortino_ratio, all.sortino_ratio.unwrap());
+        near(all.sharpe, 3.439129492301936);
+        near(all.sortino, 8.217856095476797);
+        near(all.yearly[0].sharpe, all.sharpe.unwrap());
+        near(all.yearly[0].sortino, all.sortino.unwrap());
         equity[3].trade_date = TradeDate::from_ymd(2025, 1, 2).unwrap();
         let m = calculate_sample(&mut equity);
-        near(m.avg_utilization, 0.225);
+        near(m.utilization, 0.225);
         near(m.min_utilization, 0.0);
-        near(m.yearly[0].avg_utilization, 0.3);
+        near(m.yearly[0].utilization, 0.3);
         near(m.yearly[0].min_utilization, 0.3);
         near(m.yearly[1].min_utilization, 0.0);
         assert_eq!(m.yearly[1].initial_cash, equity[2].total_equity);
         equity[3].total_equity = Decimal::ZERO;
         let bad = calculate_sample(&mut equity);
-        assert!(bad.avg_utilization.is_none() && bad.min_utilization.is_none());
+        assert!(bad.utilization.is_none() && bad.min_utilization.is_none());
         assert!(bad.utilization_error.is_some());
         assert!(bad.yearly[0].utilization_error.is_none());
         assert!(bad.yearly[1].utilization_error.is_some());
@@ -696,7 +697,7 @@ mod tests {
             None,
             activity,
         );
-        near(m.total_cost_ratio, 0.0016);
+        near(m.cost_ratio, 0.0016);
         near(m.trades_per_year, 126.0);
     }
 

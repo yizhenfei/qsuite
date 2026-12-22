@@ -708,6 +708,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     11,
                     qsuite_backtest_store::BACKTEST_MIGRATIONS[10].name
                 ),
+                (
+                    "backtest",
+                    12,
+                    qsuite_backtest_store::BACKTEST_MIGRATIONS[11].name
+                ),
                 ("factor", 1, "init_factors"),
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),
@@ -786,6 +791,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     "factor",
                     27,
                     qsuite_factor_store::FACTOR_MIGRATIONS[26].name
+                ),
+                (
+                    "factor",
+                    28,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[27].name
                 ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
@@ -2127,6 +2137,7 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             })
             .unwrap();
     }
@@ -3442,6 +3453,7 @@ fn seed_auto_curate_single_slot_shares_curation_and_isolates_cancel() {
             parents: &[],
             source: qsuite_factor_store::FactorSource::Manual,
             source_model: None,
+            is_composite: false,
         })
         .unwrap();
     let seed = factors
@@ -3685,4 +3697,34 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
         )
         .unwrap();
     assert_eq!(cp_range, Some(1));
+}
+
+#[test]
+fn detail_route_dispatches_factor_corr_and_score_export() {
+    let (_dir, config) = fixture(|_| 1);
+    let manager = JobManager::new(config).unwrap();
+    manager
+        .factor_store()
+        .write_tx(|tx| {
+            tx.execute_batch(
+                "INSERT INTO studies(id,name,market,bar_interval,description,universe,benchmark,min_list_days,neutralize,exec_price,current_segment_seq,status,is_default,created_at,updated_at)
+                 VALUES(1,'s','cn_a','1d','','000300.SH','000300.SH',60,'market','open',1,'active',1,'2026-01-01','2026-01-01');
+                 INSERT INTO tasks(task_id,kind,title,status,priority,enqueued_at,created_at,updated_at,study_id)
+                 VALUES(101,'factor_eval','corr','queued',20,'2026-01-01','2026-01-01','2026-01-01',1),
+                       (102,'factor_eval','export','queued',20,'2026-01-01','2026-01-01','2026-01-01',1);
+                 INSERT INTO factor_eval_tasks(task_id,study_id,segment_seq,target_kind,request_json,created_at,updated_at)
+                 VALUES(101,1,1,'expr','{\"kind\":\"factor_corr\"}','2026-01-01','2026-01-01'),
+                       (102,1,1,'expr','{\"kind\":\"score_export\"}','2026-01-01','2026-01-01');",
+            )?;
+            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+        })
+        .unwrap();
+    assert_eq!(
+        manager.task_view(101).unwrap().detail_route,
+        "/api/studies/1/factor-corrs/fc_101"
+    );
+    assert_eq!(
+        manager.task_view(102).unwrap().detail_route,
+        "/api/studies/1/factor-score-exports/fe_102"
+    );
 }

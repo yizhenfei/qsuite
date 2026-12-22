@@ -360,6 +360,7 @@ async fn strategy_workbench() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         )
         .unwrap();
@@ -431,8 +432,8 @@ async fn strategy_workbench() {
     assert_eq!(config["risk_free_daily_method"], "simple_252");
     let metrics = &priced.summary.metrics;
     assert!(metrics.total_slippage_cost > Decimal::ZERO);
-    assert!(metrics.avg_utilization.is_some() && metrics.min_utilization.is_some());
-    assert!(metrics.yearly[0].total_cost_ratio.is_some());
+    assert!(metrics.utilization.is_some() && metrics.min_utilization.is_some());
+    assert!(metrics.yearly[0].cost_ratio.is_some());
     assert!(metrics.yearly[0].trades_per_year.is_some());
     let cluster = manager.cluster_status();
     assert!(
@@ -869,6 +870,7 @@ async fn strategy_workbench() {
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
+                    is_composite: false,
                 },
             )
             .unwrap();
@@ -922,6 +924,7 @@ async fn strategy_workbench() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         )
         .unwrap();
@@ -1170,7 +1173,7 @@ async fn external_factor_workflow() {
         .factor_store()
         .get_factor_detail_in_study(Some(id), "momentum")
         .unwrap();
-    assert_eq!(after.segment_evals.len(), 2);
+    assert_eq!(after.segment_history.len(), 2);
 
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
@@ -1213,6 +1216,7 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         )
         .unwrap();
@@ -1422,7 +1426,7 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
                     "--baseline",
                     &run2.to_string(),
                     "--sort",
-                    "sharpe_ratio",
+                    "sharpe",
                 ])
                 .output()
                 .unwrap()
@@ -1599,6 +1603,7 @@ async fn factor_score_export_isolation_bit_exact_and_cli() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         )
         .unwrap();
@@ -1612,6 +1617,7 @@ async fn factor_score_export_isolation_bit_exact_and_cli() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         )
         .unwrap();
@@ -1966,6 +1972,7 @@ async fn declarative_factor_set_and_exact_corr_cli_end_to_end() {
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
+                    is_composite: false,
                 },
             )
             .unwrap();
@@ -2050,7 +2057,7 @@ async fn declarative_factor_set_and_exact_corr_cli_end_to_end() {
     assert_eq!(created_json["status"], "ready");
     assert_eq!(created_json["segment_seq"], 1);
     assert_eq!(created_json["spec"]["exact_orthogonal"], true);
-    assert_eq!(created_json["spec"]["priority"], "margin");
+    assert_eq!(created_json["spec"]["sort_by"], "margin");
     let set_id = created_json["id"].as_i64().unwrap();
     let members: Vec<i64> = created_json["factor_ids"]
         .as_array()

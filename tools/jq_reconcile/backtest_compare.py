@@ -282,10 +282,10 @@ def compare(jq_dir, qbt_dir):
         field: metric_pair(jq_metrics[jq_field], qbt_metrics[qbt_field])
         for field, jq_field, qbt_field in [
             ("total_return", "algorithm_return", "total_return"),
-            ("annualized_return", "annual_algo_return", "annualized_return"),
+            ("annualized_return", "annual_algo_return", "cagr"),
             ("benchmark_return", "benchmark_return", "benchmark_total_return"),
             ("max_drawdown", "max_drawdown", "max_drawdown"),
-            ("sharpe", "sharpe", "sharpe_ratio"),
+            ("sharpe", "sharpe", "sharpe"),
         ]
     }
     metrics["tx_count"] = metric_pair(len(jq_fills), len(qbt_fills))

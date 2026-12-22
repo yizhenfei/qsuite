@@ -176,8 +176,8 @@ impl FactorStore {
                     None => {
                         check_name(tx, &range.market, input.name, 0)?;
                         tx.execute(
-                            "INSERT INTO factors(market, name, description, expr_toml, expr_hash, kind, source, discovery_end_date, created_at, updated_at)
-                             VALUES(?1, ?2, ?3, '', ?4, 'gru', 'gru', ?5, ?6, ?6)",
+                            "INSERT INTO factors(market, name, description, expr_toml, expr_hash, kind, source, discovery_end_date, is_composite, created_at, updated_at)
+                             VALUES(?1, ?2, ?3, '', ?4, 'gru', 'gru', ?5, 1, ?6, ?6)",
                             params![
                                 range.market,
                                 input.name,
@@ -260,7 +260,7 @@ impl FactorStore {
                     check_name(tx, &study.market, input.name, 0)?;
                     tx.execute(
                         "INSERT INTO factors(market, name, description, expr_toml, expr_hash, kind, source,
-                         discovery_end_date, created_at, updated_at) VALUES(?1, ?2, ?3, '', ?4, 'gru', 'manual', NULL, ?5, ?5)",
+                         discovery_end_date, is_composite, created_at, updated_at) VALUES(?1, ?2, ?3, '', ?4, 'gru', 'manual', NULL, 1, ?5, ?5)",
                         params![
                             study.market,
                             input.name,
