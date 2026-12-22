@@ -54,23 +54,25 @@ macro_rules! optional_parquet_enum {
     };
 }
 
-string_enum!("Asset class of a security entry.", SecurityType, { Stock => "Stock", Etf => "ETF", Index => "Index" });
-string_enum!("Listing exchange.", Exchange, { Sse => "SSE", Szse => "SZSE" });
+string_enum!("Asset class of a security entry.", SecurityType, { Stock => "Stock", Etf => "ETF", Index => "Index", IndexFuture => "IndexFuture" });
+string_enum!("Listing exchange.", Exchange, { Sse => "SSE", Szse => "SZSE", Cffex => "CFFEX" });
 
 impl Exchange {
-    /// Returns the market ticker suffix (`"SH"` or `"SZ"`).
+    /// Returns the market ticker suffix (`"SH"`, `"SZ"`, or `"CCFX"`).
     pub const fn market_suffix(self) -> &'static str {
         match self {
             Self::Sse => "SH",
             Self::Szse => "SZ",
+            Self::Cffex => "CCFX",
         }
     }
 
-    /// Parses a market ticker suffix (`"SH"` or `"SZ"`) into `Exchange`.
+    /// Parses a market ticker suffix (`"SH"`, `"SZ"`, or `"CCFX"`) into `Exchange`.
     pub fn from_market_suffix(s: &str) -> Option<Self> {
         match s {
             "SH" => Some(Self::Sse),
             "SZ" => Some(Self::Szse),
+            "CCFX" => Some(Self::Cffex),
             _ => None,
         }
     }
@@ -78,7 +80,7 @@ impl Exchange {
 string_enum!("Market board or security category.", Board, { Main => "Main", ChiNext => "ChiNext", Star => "STAR", Etf => "ETF", Index => "Index" });
 string_enum!("Settlement cycle (`T+1` or `T+0`).", SettlementCycle, { TPlus1 => "T+1", TPlus0 => "T+0" });
 optional_parquet_enum!(SettlementCycle);
-string_enum!("Transaction fee schedule group.", FeeType, { Stock => "Stock", Etf => "ETF", MoneyMarketEtf => "MoneyMarketEtf" });
+string_enum!("Transaction fee schedule group.", FeeType, { Stock => "Stock", Etf => "ETF", MoneyMarketEtf => "MoneyMarketEtf", IndexFuture => "IndexFuture" });
 optional_parquet_enum!(FeeType);
 string_enum!("Daily trading status.", TradeStatus, { Trading => "Trading", Suspended => "Suspended" });
 string_enum!("Daily risk-warning status.", RiskStatus, { Normal => "Normal", St => "ST", Delisting => "Delisting" });
@@ -100,19 +102,26 @@ mod tests {
             (SecurityType::Stock, "Stock"),
             (SecurityType::Etf, "ETF"),
             (SecurityType::Index, "Index"),
+            (SecurityType::IndexFuture, "IndexFuture"),
         ] {
             assert_eq!(v.as_parquet_str(), s);
             assert_eq!(SecurityType::from_parquet_str(s).unwrap(), v);
             assert_eq!(s.parse::<SecurityType>().unwrap(), v);
         }
-        for (v, s) in [(Exchange::Sse, "SSE"), (Exchange::Szse, "SZSE")] {
+        for (v, s) in [
+            (Exchange::Sse, "SSE"),
+            (Exchange::Szse, "SZSE"),
+            (Exchange::Cffex, "CFFEX"),
+        ] {
             assert_eq!(v.as_parquet_str(), s);
             assert_eq!(Exchange::from_parquet_str(s).unwrap(), v);
         }
         assert_eq!(Exchange::Sse.market_suffix(), "SH");
         assert_eq!(Exchange::Szse.market_suffix(), "SZ");
+        assert_eq!(Exchange::Cffex.market_suffix(), "CCFX");
         assert_eq!(Exchange::from_market_suffix("SH"), Some(Exchange::Sse));
         assert_eq!(Exchange::from_market_suffix("SZ"), Some(Exchange::Szse));
+        assert_eq!(Exchange::from_market_suffix("CCFX"), Some(Exchange::Cffex));
         assert_eq!(Exchange::from_market_suffix("BJ"), None);
         assert_eq!(Exchange::from_market_suffix("sh"), None);
         for (v, s) in [

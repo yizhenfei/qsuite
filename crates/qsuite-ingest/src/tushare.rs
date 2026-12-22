@@ -143,9 +143,11 @@ pub(crate) fn fetch_slices(
         let cached = if slice.frozen && !options.force {
             cache_marker(cache, &slice.key)?
                 .filter(|marker| {
-                    !matches!(slice.api, "index_daily" | "index_weight")
-                        || marker.end_date.as_deref()
-                            == slice.params.get("end_date").and_then(Value::as_str)
+                    !matches!(
+                        slice.api,
+                        "index_daily" | "index_weight" | "fut_daily" | "fut_mapping"
+                    ) || marker.end_date.as_deref()
+                        == slice.params.get("end_date").and_then(Value::as_str)
                 })
                 .map(|marker| marker.completion)
         } else {

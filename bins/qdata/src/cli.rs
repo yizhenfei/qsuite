@@ -23,6 +23,7 @@ pub enum Dataset {
     IndexWeight,
     Events,
     FundShare,
+    Futures,
 }
 
 impl Dataset {
@@ -43,6 +44,7 @@ impl Dataset {
             Self::IndexWeight => "index-weight",
             Self::Events => "events",
             Self::FundShare => "fund-share",
+            Self::Futures => "futures",
         }
     }
 }

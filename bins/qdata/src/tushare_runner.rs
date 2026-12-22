@@ -9,7 +9,7 @@ use qsuite_ingest::tushare::{
 };
 use qsuite_ingest::{
     AuditLog, RawCache, SINA_CALENDAR_REL, daily_basic, events, financial, forecast, fund_share,
-    index_weight, margin, money_flow,
+    futures, index_weight, margin, money_flow,
 };
 use qsuite_storage::config::TushareConfig;
 use qsuite_store::{DataStore, Manifest, PublishSession, StoreError, VerifyOptions};
@@ -17,7 +17,7 @@ use qsuite_store::{DataStore, Manifest, PublishSession, StoreError, VerifyOption
 use crate::runner::{RunResult, with_audit};
 use crate::{Command, Dataset, resolve_cutoff_date};
 
-const DATASETS: [Dataset; 8] = [
+const DATASETS: [Dataset; 9] = [
     Dataset::DailyBasic,
     Dataset::Margin,
     Dataset::MoneyFlow,
@@ -26,6 +26,7 @@ const DATASETS: [Dataset; 8] = [
     Dataset::IndexWeight,
     Dataset::Events,
     Dataset::FundShare,
+    Dataset::Futures,
 ];
 const TOKEN_REQUIRED: &str = "set TUSHARE_TOKEN to fetch Tushare data";
 
@@ -227,6 +228,7 @@ impl Extension {
                 Dataset::IndexWeight => {
                     index_weight::fetch(client, &cache, self.options, progress)?
                 }
+                Dataset::Futures => futures::fetch(client, &cache, self.options, progress)?,
                 _ => {
                     let calendar = calendar.ok_or("fetch requires calendar")?;
                     match dataset {
@@ -289,6 +291,7 @@ impl Extension {
                 }
                 Dataset::Events => events::stage(store, session, manifest, cutoff, audit)?,
                 Dataset::FundShare => fund_share::stage(store, session, manifest, cutoff, audit)?,
+                Dataset::Futures => futures::stage(store, session, manifest, cutoff, audit)?,
                 _ => unreachable!(),
             }
         }
@@ -427,6 +430,9 @@ impl Extension {
                             Dataset::IndexWeight => {
                                 index_weight::fetch(client, &cache, self.options, progress)?
                             }
+                            Dataset::Futures => {
+                                futures::fetch(client, &cache, self.options, progress)?
+                            }
                             _ => {
                                 let calendar = calendar.as_ref().expect("fetch requires calendar");
                                 match dataset {
@@ -484,6 +490,7 @@ impl Extension {
                             Dataset::IndexWeight => index_weight::build(store, cutoff, audit)?,
                             Dataset::Events => events::build(store, cutoff, audit)?,
                             Dataset::FundShare => fund_share::build(store, cutoff, audit)?,
+                            Dataset::Futures => futures::build(store, cutoff, audit)?,
                             _ => unreachable!(),
                         };
                         let rows: u64 = table_counts(&manifest, dataset)?
@@ -591,6 +598,7 @@ fn raw_endpoints(dataset: Dataset) -> &'static [&'static str] {
             "stk_holdernumber",
         ],
         Dataset::FundShare => &["fund_share"],
+        Dataset::Futures => &["futures"],
         _ => unreachable!(),
     }
 }
@@ -627,6 +635,7 @@ fn table_counts(
             holder_number
         ),
         Dataset::FundShare => counts!(fund_share),
+        Dataset::Futures => counts!(future_contract, future_daily_bar, future_dominant),
         _ => unreachable!(),
     }
 }

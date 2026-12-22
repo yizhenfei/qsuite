@@ -733,10 +733,11 @@ impl MarketView {
         }
         Some(SecurityInfoView {
             symbol: sym,
-            security_type: security_type(info.security_type),
+            security_type: security_type(info.security_type)?,
             exchange: match info.exchange {
                 core::Exchange::Sse => Exchange::Sse,
                 core::Exchange::Szse => Exchange::Szse,
+                core::Exchange::Cffex => return None,
             },
             board: match info.board {
                 core::Board::Main => Board::Main,
@@ -762,6 +763,7 @@ impl MarketView {
                 core::FeeType::Stock => FeeType::Stock,
                 core::FeeType::Etf => FeeType::Etf,
                 core::FeeType::MoneyMarketEtf => FeeType::MoneyMarketEtf,
+                core::FeeType::IndexFuture => return None,
             },
         })
     }
@@ -784,7 +786,7 @@ impl MarketView {
                     .securities
                     .iter()
                     .filter_map(|&(sym, ref sec)| {
-                        let mask = security_type(sec.info.security_type) as u8;
+                        let mask = security_type(sec.info.security_type)? as u8;
                         if sec.info.security_type == core::SecurityType::Index
                             || filter.security_type_mask & mask == 0
                             || !listed_on(&sec.info, date)
@@ -1136,11 +1138,12 @@ fn listed_on(info: &SecurityInfo, date: TradeDate) -> bool {
     info.list_date <= date && info.delist_date.is_none_or(|end| date < end)
 }
 
-fn security_type(kind: core::SecurityType) -> SecurityType {
+fn security_type(kind: core::SecurityType) -> Option<SecurityType> {
     match kind {
-        core::SecurityType::Stock => SecurityType::Stock,
-        core::SecurityType::Etf => SecurityType::Etf,
-        core::SecurityType::Index => SecurityType::Index,
+        core::SecurityType::Stock => Some(SecurityType::Stock),
+        core::SecurityType::Etf => Some(SecurityType::Etf),
+        core::SecurityType::Index => Some(SecurityType::Index),
+        core::SecurityType::IndexFuture => None,
     }
 }
 

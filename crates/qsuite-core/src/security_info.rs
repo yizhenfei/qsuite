@@ -194,6 +194,7 @@ impl SecurityInfo {
                     && self.settlement_cycle.is_none()
                     && self.fee_type.is_none()
             }
+            SecurityType::IndexFuture => false,
         };
         if !valid {
             return Err(invalid(
