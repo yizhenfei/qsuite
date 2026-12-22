@@ -62,6 +62,7 @@ fn attach_stored(row: RawFingerprintRow, blobs: &mut Vec<u8>) -> Result<WireFing
 mod combine;
 pub mod gp;
 pub mod gru;
+mod shard_checkpoint;
 pub use combine::{evaluate_archived_lgbm_factor, lgbm_eval_request, segment_template};
 
 mod factor_sets;

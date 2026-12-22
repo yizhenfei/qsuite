@@ -161,6 +161,9 @@ pub trait OrderedRequestSource {
     fn kind(&self) -> ComputeKind;
     fn item_spec(&self, index: usize) -> OrderedItemSpec;
     fn build_request(&mut self, index: usize) -> Result<ComputeRequest, ProtoError>;
+    fn deliver_out_of_order(&self) -> bool {
+        false
+    }
 }
 
 pub type OrderedProgressCallback<'a> = dyn FnMut(usize, KernelProgress) + 'a;

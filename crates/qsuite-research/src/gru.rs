@@ -206,20 +206,25 @@ struct GruShardSource {
     gru_config: GruTrainConfig,
     extra_factors: Vec<WireCombineInputFactor>,
     device_preference: DevicePreference,
-    ranges: Vec<std::ops::Range<usize>>,
+    all_ranges: Vec<std::ops::Range<usize>>,
+    pending_indices: Vec<usize>,
     total_folds: usize,
     seeds: usize,
 }
 
 impl OrderedRequestSource for GruShardSource {
     fn len(&self) -> usize {
-        self.ranges.len()
+        self.pending_indices.len()
     }
     fn kind(&self) -> ComputeKind {
         ComputeKind::RunGruTrain
     }
+    fn deliver_out_of_order(&self) -> bool {
+        true
+    }
     fn item_spec(&self, index: usize) -> OrderedItemSpec {
-        let work_units = self.ranges[index]
+        let orig_idx = self.pending_indices[index];
+        let work_units = self.all_ranges[orig_idx]
             .len()
             .max(1)
             .saturating_mul(self.seeds.max(1));
@@ -234,7 +239,8 @@ impl OrderedRequestSource for GruShardSource {
         }
     }
     fn build_request(&mut self, index: usize) -> std::result::Result<ComputeRequest, ProtoError> {
-        let range = self.ranges[index].clone();
+        let orig_idx = self.pending_indices[index];
+        let range = self.all_ranges[orig_idx].clone();
         Ok(ComputeRequest::RunGruShard(
             qsuite_worker_proto::RunGruShardRequest {
                 eval: self.eval.clone(),
@@ -542,147 +548,194 @@ fn run_trials(
                     next_commit = target_idx + 1;
                     let total_units = prep.total_folds.saturating_mul(seeds).max(1);
                     let shard_count = shard_ranges.len();
+                    let ckpt_state = store.load_shard_checkpoint(run.id)?;
+                    let run_epoch = ckpt_state.as_ref().map(|s| s.run_epoch);
+                    let (mut shard_ckpt, ckpt_dirty) =
+                        crate::shard_checkpoint::GruShardCheckpoint::restore(
+                            ckpt_state.as_ref().and_then(|s| s.payload.as_ref()),
+                            trial.candidate.trial_index,
+                            &trial.hash,
+                            prep.total_folds,
+                            &shard_ranges,
+                            blobs_dir,
+                        );
+                    if ckpt_dirty && let Some(epoch) = run_epoch {
+                        let value = if shard_ckpt.completed.is_empty() {
+                            None
+                        } else {
+                            Some(serde_json::to_value(&shard_ckpt)?)
+                        };
+                        let _ = store.save_shard_checkpoint(run.id, epoch, value.as_ref())?;
+                    }
+                    let pending_indices: Vec<usize> = (0..shard_count)
+                        .filter(|idx| !shard_ckpt.completed.contains_key(idx))
+                        .collect();
+                    let restored_shards = shard_ckpt.completed.len();
+                    let mut per_shard_done = vec![0usize; shard_count];
+                    for &idx in shard_ckpt.completed.keys() {
+                        per_shard_done[idx] = shard_ranges[idx].len().saturating_mul(seeds);
+                    }
+                    let restored_units = per_shard_done.iter().sum::<usize>().min(total_units);
+                    let remaining_units = total_units.saturating_sub(restored_units);
                     backend.report_supply_spec(
                         "gru_train",
                         gru_demand_spec.clone(),
-                        total_units,
-                        total_units.max(shard_count),
+                        remaining_units,
+                        remaining_units.max(pending_indices.len()),
                     );
                     if let Some(cb) = on_progress.as_deref_mut() {
+                        let detail = if restored_shards > 0 {
+                            format!(
+                                "已从断点恢复 {restored_shards}/{shard_count} 分片，继续派发剩余 {} 分片 (种子数 {seeds})",
+                                pending_indices.len()
+                            )
+                        } else {
+                            format!(
+                                "折分片并发派发: {} 折分为 {} 分片 (种子数 {})",
+                                prep.total_folds, shard_count, seeds
+                            )
+                        };
                         cb(GruProgressEvent {
                             trial_index: trial.candidate.trial_index,
                             stage: "gru_preparing".into(),
-                            done: 0,
+                            done: restored_units,
                             total: total_units,
-                            detail: format!(
-                                "折分片并发派发: {} 折分为 {} 分片 (种子数 {})",
-                                prep.total_folds, shard_count, seeds
+                            detail,
+                            fraction: Some(
+                                (restored_units as f64 / total_units as f64).clamp(0.0, 1.0),
                             ),
-                            fraction: Some(0.0),
                         });
                     }
-                    let mut source = GruShardSource {
-                        eval: eval.clone(),
-                        gru_config: trial.candidate.train_config.clone(),
-                        extra_factors: inputs(&ctx.cfg.extra_factors),
-                        device_preference: ctx.cfg.device,
-                        ranges: shard_ranges.clone(),
-                        total_folds: prep.total_folds,
-                        seeds,
-                    };
-                    let mut per_shard_done = vec![0usize; shard_count];
-                    let mut last_global_done = 0usize;
-                    let mut progress_adapter = on_progress.as_deref_mut().map(|cb| {
-                        |shard_idx: usize, p: KernelProgress| {
-                            if let Some(slot) = per_shard_done.get_mut(shard_idx) {
-                                *slot = (*slot).max(p.done);
-                            }
-                            let global_done = per_shard_done.iter().sum::<usize>().min(total_units);
-                            last_global_done = last_global_done.max(global_done);
-                            let stage = p.stage.unwrap_or_else(|| "gru_training".into());
-                            let detail = if p.line.is_empty() {
-                                String::new()
-                            } else {
-                                format!("[分片 {}/{}] {}", shard_idx + 1, shard_count, p.line)
-                            };
-                            cb(GruProgressEvent {
-                                trial_index: trial.candidate.trial_index,
-                                stage,
-                                done: last_global_done,
-                                total: total_units,
-                                detail,
-                                fraction: Some(
-                                    (last_global_done as f64 / total_units as f64).clamp(0.0, 1.0),
-                                ),
-                            });
-                        }
-                    });
-                    let progress_dyn: Option<&mut OrderedProgressCallback<'_>> =
-                        progress_adapter.as_mut().map(|f| f as _);
-                    let mut finalize_parts = Vec::with_capacity(shard_count);
-                    let mut finalize_blobs = Vec::new();
                     let mut shard_err: Option<ProtoError> = None;
-                    let stream_res = backend.execute_request_stream(
-                        RequestStream::Ordered {
-                            source: &mut source,
-                            on_progress: progress_dyn,
-                        },
-                        stop,
-                        &mut |_b, range, res| {
-                            let out = match res {
-                                Ok(ComputeResponse::GruShardCompleted(s)) => s,
-                                Ok(_) => {
+                    if !pending_indices.is_empty() {
+                        let mut source = GruShardSource {
+                            eval: eval.clone(),
+                            gru_config: trial.candidate.train_config.clone(),
+                            extra_factors: inputs(&ctx.cfg.extra_factors),
+                            device_preference: ctx.cfg.device,
+                            all_ranges: shard_ranges.clone(),
+                            pending_indices: pending_indices.clone(),
+                            total_folds: prep.total_folds,
+                            seeds,
+                        };
+                        let mut last_global_done = restored_units;
+                        let mut progress_adapter = on_progress.as_deref_mut().map(|cb| {
+                            |stream_idx: usize, p: KernelProgress| {
+                                let orig_idx = pending_indices
+                                    .get(stream_idx)
+                                    .copied()
+                                    .unwrap_or(stream_idx);
+                                if let Some(slot) = per_shard_done.get_mut(orig_idx) {
+                                    *slot = (*slot).max(p.done);
+                                }
+                                let global_done =
+                                    per_shard_done.iter().sum::<usize>().min(total_units);
+                                last_global_done = last_global_done.max(global_done);
+                                let stage = p.stage.unwrap_or_else(|| "gru_training".into());
+                                let detail = if p.line.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("[分片 {}/{}] {}", orig_idx + 1, shard_count, p.line)
+                                };
+                                cb(GruProgressEvent {
+                                    trial_index: trial.candidate.trial_index,
+                                    stage,
+                                    done: last_global_done,
+                                    total: total_units,
+                                    detail,
+                                    fraction: Some(
+                                        (last_global_done as f64 / total_units as f64)
+                                            .clamp(0.0, 1.0),
+                                    ),
+                                });
+                            }
+                        });
+                        let progress_dyn: Option<&mut OrderedProgressCallback<'_>> =
+                            progress_adapter.as_mut().map(|f| f as _);
+                        let stream_res = backend.execute_request_stream(
+                            RequestStream::Ordered {
+                                source: &mut source,
+                                on_progress: progress_dyn,
+                            },
+                            stop,
+                            &mut |_b, range, res| {
+                                let out = match res {
+                                    Ok(ComputeResponse::GruShardCompleted(s)) => s,
+                                    Ok(_) => {
+                                        shard_err =
+                                            Some(ProtoError::Invalid("expected GruShardCompleted"));
+                                        return Ok(StreamDecision::Stop);
+                                    }
+                                    Err(ProtoError::Cancelled) => {
+                                        return Err(ProtoError::Cancelled);
+                                    }
+                                    Err(err) => {
+                                        shard_err = Some(err);
+                                        return Ok(StreamDecision::Stop);
+                                    }
+                                };
+                                let orig_idx = pending_indices[range.start];
+                                let expected = &shard_ranges[orig_idx];
+                                if out.fold_start != expected.start || out.fold_end != expected.end
+                                {
                                     shard_err =
-                                        Some(ProtoError::Invalid("expected GruShardCompleted"));
+                                        Some(ProtoError::Invalid("GRU shard range mismatch"));
                                     return Ok(StreamDecision::Stop);
                                 }
-                                Err(ProtoError::Cancelled) => return Err(ProtoError::Cancelled),
-                                Err(err) => {
-                                    shard_err = Some(err);
+                                let model_bytes = out.model_blob.bytes(&out.blobs)?;
+                                let signal_bytes = out.signal_blob.bytes(&out.blobs)?;
+                                if model_bytes.len().saturating_add(signal_bytes.len())
+                                    > FINALIZE_BLOB_BUDGET
+                                {
+                                    shard_err = Some(ProtoError::TooLarge);
                                     return Ok(StreamDecision::Stop);
                                 }
-                            };
-                            let expected = &shard_ranges[range.start];
-                            if out.fold_start != expected.start || out.fold_end != expected.end {
-                                shard_err = Some(ProtoError::Invalid("GRU shard range mismatch"));
-                                return Ok(StreamDecision::Stop);
+                                crate::shard_checkpoint::persist_shard_blobs(
+                                    blobs_dir,
+                                    model_bytes,
+                                    &out.model_sha256,
+                                    signal_bytes,
+                                    &out.signal_sha256,
+                                )?;
+                                shard_ckpt.completed.insert(
+                                    orig_idx,
+                                    crate::shard_checkpoint::SavedGruShard {
+                                        fold_start: out.fold_start,
+                                        fold_end: out.fold_end,
+                                        oos_row_start: out.oos_row_start,
+                                        oos_row_end: out.oos_row_end,
+                                        securities_count: out.securities_count,
+                                        oos_predicted_cells: out.oos_predicted_cells,
+                                        folds: out.folds,
+                                        model_sha256: out.model_sha256,
+                                        signal_sha256: out.signal_sha256,
+                                    },
+                                );
+                                if let Some(epoch) = run_epoch {
+                                    let val = serde_json::to_value(&shard_ckpt).map_err(|e| {
+                                        ProtoError::Storage(format!(
+                                            "serialize GRU shard checkpoint: {e}"
+                                        ))
+                                    })?;
+                                    match store.save_shard_checkpoint(run.id, epoch, Some(&val)) {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            return Err(ProtoError::Cancelled);
+                                        }
+                                        Err(e) => {
+                                            return Err(ProtoError::Storage(e.to_string()));
+                                        }
+                                    }
+                                }
+                                Ok(StreamDecision::Continue)
+                            },
+                        );
+                        if let Err(err) = stream_res {
+                            if matches!(err, ProtoError::Cancelled) {
+                                return Err(proto_error(err));
                             }
-                            let model_bytes = out.model_blob.bytes(&out.blobs)?;
-                            qsuite_worker_proto::verify_blob_sha256(
-                                model_bytes,
-                                &out.model_sha256,
-                            )?;
-                            let signal_bytes = out.signal_blob.bytes(&out.blobs)?;
-                            qsuite_worker_proto::verify_blob_sha256(
-                                signal_bytes,
-                                &out.signal_sha256,
-                            )?;
-                            let next_total = finalize_blobs
-                                .len()
-                                .checked_add(model_bytes.len())
-                                .and_then(|n| n.checked_add(signal_bytes.len()))
-                                .ok_or(ProtoError::TooLarge)?;
-                            if next_total > FINALIZE_BLOB_BUDGET {
-                                shard_err = Some(ProtoError::TooLarge);
-                                return Ok(StreamDecision::Stop);
-                            }
-                            let model_offset = u32::try_from(finalize_blobs.len())
-                                .map_err(|_| ProtoError::TooLarge)?;
-                            let model_len = u32::try_from(model_bytes.len())
-                                .map_err(|_| ProtoError::TooLarge)?;
-                            finalize_blobs.extend_from_slice(model_bytes);
-                            let signal_offset = u32::try_from(finalize_blobs.len())
-                                .map_err(|_| ProtoError::TooLarge)?;
-                            let signal_len = u32::try_from(signal_bytes.len())
-                                .map_err(|_| ProtoError::TooLarge)?;
-                            finalize_blobs.extend_from_slice(signal_bytes);
-                            finalize_parts.push(qsuite_worker_proto::WireGruShardPart {
-                                fold_start: out.fold_start,
-                                fold_end: out.fold_end,
-                                oos_row_start: out.oos_row_start,
-                                oos_row_end: out.oos_row_end,
-                                securities_count: out.securities_count,
-                                oos_predicted_cells: out.oos_predicted_cells,
-                                folds: out.folds,
-                                model_sha256: out.model_sha256,
-                                model_blob: BlobRef {
-                                    offset: model_offset,
-                                    len: model_len,
-                                },
-                                signal_sha256: out.signal_sha256,
-                                signal_blob: BlobRef {
-                                    offset: signal_offset,
-                                    len: signal_len,
-                                },
-                            });
-                            Ok(StreamDecision::Continue)
-                        },
-                    );
-                    if let Err(err) = stream_res {
-                        if matches!(err, ProtoError::Cancelled) {
-                            return Err(proto_error(err));
+                            shard_err.get_or_insert(err);
                         }
-                        shard_err.get_or_insert(err);
                     }
                     let fin_res = if let Some(err) = shard_err {
                         Err(proto_error(err))
@@ -697,6 +750,44 @@ fn run_trials(
                                 fraction: Some(1.0),
                             });
                         }
+                        let mut ordered_shards = Vec::with_capacity(shard_count);
+                        for idx in 0..shard_count {
+                            let s = shard_ckpt
+                                .completed
+                                .get(&idx)
+                                .ok_or_else(|| invalid("missing completed GRU shard"))?;
+                            ordered_shards.push(s);
+                        }
+                        let pairs: Vec<(&str, &str)> = ordered_shards
+                            .iter()
+                            .map(|s| (s.model_sha256.as_str(), s.signal_sha256.as_str()))
+                            .collect();
+                        let (refs, finalize_blobs) = crate::shard_checkpoint::pack_cas_shard_blobs(
+                            blobs_dir,
+                            FINALIZE_BLOB_BUDGET,
+                            &pairs,
+                        )
+                        .map_err(proto_error)?;
+                        let finalize_parts: Vec<qsuite_worker_proto::WireGruShardPart> =
+                            ordered_shards
+                                .into_iter()
+                                .zip(refs)
+                                .map(|(s, (model_blob, signal_blob))| {
+                                    qsuite_worker_proto::WireGruShardPart {
+                                        fold_start: s.fold_start,
+                                        fold_end: s.fold_end,
+                                        oos_row_start: s.oos_row_start,
+                                        oos_row_end: s.oos_row_end,
+                                        securities_count: s.securities_count,
+                                        oos_predicted_cells: s.oos_predicted_cells,
+                                        folds: s.folds.clone(),
+                                        model_sha256: s.model_sha256.clone(),
+                                        model_blob,
+                                        signal_sha256: s.signal_sha256.clone(),
+                                        signal_blob,
+                                    }
+                                })
+                                .collect();
                         let fin_req =
                             ComputeRequest::FinalizeGru(qsuite_worker_proto::FinalizeGruRequest {
                                 eval: eval.clone(),
@@ -712,6 +803,9 @@ fn run_trials(
                     match fin_res {
                         Err(error @ FactorStoreError::Interrupted(_)) => return Err(error),
                         Err(error) => {
+                            if let Some(epoch) = run_epoch {
+                                let _ = store.save_shard_checkpoint(run.id, epoch, None);
+                            }
                             let message = error.to_string();
                             ctx.record(
                                 trial,
