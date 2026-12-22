@@ -165,14 +165,6 @@ impl BacktestEngine {
         };
         let strategy_meta = strategy.metadata();
         ctx.phase(TradingPhase::Init)?;
-        for notice in ctx.market.safe_haven_notices() {
-            ctx.logs.emit(
-                trading_days[0],
-                TradingPhase::Init,
-                LogLevel::Info,
-                format!("[SAFE_HAVEN] {notice}"),
-            );
-        }
         check_stop()?;
         let init = strategy.init(&mut ctx, params);
         ctx.callback_result("init", init)?;
@@ -289,7 +281,7 @@ impl BacktestEngine {
         ctx.callback_result("on_finish", finish)?;
         ctx.logs.flush()?;
 
-        let mut metrics = metrics::calculate(
+        let metrics = metrics::calculate(
             &mut equity_curve,
             ctx.account.initial_cash,
             config.risk_free_rate,
@@ -298,7 +290,6 @@ impl BacktestEngine {
             &ctx.broker,
             &settlement_events,
         );
-        metrics.notices = ctx.market.safe_haven_notices().to_vec();
         Ok(BacktestResult {
             strategy_meta,
             params: params.clone(),

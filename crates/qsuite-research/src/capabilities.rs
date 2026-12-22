@@ -43,8 +43,7 @@ pub struct DataStoreCapabilities {
     pub generated_at: Option<String>,
     pub tables: Option<Tables>,
     pub available_index_universes: Vec<String>,
-    pub available_safe_haven_etfs: Vec<qsuite_store::safe_haven::Interval>,
-    pub safe_haven_etf_diagnostics: Vec<qsuite_store::safe_haven::Diagnostic>,
+    pub available_etf_count: usize,
     pub available_benchmarks: Vec<String>,
 }
 
@@ -86,7 +85,6 @@ impl DataStoreCapabilities {
                 };
             }
         };
-        let coverage = manifest.safe_haven_catalog();
         let tables = &manifest.tables;
         let mut daily_bar_years = tables
             .daily_bar
@@ -100,7 +98,19 @@ impl DataStoreCapabilities {
         let index_daily_bar = tables.index_daily_bar.is_some();
         let mut available_index_universes = Vec::new();
         let mut available_benchmarks = Vec::new();
+        let mut available_etf_count = 0usize;
         let mut error = None;
+        if tables.security_info.is_some() && tables.daily_bar.is_some() {
+            match store.read_security_info() {
+                Ok(secs) => {
+                    available_etf_count = secs
+                        .iter()
+                        .filter(|s| s.security_type == qsuite_core::SecurityType::Etf)
+                        .count();
+                }
+                Err(e) => error = Some(e.to_string()),
+            }
+        }
         if tables.security_info.is_some() && index_daily_bar {
             match store.published_index_info(&manifest) {
                 Ok(rows) => {
@@ -151,9 +161,8 @@ impl DataStoreCapabilities {
                 daily_bar_years,
             }),
             available_index_universes,
+            available_etf_count,
             available_benchmarks,
-            available_safe_haven_etfs: coverage.available,
-            safe_haven_etf_diagnostics: coverage.diagnostics,
         }
     }
 }

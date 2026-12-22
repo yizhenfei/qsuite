@@ -164,8 +164,6 @@ fn reconstruct_replay_request(
     req.start_date = None;
     req.end_date = None;
     req.phase = None;
-    req.safe_haven_manifest = None;
-    req.safe_haven_guard = study.universe != "all-etf";
     req
 }
 
@@ -200,12 +198,6 @@ fn resolve_bindings(
         binding.factor_kind = factor.kind.to_string();
     }
     for spec in &build.param_specs {
-        // Strategy defaults must never authorize additional market access.
-        if request.safe_haven_guard
-            && matches!(spec.key.as_str(), "safe_haven_etf" | "safe_haven_income")
-        {
-            continue;
-        }
         request
             .params
             .entry(spec.key.clone())
@@ -238,19 +230,13 @@ impl JobManager {
     fn phase_requests(
         &self,
         study: &StudyRecord,
-        mut request: BacktestTaskRequest,
+        request: BacktestTaskRequest,
         count: Option<u8>,
     ) -> Result<Vec<BacktestTaskRequest>> {
         if request.phase.is_some() {
             return Err(JobsError::Invalid("phase is assigned by the server".into()));
         }
-        let requested = if request.safe_haven_guard {
-            qsuite_store::safe_haven::request(&request.params)
-                .map_err(|e| JobsError::Invalid(e.into()))?
-        } else {
-            Vec::new()
-        };
-        if count.is_none() && requested.is_empty() {
+        let Some(count) = count else {
             return Ok(vec![request]);
         };
         let segment = study
@@ -269,16 +255,6 @@ impl JobManager {
         let calendar = store
             .read_trading_calendar()
             .map_err(|e| JobsError::External(e.to_string()))?;
-        let catalog = if !requested.is_empty() {
-            Some(
-                store
-                    .read_manifest()
-                    .map_err(|e| JobsError::External(e.to_string()))?
-                    .safe_haven_catalog(),
-            )
-        } else {
-            None
-        };
         if manifest_id != digest()? {
             return Err(JobsError::Conflict("行情更新中，请重试".into()));
         }
@@ -290,36 +266,7 @@ impl JobManager {
             .transpose()?
             .unwrap_or(calendar.last());
         let days = calendar.dates();
-        let validate_safe_haven = |w_start: TradeDate, w_end: TradeDate| -> Result<()> {
-            if let Some(catalog) = catalog.as_ref() {
-                let a = days.partition_point(|&d| d < w_start);
-                let b = days.partition_point(|&d| d <= w_end);
-                for &id in &requested {
-                    if w_end > calendar.last()
-                        || a >= b
-                        || catalog.resolve_window(id, &days[a..b]).is_none()
-                    {
-                        return Err(JobsError::Invalid(format!(
-                            "safe_haven_etf {id} 未覆盖所选回测区间"
-                        )));
-                    }
-                }
-            }
-            Ok(())
-        };
-        if !requested.is_empty() {
-            request.safe_haven_manifest = Some(manifest_id.clone());
-        }
-        let Some(count) = count else {
-            validate_safe_haven(start, end)?;
-            return Ok(vec![request]);
-        };
         let windows = phase_windows(days, start, end, count)?;
-        if !requested.is_empty() {
-            for &(a, b) in &windows {
-                validate_safe_haven(a, b)?;
-            }
-        }
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|e| JobsError::External(e.to_string()))?;
         let group_id = format!("{:032x}", u128::from_be_bytes(bytes));
@@ -423,12 +370,6 @@ impl JobManager {
                 return Err(JobsError::Conflict("课题阶段已推进，停止批量派发".into()));
             }
             validate_window(&study, &mut request)?;
-            if request.safe_haven_guard || request.safe_haven_manifest.is_some() {
-                return Err(JobsError::Invalid(
-                    "safe haven access is assigned by the server".into(),
-                ));
-            }
-            request.safe_haven_guard = study.universe != "all-etf";
             cost_parameters(&request)?;
             let store = manager.backtest_store();
             let detail = store.get_strategy_detail(&strategy_target)?;
@@ -1027,12 +968,7 @@ impl JobManager {
             slippage_ticks: request.slippage_ticks.unwrap_or_default(),
             risk_free_rate,
             holdings_attribution: request.holdings_attribution,
-            safe_haven_guard: request.safe_haven_guard,
-            market_manifest: request
-                .phase
-                .as_ref()
-                .map(|p| p.manifest_id.clone())
-                .or_else(|| request.safe_haven_manifest.clone()),
+            market_manifest: request.phase.as_ref().map(|p| p.manifest_id.clone()),
             max_volume_ratio: parse(setting(&request.max_volume_ratio, "0.10"))?,
             stamp_duty: setting(&request.stamp_duty, "historical").into(),
             dividend_tax: setting(&request.dividend_tax, "statutory").into(),

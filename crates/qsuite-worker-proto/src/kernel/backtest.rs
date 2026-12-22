@@ -741,16 +741,6 @@ impl KernelSession<'_> {
             config.benchmark,
         )
         .map_err(config_error)?;
-        let market = if req.safe_haven_guard {
-            if req.params.contains_key("safe_haven_etf") && req.market_manifest.is_none() {
-                return Err(ProtoError::Invalid("missing safe haven market revision"));
-            }
-            market
-                .with_stock_access(store, &req.params)
-                .map_err(config_error)?
-        } else {
-            market
-        };
         let market_load_ms = market_started.elapsed().as_millis() as u64;
         let market_cache_status = cache_status(market_origin);
         check_stop(stop)?;

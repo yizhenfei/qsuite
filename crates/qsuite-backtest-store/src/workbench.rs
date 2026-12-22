@@ -219,10 +219,6 @@ pub struct BacktestPhase {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BacktestTaskRequest {
-    // Server-assigned. Older persisted tasks retain their original market view.
-    pub safe_haven_guard: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub safe_haven_manifest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<BacktestPhase>,
     pub holdings_attribution: bool,
@@ -412,4 +408,22 @@ pub struct HoldoutBacktestPairDetail {
 pub struct UpstreamReplaySource {
     pub run: BacktestRunSummary,
     pub persisted_request: Option<BacktestTaskRequest>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BacktestTaskRequest;
+
+    #[test]
+    fn task_request_ignores_legacy_safe_haven_fields() {
+        let raw = serde_json::json!({
+            "safe_haven_guard": true,
+            "safe_haven_manifest": "legacy-manifest",
+            "initial_cash": "500000",
+            "params": { "k": "v" }
+        });
+        let parsed: BacktestTaskRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.initial_cash.as_deref(), Some("500000"));
+        assert_eq!(parsed.params.get("k").map(String::as_str), Some("v"));
+    }
 }
