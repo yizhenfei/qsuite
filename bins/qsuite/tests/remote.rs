@@ -1873,3 +1873,174 @@ fn experiment_assets_and_leaderboard_routes() {
     );
     assert!(e.as_str().unwrap().contains("legacy-array"), "{e}");
 }
+
+#[test]
+fn data_commands_handle_no_wait_overwrite_and_errors() {
+    let m = Mock::new();
+    let out_ms = m.path("stats.parquet");
+    let (res, bodies) = m.run(
+        &format!(
+            "data market-stats --study s --start 2020-01-02 --end 2026-12-31 --out {} --no-wait",
+            out_ms.display()
+        ),
+        vec![(
+            "POST /studies/s/data/market-stats",
+            json!({
+                "job_id": "ms_9",
+                "task_id": 9,
+                "study_id": 1,
+                "segment_seq": 1,
+                "start_date": "2020-01-02",
+                "requested_end": "2026-12-31",
+                "effective_end": "2024-12-31",
+                "unlocked_end_date": "2024-12-31",
+                "truncated_by_firewall": true,
+                "format": "parquet",
+                "status": "queued",
+                "cache_hit": false
+            }),
+        )],
+    );
+    assert_eq!(res["job_id"], "ms_9");
+    assert_eq!(res["truncated_by_firewall"], true);
+    assert_eq!(bodies[0]["start_date"], "2020-01-02");
+    assert_eq!(bodies[0]["end_date"], "2026-12-31");
+    assert_eq!(bodies[0]["format"], "parquet");
+    assert!(!out_ms.exists());
+
+    // Format conflict rejected locally without HTTP call
+    let (err, _) = m.execute(
+        m.cli("data index --study s --symbols H00300.CSI --start 2020-01-02 --format csv --out x.parquet"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(err.as_str().unwrap().contains("conflicts"), "{err}");
+
+    // Existing file rejected without --force
+    let existing = m.path("exists.csv");
+    fs::write(&existing, b"old").unwrap();
+    let (err, _) = m.execute(
+        m.cli(&format!(
+            "data index --study s --symbols H00300.CSI --start 2020-01-02 --out {}",
+            existing.display()
+        )),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(err.as_str().unwrap().contains("already exists"), "{err}");
+
+    // SHA-256 mismatch on `data index` fails without writing output file
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf);
+        let body = b"index_id,trade_date\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nX-File-Sha256: 0000\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+        sock.write_all(body).unwrap();
+    });
+    let mismatch_out = m.path("bad.csv");
+    let out = Command::new(env!("CARGO_BIN_EXE_qsuite"))
+        .current_dir(m.dir.path())
+        .env("HOME", m.dir.path())
+        .args([
+            "--json",
+            "--url",
+            &bad_url,
+            "--token",
+            "secret",
+            "--study",
+            "s",
+            "data",
+            "index",
+            "--symbols",
+            "H00300.CSI",
+            "--start",
+            "2020-01-02",
+            "--out",
+            mismatch_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    srv.join().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("SHA-256 mismatch"));
+    assert!(!mismatch_out.exists());
+
+    // Market-stats chunk SHA-256 mismatch fails without writing output file
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_ms_url = format!("http://{}", listener2.local_addr().unwrap());
+    let srv2 = thread::spawn(move || {
+        for i in 0..2 {
+            let (mut sock, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            if i == 0 {
+                let body = json!({
+                    "job_id": "ms_1",
+                    "study_id": 1,
+                    "cache_hit": true,
+                    "start_date": "2020-01-02",
+                    "requested_end": null,
+                    "effective_end": "2024-12-31",
+                    "unlocked_end_date": "2024-12-31",
+                    "truncated_by_firewall": false,
+                    "format": "csv",
+                    "status": "succeeded",
+                    "row_count": 1,
+                    "day_count": 1,
+                    "total_bytes": 5,
+                    "file_sha256": "abcd",
+                    "chunk_count": 1
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            } else {
+                let body = b"hello";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-Chunk-Sha256: deadbeef\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.write_all(body).unwrap();
+            }
+        }
+    });
+    let bad_ms_out = m.path("bad_ms.csv");
+    let out2 = Command::new(env!("CARGO_BIN_EXE_qsuite"))
+        .current_dir(m.dir.path())
+        .env("HOME", m.dir.path())
+        .args([
+            "--json",
+            "--url",
+            &bad_ms_url,
+            "--token",
+            "secret",
+            "--study",
+            "s",
+            "data",
+            "market-stats",
+            "--start",
+            "2020-01-02",
+            "--out",
+            bad_ms_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    srv2.join().unwrap();
+    assert!(!out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("chunk 0 SHA-256 mismatch"));
+    assert!(!bad_ms_out.exists());
+}

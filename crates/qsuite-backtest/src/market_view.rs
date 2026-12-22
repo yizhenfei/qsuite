@@ -987,7 +987,7 @@ impl MarketView {
             exchange: match info.exchange {
                 core::Exchange::Sse => Exchange::Sse,
                 core::Exchange::Szse => Exchange::Szse,
-                core::Exchange::Cffex => return None,
+                core::Exchange::Cffex | core::Exchange::Csi => return None,
             },
             board: match info.board {
                 core::Board::Main => Board::Main,

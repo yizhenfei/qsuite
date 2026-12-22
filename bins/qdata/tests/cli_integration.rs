@@ -330,7 +330,7 @@ fn offline_security_cli_fetch_build_verify_status_and_sync() {
     }
     let verification = run(&["verify", "--only", "security"]);
     assert!(
-        verification.contains("security ok (rows=9)"),
+        verification.contains("security ok (rows=16)"),
         "{verification}"
     );
     assert!(run(&["status"]).contains("security_info: path="));
@@ -465,7 +465,7 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
             args.extend(["--until", until]);
         }
         let output = run(&args);
-        assert!(output.contains("bars=20, constituents=7"), "{output}");
+        assert!(output.contains("bars=58, constituents=7"), "{output}");
     }
     assert_eq!(calls.get(), 3);
     let status = run(&["status"]);
@@ -478,7 +478,7 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
     let cache = qsuite_ingest::RawCache::new(store.raw_dir());
     index_daily::seed(&cache, date(until), &index::BAR_DATES);
     assert!(
-        run(&["build", "--only", "index", "--until", until]).contains("bars=23, constituents=7")
+        run(&["build", "--only", "index", "--until", until]).contains("bars=61, constituents=7")
     );
     let bars = store.read_index_daily_bar().unwrap();
     let added: Vec<_> = bars
@@ -497,8 +497,8 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
         tmp.path().join("saved"),
     )
     .unwrap();
-    assert!(run(&["sync", "--only", "index", "--until", until]).contains("bars=23,"));
-    assert!(run(&["verify", "--only", "index"]).contains("bars=23,"));
+    assert!(run(&["sync", "--only", "index", "--until", until]).contains("bars=61,"));
+    assert!(run(&["verify", "--only", "index"]).contains("bars=61,"));
     let manifest_path = tmp.path().join("market/manifest.json");
     let orig_manifest = fs::read_to_string(&manifest_path).unwrap();
     let mut tampered: serde_json::Value = serde_json::from_str(&orig_manifest).unwrap();
@@ -555,7 +555,7 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
 
     fs::write(&info_abs, orig_info_bytes).unwrap();
     fs::write(&manifest_path, orig_manifest).unwrap();
-    assert!(run(&["verify", "--only", "index"]).contains("bars=23,"));
+    assert!(run(&["verify", "--only", "index"]).contains("bars=61,"));
     assert_eq!(store.read_index_daily_bar().unwrap(), bars);
     assert_eq!(calls.get(), 3);
 }

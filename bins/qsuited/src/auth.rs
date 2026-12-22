@@ -296,6 +296,13 @@ pub(crate) fn authorize(
                 Ok(())
             };
         }
+        if matches!(segments.as_slice(), ["studies", _, "data", ..]) {
+            return if role == ApiTokenRole::ReadOnly {
+                Err("readonly token cannot access study data exports")
+            } else {
+                Ok(())
+            };
+        }
         let read_allowed = matches!(
             segments.as_slice(),
             ["auth", "me"]
@@ -382,6 +389,9 @@ pub(crate) fn authorize(
         ) {
             return Err("readonly token cannot access factor score exports");
         }
+        if matches!(segments.as_slice(), ["studies", _, "data", ..]) {
+            return Err("readonly token cannot access study data exports");
+        }
         return Err("readonly token cannot perform write operations");
     }
     let denied = Err("role 'research' is not permitted for this operation");
@@ -430,6 +440,8 @@ pub(crate) fn authorize(
                 | "holdout-evals"
                 | "holdout-backtests",
             ]
+            | ["studies", _, "data", "market-stats"]
+            | ["studies", _, "data", "market-stats", _, "cancel"]
             | ["studies", _, "seed-runs", _, "cancel" | "retry"]
             | ["studies", _, "factor-sets", "preview"]
             | [

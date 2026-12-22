@@ -1128,3 +1128,58 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
             .contains(sentinel_path)
     );
 }
+
+#[tokio::test]
+async fn study_data_routes_allow_research_and_deny_readonly() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let password_hash = String::from_utf8(hash(home, "secret").stdout).unwrap();
+    let mut settings = format!(
+        "[paths]\nhome_dir='data'\n[auth]\nusername='admin'\npassword_hash='{}'\n",
+        password_hash.trim()
+    );
+    let mut issue = |args: &[&str]| {
+        let output = generate(home, args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let (line, snippet) = stdout.split_once("\n\n").unwrap();
+        let token = line.split_whitespace().last().unwrap();
+        settings.push_str(snippet);
+        token.to_owned()
+    };
+    let rs_tok = issue(&["team-rs"]);
+    let ro_tok = issue(&["reader-ro", "--role", "readonly"]);
+    let file = home.join("qsuited.toml");
+    fs::write(&file, settings).unwrap();
+    let cfg = config::load(Some(file.clone())).unwrap().0.auth.unwrap();
+    let mut jobs_cfg = JobsConfig::new(config::resolve(Some(file)).unwrap());
+    jobs_cfg.worker.local_enabled = false;
+    let manager = JobManager::new(jobs_cfg).unwrap();
+    manager.disable_auto_dispatch();
+    let service = AuthService::from_config(cfg, &manager.layout().home_dir).unwrap();
+    let router = build_router_with_auth(manager, home.join("web"), service);
+
+    for (method, path, body) in [
+        (
+            "GET",
+            "/api/studies/1/data/index?symbols=000300.SH&start=2024-01-01",
+            "",
+        ),
+        (
+            "POST",
+            "/api/studies/1/data/market-stats",
+            r#"{"start_date":"2024-01-01"}"#,
+        ),
+        ("GET", "/api/studies/1/data/market-stats/ms_1", ""),
+        ("POST", "/api/studies/1/data/market-stats/ms_1/cancel", "{}"),
+        ("GET", "/api/studies/1/data/market-stats/ms_1/chunks/0", ""),
+    ] {
+        let (st_ro, v_ro) = bearer(&router, method, path, &ro_tok, body).await;
+        assert_eq!(st_ro, 403, "{method} {path}: {v_ro}");
+        let (st_rs, v_rs) = bearer(&router, method, path, &rs_tok, body).await;
+        assert_ne!(
+            st_rs, 403,
+            "research should pass auth on {method} {path}: {v_rs}"
+        );
+    }
+}

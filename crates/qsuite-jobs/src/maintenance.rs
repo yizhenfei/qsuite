@@ -622,6 +622,7 @@ pub fn active_blob_hashes_in(
     let mut all = qsuite_factor_store::active_blob_hashes_in(db)?;
     all.extend(qsuite_backtest_store::BacktestStore::active_archive_hashes_in(db)?);
     all.extend(crate::manager::active_score_export_blob_hashes_in(db)?);
+    all.extend(crate::manager::active_market_stats_blob_hashes_in(db)?);
     Ok(all)
 }
 

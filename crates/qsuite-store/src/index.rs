@@ -254,3 +254,157 @@ pub fn read_index_constituent_parquet(path: &Path) -> Result<Vec<IndexConstituen
         validate_index_constituent_table,
     )
 }
+
+fn dec_to_f64(d: Decimal) -> f64 {
+    d.to_string().parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn pct_chg_decimal(close: Decimal, pre_close: Decimal) -> f64 {
+    if pre_close > Decimal::ZERO {
+        dec_to_f64((close - pre_close) / pre_close)
+    } else {
+        f64::NAN
+    }
+}
+
+/// Encodes `IndexDailyBar` rows into a Zstd-compressed Parquet export buffer (10 columns).
+pub fn encode_index_daily_bar_export_parquet(
+    rows: &[IndexDailyBar],
+) -> Result<Vec<u8>, StoreError> {
+    use arrow_array::Float64Array;
+    use parquet::{
+        arrow::ArrowWriter,
+        basic::{Compression, ZstdLevel},
+        file::properties::WriterProperties,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(COL_INDEX_ID, Utf8, false),
+        Field::new(COL_TRADE_DATE, Date32, false),
+        Field::new(COL_PRE_CLOSE, Float64, false),
+        Field::new(COL_OPEN, Float64, false),
+        Field::new(COL_HIGH, Float64, false),
+        Field::new(COL_LOW, Float64, false),
+        Field::new(COL_CLOSE, Float64, false),
+        Field::new("pct_chg", Float64, false),
+        Field::new(COL_VOLUME, Int64, false),
+        Field::new(COL_AMOUNT, Float64, false),
+    ]));
+    let pct_chg = |r: &IndexDailyBar| pct_chg_decimal(r.close, r.pre_close);
+    let batch = arrow_array::RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            ids(rows.iter().map(|r| r.index_id)),
+            dates(rows.iter().map(|r| r.trade_date)),
+            Arc::new(Float64Array::from_iter_values(
+                rows.iter().map(|r| dec_to_f64(r.pre_close)),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                rows.iter().map(|r| dec_to_f64(r.open)),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                rows.iter().map(|r| dec_to_f64(r.high)),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                rows.iter().map(|r| dec_to_f64(r.low)),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                rows.iter().map(|r| dec_to_f64(r.close)),
+            )),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(pct_chg))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.volume))),
+            Arc::new(Float64Array::from_iter_values(
+                rows.iter().map(|r| dec_to_f64(r.amount)),
+            )),
+        ],
+    )?;
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .build();
+    let mut out = Vec::new();
+    {
+        let mut writer = ArrowWriter::try_new(&mut out, schema, Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
+    }
+    Ok(out)
+}
+
+/// Encodes `IndexDailyBar` rows into a UTF-8 CSV export buffer (10 columns).
+pub fn encode_index_daily_bar_export_csv(rows: &[IndexDailyBar]) -> Result<Vec<u8>, StoreError> {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(rows.len().saturating_mul(88).saturating_add(80));
+    out.push_str("index_id,trade_date,pre_close,open,high,low,close,pct_chg,volume,amount\n");
+    for r in rows {
+        let pct = pct_chg_decimal(r.close, r.pre_close);
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{},{}",
+            r.index_id,
+            r.trade_date,
+            dec_to_f64(r.pre_close),
+            dec_to_f64(r.open),
+            dec_to_f64(r.high),
+            dec_to_f64(r.low),
+            dec_to_f64(r.close),
+            pct,
+            r.volume,
+            dec_to_f64(r.amount),
+        );
+    }
+    Ok(out.into_bytes())
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use arrow_array::Float64Array;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    #[test]
+    fn encodes_csi_index_daily_bars_to_parquet_and_csv() {
+        let rows = vec![IndexDailyBar {
+            index_id: "H00300.CSI".parse().unwrap(),
+            trade_date: "2024-12-31".parse().unwrap(),
+            pre_close: Decimal::from(5000),
+            open: Decimal::from(5050),
+            high: Decimal::from(5050),
+            low: Decimal::from(5050),
+            close: Decimal::from(5050),
+            volume: 123456,
+            amount: Decimal::from(789000),
+        }];
+        let pq = encode_index_daily_bar_export_parquet(&rows).unwrap();
+        let mut tmp = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut tmp, &pq).unwrap();
+        std::io::Seek::seek(&mut tmp, std::io::SeekFrom::Start(0)).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(tmp)
+            .unwrap()
+            .build()
+            .unwrap();
+        let batches: Vec<_> = reader.map(Result::unwrap).collect();
+        assert_eq!(batches[0].num_columns(), 10);
+        assert_eq!(batches[0].num_rows(), 1);
+        let ids = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let pct = batches[0]
+            .column(7)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(ids.value(0), "H00300.CSI");
+        assert!((pct.value(0) - 0.01).abs() < 1e-12);
+
+        let csv = String::from_utf8(encode_index_daily_bar_export_csv(&rows).unwrap()).unwrap();
+        let lines: Vec<_> = csv.lines().collect();
+        assert_eq!(
+            lines[0],
+            "index_id,trade_date,pre_close,open,high,low,close,pct_chg,volume,amount"
+        );
+        assert!(lines[1].starts_with("H00300.CSI,2024-12-31,5000,5050,5050,5050,5050,0.01,"));
+    }
+}

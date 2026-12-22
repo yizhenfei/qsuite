@@ -520,6 +520,9 @@ fn decode_task_view(
             Some("score_export") => {
                 format!("/api/studies/{study_str}/factor-score-exports/fe_{task_id}")
             }
+            Some("market_stats") => {
+                format!("/api/studies/{study_str}/data/market-stats/ms_{task_id}")
+            }
             _ => match mining_range_id {
                 Some(rid) => format!("/api/mining-ranges/{rid}/factor-evals/fe_{task_id}"),
                 None => format!("/api/studies/{study_str}/factor-evals/fe_{task_id}"),

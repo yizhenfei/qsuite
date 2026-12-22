@@ -7,6 +7,7 @@ pub const CSI300_LIST_DATE_STR: &str = "2005-04-08";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexDailySource {
     CsIndex,
+    CsIndexOnly,
     EastMoney,
     Tushare,
 }
@@ -16,6 +17,7 @@ pub enum IndexConstituentSource {
     BaoStockCsIndexSina,
     Union,
     MonthlyWeight,
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +105,62 @@ pub const BROAD_INDICES: &[BroadIndexSpec] = &[
         list_date: "2020-07-23",
         daily_source: IndexDailySource::Tushare,
         constituent_source: IndexConstituentSource::MonthlyWeight,
+    },
+    BroadIndexSpec {
+        id: "H00300.CSI",
+        name: "沪深300（全收益）",
+        sample_size: 300,
+        list_date: "2005-01-04",
+        daily_source: IndexDailySource::CsIndexOnly,
+        constituent_source: IndexConstituentSource::None,
+    },
+    BroadIndexSpec {
+        id: "H00905.CSI",
+        name: "中证500（全收益）",
+        sample_size: 500,
+        list_date: "2005-01-04",
+        daily_source: IndexDailySource::CsIndexOnly,
+        constituent_source: IndexConstituentSource::None,
+    },
+    BroadIndexSpec {
+        id: "H00852.CSI",
+        name: "中证1000（全收益）",
+        sample_size: 1000,
+        list_date: "2005-01-04",
+        daily_source: IndexDailySource::CsIndexOnly,
+        constituent_source: IndexConstituentSource::None,
+    },
+    BroadIndexSpec {
+        id: "H00922.CSI",
+        name: "中证红利（全收益）",
+        sample_size: 100,
+        list_date: "2005-01-04",
+        daily_source: IndexDailySource::CsIndexOnly,
+        constituent_source: IndexConstituentSource::None,
+    },
+    BroadIndexSpec {
+        id: "000922.CSI",
+        name: "中证红利（价格）",
+        sample_size: 100,
+        list_date: "2005-01-04",
+        daily_source: IndexDailySource::CsIndexOnly,
+        constituent_source: IndexConstituentSource::None,
+    },
+    BroadIndexSpec {
+        id: "H20269.CSI",
+        name: "中证红利低波（全收益）",
+        sample_size: 50,
+        list_date: "2006-01-04",
+        daily_source: IndexDailySource::CsIndexOnly,
+        constituent_source: IndexConstituentSource::None,
+    },
+    BroadIndexSpec {
+        id: "H30269.CSI",
+        name: "中证红利低波（价格）",
+        sample_size: 50,
+        list_date: "2006-01-04",
+        daily_source: IndexDailySource::CsIndexOnly,
+        constituent_source: IndexConstituentSource::None,
     },
 ];
 

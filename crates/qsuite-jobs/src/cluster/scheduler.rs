@@ -741,6 +741,12 @@ fn demand_for_batch(
                 exact: false,
             }
         }
+        ComputeRequest::ComputeMarketStats(_) => ResourceDemand {
+            memory_mb: 64,
+            scratch_bytes: min_scratch,
+            combine_slots: 0,
+            exact: false,
+        },
         ComputeRequest::PrepareGru(_) => ResourceDemand {
             memory_mb: 0,
             scratch_bytes: min_scratch,
@@ -1489,6 +1495,7 @@ impl ComputeScheduler {
                 item_kind,
                 ComputeKind::RunBacktest
                     | ComputeKind::ExportFactorScores
+                    | ComputeKind::MarketStats
                     | ComputeKind::EvalSingleFactor
                     | ComputeKind::CompileStrategy
                     | ComputeKind::PrepareCombine
@@ -1501,6 +1508,7 @@ impl ComputeScheduler {
                 b.input.payload,
                 ComputeRequest::RunBacktest(_)
                     | ComputeRequest::ExportFactorScores(_)
+                    | ComputeRequest::ComputeMarketStats(_)
                     | ComputeRequest::EvalSingleFactor(_)
                     | ComputeRequest::CompileStrategy(_)
                     | ComputeRequest::PrepareCombine(_)
@@ -1527,7 +1535,8 @@ impl ComputeScheduler {
             ComputeKind::RunGruTrain => 7200.,
             ComputeKind::RunCombine
             | ComputeKind::RunBacktest
-            | ComputeKind::ExportFactorScores => 3600.,
+            | ComputeKind::ExportFactorScores
+            | ComputeKind::MarketStats => 3600.,
             _ => 300.,
         };
         let deadline = now

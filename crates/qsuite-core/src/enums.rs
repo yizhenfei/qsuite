@@ -55,24 +55,26 @@ macro_rules! optional_parquet_enum {
 }
 
 string_enum!("Asset class of a security entry.", SecurityType, { Stock => "Stock", Etf => "ETF", Index => "Index", IndexFuture => "IndexFuture" });
-string_enum!("Listing exchange.", Exchange, { Sse => "SSE", Szse => "SZSE", Cffex => "CFFEX" });
+string_enum!("Listing exchange.", Exchange, { Sse => "SSE", Szse => "SZSE", Cffex => "CFFEX", Csi => "CSI" });
 
 impl Exchange {
-    /// Returns the market ticker suffix (`"SH"`, `"SZ"`, or `"CCFX"`).
+    /// Returns the market ticker suffix (`"SH"`, `"SZ"`, `"CCFX"`, or `"CSI"`).
     pub const fn market_suffix(self) -> &'static str {
         match self {
             Self::Sse => "SH",
             Self::Szse => "SZ",
             Self::Cffex => "CCFX",
+            Self::Csi => "CSI",
         }
     }
 
-    /// Parses a market ticker suffix (`"SH"`, `"SZ"`, or `"CCFX"`) into `Exchange`.
+    /// Parses a market ticker suffix (`"SH"`, `"SZ"`, `"CCFX"`, or `"CSI"`) into `Exchange`.
     pub fn from_market_suffix(s: &str) -> Option<Self> {
         match s {
             "SH" => Some(Self::Sse),
             "SZ" => Some(Self::Szse),
             "CCFX" => Some(Self::Cffex),
+            "CSI" => Some(Self::Csi),
             _ => None,
         }
     }
@@ -112,6 +114,7 @@ mod tests {
             (Exchange::Sse, "SSE"),
             (Exchange::Szse, "SZSE"),
             (Exchange::Cffex, "CFFEX"),
+            (Exchange::Csi, "CSI"),
         ] {
             assert_eq!(v.as_parquet_str(), s);
             assert_eq!(Exchange::from_parquet_str(s).unwrap(), v);
@@ -119,9 +122,11 @@ mod tests {
         assert_eq!(Exchange::Sse.market_suffix(), "SH");
         assert_eq!(Exchange::Szse.market_suffix(), "SZ");
         assert_eq!(Exchange::Cffex.market_suffix(), "CCFX");
+        assert_eq!(Exchange::Csi.market_suffix(), "CSI");
         assert_eq!(Exchange::from_market_suffix("SH"), Some(Exchange::Sse));
         assert_eq!(Exchange::from_market_suffix("SZ"), Some(Exchange::Szse));
         assert_eq!(Exchange::from_market_suffix("CCFX"), Some(Exchange::Cffex));
+        assert_eq!(Exchange::from_market_suffix("CSI"), Some(Exchange::Csi));
         assert_eq!(Exchange::from_market_suffix("BJ"), None);
         assert_eq!(Exchange::from_market_suffix("sh"), None);
         for (v, s) in [
