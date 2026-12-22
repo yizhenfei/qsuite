@@ -7576,4 +7576,26 @@ fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
         "not_a_real_field": 1
     }));
     assert!(unknown_spec.is_err());
+
+    // include_ids with composite rejected unless include_composites=true (both orthogonal and derived modes).
+    for exact in [false, true] {
+        let spec_inc: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+            "exact_orthogonal": exact,
+            "include_ids": [flagged.id]
+        }))
+        .unwrap();
+        let err = s.create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: format!("deny_inc_{exact}"),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: spec_inc,
+                include_composites: false,
+                factor_ids: None,
+            },
+        );
+        assert!(err.is_err(), "exact={exact}");
+    }
 }

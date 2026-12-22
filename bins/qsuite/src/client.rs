@@ -748,5 +748,42 @@ mod tests {
         );
         assert_eq!(decoded.field.as_deref(), Some("f"));
         assert_eq!(decoded.suggestion.as_deref(), Some("s"));
+
+        // Immediate timeout in get_retryable includes task_id and re-attach hint.
+        let make_cfg = |url: String| Config {
+            profile: Some("test".into()),
+            study: None,
+            url,
+            token: "t".into(),
+            timeout: 1,
+            sdk: PathBuf::from("."),
+        };
+        let client_to = Client::new(make_cfg("http://127.0.0.1:1".into()), 1, Some(0));
+        let err = client_to
+            .get_retryable("tasks/7", Some("7".into()))
+            .unwrap_err();
+        assert!(err.to_string().contains("qsuite tasks wait 7"), "{err}");
+
+        // Non-retryable 404 returns immediately without retrying.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf);
+            let body = r#"{"error":{"code":"not_found","message":"missing"}}"#;
+            let _ = write!(
+                sock,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let client_404 = Client::new(make_cfg(format!("http://{addr}")), 1, Some(5));
+        let err404 = client_404
+            .get_retryable("tasks/404", Some("404".into()))
+            .unwrap_err();
+        srv.join().unwrap();
+        assert!(err404.to_string().contains("404"), "{err404}");
     }
 }

@@ -1919,5 +1919,29 @@ mod tests {
             .unwrap()
             .clone();
         assert!(apply_combine_model_type(&mut method_conflict, Some("equal_rank")).is_err());
+
+        assert!(normalize_combine_payload(&mut json!([]), 1).is_err());
+        assert!(normalize_combine_payload(&mut json!({"combine_config": 123}), 1).is_err());
+        assert!(
+            normalize_combine_payload(
+                &mut json!({"window_mode": "expanding", "combine_config": {"window_mode": "rolling"}}),
+                1
+            )
+            .is_err()
+        );
+        let routed =
+            normalize_combine_payload(&mut json!({"max_depht": 3}), 7).expect("routed cleanly");
+        assert_eq!(routed["factor_set_id"], 7);
+        assert_eq!(routed["combine_config"]["max_depht"], 3);
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_json_file(&dir.path().join("missing.json")).is_err());
+        let bad_json = dir.path().join("bad.json");
+        fs::write(&bad_json, "{nope").unwrap();
+        assert!(load_json_file(&bad_json).is_err());
+        let huge = dir.path().join("huge.json");
+        fs::write(&huge, vec![b'a'; (MAX_JSON_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(load_json_file(&huge).is_err());
+        assert!(parse_json_arg("{nope").is_err());
     }
 }

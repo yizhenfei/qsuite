@@ -1488,4 +1488,21 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
         .output()
         .unwrap();
     assert!(!bad_cmp.status.success());
+
+    let (inc_err, _) = m.execute(
+        m.cli("backtest compare grp_inc --study s"),
+        vec![(
+            "GET /studies/s/backtest-groups/grp_inc",
+            json!({"group_id":"grp_inc","completed":false,"run_ids":[1]}),
+        )],
+        "secret",
+        false,
+    );
+    assert!(
+        inc_err.as_str().unwrap().contains("incomplete"),
+        "{inc_err}"
+    );
+
+    let bad_zero = m.cli("backtest compare 1 0 --study s").output().unwrap();
+    assert!(!bad_zero.status.success());
 }
