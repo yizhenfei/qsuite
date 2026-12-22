@@ -291,6 +291,7 @@ fn shard_checkpoint_helpers_cover_validation_corruption_and_budget() {
         &eval,
         &cfg,
         &[],
+        &[],
         eval.start,
         eval.start,
         8,
@@ -304,6 +305,7 @@ fn shard_checkpoint_helpers_cover_validation_corruption_and_budget() {
         &eval,
         &cfg,
         &[],
+        &[],
         eval.start,
         eval.start,
         8,
@@ -312,6 +314,25 @@ fn shard_checkpoint_helpers_cover_validation_corruption_and_budget() {
     )
     .unwrap();
     assert_ne!(h1, h2);
+    let h_ctx = compute_combine_plan_hash(
+        eval.start,
+        None,
+        &eval,
+        &cfg,
+        &[],
+        &[qsuite_worker_proto::WireCombineInputFactor {
+            id: Some(7),
+            name: "ctx".into(),
+            expr_toml: "[steps]\noutput = 'close'".into(),
+        }],
+        eval.start,
+        eval.start,
+        8,
+        &ranges,
+        Some("snap-a"),
+    )
+    .unwrap();
+    assert_ne!(h1, h_ctx);
     let (_, dirty) = CombineShardCheckpoint::restore(None, &h1, 8, &ranges, &blobs);
     assert!(!dirty);
     let (_, dirty) =

@@ -1,7 +1,5 @@
 use super::*;
-use qsuite_combine::{
-    decode_signals_blob, encode_signals_blob, predict_on_view_with_runtime, signal_matrix,
-};
+use qsuite_combine::{decode_signals_blob, encode_signals_blob, signal_matrix};
 use qsuite_eval::{DedupRankPanel, coarse_screen};
 use qsuite_gru::{
     DevicePreference, GruError, GruRuntimeOptions, GruShardFinalInput, GruTrainConfig,
@@ -121,6 +119,8 @@ fn dedup_panel_and_fp(
             signal_ema_halflife,
             winsor_clip_sigma,
             input_exprs,
+            context_exprs,
+            ts_norm_window,
             model_sha256,
             model_blob,
             ..
@@ -133,10 +133,23 @@ fn dedup_panel_and_fp(
                 .iter()
                 .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
                 .collect::<Result<Vec<_>, _>>()?;
-            let warmup = checked.iter().map(|e| e.warmup_days).max().unwrap_or(0);
+            let context_checked = context_exprs
+                .iter()
+                .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
+                .collect::<Result<Vec<_>, _>>()?;
+            let warmup = qsuite_combine::combine_inference_warmup(
+                &checked,
+                &context_checked,
+                *ts_norm_window,
+            );
+            let mut fields = qsuite_combine::combine_fields(&checked);
+            for c in &context_checked {
+                for &f in FieldSet::from_checked(c).iter() {
+                    fields.insert(f);
+                }
+            }
             let mut pred_engine = data.fork_admitted_session();
-            let ctx =
-                EvalContext::prepare(data, eval, warmup, qsuite_combine::combine_fields(&checked))?;
+            let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
             let earliest = fold_models
                 .iter()
                 .map(|m| m.pred_start)
@@ -147,32 +160,30 @@ fn dedup_panel_and_fp(
                 sampling: sampling.clone(),
                 signal_ema_halflife: *signal_ema_halflife,
                 winsor_clip_sigma: *winsor_clip_sigma,
+                ts_norm_window: *ts_norm_window,
             };
             let mut signals = if signal_ema_halflife.is_some()
                 && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
             {
                 let mut pred_eval = eval.clone();
                 pred_eval.start = earliest;
-                let pred_ctx = EvalContext::prepare(
-                    &mut pred_engine,
-                    &pred_eval,
-                    warmup,
-                    qsuite_combine::combine_fields(&checked),
-                )?;
-                predict_on_view_with_runtime(
+                let pred_ctx = EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
+                qsuite_combine::predict_on_view_with_context_runtime(
                     pred_ctx.0,
                     projection,
                     &checked,
+                    &context_checked,
                     &fold_models,
                     library,
                     Some(1),
                     || stop.load(Ordering::Acquire),
                 )?
             } else {
-                predict_on_view_with_runtime(
+                qsuite_combine::predict_on_view_with_context_runtime(
                     ctx.0,
                     projection,
                     &checked,
+                    &context_checked,
                     &fold_models,
                     library,
                     Some(1),

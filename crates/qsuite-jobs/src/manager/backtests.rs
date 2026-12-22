@@ -87,10 +87,22 @@ fn validate_window(study: &StudyRecord, request: &mut BacktestTaskRequest) -> Re
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
     }
-    let seg_start = date(&segment.start_date)?;
     let start = date(request.start_date.as_deref().unwrap_or(&segment.start_date))?;
-    if start < seg_start {
-        return Err(JobsError::Invalid("开始日期早于当前样本段起始日期".into()));
+    if request.start_date.is_some() {
+        let min_unlocked_start = study
+            .segments
+            .iter()
+            .filter(|s| s.seq <= study.current_segment_seq)
+            .map(|s| date(&s.start_date))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .min()
+            .ok_or_else(|| JobsError::Invalid("missing unlocked segments".into()))?;
+        if start < min_unlocked_start {
+            return Err(JobsError::Invalid(
+                "开始日期早于课题最早已解锁样本段起始日期".into(),
+            ));
+        }
     }
     let max = segment.end_date.as_deref().map(date).transpose()?;
     let end = request.end_date.as_deref().map(date).transpose()?.or(max);
@@ -1163,6 +1175,8 @@ impl JobManager {
                             &blob,
                         )
                         .map_err(|e| JobsError::Invalid(e.to_string()))?;
+                        let ts_norm_window = (!spec.context_factors.is_empty())
+                            .then(|| spec.combine_config.resolved_context_ts_norm_window());
                         WireBacktestFactorSource::Combine {
                             model_kind: spec.combine_config.model_kind(),
                             preprocess: spec.combine_config.effective_preprocess(),
@@ -1177,6 +1191,12 @@ impl JobManager {
                                 .into_iter()
                                 .map(|i| i.expr_toml)
                                 .collect(),
+                            context_exprs: spec
+                                .context_factors
+                                .into_iter()
+                                .map(|i| i.expr_toml)
+                                .collect(),
+                            ts_norm_window,
                             model_sha256,
                             model_blob,
                         }
@@ -1229,5 +1249,100 @@ mod phase_tests {
                 .len(),
             20
         );
+    }
+
+    #[test]
+    fn validate_window_allows_explicit_unlocked_history_and_keeps_default_current_segment() {
+        let study = StudyRecord {
+            id: 1,
+            name: "pit-study".into(),
+            description: String::new(),
+            market: "cn_a".into(),
+            bar_interval: "1d".into(),
+            fee_bps: 0.0,
+            universe: "all_stock".into(),
+            benchmark: "000300.SH".into(),
+            neutralize: "none".into(),
+            exec_price: "open".into(),
+            min_list_days: 60,
+            status: qsuite_factor_store::StudyStatus::Active,
+            is_default: false,
+            current_segment_seq: 2,
+            segments: vec![
+                qsuite_factor_store::StudySegmentRecord {
+                    seq: 1,
+                    name: "seg1".into(),
+                    start_date: "2018-01-02".into(),
+                    end_date: Some("2020-12-31".into()),
+                    unlocked_at: None,
+                },
+                qsuite_factor_store::StudySegmentRecord {
+                    seq: 2,
+                    name: "seg2".into(),
+                    start_date: "2021-01-04".into(),
+                    end_date: Some("2024-12-31".into()),
+                    unlocked_at: None,
+                },
+            ],
+            phases: vec![qsuite_factor_store::StudyPhaseBinding {
+                phase_kind: qsuite_factor_store::PhaseKind::StrategyBacktest,
+                segment_seq: 2,
+            }],
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let base = |start: Option<&str>, end: Option<&str>| BacktestTaskRequest {
+            phase: None,
+            note: None,
+            tags: vec![],
+            holdings_attribution: false,
+            start_date: start.map(str::to_owned),
+            end_date: end.map(str::to_owned),
+            initial_cash: None,
+            commission_rate: None,
+            min_commission: None,
+            etf_min_commission: None,
+            stamp_duty: None,
+            dividend_tax: None,
+            transfer_fee_rate: None,
+            slippage_bps: None,
+            slippage_ticks: None,
+            risk_free_rate: None,
+            max_volume_ratio: None,
+            bar_interval: None,
+            max_leverage: None,
+            spot_maker_fee_rate: None,
+            spot_taker_fee_rate: None,
+            perp_maker_fee_rate: None,
+            perp_taker_fee_rate: None,
+            maintenance_margin_rate: None,
+            liquidation_fee_rate: None,
+            intrabar_1m: None,
+            factor_bindings: vec![],
+            params: Default::default(),
+        };
+        // Omitted start_date still defaults to current segment start (Segment 2).
+        let mut omitted = base(None, Some("2024-12-31"));
+        validate_window(&study, &mut omitted).unwrap();
+        assert!(omitted.start_date.is_none());
+
+        // Explicit start_date inside unlocked Segment 1 is allowed.
+        let mut hist = base(Some("2019-06-03"), Some("2024-12-31"));
+        validate_window(&study, &mut hist).unwrap();
+        assert_eq!(hist.start_date.as_deref(), Some("2019-06-03"));
+
+        // Explicit start_date before earliest unlocked segment is rejected.
+        let mut too_early = base(Some("2017-12-29"), Some("2024-12-31"));
+        assert!(matches!(
+            validate_window(&study, &mut too_early),
+            Err(JobsError::Invalid(_))
+        ));
+
+        // Explicit end_date after current segment end is rejected.
+        let mut too_late = base(Some("2021-01-04"), Some("2025-01-02"));
+        assert!(matches!(
+            validate_window(&study, &mut too_late),
+            Err(JobsError::Invalid(_))
+        ));
     }
 }

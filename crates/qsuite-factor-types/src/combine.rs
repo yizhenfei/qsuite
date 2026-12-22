@@ -89,6 +89,8 @@ pub struct TrainParams {
     pub num_threads: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lambdarank_truncation_level: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monotone_constraints: Option<Vec<i8>>,
 }
 
 impl Default for TrainParams {
@@ -109,6 +111,7 @@ impl Default for TrainParams {
             seed: 42,
             num_threads: 0,
             lambdarank_truncation_level: None,
+            monotone_constraints: None,
         }
     }
 }
@@ -170,6 +173,18 @@ impl TrainParams {
                 ));
             }
         }
+        if let Some(constraints) = &self.monotone_constraints {
+            if constraints.is_empty() {
+                return Err(TrainTypeError::InvalidInput(
+                    "monotone_constraints must not be empty".into(),
+                ));
+            }
+            if constraints.iter().any(|&v| !(-1..=1).contains(&v)) {
+                return Err(TrainTypeError::InvalidInput(
+                    "monotone_constraints values must be -1, 0, or 1".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -204,6 +219,14 @@ impl TrainParams {
         if self.objective == Objective::LambdaRank {
             let level = self.lambdarank_truncation_level.unwrap_or(30);
             s.push_str(&format!(" lambdarank_truncation_level={level}"));
+        }
+        if let Some(constraints) = &self.monotone_constraints {
+            let encoded = constraints
+                .iter()
+                .map(i8::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            s.push_str(&format!(" monotone_constraints={encoded}"));
         }
         s
     }
@@ -715,6 +738,8 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+pub const DEFAULT_CONTEXT_TS_NORM_WINDOW: usize = 240;
+
 pub const COMBINE_CONFIG_FIELDS: &[&str] = &[
     "window_mode",
     "train_window",
@@ -731,6 +756,7 @@ pub const COMBINE_CONFIG_FIELDS: &[&str] = &[
     "sample_filter",
     "rank_within_filtered",
     "predict_scope",
+    "context_factor_ids",
     "ts_norm_window",
     "vol_halflife_bars",
     "lgbm",
@@ -765,6 +791,8 @@ pub struct CombineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_norm_window: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_factor_ids: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vol_halflife_bars: Option<usize>,
     pub lgbm: TrainParams,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -790,6 +818,7 @@ impl Default for CombineConfig {
             rank_within_filtered: None,
             predict_scope: None,
             ts_norm_window: None,
+            context_factor_ids: None,
             vol_halflife_bars: None,
             lgbm: TrainParams::default(),
             linear: None,
@@ -871,12 +900,26 @@ impl CombineConfig {
             predict_scope: self.predict_scope.unwrap_or_default(),
         })
     }
+    pub fn resolved_context_ts_norm_window(&self) -> usize {
+        self.ts_norm_window
+            .unwrap_or(DEFAULT_CONTEXT_TS_NORM_WINDOW)
+    }
+
+    pub fn has_context_factors(&self) -> bool {
+        self.context_factor_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    }
+
     pub fn projection(&self) -> Projection {
         Projection {
             preprocess: self.effective_preprocess(),
             sampling: self.sampling(),
             signal_ema_halflife: self.signal_ema_halflife,
             winsor_clip_sigma: self.effective_winsor_clip_sigma(),
+            ts_norm_window: self
+                .has_context_factors()
+                .then(|| self.resolved_context_ts_norm_window()),
         }
     }
     pub fn resolved_embargo(&self) -> usize {
@@ -958,8 +1001,43 @@ impl CombineConfig {
                     linear.method
                 )));
             }
+            if self.lgbm.monotone_constraints.is_some() {
+                return Err(CombineTypeError::InvalidConfig(
+                    "monotone_constraints is not supported for linear combine models".into(),
+                ));
+            }
+            if self.context_factor_ids.is_some() {
+                return Err(CombineTypeError::InvalidConfig(
+                    "context_factor_ids is not supported for linear combine models".into(),
+                ));
+            }
             linear.validate(self.valid_window)?;
             return Ok(());
+        }
+        if let Some(context_ids) = &self.context_factor_ids {
+            if context_ids.is_empty() || context_ids.len() > 32 {
+                return Err(CombineTypeError::InvalidConfig(
+                    "context_factor_ids must contain between 1 and 32 factor IDs".into(),
+                ));
+            }
+            for (i, &id) in context_ids.iter().enumerate() {
+                if id <= 0 {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "context_factor_ids must contain only positive integers".into(),
+                    ));
+                }
+                if context_ids[..i].contains(&id) {
+                    return Err(CombineTypeError::InvalidConfig(format!(
+                        "duplicate context factor id {id}"
+                    )));
+                }
+            }
+            let win = self.resolved_context_ts_norm_window();
+            if !(10..=2500).contains(&win) {
+                return Err(CombineTypeError::InvalidConfig(
+                    "ts_norm_window for context_factor_ids must be in 10..=2500".into(),
+                ));
+            }
         }
         self.resolved_seeds()?;
         if self.lgbm.objective.is_ranking() && self.sample_weight_mode != SampleWeightMode::Uniform
@@ -1203,12 +1281,16 @@ pub struct FeatureImportanceRow {
     pub mean_coef: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coef_std: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_context: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CombineReport {
     pub combo_hash: String,
     pub factors: Vec<CombineFactorMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_factors: Vec<CombineFactorMeta>,
     pub combine_config: CombineConfig,
     pub eval: FactorEvalReport,
     pub folds: Vec<FoldSummary>,
@@ -1637,5 +1719,56 @@ mod bundle_tests {
             ..Default::default()
         };
         assert!(overflow.validate().is_err());
+    }
+
+    #[test]
+    fn monotone_constraints_and_context_factor_validation() {
+        // TrainParams monotone_constraints validation
+        let mut p = TrainParams {
+            monotone_constraints: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(p.validate().is_err());
+        p.monotone_constraints = Some(vec![1, 2]);
+        assert!(p.validate().is_err());
+        p.monotone_constraints = Some(vec![-1, 0, 1]);
+        assert!(p.validate().is_ok());
+
+        // CombineConfig context_factor_ids helpers & projection
+        let base_cfg = CombineConfig::default();
+        assert!(!base_cfg.has_context_factors());
+        assert_eq!(base_cfg.projection().ts_norm_window, None);
+
+        let ctx_cfg = CombineConfig {
+            context_factor_ids: Some(vec![10, 20]),
+            ts_norm_window: Some(120),
+            ..Default::default()
+        };
+        assert!(ctx_cfg.has_context_factors());
+        assert_eq!(ctx_cfg.projection().ts_norm_window, Some(120));
+        assert!(ctx_cfg.validate().is_ok());
+
+        // Invalid context_factor_ids & ts_norm_window
+        for bad_ids in [
+            vec![],
+            (1..=33).collect::<Vec<_>>(),
+            vec![0],
+            vec![-5],
+            vec![7, 7],
+        ] {
+            let bad = CombineConfig {
+                context_factor_ids: Some(bad_ids),
+                ..Default::default()
+            };
+            assert!(bad.validate().is_err());
+        }
+        for bad_win in [9, 2501] {
+            let bad = CombineConfig {
+                context_factor_ids: Some(vec![1]),
+                ts_norm_window: Some(bad_win),
+                ..Default::default()
+            };
+            assert!(bad.validate().is_err());
+        }
     }
 }

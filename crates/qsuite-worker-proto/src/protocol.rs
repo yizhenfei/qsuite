@@ -732,6 +732,8 @@ pub struct RunCombineRequest {
     pub eval_template: EvalConfig,
     pub combine_config: qsuite_combine::CombineConfig,
     pub inputs: Vec<WireCombineInputFactor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_inputs: Vec<WireCombineInputFactor>,
 }
 pub type PrepareCombineRequest = RunCombineRequest;
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -754,6 +756,8 @@ pub struct RunCombineShardRequest {
     pub eval_template: EvalConfig,
     pub combine_config: qsuite_combine::CombineConfig,
     pub inputs: Vec<WireCombineInputFactor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_inputs: Vec<WireCombineInputFactor>,
     pub fold_start: usize,
     pub fold_end: usize,
     pub total_folds: usize,
@@ -767,6 +771,8 @@ pub struct RunCombineShardOutput {
     pub oos_row_end: usize,
     pub securities_count: usize,
     pub factors: Vec<qsuite_factor_types::combine::CombineFactorMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_factors: Vec<qsuite_factor_types::combine::CombineFactorMeta>,
     pub folds: Vec<qsuite_factor_types::combine::FoldSummary>,
     pub fold_summaries: Vec<qsuite_factor_types::combine::LgbmFoldMeta>,
     pub per_fold_gain: Vec<Vec<f64>>,
@@ -803,7 +809,11 @@ pub struct FinalizeCombineRequest {
     pub eval_template: EvalConfig,
     pub combine_config: qsuite_combine::CombineConfig,
     pub inputs: Vec<WireCombineInputFactor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_inputs: Vec<WireCombineInputFactor>,
     pub factors: Vec<qsuite_factor_types::combine::CombineFactorMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_factors: Vec<qsuite_factor_types::combine::CombineFactorMeta>,
     pub shards: Vec<WireCombineShardPart>,
     #[serde(skip)]
     pub blobs: Vec<u8>,
@@ -835,7 +845,11 @@ pub struct EvalCombineRequest {
     pub signal_ema_halflife: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winsor_clip_sigma: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_norm_window: Option<usize>,
     pub inputs: Vec<WireCombineInputFactor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_inputs: Vec<WireCombineInputFactor>,
     pub fold_count: Option<usize>,
     pub model_sha256: String,
     pub model_blob: BlobRef,
@@ -1560,6 +1574,10 @@ pub enum WireBacktestFactorSource {
         train_benchmark: SecurityId,
         train_min_list_days: i32,
         input_exprs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context_exprs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts_norm_window: Option<usize>,
         model_sha256: String,
         model_blob: BlobRef,
     },
@@ -1710,6 +1728,8 @@ fn signal_affinity_scope(
             train_benchmark,
             train_min_list_days,
             input_exprs,
+            context_exprs,
+            ts_norm_window,
             model_sha256,
             ..
         } => {
@@ -1751,6 +1771,14 @@ fn signal_affinity_scope(
             feed(&mut h, &train_min_list_days.to_le_bytes());
             for e in input_exprs {
                 feed(&mut h, e.as_bytes());
+            }
+            if !context_exprs.is_empty() {
+                feed(&mut h, b"context");
+                h.update((ts_norm_window.unwrap_or(0) as u64).to_le_bytes());
+                h.update((context_exprs.len() as u64).to_le_bytes());
+                for e in context_exprs {
+                    feed(&mut h, e.as_bytes());
+                }
             }
             feed(&mut h, model_sha256.as_bytes());
         }
@@ -1946,6 +1974,8 @@ impl RunBacktestRequest {
                 train_benchmark,
                 train_min_list_days,
                 input_exprs,
+                context_exprs,
+                ts_norm_window,
                 model_sha256,
                 model_blob: _,
             } => {
@@ -1980,6 +2010,14 @@ impl RunBacktestRequest {
                 h.update((input_exprs.len() as u64).to_le_bytes());
                 for expr in input_exprs {
                     feed(&mut h, expr.as_bytes());
+                }
+                if !context_exprs.is_empty() {
+                    feed(&mut h, b"context");
+                    h.update((ts_norm_window.unwrap_or(0) as u64).to_le_bytes());
+                    h.update((context_exprs.len() as u64).to_le_bytes());
+                    for expr in context_exprs {
+                        feed(&mut h, expr.as_bytes());
+                    }
                 }
                 feed(&mut h, model_sha256.as_bytes());
             }
@@ -2321,6 +2359,8 @@ fn gru_device_and_lightgbm_requirements() {
                     train_benchmark: eval.resolved_benchmark(),
                     train_min_list_days: 60,
                     input_exprs: vec![],
+                    context_exprs: vec![],
+                    ts_norm_window: None,
                     model_sha256: "0".repeat(64),
                     model_blob: BlobRef { offset: 0, len: 0 },
                 },
@@ -2483,11 +2523,35 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 60,
             input_exprs: vec!["[steps]\noutput = 'close'".into()],
+            context_exprs: vec![],
+            ts_norm_window: None,
             model_sha256: "0".repeat(64),
             model_blob: BlobRef { offset: 0, len: 0 },
         },
     });
     assert_ne!(with_expr_a.affinity_scope(), with_lgbm.affinity_scope());
+
+    let mut with_lgbm_ctx = with_lgbm.clone();
+    if let WireBacktestFactorSource::Combine {
+        context_exprs,
+        ts_norm_window,
+        ..
+    } = &mut with_lgbm_ctx.mounted_factors[1].source
+    {
+        *context_exprs = vec!["[steps]\noutput = 'ts_std(close, 5)'".into()];
+        *ts_norm_window = Some(60);
+    }
+    assert_ne!(with_lgbm.affinity_scope(), with_lgbm_ctx.affinity_scope());
+    let mut with_lgbm_ctx_win = with_lgbm_ctx.clone();
+    if let WireBacktestFactorSource::Combine { ts_norm_window, .. } =
+        &mut with_lgbm_ctx_win.mounted_factors[1].source
+    {
+        *ts_norm_window = Some(120);
+    }
+    assert_ne!(
+        with_lgbm_ctx.affinity_scope(),
+        with_lgbm_ctx_win.affinity_scope()
+    );
 }
 
 #[test]
@@ -2510,7 +2574,9 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
         sampling: None,
         signal_ema_halflife: None,
         winsor_clip_sigma: None,
+        ts_norm_window: None,
         inputs: vec![],
+        context_inputs: vec![],
         fold_count: None,
         model_sha256: lgbm_sha.clone(),
         model_blob: BlobRef { offset: 0, len: 0 },
@@ -2598,6 +2664,8 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                         train_benchmark: "000300.SH".parse().unwrap(),
                         train_min_list_days: 60,
                         input_exprs: vec!["[steps]\noutput='close'".into()],
+                        context_exprs: vec![],
+                        ts_norm_window: None,
                         model_sha256: lgbm_sha.clone(),
                         model_blob: b_lgbm,
                     },
@@ -2805,6 +2873,8 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
         train_benchmark: bench,
         train_min_list_days: 60,
         input_exprs: vec!["[steps]\noutput='close'".into()],
+        context_exprs: vec![],
+        ts_norm_window: None,
         model_sha256: "sha-1".into(),
         model_blob: BlobRef { offset: 0, len: 0 },
     };

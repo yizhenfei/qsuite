@@ -247,9 +247,10 @@ fn register(
         tx.execute(
             "INSERT INTO factor_combine_specs (
                 factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date,
-                train_end_date, combine_config_json, input_factors_json, model_blob_sha256,
-                folds_json, feature_importance_json, oos_predicted_cells,base_factor_id,factor_set_id
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                train_end_date, combine_config_json, input_factors_json, context_factors_json,
+                model_blob_sha256, folds_json, feature_importance_json, oos_predicted_cells,
+                base_factor_id, factor_set_id
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
                 id,
                 config.universe,
@@ -259,11 +260,13 @@ fn register(
                 config.end_date.to_string(),
                 serde_json::to_string(&report.combine_config)?,
                 serde_json::to_string(input.input_factors)?,
+                serde_json::to_string(input.context_factors)?,
                 input.model_blob_sha256,
                 serde_json::to_string(&report.folds)?,
                 serde_json::to_string(&report.feature_importance)?,
                 report.oos_predicted_cells,
-                input.base_factor_id,input.factor_set_id,
+                input.base_factor_id,
+                input.factor_set_id,
             ],
         )?;
         id
@@ -291,6 +294,8 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
     let base_factor_id = row.get("base_factor_id")?;
     let combine_config = serde_json::from_str(&row.get::<_, String>("combine_config_json")?)?;
     let input_factors: Vec<_> = serde_json::from_str(&row.get::<_, String>("input_factors_json")?)?;
+    let context_factors: Vec<_> =
+        serde_json::from_str(&row.get::<_, String>("context_factors_json")?)?;
     let combine_diff = if let Some(base) = base_factor_id {
         combine_diff(conn, base, &snapshot_names(&input_factors), &combine_config)?
     } else {
@@ -308,6 +313,7 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
         train_end_date: row.get("train_end_date")?,
         combine_config,
         input_factors,
+        context_factors,
         model_blob_sha256: row.get("model_blob_sha256")?,
         folds: serde_json::from_str(&row.get::<_, String>("folds_json")?)?,
         feature_importance: serde_json::from_str(
@@ -389,6 +395,26 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
         current
             .signal_ema_halflife
             .map_or_else(|| "关闭".into(), |h| h.to_string()),
+    );
+    compare(
+        "context_factor_ids",
+        "市场状态特征",
+        base.context_factor_ids
+            .as_ref()
+            .map_or_else(|| "关闭".into(), |ids| format!("{ids:?}")),
+        current
+            .context_factor_ids
+            .as_ref()
+            .map_or_else(|| "关闭".into(), |ids| format!("{ids:?}")),
+    );
+    compare(
+        "ts_norm_window",
+        "状态时序窗口",
+        base.ts_norm_window
+            .map_or_else(|| "默认".into(), |w| w.to_string()),
+        current
+            .ts_norm_window
+            .map_or_else(|| "默认".into(), |w| w.to_string()),
     );
     let pool = |c: &CombineConfig| {
         c.sampling().map_or_else(
@@ -521,6 +547,19 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
         change!(lgbm.bagging_fraction, "样本行采样");
         change!(lgbm.lambda_l1, "L1 正则系数");
         change!(lgbm.lambda_l2, "L2 正则系数");
+        compare(
+            "lgbm.monotone_constraints",
+            "特征单调约束",
+            base.lgbm
+                .monotone_constraints
+                .as_ref()
+                .map_or_else(|| "关闭".into(), |mc| format!("{mc:?}")),
+            current
+                .lgbm
+                .monotone_constraints
+                .as_ref()
+                .map_or_else(|| "关闭".into(), |mc| format!("{mc:?}")),
+        );
         change!(lgbm.seed, "随机种子");
     }
     changes
@@ -573,14 +612,40 @@ fn combine_diff(
 
 impl LgbmFactorSpec {
     pub fn warmup_days(&self) -> usize {
-        self.input_factors
+        let input_warmup = self
+            .input_factors
+            .iter()
+            .map(|f| f.warmup_days)
+            .max()
+            .unwrap_or(0);
+        if self.context_factors.is_empty() {
+            return input_warmup;
+        }
+        let ctx_lead = self
+            .combine_config
+            .resolved_context_ts_norm_window()
+            .saturating_sub(1);
+        let ctx_warmup = self
+            .context_factors
             .iter()
             .map(|f| f.warmup_days)
             .max()
             .unwrap_or(0)
+            .saturating_add(ctx_lead);
+        input_warmup.max(ctx_warmup)
     }
     pub fn checked_inputs(&self) -> Result<Vec<qsuite_factor::CheckedFactor>> {
         self.input_factors
+            .iter()
+            .map(|s| {
+                FactorSpec::parse_toml(&s.expr_toml)
+                    .and_then(|spec| check_factor(&spec))
+                    .map_err(FactorStoreError::Factor)
+            })
+            .collect()
+    }
+    pub fn checked_context_inputs(&self) -> Result<Vec<qsuite_factor::CheckedFactor>> {
+        self.context_factors
             .iter()
             .map(|s| {
                 FactorSpec::parse_toml(&s.expr_toml)
@@ -644,5 +709,74 @@ mod tests {
             .unwrap();
         assert_eq!(nn.before, "false");
         assert_eq!(nn.after, "true");
+    }
+
+    #[test]
+    fn lgbm_spec_warmup_checked_context_and_param_changes() {
+        use super::{LgbmFactorSpec, LgbmInputFactorSnapshot};
+        use qsuite_factor_types::combine::TrainParams;
+
+        let make_snap =
+            |id: i64, name: &str, expr: &str, warmup_days: usize| LgbmInputFactorSnapshot {
+                id: Some(id),
+                name: name.into(),
+                expr_hash: format!("hash_{id}"),
+                warmup_days,
+                expr_toml: expr.into(),
+            };
+        let input_a = make_snap(1, "fa", "[steps]\noutput = 'close / open - 1'", 5);
+        let ctx_a = make_snap(2, "ca", "[steps]\noutput = 'ts_std(close, 5)'", 10);
+
+        let mut spec = LgbmFactorSpec {
+            factor_set_id: None,
+            factor_set_name: None,
+            base_factor_id: None,
+            combine_diff: None,
+            train_universe: "all_stock".into(),
+            train_benchmark: "000300.SH".into(),
+            train_min_list_days: 60,
+            train_start_date: "2020-01-02".into(),
+            train_end_date: "2024-12-31".into(),
+            combine_config: CombineConfig::default(),
+            input_factors: vec![input_a],
+            context_factors: vec![],
+            model_blob_sha256: "0".repeat(64),
+            folds: vec![],
+            feature_importance: vec![],
+            oos_predicted_cells: 0,
+        };
+        assert_eq!(spec.warmup_days(), 5);
+        assert_eq!(spec.checked_inputs().unwrap().len(), 1);
+        assert!(spec.checked_context_inputs().unwrap().is_empty());
+
+        spec.context_factors = vec![ctx_a];
+        assert_eq!(spec.warmup_days(), 10 + 240 - 1);
+        spec.combine_config.ts_norm_window = Some(60);
+        assert_eq!(spec.warmup_days(), 10 + 60 - 1);
+        assert_eq!(spec.checked_context_inputs().unwrap().len(), 1);
+
+        let base = CombineConfig::default();
+        let current = CombineConfig {
+            context_factor_ids: Some(vec![2]),
+            ts_norm_window: Some(60),
+            lgbm: TrainParams {
+                monotone_constraints: Some(vec![1]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let changes = param_changes(&base, &current);
+        let find = |path: &str| {
+            changes
+                .iter()
+                .find(|c| c.field == path)
+                .unwrap_or_else(|| panic!("missing diff for {path}: {changes:?}"))
+        };
+        assert_eq!(find("context_factor_ids").before, "关闭");
+        assert_eq!(find("context_factor_ids").after, "[2]");
+        assert_eq!(find("ts_norm_window").before, "默认");
+        assert_eq!(find("ts_norm_window").after, "60");
+        assert_eq!(find("lgbm.monotone_constraints").before, "关闭");
+        assert_eq!(find("lgbm.monotone_constraints").after, "[1]");
     }
 }

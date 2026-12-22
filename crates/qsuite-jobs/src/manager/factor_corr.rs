@@ -328,6 +328,8 @@ fn rebase_source_blobs(
                 train_benchmark,
                 train_min_list_days,
                 input_exprs,
+                context_exprs,
+                ts_norm_window,
                 model_sha256,
                 model_blob,
             } => {
@@ -351,6 +353,8 @@ fn rebase_source_blobs(
                     train_benchmark: *train_benchmark,
                     train_min_list_days: *train_min_list_days,
                     input_exprs: input_exprs.clone(),
+                    context_exprs: context_exprs.clone(),
+                    ts_norm_window: *ts_norm_window,
                     model_sha256: model_sha256.clone(),
                     model_blob: new_ref,
                 }

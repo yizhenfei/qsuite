@@ -8,9 +8,7 @@ use qsuite_backtest::{
     BacktestConfig, BacktestEngine, BacktestError, DailyFactorTable, DividendTaxMode,
     MarketSnapshotBase, MarketView, StampDutyMode,
 };
-use qsuite_combine::{
-    CombineError, compute_factor_signals_cancellable, predict_on_view_with_progress,
-};
+use qsuite_combine::{CombineError, compute_factor_signals_cancellable};
 use qsuite_core::TradeDate;
 use qsuite_data_engine::DataRequest;
 use qsuite_factor_types::backtest::{
@@ -404,6 +402,8 @@ impl KernelSession<'_> {
                         train_benchmark,
                         train_min_list_days,
                         input_exprs,
+                        context_exprs,
+                        ts_norm_window,
                         model_sha256,
                         model_blob,
                     } => {
@@ -417,17 +417,28 @@ impl KernelSession<'_> {
                             .iter()
                             .map(check_factor)
                             .collect::<Result<Vec<_>, _>>()?;
-                        let (sig_start, sig_end) =
-                            if checked.iter().all(CheckedFactor::is_start_date_invariant) {
-                                align_calendar_month_window(
-                                    cal_dates,
-                                    eval_first,
-                                    eval_last,
-                                    latest_trade_date,
-                                )
-                            } else {
-                                (start, end)
-                            };
+                        let context_specs = context_exprs
+                            .iter()
+                            .map(|s| FactorSpec::parse_toml(s))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let context_checked = context_specs
+                            .iter()
+                            .map(check_factor)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let (sig_start, sig_end) = if checked
+                            .iter()
+                            .chain(&context_checked)
+                            .all(CheckedFactor::is_start_date_invariant)
+                        {
+                            align_calendar_month_window(
+                                cal_dates,
+                                eval_first,
+                                eval_last,
+                                latest_trade_date,
+                            )
+                        } else {
+                            (start, end)
+                        };
                         let aligned_days =
                             calendar_days_in(cal_dates, sig_start, sig_end).max(1) as u64;
                         let reserve_bytes = estimate_factor_signal_bytes(
@@ -441,6 +452,8 @@ impl KernelSession<'_> {
                                 train_benchmark,
                                 train_min_list_days,
                                 input_exprs: Vec::new(),
+                                context_exprs: context_exprs.clone(),
+                                ts_norm_window,
                                 model_sha256: String::new(),
                                 model_blob,
                             },
@@ -461,6 +474,9 @@ impl KernelSession<'_> {
                             train_min_list_days,
                             &checked,
                             &input_exprs,
+                            &context_checked,
+                            &context_exprs,
+                            ts_norm_window,
                             &model_sha256,
                         );
                         let mut last_hb: Option<Instant> = None;
@@ -488,8 +504,17 @@ impl KernelSession<'_> {
                                         model_bytes,
                                     )
                                     .map_err(|e| ProtoError::Parse(e.to_string()))?;
-                                let warmup =
-                                    checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
+                                let warmup = qsuite_combine::combine_inference_warmup(
+                                    &checked,
+                                    &context_checked,
+                                    ts_norm_window,
+                                );
+                                let mut fields = qsuite_combine::combine_fields(&checked);
+                                for c in &context_checked {
+                                    for &f in FieldSet::from_checked(c).iter() {
+                                        fields.insert(f);
+                                    }
+                                }
                                 let earliest =
                                     fold_models.iter().map(|m| m.pred_start).min().unwrap();
                                 let extend_for_ema =
@@ -502,7 +527,7 @@ impl KernelSession<'_> {
                                     universe: train_universe,
                                     benchmark: Some(train_benchmark),
                                     min_list_days: train_min_list_days,
-                                    fields: qsuite_combine::combine_fields(&checked),
+                                    fields,
                                     sim_context: None,
                                 })?;
                                 let target_first = if extend_for_ema {
@@ -518,22 +543,25 @@ impl KernelSession<'_> {
                                     || self.pool.num_threads(),
                                     ExternalThreadLease::threads,
                                 );
-                                let mut rows = predict_on_view_with_progress(
-                                    view,
-                                    qsuite_combine::Projection {
-                                        preprocess,
-                                        sampling,
-                                        signal_ema_halflife,
-                                        winsor_clip_sigma,
-                                    },
-                                    &checked,
-                                    &fold_models,
-                                    library.as_deref(),
-                                    Some(threads),
-                                    || stop.load(Ordering::Acquire),
-                                    Some(&mut fold_cb),
-                                )
-                                .map_err(map_combine_error)?;
+                                let mut rows =
+                                    qsuite_combine::predict_on_view_with_context_progress(
+                                        view,
+                                        qsuite_combine::Projection {
+                                            preprocess,
+                                            sampling,
+                                            signal_ema_halflife,
+                                            winsor_clip_sigma,
+                                            ts_norm_window,
+                                        },
+                                        &checked,
+                                        &context_checked,
+                                        &fold_models,
+                                        library.as_deref(),
+                                        Some(threads),
+                                        || stop.load(Ordering::Acquire),
+                                        Some(&mut fold_cb),
+                                    )
+                                    .map_err(map_combine_error)?;
                                 if let Some(first_date) = target_first {
                                     rows.retain(|&date, _| date >= first_date);
                                 }

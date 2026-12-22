@@ -35,7 +35,7 @@ pub(crate) fn ties(days: &[Observation<'_>]) -> f64 {
     total / eligible.len().clamp(1, 64) as f64
 }
 
-fn autocorrelation(days: &[Observation<'_>]) -> Option<f64> {
+pub(crate) fn autocorrelation(days: &[Observation<'_>]) -> Option<f64> {
     let pairs: Vec<_> = days
         .windows(2)
         .filter(|pair| pair.iter().all(|o| o.members.len() >= 5))

@@ -423,6 +423,7 @@ async fn typed_errors_and_lightgbm_filter() {
         eval_template: qsuite_eval::EvalConfig::new(start),
         combine_config: Default::default(),
         inputs: vec![],
+        context_inputs: vec![],
     });
     assert!(matches!(
         backend.compute(req, None).await,
@@ -1983,6 +1984,7 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
         eval_template: gru_eval,
         combine_config: Default::default(),
         inputs: vec![],
+        context_inputs: vec![],
     });
     let comb_in = Arc::new(Input::new(comb_req, None).unwrap());
     assert!(comb_in.work_units > 1);
@@ -3800,6 +3802,7 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
                         expr_toml: "[steps]\noutput = 'open'".into(),
                     },
                 ],
+                context_inputs: vec![],
                 fold_start: idx * 4,
                 fold_end: (idx + 1) * 4,
                 total_folds: 12,
@@ -3880,6 +3883,7 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         eval_template: EvalConfig::new(day),
         combine_config: linear_cfg,
         inputs: vec![],
+        context_inputs: vec![],
     });
     let req_lgbm = ComputeRequest::RunCombine(RunCombineRequest {
         segment_start: day,
@@ -3887,6 +3891,7 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         eval_template: EvalConfig::new(day),
         combine_config: lgbm_cfg,
         inputs: vec![],
+        context_inputs: vec![],
     });
     assert!(!req_linear.requires_lightgbm());
     assert!(req_lgbm.requires_lightgbm());
@@ -3904,7 +3909,9 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         sampling: None,
         signal_ema_halflife: None,
         winsor_clip_sigma: None,
+        ts_norm_window: None,
         inputs: vec![],
+        context_inputs: vec![],
         fold_count: Some(4),
         model_sha256: "0".repeat(64),
         model_blob: BlobRef { offset: 0, len: 0 },

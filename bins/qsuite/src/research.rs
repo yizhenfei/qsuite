@@ -2092,4 +2092,56 @@ mod tests {
         assert!(load_json_file(&huge).is_err());
         assert!(parse_json_arg("{nope").is_err());
     }
+
+    #[test]
+    fn combine_run_flattens_context_fields_and_factor_set_spec_preserves_pit_and_cost() {
+        let cli = Cli::try_parse_from([
+            "qsuite",
+            "combine",
+            "run",
+            "--factor-set",
+            "7",
+            "--overrides",
+            r#"{"context_factor_ids":[11,12],"ts_norm_window":120,"lgbm":{"monotone_constraints":[1,-1]}}"#,
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Combine(Combine::Run {
+                factor_set,
+                overrides,
+                ..
+            }) => {
+                assert_eq!(factor_set, 7);
+                let overrides: Value = serde_json::from_str(&overrides).unwrap();
+                assert_eq!(overrides["context_factor_ids"], json!([11, 12]));
+                assert_eq!(overrides["ts_norm_window"], json!(120));
+                assert_eq!(overrides["lgbm"]["monotone_constraints"], json!([1, -1]));
+            }
+            _ => panic!("expected combine run command"),
+        }
+        let spec_json = r#"{"eval_start":"2018-01-02","eval_end":"2020-12-31","round_trip_cost_bps":35.0,"min_net_top5_excess_10d":0.05,"priority":"net_top5_excess_10d"}"#;
+        let cli_fs = Cli::try_parse_from([
+            "qsuite",
+            "factor-set",
+            "create",
+            "--name",
+            "pit-set",
+            "--spec",
+            spec_json,
+        ])
+        .unwrap();
+        match cli_fs.command {
+            Command::FactorSet(FactorSet::Create { name, spec, .. }) => {
+                assert_eq!(name, "pit-set");
+                let parsed: Value =
+                    serde_json::from_str(&spec.expect("spec must be parsed")).unwrap();
+                assert_eq!(parsed["eval_start"], "2018-01-02");
+                assert_eq!(parsed["eval_end"], "2020-12-31");
+                assert_eq!(parsed["round_trip_cost_bps"], 35.0);
+                assert_eq!(parsed["min_net_top5_excess_10d"], 0.05);
+                assert_eq!(parsed["priority"], "net_top5_excess_10d");
+            }
+            _ => panic!("expected factor-set create command"),
+        }
+    }
 }

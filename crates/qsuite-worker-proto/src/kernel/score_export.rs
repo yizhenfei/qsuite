@@ -8,7 +8,7 @@ use parquet::{
     file::properties::WriterProperties,
 };
 use qsuite_backtest::DailyFactorTable;
-use qsuite_combine::{compute_factor_signals_cancellable, predict_on_view_with_progress};
+use qsuite_combine::compute_factor_signals_cancellable;
 use qsuite_core::TradeDate;
 use qsuite_data_engine::DataRequest;
 use qsuite_gru::{GruError, gru_inference_warmup};
@@ -298,6 +298,8 @@ impl KernelSession<'_> {
                 train_benchmark,
                 train_min_list_days,
                 input_exprs,
+                context_exprs,
+                ts_norm_window,
                 model_sha256,
                 model_blob,
             } => {
@@ -308,6 +310,14 @@ impl KernelSession<'_> {
                     .map(|s| FactorSpec::parse_toml(s))
                     .collect::<Result<Vec<_>, _>>()?;
                 let checked = specs
+                    .iter()
+                    .map(check_factor)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let context_specs = context_exprs
+                    .iter()
+                    .map(|s| FactorSpec::parse_toml(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let context_checked = context_specs
                     .iter()
                     .map(check_factor)
                     .collect::<Result<Vec<_>, _>>()?;
@@ -325,6 +335,9 @@ impl KernelSession<'_> {
                     train_min_list_days,
                     &checked,
                     &input_exprs,
+                    &context_checked,
+                    &context_exprs,
+                    ts_norm_window,
                     &model_sha256,
                 );
                 signal_cache.get_or_load(key, admission.as_deref(), stop, || {
@@ -336,7 +349,17 @@ impl KernelSession<'_> {
                     let fold_models =
                         qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
                             .map_err(|e| ProtoError::Parse(e.to_string()))?;
-                    let warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
+                    let warmup = qsuite_combine::combine_inference_warmup(
+                        &checked,
+                        &context_checked,
+                        ts_norm_window,
+                    );
+                    let mut fields = qsuite_combine::combine_fields(&checked);
+                    for c in &context_checked {
+                        for &f in FieldSet::from_checked(c).iter() {
+                            fields.insert(f);
+                        }
+                    }
                     let earliest = fold_models
                         .iter()
                         .map(|m| m.pred_start)
@@ -351,7 +374,7 @@ impl KernelSession<'_> {
                         universe: train_universe,
                         benchmark: Some(train_benchmark),
                         min_list_days: train_min_list_days,
-                        fields: qsuite_combine::combine_fields(&checked),
+                        fields,
                         sim_context: None,
                     })?;
                     let target_first = if extend_for_ema {
@@ -366,15 +389,17 @@ impl KernelSession<'_> {
                     let threads = lease
                         .as_ref()
                         .map_or_else(|| self.pool.num_threads(), ExternalThreadLease::threads);
-                    let mut rows = predict_on_view_with_progress(
+                    let mut rows = qsuite_combine::predict_on_view_with_context_progress(
                         view,
                         qsuite_combine::Projection {
                             preprocess,
                             sampling,
                             signal_ema_halflife,
                             winsor_clip_sigma,
+                            ts_norm_window,
                         },
                         &checked,
+                        &context_checked,
                         &fold_models,
                         library,
                         Some(threads),
@@ -617,5 +642,377 @@ mod tests {
             assert_eq!(parts[3].parse::<u32>().unwrap(), row.rank);
             assert_eq!(parts[4].parse::<u32>().unwrap(), row.valid_count);
         }
+    }
+
+    #[test]
+    fn wire_combine_context_parity_across_run_eval_and_export_scores() {
+        use qsuite_core::{
+            Board, CALENDAR_START_DATE, DailyBar, Decimal, IndexConstituent, IndexDailyBar,
+            RiskStatus, SecurityInfo, TradeStatus, TradingCalendar,
+        };
+        use qsuite_eval::UniverseSpec;
+        use qsuite_factor_types::combine::{CombineConfig, CombineModelKind, FeaturePreprocess};
+        use qsuite_store::DataStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::new(dir.path());
+        let first = CALENDAR_START_DATE.days_since_epoch();
+        let days = 120i32;
+        let width = 10u32;
+        let dates: Vec<TradeDate> = (0..days)
+            .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
+            .collect();
+        let index = "000300.SH".parse().unwrap();
+        let mut securities = vec![SecurityInfo::index(index, "Benchmark", dates[0], None).unwrap()];
+        let index_bars: Vec<_> = dates
+            .iter()
+            .enumerate()
+            .map(|(row, &date)| {
+                let p = Decimal::from(1000 + row as i32);
+                IndexDailyBar::new(index, date, p, p, p, p, p, 100, p).unwrap()
+            })
+            .collect();
+        let mut bars = std::collections::BTreeMap::<_, Vec<_>>::new();
+        let mut members = Vec::new();
+        for col in 0..width {
+            let id = format!("6000{col:02}.SH").parse().unwrap();
+            securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
+            members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+            for (row, &date) in dates.iter().enumerate() {
+                let open = 100 + col * 6 + row as u32 * (col + 1);
+                let close = open + col % 3;
+                bars.entry(date.year()).or_default().push(DailyBar {
+                    security_id: id,
+                    trade_date: date,
+                    open: open.into(),
+                    high: close.into(),
+                    low: open.into(),
+                    close: close.into(),
+                    pre_close: open.into(),
+                    volume: 100,
+                    amount: ((open + close) * 50).into(),
+                    has_price_limit: false,
+                    limit_up: Decimal::ZERO,
+                    limit_down: Decimal::ZERO,
+                    trade_status: TradeStatus::Trading,
+                    risk_status: RiskStatus::Normal,
+                });
+            }
+        }
+        store
+            .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+            .unwrap();
+        securities.sort_by_key(|s| s.security_id);
+        store.publish_security_info(&securities).unwrap();
+        store.publish_index_tables(&index_bars, &members).unwrap();
+        store.publish_market_tables(&[], &bars, true).unwrap();
+
+        let eval = EvalConfig {
+            start: dates[70],
+            end: Some(dates[115]),
+            universe: UniverseSpec::AllStock,
+            benchmark: Some(index),
+            neutralize: Some(qsuite_eval::NeutralizeMode::None),
+            ..EvalConfig::new(dates[70])
+        };
+        let mut cfg = CombineConfig {
+            train_window: 24,
+            valid_window: 8,
+            retrain_every: 4,
+            label_horizon: 1,
+            embargo_days: Some(2),
+            ts_norm_window: Some(12),
+            preprocess: FeaturePreprocess::CsRank,
+            ..Default::default()
+        };
+        cfg.lgbm.num_boost_round = 4;
+        cfg.lgbm.early_stopping_rounds = 2;
+
+        let input_exprs = vec![
+            "[steps]\noutput = 'close / open - 1'".to_owned(),
+            "[steps]\noutput = 'ts_sma(close, 3, 2) / close - 1'".to_owned(),
+        ];
+        let context_exprs = vec!["[steps]\noutput = 'ts_std(close, 3)'".to_owned()];
+        let inputs: Vec<WireCombineInputFactor> = input_exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| WireCombineInputFactor {
+                id: Some(i as i64 + 1),
+                name: format!("f{i}"),
+                expr_toml: e.clone(),
+            })
+            .collect();
+        let context_inputs: Vec<WireCombineInputFactor> = context_exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| WireCombineInputFactor {
+                id: Some(100 + i as i64),
+                name: format!("ctx{i}"),
+                expr_toml: e.clone(),
+            })
+            .collect();
+
+        let engine = DataEngine::new(store);
+        let manifest_id = engine.verify_pinned_manifest().unwrap();
+        let mut engine = engine;
+        let pool = ComputePool::new(2);
+        let stop = AtomicBool::new(false);
+        let mut run_out = None;
+        let mut eval_out = None;
+        KernelSession::with_local_cache(&mut engine, &pool, |backend| {
+            let run_req = ComputeRequest::RunCombine(RunCombineRequest {
+                segment_start: eval.start,
+                segment_end: eval.end,
+                eval_template: eval.clone(),
+                combine_config: cfg.clone(),
+                inputs: inputs.clone(),
+                context_inputs: context_inputs.clone(),
+            });
+            let ComputeResponse::CombineCompleted(ran) =
+                backend.execute_request(run_req, &stop).unwrap()
+            else {
+                panic!("expected CombineCompleted");
+            };
+
+            let eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+                segment_start: eval.start,
+                segment_end: eval.end,
+                eval_template: eval.clone(),
+                factor_expr_hash: ran.report.combo_hash.clone(),
+                model_kind: CombineModelKind::Lgbm,
+                preprocess: cfg.preprocess,
+                sampling: cfg.sampling(),
+                signal_ema_halflife: cfg.signal_ema_halflife,
+                winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+                ts_norm_window: cfg.ts_norm_window,
+                inputs: inputs.clone(),
+                context_inputs: context_inputs.clone(),
+                fold_count: Some(ran.report.folds.len()),
+                model_sha256: ran.model_sha256.clone(),
+                model_blob: ran.model_blob,
+                blobs: ran.blobs.clone(),
+            });
+            let ComputeResponse::CombineEvaluated(ev) =
+                backend.execute_request(eval_req, &stop).unwrap()
+            else {
+                panic!("expected CombineEvaluated");
+            };
+
+            // Also cover RunCombineShard + FinalizeCombine with context_inputs and EMA EvalCombine.
+            let shard_req = ComputeRequest::RunCombineShard(RunCombineShardRequest {
+                segment_start: eval.start,
+                segment_end: eval.end,
+                eval_template: eval.clone(),
+                combine_config: cfg.clone(),
+                inputs: inputs.clone(),
+                context_inputs: context_inputs.clone(),
+                fold_start: 0,
+                fold_end: ran.report.folds.len(),
+                total_folds: ran.report.folds.len(),
+            });
+            let ComputeResponse::CombineShardCompleted(shard_out) =
+                backend.execute_request(shard_req, &stop).unwrap()
+            else {
+                panic!("expected CombineShardCompleted");
+            };
+            let shard_out = *shard_out;
+            let finalize_req = ComputeRequest::FinalizeCombine(FinalizeCombineRequest {
+                segment_start: eval.start,
+                segment_end: eval.end,
+                eval_template: eval.clone(),
+                combine_config: cfg.clone(),
+                inputs: inputs.clone(),
+                context_inputs: context_inputs.clone(),
+                factors: shard_out.factors.clone(),
+                context_factors: shard_out.context_factors.clone(),
+                shards: vec![WireCombineShardPart {
+                    fold_start: shard_out.fold_start,
+                    fold_end: shard_out.fold_end,
+                    oos_row_start: shard_out.oos_row_start,
+                    oos_row_end: shard_out.oos_row_end,
+                    securities_count: shard_out.securities_count,
+                    folds: shard_out.folds,
+                    fold_summaries: shard_out.fold_summaries,
+                    per_fold_gain: shard_out.per_fold_gain,
+                    per_fold_split: shard_out.per_fold_split,
+                    model_sha256: shard_out.model_sha256,
+                    model_blob: shard_out.model_blob,
+                    signal_sha256: shard_out.signal_sha256,
+                    signal_blob: shard_out.signal_blob,
+                }],
+                blobs: shard_out.blobs,
+            });
+            let ComputeResponse::CombineCompleted(finalized) =
+                backend.execute_request(finalize_req, &stop).unwrap()
+            else {
+                panic!("expected CombineCompleted from FinalizeCombine");
+            };
+            assert_eq!(
+                serde_json::to_vec(&ran.report.eval.daily).unwrap(),
+                serde_json::to_vec(&finalized.report.eval.daily).unwrap(),
+                "RunCombine vs FinalizeCombine daily mismatch"
+            );
+
+            let mut later_eval = eval.clone();
+            later_eval.start = dates[85];
+            let ema_eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+                segment_start: later_eval.start,
+                segment_end: later_eval.end,
+                eval_template: later_eval,
+                factor_expr_hash: ran.report.combo_hash.clone(),
+                model_kind: CombineModelKind::Lgbm,
+                preprocess: cfg.preprocess,
+                sampling: cfg.sampling(),
+                signal_ema_halflife: Some(3.0),
+                winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+                ts_norm_window: cfg.ts_norm_window,
+                inputs: inputs.clone(),
+                context_inputs: context_inputs.clone(),
+                fold_count: Some(ran.report.folds.len()),
+                model_sha256: ran.model_sha256.clone(),
+                model_blob: ran.model_blob,
+                blobs: ran.blobs.clone(),
+            });
+            let ComputeResponse::CombineEvaluated(ema_ev) =
+                backend.execute_request(ema_eval_req, &stop).unwrap()
+            else {
+                panic!("expected CombineEvaluated with EMA");
+            };
+            assert!(!ema_ev.report.daily.is_empty());
+
+            run_out = Some(*ran);
+            eval_out = Some(*ev);
+        });
+
+        let ran = run_out.unwrap();
+        let ev = eval_out.unwrap();
+        let export_req = ExportFactorScoresRequest {
+            blobs: ran.blobs.clone(),
+            market_manifest: manifest_id.as_str().to_owned(),
+            window_start: eval.start,
+            window_end: eval.end.unwrap(),
+            export_start: eval.start,
+            export_end: eval.end.unwrap(),
+            study_universe: eval.universe.clone(),
+            study_benchmark: eval.benchmark,
+            study_min_list_days: eval.min_list_days,
+            source: WireBacktestFactorSource::Combine {
+                model_kind: CombineModelKind::Lgbm,
+                preprocess: cfg.preprocess,
+                sampling: cfg.sampling(),
+                signal_ema_halflife: cfg.signal_ema_halflife,
+                winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+                train_universe: eval.universe.clone(),
+                train_benchmark: eval.resolved_benchmark(),
+                train_min_list_days: eval.min_list_days,
+                input_exprs: input_exprs.clone(),
+                context_exprs: context_exprs.clone(),
+                ts_norm_window: cfg.ts_norm_window,
+                model_sha256: ran.model_sha256.clone(),
+                model_blob: ran.model_blob,
+            },
+            top_k: 50,
+            bottom_k: 50,
+            format: ExportScoreFormat::Csv,
+        };
+        let panel_cache = DedupPanelCache::new(0);
+        let stash = EphemeralPanelStash::default();
+        let curation = CurationRepCache::default();
+        let signal_cache = Arc::new(BacktestSignalCache::new());
+        let mut session = KernelSession {
+            lgbm_library_path: None,
+            crypto_store: None,
+            data: &mut engine,
+            pool: &pool,
+            broker: None,
+            panel_cache: &panel_cache,
+            stash: &stash,
+            curation: &curation,
+            scratch: None,
+            combine_memory_limit_bytes: None,
+            gru_memory_limit_bytes: None,
+        };
+        let ComputeResponse::FactorScoresExported(exp) = session
+            .export_factor_scores(export_req, &stop, None, &signal_cache, None, 10, || {})
+            .unwrap()
+        else {
+            panic!("expected FactorScoresExported");
+        };
+        let exp = *exp;
+        assert_eq!(
+            serde_json::to_vec(&ran.report.eval.daily).unwrap(),
+            serde_json::to_vec(&ev.report.daily).unwrap(),
+            "RunCombine vs EvalCombine daily mismatch"
+        );
+
+        // Compare exported CSV daily scores bit-for-bit against predict_on_view_with_context_runtime.
+        let checked: Vec<_> = input_exprs
+            .iter()
+            .map(|e| check_factor(&FactorSpec::parse_toml(e).unwrap()).unwrap())
+            .collect();
+        let context_checked: Vec<_> = context_exprs
+            .iter()
+            .map(|e| check_factor(&FactorSpec::parse_toml(e).unwrap()).unwrap())
+            .collect();
+        let fold_models =
+            qsuite_factor_types::combine::decode_fold_models_blob(&ran.blobs).unwrap();
+        let warmup = qsuite_combine::combine_inference_warmup(
+            &checked,
+            &context_checked,
+            cfg.ts_norm_window,
+        );
+        let mut fields = qsuite_combine::combine_fields(&checked);
+        for c in &context_checked {
+            for &f in FieldSet::from_checked(c).iter() {
+                fields.insert(f);
+            }
+        }
+        let view = engine
+            .prepare(&DataRequest {
+                eval_start: eval.start,
+                eval_end: eval.end,
+                warmup_days: warmup,
+                universe: eval.universe.clone(),
+                benchmark: Some(eval.resolved_benchmark()),
+                min_list_days: eval.min_list_days,
+                fields,
+                sim_context: None,
+            })
+            .unwrap();
+        let direct = qsuite_combine::predict_on_view_with_context_runtime(
+            view,
+            cfg.projection(),
+            &checked,
+            &context_checked,
+            &fold_models,
+            None,
+            Some(2),
+            || false,
+        )
+        .unwrap();
+        let direct_map: std::collections::BTreeMap<(String, String), u64> = direct
+            .into_iter()
+            .filter(|(td, _)| *td >= eval.start && *td <= eval.end.unwrap())
+            .flat_map(|(td, rows)| {
+                let d_str = td.to_string();
+                rows.into_iter()
+                    .filter(|&(_, val)| val.is_finite())
+                    .map(move |(sym, val)| ((d_str.clone(), sym.to_string()), val.to_bits()))
+            })
+            .collect();
+        let csv_text = String::from_utf8(exp.payload).unwrap();
+        let mut seen = 0usize;
+        for line in csv_text.lines().skip(1) {
+            let parts: Vec<&str> = line.split(',').collect();
+            let parsed: f64 = parts[2].parse().unwrap();
+            let expected = direct_map
+                .get(&(parts[0].to_owned(), parts[1].to_owned()))
+                .copied()
+                .expect("exported key must exist in direct prediction");
+            assert_eq!(parsed.to_bits(), expected, "mismatch at {line}");
+            seen += 1;
+        }
+        assert!(seen > 0);
+        assert_eq!(seen, direct_map.len());
     }
 }

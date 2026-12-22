@@ -243,6 +243,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "factor_is_composite",
         sql: include_str!("schema_v28.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 29,
+        name: "pit_factor_sets_and_combine_context",
+        sql: include_str!("schema_v29.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {

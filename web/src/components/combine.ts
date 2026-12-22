@@ -67,6 +67,7 @@ export function toggleId(ids: Set<number>, id: number) {
 export const priorities = {
   fitness: '按 Fitness 优先', ir: '按单因子 IR 优先',
   abs_rank_ic_ir: '按 |RankIC IR| 优先', low_turnover: '按低双边换手优先',
+  net_top5_excess_5d: '按 5 日多头扣费净超额优先', net_top5_excess_10d: '按 10 日多头扣费净超额优先',
 };
 
 export function formatFactorSetLineage(set: StudyFactorSetRecord): string {

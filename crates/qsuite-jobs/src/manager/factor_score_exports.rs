@@ -178,6 +178,8 @@ pub(super) fn build_wire_source_with_index(
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
             let model_blob = attach_dedup_blob(blobs, blob_index, &model_sha256, &blob)
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
+            let ts_norm_window = (!spec.context_factors.is_empty())
+                .then(|| spec.combine_config.resolved_context_ts_norm_window());
             Ok(WireBacktestFactorSource::Combine {
                 model_kind: spec.combine_config.model_kind(),
                 preprocess: spec.combine_config.effective_preprocess(),
@@ -198,6 +200,12 @@ pub(super) fn build_wire_source_with_index(
                     .into_iter()
                     .map(|i| i.expr_toml)
                     .collect(),
+                context_exprs: spec
+                    .context_factors
+                    .into_iter()
+                    .map(|i| i.expr_toml)
+                    .collect(),
+                ts_norm_window,
                 model_sha256,
                 model_blob,
             })

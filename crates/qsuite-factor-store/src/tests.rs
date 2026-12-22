@@ -1608,6 +1608,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
                 warmup_days: 5,
             },
         ],
+        context_factors: vec![],
         combine_config: CombineConfig {
             train_window: 20,
             ..Default::default()
@@ -1645,6 +1646,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
             split_share: 1.0,
             mean_coef: None,
             coef_std: None,
+            is_context: false,
         }],
         fold_models: Vec::new(),
         oos_predicted_cells: 7,
@@ -1676,6 +1678,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
         parent_ids,
         train_min_list_days: 30,
         input_factors: &snapshots,
+        context_factors: &[],
         model_blob_sha256: &model_sha,
         report,
     };
@@ -2911,6 +2914,7 @@ fn segment_visibility_and_production_locks() {
     let mut combo = qsuite_factor_types::combine::CombineReport {
         combo_hash: "combo".into(),
         factors: vec![],
+        context_factors: vec![],
         combine_config: Default::default(),
         eval: later.clone(),
         folds: vec![],
@@ -2931,6 +2935,7 @@ fn segment_visibility_and_production_locks() {
                 parent_ids: &parents,
                 train_min_list_days: 60,
                 input_factors: &[],
+                context_factors: &[],
                 model_blob_sha256: &"b".repeat(64),
                 report: &combo,
             },
@@ -4541,7 +4546,7 @@ fn queued_factor_set_blocks_consumers_and_late_commits() {
         Err(FactorStoreError::Conflict(_))
     ));
     assert!(
-        !s.complete_factor_set_build(task, 0, queued.study_id, 1, id, &[(a, 0)])
+        !s.complete_factor_set_build(task, 0, queued.study_id, 1, id, &[(a, 0)], None)
             .unwrap()
     );
 }
@@ -7821,7 +7826,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
 
 #[test]
 fn v27_experiment_assets_tags_archive_and_validate_link() {
-    assert_eq!(CURRENT_DB_VERSION, 28);
+    assert_eq!(CURRENT_DB_VERSION, 29);
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
@@ -7968,4 +7973,648 @@ fn v27_experiment_assets_tags_archive_and_validate_link() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn combine_run_validates_monotone_constraints_and_context_factors() {
+    use qsuite_factor_types::combine::{CombineConfig, LinearTrainParams, TrainParams};
+    let f = Fixture::empty();
+    let s = &f.store;
+    let segments = [StudySegmentInput {
+        name: "seg1".into(),
+        start_date: "2020-01-02".into(),
+        end_date: Some("2025-12-31".into()),
+    }];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+    ];
+    let mut input = study_input("combine-val", &segments, &phases);
+    input.min_list_days = 0;
+    input.neutralize = "none";
+    let study = s.create_study(input).unwrap();
+    let create_in = |name: &str, expr: &str| {
+        let rec = s
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    expr_toml: expr,
+                    name: Some(name),
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                    is_composite: false,
+                },
+            )
+            .unwrap();
+        let rep = report(&rec, "000300.SH");
+        s.save_factor_eval_in_study(study.id, Some(1), &rec.id.to_string(), &rep)
+            .unwrap();
+        rec
+    };
+    let a = create_in("fa", "[steps]\noutput = 'close'");
+    let b = create_in("fb", "[steps]\noutput = 'open'");
+    let c = create_in("fc", "[steps]\noutput = 'high'");
+    let make_run = |ids: Option<Vec<i64>>, cfg: CombineConfig| {
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: None,
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: ids,
+                combine_config: cfg,
+                tags: vec![],
+            },
+        )
+    };
+    // Invalid length rejected.
+    let bad_len = CombineConfig {
+        lgbm: TrainParams {
+            monotone_constraints: Some(vec![1]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        make_run(Some(vec![a.id, b.id]), bad_len),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    // Invalid value rejected.
+    let bad_val = CombineConfig {
+        lgbm: TrainParams {
+            monotone_constraints: Some(vec![2, 0]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        make_run(Some(vec![a.id, b.id]), bad_val),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    // Linear model rejects context_factor_ids and monotone_constraints.
+    let mut lin_ctx = CombineConfig {
+        linear: Some(LinearTrainParams::default()),
+        context_factor_ids: Some(vec![c.id]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        make_run(Some(vec![a.id, b.id]), lin_ctx.clone()),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    lin_ctx.context_factor_ids = None;
+    lin_ctx.lgbm.monotone_constraints = Some(vec![1, -1]);
+    assert!(matches!(
+        make_run(Some(vec![a.id, b.id]), lin_ctx),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    // Missing context factor rejected.
+    let bad_ctx = CombineConfig {
+        context_factor_ids: Some(vec![999_999]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        make_run(Some(vec![a.id, b.id]), bad_ctx),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    // Duplicate explicit input_factor_ids rejected when monotone_constraints is set.
+    let dup_mc = CombineConfig {
+        lgbm: TrainParams {
+            monotone_constraints: Some(vec![1, -1]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        make_run(Some(vec![a.id, a.id]), dup_mc),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    // Out-of-order input_factor_ids are co-sorted with monotone_constraints.
+    let mut ok_cfg = CombineConfig {
+        context_factor_ids: Some(vec![c.id]),
+        ts_norm_window: Some(120),
+        ..Default::default()
+    };
+    ok_cfg.lgbm.monotone_constraints = Some(vec![1, -1]);
+    let run = make_run(Some(vec![b.id, a.id]), ok_cfg).unwrap();
+    assert_eq!(run.input_factor_ids, vec![a.id, b.id]);
+    assert_eq!(
+        run.combine_config.lgbm.monotone_constraints,
+        Some(vec![-1, 1])
+    );
+    assert_eq!(run.combine_config.context_factor_ids, Some(vec![c.id]));
+    assert_eq!(run.combine_config.ts_norm_window, Some(120));
+}
+
+#[test]
+fn net_top5_excess_cost_ranking_and_legacy_eval_v3_deser() {
+    // Legacy eval_v3 ResearchMetrics JSON without 10d / rank_autocorr_1d fields.
+    let legacy_json = r#"{"rank_ic_1d":0.05,"rank_ic_5d":0.06,"rank_ic_10d":0.07,"top5_ann_excess":0.1,"top5_ir":1.0,"top5_one_sided_turnover":0.2}"#;
+    let parsed: qsuite_factor_types::eval::ResearchMetrics =
+        serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.top5_ann_excess_10d, None);
+    assert_eq!(parsed.top10_one_sided_turnover_10d, None);
+    assert_eq!(parsed.rank_autocorr_1d, None);
+
+    let item = |id: i64, gross10: f64, turn10: f64| FactorSetItemSummary {
+        research: qsuite_factor_types::eval::ResearchMetrics {
+            top5_ann_excess_10d: Some(gross10),
+            top5_ir_10d: Some(1.2),
+            top5_one_sided_turnover_10d: Some(turn10),
+            ..Default::default()
+        },
+        margin_bps: None,
+        factor_id: id,
+        name: None,
+        description: None,
+        ir: Some(1.0),
+        fitness: Some(1.0),
+        rank_ic_mean: None,
+        rank_ic_ir: None,
+        ann_excess_return: None,
+        two_sided_turnover: None,
+        rank_autocorr_1d: None,
+        positive_year_ratio: None,
+        folded_count: 0,
+        has_fingerprint: false,
+    };
+    let high_gross_high_turn = item(1, 0.25, 0.95);
+    let mod_gross_low_turn = item(2, 0.20, 0.15);
+    let spec = FactorSetFilterSpec {
+        round_trip_cost_bps: Some(35.0),
+        min_net_top5_excess_10d: Some(0.18),
+        sort_by: FactorSetPriority::NetTop5Excess10d,
+        ..Default::default()
+    };
+    assert!(!passes_factor_set_scalar(&high_gross_high_turn, &spec));
+    assert!(passes_factor_set_scalar(&mod_gross_low_turn, &spec));
+    let mut both = vec![high_gross_high_turn, mod_gross_low_turn];
+    sort_factor_set_items(&mut both, spec.sort_by, spec.resolved_round_trip_cost_bps());
+    assert_eq!(both[0].factor_id, 2);
+    assert_eq!(both[1].factor_id, 1);
+
+    // Cover NetTop5Excess5d, invalid net_top5_excess inputs, and flat JSON round-trip.
+    assert_eq!(net_top5_excess(Some(0.2), Some(0.1), 0, 35.0), None);
+    assert_eq!(net_top5_excess(Some(0.2), Some(0.1), 5, f64::NAN), None);
+    assert_eq!(net_top5_excess(Some(f64::NAN), Some(0.1), 5, 35.0), None);
+    assert_eq!(
+        net_top5_excess(Some(0.2), Some(f64::INFINITY), 5, 35.0),
+        None
+    );
+
+    let mut item5 = both[0].clone();
+    item5.rank_autocorr_1d = Some(0.85);
+    item5.research.rank_autocorr_1d = Some(0.85);
+    item5.research.top5_ann_excess_5d = Some(0.18);
+    item5.research.top5_one_sided_turnover_5d = Some(0.20);
+    let score_5d = FactorSetPriority::NetTop5Excess5d
+        .score(&item5, 35.0)
+        .expect("5d net excess");
+    let expected_5d = 0.18 - 0.20 * (242.0 / 5.0) * (35.0 / 10_000.0);
+    assert!((score_5d - expected_5d).abs() < 1e-12);
+    let flat_json = serde_json::to_string(&item5).unwrap();
+    let round_tripped: FactorSetItemSummary = serde_json::from_str(&flat_json).unwrap();
+    assert_eq!(round_tripped.rank_autocorr_1d, Some(0.85));
+}
+
+#[test]
+fn pit_factor_set_validation_and_static_candidate_selection() {
+    let f = Fixture::empty();
+    let s = &f.store;
+
+    // Non-cn_a study rejects PIT eval bounds.
+    let crypto_study = s
+        .create_study(CreateStudyInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "btc_pit_reject",
+            description: "btc",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Mining".into(),
+                start_date: "2024-01-01".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            }],
+            set_default: false,
+        })
+        .unwrap();
+    let err = s.create_study_factor_set(
+        Some(&crypto_study.id.to_string()),
+        &CreateStudyFactorSetInput {
+            name: "bad-crypto".into(),
+            description: None,
+            source_kind: FactorSetSourceKind::Derived,
+            source_model_id: None,
+            spec: FactorSetFilterSpec {
+                eval_end: Some("2024-06-01".parse().unwrap()),
+                ..Default::default()
+            },
+            factor_ids: None,
+            tags: vec![],
+            include_composites: false,
+        },
+    );
+    assert!(matches!(err, Err(FactorStoreError::InvalidInput(_))));
+
+    // Multi-segment cn_a study for PIT date boundary checks and static candidate ops.
+    let segments = [
+        StudySegmentInput {
+            name: "seg1".into(),
+            start_date: "2020-01-02".into(),
+            end_date: Some("2025-12-31".into()),
+        },
+        StudySegmentInput {
+            name: "seg2".into(),
+            start_date: "2026-01-02".into(),
+            end_date: Some("2026-12-31".into()),
+        },
+    ];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+        binding(PhaseKind::HoldoutAudit, 2),
+    ];
+    let study = s
+        .create_study(study_input("pit-val", &segments, &phases))
+        .unwrap();
+    for bad_spec in [
+        FactorSetFilterSpec {
+            eval_start: Some("2019-12-31".parse().unwrap()),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            eval_start: Some("2026-01-01".parse().unwrap()),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            eval_end: Some("2026-06-01".parse().unwrap()),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            eval_start: Some("2021-06-01".parse().unwrap()),
+            eval_end: Some("2021-06-01".parse().unwrap()),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            round_trip_cost_bps: Some(-1.0),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            round_trip_cost_bps: Some(1001.0),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            round_trip_cost_bps: Some(f64::NAN),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            min_net_top5_excess_5d: Some(f64::NAN),
+            ..Default::default()
+        },
+    ] {
+        let res = s.create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "invalid-pit".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: bad_spec.clone(),
+                factor_ids: None,
+                tags: vec![],
+                include_composites: false,
+            },
+        );
+        assert!(
+            matches!(res, Err(FactorStoreError::InvalidInput(_))),
+            "expected InvalidInput for {bad_spec:?}"
+        );
+    }
+
+    // Create three evaluated factors (two accepted) and two manual sets to test static set ops.
+    let create_eval = |name: &str, expr: &str, accept: bool| {
+        let rec = s
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    expr_toml: expr,
+                    name: Some(name),
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                    is_composite: false,
+                },
+            )
+            .unwrap();
+        let rep = report(&rec, "000300.SH");
+        s.save_factor_eval_in_study(study.id, Some(1), &rec.id.to_string(), &rep)
+            .unwrap();
+        if accept {
+            s.update_factor_status_in_study(
+                study.id,
+                UpdateStatusInput {
+                    target: &rec.id.to_string(),
+                    new_status: FactorStatus::Accepted,
+                    status_note: None,
+                    name: None,
+                    description: None,
+                },
+            )
+            .unwrap();
+        }
+        rec
+    };
+    let f1 = create_eval("pf1", "[steps]\noutput = 'close'", true);
+    let f2 = create_eval("pf2", "[steps]\noutput = 'open'", true);
+    let f3 = create_eval("pf3", "[steps]\noutput = 'high'", false);
+
+    let set_a = s
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "set-a".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![f1.id, f2.id]),
+                tags: vec![],
+                include_composites: false,
+            },
+        )
+        .unwrap()
+        .set;
+    let set_b = s
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "set-b".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![f2.id, f3.id]),
+                tags: vec![],
+                include_composites: false,
+            },
+        )
+        .unwrap()
+        .set;
+
+    for (idx, op, accepted_only, expected) in [
+        (
+            0,
+            FactorSetCombineOp::Union,
+            false,
+            vec![f1.id, f2.id, f3.id],
+        ),
+        (1, FactorSetCombineOp::Intersect, false, vec![f2.id]),
+        (2, FactorSetCombineOp::Subtract, false, vec![f1.id]),
+        (3, FactorSetCombineOp::Union, true, vec![f1.id, f2.id]),
+        (4, FactorSetCombineOp::Union, true, vec![f1.id, f2.id]),
+        (5, FactorSetCombineOp::Union, true, vec![f1.id]),
+        (6, FactorSetCombineOp::Union, false, vec![f1.id]),
+    ] {
+        let created = s
+            .create_study_factor_set(
+                Some(&study.id.to_string()),
+                &CreateStudyFactorSetInput {
+                    name: format!("pit-op-{idx}"),
+                    description: None,
+                    source_kind: FactorSetSourceKind::Derived,
+                    source_model_id: None,
+                    spec: FactorSetFilterSpec {
+                        eval_end: Some("2021-12-31".parse().unwrap()),
+                        accepted_only,
+                        parent_set_id: (idx < 3 || idx == 4).then_some(set_a.id),
+                        secondary_set_id: (!(3..5).contains(&idx)).then_some(set_b.id),
+                        combine_op: if idx >= 5 {
+                            Some(FactorSetCombineOp::Subtract)
+                        } else {
+                            (idx < 3).then_some(op)
+                        },
+                        include_ids: if idx == 3 { vec![f2.id] } else { vec![] },
+                        exclude_ids: if idx == 3 { vec![f3.id] } else { vec![] },
+                        ..Default::default()
+                    },
+                    factor_ids: None,
+                    tags: vec![],
+                    include_composites: false,
+                },
+            )
+            .unwrap();
+        let task_id = created.set.build_task_id.expect("async task");
+        let plan = s.prepare_factor_set_build(task_id).unwrap();
+        let mut got: Vec<i64> = plan.candidates.iter().map(|c| c.factor_id).collect();
+        got.sort_unstable();
+        let mut want = expected;
+        want.sort_unstable();
+        assert_eq!(got, want, "idx={idx}");
+    }
+}
+
+#[test]
+fn combine_run_context_inputs_and_complete_lineage() {
+    use qsuite_factor_types::combine::{
+        CombineConfig, CombineFactorMeta, CombineReport, TrainParams,
+    };
+
+    let f = Fixture::empty();
+    let s = &f.store;
+    let segments = [StudySegmentInput {
+        name: "seg1".into(),
+        start_date: "2020-01-02".into(),
+        end_date: Some("2025-12-31".into()),
+    }];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+    ];
+    let mut input = study_input("combine-lineage", &segments, &phases);
+    input.min_list_days = 0;
+    input.neutralize = "none";
+    let study = s.create_study(input).unwrap();
+    let create_eval = |name: &str, expr: &str, accept: bool| {
+        let rec = s
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    expr_toml: expr,
+                    name: Some(name),
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                    is_composite: false,
+                },
+            )
+            .unwrap();
+        let rep = report(&rec, "000300.SH");
+        s.save_factor_eval_in_study(study.id, Some(1), &rec.id.to_string(), &rep)
+            .unwrap();
+        if accept {
+            s.update_factor_status_in_study(
+                study.id,
+                UpdateStatusInput {
+                    target: &rec.id.to_string(),
+                    new_status: FactorStatus::Accepted,
+                    status_note: None,
+                    name: None,
+                    description: None,
+                },
+            )
+            .unwrap();
+        }
+        rec
+    };
+    let a = create_eval("la", "[steps]\noutput = 'close'", true);
+    let b = create_eval("lb", "[steps]\noutput = 'open'", true);
+    let ctx = create_eval("lc", "[steps]\noutput = 'high'", false);
+
+    // input_factor_ids: None with monotone_constraints mismatch vs match.
+    let mut bad_mc = CombineConfig::default();
+    bad_mc.lgbm.monotone_constraints = Some(vec![1]);
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: None,
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: None,
+                combine_config: bad_mc,
+                tags: vec![],
+            },
+        ),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+
+    let no_ctx_cfg = CombineConfig {
+        lgbm: TrainParams {
+            monotone_constraints: Some(vec![1, -1]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let run_plain = s
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("plain_combo".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: None,
+                combine_config: no_ctx_cfg.clone(),
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    assert!(
+        s.study_combine_context_inputs(&run_plain)
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut with_ctx_cfg = no_ctx_cfg.clone();
+    with_ctx_cfg.context_factor_ids = Some(vec![ctx.id]);
+    let run_ctx = s
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("ctx_combo".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![a.id, b.id]),
+                combine_config: with_ctx_cfg.clone(),
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let loaded_ctx = s.study_combine_context_inputs(&run_ctx).unwrap();
+    assert_eq!(
+        loaded_ctx.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![ctx.id]
+    );
+
+    let make_snap = |r: &FactorRecord| LgbmInputFactorSnapshot {
+        id: Some(r.id),
+        name: r.name.clone().expect("named factor"),
+        expr_hash: r.expr_hash.clone(),
+        warmup_days: 0,
+        expr_toml: r.expr_toml.clone(),
+    };
+    let make_meta = |r: &FactorRecord| CombineFactorMeta {
+        id: Some(r.id),
+        name: r.name.clone().expect("named factor"),
+        expr_hash: r.expr_hash.clone(),
+        warmup_days: 0,
+    };
+    let make_report = |hash: &str, cfg: &CombineConfig, ctx_meta: Vec<CombineFactorMeta>| {
+        let mut ev = report(&a, "000300.SH");
+        ev.expr_hash = hash.into();
+        CombineReport {
+            combo_hash: hash.into(),
+            factors: vec![make_meta(&a), make_meta(&b)],
+            context_factors: ctx_meta,
+            combine_config: cfg.clone(),
+            eval: ev,
+            folds: vec![],
+            fold_models: vec![],
+            feature_importance: vec![],
+            oos_predicted_cells: 10,
+        }
+    };
+
+    s.mark_study_combine_run_running(run_plain.id).unwrap();
+    let done_plain = s
+        .complete_study_combine_run(
+            run_plain.id,
+            &make_report("combo_hash_plain", &no_ctx_cfg, vec![]),
+            &[make_snap(&a), make_snap(&b)],
+            &"1".repeat(64),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(done_plain.result_factor_id.is_some());
+
+    s.mark_study_combine_run_running(run_ctx.id).unwrap();
+    let done_ctx = s
+        .complete_study_combine_run_with_context(
+            run_ctx.id,
+            &make_report("combo_hash_ctx", &with_ctx_cfg, vec![make_meta(&ctx)]),
+            &[make_snap(&a), make_snap(&b)],
+            &[make_snap(&ctx)],
+            &"2".repeat(64),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let result_id = done_ctx.result_factor_id.expect("result factor");
+    let detail = s
+        .get_factor_detail_in_study(Some(study.id), &result_id.to_string())
+        .unwrap();
+    let lgbm_spec = detail.lgbm_spec.expect("lgbm_spec");
+    assert_eq!(lgbm_spec.context_factors.len(), 1);
+    assert_eq!(lgbm_spec.context_factors[0].id, Some(ctx.id));
+    let mut parents = detail.factor.parent_ids.clone();
+    parents.sort_unstable();
+    let mut expected_parents = vec![a.id, b.id, ctx.id];
+    expected_parents.sort_unstable();
+    assert_eq!(parents, expected_parents);
 }
