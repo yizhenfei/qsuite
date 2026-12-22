@@ -148,13 +148,47 @@ fn csindex_only_fetch_and_build_skips_sohu_and_tencent() {
 
     let cal = TradingCalendar::new(vec![list, cutoff]).unwrap();
     let sec = SecurityInfo::index(id, "沪深300（全收益）", list, None).unwrap();
-    let bars = prepare_index_daily_bars_with_refs(&store, cutoff, &cal, &[sec], None).unwrap();
+    let bars =
+        prepare_index_daily_bars_with_refs(&store, cutoff, &cal, std::slice::from_ref(&sec), None)
+            .unwrap();
     assert_eq!(bars.len(), 2);
     assert_eq!(bars[0].pre_close, Decimal::from(1000));
     assert_eq!(bars[0].open, Decimal::new(98279, 2));
     assert_eq!(bars[0].close, Decimal::new(98279, 2));
     assert_eq!(bars[1].pre_close, Decimal::new(98279, 2));
     assert_eq!(bars[1].volume, 200);
+
+    // Also cover audit fallback when no prior close/change exists, and missing trading day error.
+    let mut audit = AuditLog::create(tmp.path(), "test").unwrap();
+    let d_missing: TradeDate = "2005-01-06".parse().unwrap();
+    let cal3 = TradingCalendar::new(vec![list, cutoff, d_missing]).unwrap();
+    let err = prepare_index_daily_bars_with_refs(
+        &store,
+        d_missing,
+        &cal3,
+        std::slice::from_ref(&sec),
+        Some(&mut audit),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("missing csindex bar"), "{err}");
+
+    let pre_only_id: SecurityId = "H00905.CSI".parse().unwrap();
+    let pre_cache = RawCache::new(store.raw_dir());
+    let pre_rel = index_csindex_chunk_rel(pre_only_id, 2005, 2005);
+    pre_cache
+        .write(
+            &pre_rel,
+            "https://www.csindex.com.cn/test",
+            200,
+            br#"{"code":"200","data":[{"tradeDate":"20050104","open":null,"high":null,"low":null,"close":1234.5,"change":null,"tradingVol":0,"tradingValue":0}]}"#,
+        )
+        .unwrap();
+    let pre_sec = SecurityInfo::index(pre_only_id, "中证500（全收益）", list, None).unwrap();
+    let pre_cal = TradingCalendar::new(vec![list]).unwrap();
+    let pre_bars =
+        prepare_index_daily_bars_with_refs(&store, list, &pre_cal, &[pre_sec], Some(&mut audit))
+            .unwrap();
+    assert_eq!(pre_bars[0].pre_close, pre_bars[0].open);
 }
 
 #[test]

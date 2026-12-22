@@ -3045,6 +3045,7 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
     assert_ne!(b_25, b_30);
 }
 
+#[cfg(test)]
 #[test]
 fn market_stats_wire_round_trip_with_binary_payload() {
     let req = ComputeRequest::ComputeMarketStats(Box::new(ComputeMarketStatsRequest {

@@ -2472,6 +2472,132 @@ async fn study_data_index_and_market_stats_firewall_cache_and_cli() {
     )
     .await;
 
+    // Additional coverage: Parquet index export, validation errors, get, cancel, not-ready/missing chunk.
+    let pq_resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/studies/{study_id}/data/index?symbols=H00300.CSI&start={}&end={}&format=parquet",
+                    dates[0], dates[5]
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pq_resp.status(), StatusCode::OK);
+    let pq_mime = pq_resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(pq_mime.starts_with("application/octet-stream"));
+    let pq_bytes = axum::body::to_bytes(pq_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(pq_bytes.starts_with(b"PAR1"));
+
+    for bad_q in [
+        "symbols=,&start=1990-12-19",
+        "symbols=INVALID&start=1990-12-19",
+        "symbols=H00300.CSI&start=1991-02-01&end=1991-01-01",
+        "symbols=H00300.CSI&start=1990-12-22&end=1990-12-22",
+    ] {
+        let _ = api(
+            &router,
+            Method::GET,
+            &format!("/api/studies/{study_id}/data/index?{bad_q}"),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    let got_hit = get(
+        &router,
+        &format!("/api/studies/{study_id}/data/market-stats/{hit_id}"),
+    )
+    .await;
+    assert_eq!(got_hit["job_id"], hit_id);
+
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{study_id}/data/market-stats/bad_id"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{study_id}/data/market-stats/ms_999999"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{study_id}/data/market-stats/{hit_id}/chunks/99"),
+        None,
+        StatusCode::GONE,
+    )
+    .await;
+    // Out-of-range chunk on the first (non-expired) export returns 404.
+    let first_id = ms_meta["job_id"].as_str().unwrap();
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{study_id}/data/market-stats/{first_id}/chunks/99"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    // Submit a new CSV market-stats job with auto-dispatch disabled, check 409 chunk & cancel.
+    manager.disable_auto_dispatch();
+    let queued = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study_id}/data/market-stats"),
+        Some(json!({
+            "start_date": dates[5].to_string(),
+            "end_date": dates[20].to_string(),
+            "format": "csv"
+        })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let qid = queued["job_id"].as_str().unwrap();
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{study_id}/data/market-stats/{qid}/chunks/0"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let cancelled = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study_id}/data/market-stats/{qid}/cancel"),
+        Some(json!({})),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        matches!(
+            cancelled["status"].as_str(),
+            Some("cancelled" | "cancelling")
+        ),
+        "{cancelled}"
+    );
+
     server.abort();
     let _ = worker.kill().await;
     let _ = worker.wait().await;

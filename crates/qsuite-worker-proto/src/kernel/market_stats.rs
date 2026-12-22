@@ -800,5 +800,58 @@ mod tests {
         // Verify parquet reader rejects empty file cleanly.
         let empty = tempfile::tempfile().unwrap();
         assert!(ParquetRecordBatchReaderBuilder::try_new(empty).is_err());
+
+        // Day 40: s2 is suspended -> active_count = 1, odd median, ret_std = None.
+        let out_susp = compute_market_stats_from_store(
+            &store,
+            &ComputeMarketStatsRequest {
+                market_manifest: "m".into(),
+                start_date: dates[40],
+                end_date: dates[40],
+                format: ExportScoreFormat::Csv,
+            },
+            &stop,
+        )
+        .unwrap();
+        let susp_text = String::from_utf8(out_susp.payload).unwrap();
+        let susp_fields: Vec<&str> = susp_text.lines().nth(1).unwrap().split(',').collect();
+        assert_eq!(susp_fields[1], "1");
+        assert_eq!(susp_fields[7], "");
+
+        // Weekend / non-trading day and non-overlapping partition errors.
+        let no_td = d("2020-01-01");
+        assert!(
+            compute_market_stats_from_store(
+                &store,
+                &ComputeMarketStatsRequest {
+                    market_manifest: "m".into(),
+                    start_date: no_td,
+                    end_date: no_td,
+                    format: ExportScoreFormat::Parquet,
+                },
+                &stop
+            )
+            .is_err()
+        );
+        assert!(
+            compute_market_stats_from_store(
+                &store,
+                &ComputeMarketStatsRequest {
+                    market_manifest: "m".into(),
+                    start_date: qsuite_core::CALENDAR_START_DATE,
+                    end_date: qsuite_core::CALENDAR_START_DATE,
+                    format: ExportScoreFormat::Parquet,
+                },
+                &stop
+            )
+            .is_err()
+        );
+
+        // Chunking edge cases.
+        assert_eq!(chunk_sizes_for(0), vec![0]);
+        assert_eq!(
+            chunk_sizes_for(EXPORT_CHUNK_SIZE + 5),
+            vec![EXPORT_CHUNK_SIZE as u32, 5]
+        );
     }
 }
