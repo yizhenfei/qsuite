@@ -13,7 +13,7 @@ mod fingerprint_tests;
 #[allow(clippy::float_arithmetic)]
 mod health;
 mod metrics;
-pub use health::SignalHealthSummary;
+pub use health::{SignalHealthSummary, SignalXHealthSummary};
 pub(crate) mod neutralize;
 mod research;
 mod sim;

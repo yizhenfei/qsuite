@@ -3,7 +3,7 @@ mod seed_runs;
 use CurationVerdict::*;
 use qsuite_core::TradeDate;
 use qsuite_factor::{CheckedFactor, measure_complexity};
-use qsuite_factor_types::eval::{CompressedFingerprint, FactorFingerprint};
+use qsuite_factor_types::eval::CompressedFingerprint;
 pub(super) use seed_runs::cancel_study_seeds;
 use seed_runs::seed_run_by_id;
 use std::{
@@ -24,8 +24,7 @@ fn read_record(r: &rusqlite::Row<'_>) -> Result<FactorCurationRecord> {
             .map(parse_stored)
             .transpose()?,
         canonical_hash: r.get("canonical_hash")?,
-        rank_equiv_hash: r.get("rank_equiv_hash")?,
-        skeleton_hash: r.get("skeleton_hash")?,
+        oriented_canonical_hash: r.get("oriented_canonical_hash")?,
         canonical_factor_id: r.get("canonical_factor_id")?,
         canonical_corr: r.get("canonical_corr")?,
         asset_scope: parse_stored(r.get("asset_scope")?)?,
@@ -36,27 +35,25 @@ fn read_record(r: &rusqlite::Row<'_>) -> Result<FactorCurationRecord> {
         ast_depth: r.get("ast_depth")?,
         warmup_days: r.get("warmup_days")?,
         fp_config_hash: r.get("fp_config_hash")?,
-        evidence_start_date: r.get("evidence_start_date")?,
-        evidence_end_date: r.get("evidence_end_date")?,
         coverage_ratio: r.get("coverage_ratio")?,
         max_tie_ratio: r.get("max_tie_ratio")?,
         rank_autocorr_1d: r.get("rank_autocorr_1d")?,
-        anchor_max_abs_ic: r.get("anchor_max_abs_ic")?,
         curated_at: r.get("curated_at")?,
         folded_dup_count: r.get("folded_dup_count")?,
     })
 }
 
 fn read_run(r: &rusqlite::Row<'_>) -> Result<CurationRunRecord> {
+    let anchor_json: String = r.get("anchor_config_json")?;
+    let anchor_config: qsuite_factor_types::CurationRunAnchorConfig =
+        serde_json::from_str(&anchor_json).unwrap_or_default();
     Ok(CurationRunRecord {
         id: r.get("id")?,
+        market: r.get("market")?,
         mode: parse_stored(r.get("mode")?)?,
         status: parse_stored(r.get("status")?)?,
         curation_version: r.get("curation_version")?,
-        stock_anchor_range: r.get("stock_anchor_range")?,
-        etf_anchor_range: r.get("etf_anchor_range")?,
-        stock_fp_hash: r.get("stock_fp_hash")?,
-        etf_fp_hash: r.get("etf_fp_hash")?,
+        anchor_config,
         scanned_from_id: r.get("scanned_from_id")?,
         scanned_to_id: r.get("scanned_to_id")?,
         scanned_count: r.get("scanned_count")?,
@@ -72,31 +69,37 @@ fn read_run(r: &rusqlite::Row<'_>) -> Result<CurationRunRecord> {
 }
 
 fn save(tx: &Connection, c: &FactorCurationRecord) -> Result<()> {
-    tx.prepare_cached("INSERT OR REPLACE INTO factor_curations (factor_id,curation_version,verdict,manual_override,canonical_hash,rank_equiv_hash,skeleton_hash,canonical_factor_id,canonical_corr,asset_scope,field_groups,has_outer_ind_neut,has_standard_windows,ast_nodes,ast_depth,warmup_days,fp_config_hash,evidence_start_date,evidence_end_date,coverage_ratio,max_tie_ratio,rank_autocorr_1d,anchor_max_abs_ic,curated_at)
- VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![c.factor_id,
-c.curation_version,
-c.verdict.to_string(),
-c.manual_override.map(|v|v.to_string()),
-c.canonical_hash,
-c.rank_equiv_hash,
-c.skeleton_hash,
-c.canonical_factor_id,
-c.canonical_corr,
-c.asset_scope.to_string(),
-c.field_groups,
-c.has_outer_ind_neut,
-c.has_standard_windows,
-c.ast_nodes,
-c.ast_depth,
-c.warmup_days,
-c.fp_config_hash,
-c.evidence_start_date,
-c.evidence_end_date,
-c.coverage_ratio,
-c.max_tie_ratio,
-c.rank_autocorr_1d,
-c.anchor_max_abs_ic,
-c.curated_at])?;
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO factor_curations (
+            factor_id, curation_version, verdict, manual_override,
+            canonical_hash, oriented_canonical_hash, canonical_factor_id, canonical_corr,
+            asset_scope, field_groups, has_outer_ind_neut, has_standard_windows,
+            ast_nodes, ast_depth, warmup_days, fp_config_hash,
+            coverage_ratio, max_tie_ratio, rank_autocorr_1d, curated_at
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )?
+    .execute(params![
+        c.factor_id,
+        c.curation_version,
+        c.verdict.to_string(),
+        c.manual_override.map(|v| v.to_string()),
+        c.canonical_hash,
+        c.oriented_canonical_hash,
+        c.canonical_factor_id,
+        c.canonical_corr,
+        c.asset_scope.to_string(),
+        c.field_groups,
+        c.has_outer_ind_neut,
+        c.has_standard_windows,
+        c.ast_nodes,
+        c.ast_depth,
+        c.warmup_days,
+        c.fp_config_hash,
+        c.coverage_ratio,
+        c.max_tie_ratio,
+        c.rank_autocorr_1d,
+        c.curated_at,
+    ])?;
     Ok(())
 }
 pub(super) fn lookup(db: &Connection, id: i64) -> Result<Option<FactorCurationRecord>> {
@@ -193,12 +196,14 @@ impl FactorStore {
             require_idle(tx)?;
             let id = expression_id(tx, target)?;
             let Some(previous) = lookup(tx, id)? else {
-                let (hash, raw): (String, String) = tx.query_row(
-                    "SELECT expr_hash, expr_toml FROM factors WHERE id=?",
+                let (hash, raw, market_raw): (String, String, String) = tx.query_row(
+                    "SELECT expr_hash, expr_toml, market FROM factors WHERE id=?",
                     [id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
-                let (mut record, _) = static_record(id, hash, &raw, value)?;
+                let market: qsuite_core::MarketDomain =
+                    market_raw.parse().map_err(invalid)?;
+                let (mut record, _) = static_record(id, market, hash, &raw, value)?;
                 record.curation_version = 0;
                 record.verdict = Keep;
                 record.canonical_factor_id = Some(id);
@@ -219,20 +224,33 @@ impl FactorStore {
         })
     }
     pub fn curation_stats(&self) -> Result<CurationStats> {
+        self.curation_stats_for_market(None)
+    }
+    pub fn curation_stats_for_market(
+        &self,
+        market: Option<qsuite_core::MarketDomain>,
+    ) -> Result<CurationStats> {
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(Default::default());
         };
         let db = conn.transaction()?;
+        let market_s = market.map(qsuite_core::MarketDomain::as_str);
         let mut stats = CurationStats {
             total_expr_factors: db.query_row(
-                "SELECT count(*) FROM factors WHERE kind='expr'",
-                [],
+                "SELECT count(*) FROM factors WHERE kind='expr' AND (?1 IS NULL OR market=?1)",
+                params![market_s],
                 |r| r.get(0),
             )?,
             ..Default::default()
         };
-        let mut stmt=db.prepare("SELECT verdict,asset_scope,manual_override,count(*),curation_version FROM factor_curations GROUP BY verdict,asset_scope,manual_override,curation_version")?;
-        let mut rows = stmt.query([])?;
+        let mut stmt = db.prepare(
+            "SELECT c.verdict, c.asset_scope, c.manual_override, count(*), c.curation_version
+               FROM factor_curations c
+               JOIN factors f ON f.id = c.factor_id
+              WHERE (?1 IS NULL OR f.market = ?1)
+              GROUP BY c.verdict, c.asset_scope, c.manual_override, c.curation_version",
+        )?;
+        let mut rows = stmt.query(params![market_s])?;
         while let Some(r) = rows.next()? {
             let verdict: String = r.get(0)?;
             let count: usize = r.get(3)?;
@@ -256,25 +274,28 @@ impl FactorStore {
             .total_expr_factors
             .saturating_sub(stats.curated_factors);
         let mut latest = db.prepare(
-            "SELECT * FROM factor_curation_runs WHERE status=? ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM factor_curation_runs
+              WHERE status=?1 AND (?2 IS NULL OR market=?2)
+              ORDER BY id DESC LIMIT 1",
         )?;
         stats.active_run = latest
-            .query(["running"])?
+            .query(params!["running", market_s])?
             .next()?
             .map(read_run)
             .transpose()?;
         stats.last_completed_run = latest
-            .query(["completed"])?
+            .query(params!["completed", market_s])?
             .next()?
             .map(read_run)
             .transpose()?;
         Ok(stats)
     }
     pub fn start_curation_run(&self, mode: CurationRunMode) -> Result<CurationRunRecord> {
-        self.start_owned_curation(mode, None)
+        self.start_owned_curation(qsuite_core::MarketDomain::CnA, mode, None)
     }
     pub fn start_owned_curation(
         &self,
+        market: qsuite_core::MarketDomain,
         mode: CurationRunMode,
         seed: Option<&SeedExecution<'_>>,
     ) -> Result<CurationRunRecord> {
@@ -286,12 +307,14 @@ impl FactorStore {
             }
             require_idle(tx)?;
             tx.execute(
-                "INSERT INTO factor_curation_runs(seed_run_id,mode,status,curation_version,
-             stock_anchor_range,stock_fp_hash,scanned_from_id,scanned_to_id,scanned_count,
-             kept_count,dup_count,low_quality_count,elapsed_ms,detail_json,started_at)
-             VALUES (?,?,'running',?,'','',0,0,0,0,0,0,0,'{}',?)",
+                "INSERT INTO factor_curation_runs(
+                    seed_run_id, market, mode, status, curation_version, anchor_config_json,
+                    scanned_from_id, scanned_to_id, scanned_count, kept_count, dup_count,
+                    low_quality_count, elapsed_ms, detail_json, started_at
+                 ) VALUES (?, ?, ?, 'running', ?, '{}', 0, 0, 0, 0, 0, 0, 0, '{}', ?)",
                 params![
                     seed.map(|s| s.id),
+                    market.as_str(),
                     mode.to_string(),
                     CURATION_VERSION,
                     now()
@@ -303,26 +326,41 @@ impl FactorStore {
 
     pub fn start_curation_run_in(
         tx: &rusqlite::Transaction<'_>,
+        market: qsuite_core::MarketDomain,
         mode: CurationRunMode,
     ) -> Result<CurationRunRecord> {
         require_idle(tx)?;
-        tx.execute("INSERT INTO factor_curation_runs(mode,status,curation_version,stock_anchor_range,stock_fp_hash,scanned_from_id,scanned_to_id,scanned_count,kept_count,dup_count,low_quality_count,elapsed_ms,detail_json,started_at)
- VALUES (?,'running',?,'','',0,0,0,0,0,0,0,'{}',?)",params![mode.to_string(),CURATION_VERSION,now()])?;
+        tx.execute(
+            "INSERT INTO factor_curation_runs(
+                market, mode, status, curation_version, anchor_config_json,
+                scanned_from_id, scanned_to_id, scanned_count, kept_count, dup_count,
+                low_quality_count, elapsed_ms, detail_json, started_at
+             ) VALUES (?, ?, 'running', ?, '{}', 0, 0, 0, 0, 0, 0, 0, '{}', ?)",
+            params![market.as_str(), mode.to_string(), CURATION_VERSION, now()],
+        )?;
         run_by_id(tx, tx.last_insert_rowid())
     }
 
     pub fn start_curation_run_for_task_in(
         tx: &rusqlite::Transaction<'_>,
         curation_task_id: i64,
+        market: qsuite_core::MarketDomain,
         mode: CurationRunMode,
     ) -> Result<CurationRunRecord> {
         require_idle(tx)?;
         tx.execute(
-            "INSERT INTO factor_curation_runs(curation_task_id,mode,status,curation_version,
-             stock_anchor_range,stock_fp_hash,scanned_from_id,scanned_to_id,scanned_count,
-             kept_count,dup_count,low_quality_count,elapsed_ms,detail_json,started_at)
-             VALUES (?,?,'running',?,'','',0,0,0,0,0,0,0,'{}',?)",
-            params![curation_task_id, mode.to_string(), CURATION_VERSION, now()],
+            "INSERT INTO factor_curation_runs(
+                curation_task_id, market, mode, status, curation_version, anchor_config_json,
+                scanned_from_id, scanned_to_id, scanned_count, kept_count, dup_count,
+                low_quality_count, elapsed_ms, detail_json, started_at
+             ) VALUES (?, ?, ?, 'running', ?, '{}', 0, 0, 0, 0, 0, 0, 0, '{}', ?)",
+            params![
+                curation_task_id,
+                market.as_str(),
+                mode.to_string(),
+                CURATION_VERSION,
+                now()
+            ],
         )?;
         run_by_id(tx, tx.last_insert_rowid())
     }
@@ -340,12 +378,15 @@ impl FactorStore {
     }
 
     pub fn reset_curation_for_full_rebuild(&self) -> Result<()> {
-        self.write_tx(Self::reset_curation_in)
+        self.write_tx(|tx| Self::reset_curation_in(tx, None))
     }
 
-    pub fn reset_curation_in(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    pub fn reset_curation_in(
+        tx: &rusqlite::Transaction<'_>,
+        market: Option<qsuite_core::MarketDomain>,
+    ) -> Result<()> {
         require_idle(tx)?;
-        reset_curations(tx)
+        reset_curations(tx, market)
     }
 
     pub fn fail_curation_run(&self, run_id: i64, err: &str) -> Result<()> {
@@ -371,6 +412,7 @@ pub fn compile(raw: &str) -> std::result::Result<CheckedFactor, qsuite_factor::F
 }
 fn static_record(
     id: i64,
+    market: qsuite_core::MarketDomain,
     hash: String,
     raw: &str,
     manual_override: Option<CurationOverride>,
@@ -382,8 +424,7 @@ fn static_record(
         verdict: MixedInvalid,
         asset_scope: CurationAssetScope::MixedInvalid,
         canonical_hash: hash.clone(),
-        rank_equiv_hash: hash.clone(),
-        skeleton_hash: hash,
+        oriented_canonical_hash: hash,
         canonical_factor_id: None,
         canonical_corr: None,
         field_groups: String::new(),
@@ -393,16 +434,13 @@ fn static_record(
         ast_depth: 0,
         warmup_days: 0,
         fp_config_hash: None,
-        evidence_start_date: None,
-        evidence_end_date: None,
         coverage_ratio: None,
         max_tie_ratio: None,
         rank_autocorr_1d: None,
-        anchor_max_abs_ic: None,
         curated_at: now(),
         folded_dup_count: 0,
     };
-    let Ok(checked) = compile(raw) else {
+    let Ok(checked) = qsuite_factor::compile_expr(market, raw) else {
         return Ok((c, None));
     };
     let ast = measure_complexity(&checked.spec);
@@ -410,8 +448,7 @@ fn static_record(
     c.ast_depth = ast.depth;
     c.warmup_days = checked.warmup_days;
     c.canonical_hash = checked.canonical_hash.clone();
-    c.rank_equiv_hash = checked.rank_equiv_hash.clone();
-    c.skeleton_hash = checked.skeleton_hash.clone();
+    c.oriented_canonical_hash = checked.oriented_canonical_hash.clone();
     c.asset_scope = checked.asset_scope.as_str().parse()?;
     c.field_groups = checked.field_groups.join(",");
     c.has_outer_ind_neut = checked.has_outer_ind_neut;
@@ -420,14 +457,36 @@ fn static_record(
     Ok((c, Some(checked)))
 }
 
-fn reset_curations(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    tx.execute_batch("DELETE FROM factor_fingerprints
-        WHERE (factor_id, fp_config_hash) IN (
-            SELECT factor_id, fp_config_hash FROM factor_curations WHERE fp_config_hash IS NOT NULL
-        );
-        UPDATE factor_curations SET curation_version=0, verdict='keep', canonical_factor_id=factor_id,
-            canonical_corr=NULL, fp_config_hash=NULL WHERE manual_override IS NOT NULL;
-        DELETE FROM factor_curations WHERE manual_override IS NULL;")?;
+fn reset_curations(
+    tx: &rusqlite::Transaction<'_>,
+    market: Option<qsuite_core::MarketDomain>,
+) -> Result<()> {
+    let market_s = market.map(qsuite_core::MarketDomain::as_str);
+    tx.execute(
+        "DELETE FROM factor_fingerprints
+          WHERE (factor_id, fp_config_hash) IN (
+              SELECT c.factor_id, c.fp_config_hash
+                FROM factor_curations c
+                JOIN factors f ON f.id = c.factor_id
+               WHERE c.fp_config_hash IS NOT NULL
+                 AND (?1 IS NULL OR f.market = ?1)
+          )",
+        params![market_s],
+    )?;
+    tx.execute(
+        "UPDATE factor_curations
+            SET curation_version=0, verdict='keep', canonical_factor_id=factor_id,
+                canonical_corr=NULL, fp_config_hash=NULL
+          WHERE manual_override IS NOT NULL
+            AND factor_id IN (SELECT id FROM factors WHERE (?1 IS NULL OR market = ?1))",
+        params![market_s],
+    )?;
+    tx.execute(
+        "DELETE FROM factor_curations
+          WHERE manual_override IS NULL
+            AND factor_id IN (SELECT id FROM factors WHERE (?1 IS NULL OR market = ?1))",
+        params![market_s],
+    )?;
     Ok(())
 }
 
@@ -501,13 +560,11 @@ impl FactorStore {
         let run = if opts.dry_run {
             CurationRunRecord {
                 id: 0,
+                market: opts.market.as_str().to_owned(),
                 mode: opts.mode,
                 status: CurationRunStatus::Running,
                 curation_version: CURATION_VERSION,
-                stock_anchor_range: String::new(),
-                etf_anchor_range: None,
-                stock_fp_hash: String::new(),
-                etf_fp_hash: None,
+                anchor_config: qsuite_factor_types::CurationRunAnchorConfig::default(),
                 scanned_from_id: 0,
                 scanned_to_id: 0,
                 scanned_count: 0,
@@ -527,17 +584,17 @@ impl FactorStore {
             }
             r
         } else {
-            self.start_owned_curation(opts.mode, seed)?
+            self.start_owned_curation(opts.market, opts.mode, seed)?
         };
 
         Ok(run)
     }
 }
 impl ResearchSession {
-    pub fn reset_curation(&mut self, id: i64) -> Result<()> {
+    pub fn reset_curation(&mut self, id: i64, market: qsuite_core::MarketDomain) -> Result<()> {
         self.write_tx(|tx| {
             require_running(tx, id)?;
-            reset_curations(tx)?;
+            reset_curations(tx, Some(market))?;
 
             Ok(())
         })
@@ -549,8 +606,15 @@ impl ResearchSession {
         mut visit: impl FnMut(FactorCurationRecord, Option<(String, FactorSource)>),
     ) -> Result<()> {
         self.read(|db| {
-            let mut stmt=db.prepare("SELECT f.id,f.expr_hash,f.expr_toml,f.source,c.manual_override FROM factors f LEFT JOIN factor_curations c ON f.id=c.factor_id WHERE f.kind='expr' AND (?1 OR c.factor_id IS NULL OR c.curation_version<?2) ORDER BY f.id")?;
-            let mut rows = stmt.query(params![full, CURATION_VERSION])?;
+            let mut stmt = db.prepare(
+                "SELECT f.id, f.expr_hash, f.expr_toml, f.source, c.manual_override
+                   FROM factors f
+                   LEFT JOIN factor_curations c ON f.id = c.factor_id
+                  WHERE f.kind = 'expr' AND f.market = ?3
+                    AND (?1 OR c.factor_id IS NULL OR c.curation_version < ?2)
+                  ORDER BY f.id",
+            )?;
+            let mut rows = stmt.query(params![full, CURATION_VERSION, opts.market.as_str()])?;
             while let Some(row) = rows.next()? {
                 let id = row.get(0)?;
                 check_stop(opts.stop.as_deref())?;
@@ -560,7 +624,7 @@ impl ResearchSession {
                     .get::<_, Option<String>>(4)?
                     .map(parse_stored)
                     .transpose()?;
-                let (c, checked) = static_record(id, hash, &raw, manual_override)?;
+                let (c, checked) = static_record(id, opts.market, hash, &raw, manual_override)?;
 
                 let target = match checked {
                     Some(_) => Some((raw, parse_stored(row.get(3)?)?)),
@@ -571,40 +635,6 @@ impl ResearchSession {
             Ok(())
         })
     }
-    pub fn visit_representatives(
-        &self,
-        opts: &CurateOptions,
-        mut visit: impl FnMut(FactorCurationRecord, FactorSource, Option<FactorFingerprint>),
-    ) -> Result<()> {
-        let representatives = self.read(|db| {
-            let mut metadata = Vec::new();
-            let mut stmt=db.prepare("SELECT c.*,0 folded_dup_count,f.source FROM factor_curations c JOIN factors f ON f.id=c.factor_id WHERE verdict='keep' AND curation_version>=? ORDER BY c.factor_id")?;
-            let mut rows = stmt.query([CURATION_VERSION])?;
-            let mut fps =
-                db.prepare("SELECT * FROM factor_fingerprints WHERE factor_id=? AND fp_config_hash=?")?;
-            while let Some(row) = rows.next()? {
-                check_stop(opts.stop.as_deref())?;
-                let c = read_record(row)?;
-                let fp = fps
-                    .query(params![c.factor_id, c.fp_config_hash])?
-                    .next()?
-                    .map(fingerprint::FingerprintMetadata::read)
-                    .transpose()?;
-                metadata.push((c, parse_stored(row.get("source")?)?, fp));
-            }
-            Ok(metadata)
-        })?;
-        for (record, source, metadata) in representatives {
-            check_stop(opts.stop.as_deref())?;
-            let fp = metadata
-                .map(|meta| meta.load(&self.blobs_dir)?.decode())
-                .transpose()?
-                .map(|(_, fp)| fp);
-            visit(record, source, fp);
-        }
-        Ok(())
-    }
-
     pub fn visit_representative_metadata(
         &self,
         opts: &CurateOptions,
@@ -618,9 +648,9 @@ impl ResearchSession {
                         WHERE fp.factor_id=c.factor_id AND fp.fp_config_hash=c.fp_config_hash
                     ) THEN 1 ELSE 0 END AS has_fp
                  FROM factor_curations c JOIN factors f ON f.id=c.factor_id
-                 WHERE c.verdict='keep' AND c.curation_version>=? ORDER BY c.factor_id",
+                 WHERE f.market=?2 AND c.verdict='keep' AND c.curation_version>=?1 ORDER BY c.factor_id",
             )?;
-            let mut rows = stmt.query([CURATION_VERSION])?;
+            let mut rows = stmt.query(params![CURATION_VERSION, opts.market.as_str()])?;
             while let Some(row) = rows.next()? {
                 check_stop(opts.stop.as_deref())?;
                 visit(
@@ -633,45 +663,6 @@ impl ResearchSession {
         })
     }
 
-    pub fn curation_evidence_ids(
-        &self,
-        factor_ids: &[i64],
-        end_date: &str,
-        universe: &str,
-    ) -> Result<HashSet<i64>> {
-        if factor_ids.is_empty() {
-            return Ok(HashSet::new());
-        }
-        self.read(|db| {
-            let mut output = HashSet::new();
-            for ids in factor_ids.chunks(900) {
-                let params = vec!["?"; ids.len()].join(",");
-                let mut stmt = db.prepare_cached(&format!(
-                    "SELECT DISTINCT factor_id FROM factor_evals
-                     WHERE end_date<=?1 AND universe=?2 AND trading_days>=120
-                     AND abs(rank_ic_mean)>=0.010 AND factor_id IN ({params})"
-                ))?;
-                stmt.raw_bind_parameter(1, end_date)?;
-                stmt.raw_bind_parameter(2, universe)?;
-                for (index, id) in ids.iter().enumerate() {
-                    stmt.raw_bind_parameter(index + 3, id)?;
-                }
-                let mut rows = stmt.raw_query();
-                while let Some(row) = rows.next()? {
-                    output.insert(row.get(0)?);
-                }
-            }
-            Ok(output)
-        })
-    }
-
-    pub fn has_curation_evidence(&self, c: &FactorCurationRecord, universe: &str) -> Result<bool> {
-        self.read(|db| {
-            let mut shortcut = db.prepare_cached("SELECT 1 FROM factor_evals WHERE factor_id=? AND end_date<=? AND universe=? AND trading_days>=120 AND abs(rank_ic_mean)>=0.010")?;
-
-            Ok(shortcut.exists(params![c.factor_id, c.evidence_end_date, universe])?)
-        })
-    }
     pub fn commit_curation_batch(
         &mut self,
         run: &mut CurationRunRecord,
@@ -715,12 +706,25 @@ impl ResearchSession {
             }
             FactorStore::write_compressed_fingerprints_in(tx, &refs)?;
             run.elapsed_ms = start.elapsed().as_millis() as u64;
-            tx.execute("UPDATE factor_curation_runs SET stock_anchor_range=?, etf_anchor_range=?, stock_fp_hash=?, etf_fp_hash=?,
-                    scanned_from_id=?, scanned_to_id=?, scanned_count=?, kept_count=?, dup_count=?, low_quality_count=?, elapsed_ms=?, detail_json=? WHERE id=?",
-                    params![run.stock_anchor_range, run.etf_anchor_range, run.stock_fp_hash, run.etf_fp_hash,
-                        run.scanned_from_id, run.scanned_to_id, run.scanned_count, run.kept_count, run.dup_count,
-                        run.low_quality_count, run.elapsed_ms, serde_json::to_string(&run.detail)?, run.id])?;
-
+            tx.execute(
+                "UPDATE factor_curation_runs
+                    SET anchor_config_json=?, scanned_from_id=?, scanned_to_id=?,
+                        scanned_count=?, kept_count=?, dup_count=?, low_quality_count=?,
+                        elapsed_ms=?, detail_json=?
+                  WHERE id=?",
+                params![
+                    serde_json::to_string(&run.anchor_config)?,
+                    run.scanned_from_id,
+                    run.scanned_to_id,
+                    run.scanned_count,
+                    run.kept_count,
+                    run.dup_count,
+                    run.low_quality_count,
+                    run.elapsed_ms,
+                    serde_json::to_string(&run.detail)?,
+                    run.id
+                ],
+            )?;
 
             Ok(())
         })
@@ -728,10 +732,17 @@ impl ResearchSession {
     pub fn complete_curation(&mut self, run: &CurationRunRecord) -> Result<()> {
         self.write_tx(|tx| {
             require_running(tx, run.id)?;
-            tx.execute("UPDATE factor_curation_runs SET status='completed', stock_anchor_range=?, etf_anchor_range=?,
-                    stock_fp_hash=?, etf_fp_hash=?, elapsed_ms=?, finished_at=? WHERE id=?",
-                    params![run.stock_anchor_range, run.etf_anchor_range, run.stock_fp_hash, run.etf_fp_hash, run.elapsed_ms, run.finished_at, run.id])?;
-
+            tx.execute(
+                "UPDATE factor_curation_runs
+                    SET status='completed', anchor_config_json=?, elapsed_ms=?, finished_at=?
+                  WHERE id=?",
+                params![
+                    serde_json::to_string(&run.anchor_config)?,
+                    run.elapsed_ms,
+                    run.finished_at,
+                    run.id
+                ],
+            )?;
 
             Ok(())
         })
@@ -762,28 +773,26 @@ fn sync_scope(study: &StudyRecord) -> &'static str {
 const SYNC_BASE_FILTER: &str = "FROM factors f LEFT JOIN factor_curations c ON c.factor_id=f.id
                 LEFT JOIN study_factors sf ON sf.study_id=?1 AND sf.factor_id=f.id
                 WHERE f.market=(SELECT market FROM studies WHERE id=?1)
-                AND f.kind='expr' AND COALESCE(sf.status, '')!='rejected'  AND
-                (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?2))  AND
-                COALESCE(c.manual_override, '')!='force_skip'  AND (c.factor_id IS
-                NULL OR c.manual_override='force_keep' OR c.verdict='keep'  OR
-                (c.verdict='empirical_deadwood' AND c.evidence_end_date>?3))  AND
+                AND f.kind='expr' AND COALESCE(sf.status, '')!='rejected' AND
+                (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?2)) AND
+                COALESCE(c.manual_override, '')!='force_skip' AND (c.factor_id IS
+                NULL OR c.manual_override='force_keep' OR c.verdict='keep') AND
                 (sf.factor_id IS NULL OR NOT EXISTS(SELECT 1 FROM
                 study_segment_evals e WHERE e.study_id=?1 AND e.factor_id=f.id AND
-                e.segment_seq=?4)  OR (?5 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM
+                e.segment_seq=?4) OR (?5 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM
                 factor_fingerprints p WHERE p.factor_id=f.id AND
                 p.fp_config_hash=?5)))";
 const SYNC_FILTER: &str = "FROM factors f LEFT JOIN factor_curations c ON c.factor_id=f.id
                 LEFT JOIN study_factors sf ON sf.study_id=?1 AND sf.factor_id=f.id
                 WHERE f.market=(SELECT market FROM studies WHERE id=?1)
-                AND f.kind='expr' AND COALESCE(sf.status, '')!='rejected'  AND
-                (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?2))  AND
-                COALESCE(c.manual_override, '')!='force_skip'  AND (c.factor_id IS
-                NULL OR c.manual_override='force_keep' OR c.verdict='keep'  OR
-                (c.verdict='empirical_deadwood' AND c.evidence_end_date>?3))  AND
+                AND f.kind='expr' AND COALESCE(sf.status, '')!='rejected' AND
+                (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?2)) AND
+                COALESCE(c.manual_override, '')!='force_skip' AND (c.factor_id IS
+                NULL OR c.manual_override='force_keep' OR c.verdict='keep') AND
                 (f.discovery_end_date IS NULL OR ?3 IS NULL OR f.discovery_end_date<=?3) AND
                 (sf.factor_id IS NULL OR NOT EXISTS(SELECT 1 FROM
                 study_segment_evals e WHERE e.study_id=?1 AND e.factor_id=f.id AND
-                e.segment_seq=?4)  OR (?5 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM
+                e.segment_seq=?4) OR (?5 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM
                 factor_fingerprints p WHERE p.factor_id=f.id AND
                 p.fp_config_hash=?5)))";
 pub(super) fn pending_sync_count(db: &Connection, study: &StudyRecord) -> Result<usize> {

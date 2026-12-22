@@ -863,7 +863,31 @@ async fn two_workers_run_curation_with_forecast_and_core_accounting() {
     let cluster = Cluster::start(&server, 0).await;
     let manager = &cluster.manager;
     let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
-    add_expressions(&store, 64);
+    add_expressions(&store, 62);
+    // Seed 2 algebraically equivalent expressions so wave 1 defers 1 colliding
+    // `oriented_canonical_hash` item to wave 2, keeping forecast supply > 0 during wave 1.
+    store
+        .write_tx(|tx| {
+            for raw in ["ts_corr(close,volume,3)", "ts_corr(volume,close,3)"] {
+                let checked = qsuite_factor::compile_expr(
+                    qsuite_core::MarketDomain::CnA,
+                    &format!("[steps]\noutput='{raw}'"),
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO factors(market,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                     VALUES('cn_a','expr',?1,?2,?3,?4,'manual','2025-01-01','2025-01-01')",
+                    rusqlite::params![
+                        checked.expr_toml,
+                        checked.expr_hash,
+                        checked.canonical_hash,
+                        checked.oriented_canonical_hash,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
     let (_a, _b) = tokio::join!(cluster.remote("curate-a", 2), cluster.remote("curate-b", 2));
     let id = manager
         .trigger_curation_with_batch_size(CurationRunMode::FullRebuild, Some(1), false)

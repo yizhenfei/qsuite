@@ -237,6 +237,7 @@ pub struct LogicalScreenRequest {
     pub threshold: f64,
     pub fp: FingerprintConfig,
     pub include_intra_candidates: bool,
+    pub signed: bool,
     pub shards: Vec<LogicalScreenShard>,
     pub candidates: Vec<WireCurationRep>,
     pub candidate_blobs: Vec<u8>,
@@ -354,6 +355,7 @@ where
                     let batch = CurateScreenBatch {
                         bucket_key: Some(key.clone()),
                         include_intra_candidates: intra_owner,
+                        signed: req.signed,
                         scope: ScreenScope::Bucket,
                         fp_config_hash: req.fp_config_hash.clone(),
                         threshold: req.threshold,
@@ -404,6 +406,7 @@ where
                 let batch = CurateScreenBatch {
                     bucket_key: Some(key),
                     include_intra_candidates: intra_owner,
+                    signed: req.signed,
                     scope: ScreenScope::Frame,
                     fp_config_hash: req.fp_config_hash.clone(),
                     threshold: req.threshold,
@@ -458,6 +461,7 @@ where
                 let batch = CurateScreenBatch {
                     bucket_key: Some(key.clone()),
                     include_intra_candidates: intra_owner,
+                    signed: req.signed,
                     scope: ScreenScope::Frame,
                     fp_config_hash: req.fp_config_hash.clone(),
                     threshold: req.threshold,
@@ -535,6 +539,7 @@ where
                 let batch = CurateScreenBatch {
                     bucket_key: None,
                     include_intra_candidates: false,
+                    signed: req.signed,
                     scope: ScreenScope::Frame,
                     fp_config_hash: req.fp_config_hash.clone(),
                     threshold: req.threshold,

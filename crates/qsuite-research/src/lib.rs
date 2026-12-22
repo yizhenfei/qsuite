@@ -24,41 +24,6 @@ fn invalid(msg: impl ToString) -> FactorStoreError {
     FactorStoreError::InvalidInput(msg.to_string())
 }
 
-fn attach_stored(row: RawFingerprintRow, blobs: &mut Vec<u8>) -> Result<WireFingerprint> {
-    use sha2::{Digest, Sha256};
-    let len = row.compressed_blob.len();
-    if blobs.len().saturating_add(len) > MAX_MESSAGE_BYTES {
-        return Err(proto_error(ProtoError::TooLarge));
-    }
-    let data = BlobRef {
-        offset: blobs.len() as u32,
-        len: len as u32,
-    };
-    let expanded_len = row
-        .sample_days
-        .checked_mul(row.security_count)
-        .ok_or_else(|| proto_error(ProtoError::Invalid("fingerprint dimensions")))?;
-    let blob_sha256 = format!("{:x}", Sha256::digest(&row.compressed_blob));
-    let fp = WireFingerprint {
-        fp_config_hash: row.fp_config_hash,
-        data_latest_date: row.data_latest_date,
-        start_date: row.start_date,
-        end_date: row.end_date,
-        universe: row.universe,
-        neutralize: parse_stored(row.neutralize)?,
-        sample_days: row.sample_days,
-        security_count: row.security_count,
-        coverage_ratio: row.coverage_ratio,
-        encoding: FingerprintEncoding::Zlib,
-        expanded_len,
-        blob_sha256,
-        data,
-    };
-    fp.expanded_len().map_err(proto_error)?;
-    blobs.extend_from_slice(&row.compressed_blob);
-    Ok(fp)
-}
-
 mod combine;
 pub mod gp;
 pub mod gru;
@@ -417,8 +382,12 @@ struct Anchor {
     hash: Option<String>,
 }
 impl Anchor {
-    fn range(&self) -> String {
-        format!("{}..{}", self.start, self.end)
+    fn entry(&self) -> qsuite_factor_types::CurationAnchorRunEntry {
+        qsuite_factor_types::CurationAnchorRunEntry {
+            start_date: self.start,
+            end_date: self.end,
+            fp_config_hash: self.hash.clone(),
+        }
     }
     fn inspect(
         &mut self,
@@ -457,7 +426,6 @@ impl Anchor {
                     factor_id: t.cand.c.factor_id,
                     expr_toml: t.raw.clone(),
                     forced: t.cand.forced(),
-                    shortcut: t.shortcut,
                 })
                 .collect(),
         })
@@ -495,7 +463,6 @@ impl Candidate {
 struct Target {
     cand: Candidate,
     raw: String,
-    shortcut: bool,
 }
 fn check_drain(opts: &CurateOptions) -> Result<()> {
     if opts
@@ -524,7 +491,6 @@ fn targets(
         valid.push(Target {
             cand: Candidate { c, source },
             raw,
-            shortcut: false,
         });
     })?;
     valid.sort_by_key(|t| t.cand.priority());
@@ -538,8 +504,7 @@ mod curation_pipeline;
 #[derive(Default)]
 struct Representatives {
     active: BTreeMap<i64, Candidate>,
-    canon: HashMap<String, i64>,
-    rank: HashMap<String, i64>,
+    oriented: HashMap<String, i64>,
     libraries: HashMap<String, RepLibrary>,
     pending: BTreeMap<i64, qsuite_factor_types::eval::CompressedFingerprint>,
     redirects: Vec<(i64, i64)>,
@@ -548,16 +513,13 @@ struct Representatives {
 impl Representatives {
     fn register_persisted(&mut self, cand: Candidate, has_fp: bool) {
         let id = cand.c.factor_id;
-        for (map, key) in [
-            (&mut self.canon, &cand.c.canonical_hash),
-            (&mut self.rank, &cand.c.rank_equiv_hash),
-        ] {
-            if map
-                .get(key)
-                .is_none_or(|r| cand.priority() < self.active[r].priority())
-            {
-                map.insert(key.clone(), id);
-            }
+        let key = &cand.c.oriented_canonical_hash;
+        if self
+            .oriented
+            .get(key)
+            .is_none_or(|r| cand.priority() < self.active[r].priority())
+        {
+            self.oriented.insert(key.clone(), id);
         }
         if has_fp && let Some(hash) = &cand.c.fp_config_hash {
             self.libraries
@@ -586,14 +548,44 @@ impl Representatives {
         }
     }
     fn static_hit(&self, c: &FactorCurationRecord) -> Option<(i64, CurationVerdict, f64)> {
-        self.canon
-            .get(&c.canonical_hash)
+        self.oriented
+            .get(&c.oriented_canonical_hash)
             .map(|&id| (id, DupAlgebraic, 1.0))
-            .or_else(|| {
-                self.rank
-                    .get(&c.rank_equiv_hash)
-                    .map(|&id| (id, DupRankWrapper, 1.0))
-            })
+    }
+    fn demote_rep(&mut self, other: i64, new_id: i64, v: CurationVerdict, r: f64) {
+        if self.active[&other].forced() {
+            return;
+        }
+        let mut old = self.active.remove(&other).unwrap();
+        if let Some(hash) = &old.c.fp_config_hash
+            && let Some(lib) = self.libraries.get_mut(hash)
+        {
+            lib.remove(other);
+        }
+        self.pending.remove(&other);
+        self.oriented.remove(&old.c.oriented_canonical_hash);
+        old.fold(new_id, v, r);
+        old.c.curated_at = FactorStore::timestamp();
+        self.redirects.push((other, new_id));
+        self.demoted.push(old.c);
+    }
+    /// Registers a sparse-input-exempt or static-only (`crypto`) expression factor:
+    /// participates in directed `oriented_canonical_hash` dedup without writing an anchor fingerprint.
+    fn register_sparse_exempt(&mut self, mut cand: Candidate) -> FactorCurationRecord {
+        let id = cand.c.factor_id;
+        if let Some((other, v, r)) = self.static_hit(&cand.c) {
+            if !cand.forced() && self.active[&other].priority() < cand.priority() {
+                cand.fold(other, v, r);
+                return cand.c;
+            }
+            self.demote_rep(other, id, v, r);
+        }
+        cand.c.verdict = Keep;
+        cand.c.canonical_factor_id = Some(id);
+        cand.c.canonical_corr = None;
+        cand.c.fp_config_hash = None;
+        self.register_persisted(cand.clone(), false);
+        cand.c
     }
     fn cluster_with_hits(
         &mut self,
@@ -607,16 +599,12 @@ impl Representatives {
             conflicts.push(hit);
         }
         for hit in hits.iter().filter(|hit| self.active.contains_key(&hit.id)) {
-            let corr = hit.approx_abs_corr;
-            let verdict = if corr >= 0.95 {
-                DupNearIdentical
-            } else if corr >= 0.88 && self.active[&hit.id].c.skeleton_hash == cand.c.skeleton_hash {
-                DupDenseParam
-            } else {
+            let corr = hit.approx_corr;
+            if corr < 0.98 {
                 continue;
-            };
+            }
             if conflicts.first().is_none_or(|h| h.0 != hit.id) {
-                conflicts.push((hit.id, verdict, corr));
+                conflicts.push((hit.id, DupNearIdentical, corr));
                 break;
             }
         }
@@ -629,22 +617,7 @@ impl Representatives {
             return Ok(cand.c);
         }
         for (other, v, r) in conflicts {
-            if self.active[&other].forced() {
-                continue;
-            }
-            let mut old = self.active.remove(&other).unwrap();
-            if let Some(hash) = &old.c.fp_config_hash
-                && let Some(lib) = self.libraries.get_mut(hash)
-            {
-                lib.remove(other);
-            }
-            self.pending.remove(&other);
-            self.canon.remove(&old.c.canonical_hash);
-            self.rank.remove(&old.c.rank_equiv_hash);
-            old.fold(id, v, r);
-            old.c.curated_at = FactorStore::timestamp();
-            self.redirects.push((other, id));
-            self.demoted.push(old.c);
+            self.demote_rep(other, id, v, r);
         }
         cand.c.verdict = Keep;
         cand.c.canonical_factor_id = Some(id);
@@ -684,8 +657,7 @@ impl Checkpoints<'_, '_, '_> {
             batch_dup: 0,
             batch_low_quality: 0,
             total_remaining_at_start: self.total,
-            stock_anchor_range: run.stock_anchor_range.clone(),
-            etf_anchor_range: run.etf_anchor_range.clone(),
+            anchor_config: run.anchor_config.clone(),
             detail_delta: BTreeMap::new(),
         };
         for c in records {
@@ -788,10 +760,8 @@ fn curate_inner(
     let start = Instant::now();
     check_stop(opts.stop.as_deref())?;
     let request = PrepareCurationRequest {
-        stock_anchor_start: opts.stock_anchor_start,
-        stock_anchor_end: opts.stock_anchor_end,
-        etf_anchor_start: opts.etf_anchor_start,
-        etf_anchor_end: opts.etf_anchor_end,
+        market: opts.market,
+        anchor_config: opts.anchor_config,
     };
     let ComputeResponse::CurationPrepared(out) = compute(
         backend,
@@ -803,30 +773,16 @@ fn curate_inner(
             "expected CurationPrepared",
         )));
     };
-    let mut stock = Anchor {
-        cfg: out.stock_cfg,
-        start: out.stock_start,
-        end: out.stock_end,
-        hash: Some(out.stock_fp_hash),
-    };
-    let mut etf = Anchor {
-        cfg: out.etf_cfg,
-        start: out.etf_start,
-        end: out.etf_end,
-        hash: None,
-    };
     let mut db = store.research_session(opts.dry_run)?;
     let should_reset = opts
         .reset_before_run
         .unwrap_or(opts.mode == CurationRunMode::FullRebuild);
     if should_reset && !opts.dry_run {
         check_stop(opts.stop.as_deref())?;
-        db.reset_curation(run.id)?;
+        db.reset_curation(run.id, opts.market)?;
     }
     let simulate_reset = opts.dry_run && opts.mode == CurationRunMode::FullRebuild;
     let (valid, rejected) = targets(&db, simulate_reset, opts)?;
-    run.stock_anchor_range = stock.range();
-    run.stock_fp_hash = stock.hash.clone().unwrap();
     let total = valid.len() + rejected.len();
     let mut reps = Representatives::default();
     if !simulate_reset {
@@ -851,13 +807,55 @@ fn curate_inner(
     if !rejected.is_empty() {
         checkpoints.commit("校验公式静态结构", &rejected)?;
     }
-    let (funds, stocks): (VecDeque<_>, VecDeque<_>) = valid
-        .into_iter()
-        .partition(|t| t.cand.c.asset_scope == CurationAssetScope::EtfOnly);
-    let remaining = stocks.len() + funds.len();
-    backend.report_supply(ComputeKind::CurateInspect, remaining, remaining);
-    checkpoints.process_axis(backend, &mut stock, stocks, false, funds.len())?;
-    checkpoints.process_axis(backend, &mut etf, funds, true, 0)?;
+    if opts.market == qsuite_core::MarketDomain::Crypto {
+        checkpoints.run.anchor_config.crypto =
+            out.crypto_window
+                .map(|w| qsuite_factor_types::CurationAnchorRunEntry {
+                    start_date: w.start_date,
+                    end_date: w.end_date,
+                    fp_config_hash: None,
+                });
+        let chunk_size = opts.batch_size.unwrap_or(256).max(1);
+        let mut records = Vec::with_capacity(valid.len().min(chunk_size));
+        for target in valid {
+            check_stop(opts.stop.as_deref())?;
+            records.push(checkpoints.reps.register_sparse_exempt(target.cand));
+            if records.len() >= chunk_size {
+                checkpoints.commit("校验加密货币因子", &records)?;
+                records.clear();
+            }
+        }
+        if !records.is_empty() {
+            checkpoints.commit("校验加密货币因子", &records)?;
+        }
+    } else {
+        let stock_axis = out
+            .stock
+            .ok_or_else(|| proto_error(ProtoError::Invalid("missing stock curation axis")))?;
+        let etf_axis = out
+            .etf
+            .ok_or_else(|| proto_error(ProtoError::Invalid("missing etf curation axis")))?;
+        let mut stock = Anchor {
+            cfg: stock_axis.cfg,
+            start: stock_axis.start,
+            end: stock_axis.end,
+            hash: stock_axis.fp_hash,
+        };
+        let mut etf = Anchor {
+            cfg: etf_axis.cfg,
+            start: etf_axis.start,
+            end: etf_axis.end,
+            hash: etf_axis.fp_hash,
+        };
+        checkpoints.run.anchor_config.stock = Some(stock.entry());
+        let (funds, stocks): (VecDeque<_>, VecDeque<_>) = valid
+            .into_iter()
+            .partition(|t| t.cand.c.asset_scope == CurationAssetScope::EtfOnly);
+        let remaining = stocks.len() + funds.len();
+        backend.report_supply(ComputeKind::CurateInspect, remaining, remaining);
+        checkpoints.process_axis(backend, &mut stock, stocks, false, funds.len())?;
+        checkpoints.process_axis(backend, &mut etf, funds, true, 0)?;
+    }
     check_stop(opts.stop.as_deref())?;
     check_drain(opts)?;
     run.status = CurationRunStatus::Completed;
@@ -1045,19 +1043,22 @@ fn execute_seed_inner(
         return Ok(Interrupted);
     }
     let done = db.seed_items(run_id)?;
-    let mut report = run.report.unwrap_or_else(|| StudySeedReport {
-        study_id: study.id,
-        study_name: study.name.clone(),
-        segment_seq: seq,
-        candidates_eligible: seeds.len(),
-        firewall_blocked_count: run.firewall_blocked_count,
-        evaluated_count: done.len(),
-        eval_cache_hits: run.eval_cache_hits,
-        synced_count: run.synced_count,
-        synced_factor_ids: Vec::new(),
-        already_in_study_count: run.already_in_study_count,
-        elapsed_ms: 0,
-    });
+    let mut report = match run.report {
+        Some(report) => report,
+        None => StudySeedReport {
+            study_id: study.id,
+            study_name: study.name.clone(),
+            segment_seq: seq,
+            candidates_eligible: seeds.len(),
+            firewall_blocked_count: store.get_study_seed_run(run_id)?.firewall_blocked_count,
+            evaluated_count: done.len(),
+            eval_cache_hits: run.eval_cache_hits,
+            synced_count: run.synced_count,
+            synced_factor_ids: Vec::new(),
+            already_in_study_count: run.already_in_study_count,
+            elapsed_ms: 0,
+        },
+    };
     if !execution.start_evaluating(&db, seeds.len())? {
         return Ok(Interrupted);
     }

@@ -2898,7 +2898,7 @@ fn site_resource_overrides_validate_merge_and_survive_restart() {
     assert_eq!(manager.site_settings().state_version, updated.state_version);
     apply(serde_json::json!({"field_cache_mb":0})).unwrap();
     drop(manager);
-    let current = JobManager::new(cfg).unwrap().site_settings();
+    let current = JobManager::new(cfg.clone()).unwrap().site_settings();
     assert!(current.local_enabled);
     assert_eq!(current.max_active_tasks, 7);
     assert_eq!(current.compute_threads, Some(3));
@@ -2906,6 +2906,39 @@ fn site_resource_overrides_validate_merge_and_survive_restart() {
     assert_eq!(current.field_cache_mb, Some(0));
     assert_eq!(current.dedup_panel_cache_mb, Some(200));
     assert_eq!(current.idle_timeout_secs, 9);
+
+    // `curation_anchors` validation and persistence round-trip.
+    let mut bad_anchors = current.curation_anchors;
+    bad_anchors.cn_a_stock.start_date = "2025-01-01".parse().unwrap();
+    bad_anchors.cn_a_stock.end_date = "2024-01-01".parse().unwrap();
+    let manager2 = JobManager::new(cfg.clone()).unwrap();
+    assert!(
+        manager2
+            .update_site_settings(
+                serde_json::from_value(serde_json::json!({
+                    "curation_anchors": bad_anchors
+                }))
+                .unwrap()
+            )
+            .is_err()
+    );
+    let mut good_anchors = current.curation_anchors;
+    good_anchors.cn_a_stock.start_date = "2023-01-01".parse().unwrap();
+    good_anchors.cn_a_stock.end_date = "2024-06-30".parse().unwrap();
+    good_anchors.cn_a_etf.start_date = "2023-02-01".parse().unwrap();
+    good_anchors.cn_a_etf.end_date = "2024-05-31".parse().unwrap();
+    let saved = manager2
+        .update_site_settings(
+            serde_json::from_value(serde_json::json!({
+                "curation_anchors": good_anchors
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(saved.curation_anchors, good_anchors);
+    drop(manager2);
+    let reloaded = JobManager::new(cfg).unwrap().site_settings();
+    assert_eq!(reloaded.curation_anchors, good_anchors);
 }
 
 #[tokio::test]
@@ -3676,6 +3709,69 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          DROP TABLE IF EXISTS gp_mining_runs;
          DROP TABLE IF EXISTS expr_candidates;
          DROP TABLE IF EXISTS mining_arena_rejections;
+         DROP INDEX IF EXISTS idx_factor_curations_seed;
+         DROP INDEX IF EXISTS idx_factor_curations_oriented_h;
+         DROP INDEX IF EXISTS idx_factor_curations_canon_h;
+         DROP INDEX IF EXISTS idx_factor_curations_canonical;
+         DROP TABLE IF EXISTS factor_curations;
+         CREATE TABLE factor_curations (
+             factor_id INTEGER PRIMARY KEY REFERENCES factors(id) ON DELETE CASCADE,
+             curation_version INTEGER NOT NULL,
+             verdict TEXT NOT NULL CHECK (verdict IN (
+                 'keep', 'dup_algebraic', 'dup_rank_wrapper', 'dup_near_identical', 'dup_dense_param',
+                 'low_coverage', 'degenerate_ties', 'untradable_flicker', 'mixed_invalid', 'empirical_deadwood'
+             )),
+             manual_override TEXT CHECK (manual_override IN ('force_keep', 'force_skip')),
+             canonical_hash TEXT NOT NULL,
+             rank_equiv_hash TEXT NOT NULL,
+             skeleton_hash TEXT NOT NULL,
+             canonical_factor_id INTEGER REFERENCES factors(id),
+             canonical_corr REAL,
+             asset_scope TEXT NOT NULL CHECK (asset_scope IN ('universal','stock_only','etf_only','mixed_invalid')),
+             field_groups TEXT NOT NULL DEFAULT '',
+             has_outer_ind_neut INTEGER NOT NULL DEFAULT 0 CHECK (has_outer_ind_neut IN (0,1)),
+             has_standard_windows INTEGER NOT NULL DEFAULT 1 CHECK (has_standard_windows IN (0,1)),
+             ast_nodes INTEGER NOT NULL,
+             ast_depth INTEGER NOT NULL,
+             warmup_days INTEGER NOT NULL,
+             fp_config_hash TEXT,
+             evidence_start_date TEXT,
+             evidence_end_date TEXT,
+             coverage_ratio REAL,
+             max_tie_ratio REAL,
+             rank_autocorr_1d REAL,
+             anchor_max_abs_ic REAL,
+             curated_at TEXT NOT NULL,
+             CHECK (
+                 (verdict = 'keep' AND canonical_factor_id = factor_id)
+                 OR (verdict LIKE 'dup_%' AND canonical_factor_id IS NOT NULL AND canonical_factor_id != factor_id)
+                 OR (verdict != 'keep' AND verdict NOT LIKE 'dup_%' AND canonical_factor_id IS NULL)
+             )
+         );
+         DROP TABLE IF EXISTS factor_curation_runs;
+         CREATE TABLE factor_curation_runs (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             mode TEXT NOT NULL CHECK (mode IN ('incremental','full_rebuild')),
+             status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('running','completed','failed')),
+             curation_version INTEGER NOT NULL,
+             stock_anchor_range TEXT NOT NULL,
+             etf_anchor_range TEXT,
+             stock_fp_hash TEXT NOT NULL,
+             etf_fp_hash TEXT,
+             scanned_from_id INTEGER NOT NULL,
+             scanned_to_id INTEGER NOT NULL,
+             scanned_count INTEGER NOT NULL,
+             kept_count INTEGER NOT NULL,
+             dup_count INTEGER NOT NULL,
+             low_quality_count INTEGER NOT NULL,
+             elapsed_ms INTEGER NOT NULL,
+             detail_json TEXT NOT NULL,
+             error_message TEXT,
+             started_at TEXT NOT NULL,
+             finished_at TEXT,
+             seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
+             curation_task_id INTEGER REFERENCES curation_tasks(task_id)
+         );
          DELETE FROM schema_migrations WHERE namespace='factor' AND version>=23;
          DELETE FROM schema_migrations WHERE namespace='jobs' AND version>=19;
          INSERT INTO studies(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,status,current_segment_seq,created_at,updated_at) VALUES
@@ -3859,6 +3955,69 @@ fn v30_jobs_v19_to_v31_jobs_v20_arena_migration_lossless() {
          JOIN mining_range_factors rf ON rf.range_id = r.mining_range_id AND rf.factor_id = a.factor_id
          JOIN factor_evals e ON e.id = rf.eval_id
          WHERE a.outcome = 'accepted';
+         DROP INDEX IF EXISTS idx_factor_curations_seed;
+         DROP INDEX IF EXISTS idx_factor_curations_oriented_h;
+         DROP INDEX IF EXISTS idx_factor_curations_canon_h;
+         DROP INDEX IF EXISTS idx_factor_curations_canonical;
+         DROP TABLE IF EXISTS factor_curations;
+         CREATE TABLE factor_curations (
+             factor_id INTEGER PRIMARY KEY REFERENCES factors(id) ON DELETE CASCADE,
+             curation_version INTEGER NOT NULL,
+             verdict TEXT NOT NULL CHECK (verdict IN (
+                 'keep', 'dup_algebraic', 'dup_rank_wrapper', 'dup_near_identical', 'dup_dense_param',
+                 'low_coverage', 'degenerate_ties', 'untradable_flicker', 'mixed_invalid', 'empirical_deadwood'
+             )),
+             manual_override TEXT CHECK (manual_override IN ('force_keep', 'force_skip')),
+             canonical_hash TEXT NOT NULL,
+             rank_equiv_hash TEXT NOT NULL,
+             skeleton_hash TEXT NOT NULL,
+             canonical_factor_id INTEGER REFERENCES factors(id),
+             canonical_corr REAL,
+             asset_scope TEXT NOT NULL CHECK (asset_scope IN ('universal','stock_only','etf_only','mixed_invalid')),
+             field_groups TEXT NOT NULL DEFAULT '',
+             has_outer_ind_neut INTEGER NOT NULL DEFAULT 0 CHECK (has_outer_ind_neut IN (0,1)),
+             has_standard_windows INTEGER NOT NULL DEFAULT 1 CHECK (has_standard_windows IN (0,1)),
+             ast_nodes INTEGER NOT NULL,
+             ast_depth INTEGER NOT NULL,
+             warmup_days INTEGER NOT NULL,
+             fp_config_hash TEXT,
+             evidence_start_date TEXT,
+             evidence_end_date TEXT,
+             coverage_ratio REAL,
+             max_tie_ratio REAL,
+             rank_autocorr_1d REAL,
+             anchor_max_abs_ic REAL,
+             curated_at TEXT NOT NULL,
+             CHECK (
+                 (verdict = 'keep' AND canonical_factor_id = factor_id)
+                 OR (verdict LIKE 'dup_%' AND canonical_factor_id IS NOT NULL AND canonical_factor_id != factor_id)
+                 OR (verdict != 'keep' AND verdict NOT LIKE 'dup_%' AND canonical_factor_id IS NULL)
+             )
+         );
+         DROP TABLE IF EXISTS factor_curation_runs;
+         CREATE TABLE factor_curation_runs (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             mode TEXT NOT NULL CHECK (mode IN ('incremental','full_rebuild')),
+             status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('running','completed','failed')),
+             curation_version INTEGER NOT NULL,
+             stock_anchor_range TEXT NOT NULL,
+             etf_anchor_range TEXT,
+             stock_fp_hash TEXT NOT NULL,
+             etf_fp_hash TEXT,
+             scanned_from_id INTEGER NOT NULL,
+             scanned_to_id INTEGER NOT NULL,
+             scanned_count INTEGER NOT NULL,
+             kept_count INTEGER NOT NULL,
+             dup_count INTEGER NOT NULL,
+             low_quality_count INTEGER NOT NULL,
+             elapsed_ms INTEGER NOT NULL,
+             detail_json TEXT NOT NULL,
+             error_message TEXT,
+             started_at TEXT NOT NULL,
+             finished_at TEXT,
+             seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
+             curation_task_id INTEGER REFERENCES curation_tasks(task_id)
+         );
          DELETE FROM schema_migrations WHERE (namespace='factor' AND version=31) OR (namespace='jobs' AND version=20);
          PRAGMA foreign_keys = ON;",
     )
@@ -3868,9 +4027,17 @@ fn v30_jobs_v19_to_v31_jobs_v20_arena_migration_lossless() {
          VALUES(1,'cn_a','1d',0.0,'r_v30','','all-stock','000300.SH',60,'sector','open','2020-01-01','2024-12-31','active','2026-01-01','2026-01-01');
          INSERT INTO factors(id,market,name,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,is_composite,created_at,updated_at) VALUES
            (1,'cn_a','f_llm','expr','[steps]
-output=''close''','h_llm','h_llm','h_llm','llm',0,'2026-01-01','2026-01-01'),
+output=''close''','h_llm','h_llm','oh_llm','llm',0,'2026-01-01','2026-01-01'),
            (2,'cn_a','f_man','expr','[steps]
-output=''open''','h_man','h_man','h_man','manual',0,'2026-01-01','2026-01-01');
+output=''open''','h_man','h_man','oh_man','manual',0,'2026-01-01','2026-01-01'),
+           (3,'cn_a','f_dup','expr','[steps]
+output=''high''','h_dup','h_dup','oh_dup','manual',0,'2026-01-01','2026-01-01');
+         INSERT INTO factor_curations(factor_id,curation_version,verdict,manual_override,canonical_hash,rank_equiv_hash,skeleton_hash,canonical_factor_id,canonical_corr,asset_scope,ast_nodes,ast_depth,warmup_days,evidence_start_date,evidence_end_date,anchor_max_abs_ic,curated_at) VALUES
+           (1,1,'empirical_deadwood','force_keep','h_llm','r1','s1',NULL,NULL,'stock_only',1,1,0,'2024-01-01','2024-12-31',0.001,'2026-01-01'),
+           (2,1,'dup_rank_wrapper',NULL,'h_man','r2','s2',1,1.0,'stock_only',1,1,0,NULL,NULL,NULL,'2026-01-01'),
+           (3,1,'dup_algebraic',NULL,'h_dup','r3','s3',1,1.0,'stock_only',1,1,0,NULL,NULL,NULL,'2026-01-01');
+         INSERT INTO factor_curation_runs(id,mode,status,curation_version,stock_anchor_range,stock_fp_hash,scanned_from_id,scanned_to_id,scanned_count,kept_count,dup_count,low_quality_count,elapsed_ms,detail_json,started_at,finished_at) VALUES
+           (1,'incremental','completed',1,'2024-01-01..2024-12-31','fp_h1',1,3,3,1,1,1,50,'{}','2026-01-01','2026-01-01');
          INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
          VALUES
            (10,1,'eh1','2024-12-31','2020-01-01','2024-12-31',10,'all-stock','000300.SH',60,'sector','open',0.08,0,1.0,1,'{}',10,0,0,0,0,0,0,0.5,5,10,0,0,0,0,'{}','2026-01-01'),
@@ -3927,6 +4094,60 @@ output=''close''','accepted','{}','2026-01-01');
         })
         .unwrap();
     assert_eq!(view_cnt, 1);
+
+    // Verify lossless v30 -> v31 curation & curation_runs migration.
+    type CurationRow = (i64, i64, String, Option<String>, String, Option<i64>);
+    let cur_rows: Vec<CurationRow> = conn
+        .prepare("SELECT factor_id, curation_version, verdict, manual_override, oriented_canonical_hash, canonical_factor_id FROM factor_curations ORDER BY factor_id")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let oriented = |raw: &str| {
+        qsuite_factor::compile_expr(
+            qsuite_core::MarketDomain::CnA,
+            &format!("[steps]\noutput='{raw}'"),
+        )
+        .unwrap()
+        .oriented_canonical_hash
+    };
+    assert_eq!(
+        cur_rows,
+        vec![
+            (
+                1,
+                0,
+                "keep".into(),
+                Some("force_keep".into()),
+                oriented("close"),
+                Some(1)
+            ),
+            (2, 0, "keep".into(), None, oriented("open"), Some(2)),
+            (
+                3,
+                1,
+                "dup_algebraic".into(),
+                None,
+                oriented("high"),
+                Some(1)
+            ),
+        ]
+    );
+    let (run_market, run_anchors_raw): (String, String) = conn
+        .query_row(
+            "SELECT market, anchor_config_json FROM factor_curation_runs WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(run_market, "cn_a");
+    let run_anchors: serde_json::Value = serde_json::from_str(&run_anchors_raw).unwrap();
+    assert_eq!(run_anchors["stock"]["start_date"], "2024-01-01");
+    assert_eq!(run_anchors["stock"]["end_date"], "2024-12-31");
+    assert_eq!(run_anchors["stock"]["fp_config_hash"], "fp_h1");
     drop(conn);
 
     // Reopen via JobManager and verify legacy GRU checkpoint row is preserved verbatim.

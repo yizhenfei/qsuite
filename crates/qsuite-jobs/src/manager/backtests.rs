@@ -13,8 +13,7 @@ use qsuite_factor_store::{FactorKind, FactorStore, StudyStatus};
 use qsuite_strategy_compiler::CompileOutcome;
 use qsuite_worker_proto::{
     BlobRef, ComputeRequest, ComputeResponse, ProtoError, RunBacktestOutput, RunBacktestRequest,
-    RunCryptoBacktestRequest, WireBacktestFactor, WireBacktestFactorSource,
-    WireCryptoBacktestFactor,
+    RunCryptoBacktestRequest, WireBacktestFactor, WireCryptoBacktestFactor,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -1300,146 +1299,24 @@ impl JobManager {
         for b in &task.request.factor_bindings {
             grouped.entry(b.factor_id).or_default().push(b.slot.clone());
         }
-        let mut blob_index = std::collections::HashMap::new();
-        grouped
-            .into_iter()
-            .map(|(id, slots)| {
-                let detail =
-                    store.get_factor_detail_in_study(Some(task.study_id), &id.to_string())?;
-                let source = match detail.factor.kind {
-                    FactorKind::Expr => WireBacktestFactorSource::Expr {
-                        expr_toml: detail.factor.expr_toml.ok_or_else(|| {
-                            JobsError::Invalid(format!(
-                                "expression factor #{} missing expr_toml",
-                                detail.factor.id
-                            ))
-                        })?,
-                    },
-                    FactorKind::Gru => {
-                        let spec = detail.gru_spec.ok_or_else(|| {
-                            JobsError::Invalid("missing GRU specification".into())
-                        })?;
-                        let blob = qsuite_storage::blobs::read_blob(
-                            &self.layout().blobs_dir(),
-                            &spec.model_blob_sha256,
-                        )?;
-                        let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
-                        qsuite_worker_proto::verify_blob_sha256(&blob, &model_sha256)
-                            .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                        let model_blob = qsuite_worker_proto::attach_dedup_blob(
-                            blobs,
-                            &mut blob_index,
-                            &model_sha256,
-                            &blob,
-                        )
-                        .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                        WireBacktestFactorSource::Gru {
-                            spec_hash: detail.factor.expr_hash,
-                            train_universe: parse(&spec.train_universe)?,
-                            train_benchmark: parse(&spec.train_benchmark)?,
-                            train_min_list_days: spec.train_min_list_days,
-                            gru_config: spec.gru_config,
-                            extra_factors: spec
-                                .extra_factors
-                                .into_iter()
-                                .map(|f| qsuite_worker_proto::WireCombineInputFactor {
-                                    id: f.id,
-                                    name: f.name,
-                                    expr_toml: f.expr_toml,
-                                })
-                                .collect(),
-                            model_sha256,
-                            model_blob,
-                        }
-                    }
-                    FactorKind::Lgbm | FactorKind::Linear => {
-                        let spec = detail.lgbm_spec.ok_or_else(|| {
-                            JobsError::Invalid("missing combine specification".into())
-                        })?;
-                        let study = store.resolve_study(Some(&task.study_id.to_string()))?;
-                        let train_seg = store
-                            .factor_combine_train_segment_seq(study.id, detail.factor.id)?
-                            .unwrap_or(1);
-                        let (input_factors, extra_factors, model_sha_raw) = if study.holdout_policy
-                            == qsuite_factor_store::HoldoutCombinePolicy::RollingContinuation
-                            && task.segment_seq > train_seg
-                        {
-                            let seg_model = store
-                                .get_segment_combine_model(
-                                    detail.factor.id,
-                                    study.id,
-                                    task.segment_seq,
-                                )?
-                                .ok_or_else(|| {
-                                    JobsError::Conflict(
-                                        "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
-                                            .into(),
-                                    )
-                                })?;
-                            (
-                                seg_model.input_factors,
-                                seg_model.extra_factors,
-                                seg_model.model_blob_sha256,
-                            )
-                        } else {
-                            (
-                                spec.input_factors,
-                                spec.extra_factors,
-                                spec.model_blob_sha256,
-                            )
-                        };
-                        let blob = qsuite_storage::blobs::read_blob(
-                            &self.layout().blobs_dir(),
-                            &model_sha_raw,
-                        )?;
-                        let model_sha256 = model_sha_raw.to_ascii_lowercase();
-                        qsuite_worker_proto::verify_blob_sha256(&blob, &model_sha256)
-                            .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                        let model_blob = qsuite_worker_proto::attach_dedup_blob(
-                            blobs,
-                            &mut blob_index,
-                            &model_sha256,
-                            &blob,
-                        )
-                        .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                        let ts_zscore_col_indices =
-                            qsuite_factor_store::resolve_ts_zscore_col_indices(
-                                &input_factors,
-                                &extra_factors,
-                                &spec.combine_config,
-                            );
-                        let ts_norm_window = (!ts_zscore_col_indices.is_empty())
-                            .then(|| spec.combine_config.resolved_ts_norm_window());
-                        let seen_input_ids: std::collections::BTreeSet<i64> =
-                            input_factors.iter().filter_map(|i| i.id).collect();
-                        let input_exprs =
-                            input_factors.into_iter().map(|i| i.expr_toml).collect();
-                        let extra_exprs = extra_factors
-                            .into_iter()
-                            .filter(|i| i.id.is_none_or(|fid| !seen_input_ids.contains(&fid)))
-                            .map(|i| i.expr_toml)
-                            .collect();
-                        WireBacktestFactorSource::Combine {
-                            model_kind: spec.combine_config.model_kind(),
-                            preprocess: spec.combine_config.effective_preprocess(),
-                            sampling: spec.combine_config.sampling(),
-                            signal_ema_halflife: spec.combine_config.signal_ema_halflife,
-                            winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
-                            train_universe: parse(&spec.train_universe)?,
-                            train_benchmark: parse(&spec.train_benchmark)?,
-                            train_min_list_days: spec.train_min_list_days,
-                            input_exprs,
-                            extra_exprs,
-                            ts_norm_window,
-                            ts_zscore_col_indices,
-                            model_sha256,
-                            model_blob,
-                        }
-                    }
-                };
-                Ok(WireBacktestFactor { slots, source })
-            })
-            .collect()
+        let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
+        let mut factors = Vec::with_capacity(grouped.len());
+        for (id, slots) in grouped {
+            let spec = store.get_factor_source_spec_for_study_segment(
+                id,
+                task.study_id,
+                task.segment_seq,
+            )?;
+            let source = qsuite_worker_proto::pack_wire_factor_source(
+                spec,
+                &self.layout().blobs_dir(),
+                &mut builder,
+            )
+            .map_err(|e| JobsError::Invalid(e.to_string()))?;
+            factors.push(WireBacktestFactor { slots, source });
+        }
+        blobs.extend_from_slice(builder.as_bytes());
+        Ok(factors)
     }
 }
 fn parse<T: std::str::FromStr>(value: &str) -> Result<T> {
@@ -1875,10 +1752,11 @@ mod phase_tests {
         };
 
         // (a) FrozenLastFold uses base model blob and deduplicates extra_exprs.
+        use qsuite_worker_proto::WireFactorSource;
         let mut blobs = Vec::new();
         let mounted_frozen = manager.mounted_factors(&mk_task(2), &mut blobs).unwrap();
         match &mounted_frozen[0].source {
-            WireBacktestFactorSource::Combine {
+            WireFactorSource::Combine {
                 model_sha256,
                 extra_exprs,
                 ts_zscore_col_indices,
@@ -1924,7 +1802,7 @@ mod phase_tests {
         let mut blobs2 = Vec::new();
         let mounted_cont = manager.mounted_factors(&mk_task(2), &mut blobs2).unwrap();
         match &mounted_cont[0].source {
-            WireBacktestFactorSource::Combine {
+            WireFactorSource::Combine {
                 model_sha256,
                 extra_exprs,
                 ts_zscore_col_indices,

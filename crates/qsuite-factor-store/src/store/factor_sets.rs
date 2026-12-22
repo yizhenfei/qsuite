@@ -82,8 +82,7 @@ pub fn is_editable_study(s: &StudyRecord) -> bool {
 pub(super) const ELIGIBLE: &str = "f.kind='expr' AND (sf.status='accepted' OR
     (sf.status='evaluated' AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
      AND COALESCE(c.manual_override,'') != 'force_skip'
-     AND (c.factor_id IS NULL OR c.manual_override='force_keep' OR c.verdict='keep'
-       OR (?2 IS NOT NULL AND c.verdict='empirical_deadwood' AND c.evidence_end_date > ?2))))";
+     AND (c.factor_id IS NULL OR c.manual_override='force_keep' OR c.verdict='keep')))";
 
 pub(super) fn scope(s: &StudyRecord) -> &'static str {
     if s.universe == "all-etf" {
@@ -2080,11 +2079,10 @@ impl FactorStore {
                    AND f.kind = 'expr'
                    AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
                    AND COALESCE(c.manual_override, '') != 'force_skip'
-                   AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep'
-                        OR (c.verdict = 'empirical_deadwood' AND c.evidence_end_date > ?4))
+                   AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep')
                  ORDER BY f.id ASC",
             )?;
-            let mut rows = stmt.query(params![parent_id, study.market, scope_val, win_end_str])?;
+            let mut rows = stmt.query(params![parent_id, study.market, scope_val])?;
             while let Some(r) = rows.next()? {
                 let id: i64 = r.get(0)?;
                 if excluded.contains(&id) {
@@ -2115,11 +2113,10 @@ impl FactorStore {
                    AND f.kind = 'expr'
                    AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?2))
                    AND COALESCE(c.manual_override, '') != 'force_skip'
-                   AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep'
-                        OR (c.verdict = 'empirical_deadwood' AND c.evidence_end_date > ?3))
+                   AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep')
                  ORDER BY f.id ASC",
             )?;
-            let mut rows = stmt.query(params![study.market, scope_val, win_end_str])?;
+            let mut rows = stmt.query(params![study.market, scope_val])?;
             while let Some(r) = rows.next()? {
                 let id: i64 = r.get(0)?;
                 if excluded.contains(&id) {

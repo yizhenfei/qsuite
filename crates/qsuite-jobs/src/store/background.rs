@@ -151,7 +151,7 @@ impl Store {
             CurationRunMode::FullRebuild => "因子库全量重刷",
             CurationRunMode::Incremental => "因子库增量治理",
         };
-        let summary = json!({"mode":options.mode,"kept_count":0,"dup_count":0,"low_quality_count":0,"detail":{}});
+        let summary = json!({"market":options.market.as_str(),"mode":options.mode,"kept_count":0,"dup_count":0,"low_quality_count":0,"detail":{},"anchor_config":{}});
         let task_id = TaskStore::create_task_with_submitter_in(
             tx,
             TaskKind::Curation,
@@ -195,7 +195,11 @@ impl Store {
         })
     }
 
-    pub(crate) fn reset_background_curation(&self, id: i64) -> Result<()> {
+    pub(crate) fn reset_background_curation(
+        &self,
+        id: i64,
+        market: qsuite_core::MarketDomain,
+    ) -> Result<()> {
         self.pool.write_tx(move |tx| {
             let active: bool = tx
                 .prepare("SELECT 1 FROM tasks WHERE task_id=? AND status='running'")?
@@ -203,7 +207,7 @@ impl Store {
             if !active {
                 return Err(JobsError::Conflict("inactive background task".into()));
             }
-            FactorStore::reset_curation_in(tx)?;
+            FactorStore::reset_curation_in(tx, Some(market))?;
             let initialized = Checkpoint {
                 initialized: true,
                 wave: None,
@@ -214,11 +218,16 @@ impl Store {
         })
     }
 
-    pub(crate) fn start_background_wave(&self, task: BackgroundTask) -> Result<i64> {
+    pub(crate) fn start_background_wave(
+        &self,
+        task: BackgroundTask,
+        market: qsuite_core::MarketDomain,
+    ) -> Result<i64> {
         self.pool.write_tx(move |tx| {
             let run = FactorStore::start_curation_run_for_task_in(
                 tx,
                 task.id,
+                market,
                 CurationRunMode::Incremental,
             )?;
             let checkpoint = Checkpoint {

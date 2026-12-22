@@ -1,3 +1,5 @@
+use crate::combine::{CombineModelKind, FeaturePreprocess, Sampling};
+use crate::gru::GruTrainConfig;
 use qsuite_core::{MarketDomain, TradeDate};
 use qsuite_factor::{AssetScope, ExprEquivalence};
 use serde::{Deserialize, Serialize};
@@ -279,6 +281,109 @@ impl CurationAnchorConfig {
             }
         }
     }
+}
+
+/// Resolved anchor window and optional fingerprint configuration hash recorded per curation run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurationAnchorRunEntry {
+    #[serde(with = "crate::display_serde")]
+    pub start_date: TradeDate,
+    #[serde(with = "crate::display_serde")]
+    pub end_date: TradeDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp_config_hash: Option<String>,
+}
+
+impl CurationAnchorRunEntry {
+    pub fn range(&self) -> String {
+        format!("{}..{}", self.start_date, self.end_date)
+    }
+}
+
+/// Per-axis resolved anchor windows persisted in `factor_curation_runs.anchor_config_json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurationRunAnchorConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock: Option<CurationAnchorRunEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etf: Option<CurationAnchorRunEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypto: Option<CurationAnchorRunEntry>,
+}
+
+impl CurationRunAnchorConfig {
+    pub fn primary_range(&self) -> Option<String> {
+        self.stock
+            .as_ref()
+            .or(self.crypto.as_ref())
+            .or(self.etf.as_ref())
+            .map(CurationAnchorRunEntry::range)
+    }
+}
+
+/// Extra factor input metadata carried inside a pure-SQLite `FactorSourceSpec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactorSourceExtraInput {
+    pub id: Option<i64>,
+    pub name: String,
+    pub expr_toml: String,
+}
+
+/// Pure SQLite factor source specification with CAS `BlobSha256` pointer (zero disk I/O).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FactorSourceSpec {
+    Expr {
+        factor_id: i64,
+        expr_toml: String,
+    },
+    Combine {
+        factor_id: i64,
+        model_kind: CombineModelKind,
+        preprocess: FeaturePreprocess,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sampling: Option<Sampling>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal_ema_halflife: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        winsor_clip_sigma: Option<f64>,
+        train_universe: String,
+        train_benchmark: String,
+        train_min_list_days: i32,
+        input_exprs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_exprs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts_norm_window: Option<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ts_zscore_col_indices: Vec<usize>,
+        model_blob_sha256: BlobSha256,
+    },
+    Gru {
+        factor_id: i64,
+        spec_hash: String,
+        train_universe: String,
+        train_benchmark: String,
+        train_min_list_days: i32,
+        gru_config: GruTrainConfig,
+        extra_factors: Vec<FactorSourceExtraInput>,
+        model_blob_sha256: BlobSha256,
+    },
+}
+
+/// Pure SQLite factor fingerprint metadata row pointing to a CAS zlib blob (zero disk I/O).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FingerprintRecord {
+    pub factor_id: i64,
+    pub fp_config_hash: FingerprintConfigHash,
+    pub data_latest_date: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub universe: String,
+    pub neutralize: String,
+    pub sample_days: usize,
+    pub security_count: usize,
+    pub coverage_ratio: f64,
+    pub blob_sha256: BlobSha256,
 }
 
 #[cfg(test)]

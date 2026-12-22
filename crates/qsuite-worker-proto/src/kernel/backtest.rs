@@ -224,7 +224,7 @@ impl KernelSession<'_> {
             let mut model_items = Vec::new();
             for item in req.mounted_factors {
                 match item.source {
-                    WireBacktestFactorSource::Expr { expr_toml } => {
+                    WireFactorSource::Expr { expr_toml } => {
                         let spec = FactorSpec::parse_toml(&expr_toml)?;
                         let checked = check_factor(&spec)?;
                         let (sig_start, sig_end) = if checked.is_start_date_invariant() {
@@ -240,7 +240,7 @@ impl KernelSession<'_> {
                         let aligned_days =
                             calendar_days_in(cal_dates, sig_start, sig_end).max(1) as u64;
                         let reserve_bytes = estimate_factor_signal_bytes(
-                            &WireBacktestFactorSource::Expr {
+                            &WireFactorSource::Expr {
                                 expr_toml: String::new(),
                             },
                             aligned_days,
@@ -399,7 +399,7 @@ impl KernelSession<'_> {
                 let item_started = Instant::now();
                 let slots_copy = slots.clone();
                 let (kind, table, origin) = match source {
-                    WireBacktestFactorSource::Combine {
+                    WireFactorSource::Combine {
                         model_kind,
                         preprocess,
                         sampling,
@@ -454,7 +454,7 @@ impl KernelSession<'_> {
                         let aligned_days =
                             calendar_days_in(cal_dates, sig_start, sig_end).max(1) as u64;
                         let reserve_bytes = estimate_factor_signal_bytes(
-                            &WireBacktestFactorSource::Combine {
+                            &WireFactorSource::Combine {
                                 model_kind,
                                 preprocess,
                                 sampling: sampling.clone(),
@@ -578,7 +578,7 @@ impl KernelSession<'_> {
                             })?;
                         ("lgbm", table, origin)
                     }
-                    WireBacktestFactorSource::Gru {
+                    WireFactorSource::Gru {
                         spec_hash,
                         train_universe,
                         train_benchmark,
@@ -609,7 +609,7 @@ impl KernelSession<'_> {
                         let aligned_days =
                             calendar_days_in(cal_dates, sig_start, sig_end).max(1) as u64;
                         let reserve_bytes = estimate_factor_signal_bytes(
-                            &WireBacktestFactorSource::Gru {
+                            &WireFactorSource::Gru {
                                 spec_hash: String::new(),
                                 train_universe: train_universe.clone(),
                                 train_benchmark,
@@ -705,7 +705,7 @@ impl KernelSession<'_> {
                             })?;
                         ("gru", table, origin)
                     }
-                    WireBacktestFactorSource::Expr { .. } => {
+                    WireFactorSource::Expr { .. } => {
                         unreachable!("expr handled in phase 1a")
                     }
                 };

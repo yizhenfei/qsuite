@@ -517,7 +517,9 @@ impl Worker {
                 Ok(ComputeResponse::CombineShardCompleted(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::CombineCompleted(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::CombineEvaluated(out)) => Some(&out.panel_scope),
-                Ok(ComputeResponse::CurationPrepared(out)) => Some(&out.stock_panel_scope),
+                Ok(ComputeResponse::CurationPrepared(out)) => {
+                    out.stock.as_ref().and_then(|s| s.panel_scope.as_ref())
+                }
                 Ok(ComputeResponse::CurationInspected(out)) => Some(&out.meta.panel_scope),
                 Ok(ComputeResponse::SeedEvalPrepared(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::BacktestCompleted(out)) => Some(&out.panel_scope),

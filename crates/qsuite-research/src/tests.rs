@@ -361,7 +361,13 @@ fn curation_checkpoints_survive_pause_and_resume_with_flat_pointers() {
                 let run = s.curation_stats().unwrap().active_run.unwrap();
                 assert_eq!(run.scanned_count, 2);
                 assert_eq!(run.detail, p.detail_delta);
-                assert!(!run.stock_fp_hash.is_empty());
+                assert!(
+                    run.anchor_config
+                        .stock
+                        .as_ref()
+                        .and_then(|s| s.fp_config_hash.as_deref())
+                        .is_some_and(|h| !h.is_empty())
+                );
                 stop.store(true, Ordering::Release);
             }),
         )
@@ -461,62 +467,71 @@ fn curation_drain_after_static_rejections_preserves_pending_overrides() {
 }
 
 #[test]
-fn curate_factors_four_stage_funnel_promotion_and_flat_pointers() {
+fn curate_factors_conservative_pure_x_directed_funnel_and_flat_pointers() {
     use CurationVerdict::*;
     let f = Fixture::new();
     let s = &f.store;
     let mut data = curation_market(&f);
     let pool = ComputePool::new(2);
     let opts = CurateOptions::default();
-    let wrapper = expression(s, "-cs_rank(close)", FactorSource::Llm);
+    let neg_rank = expression(s, "-cs_rank(close)", FactorSource::Llm);
     let child = expression(s, "cs_rank(cs_rank(close))", FactorSource::Llm);
     s.curate_factors(&mut data, Some(&pool), &opts).unwrap();
-    assert_eq!(curated(s, wrapper).verdict, Keep);
-    assert_eq!(curated(s, child).canonical_factor_id, Some(wrapper));
+    assert_eq!(curated(s, neg_rank).verdict, Keep);
+    assert_eq!(curated(s, child).verdict, Keep);
     let manual = |expr| expression(s, expr, FactorSource::Manual);
     let clean = manual("close");
+    let neg_clean = manual("-close");
     let a = manual("ts_corr(close,volume,3)");
     let b = manual("ts_corr(volume,close,3)");
     let rank = manual("cs_rank(close)");
     let sparse = manual("ts_mean(close,60)");
     let ties = manual("high");
-    let dead = manual("low");
+    let low_expr = manual("low");
     let near = manual("close + low");
     let dense1 = manual("cs_rank(close) + 0.6 * cs_rank(volume)");
     let dense2 = manual("cs_rank(close) + 1.3 * cs_rank(volume)");
     let run = s.curate_factors(&mut data, Some(&pool), &opts).unwrap();
+    // Directed curation keeps opposite-sign factors distinct; rank wrappers are no longer
+    // statically folded as `dup_rank_wrapper`, so same-sign rank transforms fold via
+    // Stage 3 signed fingerprint screening (`corr >= 0.98`, `dup_near_identical`).
     assert_eq!(curated(s, clean).verdict, Keep);
-    for id in [wrapper, child, rank] {
-        assert_eq!(curated(s, id).canonical_factor_id, Some(clean));
-    }
-    assert_eq!(curated(s, wrapper).verdict, DupRankWrapper);
-    assert_eq!(curated(s, rank).verdict, DupRankWrapper);
+    assert_eq!(curated(s, neg_clean).verdict, Keep);
+    assert_eq!(curated(s, neg_rank).verdict, DupNearIdentical);
+    assert_eq!(curated(s, neg_rank).canonical_factor_id, Some(neg_clean));
+    assert!(
+        curated(s, neg_rank)
+            .canonical_corr
+            .is_some_and(|r| r >= 0.98)
+    );
+    assert_eq!(curated(s, rank).verdict, DupNearIdentical);
+    assert_eq!(curated(s, rank).canonical_factor_id, Some(clean));
+    assert!(curated(s, rank).canonical_corr.is_some_and(|r| r >= 0.98));
+    assert_eq!(curated(s, child).verdict, DupNearIdentical);
+    assert_eq!(curated(s, child).canonical_factor_id, Some(clean));
+    assert!(curated(s, child).canonical_corr.is_some_and(|r| r >= 0.98));
+    assert_eq!(curated(s, a).verdict, Keep, "{run:?} {:?}", curated(s, a));
+    assert_eq!(curated(s, b).verdict, DupAlgebraic);
+    assert_eq!(curated(s, b).canonical_factor_id, Some(a));
+    // Pure-X health checks still flag low coverage and degenerate ties, while removing empirical deadwood.
+    assert_eq!(curated(s, sparse).verdict, LowCoverage);
+    assert_eq!(curated(s, ties).verdict, DegenerateTies);
+    assert_eq!(curated(s, low_expr).verdict, Keep);
+    // Near-identical positive correlation (>= 0.98) folds to the higher-priority representative.
+    assert_eq!(curated(s, near).verdict, DupNearIdentical);
+    assert_eq!(curated(s, near).canonical_factor_id, Some(clean));
+    assert!(curated(s, near).canonical_corr.is_some_and(|r| r >= 0.98));
+    // Dense-param folding is removed.
+    assert_eq!(curated(s, dense1).verdict, Keep);
+    assert_eq!(curated(s, dense2).verdict, Keep);
     let db = Connection::open(s.path()).unwrap();
     assert!(
         !db.prepare("SELECT 1 FROM factor_fingerprints WHERE factor_id=?")
             .unwrap()
-            .exists([wrapper])
+            .exists([neg_rank])
             .unwrap()
     );
-    assert_eq!(curated(s, a).verdict, Keep, "{run:?} {:?}", curated(s, a));
-    assert_eq!(curated(s, b).verdict, DupAlgebraic);
-    assert_eq!(curated(s, sparse).verdict, LowCoverage);
-    assert_eq!(curated(s, ties).verdict, DegenerateTies);
-    assert_eq!(curated(s, dead).verdict, EmpiricalDeadwood);
-    assert_eq!(
-        curated(s, dead).evidence_end_date.as_deref(),
-        Some("2024-01-25")
-    );
-    assert_eq!(curated(s, near).verdict, DupNearIdentical);
-    assert!(curated(s, near).canonical_corr.is_some_and(|r| r >= 0.95));
-    assert_eq!(curated(s, dense1).verdict, Keep);
-    assert_eq!(
-        curated(s, dense2).verdict,
-        DupDenseParam,
-        "{:?}",
-        curated(s, dense2)
-    );
-    s.set_curation_override(&dead.to_string(), Some(CurationOverride::ForceKeep))
+    s.set_curation_override(&sparse.to_string(), Some(CurationOverride::ForceKeep))
         .unwrap();
     s.set_curation_override(&clean.to_string(), Some(CurationOverride::ForceSkip))
         .unwrap();
@@ -533,11 +548,11 @@ fn curate_factors_four_stage_funnel_promotion_and_flat_pointers() {
         },
     )
     .unwrap();
-    assert_eq!(curated(s, dead).verdict, EmpiricalDeadwood);
+    assert_eq!(curated(s, sparse).verdict, LowCoverage);
     s.curate_factors(&mut data, Some(&pool), &full).unwrap();
-    assert_eq!(curated(s, dead).verdict, Keep);
+    assert_eq!(curated(s, sparse).verdict, Keep);
     assert_eq!(
-        curated(s, dead).manual_override,
+        curated(s, sparse).manual_override,
         Some(CurationOverride::ForceKeep)
     );
     assert_eq!(
@@ -553,6 +568,92 @@ fn curate_factors_four_stage_funnel_promotion_and_flat_pointers() {
             > 0
     );
     assert_fk(&db);
+}
+
+#[test]
+fn curate_factors_exempts_sparse_input_fields_without_writing_fingerprint() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let mut data = curation_market(&f);
+    let pool = ComputePool::new(1);
+    // `evt_forecast_pchg` has 0% coverage on the synthetic bar-only anchor market (< 10% threshold).
+    let sparse_field_id = expression(s, "evt_forecast_pchg", FactorSource::Manual);
+    let run = s
+        .curate_factors(&mut data, Some(&pool), &CurateOptions::default())
+        .unwrap();
+    assert_eq!(run.kept_count, 1);
+    let rec = curated(s, sparse_field_id);
+    assert_eq!(rec.verdict, CurationVerdict::Keep);
+    assert!(rec.fp_config_hash.is_none());
+    let db = Connection::open(s.path()).unwrap();
+    let fp_exists: bool = db
+        .prepare("SELECT 1 FROM factor_fingerprints WHERE factor_id=?")
+        .unwrap()
+        .exists([sparse_field_id])
+        .unwrap();
+    assert!(!fp_exists);
+}
+
+#[test]
+fn curate_factors_crypto_is_static_directed_and_isolated_from_cn_a() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let mut data = curation_market(&f);
+    let pool = ComputePool::new(1);
+    let cn_id = expression(s, "close", FactorSource::Manual);
+    let mk_crypto = |raw: &str| {
+        let expr_toml = format!("[steps]\noutput = '{raw}'");
+        let checked =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, &expr_toml).unwrap();
+        s.write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factors(market,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                 VALUES('crypto','expr',?1,?2,?3,?4,'manual','2025-01-01','2025-01-01')",
+                rusqlite::params![
+                    checked.expr_toml,
+                    checked.expr_hash,
+                    checked.canonical_hash,
+                    checked.oriented_canonical_hash,
+                ],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap()
+    };
+    let c_pos = mk_crypto("close");
+    let c_neg = mk_crypto("-close");
+    let c_sum1 = mk_crypto("close + open");
+    let c_sum2 = mk_crypto("open + close");
+
+    let run = s
+        .curate_factors(
+            &mut data,
+            Some(&pool),
+            &CurateOptions {
+                market: qsuite_core::MarketDomain::Crypto,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(run.market, "crypto");
+    assert!(run.anchor_config.crypto.is_some());
+    assert!(run.anchor_config.stock.is_none());
+    assert_eq!(run.kept_count, 3);
+    assert_eq!(run.dup_count, 1);
+    assert_eq!(curated(s, c_pos).verdict, CurationVerdict::Keep);
+    assert_eq!(curated(s, c_neg).verdict, CurationVerdict::Keep);
+    assert_eq!(curated(s, c_sum1).verdict, CurationVerdict::Keep);
+    assert_eq!(curated(s, c_sum2).verdict, CurationVerdict::DupAlgebraic);
+    assert_eq!(curated(s, c_sum2).canonical_factor_id, Some(c_sum1));
+    assert!(curated(s, c_pos).fp_config_hash.is_none());
+    // CN-A factor must remain untouched by crypto curation.
+    assert!(s.get_factor_curation(&cn_id.to_string()).unwrap().is_none());
+    assert_eq!(
+        s.curation_stats_for_market(Some(qsuite_core::MarketDomain::CnA))
+            .unwrap()
+            .pending_factors,
+        1
+    );
 }
 
 #[test]
@@ -582,8 +683,21 @@ fn seed_study_respects_curation_verdicts_asset_scope_time_firewall() {
         [etf],
     )
     .unwrap();
-    db.execute("UPDATE factor_curations SET verdict='empirical_deadwood',canonical_factor_id=NULL,evidence_end_date='2024-01-25' WHERE factor_id=?",[dead]).unwrap();
-    db.execute("UPDATE factor_curations SET verdict='keep',canonical_factor_id=factor_id WHERE factor_id=?",[similar]).unwrap();
+    db.execute(
+        "UPDATE factor_curations SET verdict='degenerate_ties',canonical_factor_id=NULL WHERE factor_id=?",
+        [dead],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE factor_curations SET verdict='keep',canonical_factor_id=factor_id WHERE factor_id=?",
+        [similar],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE factors SET discovery_end_date='2024-01-22' WHERE id=?",
+        [similar],
+    )
+    .unwrap();
     let mut seed = |name: &str, end: &str| {
         let segments = [StudySegmentInput {
             name: "train".into(),
@@ -612,7 +726,9 @@ fn seed_study_respects_curation_verdicts_asset_scope_time_firewall() {
     let cached = seed("cached", "2024-01-25");
     assert_eq!(cached.eval_cache_hits, 2);
     let past = seed("past", "2024-01-19");
-    assert_eq!(past.candidates_eligible, 3);
+    assert_eq!(past.candidates_eligible, 1);
+    assert_eq!(past.synced_factor_ids, [winner]);
+    assert_eq!(past.firewall_blocked_count, 1);
     for report in [&current, &past, &cached] {
         assert_eq!(report.synced_count, report.candidates_eligible);
         let id = report.synced_factor_ids[0];

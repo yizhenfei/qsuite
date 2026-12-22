@@ -1638,7 +1638,12 @@ async fn background_tasks_lifecycle_http() {
     assert_eq!(completed["progress"]["done"], 64);
     assert_eq!(completed["progress"]["total"], 64);
     assert!(completed["finished_at"].is_string());
-    assert!(completed["curation_summary"]["stock_anchor_range"].is_string());
+    assert!(completed["curation_summary"]["anchor_config"]["stock"]["start_date"].is_string());
+    assert!(completed["curation_summary"]["anchor_config"]["stock"]["end_date"].is_string());
+    let cn_stats = get(&router, "/api/curation/stats?market=cn_a").await;
+    assert!(cn_stats["total_expr_factors"].as_u64().unwrap() > 0);
+    let crypto_stats = get(&router, "/api/curation/stats?market=crypto").await;
+    assert_eq!(crypto_stats["total_expr_factors"], 0);
     api(
         &router,
         Method::POST,

@@ -1537,7 +1537,9 @@ impl ClusterComputeBackend {
                 self.dispatch.scope.clone_from(&v.panel_scope)
             }
             ComputeResponse::CurationPrepared(v) => {
-                self.dispatch.scope.clone_from(&v.stock_panel_scope)
+                if let Some(scope) = v.stock.as_ref().and_then(|s| s.panel_scope.as_ref()) {
+                    self.dispatch.scope.clone_from(scope);
+                }
             }
             ComputeResponse::CurationInspected(v) => {
                 self.dispatch.scope.clone_from(&v.meta.panel_scope)
@@ -2394,6 +2396,7 @@ impl KernelBackend for ClusterComputeBackend {
                                     scope: ScreenScope::Bucket,
                                     fp_config_hash: req.fp_config_hash.clone(),
                                     threshold: req.threshold,
+                                    signed: req.signed,
                                     fp: req.fp.clone(),
                                     base_revision: base_rev,
                                     new_revision: s.shard.target_revision,
@@ -2449,6 +2452,7 @@ impl KernelBackend for ClusterComputeBackend {
                                 scope: ScreenScope::Frame,
                                 fp_config_hash: req.fp_config_hash.clone(),
                                 threshold: req.threshold,
+                                signed: req.signed,
                                 fp: req.fp.clone(),
                                 base_revision: 0,
                                 new_revision: new_rev,
@@ -2500,6 +2504,7 @@ impl KernelBackend for ClusterComputeBackend {
                                 scope: ScreenScope::Frame,
                                 fp_config_hash: req.fp_config_hash.clone(),
                                 threshold: req.threshold,
+                                signed: req.signed,
                                 fp: req.fp.clone(),
                                 base_revision: 0,
                                 new_revision: new_rev,
@@ -2712,6 +2717,7 @@ impl KernelBackend for ClusterComputeBackend {
                                     scope: ScreenScope::Frame,
                                     fp_config_hash: req.fp_config_hash.clone(),
                                     threshold: req.threshold,
+                                    signed: req.signed,
                                     fp: req.fp.clone(),
                                     base_revision: if cacheable { s.frame_base } else { 0 },
                                     new_revision: new_rev,
@@ -2773,6 +2779,7 @@ impl KernelBackend for ClusterComputeBackend {
                                     scope: ScreenScope::Frame,
                                     fp_config_hash: req.fp_config_hash.clone(),
                                     threshold: req.threshold,
+                                    signed: req.signed,
                                     fp: req.fp.clone(),
                                     base_revision: 0,
                                     new_revision: new_rev,
@@ -2813,6 +2820,7 @@ impl KernelBackend for ClusterComputeBackend {
                                     scope: ScreenScope::Frame,
                                     fp_config_hash: req.fp_config_hash.clone(),
                                     threshold: req.threshold,
+                                    signed: req.signed,
                                     fp: req.fp.clone(),
                                     base_revision: 0,
                                     new_revision: new_rev,
@@ -2926,6 +2934,7 @@ impl KernelBackend for ClusterComputeBackend {
                         scope: ScreenScope::Frame,
                         fp_config_hash: req.fp_config_hash.clone(),
                         threshold: req.threshold,
+                        signed: req.signed,
                         fp: req.fp.clone(),
                         base_revision: 0,
                         new_revision: 0,

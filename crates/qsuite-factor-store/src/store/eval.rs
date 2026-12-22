@@ -948,7 +948,7 @@ impl FactorStore {
                 "pending" => conditions.push_str(" AND c.factor_id IS NULL"),
                 "dup" => conditions.push_str(" AND c.verdict LIKE 'dup_%'"),
                 "low_quality" => conditions.push_str(
-                    " AND c.verdict IN ('low_coverage','degenerate_ties','untradable_flicker','mixed_invalid','empirical_deadwood')",
+                    " AND c.verdict IN ('low_coverage','degenerate_ties','mixed_invalid')",
                 ),
                 other => {
                     conditions.push_str(" AND c.verdict = ?");
@@ -1183,6 +1183,203 @@ impl FactorStore {
             gru_spec,
             arena_memberships: arena_memberships_for_factor(&tx, id)?,
         })
+    }
+
+    /// Pure SQLite lookup of a factor's source specification with CAS `BlobSha256` pointer (zero disk I/O).
+    pub fn get_factor_source_spec(
+        &self,
+        factor_id: i64,
+    ) -> Result<qsuite_factor_types::FactorSourceSpec> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Err(FactorStoreError::NotFound(format!("factor #{factor_id}")));
+        };
+        load_factor_source_spec_in(&conn, factor_id, None)
+    }
+
+    /// Pure SQLite lookup of a factor's source specification respecting `RollingContinuation`
+    /// segment models for a given `(study_id, segment_seq)` (zero disk I/O).
+    pub fn get_factor_source_spec_for_study_segment(
+        &self,
+        factor_id: i64,
+        study_id: i64,
+        segment_seq: i32,
+    ) -> Result<qsuite_factor_types::FactorSourceSpec> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Err(FactorStoreError::NotFound(format!("factor #{factor_id}")));
+        };
+        load_factor_source_spec_in(&conn, factor_id, Some((study_id, segment_seq)))
+    }
+
+    /// Batch pure SQLite lookup of factor source specifications (zero disk I/O).
+    pub fn list_factor_source_specs(
+        &self,
+        factor_ids: &[i64],
+    ) -> Result<std::collections::BTreeMap<i64, qsuite_factor_types::FactorSourceSpec>> {
+        let mut out = std::collections::BTreeMap::new();
+        if factor_ids.is_empty() {
+            return Ok(out);
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(out);
+        };
+        for &id in factor_ids {
+            out.insert(id, load_factor_source_spec_in(&conn, id, None)?);
+        }
+        Ok(out)
+    }
+}
+
+fn load_factor_source_spec_in(
+    conn: &Connection,
+    factor_id: i64,
+    study_segment: Option<(i64, i32)>,
+) -> Result<qsuite_factor_types::FactorSourceSpec> {
+    use qsuite_factor_types::{BlobSha256, FactorSourceExtraInput, FactorSourceSpec};
+
+    let (kind_raw, expr_toml, expr_hash): (String, Option<String>, String) = conn
+        .query_row(
+            "SELECT kind, expr_toml, expr_hash FROM factors WHERE id = ?1",
+            [factor_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| FactorStoreError::NotFound(format!("factor #{factor_id}")))?;
+    let kind: FactorKind = parse_stored(kind_raw)?;
+    match kind {
+        FactorKind::Expr => Ok(FactorSourceSpec::Expr {
+            factor_id,
+            expr_toml: expr_toml.ok_or_else(|| {
+                FactorStoreError::Storage(format!(
+                    "expression factor #{factor_id} missing expr_toml"
+                ))
+            })?,
+        }),
+        FactorKind::Lgbm | FactorKind::Linear => {
+            let study_id = study_segment.map_or(0, |(s, _)| s);
+            let spec = lgbm::load_spec(conn, study_id, factor_id)?;
+            let (input_factors, extra_factors, model_sha_raw) = if let Some((sid, seq)) =
+                study_segment
+            {
+                let policy_raw: Option<String> = conn
+                    .query_row(
+                        "SELECT holdout_policy FROM studies WHERE id = ?1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let is_rolling = policy_raw.as_deref() == Some("rolling_continuation");
+                let train_seg: Option<i32> = conn
+                        .query_row(
+                            "SELECT r.segment_seq FROM study_combine_runs r
+                             JOIN tasks t ON t.task_id = r.task_id
+                             WHERE r.study_id = ?1 AND r.result_factor_id = ?2 AND t.status = 'completed'
+                             ORDER BY r.segment_seq ASC, r.task_id ASC LIMIT 1",
+                            params![sid, factor_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .or_else(|| {
+                            conn.query_row(
+                                "SELECT MIN(segment_seq) FROM study_segment_evals
+                                 WHERE study_id = ?1 AND factor_id = ?2",
+                                params![sid, factor_id],
+                                |r| r.get::<_, Option<i32>>(0),
+                            )
+                            .ok()
+                            .flatten()
+                        });
+                if is_rolling && seq > train_seg.unwrap_or(1) {
+                    let seg_row: Option<(String, String, String)> = conn
+                        .query_row(
+                            "SELECT input_factors_json, extra_factors_json, model_blob_sha256
+                                 FROM factor_combine_segment_models
+                                 WHERE factor_id = ?1 AND study_id = ?2 AND segment_seq = ?3",
+                            params![factor_id, sid, seq],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    let (in_json, ex_json, sha) = seg_row.ok_or_else(|| {
+                        FactorStoreError::Conflict(
+                            "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成".into(),
+                        )
+                    })?;
+                    (
+                        serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&in_json)?,
+                        serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&ex_json)?,
+                        sha,
+                    )
+                } else {
+                    (
+                        spec.input_factors,
+                        spec.extra_factors,
+                        spec.model_blob_sha256,
+                    )
+                }
+            } else {
+                (
+                    spec.input_factors,
+                    spec.extra_factors,
+                    spec.model_blob_sha256,
+                )
+            };
+            let ts_zscore_col_indices = lgbm::resolve_ts_zscore_col_indices(
+                &input_factors,
+                &extra_factors,
+                &spec.combine_config,
+            );
+            let ts_norm_window = (!ts_zscore_col_indices.is_empty())
+                .then(|| spec.combine_config.resolved_ts_norm_window());
+            let seen_input_ids: std::collections::BTreeSet<i64> =
+                input_factors.iter().filter_map(|i| i.id).collect();
+            let input_exprs = input_factors.into_iter().map(|i| i.expr_toml).collect();
+            let extra_exprs = extra_factors
+                .into_iter()
+                .filter(|i| i.id.is_none_or(|fid| !seen_input_ids.contains(&fid)))
+                .map(|i| i.expr_toml)
+                .collect();
+            let model_blob_sha256 = BlobSha256::new(model_sha_raw.to_ascii_lowercase())
+                .map_err(FactorStoreError::InvalidInput)?;
+            Ok(FactorSourceSpec::Combine {
+                factor_id,
+                model_kind: spec.combine_config.model_kind(),
+                preprocess: spec.combine_config.effective_preprocess(),
+                sampling: spec.combine_config.sampling(),
+                signal_ema_halflife: spec.combine_config.signal_ema_halflife,
+                winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
+                train_universe: spec.train_universe,
+                train_benchmark: spec.train_benchmark,
+                train_min_list_days: spec.train_min_list_days,
+                input_exprs,
+                extra_exprs,
+                ts_norm_window,
+                ts_zscore_col_indices,
+                model_blob_sha256,
+            })
+        }
+        FactorKind::Gru => {
+            let spec = gru::load_spec(conn, factor_id)?;
+            let model_blob_sha256 = BlobSha256::new(spec.model_blob_sha256.to_ascii_lowercase())
+                .map_err(FactorStoreError::InvalidInput)?;
+            let extra_factors = spec
+                .extra_factors
+                .into_iter()
+                .map(|f| FactorSourceExtraInput {
+                    id: f.id,
+                    name: f.name,
+                    expr_toml: f.expr_toml,
+                })
+                .collect();
+            Ok(FactorSourceSpec::Gru {
+                factor_id,
+                spec_hash: expr_hash,
+                train_universe: spec.train_universe,
+                train_benchmark: spec.train_benchmark,
+                train_min_list_days: spec.train_min_list_days,
+                gru_config: spec.gru_config,
+                extra_factors,
+                model_blob_sha256,
+            })
+        }
     }
 }
 

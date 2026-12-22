@@ -296,7 +296,7 @@ pub fn execute_gp_run(
     // returned by the worker for `evo_train` (populated lazily from `output.meta.fp_config_hash`
     // after the first generation batch).
     let mut range_fp_hash: Option<String> = None;
-    let mut range_fp_rows: Vec<(i64, Vec<u8>)> = Vec::new();
+    let mut range_fp_rows: Vec<qsuite_factor_types::FingerprintRecord> = Vec::new();
     let accepted_ids = store.accepted_factor_ids_in_arena(range.id)?;
 
     // 1. Evolution loop strictly on evo_train.
@@ -368,35 +368,34 @@ pub fn execute_gp_run(
             }
         }
 
-        // Lazily load historical range fingerprints matching the worker's exact `fp_config_hash`.
+        // Lazily load historical arena fingerprints matching the worker's exact `fp_config_hash`.
         if range_fp_hash.is_none() && !accepted_ids.is_empty() {
             let hash = output.meta.fp_config_hash.clone();
-            if let Ok(rows) = store.load_raw_fingerprint_rows(&hash, &accepted_ids) {
-                range_fp_rows = rows
-                    .into_iter()
-                    .map(|row| (row.factor_id, row.compressed_blob))
-                    .collect();
+            if let Ok(rows) = store.list_fingerprints(&hash, &accepted_ids) {
+                range_fp_rows = rows;
             }
             range_fp_hash = Some(hash);
         }
 
-        // Compute coarse max absolute correlation against accepted range factors when available.
+        // Compute coarse max absolute correlation against accepted arena factors when available.
         let mut max_corr_by_key: BTreeMap<usize, f64> = BTreeMap::new();
         if !viable_fps.is_empty() && !range_fp_rows.is_empty() {
             let fp_hash = output.meta.fp_config_hash.clone();
-            let mut screen_blobs = Vec::new();
+            let blobs_dir = store.blobs_dir();
+            let mut builder =
+                BlobAttachmentBuilder::with_max_bytes(MAX_MESSAGE_BYTES - 1024 * 1024);
             let mut candidates = Vec::new();
             for (key_id, mut fp) in viable_fps {
                 let Ok(bytes) = fp.data.bytes(&output.blobs) else {
                     continue;
                 };
-                if screen_blobs.len().saturating_add(bytes.len()) > MAX_MESSAGE_BYTES / 2 {
+                if builder.len().saturating_add(bytes.len()) > MAX_MESSAGE_BYTES / 2 {
                     break;
                 }
-                let offset = screen_blobs.len() as u32;
-                let len = bytes.len() as u32;
-                screen_blobs.extend_from_slice(bytes);
-                fp.data = BlobRef { offset, len };
+                let Ok(data) = builder.attach_bytes(&fp.blob_sha256, bytes) else {
+                    continue;
+                };
+                fp.data = data;
                 candidates.push(WireCurationRep {
                     factor_id: key_id as i64,
                     fingerprint: fp,
@@ -404,43 +403,28 @@ pub fn execute_gp_run(
             }
             if !candidates.is_empty() {
                 let mut added_reps = Vec::new();
-                for (fid, blob) in &range_fp_rows {
-                    if screen_blobs.len().saturating_add(blob.len())
-                        > MAX_MESSAGE_BYTES - 1024 * 1024
-                    {
-                        break;
+                for rec in &range_fp_rows {
+                    let snap = builder.clone();
+                    match pack_wire_fingerprint(rec, &blobs_dir, &mut builder) {
+                        Ok(fingerprint) => added_reps.push(WireCurationRep {
+                            factor_id: rec.factor_id,
+                            fingerprint,
+                        }),
+                        Err(ProtoError::TooLarge) => {
+                            builder = snap;
+                            break;
+                        }
+                        Err(_) => {
+                            builder = snap;
+                        }
                     }
-                    let offset = screen_blobs.len() as u32;
-                    let len = blob.len() as u32;
-                    screen_blobs.extend_from_slice(blob);
-                    added_reps.push(WireCurationRep {
-                        factor_id: *fid,
-                        fingerprint: WireFingerprint {
-                            fp_config_hash: fp_hash.clone(),
-                            data_latest_date: split.train_end.to_string(),
-                            start_date: split.train_start.to_string(),
-                            end_date: split.train_end.to_string(),
-                            universe: range.universe.clone(),
-                            neutralize: train_eval.neutralize.unwrap_or(NeutralizeMode::None),
-                            sample_days: fp_cfg.sample_days,
-                            security_count: output.meta.expected_dims.0,
-                            coverage_ratio: 1.0,
-                            encoding: FingerprintEncoding::Zlib,
-                            expanded_len: output
-                                .meta
-                                .expected_dims
-                                .0
-                                .saturating_mul(output.meta.expected_dims.1),
-                            blob_sha256: String::new(),
-                            data: BlobRef { offset, len },
-                        },
-                    });
                 }
                 if !added_reps.is_empty() {
                     let rep_count = added_reps.len();
                     let screen_req = CurateScreenBatch {
                         bucket_key: None,
                         include_intra_candidates: false,
+                        signed: false,
                         scope: ScreenScope::Frame,
                         fp_config_hash: fp_hash,
                         threshold: config.fitness.corr_threshold,
@@ -451,7 +435,7 @@ pub fn execute_gp_run(
                         added_reps,
                         removed_rep_ids: Vec::new(),
                         candidates,
-                        blobs: screen_blobs,
+                        blobs: builder.into_bytes(),
                     };
                     if let Ok(ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
                         matches,
@@ -840,26 +824,22 @@ pub fn execute_gp_run(
         let full_fp_hash = cand_out.meta.fp_config_hash.clone();
         if range_fp_hash.as_deref() != Some(full_fp_hash.as_str())
             && !accepted_ids.is_empty()
-            && let Ok(rows) = store.load_raw_fingerprint_rows(&full_fp_hash, &accepted_ids)
+            && let Ok(rows) = store.list_fingerprints(&full_fp_hash, &accepted_ids)
         {
-            range_fp_rows = rows
-                .into_iter()
-                .map(|row| (row.factor_id, row.compressed_blob))
-                .collect();
+            range_fp_rows = rows;
         }
 
-        let mut screen_blobs = Vec::new();
+        let blobs_dir = store.blobs_dir();
+        let mut builder = BlobAttachmentBuilder::with_max_bytes(MAX_MESSAGE_BYTES - 1024 * 1024);
         let mut screen_candidates = Vec::new();
         let mut cand_pos_map: Vec<usize> = Vec::new();
         for (idx, item) in gate1_passed.iter().enumerate() {
             if let Some(mut fp) = item.eval_res.fingerprint.clone()
                 && let Ok(bytes) = fp.data.bytes(&cand_out.blobs)
-                && screen_blobs.len().saturating_add(bytes.len()) <= MAX_MESSAGE_BYTES / 2
+                && builder.len().saturating_add(bytes.len()) <= MAX_MESSAGE_BYTES / 2
+                && let Ok(data) = builder.attach_bytes(&fp.blob_sha256, bytes)
             {
-                let offset = screen_blobs.len() as u32;
-                let len = bytes.len() as u32;
-                screen_blobs.extend_from_slice(bytes);
-                fp.data = BlobRef { offset, len };
+                fp.data = data;
                 // Negative candidate IDs distinguish intra-batch matches from positive DB factor IDs.
                 screen_candidates.push(WireCurationRep {
                     factor_id: -(1 + idx as i64),
@@ -878,35 +858,21 @@ pub fn execute_gp_run(
             && (!range_fp_rows.is_empty() || screen_candidates.len() > 1)
         {
             let mut added_reps = Vec::new();
-            for (fid, blob) in &range_fp_rows {
-                if screen_blobs.len().saturating_add(blob.len()) > MAX_MESSAGE_BYTES - 1024 * 1024 {
-                    break;
+            for rec in &range_fp_rows {
+                let snap = builder.clone();
+                match pack_wire_fingerprint(rec, &blobs_dir, &mut builder) {
+                    Ok(fingerprint) => added_reps.push(WireCurationRep {
+                        factor_id: rec.factor_id,
+                        fingerprint,
+                    }),
+                    Err(ProtoError::TooLarge) => {
+                        builder = snap;
+                        break;
+                    }
+                    Err(_) => {
+                        builder = snap;
+                    }
                 }
-                let offset = screen_blobs.len() as u32;
-                let len = blob.len() as u32;
-                screen_blobs.extend_from_slice(blob);
-                added_reps.push(WireCurationRep {
-                    factor_id: *fid,
-                    fingerprint: WireFingerprint {
-                        fp_config_hash: full_fp_hash.clone(),
-                        data_latest_date: range.end_date.clone(),
-                        start_date: range.start_date.clone(),
-                        end_date: range.end_date.clone(),
-                        universe: range.universe.clone(),
-                        neutralize: full_eval.neutralize.unwrap_or(NeutralizeMode::None),
-                        sample_days: fp_cfg.sample_days,
-                        security_count: cand_out.meta.expected_dims.0,
-                        coverage_ratio: 1.0,
-                        encoding: FingerprintEncoding::Zlib,
-                        expanded_len: cand_out
-                            .meta
-                            .expected_dims
-                            .0
-                            .saturating_mul(cand_out.meta.expected_dims.1),
-                        blob_sha256: String::new(),
-                        data: BlobRef { offset, len },
-                    },
-                });
             }
             let threshold =
                 (config.dedup_gate.max_abs_rank_corr - config.dedup_gate.coarse_margin).max(0.0);
@@ -914,6 +880,7 @@ pub fn execute_gp_run(
             let screen_req = CurateScreenBatch {
                 bucket_key: None,
                 include_intra_candidates: screen_candidates.len() > 1,
+                signed: false,
                 scope: ScreenScope::Frame,
                 fp_config_hash: full_fp_hash,
                 threshold,
@@ -924,7 +891,7 @@ pub fn execute_gp_run(
                 added_reps,
                 removed_rep_ids: Vec::new(),
                 candidates: screen_candidates,
-                blobs: screen_blobs,
+                blobs: builder.into_bytes(),
             };
             if let Ok(ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
                 matches,

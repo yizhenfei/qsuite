@@ -251,3 +251,189 @@ BEGIN
     UPDATE mining_arenas SET accepted_expr_generation = accepted_expr_generation + 1
     WHERE id IN (SELECT arena_id FROM mining_arena_factors WHERE factor_id = NEW.id AND status = 'accepted');
 END;
+
+-- 7. Rebuild factor_curations & factor_curation_runs for conservative pure-X directed curation.
+--    Removes dup_rank_wrapper, untradable_flicker, empirical_deadwood, dup_dense_param,
+--    evidence_start_date, evidence_end_date, anchor_max_abs_ic, stock_anchor_range, etf_anchor_range.
+DROP INDEX IF EXISTS idx_factor_curations_seed;
+DROP INDEX IF EXISTS idx_factor_curations_canon_h;
+DROP INDEX IF EXISTS idx_factor_curations_rank_h;
+DROP INDEX IF EXISTS idx_factor_curations_skel_h;
+DROP INDEX IF EXISTS idx_factor_curations_canonical;
+
+CREATE TABLE factor_curations_new (
+    factor_id               INTEGER PRIMARY KEY REFERENCES factors(id) ON DELETE CASCADE,
+    curation_version        INTEGER NOT NULL,
+    verdict                 TEXT NOT NULL CHECK (verdict IN (
+        'keep', 'mixed_invalid', 'dup_algebraic', 'low_coverage', 'degenerate_ties', 'dup_near_identical'
+    )),
+    manual_override         TEXT CHECK (manual_override IN ('force_keep', 'force_skip')),
+    canonical_hash          TEXT NOT NULL,
+    oriented_canonical_hash TEXT NOT NULL,
+    canonical_factor_id     INTEGER REFERENCES factors(id),
+    canonical_corr          REAL,
+    asset_scope             TEXT NOT NULL CHECK (asset_scope IN ('universal','stock_only','etf_only','mixed_invalid')),
+    field_groups            TEXT NOT NULL DEFAULT '',
+    has_outer_ind_neut      INTEGER NOT NULL DEFAULT 0 CHECK (has_outer_ind_neut IN (0,1)),
+    has_standard_windows    INTEGER NOT NULL DEFAULT 1 CHECK (has_standard_windows IN (0,1)),
+    ast_nodes               INTEGER NOT NULL,
+    ast_depth               INTEGER NOT NULL,
+    warmup_days             INTEGER NOT NULL,
+    fp_config_hash          TEXT,
+    coverage_ratio          REAL,
+    max_tie_ratio           REAL,
+    rank_autocorr_1d        REAL,
+    curated_at              TEXT NOT NULL,
+    CHECK (
+        (verdict = 'keep' AND canonical_factor_id = factor_id)
+        OR (verdict LIKE 'dup_%' AND canonical_factor_id IS NOT NULL AND canonical_factor_id != factor_id)
+        OR (verdict != 'keep' AND verdict NOT LIKE 'dup_%' AND canonical_factor_id IS NULL)
+    )
+);
+
+INSERT INTO factor_curations_new (
+    factor_id, curation_version, verdict, manual_override,
+    canonical_hash, oriented_canonical_hash, canonical_factor_id, canonical_corr,
+    asset_scope, field_groups, has_outer_ind_neut, has_standard_windows,
+    ast_nodes, ast_depth, warmup_days, fp_config_hash,
+    coverage_ratio, max_tie_ratio, rank_autocorr_1d, curated_at
+)
+SELECT
+    fc.factor_id,
+    CASE
+        WHEN fc.verdict IN ('dup_rank_wrapper', 'untradable_flicker', 'empirical_deadwood', 'dup_dense_param') THEN 0
+        WHEN fc.verdict IN ('dup_algebraic', 'dup_near_identical')
+             AND (fc.canonical_factor_id IS NULL
+                  OR fc.canonical_factor_id = fc.factor_id
+                  OR NOT EXISTS (SELECT 1 FROM factors pf WHERE pf.id = fc.canonical_factor_id)) THEN 0
+        ELSE fc.curation_version
+    END,
+    CASE
+        WHEN fc.verdict IN ('mixed_invalid', 'low_coverage', 'degenerate_ties') THEN fc.verdict
+        WHEN fc.verdict IN ('dup_algebraic', 'dup_near_identical')
+             AND fc.canonical_factor_id IS NOT NULL
+             AND fc.canonical_factor_id != fc.factor_id
+             AND EXISTS (SELECT 1 FROM factors pf WHERE pf.id = fc.canonical_factor_id) THEN fc.verdict
+        ELSE 'keep'
+    END,
+    fc.manual_override,
+    fc.canonical_hash,
+    COALESCE((SELECT f.oriented_canonical_hash FROM factors f WHERE f.id = fc.factor_id), fc.canonical_hash),
+    CASE
+        WHEN fc.verdict IN ('mixed_invalid', 'low_coverage', 'degenerate_ties') THEN NULL
+        WHEN fc.verdict IN ('dup_algebraic', 'dup_near_identical')
+             AND fc.canonical_factor_id IS NOT NULL
+             AND fc.canonical_factor_id != fc.factor_id
+             AND EXISTS (SELECT 1 FROM factors pf WHERE pf.id = fc.canonical_factor_id) THEN fc.canonical_factor_id
+        ELSE fc.factor_id
+    END,
+    CASE
+        WHEN fc.verdict IN ('dup_algebraic', 'dup_near_identical')
+             AND fc.canonical_factor_id IS NOT NULL
+             AND fc.canonical_factor_id != fc.factor_id
+             AND EXISTS (SELECT 1 FROM factors pf WHERE pf.id = fc.canonical_factor_id) THEN fc.canonical_corr
+        ELSE NULL
+    END,
+    fc.asset_scope,
+    fc.field_groups,
+    fc.has_outer_ind_neut,
+    fc.has_standard_windows,
+    fc.ast_nodes,
+    fc.ast_depth,
+    fc.warmup_days,
+    fc.fp_config_hash,
+    fc.coverage_ratio,
+    fc.max_tie_ratio,
+    fc.rank_autocorr_1d,
+    fc.curated_at
+FROM factor_curations fc
+WHERE EXISTS (SELECT 1 FROM factors f WHERE f.id = fc.factor_id);
+
+DROP TABLE factor_curations;
+ALTER TABLE factor_curations_new RENAME TO factor_curations;
+
+CREATE INDEX idx_factor_curations_seed ON factor_curations(verdict, asset_scope);
+CREATE INDEX idx_factor_curations_oriented_h ON factor_curations(oriented_canonical_hash);
+CREATE INDEX idx_factor_curations_canon_h ON factor_curations(canonical_hash);
+CREATE INDEX idx_factor_curations_canonical ON factor_curations(canonical_factor_id) WHERE canonical_factor_id IS NOT NULL;
+
+CREATE TABLE saved_curation_run_seq AS
+SELECT seq FROM sqlite_sequence WHERE name = 'factor_curation_runs';
+
+CREATE TABLE factor_curation_runs_new (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    market             TEXT NOT NULL DEFAULT 'cn_a' CHECK (market IN ('cn_a', 'crypto')),
+    mode               TEXT NOT NULL CHECK (mode IN ('incremental','full_rebuild')),
+    status             TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('running','completed','failed')),
+    curation_version   INTEGER NOT NULL,
+    anchor_config_json TEXT NOT NULL DEFAULT '{}',
+    scanned_from_id    INTEGER NOT NULL,
+    scanned_to_id      INTEGER NOT NULL,
+    scanned_count      INTEGER NOT NULL,
+    kept_count         INTEGER NOT NULL,
+    dup_count          INTEGER NOT NULL,
+    low_quality_count  INTEGER NOT NULL,
+    elapsed_ms         INTEGER NOT NULL,
+    detail_json        TEXT NOT NULL,
+    error_message      TEXT,
+    started_at         TEXT NOT NULL,
+    finished_at        TEXT,
+    seed_run_id        INTEGER REFERENCES study_seed_runs(task_id),
+    curation_task_id   INTEGER REFERENCES curation_tasks(task_id),
+    CHECK (seed_run_id IS NULL OR curation_task_id IS NULL)
+);
+
+INSERT INTO factor_curation_runs_new (
+    id, market, mode, status, curation_version, anchor_config_json,
+    scanned_from_id, scanned_to_id, scanned_count, kept_count, dup_count,
+    low_quality_count, elapsed_ms, detail_json, error_message,
+    started_at, finished_at, seed_run_id, curation_task_id
+)
+SELECT
+    id,
+    'cn_a',
+    mode,
+    status,
+    curation_version,
+    json_patch(
+        CASE
+            WHEN length(stock_anchor_range) = 22 AND substr(stock_anchor_range, 11, 2) = '..'
+            THEN json_object('stock', json_object(
+                'start_date', substr(stock_anchor_range, 1, 10),
+                'end_date', substr(stock_anchor_range, 13, 10),
+                'fp_config_hash', NULLIF(stock_fp_hash, '')
+            ))
+            ELSE '{}'
+        END,
+        CASE
+            WHEN etf_anchor_range IS NOT NULL AND length(etf_anchor_range) = 22 AND substr(etf_anchor_range, 11, 2) = '..'
+            THEN json_object('etf', json_object(
+                'start_date', substr(etf_anchor_range, 1, 10),
+                'end_date', substr(etf_anchor_range, 13, 10),
+                'fp_config_hash', NULLIF(etf_fp_hash, '')
+            ))
+            ELSE '{}'
+        END
+    ),
+    scanned_from_id,
+    scanned_to_id,
+    scanned_count,
+    kept_count,
+    dup_count,
+    low_quality_count,
+    elapsed_ms,
+    detail_json,
+    error_message,
+    started_at,
+    finished_at,
+    seed_run_id,
+    curation_task_id
+FROM factor_curation_runs;
+
+DROP TABLE factor_curation_runs;
+ALTER TABLE factor_curation_runs_new RENAME TO factor_curation_runs;
+
+UPDATE sqlite_sequence
+   SET seq = max(seq, coalesce((SELECT seq FROM saved_curation_run_seq), 0))
+ WHERE name = 'factor_curation_runs';
+DROP TABLE saved_curation_run_seq;

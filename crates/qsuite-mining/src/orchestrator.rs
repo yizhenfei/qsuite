@@ -2716,6 +2716,7 @@ impl MiningSession<'_> {
                 threshold: gate.max_abs_rank_corr,
                 fp: self.fp.clone(),
                 include_intra_candidates: true,
+                signed: false,
                 shards: plan.logical_shards.clone(),
                 candidates: candidate_wires,
                 candidate_blobs,
@@ -2826,6 +2827,7 @@ impl MiningSession<'_> {
                 threshold: gate.max_abs_rank_corr,
                 fp: self.fp.clone(),
                 include_intra_candidates: false,
+                signed: false,
                 shards: vec![qsuite_worker_proto::LogicalScreenShard {
                     shard_id: 0,
                     total_shards: 1,

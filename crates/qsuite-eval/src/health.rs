@@ -5,6 +5,16 @@ use crate::{
 use std::cmp::Ordering;
 
 pub use qsuite_factor_types::eval::SignalHealthSummary;
+
+/// Pure-X signal health metrics computed without touching forward returns (Y).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SignalXHealthSummary {
+    pub valid_days: usize,
+    pub coverage_ratio: f64,
+    pub max_tie_ratio: f64,
+    pub rank_autocorr_1d: Option<f64>,
+    pub min_input_coverage: f64,
+}
 fn sampled<T>(items: &[T]) -> impl Iterator<Item = &T> {
     let n = items.len().min(64);
     (0..n).map(move |k| &items[k * items.len() / n])
@@ -119,6 +129,105 @@ impl EvalContext<'_> {
             }
         }
         Ok(result)
+    }
+
+    /// Computes pure-X signal health metrics and minimum input-field coverage
+    /// without computing any forward-return IC statistics.
+    pub fn inspect_signal_x_health(
+        &self,
+        signal: &[f64],
+        warmup_days: usize,
+        fields: &qsuite_factor::FieldSet,
+    ) -> Result<SignalXHealthSummary, EvalError> {
+        let sample = self.build_sample_from_factor_signal(signal, warmup_days)?;
+        let days = &sample.observations[sample.first..];
+        let pool =
+            days.iter().map(|o| o.members.len()).sum::<usize>() as f64 / days.len().max(1) as f64;
+        let universe = self.avg_universe_size();
+        let coverage_ratio =
+            if universe.is_finite() && universe > 0.0 && pool.is_finite() && pool >= 0.0 {
+                pool / universe
+            } else {
+                0.0
+            };
+        let min_input_coverage = self.min_input_field_coverage(sample.first, fields);
+        Ok(SignalXHealthSummary {
+            valid_days: days.iter().filter(|o| o.members.len() >= 2).count(),
+            coverage_ratio,
+            max_tie_ratio: ties(days),
+            rank_autocorr_1d: autocorrelation(days),
+            min_input_coverage,
+        })
+    }
+
+    fn min_input_field_coverage(&self, first_obs: usize, fields: &qsuite_factor::FieldSet) -> f64 {
+        use qsuite_core::RiskStatus;
+        use qsuite_factor::{BoolVal, MISSING_GROUP};
+
+        if fields.is_empty() {
+            return 1.0;
+        }
+        let n = self.security_count();
+        let obs_count = self.obs_dates.len();
+        if first_obs >= obs_count || n == 0 {
+            return 0.0;
+        }
+        let mode = self.mode();
+        let mut investable_total = 0usize;
+        let mut field_list: Vec<_> = fields.iter().copied().collect();
+        let mut non_missing = vec![0usize; field_list.len()];
+        for o in first_obs..obs_count {
+            let row = self.panel.eval_start_idx + o;
+            let mask = self.mask.row(row);
+            let risk = self.panel.risk_status.row(row);
+            let groups = &self.obs_groups[o];
+            let circ_cap = if mode.uses_size() {
+                self.panel
+                    .loaded
+                    .numeric
+                    .get(&qsuite_factor::BuiltinField::CircCap)
+                    .map(|col| col.row(row))
+            } else {
+                None
+            };
+            let day_cols: Vec<usize> = (0..n)
+                .filter(|&i| {
+                    mask[i]
+                        && risk[i] == Some(RiskStatus::Normal)
+                        && (!mode.grouped() || groups[i] != MISSING_GROUP)
+                        && (!mode.uses_size()
+                            || circ_cap.is_some_and(|r| r[i].is_finite() && r[i] > 0.0))
+                })
+                .collect();
+            if day_cols.is_empty() {
+                continue;
+            }
+            investable_total += day_cols.len();
+            for (fi, field) in field_list.iter_mut().enumerate() {
+                if let Some(col) = self.panel.loaded.numeric.get(field) {
+                    if row < col.rows() && col.cols() >= n {
+                        let r = col.row(row);
+                        non_missing[fi] += day_cols.iter().filter(|&&i| r[i].is_finite()).count();
+                    }
+                } else if let Some(col) = self.panel.loaded.boolean.get(field)
+                    && row < col.rows()
+                    && col.cols() >= n
+                {
+                    let r = col.row(row);
+                    non_missing[fi] += day_cols
+                        .iter()
+                        .filter(|&&i| r[i] != BoolVal::Missing)
+                        .count();
+                }
+            }
+        }
+        if investable_total == 0 {
+            return 0.0;
+        }
+        non_missing
+            .into_iter()
+            .map(|c| c as f64 / investable_total as f64)
+            .fold(1.0_f64, f64::min)
     }
 }
 
@@ -357,5 +466,44 @@ mod tests {
         assert!((health.max_abs_rank_ic_t_stat - 2.).abs() < 1e-12);
         primary.t_stat = Some(f64::NAN);
         assert!(inspect(&primary).max_abs_rank_ic.abs() < 1e-12);
+    }
+
+    #[test]
+    fn x_health_computes_input_coverage_and_exempts_only_sparse_fields() {
+        use qsuite_factor::{BuiltinField, FieldSet};
+        let (mut view, _c) = fixture(10, 10);
+        let rows = view.panel.rows();
+        let cols = view.panel.securities.len();
+        // Sparse numeric field: only 1 of 10 securities present on half of days -> 5%
+        let mut sparse = vec![f64::NAN; rows * cols];
+        for t in 0..rows {
+            if t % 2 == 0 {
+                sparse[t * cols] = 1.0;
+            }
+        }
+        view.panel.loaded.numeric.insert(
+            BuiltinField::EvtForecastPchg,
+            ColumnBuffer::contiguous(sparse, cols),
+        );
+        // Constant field set: empty -> min_input_coverage = 1.0
+        let ctx = EvalContext(&view);
+        let signal = vec![1.0; 10 * 10];
+        let const_health = ctx
+            .inspect_signal_x_health(&signal, 0, &FieldSet::new())
+            .unwrap();
+        assert_eq!(const_health.min_input_coverage, 1.0);
+        assert_eq!(const_health.coverage_ratio, 1.0);
+        assert_eq!(const_health.max_tie_ratio, 1.0);
+
+        let mut sparse_fields = FieldSet::new();
+        sparse_fields.insert(BuiltinField::EvtForecastPchg);
+        let sparse_health = ctx
+            .inspect_signal_x_health(&signal, 0, &sparse_fields)
+            .unwrap();
+        assert!(
+            sparse_health.min_input_coverage < 0.10,
+            "expected < 0.10, got {}",
+            sparse_health.min_input_coverage
+        );
     }
 }

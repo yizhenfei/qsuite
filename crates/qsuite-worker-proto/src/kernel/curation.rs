@@ -24,20 +24,28 @@ fn calendar(data: &mut DataEngine) -> Result<Vec<TradeDate>> {
 fn anchor(
     dates: &[TradeDate],
     etf: bool,
-    start: Option<TradeDate>,
-    end: Option<TradeDate>,
+    window: qsuite_factor_types::CurationAnchorWindow,
+    default_window: qsuite_factor_types::CurationAnchorWindow,
 ) -> Result<(EvalConfig, TradeDate, TradeDate)> {
     let first = dates[0];
     let latest = *dates.last().unwrap();
-    let lo = first.max(date(if etf { "2018-01-02" } else { "2016-01-04" }));
-    let hi = latest.min(date("2020-12-31"));
-    let (lo, hi) = if dates.iter().filter(|&&d| d >= lo && d <= hi).count() >= 10 {
-        (lo, hi)
+    let clamped_start = first.max(window.start_date);
+    let clamped_end = latest.min(window.end_date);
+    let overlap = if clamped_start <= clamped_end {
+        dates
+            .iter()
+            .filter(|&&d| d >= clamped_start && d <= clamped_end)
+            .count()
     } else {
-        (first, latest)
+        0
     };
-    let start = start.unwrap_or(lo);
-    let end = end.unwrap_or(hi);
+    let (start, end) = if overlap >= 10 {
+        (clamped_start, clamped_end)
+    } else if window == default_window {
+        (first, latest)
+    } else {
+        (window.start_date, window.end_date)
+    };
     if start > end {
         return Err(ProtoError::Config("reversed anchor dates".into()));
     }
@@ -92,33 +100,23 @@ thread_local! {
 }
 pub(crate) fn classify_curate_health(
     forced: bool,
-    shortcut: bool,
     obs_days: usize,
-    health: &qsuite_eval::SignalHealthSummary,
-) -> CurateHealthVerdict {
+    health: &qsuite_eval::SignalXHealthSummary,
+) -> (CurateHealthVerdict, bool) {
     use CurateHealthVerdict::*;
-    if forced {
-        Keep
+    if health.min_input_coverage.is_finite() && health.min_input_coverage < 0.10 {
+        (Keep, true)
+    } else if forced {
+        (Keep, false)
     } else if !health.coverage_ratio.is_finite()
-        || health.coverage_ratio < 0.20
-        || health.valid_days < (obs_days / 2).clamp(1, 120)
+        || health.coverage_ratio < 0.05
+        || health.valid_days < (obs_days / 10).clamp(1, 20)
     {
-        LowCoverage
-    } else if !health.max_tie_ratio.is_finite() || health.max_tie_ratio > 0.85 {
-        DegenerateTies
-    } else if health
-        .rank_autocorr_1d
-        .is_some_and(|r| !r.is_finite() || r < -0.25)
-    {
-        UntradableFlicker
-    } else if !shortcut
-        && (!health.max_abs_rank_ic.is_finite()
-            || !health.max_abs_rank_ic_t_stat.is_finite()
-            || (health.max_abs_rank_ic < 0.010 && health.max_abs_rank_ic_t_stat < 1.65))
-    {
-        EmpiricalDeadwood
+        (LowCoverage, false)
+    } else if !health.max_tie_ratio.is_finite() || health.max_tie_ratio > 0.98 {
+        (DegenerateTies, false)
     } else {
-        Keep
+        (Keep, false)
     }
 }
 
@@ -127,27 +125,49 @@ impl KernelSession<'_> {
         &mut self,
         r: PrepareCurationRequest,
     ) -> Result<PrepareCurationOutput> {
+        r.anchor_config.validate().map_err(ProtoError::Config)?;
+        if r.market == qsuite_core::MarketDomain::Crypto {
+            return Ok(PrepareCurationOutput {
+                market: r.market,
+                stock: None,
+                etf: None,
+                crypto_window: Some(r.anchor_config.crypto),
+            });
+        }
         let dates = calendar(self.data)?;
         if dates.len() < 3 {
             return Err(ProtoError::Config(
                 "curation requires three trading days".into(),
             ));
         }
-        let (mut stock_cfg, stock_start, stock_end) =
-            anchor(&dates, false, r.stock_anchor_start, r.stock_anchor_end)?;
+        let defaults = qsuite_factor_types::CurationAnchorConfig::default();
+        let (mut stock_cfg, stock_start, stock_end) = anchor(
+            &dates,
+            false,
+            r.anchor_config.cn_a_stock,
+            defaults.cn_a_stock,
+        )?;
         let (etf_cfg, etf_start, etf_end) =
-            anchor(&dates, true, r.etf_anchor_start, r.etf_anchor_end)?;
+            anchor(&dates, true, r.anchor_config.cn_a_etf, defaults.cn_a_etf)?;
         let view = anchor_view(self.data, &mut stock_cfg, 0, FieldSet::new())?;
         let ctx = EvalContext(&view);
         Ok(PrepareCurationOutput {
-            stock_fp_hash: ctx.fingerprint_config_hash(&stock_cfg, &CURATION_FP),
-            stock_panel_scope: ctx.panel_cache_scope(&stock_cfg),
-            stock_cfg,
-            stock_start,
-            stock_end,
-            etf_cfg,
-            etf_start,
-            etf_end,
+            market: r.market,
+            stock: Some(PreparedCurationAxis {
+                fp_hash: Some(ctx.fingerprint_config_hash(&stock_cfg, &CURATION_FP)),
+                panel_scope: Some(ctx.panel_cache_scope(&stock_cfg)),
+                cfg: stock_cfg,
+                start: stock_start,
+                end: stock_end,
+            }),
+            etf: Some(PreparedCurationAxis {
+                fp_hash: None,
+                panel_scope: None,
+                cfg: etf_cfg,
+                start: etf_start,
+                end: etf_end,
+            }),
+            crypto_window: None,
         })
     }
 
@@ -182,16 +202,15 @@ impl KernelSession<'_> {
                 let ctx = EvalContext(&view);
                 let signal = evaluate_on_panel(&checked, ctx.panel_view(), ctx.mask())?.values;
                 check_stop(stop)?;
-                let health =
-                    ctx.inspect_signal_health(&signal, checked.warmup_days, &eval, None)?;
-                let verdict = classify_curate_health(
-                    item.forced,
-                    item.shortcut,
-                    ctx.obs_dates.len(),
-                    &health,
-                );
+                let health = ctx.inspect_signal_x_health(
+                    &signal,
+                    checked.warmup_days,
+                    &FieldSet::from_checked(&checked),
+                )?;
+                let (verdict, sparse_input_exempt) =
+                    classify_curate_health(item.forced, ctx.obs_dates.len(), &health);
 
-                let fingerprint = if verdict == Keep {
+                let fingerprint = if verdict == Keep && !sparse_input_exempt {
                     Some(
                         ctx.dedup_panel_and_fingerprint(&signal, checked.warmup_days, &eval, &fp)?
                             .1,
@@ -203,10 +222,10 @@ impl KernelSession<'_> {
                     CurateInspectResult {
                         factor_id: item.factor_id,
                         verdict,
+                        sparse_input_exempt,
                         coverage_ratio: health.coverage_ratio,
                         max_tie_ratio: health.max_tie_ratio,
                         rank_autocorr_1d: health.rank_autocorr_1d,
-                        anchor_max_abs_ic: health.max_abs_rank_ic,
                         fingerprint: None,
                     },
                     fingerprint,
@@ -381,7 +400,7 @@ impl KernelSession<'_> {
     }
 }
 
-use qsuite_eval::{PreparedFingerprint, screen_prepared};
+use qsuite_eval::{PreparedFingerprint, screen_prepared, screen_prepared_signed};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -490,6 +509,7 @@ impl KernelSession<'_> {
         let CurateScreenBatch {
             bucket_key,
             include_intra_candidates,
+            signed,
             scope,
             fp_config_hash,
             threshold,
@@ -608,17 +628,30 @@ impl KernelSession<'_> {
                     .filter_map(|(position, rep)| (*position > idx).then_some(rep))
                     .chain(intra)
                     .map(|(i, p)| (*i, p.as_ref()));
-                let mut hits = screen_prepared(cand.raw(), reps, threshold, &fp)?;
-                hits.sort_by(|a, b| {
-                    b.approx_abs_corr
-                        .total_cmp(&a.approx_abs_corr)
-                        .then(a.id.cmp(&b.id))
-                });
+                let mut hits = if signed {
+                    screen_prepared_signed(cand.raw(), reps, threshold, &fp)?
+                } else {
+                    screen_prepared(cand.raw(), reps, threshold, &fp)?
+                };
+                if signed {
+                    hits.sort_by(|a, b| {
+                        b.approx_corr
+                            .total_cmp(&a.approx_corr)
+                            .then(a.id.cmp(&b.id))
+                    });
+                } else {
+                    hits.sort_by(|a, b| {
+                        b.approx_abs_corr
+                            .total_cmp(&a.approx_abs_corr)
+                            .then(a.id.cmp(&b.id))
+                    });
+                }
                 Ok(hits
                     .into_iter()
                     .map(|hit| CoarseMatchWire {
                         id: hit.id,
                         approx_abs_corr: hit.approx_abs_corr,
+                        approx_corr: hit.approx_corr,
                     })
                     .collect())
             },
@@ -688,6 +721,7 @@ fn screen_batch(
     CurateScreenBatch {
         bucket_key: None,
         include_intra_candidates: true,
+        signed: false,
         scope: ScreenScope::Bucket,
         fp_config_hash: "test".into(),
         threshold: 0.88,
@@ -1112,54 +1146,54 @@ fn curate_screen_cancel_preserves_base_revision_for_idempotent_retry() {
 }
 
 #[test]
-fn curate_health_rejects_nan_metrics() {
+fn curate_health_pure_x_thresholds_and_sparse_input_exemption() {
     use CurateHealthVerdict::*;
-    let healthy = || qsuite_eval::SignalHealthSummary {
+    let healthy = || qsuite_eval::SignalXHealthSummary {
         valid_days: 150,
         coverage_ratio: 0.85,
         max_tie_ratio: 0.10,
-        rank_autocorr_1d: Some(0.50),
-        max_pos_rank_ic: 0.04,
-        max_pos_rank_ic_t_stat: 3.0,
-        max_abs_rank_ic: 0.04,
-        max_abs_rank_ic_t_stat: 3.0,
+        rank_autocorr_1d: Some(-0.90), // High flicker no longer rejects in conservative pure-X mode
+        min_input_coverage: 0.80,
     };
-    assert_eq!(classify_curate_health(false, false, 200, &healthy()), Keep);
+    assert_eq!(
+        classify_curate_health(false, 200, &healthy()),
+        (Keep, false)
+    );
+
+    let mut sparse = healthy();
+    sparse.min_input_coverage = 0.05;
+    sparse.coverage_ratio = 0.01;
+    sparse.max_tie_ratio = 0.99;
+    assert_eq!(classify_curate_health(false, 200, &sparse), (Keep, true));
 
     let mut nan_cov = healthy();
     nan_cov.coverage_ratio = f64::NAN;
     assert_eq!(
-        classify_curate_health(false, false, 200, &nan_cov),
-        LowCoverage
+        classify_curate_health(false, 200, &nan_cov),
+        (LowCoverage, false)
     );
+
+    let mut low_cov = healthy();
+    low_cov.coverage_ratio = 0.04;
+    assert_eq!(
+        classify_curate_health(false, 200, &low_cov),
+        (LowCoverage, false)
+    );
+
+    let mut keep_cov = healthy();
+    keep_cov.coverage_ratio = 0.06;
+    assert_eq!(classify_curate_health(false, 200, &keep_cov), (Keep, false));
 
     let mut nan_tie = healthy();
     nan_tie.max_tie_ratio = f64::NAN;
     assert_eq!(
-        classify_curate_health(false, false, 200, &nan_tie),
-        DegenerateTies
+        classify_curate_health(false, 200, &nan_tie),
+        (DegenerateTies, false)
     );
 
-    let mut nan_ac = healthy();
-    nan_ac.rank_autocorr_1d = Some(f64::NAN);
-    assert_eq!(
-        classify_curate_health(false, false, 200, &nan_ac),
-        UntradableFlicker
-    );
-
-    let mut nan_ic = healthy();
-    nan_ic.max_abs_rank_ic = f64::NAN;
-    assert_eq!(
-        classify_curate_health(false, false, 200, &nan_ic),
-        EmpiricalDeadwood
-    );
-
-    let mut nan_t = healthy();
-    nan_t.max_abs_rank_ic_t_stat = f64::NAN;
-    assert_eq!(
-        classify_curate_health(false, false, 200, &nan_t),
-        EmpiricalDeadwood
-    );
+    let mut keep_tie = healthy();
+    keep_tie.max_tie_ratio = 0.97;
+    assert_eq!(classify_curate_health(false, 200, &keep_tie), (Keep, false));
 }
 
 #[test]

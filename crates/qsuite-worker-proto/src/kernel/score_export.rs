@@ -251,7 +251,7 @@ impl KernelSession<'_> {
         let gru_backend = qsuite_gru::probe_gru_backend();
 
         let (table, origin) = match req.source {
-            WireBacktestFactorSource::Expr { expr_toml } => {
+            WireFactorSource::Expr { expr_toml } => {
                 let spec = FactorSpec::parse_toml(&expr_toml)?;
                 let checked = check_factor(&spec)?;
                 let key = BacktestSignalKey::for_expr(
@@ -288,7 +288,7 @@ impl KernelSession<'_> {
                     Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
                 })?
             }
-            WireBacktestFactorSource::Combine {
+            WireFactorSource::Combine {
                 model_kind,
                 preprocess,
                 sampling,
@@ -417,7 +417,7 @@ impl KernelSession<'_> {
                     Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
                 })?
             }
-            WireBacktestFactorSource::Gru {
+            WireFactorSource::Gru {
                 spec_hash,
                 train_universe,
                 train_benchmark,
@@ -903,7 +903,7 @@ mod tests {
             study_universe: eval.universe.clone(),
             study_benchmark: eval.benchmark,
             study_min_list_days: eval.min_list_days,
-            source: WireBacktestFactorSource::Combine {
+            source: WireFactorSource::Combine {
                 model_kind: CombineModelKind::Lgbm,
                 preprocess: cfg.preprocess,
                 sampling: cfg.sampling(),

@@ -1,10 +1,10 @@
 use crate::ComputeBackend;
-use qsuite_factor_store::{FactorStore, RawFingerprintRow};
+use qsuite_factor_store::FactorStore;
 use qsuite_worker_proto::{
-    BlobRef, ComputeKind, ContextMeta, DEFAULT_SCREEN_SHARDS, FingerprintEncoding,
-    LogicalScreenShard, MAX_MESSAGE_BYTES, ProtoError, ScreenRepChunk, ScreenShardDelta,
-    ScreenShardProvider, WireCurationRep, WireFingerprint, compute_screen_shard_revision,
-    screen_shard_index,
+    BlobAttachmentBuilder, BlobRef, ComputeKind, ContextMeta, DEFAULT_SCREEN_SHARDS,
+    FingerprintEncoding, LogicalScreenShard, MAX_MESSAGE_BYTES, ProtoError, ScreenRepChunk,
+    ScreenShardDelta, ScreenShardProvider, WireCurationRep, WireFingerprint,
+    compute_screen_shard_revision, pack_wire_fingerprint, screen_shard_index,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -412,25 +412,26 @@ impl ScreenShardProvider for MiningShardProvider<'_> {
         let batch = &ids[..batch_cap];
         let rows = self
             .store
-            .load_raw_fingerprint_rows(&self.meta.fp_config_hash, batch)
+            .list_fingerprints(&self.meta.fp_config_hash, batch)
             .map_err(|e| ProtoError::Storage(e.to_string()))?;
-        let mut by_id: BTreeMap<i64, RawFingerprintRow> =
+        let mut by_id: BTreeMap<i64, qsuite_factor_types::FingerprintRecord> =
             rows.into_iter().map(|row| (row.factor_id, row)).collect();
+        let blobs_dir = self.store.blobs_dir();
         let mut reps = Vec::new();
-        let mut blobs = Vec::new();
+        let mut builder = BlobAttachmentBuilder::with_max_bytes(max_blob);
         let mut expanded = 0usize;
         let mut consumed = 0usize;
         for &id in batch {
             if stop.load(Ordering::Acquire) {
                 return Err(ProtoError::Cancelled);
             }
-            let Some(row) = by_id.remove(&id) else {
+            let Some(rec) = by_id.remove(&id) else {
                 return Err(ProtoError::Storage(format!(
                     "missing representative fingerprint blob for factor #{id}"
                 )));
             };
-            if row.fp_config_hash != self.meta.fp_config_hash
-                || (row.security_count, row.sample_days) != self.meta.expected_dims
+            if rec.fp_config_hash.as_str() != self.meta.fp_config_hash
+                || (rec.security_count, rec.sample_days) != self.meta.expected_dims
             {
                 return Err(ProtoError::Storage(format!(
                     "fingerprint context mismatch for factor #{id}"
@@ -440,60 +441,31 @@ impl ScreenShardProvider for MiningShardProvider<'_> {
                 .expected_members
                 .get(screen_shard_index(id, self.expected_members.len()))
                 .and_then(|m| m.get(&id))
-                && row.blob_sha256 != *expected_sha
+                && rec.blob_sha256.as_str() != *expected_sha
             {
                 return Err(ProtoError::Storage(format!(
                     "fingerprint blob sha256 mismatch for factor #{id}"
                 )));
             }
-            let blob_len = row.compressed_blob.len();
-            let est = row
+            let est = rec
                 .sample_days
-                .checked_mul(row.security_count)
-                .ok_or(ProtoError::TooLarge)?
-                .max(blob_len);
-            if consumed > 0
-                && (expanded.saturating_add(est) > max_expanded
-                    || blobs.len().saturating_add(blob_len) > max_blob)
-            {
+                .checked_mul(rec.security_count)
+                .ok_or(ProtoError::TooLarge)?;
+            if consumed > 0 && expanded.saturating_add(est) > max_expanded {
                 break;
             }
-            if est > max_expanded || blob_len > max_blob {
+            if est > max_expanded {
                 return Err(ProtoError::TooLarge);
             }
-            let neutralize = row
-                .neutralize
-                .parse()
-                .map_err(|e| ProtoError::Storage(format!("invalid neutralize mode: {e}")))?;
-            let data = BlobRef {
-                offset: u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?,
-                len: u32::try_from(blob_len).map_err(|_| ProtoError::TooLarge)?,
+            let snap = builder.clone();
+            let wire = match pack_wire_fingerprint(&rec, &blobs_dir, &mut builder) {
+                Ok(w) => w,
+                Err(ProtoError::TooLarge) if consumed > 0 => {
+                    builder = snap;
+                    break;
+                }
+                Err(e) => return Err(e),
             };
-            let expanded_len = row
-                .sample_days
-                .checked_mul(row.security_count)
-                .ok_or(ProtoError::Invalid("fingerprint dimensions"))?;
-            let blob_sha256 = {
-                use sha2::{Digest, Sha256};
-                format!("{:x}", Sha256::digest(&row.compressed_blob))
-            };
-            let wire = WireFingerprint {
-                fp_config_hash: row.fp_config_hash,
-                data_latest_date: row.data_latest_date,
-                start_date: row.start_date,
-                end_date: row.end_date,
-                universe: row.universe,
-                neutralize,
-                sample_days: row.sample_days,
-                security_count: row.security_count,
-                coverage_ratio: row.coverage_ratio,
-                encoding: FingerprintEncoding::Zlib,
-                expanded_len,
-                blob_sha256,
-                data,
-            };
-            wire.expanded_len()?;
-            blobs.extend_from_slice(&row.compressed_blob);
             expanded = expanded.saturating_add(est);
             reps.push(WireCurationRep {
                 factor_id: id,
@@ -501,7 +473,13 @@ impl ScreenShardProvider for MiningShardProvider<'_> {
             });
             consumed += 1;
         }
-        Ok((consumed, ScreenRepChunk { reps, blobs }))
+        Ok((
+            consumed,
+            ScreenRepChunk {
+                reps,
+                blobs: builder.into_bytes(),
+            },
+        ))
     }
 }
 

@@ -1,0 +1,232 @@
+use crate::{
+    BlobAttachmentBuilder, FingerprintEncoding, ProtoError, WireCombineInputFactor,
+    WireFactorSource, WireFingerprint,
+};
+use qsuite_factor_types::{FactorSourceSpec, FingerprintRecord};
+use std::path::Path;
+
+fn valid_zlib_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 {
+        return false;
+    }
+    let cmf = bytes[0];
+    let flg = bytes[1];
+    (cmf & 0x0f) == 8
+        && (cmf >> 4) <= 7
+        && (flg & 0x20) == 0
+        && ((u16::from(cmf) << 8 | u16::from(flg)) % 31 == 0)
+}
+
+/// Loads referenced model blobs from CAS `blobs_dir`, verifies SHA-256 digests,
+/// deduplicates frame-tail attachments, and produces a unified `WireFactorSource`.
+///
+/// Must be called outside SQLite transactions.
+pub fn pack_wire_factor_source(
+    spec: FactorSourceSpec,
+    blobs_dir: &Path,
+    attachments: &mut BlobAttachmentBuilder,
+) -> Result<WireFactorSource, ProtoError> {
+    match spec {
+        FactorSourceSpec::Expr { expr_toml, .. } => Ok(WireFactorSource::Expr { expr_toml }),
+        FactorSourceSpec::Combine {
+            model_kind,
+            preprocess,
+            sampling,
+            signal_ema_halflife,
+            winsor_clip_sigma,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            input_exprs,
+            extra_exprs,
+            ts_norm_window,
+            ts_zscore_col_indices,
+            model_blob_sha256,
+            ..
+        } => {
+            let model_sha256 = model_blob_sha256.into_inner();
+            let model_blob = attachments.attach_from_blobs_dir(blobs_dir, &model_sha256)?;
+            let train_universe = train_universe.parse().map_err(|_| {
+                ProtoError::Config(format!("invalid train_universe {train_universe:?}"))
+            })?;
+            let train_benchmark = train_benchmark.parse().map_err(|_| {
+                ProtoError::Config(format!("invalid train_benchmark {train_benchmark:?}"))
+            })?;
+            Ok(WireFactorSource::Combine {
+                model_kind,
+                preprocess,
+                sampling,
+                signal_ema_halflife,
+                winsor_clip_sigma,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                input_exprs,
+                extra_exprs,
+                ts_norm_window,
+                ts_zscore_col_indices,
+                model_sha256,
+                model_blob,
+            })
+        }
+        FactorSourceSpec::Gru {
+            spec_hash,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            gru_config,
+            extra_factors,
+            model_blob_sha256,
+            ..
+        } => {
+            let model_sha256 = model_blob_sha256.into_inner();
+            let model_blob = attachments.attach_from_blobs_dir(blobs_dir, &model_sha256)?;
+            let train_universe = train_universe.parse().map_err(|_| {
+                ProtoError::Config(format!("invalid train_universe {train_universe:?}"))
+            })?;
+            let train_benchmark = train_benchmark.parse().map_err(|_| {
+                ProtoError::Config(format!("invalid train_benchmark {train_benchmark:?}"))
+            })?;
+            let extra_factors = extra_factors
+                .into_iter()
+                .map(|f| WireCombineInputFactor {
+                    id: f.id,
+                    name: f.name,
+                    expr_toml: f.expr_toml,
+                })
+                .collect();
+            Ok(WireFactorSource::Gru {
+                spec_hash,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                gru_config,
+                extra_factors,
+                model_sha256,
+                model_blob,
+            })
+        }
+    }
+}
+
+/// Loads a compressed zlib fingerprint blob from CAS `blobs_dir`, validates its
+/// SHA-256 digest and zlib header WITHOUT decompressing, and attaches it to the
+/// frame-tail `BlobAttachmentBuilder`.
+///
+/// Must be called outside SQLite transactions.
+pub fn pack_wire_fingerprint(
+    record: &FingerprintRecord,
+    blobs_dir: &Path,
+    attachments: &mut BlobAttachmentBuilder,
+) -> Result<WireFingerprint, ProtoError> {
+    let expanded_len = record
+        .sample_days
+        .checked_mul(record.security_count)
+        .filter(|&n| n <= crate::MAX_MESSAGE_BYTES)
+        .ok_or(ProtoError::Invalid("fingerprint dimensions"))?;
+    let neutralize = record
+        .neutralize
+        .parse()
+        .map_err(|_| ProtoError::Invalid("invalid fingerprint neutralize mode"))?;
+    let blob_sha256 = record.blob_sha256.as_str().to_owned();
+    let data = attachments.attach_from_blobs_dir(blobs_dir, &blob_sha256)?;
+    let bytes = data.bytes(attachments.as_bytes())?;
+    if !valid_zlib_header(bytes) {
+        return Err(ProtoError::Invalid("invalid zlib fingerprint header"));
+    }
+    Ok(WireFingerprint {
+        fp_config_hash: record.fp_config_hash.as_str().to_owned(),
+        data_latest_date: record.data_latest_date.clone(),
+        start_date: record.start_date.clone(),
+        end_date: record.end_date.clone(),
+        universe: record.universe.clone(),
+        neutralize,
+        sample_days: record.sample_days,
+        security_count: record.security_count,
+        coverage_ratio: record.coverage_ratio,
+        encoding: FingerprintEncoding::Zlib,
+        expanded_len,
+        blob_sha256,
+        data,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sha256_hex;
+    use flate2::{Compression, write::ZlibEncoder};
+    use qsuite_factor_types::{BlobSha256, FingerprintConfigHash};
+    use std::io::Write;
+
+    fn write_blob(dir: &Path, bytes: &[u8]) -> BlobSha256 {
+        let sha = sha256_hex(bytes);
+        let shard = dir.join(&sha[..2]);
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::write(shard.join(&sha), bytes).unwrap();
+        BlobSha256::new(sha).unwrap()
+    }
+
+    #[test]
+    fn blob_attachment_builder_dedups_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"model-payload-1";
+        let sha = write_blob(dir.path(), bytes);
+        let mut b = BlobAttachmentBuilder::new();
+        let r1 = b.attach_from_blobs_dir(dir.path(), sha.as_str()).unwrap();
+        let r2 = b.attach_from_blobs_dir(dir.path(), sha.as_str()).unwrap();
+        assert_eq!(r1, r2);
+        assert_eq!(b.len(), bytes.len());
+        assert!(b.attach_bytes(&"0".repeat(64), bytes).is_err());
+
+        // Corrupt on-disk blob must fail verification on next builder.
+        let path = dir.path().join(&sha.as_str()[..2]).join(sha.as_str());
+        std::fs::write(path, b"corrupted").unwrap();
+        let mut b2 = BlobAttachmentBuilder::new();
+        assert!(b2.attach_from_blobs_dir(dir.path(), sha.as_str()).is_err());
+    }
+
+    #[test]
+    fn pack_wire_factor_source_and_fingerprint_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut attachments = BlobAttachmentBuilder::new();
+
+        // Expr source
+        let expr = pack_wire_factor_source(
+            FactorSourceSpec::Expr {
+                factor_id: 1,
+                expr_toml: "[steps]\noutput='close'".into(),
+            },
+            dir.path(),
+            &mut attachments,
+        )
+        .unwrap();
+        assert!(matches!(expr, WireFactorSource::Expr { .. }));
+        assert!(attachments.is_empty());
+
+        // Compressed fingerprint zero-decompression packing
+        let raw = vec![10i8, -10, 20, -20];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw.iter().map(|&v| v as u8).collect::<Vec<_>>())
+            .unwrap();
+        let zbytes = enc.finish().unwrap();
+        let sha = write_blob(dir.path(), &zbytes);
+        let rec = FingerprintRecord {
+            factor_id: 7,
+            fp_config_hash: FingerprintConfigHash::new("fp_hash").unwrap(),
+            data_latest_date: "2024-01-02".into(),
+            start_date: "2024-01-01".into(),
+            end_date: "2024-01-02".into(),
+            universe: "all-stock".into(),
+            neutralize: "none".into(),
+            sample_days: 2,
+            security_count: 2,
+            coverage_ratio: 0.9,
+            blob_sha256: sha,
+        };
+        let wire = pack_wire_fingerprint(&rec, dir.path(), &mut attachments).unwrap();
+        assert_eq!(wire.encoding, FingerprintEncoding::Zlib);
+        assert_eq!(wire.expanded_len, 4);
+        assert_eq!(wire.unpack(attachments.as_bytes()).unwrap().data, raw);
+    }
+}

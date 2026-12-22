@@ -15,12 +15,12 @@ pub use store::factor_sets::{
 pub use store::mining::*;
 pub use store::{
     AcceptedExprFpMeta, EXPR_ANALYSIS_VERSION, FACTOR_MIGRATIONS, FactorStore,
-    PreparedRawFingerprint, RawFingerprintRow, SHARD_CHECKPOINT_KEY, SegmentEvalTaskRecord,
-    ShardCheckpointState, active_blob_hashes_in, active_fingerprint_blob_hashes_in,
-    active_model_blob_hashes_in, active_shard_checkpoint_blob_hashes_in, curation,
-    fingerprint_control_plane_codec_ops, gp, migrate_factor_namespace,
-    migrate_factor_namespace_with_paths, migrate_factor_pre_convergence_with_paths,
-    migrate_factor_schema, resolve_ts_zscore_col_indices,
+    PreparedRawFingerprint, SHARD_CHECKPOINT_KEY, SegmentEvalTaskRecord, ShardCheckpointState,
+    active_blob_hashes_in, active_fingerprint_blob_hashes_in, active_model_blob_hashes_in,
+    active_shard_checkpoint_blob_hashes_in, curation, fingerprint_control_plane_codec_ops, gp,
+    migrate_factor_namespace, migrate_factor_namespace_with_paths,
+    migrate_factor_pre_convergence_with_paths, migrate_factor_schema,
+    resolve_ts_zscore_col_indices,
 };
 pub use types::*;
 

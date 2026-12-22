@@ -1929,6 +1929,8 @@ pub struct SiteSettingsOverride {
         with = "rust_decimal::serde::str_option"
     )]
     pub usd_to_cny: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curation_anchors: Option<qsuite_factor_types::CurationAnchorConfig>,
 }
 
 pub(crate) fn cost_to_usd(amount: Decimal, currency: &str, usd_to_cny: Decimal) -> Decimal {

@@ -45,5 +45,13 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> Result<()> {
             ])?;
         }
     }
+    tx.execute(
+        "UPDATE factor_curations
+            SET oriented_canonical_hash = COALESCE(
+                (SELECT f.oriented_canonical_hash FROM factors f WHERE f.id = factor_curations.factor_id),
+                oriented_canonical_hash
+            )",
+        [],
+    )?;
     Ok(())
 }

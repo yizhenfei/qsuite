@@ -169,6 +169,7 @@ pub struct SiteSettingsValues {
     pub local_enabled: bool,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
+    pub curation_anchors: qsuite_factor_types::CurationAnchorConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,6 +184,7 @@ pub struct SiteSettings {
     pub local_enabled: bool,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
+    pub curation_anchors: qsuite_factor_types::CurationAnchorConfig,
     pub defaults: SiteSettingsValues,
 }
 
@@ -214,6 +216,8 @@ pub struct UpdateSiteSettingsInput {
     pub local_enabled: Option<bool>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub usd_to_cny: Option<Decimal>,
+    #[serde(default)]
+    pub curation_anchors: Option<qsuite_factor_types::CurationAnchorConfig>,
 }
 
 impl SiteSettingsValues {
@@ -232,6 +236,7 @@ impl SiteSettingsValues {
                 .idle_timeout_secs
                 .unwrap_or(cfg.worker.idle_timeout_secs),
             usd_to_cny: saved.usd_to_cny.unwrap_or(cfg.usd_to_cny),
+            curation_anchors: saved.curation_anchors.unwrap_or_default(),
         }
     }
 
@@ -275,6 +280,9 @@ impl SiteSettingsValues {
         if self.idle_timeout_secs > i64::MAX as u64 {
             return Err(invalid("idle_timeout_secs"));
         }
+        self.curation_anchors
+            .validate()
+            .map_err(JobsError::Invalid)?;
         Ok(())
     }
 
@@ -289,6 +297,7 @@ impl SiteSettingsValues {
             dedup_panel_cache_mb: self.dedup_panel_cache_mb,
             idle_timeout_secs: self.idle_timeout_secs,
             usd_to_cny: self.usd_to_cny,
+            curation_anchors: self.curation_anchors,
             defaults: Self::resolve(cfg, &Default::default()),
         }
     }
@@ -865,6 +874,7 @@ impl JobManager {
         }
         saved.idle_timeout_secs = input.idle_timeout_secs.or(saved.idle_timeout_secs);
         saved.usd_to_cny = input.usd_to_cny.or(saved.usd_to_cny);
+        saved.curation_anchors = input.curation_anchors.or(saved.curation_anchors);
         let next = SiteSettingsValues::resolve(&self.inner.cfg, &saved);
         next.validate()?;
         self.store().set_site_settings(&saved)?;

@@ -142,8 +142,7 @@ fn logical_screen_stream_keeps_warm_shards_and_matches_serial_bit_for_bit() {
     assert_eq!(curated(s, wrapper).verdict, Keep);
     assert_eq!(curated(s, dense).verdict, Keep);
     let row = curated(s, other);
-    assert_eq!(row.verdict, DupDenseParam);
-    assert!((0.88..0.95).contains(&row.canonical_corr.unwrap()));
+    assert_eq!(row.verdict, Keep);
     let first = snapshot(s);
     backend.trace.lock().unwrap().second = true;
     let clean = manual("close");
@@ -157,14 +156,16 @@ fn logical_screen_stream_keeps_warm_shards_and_matches_serial_bit_for_bit() {
     manual("ts_corr(volume,open,3)");
     s.curate_factors_with_backend(&mut backend, &opts, None)
         .unwrap();
-    assert_eq!(curated(s, wrapper).canonical_factor_id, Some(clean));
-    assert_eq!(curated(s, wrapper).verdict, DupRankWrapper);
-    assert_eq!(curated(s, rank).coverage_ratio, None);
-    assert_eq!(curated(s, rank).verdict, DupRankWrapper);
+    assert_eq!(curated(s, wrapper).verdict, Keep);
+    assert_eq!(curated(s, clean).verdict, Keep);
+    assert_eq!(curated(s, rank).verdict, DupNearIdentical);
+    assert_eq!(curated(s, rank).canonical_factor_id, Some(clean));
+    assert!(curated(s, rank).canonical_corr.unwrap() >= 0.98);
     assert_eq!(curated(s, algebraic).canonical_factor_id, Some(corr));
     assert_eq!(curated(s, algebraic).verdict, DupAlgebraic);
     assert_eq!(curated(s, near).verdict, DupNearIdentical);
-    assert!(curated(s, near).canonical_corr.unwrap() >= 0.95);
+    assert_eq!(curated(s, near).canonical_factor_id, Some(clean));
+    assert!(curated(s, near).canonical_corr.unwrap() >= 0.98);
     let t = backend.trace.lock().unwrap();
     assert_eq!(t.supply.last(), Some(&0));
     assert!(t.supply.contains(&9));

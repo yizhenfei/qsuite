@@ -2289,7 +2289,7 @@ fn checked_add(a: u64, b: u64, label: &'static str) -> Result<u64, ProtoError> {
 }
 
 fn estimate_source_recompute_bytes(
-    source: &WireBacktestFactorSource,
+    source: &WireFactorSource,
     days: u64,
     securities: u64,
 ) -> Result<u64, ProtoError> {
@@ -2297,8 +2297,8 @@ fn estimate_source_recompute_bytes(
     let cells = checked_mul(days, securities, "cells")?;
     let signal_f64 = checked_mul(cells, 8, "signal_f64")?;
     match source {
-        WireBacktestFactorSource::Expr { .. } => Ok(signal_f64),
-        WireBacktestFactorSource::Combine {
+        WireFactorSource::Expr { .. } => Ok(signal_f64),
+        WireFactorSource::Combine {
             input_exprs,
             extra_exprs,
             ..
@@ -2308,7 +2308,7 @@ fn estimate_source_recompute_bytes(
                 checked_mul(checked_mul(cells, features, "lgbm_cells")?, 4, "lgbm_grid")?;
             checked_add(raw_grid.min(SPILL_CAP_BYTES), signal_f64, "lgbm_total")
         }
-        WireBacktestFactorSource::Gru {
+        WireFactorSource::Gru {
             gru_config,
             extra_factors,
             ..
@@ -2440,14 +2440,14 @@ pub fn estimate_eval_gru_private_bytes(
 
 #[cfg(any(feature = "backtest", test))]
 pub(crate) fn estimate_factor_signal_bytes(
-    source: &WireBacktestFactorSource,
+    source: &WireFactorSource,
     eval_days: u64,
     sec: u64,
 ) -> u64 {
     const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
     let retained_signals = eval_days.saturating_mul(sec).saturating_mul(24);
     let signal_gen = match source {
-        WireBacktestFactorSource::Combine {
+        WireFactorSource::Combine {
             input_exprs,
             extra_exprs,
             ..
@@ -2456,7 +2456,7 @@ pub(crate) fn estimate_factor_signal_bytes(
             .saturating_mul((input_exprs.len() + extra_exprs.len()).max(1) as u64)
             .saturating_mul(4)
             .min(SPILL_CAP_BYTES),
-        WireBacktestFactorSource::Gru {
+        WireFactorSource::Gru {
             gru_config,
             extra_factors,
             ..
@@ -2474,11 +2474,11 @@ pub(crate) fn estimate_factor_signal_bytes(
                 .saturating_mul(4)
                 .min(SPILL_CAP_BYTES)
         }
-        WireBacktestFactorSource::Expr { .. } => eval_days.saturating_mul(sec).saturating_mul(16),
+        WireFactorSource::Expr { .. } => eval_days.saturating_mul(sec).saturating_mul(16),
     };
     let filtered = match source {
-        WireBacktestFactorSource::Combine { sampling, .. } => sampling.is_some(),
-        WireBacktestFactorSource::Gru { gru_config, .. } => gru_config.sample_filter.is_some(),
+        WireFactorSource::Combine { sampling, .. } => sampling.is_some(),
+        WireFactorSource::Gru { gru_config, .. } => gru_config.sample_filter.is_some(),
         _ => false,
     };
     retained_signals
@@ -2830,7 +2830,7 @@ mod broker_tests {
         // and mounted factor signals are reserved on-demand exclusively by single-flight Leaders.
         assert_eq!(plain_bytes, 64 * 1024 * 1024);
 
-        let lgbm_source = |inputs: usize| WireBacktestFactorSource::Combine {
+        let lgbm_source = |inputs: usize| WireFactorSource::Combine {
             model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
             preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
             sampling: None,
@@ -2994,7 +2994,7 @@ mod broker_tests {
         let eval = EvalConfig::new("2024-01-02".parse().unwrap());
         let fp = FingerprintConfig::default();
         let make_gru = || {
-            Box::new(WireBacktestFactorSource::Gru {
+            Box::new(WireFactorSource::Gru {
                 train_universe: qsuite_eval::UniverseSpec::AllStock,
                 train_benchmark: "000300.SH".parse().unwrap(),
                 train_min_list_days: 0,
@@ -3014,7 +3014,7 @@ mod broker_tests {
             })
         };
         let make_expr = || {
-            Box::new(WireBacktestFactorSource::Expr {
+            Box::new(WireFactorSource::Expr {
                 expr_toml: "[steps]\noutput = 'close'".into(),
             })
         };

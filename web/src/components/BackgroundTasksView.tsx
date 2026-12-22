@@ -80,8 +80,11 @@ function taskSubtitle(task: ManagedTask): { text: string; tone: string } | null 
   if ((task.status === 'running' || task.status === 'queued') && task.stage) {
     if (task.stage !== statuses[task.status]) return { text: task.stage, tone: 'muted' };
   }
-  const range = task.curation_summary?.stock_anchor_range;
-  if (range) return { text: `锚定窗 ${range}`, tone: 'muted' };
+  const anchor =
+    task.curation_summary?.anchor_config?.stock
+    ?? task.curation_summary?.anchor_config?.crypto
+    ?? task.curation_summary?.anchor_config?.etf;
+  if (anchor) return { text: `锚定窗 ${anchor.start_date}..${anchor.end_date}`, tone: 'muted' };
   return null;
 }
 

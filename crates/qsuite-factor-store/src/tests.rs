@@ -3809,9 +3809,9 @@ fn representative_metadata_skips_corrupt_blobs_and_checks_config() {
     let conn = Connection::open(s.path()).unwrap();
     conn.execute(
         "INSERT INTO factor_curations(factor_id, curation_version, verdict,
-        canonical_hash,rank_equiv_hash,skeleton_hash,canonical_factor_id,asset_scope,
+        canonical_hash,oriented_canonical_hash,canonical_factor_id,asset_scope,
         ast_nodes,ast_depth,warmup_days,fp_config_hash,curated_at)
-        SELECT id,?,'keep','c','r','s',id,'universal',1,1,0,'x','d' FROM factors",
+        SELECT id,?,'keep','c','c',id,'universal',1,1,0,'x','d' FROM factors",
         [CURATION_VERSION],
     )
     .unwrap();
@@ -3839,14 +3839,45 @@ fn representative_metadata_skips_corrupt_blobs_and_checks_config() {
             (b, FactorSource::Manual, false)
         ]
     );
+    // `list_fingerprints` is pure SQLite metadata and succeeds even when the CAS blob is corrupted.
+    let records = s.list_fingerprints("x", &[a, b]).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].factor_id, a);
+    assert_eq!(records[0].blob_sha256.as_str(), sha);
     assert!(matches!(
-        s.load_raw_fingerprint_rows("x", &[a, b]),
-        Err(FactorStoreError::Storage(message)) if message.contains("SHA-256 mismatch")
+        qsuite_storage::blobs::read_blob(&s.blobs_dir(), records[0].blob_sha256.as_str()),
+        Err(qsuite_storage::StorageError::BlobHashMismatch { .. })
     ));
 }
 
+fn decode_fingerprint_record(
+    blobs_dir: &std::path::Path,
+    rec: &qsuite_factor_types::FingerprintRecord,
+) -> FactorFingerprint {
+    use std::io::Read;
+    let compressed = qsuite_storage::blobs::read_blob(blobs_dir, rec.blob_sha256.as_str()).unwrap();
+    let expected = rec.sample_days.checked_mul(rec.security_count).unwrap();
+    let mut bytes = Vec::with_capacity(expected);
+    flate2::read::ZlibDecoder::new(compressed.as_slice())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes.len(), expected);
+    FactorFingerprint {
+        fp_config_hash: rec.fp_config_hash.as_str().to_owned(),
+        data_latest_date: rec.data_latest_date.parse().unwrap(),
+        start_date: rec.start_date.parse().unwrap(),
+        end_date: rec.end_date.parse().unwrap(),
+        universe: rec.universe.clone(),
+        neutralize: rec.neutralize.parse().unwrap(),
+        sample_days: rec.sample_days,
+        security_count: rec.security_count,
+        coverage_ratio: rec.coverage_ratio,
+        data: bytes.into_iter().map(|b| b as i8).collect(),
+    }
+}
+
 #[test]
-fn raw_fingerprint_chunks_decode_after_reader_closes() {
+fn fingerprint_metadata_reads_pure_sqlite_and_decodes_from_cas() {
     let f = Fixture::new();
     let s = &f.store;
     let a = expression(s, "close", FactorSource::Manual);
@@ -3854,59 +3885,107 @@ fn raw_fingerprint_chunks_decode_after_reader_closes() {
     let fp = fingerprint("config");
     s.upsert_fingerprints(&[(a, &fp), (b, &fp)]).unwrap();
     let ids: Vec<_> = std::iter::once(a).chain(-510..0).chain([b]).collect();
-    let rows = s.load_raw_fingerprint_rows("config", &ids).unwrap();
-    assert_eq!(rows.len(), 2);
-    for (row, id) in rows.into_iter().zip([a, b]) {
-        let (actual, decoded) = row.decode().unwrap();
-        assert_eq!(actual, id);
+    let records = s.list_fingerprints("config", &ids).unwrap();
+    assert_eq!(records.len(), 2);
+    for (rec, id) in records.into_iter().zip([a, b]) {
+        assert_eq!(rec.factor_id, id);
+        let decoded = decode_fingerprint_record(&s.blobs_dir(), &rec);
         assert_fingerprint_eq(&decoded, &fp);
     }
 }
 
 #[test]
-fn batched_curation_evidence_agrees_with_scalar_lookup_across_chunks() {
+fn source_specs_and_fingerprints_load_pure_sqlite_without_touching_blobs() {
     let f = Fixture::new();
     let s = &f.store;
-    let a = create(s, "a", "close", &[]).unwrap();
-    let b = create(s, "b", "open", &[]).unwrap();
-    let c = create(s, "c", "low", &[]).unwrap();
-    for (name, factor, days) in [("a", &a, 120), ("b", &b, 119), ("c", &c, 121)] {
-        let mut eval = report(factor, "stocks");
-        eval.config.trading_days = days;
-        eval.rank_ic.mean = Some(-0.010);
-        s.save_factor_eval(name, &eval).unwrap();
-    }
-    let db = s.research_session(true).unwrap();
-    let mut record = None;
-    db.visit_targets(true, &Default::default(), |c, _| record = Some(c))
+    let expr = create(s, "spec_expr", "close", &[]).unwrap();
+    let fp = fingerprint("spec_cfg");
+    s.upsert_fingerprints(&[(expr.id, &fp)]).unwrap();
+
+    // Seed combine and gru metadata referencing non-existent CAS blobs; pure-SQLite reads must succeed.
+    let missing_sha = "a".repeat(64);
+    let (combine_id, gru_id) = s
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factors(market,name,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                 VALUES('cn_a','spec_comb','linear',NULL,'h_sc',NULL,NULL,'combine','2025-01-01','2025-01-01')",
+                [],
+            )?;
+            let comb_id = tx.last_insert_rowid();
+            let cfg = qsuite_factor_types::combine::CombineConfig {
+                linear: Some(qsuite_factor_types::combine::LinearTrainParams {
+                    method: qsuite_factor_types::combine::LinearMethod::EqualRank,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let snap = LgbmInputFactorSnapshot {
+                id: Some(expr.id),
+                name: "spec_expr".into(),
+                expr_hash: expr.expr_hash.clone(),
+                warmup_days: 0,
+                expr_toml: expr.expr_toml.clone().unwrap(),
+            };
+            tx.execute(
+                "INSERT INTO factor_combine_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,extra_factors_json,model_blob_sha256,folds_json,feature_importance_json,oos_predicted_cells)
+                 VALUES(?1,'all-stock','000300.SH',0,'2024-01-01','2024-01-10',?2,?3,'[]',?4,'[]','[]',10)",
+                rusqlite::params![
+                    comb_id,
+                    serde_json::to_string(&cfg).unwrap(),
+                    serde_json::to_string(&[snap]).unwrap(),
+                    missing_sha,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO factors(market,name,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                 VALUES('cn_a','spec_gru','gru',NULL,'h_sg',NULL,NULL,'gru','2025-01-01','2025-01-01')",
+                [],
+            )?;
+            let g_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO factor_gru_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,gru_config_json,extra_factors_json,model_blob_sha256,folds_json,oos_predicted_cells)
+                 VALUES(?1,'all-stock','000300.SH',0,'2024-01-01','2024-01-10',?2,'[]',?3,'[]',10)",
+                rusqlite::params![
+                    g_id,
+                    serde_json::to_string(&qsuite_factor_types::gru::GruTrainConfig::default()).unwrap(),
+                    missing_sha,
+                ],
+            )?;
+            Ok((comb_id, g_id))
+        })
         .unwrap();
-    let mut record = record.unwrap();
-    let ids: Vec<_> = [a.id, b.id]
-        .into_iter()
-        .chain(-920..0)
-        .chain([c.id])
-        .collect();
-    let end = "2025-01-02";
-    record.evidence_end_date = Some(end.into());
-    let hits = db.curation_evidence_ids(&ids, end, "stocks").unwrap();
-    assert_eq!(hits, [a.id, c.id].into());
-    for id in ids {
-        record.factor_id = id;
-        assert_eq!(
-            hits.contains(&id),
-            db.has_curation_evidence(&record, "stocks").unwrap()
-        );
-    }
-    assert!(
-        db.curation_evidence_ids(&[a.id], "2025-01-01", "stocks")
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        db.curation_evidence_ids(&[a.id], end, "funds")
-            .unwrap()
-            .is_empty()
-    );
+
+    // Remove the expression fingerprint blob to prove `list_fingerprints` never touches disk.
+    let sha = s
+        .list_fingerprints("spec_cfg", &[expr.id])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .blob_sha256;
+    std::fs::remove_file(qsuite_storage::blobs::blob_path(&s.blobs_dir(), sha.as_str()).unwrap())
+        .unwrap();
+    let meta = s.list_fingerprints("spec_cfg", &[expr.id]).unwrap();
+    assert_eq!(meta.len(), 1);
+    assert_eq!(meta[0].blob_sha256, sha);
+
+    assert!(matches!(
+        s.get_factor_source_spec(expr.id).unwrap(),
+        qsuite_factor_types::FactorSourceSpec::Expr { factor_id, .. } if factor_id == expr.id
+    ));
+    assert!(matches!(
+        s.get_factor_source_spec(combine_id).unwrap(),
+        qsuite_factor_types::FactorSourceSpec::Combine { factor_id, model_blob_sha256, .. }
+            if factor_id == combine_id && model_blob_sha256.as_str() == missing_sha
+    ));
+    assert!(matches!(
+        s.get_factor_source_spec(gru_id).unwrap(),
+        qsuite_factor_types::FactorSourceSpec::Gru { factor_id, model_blob_sha256, .. }
+            if factor_id == gru_id && model_blob_sha256.as_str() == missing_sha
+    ));
+    let batch = s
+        .list_factor_source_specs(&[gru_id, expr.id, combine_id])
+        .unwrap();
+    assert_eq!(batch.len(), 3);
 }
 
 #[test]
@@ -4179,11 +4258,11 @@ fn gru_mining_archives_atomically_in_shared_pool() {
     assert_eq!((done.total_accepted, done.trials_completed), (1, 1));
     assert!(done.finished_at.is_some());
     let mut rows = store
-        .load_raw_fingerprint_rows("gru-fp", &[detail.factor.id])
+        .list_fingerprints("gru-fp", &[detail.factor.id])
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_fingerprint_eq(
-        &rows.pop().unwrap().decode().unwrap().1,
+        &decode_fingerprint_record(&store.blobs_dir(), &rows.pop().unwrap()),
         &fingerprint("gru-fp"),
     );
     let mut hashes = store.active_fingerprint_blob_hashes().unwrap();
@@ -4474,12 +4553,20 @@ fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
     assert_fingerprint_eq(&accepted[0].1, &fp);
     let raw = f
         .store
-        .load_raw_fingerprint_rows("fp257", &[7])
+        .list_fingerprints("fp257", &[7])
         .unwrap()
         .pop()
         .unwrap();
-    assert_eq!(raw.compressed_blob, bytes);
-    assert_fingerprint_eq(&raw.decode().unwrap().1, &fp);
+    assert_eq!(raw.blob_sha256.as_str(), sha);
+    assert_eq!(
+        qsuite_storage::blobs::read_blob(&f.dir.join("factors.blobs"), raw.blob_sha256.as_str())
+            .unwrap(),
+        bytes
+    );
+    assert_fingerprint_eq(
+        &decode_fingerprint_record(&f.dir.join("factors.blobs"), &raw),
+        &fp,
+    );
 }
 
 #[test]
@@ -4516,23 +4603,27 @@ fn factor_set_pool_respects_curation_without_rewriting_saved_members() {
         [ids[4]],
     )
     .unwrap();
-    for (id, (verdict, manual, scope, end)) in ids.iter().zip([
-        ("dup_near_identical", None, "universal", None),
-        ("empirical_deadwood", None, "stock_only", Some("2025-12-31")),
-        ("keep", Some("force_skip"), "stock_only", None),
-        ("empirical_deadwood", None, "stock_only", Some("2026-01-01")),
-        ("dup_algebraic", Some("force_skip"), "etf_only", None),
-        ("keep", None, "etf_only", None),
-        ("dup_algebraic", Some("force_keep"), "stock_only", None),
+    for (id, (verdict, manual, scope)) in ids.iter().zip([
+        ("dup_near_identical", None, "universal"),
+        ("low_coverage", None, "stock_only"),
+        ("keep", Some("force_skip"), "stock_only"),
+        ("degenerate_ties", None, "stock_only"),
+        ("dup_algebraic", Some("force_skip"), "etf_only"),
+        ("keep", None, "etf_only"),
+        ("dup_algebraic", Some("force_keep"), "stock_only"),
     ]) {
         let canonical = match verdict {
             "keep" => Some(*id),
-            "empirical_deadwood" => None,
+            "low_coverage" | "degenerate_ties" => None,
             _ => Some(ids[5]),
         };
-        db.execute("UPDATE factor_curations SET verdict=?,manual_override=?,asset_scope=?,evidence_end_date=?,canonical_factor_id=? WHERE factor_id=?",rusqlite::params![verdict,manual,scope,end,canonical,id]).unwrap();
+        db.execute(
+            "UPDATE factor_curations SET verdict=?,manual_override=?,asset_scope=?,canonical_factor_id=? WHERE factor_id=?",
+            rusqlite::params![verdict, manual, scope, canonical, id],
+        )
+        .unwrap();
     }
-    assert_eq!(s.get_study_detail("pool").unwrap().evaluated_expr_count, 3);
+    assert_eq!(s.get_study_detail("pool").unwrap().evaluated_expr_count, 2);
     let preview = s
         .preview_study_factor_set(None, &Default::default())
         .unwrap();
@@ -4542,7 +4633,7 @@ fn factor_set_pool_respects_curation_without_rewriting_saved_members() {
             .iter()
             .map(|i| i.factor_id)
             .collect::<Vec<_>>(),
-        [ids[3], ids[4], ids[6]]
+        [ids[4], ids[6]]
     );
     assert_eq!(
         s.get_study_factor_set(None, saved.set.id)

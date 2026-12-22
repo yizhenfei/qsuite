@@ -16,7 +16,7 @@ mod eval;
 pub(crate) mod factor_sets;
 mod fingerprint;
 pub use fingerprint::{
-    AcceptedExprFpMeta, PreparedRawFingerprint, RawFingerprintRow, active_blob_hashes_in,
+    AcceptedExprFpMeta, PreparedRawFingerprint, active_blob_hashes_in,
     active_fingerprint_blob_hashes_in, fingerprint_control_plane_codec_ops,
 };
 pub const EXPR_ANALYSIS_VERSION: i64 = 1;

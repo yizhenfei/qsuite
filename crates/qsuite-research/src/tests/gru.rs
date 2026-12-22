@@ -204,7 +204,7 @@ fn gru_train_archive_replay_and_cancel() {
         );
         let spec = detail.gru_spec.unwrap();
         let bytes = read_blob(&blobs, &spec.model_blob_sha256).unwrap();
-        let source = WireBacktestFactorSource::Gru {
+        let source = WireFactorSource::Gru {
             spec_hash: detail.factor.expr_hash.clone(),
             train_universe: cfg.eval.universe.clone(),
             train_benchmark: cfg.eval.resolved_benchmark(),

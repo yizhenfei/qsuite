@@ -1260,14 +1260,22 @@ export interface FactorSegmentEval {
 export type CurationVerdict =
   | 'keep'
   | 'dup_algebraic'
-  | 'dup_rank_wrapper'
   | 'dup_near_identical'
-  | 'dup_dense_param'
   | 'low_coverage'
   | 'degenerate_ties'
-  | 'untradable_flicker'
-  | 'mixed_invalid'
-  | 'empirical_deadwood';
+  | 'mixed_invalid';
+
+export interface CurationAnchorRunEntry {
+  start_date: string;
+  end_date: string;
+  fp_config_hash?: string | null;
+}
+
+export interface CurationRunAnchorConfig {
+  stock?: CurationAnchorRunEntry | null;
+  etf?: CurationAnchorRunEntry | null;
+  crypto?: CurationAnchorRunEntry | null;
+}
 
 export type CurationOverride = 'force_keep' | 'force_skip';
 export type CurationAssetScope = 'universal' | 'stock_only' | 'etf_only' | 'mixed_invalid';
@@ -1280,8 +1288,7 @@ export interface FactorCurationRecord {
   verdict: CurationVerdict;
   manual_override: CurationOverride | null;
   canonical_hash: string;
-  rank_equiv_hash: string;
-  skeleton_hash: string;
+  oriented_canonical_hash: string;
   canonical_factor_id: number | null;
   canonical_corr: number | null;
   asset_scope: CurationAssetScope;
@@ -1292,12 +1299,9 @@ export interface FactorCurationRecord {
   ast_depth: number;
   warmup_days: number;
   fp_config_hash: string | null;
-  evidence_start_date: string | null;
-  evidence_end_date: string | null;
   coverage_ratio: number | null;
   max_tie_ratio: number | null;
   rank_autocorr_1d: number | null;
-  anchor_max_abs_ic: number | null;
   curated_at: string;
   folded_dup_count: number;
 }
@@ -1341,6 +1345,7 @@ export type TaskStatusFilter = 'active' | TaskStatus;
 export interface CurationTask {
   task_id: number;
   curation_run_id: number | null;
+  market: string;
   mode: CurationRunMode;
   status: TaskStatus;
   scanned_count: number;
@@ -1348,8 +1353,7 @@ export interface CurationTask {
   dup_count: number;
   low_quality_count: number;
   detail: Record<string, number>;
-  stock_anchor_range: string | null;
-  etf_anchor_range: string | null;
+  anchor_config: CurationRunAnchorConfig;
   elapsed_ms: number;
   error_message: string | null;
   started_at: string | null;
@@ -1358,13 +1362,11 @@ export interface CurationTask {
 
 export interface CurationRunRecord {
   id: number;
+  market: string;
   mode: CurationRunMode;
   status: CurationRunStatus;
   curation_version: number;
-  stock_anchor_range: string;
-  etf_anchor_range: string | null;
-  stock_fp_hash: string;
-  etf_fp_hash: string | null;
+  anchor_config: CurationRunAnchorConfig;
   scanned_from_id: number;
   scanned_to_id: number;
   scanned_count: number;
@@ -1425,13 +1427,13 @@ export interface LegacyStudySeedReport {
 }
 
 export interface CurationTaskSummary {
+  market?: string;
   mode?: CurationRunMode;
   kept_count?: number;
   dup_count?: number;
   low_quality_count?: number;
   detail?: Record<string, number>;
-  stock_anchor_range?: string | null;
-  etf_anchor_range?: string | null;
+  anchor_config?: CurationRunAnchorConfig;
 }
 
 export type WaitReason =

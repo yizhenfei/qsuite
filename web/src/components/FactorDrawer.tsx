@@ -35,14 +35,10 @@ const curationScopes: Record<CurationAssetScope, string> = {
 const curationVerdicts: Record<CurationVerdict, { label: string; tone: string }> = {
   keep: { label: '全局代表', tone: 'green' },
   dup_algebraic: { label: '代数等价重复', tone: 'muted' },
-  dup_rank_wrapper: { label: '单调秩等价重复', tone: 'muted' },
   dup_near_identical: { label: '截面极高相关重复', tone: 'muted' },
-  dup_dense_param: { label: '邻近参数冗余', tone: 'muted' },
   low_coverage: { label: '有效覆盖率过低', tone: 'amber' },
   degenerate_ties: { label: '截面退化扎堆', tone: 'amber' },
-  untradable_flicker: { label: '高频闪烁难交易', tone: 'amber' },
   mixed_invalid: { label: '字段跨资产混用', tone: 'red' },
-  empirical_deadwood: { label: '早期历史死水', tone: 'amber' },
 };
 export const factorName = (name: string | null) => name || '(未命名)';
 export const metric = (value: number | null | undefined, digits = 2) => value == null ? '—' : value.toFixed(digits);
@@ -172,9 +168,6 @@ function CurationCard({ curation, navigate, busy, setOverride }: {
               覆盖率 <span className="mono">{percent(curation.coverage_ratio)}</span>
               {'　'}同值率 <span className="mono">{percent(curation.max_tie_ratio)}</span>
               {'　'}日秩自相关 <span className="mono">{metric(curation.rank_autocorr_1d, 3)}</span>
-              {curation.anchor_max_abs_ic != null && (
-                <>{'　'}锚定最大 |IC| <span className="mono">{metric(curation.anchor_max_abs_ic, 4)}</span></>
-              )}
             </span>
           )}
         </div>

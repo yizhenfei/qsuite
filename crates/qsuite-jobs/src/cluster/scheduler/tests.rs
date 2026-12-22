@@ -169,6 +169,7 @@ fn screen_batch_with_blobs(blobs: Vec<u8>) -> CurateScreenBatch {
         scope: ScreenScope::Bucket,
         fp_config_hash: "fp".into(),
         threshold: 0.75,
+        signed: false,
         fp: Default::default(),
         base_revision: 0,
         new_revision: 1,
@@ -774,6 +775,7 @@ async fn logical_screen_stream_avoids_training_worker_and_fails_over_on_drain() 
                 low_coverage_fallback: 0.0,
             },
             include_intra_candidates: false,
+            signed: false,
             shards: vec![LogicalScreenShard {
                 shard_id: 0,
                 total_shards: 1,
@@ -935,6 +937,7 @@ async fn logical_screen_rebuilds_only_missed_shard_and_absorbs_new_worker() {
                 low_coverage_fallback: 0.0,
             },
             include_intra_candidates: false,
+            signed: false,
             shards: vec![
                 LogicalScreenShard {
                     shard_id: 0,
@@ -2194,6 +2197,7 @@ async fn screen_passthrough_respects_zero_and_tight_dedup_cache_budget() {
                 low_coverage_fallback: 0.0,
             },
             include_intra_candidates: false,
+            signed: false,
             shards: vec![LogicalScreenShard {
                 shard_id: 0,
                 total_shards: 1,
@@ -2781,6 +2785,7 @@ async fn logical_screen_runs_multiple_shards_in_parallel_across_workers() {
                 low_coverage_fallback: 0.0,
             },
             include_intra_candidates: false,
+            signed: false,
             shards: vec![
                 LogicalScreenShard {
                     shard_id: 0,
@@ -2920,6 +2925,7 @@ async fn mining_job_supply_forecast_and_core_secs_accounting() {
         scope: ScreenScope::Frame,
         fp_config_hash: "h".into(),
         threshold: 0.8,
+        signed: false,
         fp: Default::default(),
         base_revision: 0,
         new_revision: 0,

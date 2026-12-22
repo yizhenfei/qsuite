@@ -581,8 +581,15 @@ fn ts_daily_csv(path: PathBuf, ts_report: &serde_json::Map<String, Value>) -> Re
 
 #[derive(Subcommand)]
 pub enum Curate {
-    Stats,
+    Stats {
+        #[arg(long, value_enum)]
+        market: Option<crate::enums::MarketArg>,
+    },
     Run {
+        #[arg(long, value_enum)]
+        market: Option<crate::enums::MarketArg>,
+        #[arg(long)]
+        mode: Option<String>,
         #[arg(long)]
         wait: bool,
     },
@@ -598,9 +605,19 @@ pub enum Curate {
 impl Curate {
     pub fn run(self, c: &Client) -> Result<Value> {
         match self {
-            Self::Stats => c.get("curation/stats"),
-            Self::Run { wait } => {
-                let run = c.post("curation/run", json!({"wait": false}))?;
+            Self::Stats { market } => match market {
+                Some(m) => c.get(&format!("curation/stats?market={}", m.as_str())),
+                None => c.get("curation/stats"),
+            },
+            Self::Run { market, mode, wait } => {
+                let mut body = json!({"wait": false});
+                if let Some(m) = market {
+                    body["market"] = json!(m.as_str());
+                }
+                if let Some(md) = mode {
+                    body["mode"] = json!(md);
+                }
+                let run = c.post("curation/run", body)?;
                 if wait {
                     c.poll(&format!("curation/tasks/{}", id(&run, "task_id")?), run)
                 } else {

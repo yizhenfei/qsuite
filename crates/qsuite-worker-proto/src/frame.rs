@@ -56,6 +56,109 @@ pub fn attach_dedup_blob(
     index.insert(key, r);
     Ok(r)
 }
+
+/// Deduplicating builder for frame-tail binary blob attachments.
+///
+/// Validates SHA-256 digests and enforces a maximum total attachment byte budget
+/// without pulling `qsuite-storage` or SQLite into `qsuite-worker-proto`.
+#[derive(Debug, Clone)]
+pub struct BlobAttachmentBuilder {
+    blobs: Vec<u8>,
+    index: std::collections::HashMap<String, BlobRef>,
+    max_bytes: usize,
+}
+
+impl Default for BlobAttachmentBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BlobAttachmentBuilder {
+    pub fn new() -> Self {
+        Self {
+            blobs: Vec::new(),
+            index: std::collections::HashMap::new(),
+            max_bytes: MAX_MESSAGE_BYTES,
+        }
+    }
+
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            blobs: Vec::new(),
+            index: std::collections::HashMap::new(),
+            max_bytes,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.blobs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blobs.is_empty()
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.blobs
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.blobs
+    }
+
+    pub fn clear(&mut self) {
+        self.blobs.clear();
+        self.index.clear();
+    }
+
+    pub fn contains(&self, sha256: &str) -> bool {
+        self.index.contains_key(&sha256.to_ascii_lowercase())
+    }
+
+    pub fn attach_bytes(
+        &mut self,
+        expected_sha256: &str,
+        bytes: &[u8],
+    ) -> Result<BlobRef, ProtoError> {
+        let key = expected_sha256.to_ascii_lowercase();
+        if let Some(&existing) = self.index.get(&key) {
+            return Ok(existing);
+        }
+        verify_blob_sha256(bytes, &key)?;
+        let next_len = self
+            .blobs
+            .len()
+            .checked_add(bytes.len())
+            .ok_or(ProtoError::TooLarge)?;
+        if next_len > self.max_bytes || next_len > MAX_MESSAGE_BYTES {
+            return Err(ProtoError::TooLarge);
+        }
+        let offset = u32::try_from(self.blobs.len()).map_err(|_| ProtoError::TooLarge)?;
+        let len = u32::try_from(bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+        self.blobs.extend_from_slice(bytes);
+        let r = BlobRef { offset, len };
+        self.index.insert(key, r);
+        Ok(r)
+    }
+
+    pub fn attach_from_blobs_dir(
+        &mut self,
+        blobs_dir: &std::path::Path,
+        expected_sha256: &str,
+    ) -> Result<BlobRef, ProtoError> {
+        let key = expected_sha256.to_ascii_lowercase();
+        if let Some(&existing) = self.index.get(&key) {
+            return Ok(existing);
+        }
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ProtoError::Invalid("invalid blob sha256"));
+        }
+        let path = blobs_dir.join(&key[..2]).join(&key);
+        let bytes = std::fs::read(&path)?;
+        self.attach_bytes(&key, &bytes)
+    }
+}
 pub fn encode_frame<T: Serialize>(msg: &T, blobs: &[&[u8]]) -> Result<Vec<u8>, ProtoError> {
     let json = serde_json::to_vec(msg)?;
     let size = blobs.iter().fold(json.len().saturating_add(4), |n, b| {

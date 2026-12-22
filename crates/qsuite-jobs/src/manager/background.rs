@@ -17,6 +17,8 @@ use tokio::sync::watch;
 struct Wave {
     task: BackgroundTask,
     run_id: i64,
+    market: qsuite_core::MarketDomain,
+    anchor_config: qsuite_factor_types::CurationAnchorConfig,
     batch_size: Option<usize>,
     stop: Arc<AtomicBool>,
     start: Instant,
@@ -37,9 +39,14 @@ impl Wave {
         for (key, count) in progress.detail_delta {
             *self.summary.detail.entry(key).or_default() += count;
         }
-        self.summary.stock_anchor_range = Some(progress.stock_anchor_range);
-        if progress.etf_anchor_range.is_some() {
-            self.summary.etf_anchor_range = progress.etf_anchor_range;
+        if progress.anchor_config.stock.is_some() {
+            self.summary.anchor_config.stock = progress.anchor_config.stock;
+        }
+        if progress.anchor_config.etf.is_some() {
+            self.summary.anchor_config.etf = progress.anchor_config.etf;
+        }
+        if progress.anchor_config.crypto.is_some() {
+            self.summary.anchor_config.crypto = progress.anchor_config.crypto;
         }
         self.task.summary = serde_json::to_value(&self.summary)?;
         Ok(())
@@ -61,6 +68,8 @@ impl Wave {
             })
         };
         let opts = CurateOptions {
+            market: self.market,
+            anchor_config: self.anchor_config,
             existing_run_id: Some(self.run_id),
             reset_before_run: Some(false),
             batch_size: self.batch_size,
@@ -123,11 +132,14 @@ impl JobManager {
         for (key, count) in run.detail {
             *summary.detail.entry(key).or_default() += count;
         }
-        if !run.stock_anchor_range.is_empty() {
-            summary.stock_anchor_range = Some(run.stock_anchor_range);
+        if run.anchor_config.stock.is_some() {
+            summary.anchor_config.stock = run.anchor_config.stock;
         }
-        if run.etf_anchor_range.is_some() {
-            summary.etf_anchor_range = run.etf_anchor_range;
+        if run.anchor_config.etf.is_some() {
+            summary.anchor_config.etf = run.anchor_config.etf;
+        }
+        if run.anchor_config.crypto.is_some() {
+            summary.anchor_config.crypto = run.anchor_config.crypto;
         }
         task.progress_done = base.done + run.scanned_count;
         task.active_ms = task.active_ms.max(base.active_ms + run.elapsed_ms);
@@ -151,16 +163,27 @@ impl JobManager {
             return Err(JobsError::Conflict("paused".into()));
         }
         if params.mode == CurationRunMode::FullRebuild && !checkpoint.initialized {
-            self.store().reset_background_curation(task.id)?;
+            self.store()
+                .reset_background_curation(task.id, params.market)?;
         }
-        task.progress_total =
-            task.progress_done + self.factor_store().curation_stats()?.pending_factors;
+        task.progress_total = task.progress_done
+            + self
+                .factor_store()
+                .curation_stats_for_market(Some(params.market))?
+                .pending_factors;
         task.stage = "准备治理环境".into();
         let summary = serde_json::from_value(task.summary.clone())?;
-        let run_id = self.store().start_background_wave(task.clone())?;
+        let anchor_config = params
+            .anchor_config
+            .unwrap_or_else(|| self.site_settings().curation_anchors);
+        let run_id = self
+            .store()
+            .start_background_wave(task.clone(), params.market)?;
         self.inner.autoscaler.wake.notify_one();
         Ok(Wave {
             run_id,
+            market: params.market,
+            anchor_config,
             stop,
             batch_size: params.batch_size,
             start: Instant::now(),

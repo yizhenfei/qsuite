@@ -26,8 +26,8 @@ macro_rules! controlled_enum {
 controlled_enum!(FactorKind, "lowercase", Expr => "expr", Lgbm => "lgbm", Linear => "linear", Gru => "gru");
 use qsuite_core::TradeDate;
 use std::collections::BTreeMap;
-pub const CURATION_VERSION: i32 = 1;
-controlled_enum!(CurationVerdict,"snake_case",Keep => "keep",DupAlgebraic => "dup_algebraic",DupRankWrapper => "dup_rank_wrapper",DupNearIdentical => "dup_near_identical",DupDenseParam => "dup_dense_param",LowCoverage => "low_coverage",DegenerateTies => "degenerate_ties",UntradableFlicker => "untradable_flicker",MixedInvalid => "mixed_invalid",EmpiricalDeadwood => "empirical_deadwood");
+pub const CURATION_VERSION: i32 = 2;
+controlled_enum!(CurationVerdict,"snake_case",Keep => "keep",DupAlgebraic => "dup_algebraic",DupNearIdentical => "dup_near_identical",LowCoverage => "low_coverage",DegenerateTies => "degenerate_ties",MixedInvalid => "mixed_invalid");
 controlled_enum!(CurationOverride,"snake_case",ForceKeep => "force_keep",ForceSkip => "force_skip");
 controlled_enum!(CurationAssetScope,"snake_case",Universal => "universal",StockOnly => "stock_only",EtfOnly => "etf_only",MixedInvalid => "mixed_invalid");
 controlled_enum!(CurationRunMode,"snake_case",Incremental => "incremental",FullRebuild => "full_rebuild");
@@ -39,8 +39,7 @@ pub struct FactorCurationRecord {
     pub verdict: CurationVerdict,
     pub manual_override: Option<CurationOverride>,
     pub canonical_hash: String,
-    pub rank_equiv_hash: String,
-    pub skeleton_hash: String,
+    pub oriented_canonical_hash: String,
     pub canonical_factor_id: Option<i64>,
     pub canonical_corr: Option<f64>,
     pub asset_scope: CurationAssetScope,
@@ -51,25 +50,20 @@ pub struct FactorCurationRecord {
     pub ast_depth: usize,
     pub warmup_days: usize,
     pub fp_config_hash: Option<String>,
-    pub evidence_start_date: Option<String>,
-    pub evidence_end_date: Option<String>,
     pub coverage_ratio: Option<f64>,
     pub max_tie_ratio: Option<f64>,
     pub rank_autocorr_1d: Option<f64>,
-    pub anchor_max_abs_ic: Option<f64>,
     pub curated_at: String,
     pub folded_dup_count: usize,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurationRunRecord {
     pub id: i64,
+    pub market: String,
     pub mode: CurationRunMode,
     pub status: CurationRunStatus,
     pub curation_version: i32,
-    pub stock_anchor_range: String,
-    pub etf_anchor_range: Option<String>,
-    pub stock_fp_hash: String,
-    pub etf_fp_hash: Option<String>,
+    pub anchor_config: qsuite_factor_types::CurationRunAnchorConfig,
     pub scanned_from_id: i64,
     pub scanned_to_id: i64,
     pub scanned_count: usize,
@@ -119,24 +113,21 @@ pub struct CurationProgress {
     pub batch_dup: usize,
     pub batch_low_quality: usize,
     pub total_remaining_at_start: usize,
-    pub stock_anchor_range: String,
-    pub etf_anchor_range: Option<String>,
+    pub anchor_config: qsuite_factor_types::CurationRunAnchorConfig,
     pub detail_delta: BTreeMap<String, usize>,
 }
 pub type StageCallback = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct CurateOptions {
+    pub market: qsuite_core::MarketDomain,
+    pub anchor_config: qsuite_factor_types::CurationAnchorConfig,
     pub reset_before_run: Option<bool>,
     pub batch_size: Option<usize>,
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub on_stage: Option<StageCallback>,
     pub mode: CurationRunMode,
-    pub stock_anchor_start: Option<TradeDate>,
-    pub stock_anchor_end: Option<TradeDate>,
-    pub etf_anchor_start: Option<TradeDate>,
-    pub etf_anchor_end: Option<TradeDate>,
     pub dry_run: bool,
     pub compute_threads: Option<usize>,
     pub existing_run_id: Option<i64>,
@@ -144,16 +135,14 @@ pub struct CurateOptions {
 impl fmt::Debug for CurateOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CurateOptions")
+            .field("market", &self.market.as_str())
+            .field("anchor_config", &self.anchor_config)
             .field("reset_before_run", &self.reset_before_run)
             .field("batch_size", &self.batch_size)
             .field("stop", &self.stop)
             .field("drain", &self.drain)
             .field("on_stage", &self.on_stage.is_some())
             .field("mode", &self.mode)
-            .field("stock_anchor_start", &self.stock_anchor_start)
-            .field("stock_anchor_end", &self.stock_anchor_end)
-            .field("etf_anchor_start", &self.etf_anchor_start)
-            .field("etf_anchor_end", &self.etf_anchor_end)
             .field("dry_run", &self.dry_run)
             .field("compute_threads", &self.compute_threads)
             .field("existing_run_id", &self.existing_run_id)
@@ -237,11 +226,9 @@ pub enum StudySeedExecutionOutcome {
 impl Default for CurateOptions {
     fn default() -> Self {
         Self {
+            market: qsuite_core::MarketDomain::CnA,
+            anchor_config: qsuite_factor_types::CurationAnchorConfig::default(),
             mode: CurationRunMode::Incremental,
-            stock_anchor_start: None,
-            stock_anchor_end: None,
-            etf_anchor_start: None,
-            etf_anchor_end: None,
             dry_run: false,
             compute_threads: None,
             existing_run_id: None,

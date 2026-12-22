@@ -2041,6 +2041,8 @@ fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
             Some(id) => id,
             None => {
                 let options = crate::CurationParams {
+                    market: qsuite_core::MarketDomain::CnA,
+                    anchor_config: None,
                     mode: qsuite_factor_store::CurationRunMode::Incremental,
                     batch_size: None,
                 };

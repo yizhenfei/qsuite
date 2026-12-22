@@ -402,7 +402,7 @@ impl FactorStore {
 }
 
 #[derive(Debug)]
-pub struct RawFingerprintRow {
+pub(crate) struct RawFingerprintRow {
     pub factor_id: i64,
     pub fp_config_hash: String,
     pub data_latest_date: String,
@@ -413,7 +413,7 @@ pub struct RawFingerprintRow {
     pub sample_days: usize,
     pub security_count: usize,
     pub coverage_ratio: f64,
-    pub blob_sha256: String,
+    pub(crate) _blob_sha256: String,
     pub compressed_blob: Vec<u8>,
 }
 
@@ -463,13 +463,13 @@ impl FingerprintMetadata {
             security_count: self.security_count,
             coverage_ratio: self.coverage_ratio,
             compressed_blob: qsuite_storage::blobs::read_blob(blobs_dir, &self.blob_sha256)?,
-            blob_sha256: self.blob_sha256,
+            _blob_sha256: self.blob_sha256,
         })
     }
 }
 
 impl RawFingerprintRow {
-    pub fn decode(self) -> Result<(i64, FactorFingerprint)> {
+    pub(crate) fn decode(self) -> Result<(i64, FactorFingerprint)> {
         let Self {
             factor_id,
             fp_config_hash,
@@ -481,7 +481,7 @@ impl RawFingerprintRow {
             sample_days,
             security_count,
             coverage_ratio,
-            blob_sha256: _,
+            _blob_sha256: _,
             compressed_blob,
         } = self;
         let expected = sample_days.checked_mul(security_count).ok_or_else(|| {
@@ -853,11 +853,13 @@ impl FactorStore {
         Ok(rows)
     }
 
-    pub fn load_raw_fingerprint_rows(
+    /// Pure SQLite fingerprint metadata lookup returning CAS `BlobSha256` pointers (zero disk I/O).
+    pub fn list_fingerprints(
         &self,
         fp_config_hash: &str,
         factor_ids: &[i64],
-    ) -> Result<Vec<RawFingerprintRow>> {
+    ) -> Result<Vec<qsuite_factor_types::FingerprintRecord>> {
+        use qsuite_factor_types::{BlobSha256, FingerprintConfigHash, FingerprintRecord};
         if factor_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -882,10 +884,25 @@ impl FactorStore {
             }
             Ok(output)
         })?;
-        let blobs_dir = self.blobs_dir();
         metadata
             .into_iter()
-            .map(|meta| meta.load(&blobs_dir))
+            .map(|m| {
+                Ok(FingerprintRecord {
+                    factor_id: m.factor_id,
+                    fp_config_hash: FingerprintConfigHash::new(m.fp_config_hash)
+                        .map_err(FactorStoreError::Storage)?,
+                    data_latest_date: m.data_latest_date,
+                    start_date: m.start_date,
+                    end_date: m.end_date,
+                    universe: m.universe,
+                    neutralize: m.neutralize,
+                    sample_days: m.sample_days,
+                    security_count: m.security_count,
+                    coverage_ratio: m.coverage_ratio,
+                    blob_sha256: BlobSha256::new(m.blob_sha256.to_ascii_lowercase())
+                        .map_err(FactorStoreError::Storage)?,
+                })
+            })
             .collect()
     }
 }
