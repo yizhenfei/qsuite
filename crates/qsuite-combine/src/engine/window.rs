@@ -147,6 +147,87 @@ impl FeatureBlock {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ContextSpec<'a> {
+    pub factors: &'a [CheckedFactor],
+    pub ts_norm_window: usize,
+}
+
+struct ContextSeries {
+    values: Vec<f32>,
+    first_rel_row: usize,
+}
+
+impl ContextSeries {
+    fn at(&self, rel_row: usize) -> f32 {
+        self.values[rel_row - self.first_rel_row]
+    }
+}
+
+fn median_sorted(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    values.sort_unstable_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        (values[mid - 1] + values[mid]) * 0.5
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "context evaluation passes explicit causal origin and target bounds"
+)]
+fn evaluate_context_series(
+    factor: &CheckedFactor,
+    panel: &MarketPanel,
+    mask: &UniverseMask,
+    stream_origin: usize,
+    keep_from_abs: usize,
+    first_rel_row: usize,
+    ts_norm_window: usize,
+    stopped: &(impl Fn() -> bool + Sync),
+) -> Result<ContextSeries, CombineError> {
+    let mut stream = FactorStream::new(factor, panel, mask, stream_origin)?;
+    let securities = panel.securities.len();
+    let total_rows = panel.rows() - stream_origin;
+    let mut medians = vec![f64::NAN; total_rows];
+    let mut row_flags = vec![false; securities];
+    let mut scratch = Vec::with_capacity(securities);
+    let mut cur = stream_origin;
+    while cur < panel.rows() {
+        check_stop(stopped)?;
+        let end = cur.saturating_add(MAX_BLOCK_DAYS).min(panel.rows());
+        let raw = stream.advance(end)?;
+        check_stop(stopped)?;
+        for abs_row in cur..end {
+            fill_base_investable_row(panel, mask, abs_row, &mut row_flags);
+            let local_offset = (abs_row - cur) * securities;
+            scratch.clear();
+            for (col, &included) in row_flags.iter().enumerate() {
+                if included {
+                    let v = raw[local_offset + col];
+                    if v.is_finite() {
+                        scratch.push(v);
+                    }
+                }
+            }
+            medians[abs_row - stream_origin] = median_sorted(&mut scratch);
+        }
+        cur = end;
+    }
+    let z = preprocess::ts_zscore_column(&medians, ts_norm_window);
+    let drop_prefix = keep_from_abs - stream_origin;
+    let values = z[drop_prefix..].iter().map(|&v| finite_f32(v)).collect();
+    Ok(ContextSeries {
+        values,
+        first_rel_row,
+    })
+}
+
 pub(super) struct Features<'a> {
     pub layout: Samples,
     pub next: usize,
@@ -155,12 +236,15 @@ pub(super) struct Features<'a> {
     oos_start: usize,
     streams: Vec<FactorStream<'a>>,
     overrides: Vec<(usize, FactorStream<'a>)>,
+    context_series: Vec<ContextSeries>,
+    context_overrides: Vec<(usize, ContextSeries)>,
     mode: FeaturePreprocess,
     winsor_clip_sigma: Option<f64>,
     threads: usize,
 }
 
 impl<'a> Features<'a> {
+    #[cfg(test)]
     pub fn new(
         panel: &'a MarketPanel,
         mask: &'a UniverseMask,
@@ -170,11 +254,26 @@ impl<'a> Features<'a> {
         threads: usize,
         pool: Option<&'a SamplePool>,
     ) -> Result<Self, CombineError> {
-        Self::new_for_range(
+        Self::new_with_context(panel, mask, origin, checked, None, mode, threads, pool)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_with_context(
+        panel: &'a MarketPanel,
+        mask: &'a UniverseMask,
+        origin: usize,
+        checked: &[CheckedFactor],
+        context: Option<ContextSpec<'_>>,
+        mode: FeaturePreprocess,
+        threads: usize,
+        pool: Option<&'a SamplePool>,
+    ) -> Result<Self, CombineError> {
+        Self::new_for_range_with_context(
             panel,
             mask,
             origin,
             checked,
+            context,
             mode,
             threads,
             pool,
@@ -185,11 +284,12 @@ impl<'a> Features<'a> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub fn new_for_range(
+    pub fn new_for_range_with_context(
         panel: &'a MarketPanel,
         mask: &'a UniverseMask,
         origin: usize,
         checked: &[CheckedFactor],
+        context: Option<ContextSpec<'_>>,
         mode: FeaturePreprocess,
         threads: usize,
         pool: Option<&'a SamplePool>,
@@ -200,7 +300,8 @@ impl<'a> Features<'a> {
         let clamped_threads = threads.clamp(1, MAX_FEATURE_THREADS);
         let oos_start = panel.eval_start_idx.saturating_sub(origin);
         let target_abs = origin + start_row;
-        let override_target_abs = origin + override_start_row.unwrap_or(oos_start).max(oos_start);
+        let override_target_rel = override_start_row.unwrap_or(oos_start).max(oos_start);
+        let override_target_abs = origin + override_target_rel;
         let mut streams = Vec::with_capacity(checked.len());
         let mut overrides = Vec::new();
         for (i, factor) in checked.iter().enumerate() {
@@ -228,6 +329,69 @@ impl<'a> Features<'a> {
             }
             streams.push(stream);
         }
+        let mut context_series = Vec::new();
+        let mut context_overrides = Vec::new();
+        if let Some(ctx_spec) = context
+            && !ctx_spec.factors.is_empty()
+        {
+            let ctx_lead = ctx_spec.ts_norm_window.saturating_sub(1);
+            let base_ctx_origin = origin.saturating_sub(ctx_lead);
+            let target_ctx_origin = target_abs.saturating_sub(ctx_lead);
+            let eval_ctx_origin = panel.eval_start_idx.saturating_sub(ctx_lead);
+            let ctx_jobs: Vec<(usize, &CheckedFactor)> =
+                ctx_spec.factors.iter().enumerate().collect();
+            let results =
+                qsuite_eval::evaluate_batch(ctx_jobs, clamped_threads, |(idx, factor)| {
+                    check_stop(stopped)?;
+                    let probe = FactorStream::new(factor, panel, mask, base_ctx_origin)?;
+                    let depends = probe.depends_on_start();
+                    drop(probe);
+                    let primary_origin = if depends {
+                        base_ctx_origin
+                    } else {
+                        target_ctx_origin
+                    };
+                    let primary = evaluate_context_series(
+                        factor,
+                        panel,
+                        mask,
+                        primary_origin,
+                        target_abs,
+                        start_row,
+                        ctx_spec.ts_norm_window,
+                        stopped,
+                    )?;
+                    let ov = if depends && origin < panel.eval_start_idx {
+                        Some((
+                            idx,
+                            evaluate_context_series(
+                                factor,
+                                panel,
+                                mask,
+                                eval_ctx_origin,
+                                override_target_abs,
+                                override_target_rel,
+                                ctx_spec.ts_norm_window,
+                                stopped,
+                            )?,
+                        ))
+                    } else {
+                        None
+                    };
+                    Ok::<_, CombineError>((idx, primary, ov))
+                });
+            let mut primary_pairs = Vec::with_capacity(ctx_spec.factors.len());
+            for item in results {
+                let (idx, primary, ov) = item?;
+                primary_pairs.push((idx, primary));
+                if let Some(ov_pair) = ov {
+                    context_overrides.push(ov_pair);
+                }
+            }
+            primary_pairs.sort_by_key(|(idx, _)| *idx);
+            context_overrides.sort_by_key(|(idx, _)| *idx);
+            context_series = primary_pairs.into_iter().map(|(_, s)| s).collect();
+        }
         Ok(Self {
             layout: Samples::new(panel, mask, origin)?,
             reference: pool
@@ -238,6 +402,8 @@ impl<'a> Features<'a> {
             oos_start,
             streams,
             overrides,
+            context_series,
+            context_overrides,
             mode,
             winsor_clip_sigma: None,
             threads: clamped_threads,
@@ -250,11 +416,12 @@ impl<'a> Features<'a> {
     }
 
     pub fn extra_columns(&self) -> usize {
-        self.overrides.len()
+        self.overrides.len() + self.context_overrides.len()
     }
 
     fn block_end(&self, limit: usize) -> usize {
-        let max_samples = BLOCK_BYTES / size_of::<f32>() / self.streams.len();
+        let total_features = (self.streams.len() + self.context_series.len()).max(1);
+        let max_samples = BLOCK_BYTES / size_of::<f32>() / total_features;
         let mut end = limit.min(self.next + MAX_BLOCK_DAYS);
         if self.next < self.oos_start {
             end = end.min(self.oos_start);
@@ -316,14 +483,37 @@ impl<'a> Features<'a> {
                 self.reference,
             ))
         };
-        let columns =
+        let mut columns =
             qsuite_eval::evaluate_batch(self.streams.iter_mut().collect(), self.threads, evaluate)
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()?;
         check_stop(stopped)?;
+        let ctx_start_col = columns.len();
+        if !self.context_series.is_empty() {
+            let sample_len = samples.len();
+            let build_ctx_col = |series: &ContextSeries| -> Vec<f32> {
+                let mut col = vec![f32::NAN; sample_len];
+                for row in rows.clone() {
+                    let row_samples = self.layout.samples(row..row + 1);
+                    let val = series.at(row);
+                    col[row_samples.start - samples.start..row_samples.end - samples.start]
+                        .fill(val);
+                }
+                col
+            };
+            if predicting && cache.as_ref().is_none_or(|c| c.finished()) {
+                for (idx, ov) in self.context_overrides.drain(..) {
+                    self.context_series[idx] = ov;
+                }
+            }
+            columns.reserve(self.context_series.len());
+            for series in &self.context_series {
+                columns.push(build_ctx_col(series));
+            }
+        }
         let mut block = FeatureBlock {
             rows: rows.clone(),
-            samples,
+            samples: samples.clone(),
             columns,
         };
         if let Some(cache) = cache.as_mut() {
@@ -339,6 +529,19 @@ impl<'a> Features<'a> {
             for item in replacements {
                 let (index, column) = item?;
                 block.columns[index] = column;
+            }
+        }
+        if predicting && !self.context_overrides.is_empty() {
+            let sample_len = samples.len();
+            for (idx, ov) in &self.context_overrides {
+                let mut col = vec![f32::NAN; sample_len];
+                for row in rows.clone() {
+                    let row_samples = self.layout.samples(row..row + 1);
+                    let val = ov.at(row);
+                    col[row_samples.start - samples.start..row_samples.end - samples.start]
+                        .fill(val);
+                }
+                block.columns[ctx_start_col + *idx] = col;
             }
         }
         self.next = end;

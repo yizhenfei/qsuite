@@ -1601,10 +1601,8 @@ fn check_holdout_eval_contract(
     Ok(())
 }
 
-pub(super) fn archive_seed_eval(
+pub(super) fn upsert_eval_report(
     tx: &Connection,
-    study: &StudyRecord,
-    seq: i32,
     id: i64,
     expr_hash: &str,
     report: &FactorEvalReport,
@@ -1614,7 +1612,6 @@ pub(super) fn archive_seed_eval(
             "evaluation expression hash differs from factor #{id}"
         )));
     }
-    check_holdout_eval_contract(tx, study, seq, id, report)?;
     let detail = serde_json::to_string(&StoredEvalDetail {
         research: report.research,
         yearly_breakdown: report.yearly_breakdown.clone(),
@@ -1623,7 +1620,7 @@ pub(super) fn archive_seed_eval(
     let c = &report.config;
     let p = &report.portfolio;
     let timestamp = now();
-    let eval_id = archive!(tx,id,report.eval_config_hash,
+    let eval_id = archive!(tx, id, report.eval_config_hash,
         market => "cn_a",
         bar_interval => "1d",
         fee_bps => 0.0f64,
@@ -1680,6 +1677,24 @@ pub(super) fn archive_seed_eval(
         detail_json => detail,
         evaluated_at => timestamp,
     )?;
+    Ok(eval_id)
+}
+
+pub(super) fn archive_seed_eval(
+    tx: &Connection,
+    study: &StudyRecord,
+    seq: i32,
+    id: i64,
+    expr_hash: &str,
+    report: &FactorEvalReport,
+) -> Result<i64> {
+    if expr_hash != report.expr_hash {
+        return Err(FactorStoreError::Storage(format!(
+            "evaluation expression hash differs from factor #{id}"
+        )));
+    }
+    check_holdout_eval_contract(tx, study, seq, id, report)?;
+    let eval_id = upsert_eval_report(tx, id, expr_hash, report)?;
     tx.execute(
         "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id)
              VALUES(?,?,?,?)

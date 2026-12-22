@@ -55,11 +55,60 @@ pub fn combine_fields(checked: &[CheckedFactor]) -> FieldSet {
 }
 
 pub fn combine_fields_for_config(checked: &[CheckedFactor], config: &CombineConfig) -> FieldSet {
+    combine_fields_with_context(checked, &[], config)
+}
+
+pub fn combine_fields_with_context(
+    checked: &[CheckedFactor],
+    context_checked: &[CheckedFactor],
+    config: &CombineConfig,
+) -> FieldSet {
     let mut fields = combine_fields(checked);
+    for c in context_checked {
+        for &f in FieldSet::from_checked(c).iter() {
+            fields.insert(f);
+        }
+    }
     if config.label_neutralize == LabelNeutralize::SectorSize {
         fields.insert(BuiltinField::CircCap);
     }
     fields
+}
+
+pub fn combine_inference_warmup(
+    checked: &[CheckedFactor],
+    context_checked: &[CheckedFactor],
+    ts_norm_window: Option<usize>,
+) -> usize {
+    let input_warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
+    if context_checked.is_empty() {
+        return input_warmup;
+    }
+    let ctx_lead = ts_norm_window
+        .unwrap_or(qsuite_factor_types::combine::DEFAULT_CONTEXT_TS_NORM_WINDOW)
+        .saturating_sub(1);
+    let ctx_warmup = context_checked
+        .iter()
+        .map(|f| f.warmup_days)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(ctx_lead);
+    input_warmup.max(ctx_warmup)
+}
+
+fn validate_monotone_len(
+    combine_config: &CombineConfig,
+    input_len: usize,
+) -> Result<(), CombineError> {
+    if let Some(mc) = &combine_config.lgbm.monotone_constraints
+        && mc.len() != input_len
+    {
+        return Err(CombineError::InvalidConfig(format!(
+            "monotone_constraints length ({}) must equal input factor count ({input_len})",
+            mc.len()
+        )));
+    }
+    Ok(())
 }
 
 pub fn schedule(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
@@ -262,6 +311,7 @@ pub struct CombineShardResult {
     pub oos_row_end: usize,
     pub securities_count: usize,
     pub factors: Vec<CombineFactorMeta>,
+    pub context_factors: Vec<CombineFactorMeta>,
     pub folds: Vec<FoldSummary>,
     pub fold_models: Vec<FoldModelSnapshot>,
     pub per_fold_gain: Vec<Vec<f64>>,
@@ -828,6 +878,7 @@ fn linear_config_hash_view(c: &CombineConfig) -> serde_json::Value {
 
 fn combo_hash(
     factors: &[CombineFactorMeta],
+    context_factors: &[CombineFactorMeta],
     combine_config: &CombineConfig,
     eval_config: &EvalConfig,
     ctx: &EvalContext,
@@ -858,11 +909,21 @@ fn combo_hash(
             linear_config_hash_view(combine_config),
             eval_details,
         ))
-    } else {
+    } else if context_factors.is_empty() {
         serde_json::to_vec(&(
             "combine_v3",
             ctx.0.manifest_id.as_str(),
             hashes,
+            combine_config,
+            eval_details,
+        ))
+    } else {
+        let context_hashes: Vec<_> = context_factors.iter().map(|f| &f.expr_hash).collect();
+        serde_json::to_vec(&(
+            "combine_v4",
+            ctx.0.manifest_id.as_str(),
+            hashes,
+            context_hashes,
             combine_config,
             eval_details,
         ))
@@ -1002,6 +1063,7 @@ pub fn run_combine_with_runtime(
     run_inner(
         store,
         inputs,
+        &[],
         eval_config,
         combine_config,
         library_path,
@@ -1106,9 +1168,42 @@ pub fn run_combine_with_options<L>(
     scratch: Option<&dyn ScratchAdmission>,
     options: CombineRuntimeOptions,
 ) -> Result<(String, CombineReport), CombineError> {
+    run_combine_with_context_options(
+        store,
+        inputs,
+        &[],
+        eval_config,
+        combine_config,
+        library_path,
+        acquire,
+        stopped,
+        on_progress,
+        scratch,
+        options,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public entry point forwarding runtime options and context inputs without a wrapper struct break"
+)]
+pub fn run_combine_with_context_options<L>(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    context_inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    acquire: impl FnOnce() -> Result<(Option<usize>, L), CombineError>,
+    stopped: impl Fn() -> bool + Sync,
+    on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+    scratch: Option<&dyn ScratchAdmission>,
+    options: CombineRuntimeOptions,
+) -> Result<(String, CombineReport), CombineError> {
     run_inner(
         store,
         inputs,
+        context_inputs,
         eval_config,
         combine_config,
         library_path,
@@ -1128,6 +1223,16 @@ pub fn prepare_combine_schedule(
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
 ) -> Result<CombinePrepareInfo, CombineError> {
+    prepare_combine_schedule_with_context(store, inputs, &[], eval_config, combine_config)
+}
+
+pub fn prepare_combine_schedule_with_context(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    context_inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+) -> Result<CombinePrepareInfo, CombineError> {
     combine_config.validate()?;
     if combine_config.preprocess == FeaturePreprocess::TsZscore
         || combine_config.label_mode == LabelMode::VolScaledReturn
@@ -1141,15 +1246,20 @@ pub fn prepare_combine_schedule(
             "at least two input factors are required".into(),
         ));
     }
+    validate_monotone_len(combine_config, inputs.len())?;
     let checked = inputs
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = checked
+    let context_checked = context_inputs
         .iter()
-        .map(|factor| factor.warmup_days)
-        .max()
-        .unwrap_or(0);
+        .map(|input| check_factor(&input.spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    let max_factor_warmup = combine_inference_warmup(
+        &checked,
+        &context_checked,
+        (!context_checked.is_empty()).then(|| combine_config.resolved_context_ts_norm_window()),
+    );
     let history_days = combine_config.required_history_days();
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
         CombineError::InvalidConfig("total warmup exceeds the supported range".into())
@@ -1193,6 +1303,40 @@ pub fn run_combine_shard_with_options<L>(
     scratch: Option<&dyn ScratchAdmission>,
     options: CombineRuntimeOptions,
 ) -> Result<CombineShardResult, CombineError> {
+    run_combine_shard_with_context_options(
+        store,
+        inputs,
+        &[],
+        eval_config,
+        combine_config,
+        library_path,
+        fold_range,
+        acquire,
+        stopped,
+        on_progress,
+        scratch,
+        options,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public shard entry point forwarding fold range, runtime options, and context inputs"
+)]
+pub fn run_combine_shard_with_context_options<L>(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    context_inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    fold_range: Range<usize>,
+    acquire: impl FnOnce() -> Result<(Option<usize>, L), CombineError>,
+    stopped: impl Fn() -> bool + Sync,
+    on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+    scratch: Option<&dyn ScratchAdmission>,
+    options: CombineRuntimeOptions,
+) -> Result<CombineShardResult, CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
     combine_config.validate()?;
@@ -1208,22 +1352,27 @@ pub fn run_combine_shard_with_options<L>(
             "at least two input factors are required".into(),
         ));
     }
+    validate_monotone_len(combine_config, inputs.len())?;
     let checked = inputs
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = checked
+    let context_checked = context_inputs
         .iter()
-        .map(|factor| factor.warmup_days)
-        .max()
-        .unwrap_or(0);
+        .map(|input| check_factor(&input.spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    let max_factor_warmup = combine_inference_warmup(
+        &checked,
+        &context_checked,
+        (!context_checked.is_empty()).then(|| combine_config.resolved_context_ts_norm_window()),
+    );
     let history_days = combine_config.required_history_days();
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
         CombineError::InvalidConfig("total warmup exceeds the supported range".into())
     })?;
     let mut request = eval_config.data_request(
         total_warmup,
-        combine_fields_for_config(&checked, combine_config),
+        combine_fields_with_context(&checked, &context_checked, combine_config),
     )?;
     request
         .sim_context
@@ -1237,6 +1386,8 @@ pub fn run_combine_shard_with_options<L>(
         &ctx,
         inputs,
         checked,
+        context_inputs,
+        context_checked,
         eval_config,
         combine_config,
         library_path,
@@ -1257,6 +1408,7 @@ pub fn run_combine_shard_with_options<L>(
         oos_row_end: out.oos_row_end,
         securities_count: out.securities_count,
         factors: out.factors,
+        context_factors: out.context_factors,
         folds: out.folds,
         fold_models: out.fold_models,
         per_fold_gain: out.per_fold_gain,
@@ -1271,17 +1423,49 @@ pub fn finalize_combine_shards(
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
     factors: Vec<CombineFactorMeta>,
+    shards: Vec<CombineShardFinalInput>,
+    stopped: impl Fn() -> bool + Sync,
+) -> Result<(String, CombineReport), CombineError> {
+    finalize_combine_shards_with_context(
+        store,
+        inputs,
+        &[],
+        eval_config,
+        combine_config,
+        factors,
+        Vec::new(),
+        shards,
+        stopped,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public finalize entry point taking shard outputs, factor metadata, and context inputs"
+)]
+pub fn finalize_combine_shards_with_context(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    context_inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    factors: Vec<CombineFactorMeta>,
+    context_factors: Vec<CombineFactorMeta>,
     mut shards: Vec<CombineShardFinalInput>,
     stopped: impl Fn() -> bool + Sync,
 ) -> Result<(String, CombineReport), CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
     combine_config.validate()?;
-    if inputs.len() < 2 || factors.len() != inputs.len() {
+    if inputs.len() < 2
+        || factors.len() != inputs.len()
+        || context_factors.len() != context_inputs.len()
+    {
         return Err(CombineError::InvalidConfig(
             "invalid combination factors metadata".into(),
         ));
     }
+    validate_monotone_len(combine_config, inputs.len())?;
     if shards.is_empty() {
         return Err(CombineError::Data("no combination shards provided".into()));
     }
@@ -1290,11 +1474,15 @@ pub fn finalize_combine_shards(
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = checked
+    let context_checked = context_inputs
         .iter()
-        .map(|factor| factor.warmup_days)
-        .max()
-        .unwrap_or(0);
+        .map(|input| check_factor(&input.spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    let max_factor_warmup = combine_inference_warmup(
+        &checked,
+        &context_checked,
+        (!context_checked.is_empty()).then(|| combine_config.resolved_context_ts_norm_window()),
+    );
     let history_days = combine_config.required_history_days();
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
         CombineError::InvalidConfig("total warmup exceeds the supported range".into())
@@ -1314,7 +1502,9 @@ pub fn finalize_combine_shards(
     let mut oos_signal = vec![f64::NAN; obs_days * n];
     let mut feature_importance: Vec<FeatureImportanceRow> = factors
         .iter()
-        .map(|m| FeatureImportanceRow {
+        .map(|m| (m, false))
+        .chain(context_factors.iter().map(|m| (m, true)))
+        .map(|(m, is_context)| FeatureImportanceRow {
             factor_id: m.id,
             name: m.name.clone(),
             expr_hash: m.expr_hash.clone(),
@@ -1326,6 +1516,7 @@ pub fn finalize_combine_shards(
             total_folds: 0,
             mean_coef: None,
             coef_std: None,
+            is_context,
         })
         .collect();
     let mut ema = combine_config
@@ -1392,7 +1583,13 @@ pub fn finalize_combine_shards(
     } else {
         normalize_importance(&mut feature_importance, folds.len());
     }
-    let combo_hash = combo_hash(&factors, combine_config, eval_config, &ctx)?;
+    let combo_hash = combo_hash(
+        &factors,
+        &context_factors,
+        combine_config,
+        eval_config,
+        &ctx,
+    )?;
     check_stop()?;
     let eval =
         ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, max_factor_warmup, eval_config)?;
@@ -1405,6 +1602,7 @@ pub fn finalize_combine_shards(
         CombineReport {
             combo_hash,
             factors,
+            context_factors,
             combine_config: combine_config.clone(),
             eval,
             folds,
@@ -1847,6 +2045,7 @@ struct FoldRunOutput {
     oos_row_end: usize,
     securities_count: usize,
     factors: Vec<CombineFactorMeta>,
+    context_factors: Vec<CombineFactorMeta>,
     feature_importance: Vec<FeatureImportanceRow>,
     folds: Vec<FoldSummary>,
     fold_models: Vec<FoldModelSnapshot>,
@@ -1860,6 +2059,8 @@ fn run_folds_inner(
     ctx: &EvalContext<'_>,
     inputs: &[CombineInputFactor],
     checked: Vec<CheckedFactor>,
+    context_inputs: &[CombineInputFactor],
+    context_checked: Vec<CheckedFactor>,
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
@@ -1874,11 +2075,12 @@ fn run_folds_inner(
 ) -> Result<FoldRunOutput, CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
-    let max_factor_warmup = checked
-        .iter()
-        .map(|factor| factor.warmup_days)
-        .max()
-        .unwrap_or(0);
+    let total_feature_count = inputs.len() + context_inputs.len();
+    let max_factor_warmup = combine_inference_warmup(
+        &checked,
+        &context_checked,
+        (!context_checked.is_empty()).then(|| combine_config.resolved_context_ts_norm_window()),
+    );
     let history_days = combine_config.required_history_days();
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
         CombineError::InvalidConfig("total warmup exceeds the supported range".into())
@@ -1889,6 +2091,17 @@ fn run_folds_inner(
         .max(1);
     let physical_cores = detect_physical_cores();
     let mut params = combine_config.lgbm.clone();
+    if let Some(ref mut mc) = params.monotone_constraints {
+        if mc.len() != inputs.len() {
+            return Err(CombineError::InvalidConfig(format!(
+                "monotone_constraints length ({}) must equal input factor count ({})",
+                mc.len(),
+                inputs.len()
+            )));
+        }
+        // Appended macro context features always carry zero monotonicity constraint.
+        mc.resize(total_feature_count, 0);
+    }
 
     let panel = ctx.panel();
     if panel.eval_start_idx < total_warmup {
@@ -1937,11 +2150,16 @@ fn run_folds_inner(
 
     let is_zero_param = combine_config.is_zero_param_linear();
     let pool = ctx.sample_pool(combine_config.sampling(), true)?;
-    let mut features = window::Features::new_for_range(
+    let context_spec = (!context_checked.is_empty()).then_some(window::ContextSpec {
+        factors: &context_checked,
+        ts_norm_window: combine_config.resolved_context_ts_norm_window(),
+    });
+    let mut features = window::Features::new_for_range_with_context(
         panel,
         ctx.mask(),
         feature_start_idx,
         &checked,
+        context_spec,
         combine_config.effective_preprocess(),
         threads,
         pool.as_ref(),
@@ -1952,7 +2170,8 @@ fn run_folds_inner(
     .with_winsor_clip_sigma(combine_config.effective_winsor_clip_sigma());
 
     let mut factors = Vec::with_capacity(inputs.len());
-    let mut feature_importance = Vec::with_capacity(inputs.len());
+    let mut context_factors = Vec::with_capacity(context_inputs.len());
+    let mut feature_importance = Vec::with_capacity(total_feature_count);
     for (input, checked) in inputs.iter().zip(checked) {
         factors.push(CombineFactorMeta {
             id: input.id,
@@ -1972,6 +2191,29 @@ fn run_folds_inner(
             total_folds: 0,
             mean_coef: None,
             coef_std: None,
+            is_context: false,
+        });
+    }
+    for (input, checked) in context_inputs.iter().zip(context_checked) {
+        context_factors.push(CombineFactorMeta {
+            id: input.id,
+            name: input.name.clone(),
+            expr_hash: checked.expr_hash.clone(),
+            warmup_days: checked.warmup_days,
+        });
+        feature_importance.push(FeatureImportanceRow {
+            factor_id: input.id,
+            name: input.name.clone(),
+            expr_hash: checked.expr_hash,
+            gain: 0.0,
+            gain_share: 0.0,
+            split: 0.0,
+            split_share: 0.0,
+            active_folds: 0,
+            total_folds: 0,
+            mean_coef: None,
+            coef_std: None,
+            is_context: true,
         });
     }
 
@@ -2015,7 +2257,7 @@ fn run_folds_inner(
         &labels,
         weights.as_deref(),
         scheduled,
-        inputs.len(),
+        total_feature_count,
         options.max_in_memory_bytes,
         scratch,
     )?;
@@ -2127,7 +2369,7 @@ fn run_folds_inner(
         seeds: &seeds,
         is_ensemble,
         use_unit_rank,
-        feature_count: inputs.len(),
+        feature_count: total_feature_count,
         securities: n,
         seed_concurrency,
         booster_threads,
@@ -2562,6 +2804,7 @@ fn run_folds_inner(
         oos_row_end: shard_oos_row_end,
         securities_count: n,
         factors,
+        context_factors,
         feature_importance,
         folds,
         fold_models,
@@ -2575,6 +2818,7 @@ fn run_folds_inner(
 fn run_inner<L>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
+    context_inputs: &[CombineInputFactor],
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
@@ -2600,22 +2844,27 @@ fn run_inner<L>(
             "at least two input factors are required".into(),
         ));
     }
+    validate_monotone_len(combine_config, inputs.len())?;
     let checked = inputs
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = checked
+    let context_checked = context_inputs
         .iter()
-        .map(|factor| factor.warmup_days)
-        .max()
-        .unwrap_or(0);
+        .map(|input| check_factor(&input.spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    let max_factor_warmup = combine_inference_warmup(
+        &checked,
+        &context_checked,
+        (!context_checked.is_empty()).then(|| combine_config.resolved_context_ts_norm_window()),
+    );
     let history_days = combine_config.required_history_days();
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
         CombineError::InvalidConfig("total warmup exceeds the supported range".into())
     })?;
     let mut request = eval_config.data_request(
         total_warmup,
-        combine_fields_for_config(&checked, combine_config),
+        combine_fields_with_context(&checked, &context_checked, combine_config),
     )?;
     request
         .sim_context
@@ -2634,6 +2883,8 @@ fn run_inner<L>(
         &ctx,
         inputs,
         checked,
+        context_inputs,
+        context_checked,
         eval_config,
         combine_config,
         library_path,
@@ -2656,7 +2907,13 @@ fn run_inner<L>(
     } else {
         normalize_importance(&mut out.feature_importance, out.folds.len());
     }
-    let combo_hash = combo_hash(&out.factors, combine_config, eval_config, &ctx)?;
+    let combo_hash = combo_hash(
+        &out.factors,
+        &out.context_factors,
+        combine_config,
+        eval_config,
+        &ctx,
+    )?;
     let eval = ctx.evaluate_signal_matrix(
         &out.oos_signals,
         &combo_hash,
@@ -2673,6 +2930,7 @@ fn run_inner<L>(
         CombineReport {
             combo_hash,
             factors: out.factors,
+            context_factors: out.context_factors,
             combine_config: combine_config.clone(),
             eval,
             folds: out.folds,
@@ -2912,6 +3170,55 @@ pub fn predict_on_view_with_progress(
     library_path: Option<&Path>,
     compute_threads: Option<usize>,
     stopped: impl Fn() -> bool + Sync,
+    on_progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<Signals, CombineError> {
+    predict_on_view_with_context_progress(
+        view,
+        preprocess,
+        checked,
+        &[],
+        fold_models,
+        library_path,
+        compute_threads,
+        stopped,
+        on_progress,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn predict_on_view_with_context_runtime(
+    view: &DataView,
+    preprocess: impl Into<crate::Projection>,
+    checked: &[CheckedFactor],
+    context_checked: &[CheckedFactor],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stopped: impl Fn() -> bool + Sync,
+) -> Result<Signals, CombineError> {
+    predict_on_view_with_context_progress(
+        view,
+        preprocess,
+        checked,
+        context_checked,
+        fold_models,
+        library_path,
+        compute_threads,
+        stopped,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn predict_on_view_with_context_progress(
+    view: &DataView,
+    preprocess: impl Into<crate::Projection>,
+    checked: &[CheckedFactor],
+    context_checked: &[CheckedFactor],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stopped: impl Fn() -> bool + Sync,
     mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Result<Signals, CombineError> {
     check_stop(&stopped)?;
@@ -2920,6 +3227,7 @@ pub fn predict_on_view_with_progress(
             "prediction requires two inputs and a fold model".into(),
         ));
     }
+    let total_feature_count = checked.len() + context_checked.len();
     let panel = view.panel_view();
     let mask = view.mask();
     let first = panel.eval_start_idx;
@@ -2945,12 +3253,19 @@ pub fn predict_on_view_with_progress(
         .unwrap_or_else(qsuite_eval::default_compute_threads)
         .max(1);
     let projection = preprocess.into();
+    let context_spec = (!context_checked.is_empty()).then_some(window::ContextSpec {
+        factors: context_checked,
+        ts_norm_window: projection
+            .ts_norm_window
+            .unwrap_or(qsuite_factor_types::combine::DEFAULT_CONTEXT_TS_NORM_WINDOW),
+    });
     let pool = view.sample_pool(projection.sampling, false)?;
-    let mut features = Features::new(
+    let mut features = Features::new_with_context(
         panel,
         mask,
         first,
         checked,
+        context_spec,
         projection.preprocess,
         threads,
         pool.as_ref(),
@@ -3036,7 +3351,7 @@ pub fn predict_on_view_with_progress(
                     scores.push(booster.predict_row_major_f32_with_threads(
                         &matrix,
                         batch_samples.len(),
-                        checked.len(),
+                        total_feature_count,
                         best_iter,
                         Some(threads),
                     )?);
@@ -3427,6 +3742,7 @@ fn run_time_series_combine_with_threads(
             split_share: 0.0,
             mean_coef: None,
             coef_std: None,
+            is_context: false,
         })
         .collect();
     let mut oos_predicted_cells = 0_usize;
@@ -3836,6 +4152,7 @@ mod tests {
                 let output = run_inner(
                     &mut DataEngine::new(store.clone()),
                     &inputs,
+                    &[],
                     &eval,
                     &config,
                     None,
@@ -5062,4 +5379,36 @@ fn shard_codec_validation_and_parallel_fold_cancellation() {
         CombineRuntimeOptions::default(),
     );
     assert!(matches!(res, Err(CombineError::Cancelled)));
+}
+
+#[test]
+fn start_dependent_context_factor_exercises_context_overrides() {
+    let (_dir, store, dates) = common::fixture(false);
+    let (eval, mut config) = common::configs(&dates);
+    config.lgbm.num_threads = 1;
+    config.ts_norm_window = Some(10);
+    config.train_window = config.train_window.saturating_sub(4);
+    let inputs = common::inputs().to_vec();
+    let context_inputs = vec![CombineInputFactor {
+        id: Some(99),
+        name: "ctx_sma".into(),
+        spec: FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 5, 2)'").unwrap(),
+    }];
+    let mut engine = DataEngine::new(store);
+    let (_scope, report) = run_combine_with_context_options(
+        &mut engine,
+        &inputs,
+        &context_inputs,
+        &eval,
+        &config,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.context_factors.len(), 1);
+    assert!(!report.eval.daily.is_empty());
 }

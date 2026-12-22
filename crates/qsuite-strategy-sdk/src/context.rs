@@ -195,6 +195,15 @@ pub trait StrategyContextExt: StrategyContext {
         result.inspect_err(|err| self.error(&format!("order_target_weight_bps {symbol}: {err}")))
     }
 
+    fn rebalance_target_weights_bps(
+        &mut self,
+        target_weights_bps: &BTreeMap<Symbol, i32>,
+        policy: &crate::portfolio::RebalancePolicy,
+    ) -> StrategyResult<crate::portfolio::RebalanceReport> {
+        crate::portfolio::rebalance_target_weights_bps(self, target_weights_bps, policy)
+            .inspect_err(|err| self.error(&format!("rebalance_target_weights_bps: {err}")))
+    }
+
     log_methods!(debug => Debug, info => Info, warn => Warn, error => Error);
 }
 impl<T: StrategyContext + ?Sized> StrategyContextExt for T {}
@@ -252,6 +261,11 @@ pub trait TradingContext: BaseContext {
         weight_bps: i32,
         kind: OrderType,
     ) -> TargetResult;
+    fn rebalance_target_weights_bps(
+        &mut self,
+        target_weights_bps: &BTreeMap<Symbol, i32>,
+        policy: &crate::portfolio::RebalancePolicy,
+    ) -> StrategyResult<crate::portfolio::RebalanceReport>;
 }
 
 macro_rules! impl_phase_base {
@@ -376,6 +390,14 @@ macro_rules! impl_phase_trading {
                 kind: OrderType,
             ) -> TargetResult {
                 self.inner.order_target_weight_bps(symbol, weight_bps, kind)
+            }
+            fn rebalance_target_weights_bps(
+                &mut self,
+                target_weights_bps: &BTreeMap<Symbol, i32>,
+                policy: &crate::portfolio::RebalancePolicy,
+            ) -> StrategyResult<crate::portfolio::RebalanceReport> {
+                self.inner
+                    .rebalance_target_weights_bps(target_weights_bps, policy)
             }
         }
     };

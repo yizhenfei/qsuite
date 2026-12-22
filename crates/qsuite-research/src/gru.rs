@@ -1268,6 +1268,8 @@ impl Run<'_> {
                     &bytes,
                 )
                 .map_err(proto_error)?;
+                let ts_norm_window = (!spec.context_factors.is_empty())
+                    .then(|| spec.combine_config.resolved_context_ts_norm_window());
                 Ok(WireBacktestFactorSource::Combine {
                     model_kind: spec.combine_config.model_kind(),
                     preprocess: spec.combine_config.effective_preprocess(),
@@ -1282,6 +1284,12 @@ impl Run<'_> {
                         .into_iter()
                         .map(|s| s.expr_toml)
                         .collect(),
+                    context_exprs: spec
+                        .context_factors
+                        .into_iter()
+                        .map(|s| s.expr_toml)
+                        .collect(),
+                    ts_norm_window,
                     model_sha256,
                     model_blob,
                 })

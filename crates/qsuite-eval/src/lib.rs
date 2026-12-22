@@ -63,7 +63,7 @@ fn config_hash(
     manifest_id: &str,
 ) -> Result<String, serde_json::Error> {
     let bytes = serde_json::to_vec(&(
-        "eval_v3",
+        "eval_v4",
         manifest_id,
         c.start_date.to_string(),
         c.end_date.to_string(),

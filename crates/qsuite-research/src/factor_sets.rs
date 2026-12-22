@@ -349,10 +349,16 @@ fn dispatch_corr_matrix(
     Ok(pairs)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "exact orthogonal executor passes prepared PIT window and optional eval hash anchor"
+)]
 fn execute_exact_orthogonal(
     store: &FactorStore,
     task_id: i64,
     plan: FactorSetBuildPlan,
+    prepared: PrepareSeedEvalOutput,
+    eval_config_hash_anchor: Option<&str>,
     backend: &mut dyn KernelBackend,
     stop: Option<&AtomicBool>,
     progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
@@ -363,7 +369,6 @@ fn execute_exact_orthogonal(
         .max_abs_rank_corr
         .ok_or_else(|| invalid("missing max_abs_rank_corr"))?;
     let max_factors = plan.spec.max_factors;
-    let prepared = prepare_seed_eval(&plan.study, plan.segment_seq, backend, stop)?;
     let mut compiled = Vec::with_capacity(plan.candidates.len());
     for c in plan.candidates {
         check_stop(stop)?;
@@ -571,6 +576,7 @@ fn execute_exact_orthogonal(
         plan.segment_seq,
         plan.set_id,
         &kept,
+        eval_config_hash_anchor,
     )? {
         return Ok(None);
     }
@@ -578,6 +584,185 @@ fn execute_exact_orthogonal(
         Some(&plan.study.id.to_string()),
         plan.set_id,
     )?))
+}
+
+fn evaluate_pit_window_candidates(
+    store: &FactorStore,
+    backend: &mut dyn KernelBackend,
+    prepared: &PrepareSeedEvalOutput,
+    plan: &mut FactorSetBuildPlan,
+    need_fingerprints: bool,
+    stop: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
+) -> Result<Vec<(i64, usize)>> {
+    let mut compiled_by_id = HashMap::with_capacity(plan.candidates.len());
+    let mut ordered_all = Vec::with_capacity(plan.candidates.len());
+    for c in &plan.candidates {
+        check_stop(stop)?;
+        let checked = compile(&c.expr_toml).map_err(FactorStoreError::Factor)?;
+        compiled_by_id.insert(c.factor_id, (c.expr_toml.clone(), checked.warmup_days));
+        ordered_all.push(c.factor_id);
+    }
+    let mut eval_map = store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
+    let fp_map = if need_fingerprints {
+        store.factor_set_fingerprints(&prepared.fp_config_hash, &ordered_all)?
+    } else {
+        HashMap::new()
+    };
+    let mut jobs = Vec::new();
+    let mut warmup_days = 0usize;
+    for &fid in &ordered_all {
+        let need_eval = !eval_map.contains_key(&fid);
+        let need_fp = need_fingerprints && !fp_map.contains_key(&fid);
+        if need_eval || need_fp {
+            let (ref expr, w) = compiled_by_id[&fid];
+            warmup_days = warmup_days.max(w);
+            jobs.push(EvalSeedItem {
+                factor_id: fid,
+                expr_toml: expr.clone(),
+                need_eval,
+                need_fingerprint: need_fp,
+            });
+        }
+    }
+    if !jobs.is_empty() {
+        let total = jobs.len();
+        let supply = SupplyClear(backend, ComputeKind::EvalSeeds);
+        supply.0.report_supply(ComputeKind::EvalSeeds, total, total);
+        progress("时点截断评测", 0, total)?;
+        let expected_items: HashMap<i64, (bool, bool)> = jobs
+            .iter()
+            .map(|j| (j.factor_id, (j.need_eval, j.need_fingerprint)))
+            .collect();
+        let req = ComputeRequest::EvalSeeds(EvalSeedBatch {
+            eval: prepared.eval.clone(),
+            warmup_days,
+            fp: FingerprintConfig::default(),
+            items: jobs,
+        });
+        stream_compute(supply.0, req, None, stop, |backend, range, resp| {
+            let ComputeResponse::SeedsEvaluated(out) = resp else {
+                return Err(invalid("expected SeedsEvaluated"));
+            };
+            if out.panel_scope != prepared.panel_scope
+                || out.meta.panel_scope != prepared.panel_scope
+                || out.meta.fp_config_hash != prepared.fp_config_hash
+                || out.items.len() != range.len()
+            {
+                return Err(invalid("point-in-time eval batch mismatch"));
+            }
+            let mut reports = Vec::with_capacity(out.items.len());
+            let mut fps = Vec::new();
+            for item in out.items {
+                let &(want_eval, want_fp) = expected_items
+                    .get(&item.factor_id)
+                    .ok_or_else(|| invalid("unexpected factor in PIT eval response"))?;
+                if want_eval != item.report.is_some()
+                    || want_fp != item.fingerprint.is_some()
+                    || item
+                        .fingerprint
+                        .as_ref()
+                        .is_some_and(|fp| fp.fp_config_hash != prepared.fp_config_hash)
+                {
+                    return Err(invalid("PIT eval result mismatch"));
+                }
+                if let Some(report) = item.report {
+                    reports.push((item.factor_id, report));
+                }
+                if let Some(wire_fp) = item.fingerprint {
+                    fps.push((
+                        item.factor_id,
+                        wire_fp.to_compressed(&out.blobs).map_err(proto_error)?,
+                    ));
+                }
+            }
+            check_stop(stop)?;
+            let report_refs: Vec<(i64, &qsuite_factor_types::eval::FactorEvalReport)> =
+                reports.iter().map(|(id, r)| (*id, r)).collect();
+            let fp_refs: Vec<(i64, &qsuite_factor_types::eval::CompressedFingerprint)> =
+                fps.iter().map(|(id, fp)| (*id, fp)).collect();
+            store.upsert_window_evals_and_fingerprints(&report_refs, &fp_refs)?;
+            let left = total - range.end;
+            backend.report_supply(ComputeKind::EvalSeeds, left, left);
+            progress("时点截断评测", range.end, total)
+        })?;
+        eval_map = store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
+    }
+
+    let excluded: HashSet<_> = plan.spec.exclude_ids.iter().copied().collect();
+    let included: HashSet<_> = plan.valid_include_ids.iter().copied().collect();
+    let mut items: Vec<FactorSetItemSummary> = ordered_all
+        .iter()
+        .filter(|id| !excluded.contains(id))
+        .filter_map(|id| eval_map.get(id).cloned())
+        .filter(|item| {
+            passes_factor_set_scalar(item, &plan.spec)
+                && plan
+                    .spec
+                    .min_positive_year_ratio
+                    .is_none_or(|min_pyr| item.positive_year_ratio.is_some_and(|v| v >= min_pyr))
+        })
+        .collect();
+    let mut seen: HashSet<i64> = items.iter().map(|i| i.factor_id).collect();
+    if plan.spec.exact_orthogonal || plan.spec.max_abs_rank_corr.is_none() {
+        for &id in &plan.valid_include_ids {
+            if !excluded.contains(&id)
+                && seen.insert(id)
+                && let Some(item) = eval_map.get(&id)
+            {
+                items.push(item.clone());
+            }
+        }
+    } else {
+        for &id in &included {
+            if !excluded.contains(&id)
+                && seen.insert(id)
+                && let Some(item) = eval_map.get(&id)
+            {
+                items.push(item.clone());
+            }
+        }
+    }
+    sort_factor_set_items(
+        &mut items,
+        plan.spec.sort_by,
+        plan.spec.resolved_round_trip_cost_bps(),
+    );
+    if plan.spec.max_abs_rank_corr.is_none() {
+        if let Some(max_f) = plan.spec.max_factors {
+            items.truncate(max_f);
+        }
+        if items.is_empty() {
+            return Err(FactorStoreError::InvalidInput(
+                "factor set must contain at least one factor".into(),
+            ));
+        }
+        return Ok(items.into_iter().map(|i| (i.factor_id, 0)).collect());
+    }
+    if items.is_empty() {
+        return Err(FactorStoreError::InvalidInput(
+            "factor set must contain at least one factor".into(),
+        ));
+    }
+    let expr_map: HashMap<i64, String> = plan
+        .candidates
+        .drain(..)
+        .map(|c| (c.factor_id, c.expr_toml))
+        .collect();
+    plan.final_rank.clear();
+    let mut next_candidates = Vec::with_capacity(items.len());
+    for (rank, item) in items.into_iter().enumerate() {
+        let fid = item.factor_id;
+        plan.final_rank.insert(fid, rank);
+        if let Some(expr_toml) = expr_map.get(&fid) {
+            next_candidates.push(FactorSetBuildCandidate {
+                factor_id: fid,
+                expr_toml: expr_toml.clone(),
+            });
+        }
+    }
+    plan.candidates = next_candidates;
+    Ok(Vec::new())
 }
 
 pub(super) fn execute(
@@ -588,15 +773,62 @@ pub(super) fn execute(
     progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
 ) -> Result<Option<StudyFactorSetDetail>> {
     check_stop(stop)?;
-    let plan = store.prepare_factor_set_build(task_id)?;
+    let mut plan = store.prepare_factor_set_build(task_id)?;
+    let (prepared, eval_hash_anchor) = if let Some((pit_start, pit_end)) = plan.pit_window {
+        let prepared =
+            prepare_seed_eval_for_window(&plan.study, pit_start, pit_end, backend, stop)?;
+        if prepared.eval.start >= prepared.resolved_end {
+            return Err(invalid(format!(
+                "point-in-time window {}..{} has fewer than two trading days",
+                prepared.eval.start, prepared.resolved_end
+            )));
+        }
+        let need_fps = plan.spec.max_abs_rank_corr.is_some() && !plan.spec.exact_orthogonal;
+        let direct_items = evaluate_pit_window_candidates(
+            store, backend, &prepared, &mut plan, need_fps, stop, progress,
+        )?;
+        if plan.spec.max_abs_rank_corr.is_none() {
+            check_stop(stop)?;
+            if !store.complete_factor_set_build(
+                task_id,
+                plan.run_epoch,
+                plan.study.id,
+                plan.segment_seq,
+                plan.set_id,
+                &direct_items,
+                Some(&prepared.eval_config_hash),
+            )? {
+                return Ok(None);
+            }
+            return Ok(Some(store.get_study_factor_set(
+                Some(&plan.study.id.to_string()),
+                plan.set_id,
+            )?));
+        }
+        let anchor = prepared.eval_config_hash.clone();
+        (prepared, Some(anchor))
+    } else {
+        (
+            prepare_seed_eval(&plan.study, plan.segment_seq, backend, stop)?,
+            None,
+        )
+    };
     if plan.spec.exact_orthogonal {
-        return execute_exact_orthogonal(store, task_id, plan, backend, stop, progress);
+        return execute_exact_orthogonal(
+            store,
+            task_id,
+            plan,
+            prepared,
+            eval_hash_anchor.as_deref(),
+            backend,
+            stop,
+            progress,
+        );
     }
     let limit = plan
         .spec
         .max_abs_rank_corr
         .ok_or_else(|| invalid("missing max_abs_rank_corr"))?;
-    let prepared = prepare_seed_eval(&plan.study, plan.segment_seq, backend, stop)?;
     let mut compiled = Vec::with_capacity(plan.candidates.len());
     for c in plan.candidates {
         check_stop(stop)?;
@@ -713,7 +945,14 @@ pub(super) fn execute(
         }
         let wave = &compiled[submitted..submitted + width];
         let (wires, blobs) = pack(store, hash, wave, stop)?;
-        let domain = format!("factor_set:{}:{}", plan.study.id, plan.set_id);
+        let domain = if plan.pit_window.is_some() {
+            format!(
+                "factor_set:{}:{}:{}..{}",
+                plan.study.id, plan.set_id, prepared.eval.start, prepared.resolved_end
+            )
+        } else {
+            format!("factor_set:{}:{}", plan.study.id, plan.set_id)
+        };
         let rows = reps
             .library
             .screen(
@@ -787,6 +1026,7 @@ pub(super) fn execute(
         plan.segment_seq,
         plan.set_id,
         &items,
+        eval_hash_anchor.as_deref(),
     )? {
         return Ok(None);
     }

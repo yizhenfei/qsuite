@@ -1,11 +1,39 @@
 use super::*;
 use qsuite_combine::{
-    CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput, decode_signals_blob,
-    encode_signals_blob, finalize_combine_shards, predict_on_view_with_runtime,
-    prepare_combine_schedule, run_combine_shard_with_options, run_combine_with_options,
-    signal_matrix,
+    CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput, combine_inference_warmup,
+    decode_signals_blob, encode_signals_blob, finalize_combine_shards_with_context,
+    predict_on_view_with_context_runtime, prepare_combine_schedule_with_context,
+    run_combine_shard_with_context_options, run_combine_with_context_options, signal_matrix,
 };
 use qsuite_core::TradeDate;
+
+fn combine_inference_fields(
+    checked: &[CheckedFactor],
+    context_checked: &[CheckedFactor],
+) -> FieldSet {
+    let mut fields = qsuite_combine::combine_fields(checked);
+    for c in context_checked {
+        for &f in FieldSet::from_checked(c).iter() {
+            fields.insert(f);
+        }
+    }
+    fields
+}
+
+fn parse_combine_inputs(
+    items: Vec<WireCombineInputFactor>,
+) -> Result<Vec<CombineInputFactor>, ProtoError> {
+    items
+        .into_iter()
+        .map(|f| {
+            Ok(CombineInputFactor {
+                id: f.id,
+                name: f.name,
+                spec: FactorSpec::parse_toml(&f.expr_toml)?,
+            })
+        })
+        .collect()
+}
 
 fn segment_config(
     data: &mut DataEngine,
@@ -52,18 +80,15 @@ impl KernelSession<'_> {
             req.segment_end,
             req.eval_template,
         )?;
-        let inputs = req
-            .inputs
-            .into_iter()
-            .map(|f| {
-                Ok(CombineInputFactor {
-                    id: f.id,
-                    name: f.name,
-                    spec: FactorSpec::parse_toml(&f.expr_toml)?,
-                })
-            })
-            .collect::<Result<Vec<_>, ProtoError>>()?;
-        let info = prepare_combine_schedule(self.data, &inputs, &eval, &req.combine_config)?;
+        let inputs = parse_combine_inputs(req.inputs)?;
+        let context_inputs = parse_combine_inputs(req.context_inputs)?;
+        let info = prepare_combine_schedule_with_context(
+            self.data,
+            &inputs,
+            &context_inputs,
+            &eval,
+            &req.combine_config,
+        )?;
         check_stop(stop)?;
         Ok(PrepareCombineOutput {
             panel_scope: info.panel_scope,
@@ -87,22 +112,14 @@ impl KernelSession<'_> {
             req.segment_end,
             req.eval_template,
         )?;
-        let inputs = req
-            .inputs
-            .into_iter()
-            .map(|f| {
-                Ok(CombineInputFactor {
-                    id: f.id,
-                    name: f.name,
-                    spec: FactorSpec::parse_toml(&f.expr_toml)?,
-                })
-            })
-            .collect::<Result<Vec<_>, ProtoError>>()?;
+        let inputs = parse_combine_inputs(req.inputs)?;
+        let context_inputs = parse_combine_inputs(req.context_inputs)?;
         let scratch_ref = self.scratch.as_deref();
         let options = self.combine_runtime_options();
-        let (panel_scope, mut report) = run_combine_with_options(
+        let (panel_scope, mut report) = run_combine_with_context_options(
             self.data,
             &inputs,
+            &context_inputs,
             &eval,
             &req.combine_config,
             self.lgbm_library_path,
@@ -177,22 +194,14 @@ impl KernelSession<'_> {
             req.segment_end,
             req.eval_template,
         )?;
-        let inputs = req
-            .inputs
-            .into_iter()
-            .map(|f| {
-                Ok(CombineInputFactor {
-                    id: f.id,
-                    name: f.name,
-                    spec: FactorSpec::parse_toml(&f.expr_toml)?,
-                })
-            })
-            .collect::<Result<Vec<_>, ProtoError>>()?;
+        let inputs = parse_combine_inputs(req.inputs)?;
+        let context_inputs = parse_combine_inputs(req.context_inputs)?;
         let scratch_ref = self.scratch.as_deref();
         let options = self.combine_runtime_options();
-        let shard = run_combine_shard_with_options(
+        let shard = run_combine_shard_with_context_options(
             self.data,
             &inputs,
+            &context_inputs,
             &eval,
             &req.combine_config,
             self.lgbm_library_path,
@@ -259,6 +268,7 @@ impl KernelSession<'_> {
             oos_row_end: shard.oos_row_end,
             securities_count: shard.securities_count,
             factors: shard.factors,
+            context_factors: shard.context_factors,
             folds: shard.folds,
             fold_summaries,
             per_fold_gain: shard.per_fold_gain,
@@ -289,17 +299,8 @@ impl KernelSession<'_> {
             req.segment_end,
             req.eval_template,
         )?;
-        let inputs = req
-            .inputs
-            .into_iter()
-            .map(|f| {
-                Ok(CombineInputFactor {
-                    id: f.id,
-                    name: f.name,
-                    spec: FactorSpec::parse_toml(&f.expr_toml)?,
-                })
-            })
-            .collect::<Result<Vec<_>, ProtoError>>()?;
+        let inputs = parse_combine_inputs(req.inputs)?;
+        let context_inputs = parse_combine_inputs(req.context_inputs)?;
         let mut decoded_shards = Vec::with_capacity(req.shards.len());
         for part in req.shards {
             check_stop(stop)?;
@@ -329,12 +330,14 @@ impl KernelSession<'_> {
                 oos_raw_signals,
             });
         }
-        let (panel_scope, mut report) = finalize_combine_shards(
+        let (panel_scope, mut report) = finalize_combine_shards_with_context(
             self.data,
             &inputs,
+            &context_inputs,
             &eval,
             &req.combine_config,
             req.factors,
+            req.context_factors,
             decoded_shards,
             || stop.load(Ordering::Acquire),
         )?;
@@ -398,16 +401,17 @@ impl KernelSession<'_> {
             .iter()
             .map(|f| check_factor(&FactorSpec::parse_toml(&f.expr_toml)?))
             .collect::<Result<Vec<_>, _>>()?;
-        let warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
+        let context_checked = req
+            .context_inputs
+            .iter()
+            .map(|f| check_factor(&FactorSpec::parse_toml(&f.expr_toml)?))
+            .collect::<Result<Vec<_>, _>>()?;
+        let warmup = combine_inference_warmup(&checked, &context_checked, req.ts_norm_window);
+        let fields = combine_inference_fields(&checked, &context_checked);
         check_stop(stop)?;
         let earliest = fold_models.iter().map(|m| m.pred_start).min().unwrap();
         let mut pred_engine = self.data.fork_admitted_session();
-        let ctx = EvalContext::prepare(
-            self.data,
-            &eval,
-            warmup,
-            qsuite_combine::combine_fields(&checked),
-        )?;
+        let ctx = EvalContext::prepare(self.data, &eval, warmup, fields.clone())?;
         let lease = self
             .broker
             .map(|broker| broker.lease_external(self.pool.num_threads(), stop))
@@ -421,32 +425,30 @@ impl KernelSession<'_> {
             sampling: req.sampling,
             signal_ema_halflife: req.signal_ema_halflife,
             winsor_clip_sigma: req.winsor_clip_sigma,
+            ts_norm_window: req.ts_norm_window,
         };
         let signals = if req.signal_ema_halflife.is_some()
             && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
         {
             let mut pred_eval = eval.clone();
             pred_eval.start = earliest;
-            let pred_ctx = EvalContext::prepare(
-                &mut pred_engine,
-                &pred_eval,
-                warmup,
-                qsuite_combine::combine_fields(&checked),
-            )?;
-            predict_on_view_with_runtime(
+            let pred_ctx = EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
+            predict_on_view_with_context_runtime(
                 pred_ctx.0,
                 projection,
                 &checked,
+                &context_checked,
                 &fold_models,
                 self.lgbm_library_path,
                 Some(threads),
                 || stop.load(Ordering::Acquire),
             )?
         } else {
-            predict_on_view_with_runtime(
+            predict_on_view_with_context_runtime(
                 ctx.0,
                 projection,
                 &checked,
+                &context_checked,
                 &fold_models,
                 self.lgbm_library_path,
                 Some(threads),

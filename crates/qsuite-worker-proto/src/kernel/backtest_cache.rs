@@ -105,10 +105,13 @@ impl BacktestSignalKey {
         train_min_list_days: i32,
         checked_inputs: &[CheckedFactor],
         input_exprs: &[String],
+        context_checked: &[CheckedFactor],
+        context_exprs: &[String],
+        ts_norm_window: Option<usize>,
         model_sha256: &str,
     ) -> Self {
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"combine:v6");
+        feed_bytes(&mut h, b"combine:v7");
         feed_bytes(&mut h, model_kind.to_string().as_bytes());
         feed_json(&mut h, &preprocess);
         if let Some(s) = sampling {
@@ -127,6 +130,15 @@ impl BacktestSignalKey {
         for (checked, expr) in checked_inputs.iter().zip(input_exprs) {
             feed_bytes(&mut h, checked.expr_hash.as_bytes());
             feed_bytes(&mut h, expr.as_bytes());
+        }
+        if !context_checked.is_empty() || !context_exprs.is_empty() {
+            feed_bytes(&mut h, b"context");
+            h.update((ts_norm_window.unwrap_or(0) as u64).to_le_bytes());
+            h.update((context_checked.len() as u64).to_le_bytes());
+            for (checked, expr) in context_checked.iter().zip(context_exprs) {
+                feed_bytes(&mut h, checked.expr_hash.as_bytes());
+                feed_bytes(&mut h, expr.as_bytes());
+            }
         }
         feed_bytes(&mut h, model_sha256.as_bytes());
         Self {
@@ -1888,6 +1900,9 @@ mod tests {
                 60,
                 &checked,
                 &exprs,
+                &[],
+                &[],
+                None,
                 "sha-1",
             )
         };

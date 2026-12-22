@@ -273,6 +273,17 @@ where
     serde_json::from_value(serde_json::Value::Object(fields)).map_err(serde::de::Error::custom)
 }
 
+fn serialize_item_metrics<S>(metrics: &ResearchMetrics, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut value = serde_json::to_value(metrics).map_err(serde::ser::Error::custom)?;
+    if let Some(map) = value.as_object_mut() {
+        map.remove("rank_autocorr_1d");
+    }
+    value.serialize(serializer)
+}
+
 macro_rules! research_sorts {
     ($($variant:ident => $field:ident = $label:literal),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,17 +298,34 @@ macro_rules! research_sorts {
         pub enum FactorSetPriority {
             #[default]
             Fitness, Ir, AbsRankIcIr, LowTurnover, Margin,
+            NetTop5Excess5d, NetTop5Excess10d,
             $(#[serde(rename = $label)] $variant,)+
         }
 
         impl FactorSetPriority {
-            pub(crate) fn score(self, item: &FactorSetItemSummary) -> Option<f64> {
+            pub fn score(
+                self,
+                item: &FactorSetItemSummary,
+                round_trip_cost_bps: f64,
+            ) -> Option<f64> {
                 match self {
                     Self::Fitness => item.fitness,
                     Self::Ir => item.ir,
                     Self::AbsRankIcIr => item.rank_ic_ir.map(f64::abs),
                     Self::LowTurnover => item.two_sided_turnover,
                     Self::Margin => item.margin_bps,
+                    Self::NetTop5Excess5d => net_top5_excess(
+                        item.research.top5_ann_excess_5d,
+                        item.research.top5_one_sided_turnover_5d,
+                        5,
+                        round_trip_cost_bps,
+                    ),
+                    Self::NetTop5Excess10d => net_top5_excess(
+                        item.research.top5_ann_excess_10d,
+                        item.research.top5_one_sided_turnover_10d,
+                        10,
+                        round_trip_cost_bps,
+                    ),
                     $(Self::$variant => item.research.$field,)+
                 }
             }
@@ -689,6 +717,8 @@ pub struct LgbmFactorSpec {
     pub train_end_date: String,
     pub combine_config: CombineConfig,
     pub input_factors: Vec<LgbmInputFactorSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_factors: Vec<LgbmInputFactorSnapshot>,
     pub model_blob_sha256: String,
     pub folds: Vec<FoldSummary>,
     pub feature_importance: Vec<FeatureImportanceRow>,
@@ -706,6 +736,8 @@ pub struct CreateLgbmFactorInput<'a> {
     pub parent_ids: &'a [i64],
     pub train_min_list_days: i32,
     pub input_factors: &'a [LgbmInputFactorSnapshot],
+    #[serde(default)]
+    pub context_factors: &'a [LgbmInputFactorSnapshot],
     pub model_blob_sha256: &'a str,
     pub report: &'a CombineReport,
 }
@@ -1302,6 +1334,27 @@ fn default_derived_kind() -> FactorSetSourceKind {
     FactorSetSourceKind::Derived
 }
 
+pub const DEFAULT_ROUND_TRIP_COST_BPS: f64 = 35.0;
+
+#[expect(
+    clippy::float_arithmetic,
+    reason = "research screening metric for annualized net-of-cost top-5 excess return"
+)]
+pub fn net_top5_excess(
+    ann_excess: Option<f64>,
+    one_sided_turnover: Option<f64>,
+    horizon_days: usize,
+    round_trip_cost_bps: f64,
+) -> Option<f64> {
+    if horizon_days == 0 || !round_trip_cost_bps.is_finite() {
+        return None;
+    }
+    let excess = ann_excess.filter(|v| v.is_finite())?;
+    let turnover = one_sided_turnover.filter(|v| v.is_finite())?;
+    let val = excess - turnover * (242.0 / horizon_days as f64) * (round_trip_cost_bps / 10_000.0);
+    val.is_finite().then_some(val)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub struct FactorSetFilterSpec {
     #[serde(flatten)]
@@ -1311,6 +1364,24 @@ pub struct FactorSetFilterSpec {
     pub parent_set_id: Option<i64>,
     pub secondary_set_id: Option<i64>,
     pub combine_op: Option<FactorSetCombineOp>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "qsuite_factor_types::eval::optional_display"
+    )]
+    pub eval_start: Option<TradeDate>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "qsuite_factor_types::eval::optional_display"
+    )]
+    pub eval_end: Option<TradeDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_trip_cost_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_net_top5_excess_5d: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_net_top5_excess_10d: Option<f64>,
     pub min_ir: Option<f64>,
     pub min_fitness: Option<f64>,
     pub min_abs_rank_ic: Option<f64>,
@@ -1341,6 +1412,11 @@ const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
     "parent_set_id",
     "secondary_set_id",
     "combine_op",
+    "eval_start",
+    "eval_end",
+    "round_trip_cost_bps",
+    "min_net_top5_excess_5d",
+    "min_net_top5_excess_10d",
     "min_ir",
     "min_fitness",
     "min_abs_rank_ic",
@@ -1400,6 +1476,15 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
             parent_set_id: take(&mut map, "parent_set_id")?,
             secondary_set_id: take(&mut map, "secondary_set_id")?,
             combine_op: take(&mut map, "combine_op")?,
+            eval_start: take::<String, _>(&mut map, "eval_start")?
+                .map(|s| s.parse().map_err(serde::de::Error::custom))
+                .transpose()?,
+            eval_end: take::<String, _>(&mut map, "eval_end")?
+                .map(|s| s.parse().map_err(serde::de::Error::custom))
+                .transpose()?,
+            round_trip_cost_bps: take(&mut map, "round_trip_cost_bps")?,
+            min_net_top5_excess_5d: take(&mut map, "min_net_top5_excess_5d")?,
+            min_net_top5_excess_10d: take(&mut map, "min_net_top5_excess_10d")?,
             min_ir: take(&mut map, "min_ir")?,
             min_fitness: take(&mut map, "min_fitness")?,
             min_abs_rank_ic: take(&mut map, "min_abs_rank_ic")?,
@@ -1432,9 +1517,24 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
         Ok(spec)
     }
 }
+
+impl FactorSetFilterSpec {
+    pub fn is_point_in_time(&self) -> bool {
+        self.eval_start.is_some() || self.eval_end.is_some()
+    }
+
+    pub fn resolved_round_trip_cost_bps(&self) -> f64 {
+        self.round_trip_cost_bps
+            .unwrap_or(DEFAULT_ROUND_TRIP_COST_BPS)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetItemSummary {
-    #[serde(flatten, deserialize_with = "read_flat_metrics")]
+    #[serde(
+        flatten,
+        serialize_with = "serialize_item_metrics",
+        deserialize_with = "read_flat_metrics"
+    )]
     pub research: ResearchMetrics,
     pub margin_bps: Option<f64>,
     pub factor_id: i64,

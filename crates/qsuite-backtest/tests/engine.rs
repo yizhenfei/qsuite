@@ -929,3 +929,99 @@ fn benchmark_from_data_store_uses_first_days_previous_close() {
         Some(0.1_f64.to_bits())
     );
 }
+
+#[test]
+fn tranche_rebalancer_zero_insufficient_cash_under_full_rotation_and_limits() {
+    use qsuite_strategy_sdk::{
+        BarOpenContext, BaseContext, NoParams, RebalancePolicy, TradingContext, TrancheBook,
+        TrancheWarmupMode,
+    };
+
+    struct RotatingTrancheStrategy {
+        book: TrancheBook,
+    }
+    impl Strategy for RotatingTrancheStrategy {
+        type Params = NoParams;
+
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "rotating_tranche".into(),
+                version: "0.1.0".into(),
+                description: "full-position high-turnover rotation with limits and fees".into(),
+            }
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            let day = ctx.trade_day_index();
+            let mut target = BTreeMap::new();
+            // Rotate 100% between two disjoint pairs every day (maximum turnover).
+            if day.is_multiple_of(2) {
+                target.insert(Symbol::from_str("600000.SH"), 5_000);
+                target.insert(Symbol::from_str("600001.SH"), 5_000);
+            } else {
+                target.insert(Symbol::from_str("600002.SH"), 5_000);
+                target.insert(Symbol::from_str("600003.SH"), 5_000);
+            }
+            self.book.push_tranche(target)?;
+            let blended = self.book.target_weights_bps();
+            let policy = RebalancePolicy::default()
+                .with_deadband_bps(25)
+                .with_max_total_weight_bps(9_900)
+                .with_cost_buffer_bps(60)
+                .with_tag("rot");
+            let _report = ctx.rebalance_target_weights_bps(&blended, &policy)?;
+            Ok(())
+        }
+    }
+
+    let codes = ["600000.SH", "600001.SH", "600002.SH", "600003.SH"];
+    let secs: Vec<_> = codes.iter().map(|c| stock(c)).collect();
+    let days = [
+        date("2024-01-02"),
+        date("2024-01-03"),
+        date("2024-01-04"),
+        date("2024-01-05"),
+        date("2024-01-08"),
+        date("2024-01-09"),
+    ];
+    let mut rows = Vec::new();
+    for (i, sec) in secs.iter().enumerate() {
+        for (d_idx, &day) in days.iter().enumerate() {
+            let base_px = 10 + i as i32 * 2 + (d_idx % 2) as i32;
+            let open = base_px.to_string();
+            let close = (base_px + 1).to_string();
+            let mut r = bar(sec, day, &open, &close);
+            // Force one-word limit-down on 600000.SH on day 3.
+            if i == 0 && d_idx == 3 {
+                r = bounded(r, &open, &format!("{}", base_px + 2));
+                r.close = d(&open);
+                r.high = d(&open);
+                r.low = d(&open);
+            }
+            rows.push(r);
+        }
+    }
+    let (_tmp, store) = fixture(&days, secs, rows);
+    let mut cfg = config(&days);
+    cfg.initial_cash = d("50000"); // Small enough that min_commission=5 CNY matters!
+    cfg.commission_rate = d("0.0003");
+    cfg.min_commission = d("5");
+    cfg.slippage_bps = d("10");
+    cfg.stamp_duty = StampDutyMode::Historical;
+    let mut strategy = RotatingTrancheStrategy {
+        book: TrancheBook::with_warmup_mode(2, TrancheWarmupMode::Immediate),
+    };
+    let result = BacktestEngine::run(&store, cfg, &mut strategy, &BTreeMap::new()).unwrap();
+    let insufficient_cash = result
+        .metrics
+        .reject_stats
+        .count(RejectReason::InsufficientCash);
+    assert_eq!(
+        insufficient_cash, 0,
+        "unexpected InsufficientCash rejects: {:?}",
+        result.orders
+    );
+    assert!(
+        result.orders.iter().any(|o| o.filled_qty > 0),
+        "expected filled rotation orders"
+    );
+}

@@ -922,18 +922,16 @@ pub fn execute_study_seed_run_with_backend(
         result => result,
     }
 }
-fn prepare_seed_eval(
+fn prepare_seed_eval_for_window(
     study: &StudyRecord,
-    seq: i32,
+    segment_start: TradeDate,
+    segment_end: Option<TradeDate>,
     backend: &mut dyn KernelBackend,
     stop: Option<&AtomicBool>,
 ) -> Result<PrepareSeedEvalOutput> {
-    let seg = study
-        .segment(seq)
-        .ok_or_else(|| invalid("missing mining segment"))?;
     let request = PrepareSeedEvalRequest {
-        segment_start: parse_stored(seg.start_date.clone())?,
-        segment_end: seg.end_date.clone().map(parse_stored).transpose()?,
+        segment_start,
+        segment_end,
         universe: parse_stored(study.universe.clone())?,
         benchmark: parse_stored(study.benchmark.clone())?,
         min_list_days: study
@@ -955,6 +953,23 @@ fn prepare_seed_eval(
         )));
     };
     Ok(prepared)
+}
+fn prepare_seed_eval(
+    study: &StudyRecord,
+    seq: i32,
+    backend: &mut dyn KernelBackend,
+    stop: Option<&AtomicBool>,
+) -> Result<PrepareSeedEvalOutput> {
+    let seg = study
+        .segment(seq)
+        .ok_or_else(|| invalid("missing mining segment"))?;
+    prepare_seed_eval_for_window(
+        study,
+        parse_stored(seg.start_date.clone())?,
+        seg.end_date.clone().map(parse_stored).transpose()?,
+        backend,
+        stop,
+    )
 }
 fn execute_seed_inner(
     store: &FactorStore,

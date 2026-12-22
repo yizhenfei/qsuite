@@ -1,4 +1,4 @@
-pub const CURRENT_DB_VERSION: i32 = 28;
+pub const CURRENT_DB_VERSION: i32 = 29;
 
 mod error;
 #[macro_use]
@@ -9,7 +9,7 @@ pub use error::FactorStoreError;
 pub use store::convergence::converge_factor_tasks_in;
 pub use store::factor_sets::{
     FactorSetBuildCandidate, FactorSetBuildPlan, FactorSetFingerprint, FactorSetProgress,
-    is_editable_study,
+    is_editable_study, passes_factor_set_scalar, sort_factor_set_items,
 };
 pub use store::mining::*;
 pub use store::{

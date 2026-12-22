@@ -524,6 +524,7 @@ pub struct ResearchMetrics {
     pub corr_vol: Option<f64>,
     pub coverage: Option<f64>,
     pub tie_ratio: Option<f64>,
+    pub rank_autocorr_1d: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

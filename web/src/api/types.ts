@@ -279,6 +279,7 @@ export interface LgbmTrainParams {
   bagging_freq: number;
   lambda_l1: number;
   lambda_l2: number;
+  monotone_constraints?: number[] | null;
   seed: number;
   num_threads: number;
 }
@@ -335,6 +336,9 @@ export interface CombineConfig extends SampleOptions {
   embargo_days: number | null;
   label_horizon: number;
   label_mode: LabelMode;
+  signal_ema_halflife?: number | null;
+  context_factor_ids?: number[] | null;
+  ts_norm_window?: number | null;
   preprocess: FeaturePreprocess;
   lgbm: LgbmTrainParams;
   linear?: LinearTrainParams | null;
@@ -358,13 +362,22 @@ export type CombineRunListFilter = StudyCombineRunStatus | 'ended';
 export type FactorSetSourceKind = 'seed_import' | 'derived' | 'model_prune' | 'manual';
 export type FactorSetStatus = 'queued' | 'running' | 'ready' | 'cancelled' | 'failed';
 export type FactorSetCombineOp = 'union' | 'intersect' | 'subtract';
-export type FactorSetPriority = 'fitness' | 'ir' | 'abs_rank_ic_ir' | 'low_turnover';
+export type FactorSetPriority =
+  | 'fitness'
+  | 'ir'
+  | 'abs_rank_ic_ir'
+  | 'low_turnover'
+  | 'net_top5_excess_5d'
+  | 'net_top5_excess_10d';
 
 export interface FactorSetFilterSpec {
   accepted_only?: boolean;
   parent_set_id?: number | null;
   secondary_set_id?: number | null;
   combine_op?: FactorSetCombineOp | null;
+  eval_start?: string | null;
+  eval_end?: string | null;
+  round_trip_cost_bps?: number | null;
   min_ir?: number | null;
   min_fitness?: number | null;
   min_abs_rank_ic?: number | null;
@@ -373,6 +386,8 @@ export interface FactorSetFilterSpec {
   min_autocorr?: number | null;
   max_autocorr?: number | null;
   min_positive_year_ratio?: number | null;
+  min_net_top5_excess_5d?: number | null;
+  min_net_top5_excess_10d?: number | null;
   max_abs_rank_corr?: number | null;
   sort_by?: FactorSetPriority;
   include_composites?: boolean;
@@ -554,6 +569,7 @@ export interface LgbmFactorSpec {
     split_share: number;
     mean_coef?: number | null;
     coef_std?: number | null;
+    is_context?: boolean;
   }[];
 }
 

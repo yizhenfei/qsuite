@@ -315,3 +315,71 @@ fn foreign_target_compile_rejected_locally_and_timeout_kills_process() {
         );
     }
 }
+
+#[test]
+fn portfolio_tranche_book_and_rebalancer_compile_via_embedded_sdk() {
+    assert!(
+        qsuite_strategy_compiler::embedded_sdk_files()
+            .iter()
+            .any(|(path, _)| *path == "src/portfolio.rs")
+    );
+    let root = tempfile::tempdir().unwrap();
+    let mut c = compiler(&root);
+    c.qworker_bin = build_qworker();
+    let source = r#"
+use std::collections::BTreeMap;
+use qsuite_strategy_sdk::*;
+
+struct RollingTrancheStrategy {
+    book: TrancheBook,
+}
+
+impl Default for RollingTrancheStrategy {
+    fn default() -> Self {
+        Self {
+            book: TrancheBook::with_warmup_mode(3, TrancheWarmupMode::RampIn),
+        }
+    }
+}
+
+impl Strategy for RollingTrancheStrategy {
+    type Params = NoParams;
+
+    fn metadata(&self) -> StrategyMeta {
+        StrategyMeta {
+            name: "rolling_tranche_smoke".into(),
+            version: "0.1.0".into(),
+            description: "Smoke test for TrancheBook and rebalance_target_weights_bps".into(),
+        }
+    }
+
+    fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+        let mut tranche = BTreeMap::new();
+        tranche.insert(Symbol::from_str("600000.SH"), 5_000);
+        self.book.push_tranche(tranche)?;
+        let targets = self.book.target_weights_bps();
+        let policy = RebalancePolicy::default()
+            .with_deadband_bps(25)
+            .with_cost_buffer_bps(50)
+            .with_tag("tranche");
+        let _report: RebalanceReport = ctx.rebalance_target_weights_bps(&targets, &policy)?;
+        Ok(())
+    }
+}
+
+qsuite_strategy_sdk::export_strategy!(RollingTrancheStrategy);
+"#;
+    let outcome = c.compile(source).unwrap();
+    match outcome {
+        CompileOutcome::Succeeded { meta_name, .. } => {
+            assert_eq!(meta_name, "rolling_tranche_smoke");
+        }
+        CompileOutcome::Failed {
+            diagnostics,
+            compiler_output,
+            ..
+        } => {
+            panic!("compile failed: {diagnostics:?}\n{compiler_output}");
+        }
+    }
+}

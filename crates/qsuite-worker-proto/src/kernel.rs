@@ -2289,8 +2289,12 @@ fn estimate_source_recompute_bytes(
     let signal_f64 = checked_mul(cells, 8, "signal_f64")?;
     match source {
         WireBacktestFactorSource::Expr { .. } => Ok(signal_f64),
-        WireBacktestFactorSource::Combine { input_exprs, .. } => {
-            let features = (input_exprs.len().max(1)) as u64;
+        WireBacktestFactorSource::Combine {
+            input_exprs,
+            context_exprs,
+            ..
+        } => {
+            let features = ((input_exprs.len() + context_exprs.len()).max(1)) as u64;
             let raw_grid =
                 checked_mul(checked_mul(cells, features, "lgbm_cells")?, 4, "lgbm_grid")?;
             checked_add(raw_grid.min(SPILL_CAP_BYTES), signal_f64, "lgbm_total")
@@ -2434,9 +2438,13 @@ pub(crate) fn estimate_factor_signal_bytes(
     const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
     let retained_signals = eval_days.saturating_mul(sec).saturating_mul(24);
     let signal_gen = match source {
-        WireBacktestFactorSource::Combine { input_exprs, .. } => eval_days
+        WireBacktestFactorSource::Combine {
+            input_exprs,
+            context_exprs,
+            ..
+        } => eval_days
             .saturating_mul(sec)
-            .saturating_mul(input_exprs.len().max(1) as u64)
+            .saturating_mul((input_exprs.len() + context_exprs.len()).max(1) as u64)
             .saturating_mul(4)
             .min(SPILL_CAP_BYTES),
         WireBacktestFactorSource::Gru {
@@ -2665,6 +2673,7 @@ mod broker_tests {
             eval_template: EvalConfig::new(day),
             combine_config: Default::default(),
             inputs: vec![],
+            context_inputs: vec![],
         });
         assert!(kernel.estimate_private_bytes(&combine_req).unwrap() > 0);
 
@@ -2813,6 +2822,8 @@ mod broker_tests {
             train_benchmark: "000300.SH".parse().unwrap(),
             train_min_list_days: 0,
             input_exprs: (0..inputs).map(|i| format!("close + {i}")).collect(),
+            context_exprs: vec![],
+            ts_norm_window: None,
             model_sha256: "0".repeat(64),
             model_blob: BlobRef { offset: 0, len: 0 },
         };

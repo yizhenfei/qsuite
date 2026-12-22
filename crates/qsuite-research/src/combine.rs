@@ -1,6 +1,7 @@
 use super::{Result, invalid, parse_stored};
 use qsuite_combine::{
-    FoldModelSnapshot, decode_fold_models_blob, encode_fold_models_blob, predict_on_view,
+    FoldModelSnapshot, decode_fold_models_blob, encode_fold_models_blob,
+    predict_on_view_with_context_runtime,
 };
 use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport, NeutralizeMode};
 use qsuite_factor_store::*;
@@ -66,6 +67,7 @@ struct CombineShardSource {
     eval_template: EvalConfig,
     combine_config: qsuite_combine::CombineConfig,
     inputs: Vec<WireCombineInputFactor>,
+    context_inputs: Vec<WireCombineInputFactor>,
     all_ranges: Vec<Range<usize>>,
     pending_indices: Vec<usize>,
     total_folds: usize,
@@ -107,6 +109,7 @@ impl OrderedRequestSource for CombineShardSource {
             eval_template: self.eval_template.clone(),
             combine_config: self.combine_config.clone(),
             inputs: self.inputs.clone(),
+            context_inputs: self.context_inputs.clone(),
             fold_start: range.start,
             fold_end: range.end,
             total_folds: self.total_folds,
@@ -178,13 +181,17 @@ pub fn evaluate_archived_lgbm_factor(
     factor: &FactorRecord,
 ) -> Result<FactorEvalReport> {
     let checked = spec.checked_inputs()?;
+    let context_checked = spec.checked_context_inputs()?;
     let models = read_models(spec, blobs_dir)?;
-    let signals = predict_on_view(
+    let signals = predict_on_view_with_context_runtime(
         context.0,
         spec.combine_config.projection(),
         &checked,
+        &context_checked,
         &models,
         library_path,
+        None,
+        || false,
     )
     .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
     let values = qsuite_combine::signal_matrix(context, signals);
@@ -211,15 +218,15 @@ pub(super) fn execute_study_combine_run_with_backend(
         return Ok(run);
     }
     let (study, factors) = store.study_combine_inputs(&run)?;
+    let context_factors = store.study_combine_context_inputs(&run)?;
     let eval_template = segment_template(&study, run.segment_seq)?;
-    let inputs = factors
-        .iter()
-        .map(|f| WireCombineInputFactor {
-            id: Some(f.id),
-            name: f.name.clone().unwrap_or_else(|| format!("#{}", f.id)),
-            expr_toml: f.expr_toml.clone(),
-        })
-        .collect();
+    let to_wire = |f: &FactorRecord| WireCombineInputFactor {
+        id: Some(f.id),
+        name: f.name.clone().unwrap_or_else(|| format!("#{}", f.id)),
+        expr_toml: f.expr_toml.clone(),
+    };
+    let inputs = factors.iter().map(to_wire).collect();
+    let context_inputs = context_factors.iter().map(to_wire).collect();
     let expected_sampling = run.combine_config.sampling();
     let single_req = RunCombineRequest {
         segment_start: eval_template.start,
@@ -227,6 +234,7 @@ pub(super) fn execute_study_combine_run_with_backend(
         eval_template: eval_template.clone(),
         combine_config: run.combine_config.clone(),
         inputs,
+        context_inputs,
     };
     let seeds_count = run
         .combine_config
@@ -254,6 +262,7 @@ pub(super) fn execute_study_combine_run_with_backend(
             eval_template: single_req.eval_template.clone(),
             combine_config: single_req.combine_config.clone(),
             inputs: single_req.inputs.clone(),
+            context_inputs: single_req.context_inputs.clone(),
         });
         let prep_result = backend.execute_request_with_progress(prep_req, stop, None);
         if stop.load(Ordering::Acquire) || matches!(prep_result, Err(ProtoError::Cancelled)) {
@@ -308,6 +317,7 @@ pub(super) fn execute_study_combine_run_with_backend(
                 &single_req.eval_template,
                 &single_req.combine_config,
                 &single_req.inputs,
+                &single_req.context_inputs,
                 prepared.resolved_start,
                 prepared.resolved_end,
                 total_folds,
@@ -371,6 +381,7 @@ pub(super) fn execute_study_combine_run_with_backend(
                     eval_template: single_req.eval_template.clone(),
                     combine_config: single_req.combine_config.clone(),
                     inputs: single_req.inputs.clone(),
+                    context_inputs: single_req.context_inputs.clone(),
                     all_ranges: shard_ranges.clone(),
                     pending_indices: pending_indices.clone(),
                     total_folds,
@@ -440,6 +451,9 @@ pub(super) fn execute_study_combine_run_with_backend(
                         )?;
                         if shard_ckpt.factors.is_none() {
                             shard_ckpt.factors = Some(shard.factors);
+                        }
+                        if shard_ckpt.context_factors.is_none() {
+                            shard_ckpt.context_factors = Some(shard.context_factors);
                         }
                         shard_ckpt.completed.insert(
                             orig_idx,
@@ -548,9 +562,11 @@ pub(super) fn execute_study_combine_run_with_backend(
                 eval_template: single_req.eval_template,
                 combine_config: single_req.combine_config,
                 inputs: single_req.inputs,
+                context_inputs: single_req.context_inputs,
                 factors: shard_ckpt
                     .factors
                     .ok_or_else(|| invalid("missing finalized combine factors"))?,
+                context_factors: shard_ckpt.context_factors.unwrap_or_default(),
                 shards: finalize_parts,
                 blobs: finalize_blobs,
             });
@@ -609,6 +625,7 @@ pub(super) fn execute_study_combine_run_with_backend(
         || report.combo_hash.len() != 64
         || !report.combo_hash.bytes().all(|b| b.is_ascii_hexdigit())
         || report.factors.len() != factors.len()
+        || report.context_factors.len() != context_factors.len()
         || output.fold_summaries.is_empty()
         || output.fold_summaries.len() != report.folds.len()
         || !output
@@ -635,11 +652,30 @@ pub(super) fn execute_study_combine_run_with_backend(
             expr_toml: f.expr_toml.clone(),
         })
         .collect::<Vec<_>>();
+    let context_snapshots = report
+        .context_factors
+        .iter()
+        .zip(&context_factors)
+        .map(|(meta, f)| LgbmInputFactorSnapshot {
+            id: meta.id,
+            name: meta.name.clone(),
+            expr_hash: meta.expr_hash.clone(),
+            warmup_days: meta.warmup_days,
+            expr_toml: f.expr_toml.clone(),
+        })
+        .collect::<Vec<_>>();
     let sha = put_blob(blobs_dir, model_bytes)?;
     if !sha.eq_ignore_ascii_case(&output.model_sha256) {
         return Err(invalid("combination model CAS digest mismatch"));
     }
-    let saved = store.complete_study_combine_run(run_id, &report, &snapshots, &sha, Some(stop));
+    let saved = store.complete_study_combine_run_with_context(
+        run_id,
+        &report,
+        &snapshots,
+        &context_snapshots,
+        &sha,
+        Some(stop),
+    );
     match saved {
         Ok(Some(run)) => Ok(run),
         Ok(None) | Err(FactorStoreError::Interrupted(_)) => {
@@ -662,8 +698,19 @@ pub fn lgbm_eval_request(
         offset: 0,
         len: u32::try_from(blobs.len()).map_err(invalid)?,
     };
+    let ts_norm_window = (!spec.context_factors.is_empty())
+        .then(|| spec.combine_config.resolved_context_ts_norm_window());
     let inputs = spec
         .input_factors
+        .into_iter()
+        .map(|f| WireCombineInputFactor {
+            id: f.id,
+            name: f.name,
+            expr_toml: f.expr_toml,
+        })
+        .collect();
+    let context_inputs = spec
+        .context_factors
         .into_iter()
         .map(|f| WireCombineInputFactor {
             id: f.id,
@@ -681,7 +728,9 @@ pub fn lgbm_eval_request(
         sampling: spec.combine_config.sampling(),
         signal_ema_halflife: spec.combine_config.signal_ema_halflife,
         winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
+        ts_norm_window,
         inputs,
+        context_inputs,
         fold_count: None,
         model_sha256,
         model_blob,

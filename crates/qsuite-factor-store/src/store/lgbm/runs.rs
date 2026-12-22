@@ -126,7 +126,8 @@ fn validated_inputs(
     study_id: i64,
     requested: Option<&[i64]>,
     set_id: Option<i64>,
-) -> Result<Vec<i64>> {
+    monotone: Option<&[i8]>,
+) -> Result<(Vec<i64>, Option<Vec<i8>>)> {
     let accepted = db
         .prepare(
             "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
@@ -134,18 +135,56 @@ fn validated_inputs(
         )?
         .query_map(params![study_id,set_id.filter(|_|requested.is_none()),requested.is_some()||set_id.is_some()], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
-    let ids = if let Some(ids) = requested {
-        let mut ids = ids.to_vec();
-        ids.sort_unstable();
-        ids.dedup();
-        if let Some(id) = ids.iter().find(|id| accepted.binary_search(id).is_err()) {
+    let (ids, sorted_monotone) = if let Some(raw_ids) = requested {
+        if let Some(mc) = monotone {
+            if raw_ids.len() != mc.len() {
+                return Err(InvalidInput(format!(
+                    "monotone_constraints length ({}) must equal input_factor_ids length ({})",
+                    mc.len(),
+                    raw_ids.len()
+                )));
+            }
+            let mut pairs: Vec<(i64, i8)> =
+                raw_ids.iter().copied().zip(mc.iter().copied()).collect();
+            pairs.sort_unstable_by_key(|(id, _)| *id);
+            for w in pairs.windows(2) {
+                if w[0].0 == w[1].0 {
+                    return Err(InvalidInput(format!(
+                        "duplicate input_factor_id #{} is not allowed when monotone_constraints is specified",
+                        w[0].0
+                    )));
+                }
+            }
+            let ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+            let mc_sorted: Vec<i8> = pairs.iter().map(|(_, c)| *c).collect();
+            if let Some(id) = ids.iter().find(|id| accepted.binary_search(id).is_err()) {
+                return Err(InvalidInput(format!(
+                    "factor #{id} is not an evaluated or accepted expression in this study"
+                )));
+            }
+            (ids, Some(mc_sorted))
+        } else {
+            let mut ids = raw_ids.to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            if let Some(id) = ids.iter().find(|id| accepted.binary_search(id).is_err()) {
+                return Err(InvalidInput(format!(
+                    "factor #{id} is not an evaluated or accepted expression in this study"
+                )));
+            }
+            (ids, None)
+        }
+    } else if let Some(mc) = monotone {
+        if accepted.len() != mc.len() {
             return Err(InvalidInput(format!(
-                "factor #{id} is not an evaluated or accepted expression in this study"
+                "monotone_constraints length ({}) must equal input factor count ({})",
+                mc.len(),
+                accepted.len()
             )));
         }
-        ids
+        (accepted, Some(mc.to_vec()))
     } else {
-        accepted
+        (accepted, None)
     };
     if ids.len() < 2 {
         return Err(InvalidInput(
@@ -157,7 +196,33 @@ fn validated_inputs(
             .into(),
         ));
     }
-    Ok(ids)
+    Ok((ids, sorted_monotone))
+}
+
+fn validated_context_inputs(
+    db: &Connection,
+    study_id: i64,
+    context_ids: Option<&[i64]>,
+) -> Result<Option<Vec<i64>>> {
+    let Some(raw_ids) = context_ids else {
+        return Ok(None);
+    };
+    let allowed = db
+        .prepare(
+            "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+             WHERE sf.study_id=?1 AND sf.status IN ('evaluated','accepted') AND f.kind='expr'
+             ORDER BY f.id",
+        )?
+        .query_map([study_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let mut ids = raw_ids.to_vec();
+    ids.sort_unstable();
+    if let Some(id) = ids.iter().find(|id| allowed.binary_search(id).is_err()) {
+        return Err(InvalidInput(format!(
+            "context factor #{id} is not an evaluated or accepted expression in this study"
+        )));
+    }
+    Ok(Some(ids))
 }
 
 fn check_duplicates(
@@ -254,11 +319,17 @@ impl FactorStore {
             return Err(InvalidInput(format!("invalid base model #{base}")));
         }
         factor_sets::validate_link(&tx, study.id, input.factor_set_id)?;
-        let ids = validated_inputs(
+        let (ids, _) = validated_inputs(
             &tx,
             study.id,
             input.input_factor_ids.as_deref(),
             input.factor_set_id,
+            input.combine_config.lgbm.monotone_constraints.as_deref(),
+        )?;
+        let _ = validated_context_inputs(
+            &tx,
+            study.id,
+            input.combine_config.context_factor_ids.as_deref(),
         )?;
         Ok(serde_json::json!({
             "valid": true,
@@ -340,13 +411,21 @@ impl FactorStore {
             return Err(InvalidInput(format!("invalid base model #{base}")));
         }
             factor_sets::validate_link(tx, study.id, input.factor_set_id)?;
-            let ids = validated_inputs(
+            let mut normalized_config = input.combine_config.clone();
+            let (ids, sorted_monotone) = validated_inputs(
                 tx,
                 study.id,
                 input.input_factor_ids.as_deref(),
                 input.factor_set_id,
+                normalized_config.lgbm.monotone_constraints.as_deref(),
             )?;
-            check_duplicates(tx, study.id, name, &ids, &input.combine_config)?;
+            normalized_config.lgbm.monotone_constraints = sorted_monotone;
+            normalized_config.context_factor_ids = validated_context_inputs(
+                tx,
+                study.id,
+                normalized_config.context_factor_ids.as_deref(),
+            )?;
+            check_duplicates(tx, study.id, name, &ids, &normalized_config)?;
             let stamp = now();
             let task_id = TaskStore::create_task_with_submitter_in(
                 tx,
@@ -380,7 +459,7 @@ impl FactorStore {
                     serde_json::to_string(&norm_tags)?,
                     input.base_factor_id,
                     serde_json::to_string(&ids)?,
-                    serde_json::to_string(&input.combine_config)?,
+                    serde_json::to_string(&normalized_config)?,
                     input.factor_set_id,
                 ],
             )?;
@@ -759,6 +838,19 @@ impl FactorStore {
         Ok((study, factors))
     }
 
+    pub fn study_combine_context_inputs(
+        &self,
+        run: &StudyCombineRunRecord,
+    ) -> Result<Vec<FactorRecord>> {
+        let Some(ids) = run.combine_config.context_factor_ids.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let mut db = self.initialized_reader()?;
+        let tx = db.transaction()?;
+        let study = load_study(&tx, Some(run.study_id))?;
+        ids.iter().map(|&id| record(&tx, study.id, id)).collect()
+    }
+
     pub fn record_study_combine_run_progress(
         &self,
         run_id: i64,
@@ -812,6 +904,25 @@ impl FactorStore {
         model_blob_sha256: &str,
         stop: Option<&AtomicBool>,
     ) -> Result<Option<StudyCombineRunRecord>> {
+        self.complete_study_combine_run_with_context(
+            run_id,
+            report,
+            input_factors,
+            &[],
+            model_blob_sha256,
+            stop,
+        )
+    }
+
+    pub fn complete_study_combine_run_with_context(
+        &self,
+        run_id: i64,
+        report: &CombineReport,
+        input_factors: &[LgbmInputFactorSnapshot],
+        context_factors: &[LgbmInputFactorSnapshot],
+        model_blob_sha256: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<StudyCombineRunRecord>> {
         self.write_tx(|tx| {
             let run = run_record(tx, run_id)?;
             if run.status != StudyCombineRunStatus::Running
@@ -827,6 +938,12 @@ impl FactorStore {
                 Some(name) => name.clone(),
                 None => generated_name(tx, &run)?,
             };
+            let mut parent_ids = run.input_factor_ids.clone();
+            if let Some(ctx_ids) = run.combine_config.context_factor_ids.as_deref() {
+                parent_ids.extend_from_slice(ctx_ids);
+            }
+            parent_ids.sort_unstable();
+            parent_ids.dedup();
             let (factor, _) = register(
                 tx,
                 run.study_id,
@@ -835,9 +952,10 @@ impl FactorStore {
                     description: run.description.as_deref(),
                     base_factor_id: run.base_factor_id,
                     factor_set_id: run.factor_set_id,
-                    parent_ids: &run.input_factor_ids,
+                    parent_ids: &parent_ids,
                     train_min_list_days: study.min_list_days,
                     input_factors,
+                    context_factors,
                     model_blob_sha256,
                     report,
                 },

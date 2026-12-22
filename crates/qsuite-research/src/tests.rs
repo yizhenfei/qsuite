@@ -1221,7 +1221,15 @@ fn factor_set_backfills_and_resolves_greedy_waves() {
     );
     assert!(
         !f.store
-            .complete_factor_set_build(task, plan.run_epoch, study.id, 1, plan.set_id, &[(2, 0)])
+            .complete_factor_set_build(
+                task,
+                plan.run_epoch,
+                study.id,
+                1,
+                plan.set_id,
+                &[(2, 0)],
+                None
+            )
             .unwrap()
     );
     let cursor: String = db
@@ -1330,6 +1338,504 @@ fn factor_set_exact_history_respects_priority_before_cache_hits() {
         assert_eq!(exact(vec![2]), 2);
         assert_eq!(exact(vec![3, 2]), 3);
     });
+}
+
+#[test]
+fn pit_factor_set_is_bit_exact_immune_to_future_data_and_isolates_segment_evals() {
+    use qsuite_core::*;
+
+    let make_fixture = |mutate_future: bool| {
+        let f = Fixture::empty();
+        let store = qsuite_store::DataStore::new(f.dir.join("market"));
+        let mut dates = Vec::new();
+        for year in 2018..=2024 {
+            for month in [1u8, 4, 7, 10] {
+                for d in 1..=20u8 {
+                    if let Ok(td) = TradeDate::from_ymd(year, month, d) {
+                        dates.push(td);
+                    }
+                }
+            }
+        }
+        let listed = "2010-01-01".parse().unwrap();
+        let mut securities =
+            vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+        let mut bars_by_year: std::collections::BTreeMap<i32, Vec<DailyBar>> =
+            std::collections::BTreeMap::new();
+        for i in 0..16u32 {
+            let id = format!("6000{i:02}.SH").parse().unwrap();
+            securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+            for (t, &td) in dates.iter().enumerate() {
+                let t = t as u32;
+                let mut open = 1000 + i * 37 + (t * 17 + i * 11) % 73;
+                let mut close = 1005 + i * 41 + (t * t + i * 29 + 13 * t) % 97;
+                let mut volume = 1000 + (i * 19 + t * 23) % 500;
+                if mutate_future && td >= "2021-01-01".parse().unwrap() {
+                    // Dramatically invert and rescale 2021-2024 prices/volumes.
+                    open = 9000 - i * 150 + (t * 53) % 31;
+                    close = 50000 - i * 500 + (t * 71) % 101;
+                    volume = 100 + (16 - i) * 700;
+                }
+                bars_by_year.entry(td.year()).or_default().push(DailyBar {
+                    security_id: id,
+                    trade_date: td,
+                    open: open.into(),
+                    high: (open.max(close) + 100).into(),
+                    low: (open.min(close).saturating_sub(100).max(1)).into(),
+                    close: close.into(),
+                    pre_close: open.into(),
+                    volume: volume.into(),
+                    amount: (volume * close).into(),
+                    has_price_limit: false,
+                    limit_up: Decimal::ZERO,
+                    limit_down: Decimal::ZERO,
+                    trade_status: TradeStatus::Trading,
+                    risk_status: RiskStatus::Normal,
+                });
+            }
+        }
+        store
+            .publish_trading_calendar(
+                &TradingCalendar::new(
+                    std::iter::once(CALENDAR_START_DATE)
+                        .chain(dates.iter().copied())
+                        .collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        securities.sort_by_key(|s| s.security_id);
+        store.publish_security_info(&securities).unwrap();
+        store
+            .publish_market_tables(&[], &bars_by_year, true)
+            .unwrap();
+        let data = qsuite_data_engine::DataEngine::new(store);
+        let segments = [StudySegmentInput {
+            name: "seg1".into(),
+            start_date: "2018-01-01".into(),
+            end_date: Some("2024-12-31".into()),
+        }];
+        let phases = [
+            binding(PhaseKind::FactorScreening, 1),
+            binding(PhaseKind::FactorCombine, 1),
+        ];
+        let mut s_in = study_input("pit-test", &segments, &phases);
+        s_in.min_list_days = 0;
+        s_in.neutralize = "none";
+        let study = f.store.create_study(s_in).unwrap();
+        let db = Connection::open(f.store.path()).unwrap();
+        let exprs = [
+            ("f1", "[steps]\noutput = 'close / open - 1'"),
+            ("f2", "[steps]\noutput = '(close / open - 1) * 1.001'"), // near-duplicate of f1
+            (
+                "f3",
+                "[steps]\noutput = 'volume / ts_sma(volume, 5, 2) - 1'",
+            ),
+            ("f4", "[steps]\noutput = 'ts_std(close, 5) / close'"),
+        ];
+        for (name, toml) in exprs {
+            let factor = f
+                .store
+                .create_factor_in_study(
+                    study.id,
+                    CreateFactorInput {
+                        expr_toml: toml,
+                        name: Some(name),
+                        description: None,
+                        parents: &[],
+                        source: FactorSource::Manual,
+                        source_model: None,
+                        is_composite: false,
+                    },
+                )
+                .unwrap();
+            db.execute(
+                "UPDATE study_factors SET status='evaluated' WHERE study_id=?1 AND factor_id=?2",
+                [study.id, factor.id],
+            )
+            .unwrap();
+        }
+        (f, data, study)
+    };
+
+    let (clean_f, mut clean_data, clean_study) = make_fixture(false);
+    let (mut_f, mut mut_data, mut_study) = make_fixture(true);
+
+    for exact_orthogonal in [false, true] {
+        let spec = FactorSetFilterSpec {
+            eval_end: Some("2020-12-31".parse().unwrap()),
+            max_abs_rank_corr: Some(0.5),
+            exact_orthogonal,
+            round_trip_cost_bps: Some(35.0),
+            sort_by: FactorSetPriority::NetTop5Excess10d,
+            ..Default::default()
+        };
+        // Sync preview must reject PIT specs.
+        assert!(matches!(
+            clean_f.store.preview_study_factor_set_cancellable(
+                Some(&clean_study.id.to_string()),
+                &spec,
+                None,
+            ),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+
+        let name = if exact_orthogonal {
+            "pit-exact"
+        } else {
+            "pit-coarse"
+        };
+        let run_one =
+            |f: &Fixture, data: &mut qsuite_data_engine::DataEngine, study: &StudyRecord| {
+                let created = f
+                    .store
+                    .create_study_factor_set(
+                        Some(&study.id.to_string()),
+                        &CreateStudyFactorSetInput {
+                            name: name.into(),
+                            description: None,
+                            source_kind: FactorSetSourceKind::Derived,
+                            source_model_id: None,
+                            spec: spec.clone(),
+                            factor_ids: None,
+                            tags: vec![],
+                            include_composites: false,
+                        },
+                    )
+                    .unwrap();
+                let task = created
+                    .set
+                    .build_task_id
+                    .expect("PIT build must be async task");
+                let db = Connection::open(f.store.path()).unwrap();
+                db.execute("UPDATE tasks SET status='running' WHERE task_id=?", [task])
+                    .unwrap();
+                let built = f
+                    .store
+                    .execute_study_factor_set_build(task, data, Some(&ComputePool::new(2)), None)
+                    .unwrap()
+                    .unwrap();
+                (built.factor_ids, built.items)
+            };
+        let (clean_ids, clean_items) = run_one(&clean_f, &mut clean_data, &clean_study);
+        let (mut_ids, mut_items) = run_one(&mut_f, &mut mut_data, &mut_study);
+        assert_eq!(clean_ids, mut_ids, "exact_orthogonal={exact_orthogonal}");
+        assert_eq!(
+            serde_json::to_vec(&clean_items).unwrap(),
+            serde_json::to_vec(&mut_items).unwrap(),
+            "exact_orthogonal={exact_orthogonal}"
+        );
+    }
+
+    // Verify scalar-only PIT set (max_abs_rank_corr: None) with forced include_ids and max_factors,
+    // plus empty-result error when no factor passes scalar thresholds.
+    let db = Connection::open(clean_f.store.path()).unwrap();
+    let all_fids: Vec<i64> = db
+        .prepare("SELECT factor_id FROM study_factors WHERE study_id=?1 ORDER BY factor_id")
+        .unwrap()
+        .query_map([clean_study.id], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut run_scalar_pit = |name: &str, spec: FactorSetFilterSpec| {
+        let created = clean_f
+            .store
+            .create_study_factor_set(
+                Some(&clean_study.id.to_string()),
+                &CreateStudyFactorSetInput {
+                    name: name.into(),
+                    description: None,
+                    source_kind: FactorSetSourceKind::Derived,
+                    source_model_id: None,
+                    spec,
+                    factor_ids: None,
+                    tags: vec![],
+                    include_composites: false,
+                },
+            )
+            .unwrap();
+        let task = created.set.build_task_id.expect("async PIT task");
+        db.execute("UPDATE tasks SET status='running' WHERE task_id=?", [task])
+            .unwrap();
+        clean_f.store.execute_study_factor_set_build(
+            task,
+            &mut clean_data,
+            Some(&ComputePool::new(2)),
+            None,
+        )
+    };
+    let scalar_built = run_scalar_pit(
+        "pit-scalar-only",
+        FactorSetFilterSpec {
+            eval_end: Some("2020-12-31".parse().unwrap()),
+            max_abs_rank_corr: None,
+            max_factors: Some(2),
+            min_ir: Some(999.0),
+            include_ids: vec![all_fids[0], all_fids[1]],
+            exclude_ids: vec![all_fids[2]],
+            min_positive_year_ratio: Some(0.0),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(scalar_built.factor_ids.len(), 2);
+    assert!(!scalar_built.factor_ids.contains(&all_fids[2]));
+
+    let empty_err = run_scalar_pit(
+        "pit-empty-err",
+        FactorSetFilterSpec {
+            eval_end: Some("2020-12-31".parse().unwrap()),
+            max_abs_rank_corr: None,
+            min_ir: Some(999.0),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(empty_err, Err(FactorStoreError::InvalidInput(_))));
+
+    // Also cover non-exact PIT orthogonal set with forced include_ids and empty-result error.
+    let corr_inc_built = run_scalar_pit(
+        "pit-corr-inc",
+        FactorSetFilterSpec {
+            eval_end: Some("2020-12-31".parse().unwrap()),
+            max_abs_rank_corr: Some(0.99),
+            exact_orthogonal: false,
+            min_ir: Some(999.0),
+            include_ids: vec![all_fids[0], all_fids[1]],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!corr_inc_built.factor_ids.is_empty());
+
+    let corr_empty_err = run_scalar_pit(
+        "pit-corr-empty-err",
+        FactorSetFilterSpec {
+            eval_end: Some("2020-12-31".parse().unwrap()),
+            max_abs_rank_corr: Some(0.5),
+            min_ir: Some(999.0),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        corr_empty_err,
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+
+    // Verify PIT builds never write to study_segment_evals.
+    let seg_eval_count: i64 = db
+        .query_row("SELECT count(*) FROM study_segment_evals", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seg_eval_count, 0);
+}
+
+#[test]
+fn lgbm_eval_request_and_archived_eval_include_context_factors() {
+    use qsuite_core::*;
+    use qsuite_eval::{EvalConfig, EvalContext, NeutralizeMode, UniverseSpec};
+    use qsuite_factor_types::combine::{CombineConfig, CombineInputFactor, FeaturePreprocess};
+
+    let f = Fixture::empty();
+    let market_dir = f.dir.join("market");
+    let store = qsuite_store::DataStore::new(&market_dir);
+    let first = CALENDAR_START_DATE.days_since_epoch();
+    let dates: Vec<TradeDate> = (0..120i32)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
+        .collect();
+    let index = "000300.SH".parse().unwrap();
+    let mut securities = vec![SecurityInfo::index(index, "Bench", dates[0], None).unwrap()];
+    let index_bars: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(row, &date)| {
+            let p = Decimal::from(1000 + row as i32);
+            IndexDailyBar::new(index, date, p, p, p, p, p, 100, p).unwrap()
+        })
+        .collect();
+    let mut bars = std::collections::BTreeMap::<i32, Vec<DailyBar>>::new();
+    let mut members = Vec::new();
+    for col in 0..10u32 {
+        let id = format!("6000{col:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
+        members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        for (row, &date) in dates.iter().enumerate() {
+            let open = 100 + col * 6 + row as u32 * (col + 1);
+            let close = open + col % 3;
+            bars.entry(date.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: date,
+                open: open.into(),
+                high: close.into(),
+                low: open.into(),
+                close: close.into(),
+                pre_close: open.into(),
+                volume: 100,
+                amount: ((open + close) * 50).into(),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    store.publish_security_info(&securities).unwrap();
+    store.publish_index_tables(&index_bars, &members).unwrap();
+    store.publish_market_tables(&[], &bars, true).unwrap();
+
+    let mut engine = qsuite_data_engine::DataEngine::new(store);
+    let eval = EvalConfig {
+        start: dates[70],
+        end: Some(dates[115]),
+        universe: UniverseSpec::AllStock,
+        benchmark: Some(index),
+        neutralize: Some(NeutralizeMode::None),
+        ..EvalConfig::new(dates[70])
+    };
+    let mut cfg = CombineConfig {
+        train_window: 24,
+        valid_window: 8,
+        retrain_every: 4,
+        label_horizon: 1,
+        embargo_days: Some(2),
+        ts_norm_window: Some(12),
+        preprocess: FeaturePreprocess::CsRank,
+        ..Default::default()
+    };
+    cfg.lgbm.num_boost_round = 4;
+    cfg.lgbm.early_stopping_rounds = 2;
+    cfg.lgbm.num_threads = 1;
+
+    let input_exprs = [
+        "[steps]\noutput = 'close / open - 1'",
+        "[steps]\noutput = 'ts_sma(close, 3, 2) / close - 1'",
+    ];
+    let ctx_expr = "[steps]\noutput = 'ts_std(close, 3)'";
+    let inputs: Vec<CombineInputFactor> = input_exprs
+        .iter()
+        .enumerate()
+        .map(|(i, e)| CombineInputFactor {
+            id: Some(i as i64 + 1),
+            name: format!("f{i}"),
+            spec: qsuite_factor::FactorSpec::parse_toml(e).unwrap(),
+        })
+        .collect();
+    let ctx_inputs = vec![CombineInputFactor {
+        id: Some(100),
+        name: "ctx0".into(),
+        spec: qsuite_factor::FactorSpec::parse_toml(ctx_expr).unwrap(),
+    }];
+
+    let (_scope, report) = qsuite_combine::run_combine_with_context_options(
+        &mut engine,
+        &inputs,
+        &ctx_inputs,
+        &eval,
+        &cfg,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        qsuite_combine::CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+
+    let blobs_dir = f.dir.join("blobs");
+    let model_bytes =
+        qsuite_factor_types::combine::encode_fold_models_blob(&report.fold_models).unwrap();
+    let sha = qsuite_storage::blobs::put_blob(&blobs_dir, &model_bytes).unwrap();
+    let spec = LgbmFactorSpec {
+        factor_set_id: None,
+        factor_set_name: None,
+        base_factor_id: None,
+        combine_diff: None,
+        train_universe: "all_stock".into(),
+        train_benchmark: "000300.SH".into(),
+        train_min_list_days: 0,
+        train_start_date: eval.start.to_string(),
+        train_end_date: eval.end.unwrap().to_string(),
+        combine_config: cfg.clone(),
+        input_factors: input_exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| LgbmInputFactorSnapshot {
+                id: Some(i as i64 + 1),
+                name: format!("f{i}"),
+                expr_hash: format!("ih{i}"),
+                warmup_days: 2,
+                expr_toml: (*e).into(),
+            })
+            .collect(),
+        context_factors: vec![LgbmInputFactorSnapshot {
+            id: Some(100),
+            name: "ctx0".into(),
+            expr_hash: "ch0".into(),
+            warmup_days: 2,
+            expr_toml: ctx_expr.into(),
+        }],
+        model_blob_sha256: sha,
+        folds: report.folds.clone(),
+        feature_importance: report.feature_importance.clone(),
+        oos_predicted_cells: report.oos_predicted_cells,
+    };
+
+    let req = crate::combine::lgbm_eval_request(
+        spec.clone(),
+        report.combo_hash.clone(),
+        eval.clone(),
+        &blobs_dir,
+    )
+    .unwrap();
+    match req {
+        qsuite_worker_proto::ComputeRequest::EvalCombine(ev_req) => {
+            assert_eq!(ev_req.context_inputs.len(), 1);
+            assert_eq!(ev_req.ts_norm_window, Some(12));
+        }
+        _ => panic!("expected EvalCombine"),
+    }
+
+    let checked_in = spec.checked_inputs().unwrap();
+    let checked_ctx = spec.checked_context_inputs().unwrap();
+    let fields = qsuite_combine::combine_fields_with_context(
+        &checked_in,
+        &checked_ctx,
+        &spec.combine_config,
+    );
+    let eval_ctx = EvalContext::prepare(&mut engine, &eval, spec.warmup_days(), fields).unwrap();
+    let dummy_factor = FactorRecord {
+        id: 999,
+        kind: FactorKind::Lgbm,
+        name: Some("combo_ctx".into()),
+        description: None,
+        expr_toml: String::new(),
+        expr_hash: report.combo_hash.clone(),
+        canonical_hash: None,
+        status: FactorStatus::Evaluated,
+        status_note: None,
+        source: FactorSource::Manual,
+        source_model: None,
+        discovery_end_date: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+        parent_ids: vec![],
+        is_composite: false,
+    };
+    let archived = crate::combine::evaluate_archived_lgbm_factor(
+        &spec,
+        &blobs_dir,
+        None,
+        &eval_ctx,
+        &eval,
+        &dummy_factor,
+    )
+    .unwrap();
+    assert!(!archived.daily.is_empty());
 }
 
 mod gru;
