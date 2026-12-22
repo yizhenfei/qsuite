@@ -1,9 +1,117 @@
-use crate::context::{StrategyContext, StrategyResult};
-use crate::types::{
-    BarView, Currency, Money, OrderId, OrderRequest, OrderType, Price, Qty, SdkError, Side, Symbol,
-    TradeStatus, TradingPhase, round_buy_qty,
+mod allocate;
+mod filter;
+
+pub use allocate::*;
+pub use filter::*;
+
+use crate::context::{
+    BarCloseContext, BarOpenContext, BeforeTradingContext, StrategyContext, StrategyResult,
+    TradingContext,
 };
-use std::collections::BTreeMap;
+use crate::types::{
+    BarView, Currency, Money, OrderId, OrderRequest, OrderType, Price, Qty, SdkError, SecurityType,
+    Side, Symbol, TradeStatus, TradingPhase, round_buy_qty,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 组合构建模块只读上下文桥接（自动兼容各交易阶段上下文与原始 `StrategyContext`）。
+///
+/// 仅暴露单个内部桥接方法，避免与 `StrategyContext` / `BaseContext` 的同名方法在 `use qsuite_strategy_sdk::*` 下产生歧义。
+pub trait PortfolioReadContext {
+    fn as_portfolio_reader(&self) -> &dyn StrategyContext;
+}
+
+impl<T: StrategyContext> PortfolioReadContext for T {
+    fn as_portfolio_reader(&self) -> &dyn StrategyContext {
+        self
+    }
+}
+
+impl PortfolioReadContext for dyn StrategyContext + '_ {
+    fn as_portfolio_reader(&self) -> &dyn StrategyContext {
+        self
+    }
+}
+
+/// 组合三段式调仓执行上下文桥接（自动兼容可下单阶段上下文与 `MockContext` / `StrategyContext`）。
+pub trait PortfolioTradeContext {
+    fn exec_rebalance(
+        &mut self,
+        target_weights_bps: &BTreeMap<Symbol, i32>,
+        policy: &RebalancePolicy,
+    ) -> StrategyResult<RebalanceReport>;
+}
+
+impl<T: StrategyContext + ?Sized> PortfolioTradeContext for T {
+    fn exec_rebalance(
+        &mut self,
+        target_weights_bps: &BTreeMap<Symbol, i32>,
+        policy: &RebalancePolicy,
+    ) -> StrategyResult<RebalanceReport> {
+        rebalance_target_weights_bps(self, target_weights_bps, policy)
+    }
+}
+
+macro_rules! impl_portfolio_trade_ctx {
+    ($name:ident) => {
+        impl PortfolioTradeContext for $name<'_> {
+            fn exec_rebalance(
+                &mut self,
+                target_weights_bps: &BTreeMap<Symbol, i32>,
+                policy: &RebalancePolicy,
+            ) -> StrategyResult<RebalanceReport> {
+                TradingContext::rebalance_target_weights_bps(self, target_weights_bps, policy)
+            }
+        }
+    };
+}
+
+impl_portfolio_trade_ctx!(BeforeTradingContext);
+impl_portfolio_trade_ctx!(BarOpenContext);
+impl_portfolio_trade_ctx!(BarCloseContext);
+
+/// 错峰多子桶权重账本别名（与 [`TrancheBook`] 完全等价）。
+pub type StaggeredWeightBook = TrancheBook;
+
+/// 零浮点权重调仓死区规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deadband {
+    /// 绝对权重死区（bps）：`|target - current| <= bps` 跳过。
+    Bps(i32),
+    /// 相对目标权重死区（百分比，如 `20` 表示 ±20%）：`|target - current| * 100 <= target * pct` 跳过。
+    RelativePct(u16),
+    /// 相对死区附加最小绝对下限：`max(min_bps, target * pct / 100)`。
+    RelativePctMinBps { pct: u16, min_bps: i32 },
+}
+
+impl Deadband {
+    pub fn validate(self) -> StrategyResult<()> {
+        match self {
+            Self::Bps(bps) if bps < 0 => Err(format!("negative deadband bps: {bps}")),
+            Self::RelativePct(pct) if pct > 100 => {
+                Err(format!("relative deadband pct {pct} outside 0..=100"))
+            }
+            Self::RelativePctMinBps { pct, min_bps } if pct > 100 || min_bps < 0 => Err(format!(
+                "invalid RelativePctMinBps deadband: pct={pct}, min_bps={min_bps}"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn should_skip(self, current_bps: i32, target_bps: i32) -> bool {
+        let diff = i128::from((target_bps - current_bps).abs());
+        match self {
+            Self::Bps(bps) => diff <= i128::from(bps),
+            Self::RelativePct(pct) => {
+                target_bps > 0 && diff * 100 <= i128::from(target_bps) * i128::from(pct)
+            }
+            Self::RelativePctMinBps { pct, min_bps } => {
+                diff <= i128::from(min_bps)
+                    || (target_bps > 0 && diff * 100 <= i128::from(target_bps) * i128::from(pct))
+            }
+        }
+    }
+}
 
 const BPS_DENOM: i128 = 10_000;
 const MAX_WEIGHT_BPS: i32 = 10_000;
@@ -131,6 +239,37 @@ impl TrancheBook {
         self.cursor = 0;
         self.filled = 0;
     }
+
+    /// 返回即将被下一次 `push_tranche` 覆盖的子桶内标的集合，供错峰策略作为缓冲带 `held` 输入。
+    pub fn current_slot_symbols(&self) -> BTreeSet<Symbol> {
+        self.buckets[self.cursor].keys().copied().collect()
+    }
+
+    /// 计算剔除锁仓标的并按可用预算 `(max_total_bps - locked_bps).max(0)` 等比缩放后的目标权重（bps）。
+    pub fn target_weights_bps_with_locked(
+        &self,
+        locked: &BTreeSet<Symbol>,
+        locked_bps: i32,
+        max_total_bps: i32,
+    ) -> BTreeMap<Symbol, i32> {
+        let mut weights: BTreeMap<Symbol, i32> = self
+            .target_weights_bps()
+            .into_iter()
+            .filter(|(sym, w)| *w > 0 && !locked.contains(sym))
+            .collect();
+        let avail = max_total_bps.saturating_sub(locked_bps.max(0)).max(0);
+        if avail == 0 {
+            return BTreeMap::new();
+        }
+        let sum: i128 = weights.values().map(|&w| i128::from(w)).sum();
+        if sum > i128::from(avail) && sum > 0 {
+            for v in weights.values_mut() {
+                *v = ((i128::from(*v) * i128::from(avail)) / sum) as i32;
+            }
+            weights.retain(|_, v| *v > 0);
+        }
+        weights
+    }
 }
 
 /// 三段式现金安全调仓策略参数。
@@ -138,6 +277,12 @@ impl TrancheBook {
 pub struct RebalancePolicy {
     /// 权重偏离死区（bps）：`|current - target| <= deadband_bps` 的持仓不调仓。
     pub deadband_bps: i32,
+    /// 可选结构化死区规则；`Some` 时覆盖 `deadband_bps`。
+    pub deadband: Option<Deadband>,
+    /// 可选避险 ETF 专属死区规则（命中 `SecurityType::Etf` 时生效）。
+    pub etf_deadband: Option<Deadband>,
+    /// 新开仓（当前持仓为 0）是否豁免死区限制（默认 `false` 保持既有调用方语义不变；[`ThreePassExecutor`] 默认开启）。
+    pub skip_deadband_on_entry: bool,
     /// 目标总权重上限（bps），默认 `9_900` 预留 `1%` 资金缓冲。
     pub max_total_weight_bps: i32,
     /// 卖出折价与买入溢价的双侧成本安全垫（bps），默认 `50`。
@@ -156,6 +301,9 @@ impl Default for RebalancePolicy {
     fn default() -> Self {
         Self {
             deadband_bps: DEFAULT_DEADBAND_BPS,
+            deadband: None,
+            etf_deadband: None,
+            skip_deadband_on_entry: false,
             max_total_weight_bps: DEFAULT_MAX_TOTAL_WEIGHT_BPS,
             cost_buffer_bps: DEFAULT_COST_BUFFER_BPS,
             min_order_fee_reserve: None,
@@ -169,6 +317,22 @@ impl Default for RebalancePolicy {
 impl RebalancePolicy {
     pub fn with_deadband_bps(mut self, deadband_bps: i32) -> Self {
         self.deadband_bps = deadband_bps;
+        self.deadband = None;
+        self
+    }
+
+    pub fn with_deadband(mut self, deadband: Deadband) -> Self {
+        self.deadband = Some(deadband);
+        self
+    }
+
+    pub fn with_etf_deadband(mut self, etf_deadband: Deadband) -> Self {
+        self.etf_deadband = Some(etf_deadband);
+        self
+    }
+
+    pub fn with_skip_deadband_on_entry(mut self, skip: bool) -> Self {
+        self.skip_deadband_on_entry = skip;
         self
     }
 
@@ -396,6 +560,12 @@ pub fn rebalance_target_weights_bps(
     if policy.deadband_bps < 0 {
         return Err(format!("negative deadband_bps: {}", policy.deadband_bps));
     }
+    if let Some(db) = policy.deadband {
+        db.validate()?;
+    }
+    if let Some(etf_db) = policy.etf_deadband {
+        etf_db.validate()?;
+    }
     if !(1..=MAX_WEIGHT_BPS).contains(&policy.max_total_weight_bps) {
         return Err(format!(
             "max_total_weight_bps {} outside 1..={MAX_WEIGHT_BPS}",
@@ -566,8 +736,24 @@ pub fn rebalance_target_weights_bps(
         };
         let current_bps = value_to_bps_floor(current_value, equity_aligned)?;
         let diff_bps = target_bps - current_bps;
+        let is_new_entry = !held_qty.is_positive();
+        let primary_db = policy
+            .deadband
+            .unwrap_or(Deadband::Bps(policy.deadband_bps));
+        let effective_db = match policy.etf_deadband {
+            Some(etf_db)
+                if ctx
+                    .security_info(sym)
+                    .is_some_and(|info| info.security_type == SecurityType::Etf) =>
+            {
+                etf_db
+            }
+            _ => primary_db,
+        };
 
-        if diff_bps.abs() <= policy.deadband_bps {
+        if !(policy.skip_deadband_on_entry && is_new_entry)
+            && effective_db.should_skip(current_bps, target_bps)
+        {
             report.skipped_deadband += 1;
             continue;
         }
@@ -761,9 +947,108 @@ pub fn rebalance_target_weights_bps(
     Ok(report)
 }
 
+/// 三段式现金安全组合执行器（默认股票相对死区 `±20%`、ETF 绝对死区 `50 bps`、新开仓豁免死区）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreePassExecutor {
+    policy: RebalancePolicy,
+}
+
+impl Default for ThreePassExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThreePassExecutor {
+    pub fn new() -> Self {
+        Self {
+            policy: RebalancePolicy::default()
+                .with_deadband(Deadband::RelativePct(20))
+                .with_etf_deadband(Deadband::Bps(50))
+                .with_skip_deadband_on_entry(true),
+        }
+    }
+
+    pub fn from_policy(policy: RebalancePolicy) -> Self {
+        Self { policy }
+    }
+
+    pub fn with_stock_deadband(mut self, deadband: Deadband) -> Self {
+        self.policy = self.policy.with_deadband(deadband);
+        self
+    }
+
+    pub fn with_etf_deadband(mut self, deadband: Deadband) -> Self {
+        self.policy = self.policy.with_etf_deadband(deadband);
+        self
+    }
+
+    pub fn with_skip_deadband_on_entry(mut self, skip: bool) -> Self {
+        self.policy = self.policy.with_skip_deadband_on_entry(skip);
+        self
+    }
+
+    pub fn with_max_total_weight_bps(mut self, max_total_weight_bps: i32) -> Self {
+        self.policy = self.policy.with_max_total_weight_bps(max_total_weight_bps);
+        self
+    }
+
+    pub fn with_cost_buffer_bps(mut self, cost_buffer_bps: i32) -> Self {
+        self.policy = self.policy.with_cost_buffer_bps(cost_buffer_bps);
+        self
+    }
+
+    pub fn with_min_order_fee_reserve(mut self, reserve: Money) -> Self {
+        self.policy = self.policy.with_min_order_fee_reserve(reserve);
+        self
+    }
+
+    pub fn with_order_type(mut self, order_type: OrderType) -> Self {
+        self.policy = self.policy.with_order_type(order_type);
+        self
+    }
+
+    pub fn with_tag(mut self, tag: &str) -> Self {
+        self.policy = self.policy.with_tag(tag);
+        self
+    }
+
+    pub fn policy(&self) -> &RebalancePolicy {
+        &self.policy
+    }
+
+    /// 执行单一目标权重表的三段式调仓（清仓 → 减仓 → 资金封顶按比例买入）。
+    pub fn execute(
+        &self,
+        ctx: &mut (impl PortfolioTradeContext + ?Sized),
+        targets: &BTreeMap<Symbol, i32>,
+    ) -> StrategyResult<RebalanceReport> {
+        ctx.exec_rebalance(targets, &self.policy)
+    }
+
+    /// 合并错峰股票权重与非错峰避险 ETF 权重（强校验总预算不越界且无标的交集），统一走三段式调仓。
+    pub fn execute_with_etf(
+        &self,
+        ctx: &mut (impl PortfolioTradeContext + ?Sized),
+        stock_weights: &BTreeMap<Symbol, i32>,
+        etf_weights: &BTreeMap<Symbol, i32>,
+        locked_bps: i32,
+    ) -> StrategyResult<RebalanceReport> {
+        let merged = merge_equity_and_etf(
+            stock_weights,
+            etf_weights,
+            locked_bps,
+            self.policy.max_total_weight_bps,
+        )?;
+        self.execute(ctx, &merged)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::{BarCloseContext, BarOpenContext, BeforeTradingContext};
+    use crate::types::*;
 
     fn sym(id: &str) -> Symbol {
         Symbol::from_str(id)
@@ -1530,5 +1815,569 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    struct RichMockCtx {
+        date: DateInt,
+        phase: TradingPhase,
+        account: AccountView,
+        positions: Vec<PositionView>,
+        bars: BTreeMap<Symbol, BarView>,
+        infos: BTreeMap<Symbol, SecurityInfoView>,
+        industries: BTreeMap<Symbol, IndustryView>,
+        caps: BTreeMap<Symbol, ShareCapitalView>,
+        history: BTreeMap<Symbol, Vec<HistoryBar>>,
+        orders: Vec<OrderRequest>,
+    }
+
+    impl StrategyContext for RichMockCtx {
+        fn current_date(&self) -> DateInt {
+            self.date
+        }
+        fn current_time_ms(&self) -> i64 {
+            0
+        }
+        fn bar_interval(&self) -> BarIntervalView {
+            BarIntervalView::D1
+        }
+        fn trading_phase(&self) -> TradingPhase {
+            self.phase
+        }
+        fn trade_day_index(&self) -> usize {
+            0
+        }
+        fn prev_trade_date(&self, _offset: usize) -> Option<DateInt> {
+            None
+        }
+        fn is_month_start(&self) -> bool {
+            false
+        }
+        fn is_month_end(&self) -> bool {
+            false
+        }
+        fn is_week_start(&self) -> bool {
+            false
+        }
+        fn is_week_end(&self) -> bool {
+            false
+        }
+        fn security_info(&self, symbol: Symbol) -> Option<SecurityInfoView> {
+            self.infos.get(&symbol).copied()
+        }
+        fn all_securities(&self, _filter: &SecurityFilter) -> &[Symbol] {
+            &[]
+        }
+        fn index_constituents(&self, _index_id: Symbol) -> &[Symbol] {
+            &[]
+        }
+        fn industry(&self, symbol: Symbol) -> Option<IndustryView> {
+            self.industries.get(&symbol).copied()
+        }
+        fn share_capital(&self, symbol: Symbol) -> Option<ShareCapitalView> {
+            self.caps.get(&symbol).copied()
+        }
+        fn bar(&self, symbol: Symbol) -> Option<BarView> {
+            self.bars.get(&symbol).copied()
+        }
+        fn all_bars(&self, _filter: &SecurityFilter) -> &[BarView] {
+            &[]
+        }
+        fn history(&self, symbol: Symbol, count: usize, _adj: AdjustMode) -> &[HistoryBar] {
+            let Some(rows) = self.history.get(&symbol) else {
+                return &[];
+            };
+            let start = rows.len().saturating_sub(count);
+            &rows[start..]
+        }
+        fn crypto_quote(&self, _symbol: Symbol) -> Option<CryptoQuoteView> {
+            None
+        }
+        fn index_bar(&self, _index_id: Symbol) -> Option<IndexBarView> {
+            None
+        }
+        fn index_history(&self, _index_id: Symbol, _count: usize) -> &[IndexBarView] {
+            &[]
+        }
+        fn account(&self) -> AccountView {
+            self.account
+        }
+        fn position(&self, symbol: Symbol) -> Option<PositionView> {
+            self.positions.iter().find(|p| p.symbol == symbol).copied()
+        }
+        fn positions(&self) -> &[PositionView] {
+            &self.positions
+        }
+        fn subportfolios(&self) -> &[SubPortfolioView] {
+            &[]
+        }
+        fn positions_in(&self, _pindex: usize) -> &[PositionView] {
+            &self.positions
+        }
+        fn future_positions(&self, _pindex: usize) -> &[FuturePositionView] {
+            &[]
+        }
+        fn future_position(
+            &self,
+            _pindex: usize,
+            _symbol: Symbol,
+            _side: PositionSide,
+        ) -> Option<FuturePositionView> {
+            None
+        }
+        fn future_info(&self, _symbol: Symbol) -> Option<FutureInfoView> {
+            None
+        }
+        fn dominant_future(&self, _product: FutureProduct) -> Option<Symbol> {
+            None
+        }
+        fn future_bar(&self, _symbol: Symbol) -> Option<FutureBarView> {
+            None
+        }
+        fn future_history(&self, _symbol: Symbol, _count: usize) -> &[FutureBarView] {
+            &[]
+        }
+        fn open_orders(&self) -> &[OrderView] {
+            &[]
+        }
+        fn today_orders(&self) -> &[OrderView] {
+            &[]
+        }
+        fn today_fills(&self) -> &[FillView] {
+            &[]
+        }
+        fn factor(&self, _name: &str, _symbol: Symbol) -> Option<f64> {
+            None
+        }
+        fn factors(&self, _name: &str) -> &[FactorView] {
+            &[]
+        }
+        fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId> {
+            self.orders.push(*req);
+            Ok(self.orders.len() as u64)
+        }
+        fn cancel_order(&mut self, _order_id: OrderId) -> StrategyResult<()> {
+            Ok(())
+        }
+        fn transfer_cash(
+            &mut self,
+            _from: usize,
+            _to: usize,
+            _amount: Money,
+        ) -> StrategyResult<()> {
+            Ok(())
+        }
+        fn log(&mut self, _level: LogLevel, _message: &str) {}
+    }
+
+    fn mk_stock_info_full(symbol: Symbol, board: Board, list_date: DateInt) -> SecurityInfoView {
+        SecurityInfoView {
+            symbol,
+            security_type: SecurityType::Stock,
+            exchange: Exchange::Szse,
+            board,
+            quote_currency: Currency::Cny,
+            list_date,
+            delist_date: DateInt(DATE_NONE),
+            tick_size: Price::cny_raw(100),
+            min_order_qty: Qty::shares(100),
+            order_qty_step: Qty::shares(100),
+            settlement_cycle: SettlementCycle::T1,
+            fee_type: FeeType::Stock,
+        }
+    }
+
+    fn mk_etf_info(symbol: Symbol) -> SecurityInfoView {
+        SecurityInfoView {
+            symbol,
+            security_type: SecurityType::Etf,
+            exchange: Exchange::Sse,
+            board: Board::Main,
+            quote_currency: Currency::Cny,
+            list_date: DateInt::from_ymd(2017, 8, 24).unwrap(),
+            delist_date: DateInt(DATE_NONE),
+            tick_size: Price::cny_raw(10),
+            min_order_qty: Qty::shares(100),
+            order_qty_step: Qty::shares(100),
+            settlement_cycle: SettlementCycle::T1,
+            fee_type: FeeType::Etf,
+        }
+    }
+
+    fn mk_sector(symbol: Symbol, sector: &str) -> IndustryView {
+        let mut bytes = [0u8; 16];
+        let src = sector.as_bytes();
+        bytes[..src.len()].copy_from_slice(src);
+        IndustryView {
+            symbol,
+            sector_code: bytes,
+            sector_len: src.len() as u8,
+            industry_code: bytes,
+            industry_len: src.len() as u8,
+        }
+    }
+
+    fn mk_cap(symbol: Symbol, prev_yi: i64, curr_yi: i64) -> ShareCapitalView {
+        ShareCapitalView {
+            symbol,
+            total_shares: Qty::shares(100_000_000),
+            circulating_shares: Qty::shares(100_000_000),
+            total_market_cap: Money::cny_yuan(curr_yi * 100_000_000),
+            circulating_market_cap: Money::cny_yuan(curr_yi * 100_000_000),
+            prev_total_market_cap: Money::cny_yuan(prev_yi * 100_000_000),
+            prev_circulating_market_cap: Money::cny_yuan(prev_yi * 100_000_000),
+        }
+    }
+
+    fn mk_hist_bars(closes: &[i64], amount_yuan: i64) -> Vec<HistoryBar> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let pre = if i == 0 { c } else { closes[i - 1] };
+                HistoryBar {
+                    trade_date: DateInt(20240101 + i as i32),
+                    time_ms: 0,
+                    pre_close: Price::cny_yuan(pre),
+                    open: Price::cny_yuan(pre),
+                    high: Price::cny_yuan(c.max(pre)),
+                    low: Price::cny_yuan(c.min(pre)),
+                    close: Price::cny_yuan(c),
+                    volume: Qty::shares(1_000_000),
+                    amount: Money::cny_yuan(amount_yuan),
+                    trade_status: TradeStatus::Trading,
+                    unit_nav: Price::NONE,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pool_filter_locked_scan_and_topk_buffer_work_across_phases() {
+        let today = DateInt::from_ymd(2024, 6, 3).unwrap();
+        let old = DateInt::from_ymd(2020, 1, 2).unwrap();
+        let s1 = sym("000001.SZ");
+        let s2 = sym("000002.SZ");
+        let s3 = sym("000003.SZ");
+        let s4 = sym("000004.SZ");
+        let s5 = sym("000005.SZ");
+        let s_star = sym("688001.SH");
+        let s_chinext = sym("300001.SZ");
+        let s_etf = sym("511260.SH");
+
+        let mut bar_lim_up = mk_bar(s2, 11, TradeStatus::Trading, Some(9), Some(11));
+        bar_lim_up.high = Price::cny_yuan(11);
+        bar_lim_up.low = Price::cny_yuan(11);
+        let mut bar_lim_dn = mk_bar(s1, 9, TradeStatus::Trading, Some(9), Some(11));
+        bar_lim_dn.high = Price::cny_yuan(9);
+        bar_lim_dn.low = Price::cny_yuan(9);
+        let mut bar_st = mk_bar(s5, 10, TradeStatus::Trading, None, None);
+        bar_st.risk_status = RiskStatus::St;
+
+        let mut ctx = RichMockCtx {
+            date: today,
+            phase: TradingPhase::OnBarOpen,
+            account: mk_account(50_000, 100_000, Currency::Cny),
+            positions: vec![
+                mk_pos(s1, 1_000, 1_000, 9),  // locked limit-down at open
+                mk_pos(s4, 1_000, 1_000, 10), // held eligible inside buffer
+                mk_pos(s_etf, 100, 0, 100),   // T+1 locked ETF (filtered out when scanning Stock)
+            ],
+            bars: BTreeMap::from([
+                (s1, bar_lim_dn),
+                (s2, bar_lim_up),
+                (s3, mk_bar(s3, 10, TradeStatus::Trading, Some(9), Some(11))),
+                (s4, mk_bar(s4, 10, TradeStatus::Trading, Some(9), Some(11))),
+                (s5, bar_st),
+                (s_star, mk_bar(s_star, 20, TradeStatus::Trading, None, None)),
+                (
+                    s_chinext,
+                    mk_bar(s_chinext, 20, TradeStatus::Trading, None, None),
+                ),
+                (s_etf, mk_bar(s_etf, 100, TradeStatus::Trading, None, None)),
+            ]),
+            infos: BTreeMap::from([
+                (s1, mk_stock_info_full(s1, Board::Main, old)),
+                (s2, mk_stock_info_full(s2, Board::Main, old)),
+                (s3, mk_stock_info_full(s3, Board::Main, old)),
+                (s4, mk_stock_info_full(s4, Board::Main, old)),
+                (s5, mk_stock_info_full(s5, Board::Main, old)),
+                (s_star, mk_stock_info_full(s_star, Board::Star, old)),
+                (
+                    s_chinext,
+                    mk_stock_info_full(s_chinext, Board::ChiNext, old),
+                ),
+                (s_etf, mk_etf_info(s_etf)),
+            ]),
+            industries: BTreeMap::from([
+                (s1, mk_sector(s1, "FIN")),
+                (s2, mk_sector(s2, "TECH")),
+                (s3, mk_sector(s3, "FIN")),
+                (s4, mk_sector(s4, "CONS")),
+                (s_chinext, mk_sector(s_chinext, "HEALTH")),
+            ]),
+            caps: BTreeMap::from([
+                (s1, mk_cap(s1, 50, 50)),
+                (s2, mk_cap(s2, 50, 50)),
+                (s3, mk_cap(s3, 50, 50)),
+                (s4, mk_cap(s4, 50, 50)),
+                (s5, mk_cap(s5, 50, 50)),
+                (s_star, mk_cap(s_star, 50, 50)),
+                (s_chinext, mk_cap(s_chinext, 50, 50)),
+            ]),
+            history: BTreeMap::from([
+                (s2, mk_hist_bars(&[10; 12], 50_000_000)),
+                (s3, mk_hist_bars(&[10; 12], 50_000_000)),
+                (s4, mk_hist_bars(&[10; 12], 50_000_000)),
+                (s_chinext, mk_hist_bars(&[10; 12], 50_000_000)),
+            ]),
+            orders: Vec::new(),
+        };
+
+        // Limit checks in OnBarOpen vs OnBarClose vs BeforeTrading.
+        assert!(is_limit_up_locked(&bar_lim_up, TradingPhase::OnBarOpen));
+        assert!(is_limit_up_locked(&bar_lim_up, TradingPhase::OnBarClose));
+        assert!(!is_limit_up_locked(
+            &bar_lim_up,
+            TradingPhase::BeforeTrading
+        ));
+        assert!(is_limit_down_locked(&bar_lim_dn, TradingPhase::OnBarOpen));
+        assert!(is_limit_down_locked(&bar_lim_dn, TradingPhase::OnBarClose));
+        assert!(!is_limit_down_locked(
+            &bar_lim_dn,
+            TradingPhase::BeforeTrading
+        ));
+
+        let locked = LockedPositions::scan(&ctx, Some(SecurityType::Stock)).unwrap();
+        assert_eq!(locked.held, BTreeSet::from([s1, s4]));
+        assert_eq!(locked.locked, BTreeSet::from([s1]));
+        assert_eq!(locked.locked_bps, 900);
+        assert_eq!(locked.locked_sector_counts.get("FIN"), Some(&1));
+
+        let filter = PoolFilter::default()
+            .with_min_list_days(60)
+            .with_min_avg_amount(Money::cny_yuan(30_000_000))
+            .with_avg_amount_window(12, 10)
+            .with_min_circ_cap(Money::cny_yuan(2_000_000_000))
+            .with_min_price(Price::cny_yuan(2))
+            .with_exclude_star(true)
+            .with_exclude_chinext(false)
+            .with_exclude_st(true)
+            .with_exclude_suspended(true);
+        assert!(filter.validate().is_ok());
+        assert!(filter.check_eligible(&ctx, s_star).is_none());
+        assert!(filter.check_eligible(&ctx, s5).is_none());
+        assert!(filter.check_eligible(&ctx, s_etf).is_none());
+        assert!(filter.check_eligible(&ctx, s3).is_some());
+
+        // ranked_factor_symbols drops NaN/Inf and breaks ties deterministically.
+        let ranked = ranked_factor_symbols(&[
+            FactorView {
+                symbol: s_star,
+                value: 9.0,
+            },
+            FactorView {
+                symbol: s2,
+                value: 2.0,
+            },
+            FactorView {
+                symbol: s5,
+                value: f64::NAN,
+            },
+            FactorView {
+                symbol: s3,
+                value: 1.5,
+            },
+            FactorView {
+                symbol: s4,
+                value: 1.0,
+            },
+            FactorView {
+                symbol: s_chinext,
+                value: 0.5,
+            },
+            FactorView {
+                symbol: s1,
+                value: 10.0,
+            },
+        ]);
+        assert_eq!(ranked[0], s1);
+        assert_eq!(ranked.len(), 6);
+
+        // Buffer retains held s4, skips locked s1, skips limit-up s2, respects sector cap FIN (1 already locked).
+        let cfg = TopKBufferConfig::new(2, 3, 50);
+        assert_eq!(cfg.max_per_sector(), 1);
+        let sel = select_topk_with_buffer(
+            &ctx,
+            &ranked,
+            &locked.held,
+            &locked.locked,
+            &locked.locked_sector_counts,
+            &filter,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(sel.selected, vec![s4, s_chinext]);
+        assert_eq!(sel.retained_count, 1);
+        assert_eq!(sel.new_count, 1);
+        assert_eq!(sel.skipped_limit_up, 1);
+        assert_eq!(sel.skipped_sector_cap, 1);
+
+        // Phase context adapters compile and read identically.
+        let mut raw_ref: &mut dyn StrategyContext = &mut ctx;
+        let open_ctx = BarOpenContext::new(raw_ref);
+        assert!(open_ctx.as_portfolio_reader().bar(s3).is_some());
+        raw_ref = &mut ctx;
+        let close_ctx = BarCloseContext::new(raw_ref);
+        assert!(close_ctx.as_portfolio_reader().share_capital(s3).is_some());
+        raw_ref = &mut ctx;
+        let pre_ctx = BeforeTradingContext::new(raw_ref);
+        assert_eq!(
+            pre_ctx.as_portfolio_reader().trading_phase(),
+            TradingPhase::OnBarOpen
+        );
+        // Validation errors.
+        assert!(TopKBufferConfig::new(0, 1, 50).validate().is_err());
+        assert!(TopKBufferConfig::new(5, 3, 50).validate().is_err());
+        assert!(TopKBufferConfig::new(5, 5, 0).validate().is_err());
+        assert!(
+            PoolFilter::default()
+                .with_min_list_days(-1)
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn allocator_sleeves_staggered_book_deadband_and_executor_with_etf() {
+        let a = sym("000001.SZ");
+        let b = sym("000002.SZ");
+        let etf = sym("511260.SH");
+        let old = DateInt::from_ymd(2020, 1, 2).unwrap();
+        let mut ctx = RichMockCtx {
+            date: DateInt::from_ymd(2024, 6, 3).unwrap(),
+            phase: TradingPhase::OnBarOpen,
+            account: mk_account(20_000, 200_000, Currency::Cny),
+            positions: vec![
+                mk_pos(a, 2_000, 2_000, 10),    // 1000 bps held
+                mk_pos(etf, 1_000, 1_000, 100), // 5000 bps ETF held
+            ],
+            bars: BTreeMap::from([
+                (a, mk_bar(a, 10, TradeStatus::Trading, None, None)),
+                (b, mk_bar(b, 10, TradeStatus::Trading, None, None)),
+                (etf, mk_bar(etf, 100, TradeStatus::Trading, None, None)),
+            ]),
+            infos: BTreeMap::from([
+                (a, mk_stock_info_full(a, Board::Main, old)),
+                (b, mk_stock_info_full(b, Board::Main, old)),
+                (etf, mk_etf_info(etf)),
+            ]),
+            industries: BTreeMap::new(),
+            caps: BTreeMap::new(),
+            history: BTreeMap::from([
+                (
+                    a,
+                    mk_hist_bars(&[10, 10, 10, 10, 10, 11, 10, 11, 10, 11, 10, 11], 1),
+                ),
+                (
+                    b,
+                    mk_hist_bars(&[10, 12, 9, 13, 8, 14, 7, 15, 6, 16, 5, 17], 1),
+                ),
+            ]),
+            orders: Vec::new(),
+        };
+
+        // Equal & InvVol allocation.
+        let eq = WeightAllocator::equal()
+            .allocate_bps(&ctx, &[a, b, a], 6_000)
+            .unwrap();
+        assert_eq!(eq[&a], 3_000);
+        assert_eq!(eq[&b], 3_000);
+        let iv = WeightAllocator::InvVol(InvVolConfig {
+            lookback: 12,
+            min_obs: 5,
+            ..InvVolConfig::default()
+        })
+        .allocate_bps(&ctx, &[a, b], 6_000)
+        .unwrap();
+        assert!(iv[&a] > iv[&b]); // Lower-vol a receives higher weight.
+        assert!(iv.values().sum::<i32>() <= 6_000);
+        assert!(
+            WeightAllocator::inv_vol(1)
+                .allocate_bps(&ctx, &[a], 1_000)
+                .is_err()
+        );
+
+        // merge_sleeves counts overlap and scales down proportionally.
+        let s_off = BTreeMap::from([(a, 5_000), (b, 3_000)]);
+        let s_def = BTreeMap::from([(b, 4_000)]);
+        let merged = merge_sleeves(&[&s_off, &s_def], 9_000).unwrap();
+        assert_eq!(merged.overlap_count, 1);
+        assert!(merged.scaled_down);
+        assert!(merged.total_bps <= 9_000);
+        assert!(merge_sleeves(&[&BTreeMap::from([(a, -1)])], 9_000).is_err());
+
+        // StaggeredWeightBook current_slot_symbols & locked scaling.
+        let mut book = StaggeredWeightBook::new(2);
+        book.push_tranche(BTreeMap::from([(a, 6_000)])).unwrap();
+        book.push_tranche(BTreeMap::from([(b, 6_000)])).unwrap();
+        assert_eq!(book.current_slot_symbols(), BTreeSet::from([a]));
+        let scaled = book.target_weights_bps_with_locked(&BTreeSet::from([a]), 2_000, 4_000);
+        assert!(!scaled.contains_key(&a));
+        assert_eq!(scaled[&b], 2_000);
+
+        // Deadband rules.
+        assert!(Deadband::Bps(50).should_skip(100, 150));
+        assert!(!Deadband::Bps(50).should_skip(100, 151));
+        assert!(Deadband::RelativePct(20).should_skip(65, 80)); // diff=15, 15*100 <= 80*20=1600
+        assert!(!Deadband::RelativePct(20).should_skip(60, 80));
+        assert!(
+            Deadband::RelativePctMinBps {
+                pct: 10,
+                min_bps: 25
+            }
+            .should_skip(100, 120)
+        );
+        assert!(Deadband::Bps(-1).validate().is_err());
+        assert!(Deadband::RelativePct(101).validate().is_err());
+
+        // ThreePassExecutor: budget overflow & overlap rejected.
+        let exec = ThreePassExecutor::new()
+            .with_stock_deadband(Deadband::RelativePct(20))
+            .with_etf_deadband(Deadband::Bps(50))
+            .with_max_total_weight_bps(9_500);
+        assert!(
+            exec.execute_with_etf(
+                &mut ctx,
+                &BTreeMap::from([(a, 6_000)]),
+                &BTreeMap::from([(etf, 3_000)]),
+                1_000
+            )
+            .is_err()
+        );
+        assert!(
+            exec.execute_with_etf(
+                &mut ctx,
+                &BTreeMap::from([(etf, 1_000)]),
+                &BTreeMap::from([(etf, 1_000)]),
+                0
+            )
+            .is_err()
+        );
+
+        // ThreePassExecutor::execute_with_etf:
+        // - a held at 1000, target 1000 -> skipped by RelativePct(20)
+        // - b new entry at 80 bps (< 100 bps) -> NOT skipped because skip_deadband_on_entry=true
+        // - etf held at 5000, target 5040 -> skipped by ETF Bps(50)
+        let rep = exec
+            .execute_with_etf(
+                &mut ctx,
+                &BTreeMap::from([(a, 1_000), (b, 80)]),
+                &BTreeMap::from([(etf, 5_040)]),
+                0,
+            )
+            .unwrap();
+        assert_eq!(rep.skipped_deadband, 2);
+        assert_eq!(rep.bought, 1);
+        assert_eq!(ctx.orders[0].symbol, b);
     }
 }

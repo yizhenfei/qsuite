@@ -202,6 +202,88 @@ pub fn realized_vol_annualized(rets: &[f64]) -> Option<f64> {
     finite((sum / (rets.len() - 1) as f64).sqrt() * TRADING_DAYS.sqrt())
 }
 
+/// 非年化样本日收益率标准差（ddof=1）。跳过停牌及无效价格；有效收益不足 `min_obs`（须 >= 2）时返回 `None`。
+pub fn daily_return_vol(bars: &[HistoryBar], min_obs: usize) -> Option<f64> {
+    if min_obs < 2 {
+        return None;
+    }
+    let rets = valid_returns(bars, min_obs)?;
+    let sum = squared_norm(&rets)?;
+    finite((sum / (rets.len() - 1) as f64).sqrt())
+}
+
+/// 基于无量纲日波动率切片计算反波动率目标权重（单位：万分比 `bps`，总和保证 `<= total_bps`）。
+///
+/// - 缺失或非正/非有限波动率使用同组有效值中位数回退（全部缺失时回退 `0.025`）；
+/// - 波动率下限钳制为 `floor_sigma`；
+/// - 原始权重相对均值截断至 `[clip_min, clip_max]` 后按向下取整（floor）归一化至 `total_bps`。
+pub fn inv_vol_weights_bps(
+    daily_vols: &[Option<f64>],
+    total_bps: i32,
+    clip_min: f64,
+    clip_max: f64,
+    floor_sigma: f64,
+) -> Option<Vec<i32>> {
+    if total_bps < 0
+        || !clip_min.is_finite()
+        || !clip_max.is_finite()
+        || clip_min <= 0.0
+        || clip_min > clip_max
+        || !floor_sigma.is_finite()
+        || floor_sigma <= 0.0
+    {
+        return None;
+    }
+    if daily_vols.is_empty() {
+        return Some(Vec::new());
+    }
+    if total_bps == 0 {
+        return Some(vec![0; daily_vols.len()]);
+    }
+    let mut valid: Vec<f64> = daily_vols
+        .iter()
+        .filter_map(|v| v.filter(|x| x.is_finite() && *x > 0.0))
+        .collect();
+    let fallback = if valid.is_empty() {
+        0.025
+    } else {
+        valid.sort_unstable_by(f64::total_cmp);
+        valid[valid.len() / 2]
+    };
+    let mut raw = Vec::with_capacity(daily_vols.len());
+    let mut sum_raw = 0.0_f64;
+    for v in daily_vols {
+        let sigma = v
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .unwrap_or(fallback)
+            .max(floor_sigma);
+        let w = finite(1.0 / sigma)?;
+        sum_raw = finite(sum_raw + w)?;
+        raw.push(w);
+    }
+    let mean_raw = sum_raw / raw.len() as f64;
+    if mean_raw <= 0.0 || !mean_raw.is_finite() {
+        return None;
+    }
+    let mut clipped = Vec::with_capacity(raw.len());
+    let mut sum_clipped = 0.0_f64;
+    for w in raw {
+        let c = (w / mean_raw).clamp(clip_min, clip_max);
+        sum_clipped = finite(sum_clipped + c)?;
+        clipped.push(c);
+    }
+    if sum_clipped <= 0.0 || !sum_clipped.is_finite() {
+        return None;
+    }
+    let total_f = total_bps as f64;
+    Some(
+        clipped
+            .into_iter()
+            .map(|c| (total_f * (c / sum_clipped)).floor().max(0.0) as i32)
+            .collect(),
+    )
+}
+
 /// 以零为目标，负收益平方和除以 n−1 后开方并乘 √252。
 /// 原序列为常数时返回 None，非常数且无负收益时返回零。
 pub fn downside_vol_annualized(rets: &[f64]) -> Option<f64> {
@@ -484,5 +566,49 @@ mod tests {
         }
         assert!(rolling_sma(&[f64::MAX; 2], 2).is_none());
         assert!(realized_vol_annualized(&[f64::MAX, -f64::MAX]).is_none());
+    }
+
+    #[test]
+    fn inv_vol_weights_and_daily_return_vol_cover_fallbacks_and_bounds() {
+        let vols = [Some(0.01), Some(0.02), Some(0.04), None];
+        let w = inv_vol_weights_bps(&vols, 9_000, 0.5, 1.5, 0.005).unwrap();
+        assert_eq!(w.len(), 4);
+        assert!(w[0] > w[1]);
+        assert!(w[1] > w[2]);
+        assert_eq!(w[1], w[3]); // Median fallback matches 0.02.
+        assert!(w.iter().sum::<i32>() <= 9_000);
+        assert!(w.iter().sum::<i32>() >= 8_996);
+
+        // Clip bounds clamp extreme low vol / high vol.
+        let extreme = [Some(0.0001), Some(0.50), Some(0.50), Some(0.50)];
+        let wc = inv_vol_weights_bps(&extreme, 10_000, 0.5, 1.5, 0.005).unwrap();
+        assert!(wc[0] > wc[1]);
+        assert!(wc[0] <= 5_000);
+        assert!(wc.iter().sum::<i32>() <= 10_000);
+
+        // All missing -> equal weights via 0.025 fallback.
+        let missing = [None, None, None];
+        let wm = inv_vol_weights_bps(&missing, 9_000, 0.5, 1.5, 0.005).unwrap();
+        assert_eq!(wm, vec![3_000, 3_000, 3_000]);
+
+        assert_eq!(
+            inv_vol_weights_bps(&[], 9_000, 0.5, 1.5, 0.005),
+            Some(vec![])
+        );
+        assert_eq!(
+            inv_vol_weights_bps(&missing, 0, 0.5, 1.5, 0.005),
+            Some(vec![0, 0, 0])
+        );
+        assert!(inv_vol_weights_bps(&missing, -1, 0.5, 1.5, 0.005).is_none());
+        assert!(inv_vol_weights_bps(&missing, 100, 1.5, 0.5, 0.005).is_none());
+        assert!(inv_vol_weights_bps(&missing, 100, 0.5, 1.5, 0.0).is_none());
+        assert!(inv_vol_weights_bps(&missing, 100, f64::NAN, 1.5, 0.005).is_none());
+
+        let bars = [bar(1, 102), bar(2, 98), bar(3, 103), bar(4, 99)];
+        let dv = daily_return_vol(&bars, 3).unwrap();
+        let ann = realized_vol_annualized(&valid_returns(&bars, 3).unwrap()).unwrap();
+        near(dv * TRADING_DAYS.sqrt(), ann);
+        assert!(daily_return_vol(&bars, 1).is_none());
+        assert!(daily_return_vol(&bars, 10).is_none());
     }
 }

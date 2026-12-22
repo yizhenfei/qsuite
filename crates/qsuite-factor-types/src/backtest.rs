@@ -173,6 +173,14 @@ pub const EMBEDDED_STRATEGY_SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../qsuite-strategy-sdk/src/portfolio.rs"),
     ),
     (
+        "src/portfolio/filter.rs",
+        include_str!("../../qsuite-strategy-sdk/src/portfolio/filter.rs"),
+    ),
+    (
+        "src/portfolio/allocate.rs",
+        include_str!("../../qsuite-strategy-sdk/src/portfolio/allocate.rs"),
+    ),
+    (
         "src/ffi.rs",
         include_str!("../../qsuite-strategy-sdk/src/ffi.rs"),
     ),

@@ -1025,3 +1025,133 @@ fn tranche_rebalancer_zero_insufficient_cash_under_full_rotation_and_limits() {
         "expected filled rotation orders"
     );
 }
+
+#[test]
+fn three_pass_executor_rotates_staggered_stocks_and_safe_haven_etf_zero_insufficient_cash() {
+    use qsuite_strategy_sdk::{
+        ABI_VERSION, BarOpenContext, BaseContext, Deadband, LockedPositions, NoParams, PoolFilter,
+        SecurityType, StaggeredWeightBook, ThreePassExecutor, TopKBufferConfig, TrancheWarmupMode,
+        WeightAllocator, select_topk_with_buffer,
+    };
+
+    assert_eq!(ABI_VERSION, 5);
+
+    struct StockAndEtfStrategy {
+        book: StaggeredWeightBook,
+    }
+    impl Strategy for StockAndEtfStrategy {
+        type Params = NoParams;
+
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "stock_and_etf_portfolio".into(),
+                version: "0.1.0".into(),
+                description: "Staggered stock sleeve + non-staggered ETF safe haven".into(),
+            }
+        }
+
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            let day = ctx.trade_day_index();
+            let s0 = Symbol::from_str("600000.SH");
+            let s1 = Symbol::from_str("600001.SH");
+            let s2 = Symbol::from_str("600002.SH");
+            let safe_etf = Symbol::from_str("510300.SH");
+
+            let locked = LockedPositions::scan(ctx, Some(SecurityType::Stock))?;
+            let slot_held = self.book.current_slot_symbols();
+            let ranked = if day.is_multiple_of(2) {
+                vec![s0, s1, s2]
+            } else {
+                vec![s2, s1, s0]
+            };
+            let filter = PoolFilter::default()
+                .with_min_list_days(0)
+                .with_exclude_star(true);
+            let sel = select_topk_with_buffer(
+                ctx,
+                &ranked,
+                &slot_held,
+                &locked.locked,
+                &locked.locked_sector_counts,
+                &filter,
+                &TopKBufferConfig::new(2, 2, 100),
+            )?;
+            let stock_budget = if day < 2 { 7_000 } else { 4_000 };
+            let etf_budget = if day < 2 { 2_500 } else { 5_500 };
+            let tranche =
+                WeightAllocator::equal().allocate_bps(ctx, &sel.selected, stock_budget)?;
+            self.book.push_tranche(tranche)?;
+            let stocks = self.book.target_weights_bps_with_locked(
+                &locked.locked,
+                locked.locked_bps,
+                stock_budget,
+            );
+            let etfs = BTreeMap::from([(safe_etf, etf_budget)]);
+            let exec = ThreePassExecutor::new()
+                .with_stock_deadband(Deadband::RelativePct(10))
+                .with_etf_deadband(Deadband::Bps(50))
+                .with_max_total_weight_bps(9_900)
+                .with_cost_buffer_bps(60)
+                .with_tag("stk_etf");
+            let _report = exec.execute_with_etf(ctx, &stocks, &etfs, locked.locked_bps)?;
+            Ok(())
+        }
+    }
+
+    let s0 = stock("600000.SH");
+    let s1 = stock("600001.SH");
+    let s2 = stock("600002.SH");
+    let safe_etf = etf();
+    let secs = vec![s0.clone(), s1.clone(), s2.clone(), safe_etf.clone()];
+    let days = [
+        date("2024-01-02"),
+        date("2024-01-03"),
+        date("2024-01-04"),
+        date("2024-01-05"),
+    ];
+    let mut rows = Vec::new();
+    for (idx, sec) in secs.iter().enumerate() {
+        for (d_idx, &day) in days.iter().enumerate() {
+            let px = if idx == 3 {
+                "4.000".to_owned()
+            } else {
+                format!("{}", 10 + idx + (d_idx % 2))
+            };
+            rows.push(bar(sec, day, &px, &px));
+        }
+    }
+    let (_tmp, store) = fixture(&days, secs, rows);
+    let mut cfg = config(&days);
+    cfg.initial_cash = d("200000");
+    cfg.commission_rate = d("0.0003");
+    cfg.min_commission = d("5");
+    cfg.slippage_bps = d("10");
+    cfg.stamp_duty = StampDutyMode::Historical;
+    let mut strategy = StockAndEtfStrategy {
+        book: StaggeredWeightBook::with_warmup_mode(2, TrancheWarmupMode::Immediate),
+    };
+    let result = BacktestEngine::run(&store, cfg, &mut strategy, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        result
+            .metrics
+            .reject_stats
+            .count(RejectReason::InsufficientCash),
+        0,
+        "unexpected InsufficientCash rejects: {:?}",
+        result.orders
+    );
+    assert!(
+        result
+            .orders
+            .iter()
+            .any(|o| o.symbol == Symbol::from_str(ETF) && o.filled_qty > 0),
+        "expected safe-haven ETF fill"
+    );
+    assert!(
+        result
+            .orders
+            .iter()
+            .any(|o| o.symbol == Symbol::from_str(STOCK) && o.filled_qty > 0),
+        "expected stock sleeve fill"
+    );
+}

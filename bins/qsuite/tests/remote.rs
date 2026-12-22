@@ -230,6 +230,14 @@ fn sdk() -> Value {
         ("src/mock.rs", root.join("src/mock.rs")),
         ("src/context.rs", root.join("src/context.rs")),
         ("src/portfolio.rs", root.join("src/portfolio.rs")),
+        (
+            "src/portfolio/filter.rs",
+            root.join("src/portfolio/filter.rs"),
+        ),
+        (
+            "src/portfolio/allocate.rs",
+            root.join("src/portfolio/allocate.rs"),
+        ),
         ("src/stats.rs", root.join("src/stats.rs")),
         ("src/types.rs", root.join("src/types.rs")),
         ("src/ffi.rs", root.join("src/ffi.rs")),
