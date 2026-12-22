@@ -109,15 +109,7 @@ async fn external_cli() {
     assert_eq!(me["role"], "research");
     assert_eq!(me["via_token"], true);
     let caps = cli("capabilities");
-    let available = caps["data_store"]["available_safe_haven_etfs"]
-        .as_array()
-        .unwrap();
-    assert_eq!(available.len(), 5);
-    for (item, code) in available.iter().zip(qsuite_store::safe_haven::SYMBOLS) {
-        assert_eq!(item["security_id"], code);
-        assert_eq!(item["start_date"], days[1].to_string());
-        assert_eq!(item["end_date"], days[119].to_string());
-    }
+    assert_eq!(caps["data_store"]["available_etf_count"], 5);
     assert!(caps["factor_dsl"]["operators"].is_array());
     assert!(caps["strategy_sdk"]["templates"].is_array());
     cli(&format!(
@@ -235,11 +227,11 @@ async fn external_cli() {
     let original = original
         .replace(
             "rebalance_days: usize,",
-            "rebalance_days: usize, haven: Vec<Symbol>,",
+            "rebalance_days: usize, etfs: Vec<Symbol>,",
         )
         .replace(
             "self.rebalance_days = params",
-            r#"self.haven = params.get("safe_haven_etf").map(|raw| raw.split(',').map(|code| Symbol::from_str(code.trim())).collect()).unwrap_or_default();
+            r#"self.etfs = params.get("etfs").map(|raw| raw.split(',').map(|code| Symbol::from_str(code.trim())).collect()).unwrap_or_default();
         self.rebalance_days = params"#,
         );
     let source = original.replace(
@@ -255,14 +247,14 @@ async fn external_cli() {
         if ctx.trade_day_index()==0{
             for code in ["511260.SH", "511880.SH", "518880.SH"] {
                 let sym = Symbol::from_str(code);
-                if ctx.bar(sym).is_some() != self.haven.contains(&sym) || ctx.factor("signal",sym).is_some() {
-                    return Err("unexpected ETF visibility".into());
+                if ctx.bar(sym).is_none() || ctx.factor("signal",sym).is_some() {
+                    return Err("unexpected ETF visibility or factor leakage".into());
                 }
             }
-            if self.haven.is_empty() {
+            if self.etfs.is_empty() {
                 ctx.order_target_qty(Symbol::from_str("600000.SH"),qsuite_strategy_sdk::Qty::shares(100),OrderType::Market)?;
             } else {
-                for &target in &self.haven {
+                for &target in &self.etfs {
                     ctx.order_target_qty(target,qsuite_strategy_sdk::Qty::shares(100),OrderType::Market)?;
                 }
             }
@@ -307,7 +299,7 @@ async fn external_cli() {
         ("signals", id, "511260.SH"),
     ] {
         let output = cli(&format!(
-            "backtest --study {study} run --strategy demo --factor signal={signal} --param safe_haven_etf={code} --wait"
+            "backtest --study {study} run --strategy demo --factor signal={signal} --param etfs={code} --wait"
         ));
         let run = output["id"].as_i64().unwrap();
         let trades = cli(&format!("backtest --study {study} trades {run}"));

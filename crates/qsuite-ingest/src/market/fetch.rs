@@ -328,26 +328,7 @@ pub fn fetch_market_daily_bar_raw_with_progress(
         &on_progress,
     );
     if !out.cancelled {
-        let mut fallback = daily_bar_tasks(ctx.cutoff_date, seeds, Some(ctx.cache));
-        // Full market refresh also archives secondary exchange quotes for internal gaps.
-        if ctx.force {
-            for sec in seeds.iter().filter(|sec| {
-                sec.is_safe_haven()
-                    && !sec.is_delisted_etf()
-                    && sec.effective_bounds(ctx.cutoff_date).is_some()
-            }) {
-                let id = sec.security_id;
-                fallback.push(task(
-                    "daily_bar",
-                    "sse_yunhq",
-                    id,
-                    format!("{id}.json"),
-                    sse_yunhq_url(id.code()),
-                    None,
-                    Request::Http,
-                ));
-            }
-        }
+        let fallback = daily_bar_tasks(ctx.cutoff_date, seeds, Some(ctx.cache));
         let rest = execute(ctx, fallback, on_progress);
         out.succeeded += rest.succeeded;
         out.skipped += rest.skipped;
@@ -376,7 +357,7 @@ fn daily_bar_tasks(
         let url = format!("baostock://{BAOSTOCK_HOST}/daily/{id}/{start}/{end}");
         let needs_yun = if let Some(cache) = stock_fallback {
             let primary = format!("market/daily_bar/baostock/{file}");
-            sec.security_type == SecurityType::Stock
+            matches!(sec.security_type, SecurityType::Stock | SecurityType::Etf)
                 && id.exchange() == Exchange::Sse
                 && cache.read_verified(&primary).is_ok_and(|(body, meta)| {
                     url_covers(&meta.url, &url)

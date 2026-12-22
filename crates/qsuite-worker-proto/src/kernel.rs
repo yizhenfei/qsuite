@@ -2790,7 +2790,6 @@ mod broker_tests {
                 slippage_ticks: 0,
                 risk_free_rate: rust_decimal::Decimal::ZERO,
                 holdings_attribution: false,
-                safe_haven_guard: false,
                 market_manifest: None,
                 max_volume_ratio: rust_decimal::Decimal::ONE,
                 mounted_factors,

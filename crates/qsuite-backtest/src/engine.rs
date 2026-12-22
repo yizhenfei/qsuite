@@ -165,14 +165,6 @@ impl BacktestEngine {
         };
         let strategy_meta = strategy.metadata();
         ctx.phase(TradingPhase::Init)?;
-        for notice in ctx.market.safe_haven_notices() {
-            ctx.logs.emit(
-                trading_days[0],
-                TradingPhase::Init,
-                LogLevel::Info,
-                format!("[SAFE_HAVEN] {notice}"),
-            );
-        }
         check_stop()?;
         let init = strategy.init(&mut ctx, params);
         ctx.callback_result("init", init)?;
@@ -298,7 +290,6 @@ impl BacktestEngine {
             &ctx.broker,
             &settlement_events,
         );
-        metrics.notices = ctx.market.safe_haven_notices().to_vec();
         let holdings_attribution = attribution.map(|a| a.finish());
         if let Some(ref attr) = holdings_attribution {
             use rust_decimal::prelude::ToPrimitive;

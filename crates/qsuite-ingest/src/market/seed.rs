@@ -31,10 +31,6 @@ impl SecuritySeed {
             .min(cutoff_date);
         (start <= end).then_some((start, end))
     }
-    pub(super) fn is_safe_haven(&self) -> bool {
-        self.security_type == SecurityType::Etf
-            && qsuite_store::safe_haven::SYMBOLS.contains(&self.security_id.to_string().as_str())
-    }
     pub(super) fn is_delisted_etf(&self) -> bool {
         self.security_type == SecurityType::Etf && self.delist_date.is_some()
     }
