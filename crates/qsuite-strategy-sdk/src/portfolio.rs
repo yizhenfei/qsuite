@@ -2380,4 +2380,291 @@ mod tests {
         assert_eq!(rep.bought, 1);
         assert_eq!(ctx.orders[0].symbol, b);
     }
+
+    #[test]
+    fn portfolio_edge_cases_validation_builders_and_tail_scan() {
+        let today = DateInt::from_ymd(2024, 6, 3).unwrap();
+        let old = DateInt::from_ymd(2020, 1, 2).unwrap();
+        let recent = DateInt::from_ymd(2024, 5, 20).unwrap();
+        let a = sym("000001.SZ");
+        let b = sym("000002.SZ");
+        let c = sym("000003.SZ");
+        let d = sym("000004.SZ");
+        let e = sym("000005.SZ");
+        let chinext = sym("300001.SZ");
+        let etf = sym("511260.SH");
+
+        // Builders & validation on ThreePassExecutor, Deadband, PoolFilter, Allocator, merge_*.
+        let exec_def = ThreePassExecutor::default();
+        assert!(exec_def.policy().skip_deadband_on_entry);
+        let custom_pol = RebalancePolicy::default()
+            .with_deadband(Deadband::Bps(10))
+            .with_etf_deadband(Deadband::Bps(5));
+        let exec = ThreePassExecutor::from_policy(custom_pol)
+            .with_skip_deadband_on_entry(false)
+            .with_min_order_fee_reserve(Money::cny_yuan(5))
+            .with_order_type(OrderType::Market)
+            .with_cost_buffer_bps(40)
+            .with_tag("edge");
+        assert!(!exec.policy().skip_deadband_on_entry);
+        assert_eq!(exec.policy().cost_buffer_bps, 40);
+        assert_eq!(exec.policy().tag_str(), "edge");
+        assert!(
+            Deadband::RelativePctMinBps {
+                pct: 101,
+                min_bps: 0
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Deadband::RelativePctMinBps {
+                pct: 10,
+                min_bps: -1
+            }
+            .validate()
+            .is_err()
+        );
+
+        let mut book = StaggeredWeightBook::new(2);
+        book.push_tranche(BTreeMap::from([(a, 5_000)])).unwrap();
+        assert!(
+            book.target_weights_bps_with_locked(&BTreeSet::new(), 10_000, 9_000)
+                .is_empty()
+        );
+
+        // Limit lock & position lock edge cases.
+        let no_lim = mk_bar(a, 10, TradeStatus::Trading, None, None);
+        assert!(!is_limit_up_locked(&no_lim, TradingPhase::OnBarOpen));
+        assert!(!is_limit_down_locked(&no_lim, TradingPhase::OnBarOpen));
+        let mut missing_lim = no_lim;
+        missing_lim.has_price_limit = true;
+        assert!(!is_limit_up_locked(&missing_lim, TradingPhase::OnBarClose));
+        assert!(!is_limit_down_locked(
+            &missing_lim,
+            TradingPhase::OnBarClose
+        ));
+        let pos_t1 = mk_pos(a, 100, 0, 10);
+        assert!(is_position_locked(
+            &pos_t1,
+            Some(&no_lim),
+            TradingPhase::OnBarOpen
+        ));
+        let pos_ok = mk_pos(a, 100, 100, 10);
+        assert!(is_position_locked(&pos_ok, None, TradingPhase::OnBarOpen));
+        let susp = mk_bar(a, 10, TradeStatus::Suspended, None, None);
+        assert!(is_position_locked(
+            &pos_ok,
+            Some(&susp),
+            TradingPhase::OnBarOpen
+        ));
+
+        // PoolFilter validation errors.
+        assert!(
+            PoolFilter::default()
+                .with_min_avg_amount(Money::cny_yuan(-1))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            PoolFilter::default()
+                .with_min_avg_amount(Money::cny_yuan(100))
+                .with_avg_amount_window(5, 10)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            PoolFilter::default()
+                .with_min_circ_cap(Money::cny_yuan(-1))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            PoolFilter::default()
+                .with_min_price(Price::cny_yuan(-1))
+                .validate()
+                .is_err()
+        );
+
+        let mut delisted = mk_stock_info_full(d, Board::Main, old);
+        delisted.delist_date = today;
+        let mut no_mv_pos = mk_pos(b, 100, 0, 10);
+        no_mv_pos.market_value = Money::NONE;
+        let mut zero_pos = mk_pos(c, 0, 0, 10);
+        zero_pos.total_qty = Qty::ZERO;
+        let mut cap_no_curr = mk_cap(c, 50, 50);
+        cap_no_curr.circulating_market_cap = Money::NONE;
+        let mut hist_short = mk_hist_bars(&[10; 5], 50_000_000);
+        hist_short[0].trade_status = TradeStatus::Suspended;
+        let mut hist_low_amt = mk_hist_bars(&[10; 12], 1_000);
+        hist_low_amt[0].trade_status = TradeStatus::Suspended;
+        let mut lim_up_bar = mk_bar(e, 11, TradeStatus::Trading, Some(9), Some(11));
+        lim_up_bar.high = Price::cny_yuan(11);
+        lim_up_bar.low = Price::cny_yuan(11);
+        let ctx = RichMockCtx {
+            date: today,
+            phase: TradingPhase::OnBarClose,
+            account: mk_account(10_000, 100_000, Currency::Cny),
+            positions: vec![no_mv_pos, zero_pos],
+            bars: BTreeMap::from([
+                (a, mk_bar(a, 10, TradeStatus::Trading, None, None)),
+                (b, mk_bar(b, 10, TradeStatus::Trading, None, None)),
+                (c, mk_bar(c, 10, TradeStatus::Trading, None, None)),
+                (d, mk_bar(d, 10, TradeStatus::Trading, None, None)),
+                (e, lim_up_bar),
+                (
+                    chinext,
+                    mk_bar(chinext, 10, TradeStatus::Trading, None, None),
+                ),
+                (etf, mk_bar(etf, 100, TradeStatus::Trading, None, None)),
+            ]),
+            infos: BTreeMap::from([
+                (a, mk_stock_info_full(a, Board::Main, old)),
+                (b, mk_stock_info_full(b, Board::Main, recent)),
+                (c, mk_stock_info_full(c, Board::Main, old)),
+                (d, delisted),
+                (e, mk_stock_info_full(e, Board::Main, old)),
+                (chinext, mk_stock_info_full(chinext, Board::ChiNext, old)),
+                (etf, mk_etf_info(etf)),
+            ]),
+            industries: BTreeMap::from([
+                (b, mk_sector(b, "")),
+                (c, mk_sector(c, "IND")),
+                (a, mk_sector(a, "IND")),
+            ]),
+            caps: BTreeMap::from([
+                (a, mk_cap(a, 50, 50)),
+                (c, cap_no_curr),
+                (e, mk_cap(e, 50, 50)),
+            ]),
+            history: BTreeMap::from([
+                (a, mk_hist_bars(&[10; 12], 50_000_000)),
+                (b, hist_short),
+                (c, hist_low_amt),
+                (e, mk_hist_bars(&[10; 12], 50_000_000)),
+            ]),
+            orders: Vec::new(),
+        };
+
+        // Test dyn StrategyContext bridge + invalid equity error + empty sector fallback + market_value fallback.
+        let dyn_ref: &dyn StrategyContext = &ctx;
+        assert!(dyn_ref.as_portfolio_reader().bar(a).is_some());
+        let scan = LockedPositions::scan(&ctx, None).unwrap();
+        assert!(scan.locked.contains(&b));
+        assert!(scan.locked_sector_counts.contains_key("__UNKNOWN__"));
+        assert_eq!(scan.locked_bps, 100);
+
+        // PoolFilter rejection branches in OnBarClose.
+        let filter = PoolFilter::default()
+            .with_security_type(Some(SecurityType::Stock))
+            .with_min_avg_amount(Money::cny_yuan(10_000_000))
+            .with_avg_amount_window(12, 10)
+            .with_min_circ_cap(Money::cny_yuan(2_000_000_000))
+            .with_min_price(Price::cny_yuan(11))
+            .with_exclude_chinext(true);
+        assert!(filter.check_eligible(&ctx, d).is_none()); // delisted
+        assert!(filter.check_eligible(&ctx, b).is_none()); // recent list_date
+        assert!(filter.check_eligible(&ctx, chinext).is_none()); // chinext excluded
+        assert!(filter.check_eligible(&ctx, c).is_none()); // price < 11
+        let filter_ok = filter.clone().with_min_price(Price::cny_yuan(5));
+        assert!(filter_ok.check_eligible(&ctx, c).is_none()); // avg_amount below threshold
+        assert!(filter_ok.check_eligible(&ctx, a).is_some());
+        let filter_short = PoolFilter::default()
+            .with_min_avg_amount(Money::cny_yuan(1))
+            .with_avg_amount_window(12, 10);
+        assert!(filter_short.check_eligible(&ctx, b).is_none()); // insufficient valid days
+        assert!(
+            PoolFilter::default()
+                .with_min_price(Price::usdt_raw(10_000))
+                .check_eligible(&ctx, a)
+                .is_none()
+        );
+        assert!(
+            PoolFilter::default()
+                .with_min_circ_cap(Money::cny_yuan(900_000_000_000))
+                .check_eligible(&ctx, a)
+                .is_none()
+        );
+
+        // select_topk_with_buffer tail scan hitting limit-up and sector cap after buffer filled.
+        let mut ctx_tail = ctx;
+        let f = sym("000006.SZ");
+        ctx_tail
+            .bars
+            .insert(f, mk_bar(f, 10, TradeStatus::Trading, None, None));
+        ctx_tail
+            .infos
+            .insert(f, mk_stock_info_full(f, Board::Main, old));
+        ctx_tail.industries.insert(f, mk_sector(f, "UTIL"));
+        let sel = select_topk_with_buffer(
+            &ctx_tail,
+            &[a, chinext, e, c, f],
+            &BTreeSet::from([a]),
+            &BTreeSet::new(),
+            &BTreeMap::from([("IND".to_owned(), 0)]),
+            &PoolFilter::default()
+                .with_min_list_days(0)
+                .with_exclude_chinext(true),
+            &TopKBufferConfig::new(2, 2, 50),
+        )
+        .unwrap();
+        assert_eq!(sel.selected, vec![a, f]);
+        assert_eq!(sel.skipped_limit_up, 1);
+        assert_eq!(sel.skipped_sector_cap, 1);
+        let mut ctx = ctx_tail;
+
+        // Allocator & merge error paths.
+        assert!(
+            WeightAllocator::equal()
+                .allocate_bps(&ctx, &[a], -1)
+                .is_err()
+        );
+        assert!(
+            WeightAllocator::equal()
+                .allocate_bps(&ctx, &[], 1_000)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            WeightAllocator::equal()
+                .allocate_bps(&ctx, &[a], 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            WeightAllocator::InvVol(InvVolConfig {
+                clip_min: 2.0,
+                clip_max: 1.0,
+                ..InvVolConfig::default()
+            })
+            .allocate_bps(&ctx, &[a], 1_000)
+            .is_err()
+        );
+        assert!(merge_sleeves(&[], -1).is_err());
+        let no_scale = merge_sleeves(&[&BTreeMap::from([(a, 0), (b, 1_000)])], 5_000).unwrap();
+        assert!(!no_scale.scaled_down);
+        assert_eq!(no_scale.total_bps, 1_000);
+        assert!(merge_equity_and_etf(&BTreeMap::new(), &BTreeMap::new(), -1, 9_000).is_err());
+        assert!(merge_equity_and_etf(&BTreeMap::new(), &BTreeMap::new(), 0, 0).is_err());
+        assert!(
+            merge_equity_and_etf(&BTreeMap::from([(a, -1)]), &BTreeMap::new(), 0, 9_000).is_err()
+        );
+        assert!(
+            merge_equity_and_etf(&BTreeMap::new(), &BTreeMap::from([(etf, -1)]), 0, 9_000).is_err()
+        );
+        assert!(
+            merge_equity_and_etf(
+                &BTreeMap::from([(a, 0)]),
+                &BTreeMap::from([(etf, 0)]),
+                0,
+                9_000
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // LockedPositions::scan invalid equity error.
+        ctx.account.total_equity = Money::zero(Currency::Cny, 4);
+        assert!(LockedPositions::scan(&ctx, None).is_err());
+    }
 }
