@@ -563,6 +563,9 @@ fn maintain_raw_dir(
         if meta.is_dir() {
             if entry.file_name() == GENERATIONS_DIR {
                 gen_dir = Some(path);
+            } else if dir == raw_root && entry.file_name() == "intraday" {
+                // `raw/intraday/` stores self-managed ZSTD Parquet archives with `.meta.json`.
+                continue;
             } else {
                 subdirs.push(path);
             }

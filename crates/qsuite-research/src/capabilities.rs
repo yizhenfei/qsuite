@@ -75,6 +75,10 @@ pub struct Tables {
     pub holder_trade: bool,
     pub repurchase: bool,
     pub holder_number: bool,
+    pub minute_bar: bool,
+    pub minute_bar_years: Vec<i32>,
+    pub intraday_agg_daily: bool,
+    pub intraday_agg_daily_years: Vec<i32>,
     pub daily_bar_years: Vec<i32>,
 }
 
@@ -97,6 +101,21 @@ impl DataStoreCapabilities {
             .map(|partition| partition.year)
             .collect::<Vec<_>>();
         daily_bar_years.sort_unstable();
+        let mut minute_bar_years = tables
+            .minute_bar
+            .iter()
+            .flat_map(|t| &t.partitions)
+            .map(|p| p.year)
+            .collect::<Vec<_>>();
+        minute_bar_years.sort_unstable();
+        minute_bar_years.dedup();
+        let mut intraday_agg_daily_years = tables
+            .intraday_agg_daily
+            .iter()
+            .flat_map(|t| &t.partitions)
+            .map(|p| p.year)
+            .collect::<Vec<_>>();
+        intraday_agg_daily_years.sort_unstable();
 
         let index_constituent = tables.index_constituent.is_some();
         let index_daily_bar = tables.index_daily_bar.is_some();
@@ -181,6 +200,10 @@ impl DataStoreCapabilities {
                 holder_trade: tables.holder_trade.is_some(),
                 repurchase: tables.repurchase.is_some(),
                 holder_number: tables.holder_number.is_some(),
+                minute_bar: tables.minute_bar.is_some(),
+                minute_bar_years,
+                intraday_agg_daily: tables.intraday_agg_daily.is_some(),
+                intraday_agg_daily_years,
                 daily_bar_years,
             }),
             available_index_universes,
@@ -336,7 +359,23 @@ mod tests {
         assert!(!empty_tables.future_contract);
         assert!(!empty_tables.future_daily_bar);
         assert!(!empty_tables.future_dominant);
+        assert!(!empty_tables.minute_bar);
+        assert!(empty_tables.minute_bar_years.is_empty());
+        assert!(!empty_tables.intraday_agg_daily);
+        assert!(empty_tables.intraday_agg_daily_years.is_empty());
         assert!(empty.available_future_products.is_empty());
+        let dsl = build_factor_dsl_capabilities_for_market(Some(MarketDomain::CnA));
+        let id_fields: Vec<_> = dsl
+            .builtin_fields
+            .iter()
+            .filter(|f| f.name.starts_with("id_"))
+            .collect();
+        assert_eq!(id_fields.len(), 16);
+        assert!(
+            id_fields
+                .iter()
+                .all(|f| f.shape == "Panel" && f.value_type == "Number" && f.markets == ["cn_a"])
+        );
 
         let make_contract = |code: &str| {
             let contract_id: FutureContractId = code.parse().unwrap();

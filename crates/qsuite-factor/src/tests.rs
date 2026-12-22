@@ -168,6 +168,9 @@ fn reachable_asset_groups_and_mixed_scope() {
         checked("turnover_rate_f").asset_scope,
         AssetScope::StockOnly
     );
+    let intraday = checked("id_ret_first30m + id_path_efficiency");
+    assert_eq!(intraday.asset_scope, AssetScope::StockOnly);
+    assert_eq!(intraday.field_groups, ["intraday"]);
     let stock = checked(
         "evt_holder_num + fin_roe + cs_rank(margin_buy) + pe + cs_ind_neutralize_sector(close/bench_close)",
     );

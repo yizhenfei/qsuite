@@ -1149,6 +1149,33 @@ fn tushare_daily_fields_load_on_demand_and_use_existing_volume_adjustment() {
         .publish_money_flow(&[(1990, vec![flow])].into())
         .unwrap();
 
+    let intraday = qsuite_core::IntradayAggDaily {
+        security_id: id,
+        trade_date: dates[2],
+        source_bar_mins: 1,
+        valid_bars: 240,
+        id_ret_first30m: Some(0.012),
+        id_ret_last30m: Some(-0.004),
+        id_vol_share_first30m: Some(0.25),
+        id_vol_share_last30m: Some(0.15),
+        id_vol: None, // e.g. one-line limit day -> NaN in panel
+        id_skew: Some(0.3),
+        id_kurt: Some(1.1),
+        id_down_vol_share: Some(0.4),
+        id_corr_close_vol: Some(0.2),
+        id_corr_ret_vol: Some(-0.1),
+        id_corr_ret_vol_lag1: Some(0.05),
+        id_smart_vwap_ratio: Some(0.002),
+        id_smart_q_vwap_ratio: Some(0.006),
+        id_up_vol_share: Some(0.55),
+        id_amihud: Some(0.0005),
+        id_path_efficiency: Some(0.6),
+    };
+    fixture
+        .store
+        .publish_intraday_agg_daily(&[(1990, vec![intraday])].into())
+        .unwrap();
+
     let panel = load(&fixture.store, dates[1], dates[3], 0, None).unwrap();
     assert_eq!(
         tushare_values(&fixture.store, &panel, "free_cap", id)[1],
@@ -1187,6 +1214,12 @@ fn tushare_daily_fields_load_on_demand_and_use_existing_volume_adjustment() {
         tushare_values(&fixture.store, &panel, "mf_net_vol", id)[1],
         -5.0
     );
+    assert_eq!(
+        tushare_values(&fixture.store, &panel, "id_ret_first30m", id)[1],
+        0.012
+    );
+    assert!(tushare_values(&fixture.store, &panel, "id_vol", id)[1].is_nan());
+    assert!(tushare_values(&fixture.store, &panel, "id_ret_first30m", other)[1].is_nan());
 
     let fields = [
         BuiltinField::FreeCap,

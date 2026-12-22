@@ -290,7 +290,7 @@ pub fn fetch_industry_raw_with_progress(
     collect(pages)?;
     let fresh = cache.is_fresh_on(BAO_REL, today, force);
     let fetched = match (!fresh).then(|| factory().and_then(|mut c| c.query_stock_industry(None))) {
-        Some(Err(e)) if e.to_string().contains("10001011") => None,
+        Some(Err(e)) if crate::is_baostock_blacklisted(&e) => None,
         result => result.transpose()?,
     };
     if let Some(rows) = &fetched {

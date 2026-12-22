@@ -72,6 +72,10 @@ pub fn default_http_client() -> HttpClient {
             BINANCE_FAPI_HOST,
             Duration::from_millis(BINANCE_MIN_INTERVAL_MS),
         )
+        .with_domain_interval(
+            qsuite_ingest::intraday::EASTMONEY_TRENDS_HOST,
+            Duration::from_millis(qsuite_storage::config::DEFAULT_EASTMONEY_MIN_INTERVAL_MS),
+        )
 }
 
 pub fn run_live<W: Write>(cli: Cli, now_utc: DateTime<Utc>, out: &mut W) -> Result<(), String> {
@@ -1483,6 +1487,21 @@ fn dispatch<'a>(
             if !matches!(command, Command::Verify { .. } | Command::Status) {
                 layout.require_writable_market()?;
             }
+            if crate::intraday_runner::try_run(
+                &command,
+                &store,
+                config_file
+                    .intraday
+                    .as_ref()
+                    .unwrap_or(&config::IntradayConfig::default()),
+                layout.config_path.as_deref(),
+                now,
+                client,
+                factory,
+                out,
+            )? {
+                return Ok(());
+            }
             let extension = crate::tushare_runner::extension(
                 &command,
                 config_file.tushare.unwrap_or_default(),
@@ -1883,6 +1902,10 @@ fn verify_command(
         }
         if let Some(dataset) = only.filter(|dataset| crate::tushare_runner::is_tushare(*dataset)) {
             return crate::tushare_runner::verify(store, &[dataset], options, out);
+        }
+        if let Some(dataset) = only.filter(|dataset| crate::intraday_runner::is_intraday(*dataset))
+        {
+            return crate::intraday_runner::verify_dataset(store, dataset, options, out);
         }
         if only == Some(Dataset::EtfNav) {
             return etf_nav_verify(store, out);

@@ -80,6 +80,7 @@ fn print_manifest(m: &Manifest, out: &mut impl Write) -> io::Result<()> {
         ("money_flow", &t.money_flow),
         ("fund_share", &t.fund_share),
         ("future_daily_bar", &t.future_daily_bar),
+        ("intraday_agg_daily", &t.intraday_agg_daily),
     ] {
         if let Some(table) = table {
             writeln!(
@@ -90,6 +91,15 @@ fn print_manifest(m: &Manifest, out: &mut impl Write) -> io::Result<()> {
                 table.latest_trade_date.as_deref().unwrap_or("none")
             )?;
         }
+    }
+    if let Some(table) = &t.minute_bar {
+        writeln!(
+            out,
+            "minute_bar: months={} row_count={} latest_trade_date={}",
+            table.partitions.len(),
+            table.row_count,
+            table.latest_trade_date.as_deref().unwrap_or("none")
+        )?;
     }
     if let Some(table) = &t.pledge_stat {
         writeln!(

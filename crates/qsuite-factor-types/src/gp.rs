@@ -64,6 +64,7 @@ mod inner {
         MarginTrading => "margin_trading",
         FinancialReport => "financial_report",
         Events => "events",
+        Intraday => "intraday",
     );
 
     gp_enum!(

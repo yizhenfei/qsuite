@@ -13,8 +13,9 @@ pub use calendar::{
 pub use error::StoreError;
 pub use manifest::{
     CURRENT_SCHEMA_VERSION, DailyBarManifest, HASH_PREFIX_LEN, Manifest, ManifestTables,
-    PartitionedTableManifest, TableEntry, YearPartition, hash_and_size_file, immutable_rel_path,
-    manifest_id_of_bytes, normalize_manifest_id,
+    MonthPartition, MonthlyPartitionedTableManifest, PartitionedTableManifest, TableEntry,
+    YearPartition, hash_and_size_file, immutable_rel_path, manifest_id_of_bytes,
+    normalize_manifest_id,
 };
 pub use market_gc::{
     GcReport, MIN_MARKET_GC_AGE, MarketGcCategorySummary, MarketGcConfig, MarketGcSummary,
@@ -56,11 +57,15 @@ pub use verify::{TableSummary, VerifyIssue, VerifyOptions, VerifyReport};
 pub mod daily_basic;
 mod dataset_codec;
 pub mod financial;
+pub mod intraday_agg;
 pub mod margin;
+pub mod minute_bar;
 pub mod money_flow;
 pub use daily_basic::*;
 pub use financial::*;
+pub use intraday_agg::*;
 pub use margin::*;
+pub use minute_bar::*;
 pub use money_flow::*;
 
 pub mod express;

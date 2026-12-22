@@ -38,11 +38,15 @@ pub use share_capital::*;
 
 pub mod daily_basic;
 pub mod financial;
+pub mod intraday_agg;
 pub mod margin;
+pub mod minute_bar;
 pub mod money_flow;
 pub use daily_basic::DailyBasic;
 pub use financial::FinancialReport;
+pub use intraday_agg::{INTRADAY_AGG_START_DATE, IntradayAggDaily};
 pub use margin::MarginTrading;
+pub use minute_bar::{MINUTE_BAR_START_DATE, MinuteBar, is_regular_minute_bar_time};
 pub use money_flow::MoneyFlow;
 
 pub mod events;

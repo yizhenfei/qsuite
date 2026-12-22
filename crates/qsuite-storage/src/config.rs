@@ -440,6 +440,7 @@ pub struct ConfigFile {
     pub worker: WorkerConfig,
     pub worker_server: Option<WorkerServerConfig>,
     pub tushare: Option<TushareConfig>,
+    pub intraday: Option<IntradayConfig>,
     pub crypto: CryptoConfig,
     pub server: ServerConfig,
     pub binaries: BinariesConfig,
@@ -534,6 +535,75 @@ impl TushareConfig {
             .map(str::trim)
             .find(|token| !token.is_empty())
             .map(str::to_owned)
+    }
+}
+
+pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
+pub const DEFAULT_HF_CONCURRENCY: usize = 4;
+pub const DEFAULT_EASTMONEY_MIN_INTERVAL_MS: u64 = 250;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IntradayConfig {
+    pub hf_endpoint: Option<String>,
+    pub neigezhu_revision: Option<String>,
+    pub hf_concurrency: Option<usize>,
+    pub eastmoney_min_interval_ms: Option<u64>,
+    pub local_1m_dir: Option<PathBuf>,
+    pub local_5m_dir: Option<PathBuf>,
+}
+
+impl IntradayConfig {
+    pub fn resolved_hf_endpoint(&self) -> String {
+        let qsuite_env = env::var("QSUITE_HF_ENDPOINT").ok();
+        let hf_env = env::var("HF_ENDPOINT").ok();
+        [
+            qsuite_env.as_deref(),
+            hf_env.as_deref(),
+            self.hf_endpoint.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_HF_ENDPOINT)
+        .trim_end_matches('/')
+        .to_owned()
+    }
+
+    pub fn resolved_hf_concurrency(&self) -> usize {
+        self.hf_concurrency.unwrap_or(DEFAULT_HF_CONCURRENCY)
+    }
+
+    pub fn resolved_eastmoney_min_interval_ms(&self) -> u64 {
+        self.eastmoney_min_interval_ms
+            .unwrap_or(DEFAULT_EASTMONEY_MIN_INTERVAL_MS)
+    }
+
+    pub fn resolved_neigezhu_revision(&self) -> &str {
+        self.neigezhu_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|rev| !rev.is_empty())
+            .unwrap_or("main")
+    }
+
+    pub fn validate(&self, path: &Path) -> Result<()> {
+        let concurrency = self.resolved_hf_concurrency();
+        if !(1..=16).contains(&concurrency) {
+            return Err(StorageError::InvalidConfig {
+                path: path.to_path_buf(),
+                location: " ([intraday].hf_concurrency must be in 1..=16)".into(),
+            });
+        }
+        let endpoint = self.resolved_hf_endpoint();
+        if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+            return Err(StorageError::InvalidConfig {
+                path: path.to_path_buf(),
+                location: " ([intraday].hf_endpoint must start with http:// or https://)".into(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -990,6 +1060,83 @@ instance_types=["ecs.c8a.4xlarge"]"#;
         let debug = format!("{config:?}");
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("private-value"));
+    }
+
+    #[test]
+    fn intraday_config_parsing_validation_and_env_resolution() {
+        const CHILD: &str = "QSUITE_TEST_HF_ENDPOINT_EXPECTED";
+        if let Ok(expected) = env::var(CHILD) {
+            let cfg = IntradayConfig {
+                hf_endpoint: Some("https://file.mirror.test/".into()),
+                ..Default::default()
+            };
+            assert_eq!(cfg.resolved_hf_endpoint(), expected);
+            return;
+        }
+        assert!(toml::from_str::<ConfigFile>("").unwrap().intraday.is_none());
+        let parsed = toml::from_str::<ConfigFile>(
+            "[intraday]\nhf_endpoint = 'https://hf-mirror.com/'\nneigezhu_revision = ' abc '\nhf_concurrency = 8\neastmoney_min_interval_ms = 500\n",
+        )
+        .unwrap()
+        .intraday
+        .unwrap();
+        parsed.validate(Path::new("qsuited.toml")).unwrap();
+        assert_eq!(parsed.resolved_hf_concurrency(), 8);
+        assert_eq!(parsed.resolved_eastmoney_min_interval_ms(), 500);
+        assert_eq!(parsed.resolved_neigezhu_revision(), "abc");
+        let defaults = IntradayConfig::default();
+        assert_eq!(defaults.resolved_hf_concurrency(), DEFAULT_HF_CONCURRENCY);
+        assert_eq!(defaults.resolved_neigezhu_revision(), "main");
+        assert!(
+            IntradayConfig {
+                hf_concurrency: Some(0),
+                ..Default::default()
+            }
+            .validate(Path::new("qsuited.toml"))
+            .is_err()
+        );
+        assert!(
+            IntradayConfig {
+                hf_concurrency: Some(17),
+                ..Default::default()
+            }
+            .validate(Path::new("qsuited.toml"))
+            .is_err()
+        );
+        assert!(
+            IntradayConfig {
+                hf_endpoint: Some("ftp://bad.example".into()),
+                ..Default::default()
+            }
+            .validate(Path::new("qsuited.toml"))
+            .is_err()
+        );
+        for (q_env, h_env, expected) in [
+            (
+                Some("https://q.test/"),
+                Some("https://h.test/"),
+                "https://q.test",
+            ),
+            (None, Some("https://h.test/"), "https://h.test"),
+            (None, None, "https://file.mirror.test"),
+        ] {
+            let mut cmd = std::process::Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "config::tests::intraday_config_parsing_validation_and_env_resolution",
+            ])
+            .env(CHILD, expected)
+            .env_remove("QSUITE_HF_ENDPOINT")
+            .env_remove("HF_ENDPOINT");
+            if let Some(v) = q_env {
+                cmd.env("QSUITE_HF_ENDPOINT", v);
+            }
+            if let Some(v) = h_env {
+                cmd.env("HF_ENDPOINT", v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
     }
 
     #[test]
